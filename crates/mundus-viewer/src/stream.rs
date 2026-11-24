@@ -66,6 +66,7 @@ mod batches;
 mod deferred;
 pub(crate) use deferred::DeferredReadiness;
 mod draw_lod;
+pub(crate) mod forest_projection;
 pub(crate) mod forest_source;
 #[cfg(test)]
 pub(crate) mod placement_page_tests;

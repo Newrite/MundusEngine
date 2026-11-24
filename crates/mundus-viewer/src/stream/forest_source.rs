@@ -23,11 +23,15 @@ pub(crate) enum ForestSourceCoverage {
 }
 
 impl ForestSourceCoverage {
-    fn includes(self, child: usize) -> bool {
+    pub(super) fn includes(self, child: usize) -> bool {
         match self {
             Self::Parent => true,
             Self::Children(selected) => selected[child],
         }
+    }
+
+    pub(super) fn same_members(self, other: Self) -> bool {
+        (0..4).all(|child| self.includes(child) == other.includes(child))
     }
 }
 
@@ -44,6 +48,7 @@ pub(crate) struct ForestSourceDraw {
     pub mesh: Option<AssetId<Mesh>>,
     pub material: AssetId<StandardMaterial>,
     pub instances: u32,
+    pub(super) bucket: usize,
 }
 
 /// Work and physical roster measured before a view opts into replacement.
@@ -81,6 +86,7 @@ pub(crate) enum ForestSourceStep {
 
 struct ForestSourceOwner {
     room: Entity,
+    room_revision: u64,
     space: String,
     source: Weak<PlacementPages>,
     authority: [u8; 32],
@@ -95,6 +101,8 @@ impl ForestSourceOwner {
         (request == self.request
             && authority == self.authority
             && room.root == self.room
+            && room.revision == self.room_revision
+            && room.requested_revision == self.room_revision
             && Arc::as_ptr(source) == self.source.as_ptr()
             && Arc::ptr_eq(source, &pages.source)
             && !stream.failed.contains_key(&self.space))
@@ -139,11 +147,13 @@ impl Stream {
     ) -> Result<ForestSourcePartitionBuild, String> {
         let started = Instant::now();
         let space = input.source.space().id.clone();
-        let (room, _) = self
-            .placement_page_source(&space)
+        let room = self
+            .resident
+            .get(&space)
             .ok_or("forest room is not published")?;
         let owner = ForestSourceOwner {
-            room,
+            room: room.root,
+            room_revision: room.revision,
             space,
             source: Arc::downgrade(input.source),
             authority: input.authority,
@@ -273,21 +283,31 @@ impl ForestSourcePartitionBuild {
         }
         let mut selected = vec![false; shard.rows];
         let mut by_draw = vec![0u32; draws.assets.len()];
+        let mut buckets = vec![None; draws.assets.len()];
         for row in &draws.mesh_placements {
-            if match_member(
+            let member = match_member(
                 &self.packet,
                 &mut self.rows,
                 &self.bases,
                 &row.record,
                 &mut self.matched_rows,
-            )?
-            .is_some_and(|child| self.coverage.includes(child))
-            {
-                if std::mem::replace(&mut selected[row.ordinal], true) {
-                    return Err("forest source draw has a duplicate ordinal".into());
-                }
-                by_draw[row.draw] += 1;
+            )?;
+            let Some((child, bucket)) = member else {
+                continue;
+            };
+            if !self.coverage.includes(child) {
+                continue;
             }
+            if std::mem::replace(&mut selected[row.ordinal], true) {
+                return Err("forest source draw has a duplicate ordinal".into());
+            }
+            if buckets[row.draw]
+                .replace(bucket)
+                .is_some_and(|old| old != bucket)
+            {
+                return Err("forest source draw spans incompatible packet buckets".into());
+            }
+            by_draw[row.draw] += 1;
         }
         let (replaced, residual) = classify_draws(
             &by_draw,
@@ -295,7 +315,7 @@ impl ForestSourcePartitionBuild {
             &mut self.census,
         )?;
         let partition = (!replaced.is_empty() && self.census.mixed_draws == 0)
-            .then(|| partition_page(draws, selected, replaced, residual));
+            .then(|| partition_page(draws, selected, replaced, residual, &buckets));
         self.pages.push(ForestSourcePage {
             id: shard.id,
             root: draws.root,
@@ -328,6 +348,8 @@ impl ForestSourcePartitionBuild {
         }
         let plan = ForestSourcePartition {
             owner: self.owner,
+            packet: Arc::downgrade(&self.packet),
+            generation: Arc::new(()),
             parent: self.packet.parent(),
             identity: identity(&self.packet),
             coverage: self.coverage,
@@ -351,7 +373,7 @@ fn match_member(
     bases: &GroupPlacementBases,
     placement: &Placement,
     matched_rows: &mut usize,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<(usize, usize)>, String> {
     if placement.marker.is_some() || !bases.contains(&placement.base) {
         return Ok(None);
     }
@@ -360,8 +382,9 @@ fn match_member(
         .map_err(|_| format!("forest packet omits source placement {}", placement.id))?;
     let row = &mut rows[found];
     let member = &packet.members()[row.row];
-    let base = &packet.bases()[member.base as usize].id;
-    if row.seen || base != &placement.base || !same_pose(packet.poses()[row.row], placement.pose) {
+    let base = &packet.bases()[member.base as usize];
+    if row.seen || base.id != placement.base || !same_pose(packet.poses()[row.row], placement.pose)
+    {
         return Err(format!(
             "forest packet disagrees with source placement {}",
             placement.id
@@ -369,7 +392,7 @@ fn match_member(
     }
     row.seen = true;
     *matched_rows += 1;
-    Ok(Some(row.child))
+    Ok(Some((row.child, base.bucket as usize)))
 }
 
 fn same_pose(left: Pose, right: Pose) -> bool {
@@ -419,6 +442,7 @@ fn partition_page(
     selected: Vec<bool>,
     replaced: Vec<usize>,
     residual: Vec<usize>,
+    buckets: &[Option<usize>],
 ) -> PagePartition {
     let ordinals: Box<[_]> = (0..selected.len())
         .filter(|&ordinal| !selected[ordinal])
@@ -427,12 +451,39 @@ fn partition_page(
         .iter()
         .map(|&ordinal| *draws.index.subject(ordinal))
         .collect();
+    let groups = draws
+        .mesh_groups
+        .iter()
+        .filter_map(|(&slot, group)| {
+            let mut remaining = Vec::new();
+            let mut spatial_count = 0;
+            for (index, &draw) in group.draws.iter().enumerate() {
+                if buckets[draw].is_none() {
+                    remaining.push(draw);
+                    spatial_count += usize::from(index < group.spatial_count);
+                }
+            }
+            (!remaining.is_empty()).then(|| {
+                (
+                    slot,
+                    ForestResidualGroup {
+                        draws: remaining.into_boxed_slice(),
+                        spatial_count,
+                    },
+                )
+            })
+        })
+        .collect();
     PagePartition {
-        replaced: replaced.into_boxed_slice(),
+        replaced: replaced
+            .into_iter()
+            .map(|draw| (draw, buckets[draw].expect("covered source bucket")))
+            .collect(),
         residual: ForestPageResidual {
             ordinals,
             draws: residual.into_boxed_slice(),
             index: PlacementIndex::new(subjects),
+            groups,
         },
     }
 }
@@ -444,7 +495,7 @@ struct ForestSourcePage {
 }
 
 struct PagePartition {
-    replaced: Box<[usize]>,
+    replaced: Box<[(usize, usize)]>,
     residual: ForestPageResidual,
 }
 
@@ -453,10 +504,38 @@ pub(crate) struct ForestPageResidual {
     pub ordinals: Box<[usize]>,
     pub draws: Box<[usize]>,
     pub index: PlacementIndex,
+    groups: Box<[(usize, ForestResidualGroup)]>,
+}
+
+impl ForestPageResidual {
+    pub(crate) fn group(&self, slot: usize) -> Option<&ForestResidualGroup> {
+        let index = self
+            .groups
+            .binary_search_by_key(&slot, |(slot, _)| *slot)
+            .ok()?;
+        Some(&self.groups[index].1)
+    }
+}
+
+pub(crate) struct ForestResidualGroup {
+    draws: Box<[usize]>,
+    spatial_count: usize,
+}
+
+impl ForestResidualGroup {
+    pub(crate) fn spatial(&self) -> &[usize] {
+        &self.draws[..self.spatial_count]
+    }
+
+    pub(crate) fn nonspatial(&self) -> &[usize] {
+        &self.draws[self.spatial_count..]
+    }
 }
 
 pub(crate) struct ForestSourcePartition {
     owner: ForestSourceOwner,
+    packet: Weak<NodePacket>,
+    generation: Arc<()>,
     pub parent: HlodNode,
     pub identity: NodePacketIdentity,
     pub coverage: ForestSourceCoverage,
@@ -464,6 +543,10 @@ pub(crate) struct ForestSourcePartition {
 }
 
 impl ForestSourcePartition {
+    pub(super) fn generation(&self) -> &Arc<()> {
+        &self.generation
+    }
+
     /// Revalidate page-generation anchors without visiting placement rows or draws.
     pub(crate) fn is_current(&self, stream: &Stream, current: HlodRequest) -> bool {
         self.published(stream, current).is_some()
@@ -490,27 +573,33 @@ impl ForestSourcePartition {
         current: HlodRequest,
     ) -> Option<impl Iterator<Item = ForestSourceDraw> + 'a> {
         let published = self.published(stream, current)?;
-        Some(
-            self.pages
-                .iter()
-                .filter_map(|page| {
-                    Some((
-                        &published.resident.get(&page.id)?.draws,
-                        page.partition.as_ref()?,
-                    ))
+        Some(self.replaced_in(published))
+    }
+
+    fn replaced_in<'a>(
+        &'a self,
+        published: &'a PageRoom,
+    ) -> impl Iterator<Item = ForestSourceDraw> + 'a {
+        self.pages
+            .iter()
+            .filter_map(|page| {
+                Some((
+                    &published.resident.get(&page.id)?.draws,
+                    page.partition.as_ref()?,
+                ))
+            })
+            .flat_map(|(draws, partition)| {
+                partition.replaced.iter().map(move |&(draw, bucket)| {
+                    let (entity, mesh, material) = draws.assets[draw];
+                    ForestSourceDraw {
+                        entity,
+                        mesh,
+                        material,
+                        instances: draw_instances(draws, draw),
+                        bucket,
+                    }
                 })
-                .flat_map(|(draws, partition)| {
-                    partition.replaced.iter().map(move |&draw| {
-                        let (entity, mesh, material) = draws.assets[draw];
-                        ForestSourceDraw {
-                            entity,
-                            mesh,
-                            material,
-                            instances: draw_instances(draws, draw),
-                        }
-                    })
-                }),
-        )
+            })
     }
 
     /// A missing or stale page partition leaves the original draw ordinals and index active.
@@ -521,8 +610,33 @@ impl ForestSourcePartition {
         id: PlacementPageId,
     ) -> Option<&ForestPageResidual> {
         self.published(stream, current)?;
+        self.page_residual(id)
+    }
+
+    fn page_residual(&self, id: PlacementPageId) -> Option<&ForestPageResidual> {
         let slot = self.pages.binary_search_by_key(&id, |page| page.id).ok()?;
         Some(&self.pages[slot].partition.as_ref()?.residual)
+    }
+
+    /// Check the owning room and all published page roots once for this Update.
+    pub(super) fn current<'a>(
+        &'a self,
+        stream: &Stream,
+        packet: &Arc<NodePacket>,
+        room: Entity,
+        space: &str,
+    ) -> Option<CurrentForestSource<'a>> {
+        if self.owner.room != room
+            || self.owner.space != space
+            || self.packet.as_ptr() != Arc::as_ptr(packet)
+        {
+            return None;
+        }
+        self.published(stream, packet.request())?;
+        Some(CurrentForestSource {
+            partition: self,
+            placement_revision: stream.placement_revision,
+        })
     }
 
     fn retained_bytes(&self) -> usize {
@@ -533,10 +647,54 @@ impl ForestSourcePartition {
                 .iter()
                 .filter_map(|page| page.partition.as_ref())
                 .map(|part| {
-                    (part.replaced.len() + part.residual.ordinals.len() + part.residual.draws.len())
-                        * size_of::<usize>()
+                    part.replaced.len() * size_of::<(usize, usize)>()
+                        + (part.residual.ordinals.len() + part.residual.draws.len())
+                            * size_of::<usize>()
+                        + part.residual.groups.len() * size_of::<(usize, ForestResidualGroup)>()
+                        + part
+                            .residual
+                            .groups
+                            .iter()
+                            .map(|(_, group)| group.draws.len() * size_of::<usize>())
+                            .sum::<usize>()
                         + part.residual.index.retained_bytes()
                 })
                 .sum::<usize>()
+    }
+}
+
+pub(super) struct CurrentForestSource<'a> {
+    partition: &'a ForestSourcePartition,
+    placement_revision: u64,
+}
+
+impl<'a> CurrentForestSource<'a> {
+    pub(super) fn applies(&self, stream: &Stream) -> bool {
+        self.placement_revision == stream.placement_revision
+    }
+
+    pub(super) fn replaced_draws(
+        &self,
+        stream: &'a Stream,
+    ) -> Option<impl Iterator<Item = ForestSourceDraw> + 'a> {
+        if !self.applies(stream) {
+            return None;
+        }
+        let room = stream.resident.get(&self.partition.owner.space)?;
+        Some(self.partition.replaced_in(room.pages.as_ref()?))
+    }
+
+    /// Only replacement pages under the exact checked stock root expose a residual index.
+    pub(super) fn page(&self, id: PlacementPageId, root: Entity) -> Option<&'a ForestPageResidual> {
+        let slot = self
+            .partition
+            .pages
+            .binary_search_by_key(&id, |page| page.id)
+            .ok()?;
+        let page = &self.partition.pages[slot];
+        if page.root != root {
+            return None;
+        }
+        Some(&page.partition.as_ref()?.residual)
     }
 }

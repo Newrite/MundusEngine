@@ -280,6 +280,91 @@ fn parent_uses_whole_batches_and_singletons_and_retains_only_uncovered_primary_r
 }
 
 #[test]
+fn checked_primary_source_uses_only_residual_rows_and_exact_current_roots() {
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let packet = fixture.packet(&fixture.bases);
+    let mut build = fixture
+        .begin(packet.clone(), ForestSourceCoverage::Parent, 4)
+        .unwrap();
+    build.advance(fixture.stream(), REQUEST, 4).unwrap();
+    let partition = build
+        .finish(fixture.stream(), REQUEST)
+        .unwrap()
+        .partition
+        .unwrap();
+    let space = fixture.source.space().id.as_str();
+    let (room, _) = fixture.stream().placement_page_source(space).unwrap();
+    let original = &fixture.stream().resident[space]
+        .pages
+        .as_ref()
+        .unwrap()
+        .resident[&fixture.page]
+        .draws;
+    let current = partition
+        .current(fixture.stream(), &packet, room, space)
+        .unwrap();
+    let residual = current.page(fixture.page, original.root).unwrap();
+    let uncovered = original
+        .mesh_placements
+        .iter()
+        .find(|row| row.record.id == "uncovered")
+        .unwrap();
+    let slot = original.index.subject(uncovered.ordinal).mesh.unwrap();
+    let group = residual.group(slot).unwrap();
+    assert_eq!(
+        group
+            .spatial()
+            .iter()
+            .chain(group.nonspatial())
+            .copied()
+            .collect::<Vec<_>>(),
+        [uncovered.draw]
+    );
+    for row in &original.mesh_placements {
+        if row.draw != uncovered.draw {
+            let slot = original.index.subject(row.ordinal).mesh.unwrap();
+            assert!(residual.group(slot).is_none_or(|group| {
+                !group.spatial().contains(&row.draw) && !group.nonspatial().contains(&row.draw)
+            }));
+        }
+    }
+    assert_eq!(residual.index.len(), 1);
+    assert_eq!(original.index.len(), 4);
+    assert!(current.page(fixture.page, room).is_none());
+    assert!(
+        partition
+            .current(
+                fixture.stream(),
+                &fixture.packet(&fixture.bases),
+                room,
+                space
+            )
+            .is_none()
+    );
+
+    {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        stream.placement_revision += 1;
+    }
+    assert!(!current.applies(fixture.stream()));
+    assert!(
+        partition
+            .current(fixture.stream(), &packet, room, space)
+            .is_some()
+    );
+    {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        stream.resident.get_mut(space).unwrap().requested_revision += 1;
+    }
+    assert!(
+        partition
+            .current(fixture.stream(), &packet, room, space)
+            .is_none()
+    );
+}
+
+#[test]
 fn mixed_child_batch_blocks_the_whole_frontier_and_eviction_revokes_it() {
     let mut fixture = Fixture::new();
     fixture.publish();
