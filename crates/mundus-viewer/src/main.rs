@@ -1027,11 +1027,22 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some((policy, output)) = forest {
         forest_startup::install(&mut app, &vfs, policy, output)?;
     }
-    if let Some(packet) = settings.static_shadow_lod.as_ref().and_then(|lod| lod.forest_shadow_packet.as_ref()) {
-        forest_view::shadow::install(&mut app, packet.clone())?;
+    let cull_receivers = settings
+        .exterior_view
+        .shadows
+        .is_some_and(|s| s.c3_receiver_culling);
+    if let Some(lod) = &settings.static_shadow_lod
+        && let Some(packet) = &lod.forest_shadow_packet
+    {
+        if packet.offer && cull_receivers && lod.ordinary_receiver_refinement().is_some() {
+            warn!("main C3 receiver refinement retains ownership of the stock caster bins");
+        } else {
+            forest_view::shadow::install(&mut app, packet.clone())?;
+        }
     }
     if let Some((policy, lower, output)) = forest_tiers {
         forest_tier_startup::install(&mut app, &vfs, policy, lower, output)?;
+        forest_discovery::dispatch::install(&mut app);
     }
     if let Some(policy) = settings.local_spot_shadows {
         render::local_spot_shadows::install(&mut app, policy);
@@ -1066,10 +1077,6 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     {
         bevy_wilderness::streamed::StreamedTerrainPlugin::enable_planar_bounds(&mut app);
     }
-    let cull_receivers = settings
-        .exterior_view
-        .shadows
-        .is_some_and(|s| s.c3_receiver_culling);
     if cull_receivers || settings.c3_reuse_diagnostics {
         render::gpu_frame_timing::install_c3_receivers(&mut app, cull_receivers);
     }
