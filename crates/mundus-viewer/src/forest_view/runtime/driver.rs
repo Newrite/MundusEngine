@@ -265,6 +265,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
             ),
         );
     if directional_policy.is_some() {
+        crate::geometry::install_authored_mesh_watch(app);
         app.sub_app_mut(RenderApp)
             .init_resource::<ForestDirectionalCuts>()
             .add_systems(ExtractSchedule, directional::extract);

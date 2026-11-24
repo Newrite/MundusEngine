@@ -3406,7 +3406,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
             .is_none_or(|plan| plan.view.view != view_light_entity))
         .then(|| {
             world.get_resource::<ForestDirectionalCuts>()?
-                .prepare(world, view_light_entity, shadow_phase)
+                .prepare(world, view_light_entity, shadow_phase, static_depth.map(|(seed, _)| &*seed.covered))
         })
         .flatten();
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
@@ -3579,10 +3579,13 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .then(|| render_pass.end_draw_census())
         .flatten();
     if result.is_ok() && let (Some(forest), Some(counts)) = (&forest, &counts) {
+        let atlas_seed_draws = u64::from(static_depth.is_some());
         tracing::debug!(frame = world.resource::<FrameCount>().0, ?view_light_entity,
             retained = ?extracted_light_view.retained_view_entity,
-            physical_draws = counts.draws, direct_draws = counts.direct_draws,
-            stock_equivalent_draws = counts.draws.saturating_add(forest.draw_delta() as u64),
+            physical_draws = counts.draws + atlas_seed_draws,
+            residual_physical_draws = counts.draws, residual_direct_draws = counts.direct_draws,
+            atlas_seed_draws,
+            stock_equivalent_residual_draws = counts.draws.saturating_add(forest.draw_delta() as u64),
             "directional forest pass commands");
     }
     if result.is_ok() && let (Some(stamp), Some(counts)) = (lattice, counts.as_ref()) {
@@ -3612,6 +3615,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
     drop(render_pass);
+    if result.is_ok() && let Some(forest) = &forest {
+        ctx.command_encoder().on_submitted_work_done(forest.completion());
+    }
     if let (Some(candidate), Some(items), Some(commands)) = (retention, &observed_items, &counts) {
         candidate.capture(ctx, result.is_ok(), items, commands);
     }

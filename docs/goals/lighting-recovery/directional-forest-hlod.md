@@ -16,7 +16,7 @@ reuse the same slab source proofs, mesh and material residency, model
 allocations, and installation budgets. An oversized group remains available
 through its smaller authored branches and through the ordinary renderer.
 
-The direct pass qualifies complete material groups independently. It compares
+The direct pass qualifies all required material groups in a spatial cut. It compares
 canonical placement row coverage, tests the current prepared stock items,
 and requires lower indexed work and fewer physical commands. Masked groups
 require the stock StandardMaterial alpha program, matching cutoff, and
@@ -25,14 +25,16 @@ read the shared model allocations. The renderer retains the
 current prepared stock phase, so pending geometry, a mismatched caster
 identity, unsupported draw layouts, and revoked proofs use stock in the same
 frame. Queued exact atlas draws own their covered rows first. The forest path
-can only replace complete groups still present in the original phase. A
-refused wider candidate lets smaller authored branches prepare a complete
-replacement while the ordinary pass remains available.
+can only replace complete groups still present in the original phase. An
+exact atlas may own a complete material group within the cut. Every remaining
+material group must qualify for the cut to issue or advance its distance-band
+history. A pending successor keeps its still-current incumbent available.
+Current primary C3 receiver refinement keeps ownership of that physical view.
 
 Debug logs include discovery visits by eye, sun and cascade, selection and
 qualification time, source draws checked and omitted, and proxy commands
-and index references. The pass command census reports the issued total and
-the equivalent total with its covered stock items. These counters measure
+and index references. The pass command census reports the issued total,
+the exact seed command and the stock-equivalent residual. These counters measure
 work reduction in encoding and rasterization.
 
 `visibility_replay` optionally reuses positive stock visibility for physically

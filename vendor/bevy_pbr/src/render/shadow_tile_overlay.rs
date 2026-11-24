@@ -60,6 +60,7 @@ mod forest_directional;
 pub use forest_directional::{
     ForestDirectionalAlpha, ForestDirectionalCuts, ForestDirectionalGroup,
     ForestDirectionalModel, ForestDirectionalOffer, ForestDirectionalReceipt,
+    ForestDirectionalSelection,
 };
 
 /// The layer actually addressed by Bevy's directional shadow binding.

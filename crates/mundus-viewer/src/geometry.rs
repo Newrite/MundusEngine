@@ -1519,6 +1519,18 @@ fn restore_scoped_mesh_demand(
 }
 
 /// Keep the packed allocation proof current even outside an active shadow scene.
+#[derive(Resource)]
+struct AuthoredMeshWatch;
+
+pub(crate) fn install_authored_mesh_watch(app: &mut App) {
+    if !app.world().contains_resource::<AuthoredMeshWatch>() {
+        app.insert_resource(AuthoredMeshWatch).add_systems(
+            PostUpdate,
+            track_authored_mesh_changes.after(bevy::asset::AssetEventSystems),
+        );
+    }
+}
+
 pub(crate) fn track_authored_mesh_changes(
     mut events: MessageReader<AssetEvent<Mesh>>,
     mut meshes: ResMut<MeshStream>,

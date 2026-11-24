@@ -4,8 +4,8 @@
 use super::*;
 use crate::render::light::{StockShadowQueue, StockShadowQueueResult};
 use crate::{
-    PreparedMaskedShadowDraw, SpecializedShadowMaterialPipelineCache, StaticMeshCanonicalRows,
-    StaticMeshStockRoster,
+    CoveredShadowCasters, PreparedMaskedShadowDraw, SpecializedShadowMaterialPipelineCache,
+    StaticMeshCanonicalRows, StaticMeshStockRoster,
 };
 use bevy_camera::visibility::RenderLayers;
 use bevy_image::Image;
@@ -49,7 +49,13 @@ pub struct ForestDirectionalOffer {
     pub sun: MainEntity,
     pub cascade: u32,
     pub clip_from_world: [u32; 16],
-    pub group: Arc<ForestDirectionalGroup>,
+    pub primary: ForestDirectionalSelection,
+    pub standby: Option<ForestDirectionalSelection>,
+}
+
+/// Every material group in a single spatial cut at one physical view.
+pub struct ForestDirectionalSelection {
+    pub groups: Box<[Arc<ForestDirectionalGroup>]>,
     pub receipt: Arc<ForestDirectionalReceipt>,
 }
 
@@ -67,7 +73,7 @@ impl ForestDirectionalGroup {
         models: Box<[ForestDirectionalModel]>,
     ) -> Option<Self> {
         let first = models.first()?;
-        if sources.len() <= models.len()
+        if sources.is_empty()
             || models
                 .iter()
                 .any(|m| m.source.material != first.source.material || m.alpha != first.alpha)
@@ -110,11 +116,21 @@ impl ForestDirectionalReceipt {
     }
 
     fn record(&self, frame: u32) {
-        self.0.store((u64::from(frame) << 2) | 1, Ordering::Release);
+        self.set(frame, 1);
     }
 
     pub fn refuse(&self, frame: u32) {
-        self.0.store((u64::from(frame) << 2) | 2, Ordering::Release);
+        self.set(frame, 2);
+    }
+
+    fn set(&self, frame: u32, state: u64) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |previous| {
+                let elapsed = frame.wrapping_sub((previous >> 2) as u32);
+                (previous == 0 || elapsed <= i32::MAX as u32)
+                    .then_some((u64::from(frame) << 2) | state)
+            });
     }
 }
 
@@ -135,6 +151,7 @@ impl ForestDirectionalCuts {
         world: &'w World,
         view: Entity,
         phase: &BinnedRenderPhase<Shadow>,
+        exact: Option<&CoveredShadowCasters>,
     ) -> Option<PreparedForestDirectional<'w>> {
         if self.offers.is_empty() {
             return None;
@@ -199,91 +216,132 @@ impl ForestDirectionalCuts {
         };
         let mut candidates = 0;
         for offer in offers {
-            candidates += 1;
-            let group = &*offer.group;
-            if self.max_source_draws - prepared.checks < group.sources.len() {
-                continue;
-            }
-            prepared.checks += group.sources.len();
-            let candidate = (|| {
-                if group
-                    .sources
+            let mut qualify = |selection: &'w ForestDirectionalSelection| {
+                let count = selection
+                    .groups
                     .iter()
-                    .any(|member| prepared.covered.contains_key(&member.main))
-                {
+                    .map(|g| g.sources.len())
+                    .sum::<usize>();
+                if self.max_source_draws - prepared.checks < count {
                     return None;
                 }
-                let originals = group
-                    .sources
-                    .iter()
-                    .map(|member| {
-                        let poses = member.poses.as_ref()?;
-                        if !visible.entity_pair_is_visible(member.render, member.main)
-                            || stock.source(member.main, poses)? != member.source
-                        {
+                candidates += 1;
+                prepared.checks += count;
+                let choice = (|| {
+                    let mut draw = PreparedSelection::default();
+                    let mut seen = MainEntityHashSet::default();
+                    for group in &selection.groups {
+                        if group.sources.iter().any(|member| {
+                            !seen.insert(member.main) || prepared.covered.contains_key(&member.main)
+                        }) {
                             return None;
                         }
-                        let StockShadowQueueResult::Ready(
-                            batch,
-                            bin,
-                            _,
-                            BinnedRenderPhaseType::UnbatchableMesh,
-                        ) = queue.classify(member.main, specialized, layers)
-                        else {
-                            return None;
-                        };
-                        if !phase.has_prepared_direct_unbatchable_pair(
-                            batch.clone(),
-                            bin.clone(),
-                            member.main,
-                            member.render,
-                        ) {
-                            return None;
+                        if let Some(exact) = exact {
+                            let covered = group
+                                .sources
+                                .iter()
+                                .filter(|member| exact.get(&member.main) == Some(&member.render))
+                                .count();
+                            if covered == group.sources.len() {
+                                continue;
+                            }
+                            if covered != 0 {
+                                return None;
+                            }
                         }
-                        // The resolved static model buffer owns its actual instance
-                        // range. This inspection does not use the sparse-bin ordinal.
-                        let item = Shadow {
-                            batch_set_key: batch,
-                            bin_key: bin,
-                            representative_entity: (member.render, member.main),
-                            batch_range: 0..1,
-                            extra_index: PhaseItemExtraIndex::None,
-                        };
-                        Original::resolve(world, &prepared.stamp, &stock, item, member.source)
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                let stock_indices = originals
-                    .iter()
-                    .try_fold(0u64, |total, draw| total.checked_add(draw.index_references))?;
-                let draws = group
-                    .models
-                    .iter()
-                    .map(|model| {
-                        PreparedDraw::new(world, &stock, &prepared.replay, model, &originals)
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                let proxy_indices = draws.iter().try_fold(0u64, |total, draw| {
-                    total.checked_add(
-                        (draw.indices.len() as u64).checked_mul(draw.instances.len() as u64)?,
-                    )
-                })?;
-                (proxy_indices < stock_indices).then_some((stock_indices, proxy_indices, draws))
-            })();
-            let Some((stock_indices, proxy_indices, draws)) = candidate else {
-                offer.receipt.refuse(prepared.stamp.frame);
+                        let originals = group
+                            .sources
+                            .iter()
+                            .map(|member| {
+                                let poses = member.poses.as_ref()?;
+                                if !visible.entity_pair_is_visible(member.render, member.main)
+                                    || stock.source(member.main, poses)? != member.source
+                                {
+                                    return None;
+                                }
+                                let StockShadowQueueResult::Ready(
+                                    batch,
+                                    bin,
+                                    _,
+                                    BinnedRenderPhaseType::UnbatchableMesh,
+                                ) = queue.classify(member.main, specialized, layers)
+                                else {
+                                    return None;
+                                };
+                                if !phase.has_prepared_direct_unbatchable_pair(
+                                    batch.clone(),
+                                    bin.clone(),
+                                    member.main,
+                                    member.render,
+                                ) {
+                                    return None;
+                                }
+                                // The static group's own prepared rows supply the physical range.
+                                let item = Shadow {
+                                    batch_set_key: batch,
+                                    bin_key: bin,
+                                    representative_entity: (member.render, member.main),
+                                    batch_range: 0..1,
+                                    extra_index: PhaseItemExtraIndex::None,
+                                };
+                                Original::resolve(
+                                    world,
+                                    &prepared.stamp,
+                                    &stock,
+                                    item,
+                                    member.source,
+                                )
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        for original in &originals {
+                            draw.stock_indices =
+                                draw.stock_indices.checked_add(original.index_references)?;
+                        }
+                        for model in &group.models {
+                            let proxy = PreparedDraw::new(
+                                world,
+                                &stock,
+                                &prepared.replay,
+                                model,
+                                &originals,
+                            )?;
+                            draw.proxy_indices = draw.proxy_indices.checked_add(
+                                (proxy.indices.len() as u64)
+                                    .checked_mul(proxy.instances.len() as u64)?,
+                            )?;
+                            draw.draws.push(proxy);
+                        }
+                        draw.covered.extend(
+                            group
+                                .sources
+                                .iter()
+                                .map(|member| (member.main, member.render)),
+                        );
+                        draw.masked_groups += usize::from(matches!(
+                            group.models[0].alpha,
+                            ForestDirectionalAlpha::Mask { .. }
+                        ));
+                    }
+                    (draw.draws.len() < draw.covered.len()
+                        && draw.proxy_indices < draw.stock_indices)
+                        .then_some(draw)
+                })();
+                if choice.is_none() {
+                    selection.receipt.refuse(prepared.stamp.frame);
+                }
+                choice.map(|choice| (choice, selection.receipt.clone()))
+            };
+            let Some((choice, receipt)) =
+                qualify(&offer.primary).or_else(|| offer.standby.as_ref().and_then(qualify))
+            else {
                 continue;
             };
-            prepared.stock_indices = prepared.stock_indices.checked_add(stock_indices)?;
-            prepared.proxy_indices = prepared.proxy_indices.checked_add(proxy_indices)?;
-            prepared.draws.extend(draws);
-            prepared
-                .covered
-                .extend(group.sources.iter().map(|m| (m.main, m.render)));
-            prepared.receipts.push(&offer.receipt);
-            prepared.masked_groups += usize::from(matches!(
-                group.models[0].alpha,
-                ForestDirectionalAlpha::Mask { .. },
-            ));
+            prepared.stock_indices = prepared.stock_indices.checked_add(choice.stock_indices)?;
+            prepared.proxy_indices = prepared.proxy_indices.checked_add(choice.proxy_indices)?;
+            prepared.draws.extend(choice.draws);
+            prepared.covered.extend(choice.covered);
+            prepared.receipts.push(receipt);
+            prepared.masked_groups += choice.masked_groups;
         }
         prepared.prepare_us = started.elapsed().as_micros() as u64;
         tracing::debug!(frame = prepared.stamp.frame, ?prepared.stamp.retained,
@@ -294,12 +352,21 @@ impl ForestDirectionalCuts {
     }
 }
 
+#[derive(Default)]
+struct PreparedSelection<'w> {
+    covered: MainEntityHashMap<Entity>,
+    draws: Vec<PreparedDraw<'w>>,
+    stock_indices: u64,
+    proxy_indices: u64,
+    masked_groups: usize,
+}
+
 pub(in crate::render) struct PreparedForestDirectional<'w> {
     replay: RigidShadowReplay<'w>,
     stamp: ShadowOverlayView,
     covered: MainEntityHashMap<Entity>,
     draws: Vec<PreparedDraw<'w>>,
-    receipts: Vec<&'w ForestDirectionalReceipt>,
+    receipts: Vec<Arc<ForestDirectionalReceipt>>,
     stock_indices: u64,
     proxy_indices: u64,
     masked_groups: usize,
@@ -308,6 +375,16 @@ pub(in crate::render) struct PreparedForestDirectional<'w> {
 }
 
 impl PreparedForestDirectional<'_> {
+    pub(in crate::render) fn completion(&self) -> impl FnOnce() + Send + 'static {
+        let receipts = self.receipts.clone();
+        let frame = self.stamp.frame;
+        move || {
+            for receipt in receipts {
+                receipt.record(frame);
+            }
+        }
+    }
+
     pub(in crate::render) fn draw_delta(&self) -> usize {
         self.covered.len() - self.draws.len()
     }
@@ -331,9 +408,6 @@ impl PreparedForestDirectional<'_> {
         }
         if result.is_ok() {
             debug_assert_eq!(omitted, self.covered.len());
-            for receipt in &self.receipts {
-                receipt.record(self.stamp.frame);
-            }
         }
         tracing::debug!(
             frame = self.stamp.frame, ?self.stamp.retained, shadow_view = ?self.stamp.view,
