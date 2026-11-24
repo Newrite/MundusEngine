@@ -22,9 +22,11 @@ use wgpu::{BufferUsages, COPY_BUFFER_ALIGNMENT, DownlevelFlags};
 use bevy_mesh::morph::MorphAttributes;
 
 use crate::{
-    GpuResourceAppExt, Render, RenderApp, RenderSystems,
+    GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
     mesh::{Mesh, MeshMetadata, MeshVertexBufferLayouts, RenderMesh},
-    render_asset::{ExtractedAssets, PrepareNextFrameAssets, prepare_assets},
+    render_asset::{
+        ExtractedAssets, PrepareNextFrameAssets, collect_render_assets_to_reextract, prepare_assets,
+    },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     slab_allocator::{
         Slab, SlabAllocationBufferSlice, SlabAllocator, SlabAllocatorSettings, SlabGroupError,
@@ -439,6 +441,10 @@ impl Plugin for MeshAllocatorPlugin {
                 allocate_and_free_meshes
                     .in_set(RenderSystems::PrepareAssets)
                     .before(prepare_assets::<RenderMesh>),
+            )
+            .add_systems(
+                RenderStartup,
+                recover_managed_mesh_retry.before(collect_render_assets_to_reextract::<RenderMesh>),
             );
     }
 
@@ -451,6 +457,32 @@ impl Plugin for MeshAllocatorPlugin {
         // [`Plugin::build`].
         render_app.init_gpu_resource::<MeshAllocator>();
     }
+}
+
+fn recover_managed_mesh_retry(
+    managed: Option<ResMut<ManagedMeshUpload>>,
+    mut waiting: ResMut<PrepareNextFrameAssets<RenderMesh>>,
+) {
+    let Some(mut gate) = managed else {
+        return;
+    };
+    let Some(request) = gate.request else {
+        return;
+    };
+    if gate.status == Some(ManagedMeshUploadStatus::Allocated)
+        && waiting.recover_retry_before_prepare(request.id)
+    {
+        // The old allocator's slices are gone. The retained render-only
+        // source must pass allocation again before generic preparation.
+        gate.status = None;
+        gate.denied = None;
+    }
+}
+
+fn managed_buffer_fits(byte_len: u64, device_limit: u64) -> bool {
+    byte_len
+        .checked_next_multiple_of(COPY_BUFFER_ALIGNMENT)
+        .is_some_and(|buffer_bytes| buffer_bytes <= device_limit)
 }
 
 impl FromWorld for MeshAllocator {
@@ -547,7 +579,7 @@ pub fn allocate_and_free_meshes(
     if requests.is_empty()
         || requests
             .iter()
-            .any(|request| request.byte_len > limits.max_buffer_size)
+            .any(|request| !managed_buffer_fits(request.byte_len, limits.max_buffer_size))
     {
         warn!("Managed mesh {:?} has an invalid buffer size", request.id);
         gate.status = Some(ManagedMeshUploadStatus::Rejected);
@@ -1318,6 +1350,15 @@ mod tests {
         assert_eq!(extracted.extracted.len(), 1);
         assert!(extracted.added.contains(&id));
         assert_eq!(gate.status(id), Some(ManagedMeshUploadStatus::Allocated));
+    }
+
+    #[test]
+    fn managed_buffer_limit_applies_to_the_padded_descriptor() {
+        assert!(!managed_buffer_fits(6, 6));
+        assert!(!managed_buffer_fits(6, 7));
+        assert!(managed_buffer_fits(6, 8));
+        assert!(managed_buffer_fits(8, 8));
+        assert!(!managed_buffer_fits(u64::MAX, u64::MAX));
     }
 
     /// Whether the allocator currently holds an allocation of the given class

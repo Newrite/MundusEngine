@@ -276,15 +276,15 @@ pub(crate) struct RenderAssetsToReExtract<A: RenderAsset> {
 }
 
 /// Drains all asset IDs from [`RenderAssets<A>`] to mark for re-extraction.
-fn collect_render_assets_to_reextract<A: RenderAsset>(
+pub(crate) fn collect_render_assets_to_reextract<A: RenderAsset>(
     mut commands: Commands,
     mut render_assets: ResMut<RenderAssets<A>>,
     mut prepare_next_frame: ResMut<PrepareNextFrameAssets<A>>,
 ) {
     let ids: Vec<_> = render_assets.0.drain().map(|(id, _)| id).collect();
     prepare_next_frame.assets.clear();
-    // A withheld mesh has never allocated GPU data. Its owned source remains
-    // usable on the new device, even when the main-world copy was render-only.
+    // The mesh allocator withholds sources that still need allocation on
+    // this device. Those render-only payloads remain valid across recovery.
     if !ids.is_empty() {
         commands.insert_resource(RenderAssetsToReExtract::<A> { ids });
     }
@@ -399,6 +399,19 @@ impl<A: RenderAsset> PrepareNextFrameAssets<A> {
     ) {
         debug_assert!(self.deferred_before_prepare.is_none());
         self.deferred_before_prepare = Some((id, asset));
+    }
+
+    /// Recovers an already allocated source waiting on generic preparation.
+    /// Its allocation must be performed again on the replacement device.
+    pub(crate) fn recover_retry_before_prepare(&mut self, id: AssetId<A::SourceAsset>) -> bool {
+        if self.deferred_before_prepare.is_some() {
+            return false;
+        }
+        let Some(index) = self.assets.iter().position(|(queued_id, _)| *queued_id == id) else {
+            return false;
+        };
+        self.deferred_before_prepare = Some(self.assets.swap_remove(index));
+        true
     }
 
     /// Requires sorted IDs. A missing retry queue or any matching pending device
@@ -630,5 +643,52 @@ impl RenderAssetBytesPerFrameLimiter {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::RenderMesh;
+    use bevy_asset::uuid::Uuid;
+    use bevy_ecs::{schedule::Schedule, world::World};
+    use bevy_mesh::{Mesh, PrimitiveTopology};
+
+    #[test]
+    fn recovery_keeps_the_managed_render_only_retry_source() {
+        let id = |value| AssetId::Uuid {
+            uuid: Uuid::from_u128(value),
+        };
+        let managed = id(1);
+        let ordinary = id(2);
+        let mut source = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        source.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3]);
+        let mut world = World::new();
+        world.insert_resource(RenderAssets::<RenderMesh>::default());
+        world.insert_resource(PrepareNextFrameAssets::<RenderMesh> {
+            assets: vec![(ordinary, source.clone()), (managed, source)],
+            ..Default::default()
+        });
+        let mut startup = Schedule::new(RenderStartup);
+        startup.add_systems(
+            (
+                move |mut waiting: ResMut<PrepareNextFrameAssets<RenderMesh>>| {
+                    assert!(waiting.recover_retry_before_prepare(managed));
+                },
+                collect_render_assets_to_reextract::<RenderMesh>,
+            )
+                .chain(),
+        );
+        startup.run(&mut world);
+
+        let mut waiting = world.resource_mut::<PrepareNextFrameAssets<RenderMesh>>();
+        assert!(waiting.assets.is_empty());
+        let (id, source) = waiting.take_deferred_before_prepare().unwrap();
+        assert_eq!(id, managed);
+        assert_eq!(source.count_vertices(), 3);
+        assert_eq!(source.asset_usage, RenderAssetUsages::RENDER_WORLD);
     }
 }
