@@ -1623,6 +1623,12 @@ impl Stream {
         *draw = (entity, Some(mesh), material);
     }
 
+    pub(crate) fn terrain_revealed(&self, space: &str, root: Entity) -> bool {
+        self.resident.get(space).is_some_and(|room| {
+            room.root == root && room.terrain_display == TerrainDisplay::Visible
+        })
+    }
+
     pub(crate) fn reset_terrain_device(&mut self, space: &str, root: Entity) {
         if let Some(room) = self.resident.get_mut(space).filter(|r| r.root == root) {
             room.terrain_draws.clear();
@@ -1762,6 +1768,18 @@ impl Stream {
         if room.terrain.is_none() {
             return layers;
         }
+        // A returning portal room may have fallen back to a root while it was
+        // auxiliary. Its previous main-view promotion cannot certify this eye.
+        if room.terrain_display == TerrainDisplay::Visible
+            && terrain.was_auxiliary(space, room.root)
+        {
+            room.terrain_display = TerrainDisplay::Waiting;
+            room.preparation = Preparation::Unassigned;
+            let preview = layers.clone().with(terrain_preview_layer(room.layer));
+            for entity in room.terrain_draws.keys().copied().chain(room.sun) {
+                commands.entity(entity).insert(preview.clone());
+            }
+        }
         match room.terrain_display {
             TerrainDisplay::Waiting => {
                 if terrain.initial_cover_available(space, room.root) {
@@ -1769,6 +1787,10 @@ impl Stream {
                 } else {
                     RenderLayers::none()
                 }
+            }
+            TerrainDisplay::Prepared if !terrain.initial_near_visible(space, room.root) => {
+                room.terrain_display = TerrainDisplay::Waiting;
+                RenderLayers::layer(terrain_preview_layer(room.layer))
             }
             TerrainDisplay::Prepared => {
                 for entity in room.terrain_draws.keys().copied().chain(room.sun) {
@@ -2529,7 +2551,7 @@ pub fn gpu_readiness(
                     && room.terrain.is_some()
                     && room.terrain_display == TerrainDisplay::Waiting
                     && world.resource::<crate::terrain::TerrainStream>()
-                        .initial_cover_available(name, room.root)
+                        .initial_near_visible(name, room.root)
                     && !room.terrain_draws.is_empty()
                     && room.terrain_draws.values().copied()
                         .try_fold(true, |ok, draw| Ok::<_, String>(ok & render_ready(view, draw)?))?

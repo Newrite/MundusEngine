@@ -359,6 +359,9 @@ fn shared_budget_keeps_the_root_funded_while_refinement_waits_and_reuses_it_unde
                 .sum::<u64>()
     );
 
+    // An auxiliary view may fall back to its already prepared root. The
+    // main placement view keeps its nearby ground under the same pressure.
+    f.terrain.rooms.get_mut("yard").unwrap().main = false;
     texture.set_coverage_need(Some(initial_free));
     tick(&mut f);
     let overview = &f.terrain.overview;
@@ -645,7 +648,7 @@ fn admitted_overview_cut_can_publish_after_several_direct_center_changes() {
     for x in [8., 16., 24., 32., 40., 48.] {
         move_direct(&mut f, x);
         let cut = &f.terrain.overview.rooms["yard"].1;
-        assert_eq!(cut.driver, Some(([0, 0], true)));
+        assert_eq!(cut.driver, Some(([0, 0], Detail::Refined)));
         assert_eq!(cut.generation, generation);
         assert_eq!(cut.active, active);
         assert_eq!(cut.proposal.as_ref().unwrap().keys, keys);
@@ -685,7 +688,7 @@ fn admitted_overview_cut_can_publish_after_several_direct_center_changes() {
     }
     let cut = &f.terrain.overview.rooms["yard"].1;
     assert_eq!(cut.published_generation, Some(generation));
-    assert_eq!(cut.driver, Some(([3, 0], true)));
+    assert_eq!(cut.driver, Some(([3, 0], Detail::Refined)));
     assert!(cut.generation > generation);
     assert_eq!(
         cut.active
@@ -728,7 +731,7 @@ fn reversal_and_uncommanded_center_change_replace_the_retained_cut() {
             [3, 0]
         };
         let cut = &f.terrain.overview.rooms["yard"].1;
-        assert_eq!(cut.driver, Some((expected, true)));
+        assert_eq!(cut.driver, Some((expected, Detail::Refined)));
         assert!(cut.generation > generation);
         assert_eq!(cut.active.len(), 1);
     }
@@ -754,9 +757,10 @@ fn camera_reassignment_invalidates_a_complete_unpublished_target_before_new_admi
     assert_eq!(cut.active.len(), 1);
     let target = cut.proposal.as_ref().unwrap();
     assert_ne!(target.keys, old);
-    assert!(!target.admitted);
+    assert!(target.admitted);
     let wanted = target.keys.clone();
-    f.terrain.rooms.get_mut("yard").unwrap().ready = true;
+    // An unprepared main view may build its new minimal terrain cut, but
+    // may never publish the completed proposal for the abandoned camera.
     until(&mut f, true, |o| o.rooms["yard"].1.active == wanted);
 }
 
@@ -895,4 +899,77 @@ fn undrawn_overview_tiles_keep_their_image_until_a_matching_source_edit_or_press
             .iter()
             .any(|r| r.surface.samples == image)
     );
+}
+
+#[test]
+fn main_placement_reveal_observes_the_near_cut_without_waiting_for_far_refinement_or_meshes() {
+    use crate::memory::{self, BackingKind, Consumer, Memory};
+    let mut f = fixture_grid(20, 6);
+    let mut app = App::new();
+    let (other, _) = memory::install(&mut app, Default::default());
+    let capacity = other.free();
+    f.terrain = f.terrain.with_memory(
+        app.world()
+            .resource::<Memory>()
+            .account(Consumer::Terrain, BackingKind::Dedicated),
+    );
+    let root = f.terrain.rooms["yard"].root;
+    f.terrain.rooms.get_mut("yard").unwrap().ready = false;
+    // The aperture in this fixture is at the corner: this is its complete near core.
+    for coord in [[0, 1], [1, 0], [1, 1]] {
+        f.upload_at(coord, 0, true);
+        f.poll();
+    }
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() == 1);
+    assert!(f.terrain.initial_cover_available("yard", root));
+    assert!(!f.terrain.initial_near_visible("yard", root));
+    tick(&mut f);
+    assert!(
+        f.terrain.overview.rooms["yard"]
+            .1
+            .proposal
+            .as_ref()
+            .unwrap()
+            .admitted
+    );
+    assert!(!f.terrain.initial_near_visible("yard", root));
+    until(&mut f, true, |o| {
+        let cut = &o.rooms["yard"].1;
+        cut.driver == Some(([0, 0], Detail::Near)) && cut.proposal.is_none()
+    });
+    assert!(f.terrain.initial_near_visible("yard", root));
+    assert!(f.terrain.revealed_coverage("yard", Vec3::ZERO).ready);
+    assert!(!f.terrain.startup_coverage("yard", Vec3::ZERO).ready);
+    let minimum = f.terrain.overview.rooms["yard"].1.active.clone();
+    assert_eq!(
+        minimum,
+        super::super::cover::initial_cover(&f.terrain.rooms["yard"].source.layout, [0, 0])
+            .into_iter()
+            .collect()
+    );
+    assert!(minimum.len() < refined_keys(&f.terrain.rooms["yard"].source.layout, [0, 0]).len());
+    f.terrain.rooms.get_mut("yard").unwrap().ready = true;
+    tick(&mut f);
+    assert!(f.terrain.initial_near_visible("yard", root));
+    assert_eq!(f.terrain.overview.rooms["yard"].1.active, minimum);
+    let p = f.terrain.overview.rooms["yard"]
+        .1
+        .proposal
+        .as_ref()
+        .unwrap();
+    assert!(p.keys.len() > minimum.len());
+    assert!(f.terrain.revealed_coverage("yard", Vec3::ZERO).ready);
+    assert!(!f.terrain.startup_coverage("yard", Vec3::ZERO).ready);
+    until(&mut f, true, |o| {
+        let cut = &o.rooms["yard"].1;
+        cut.driver == Some(([0, 0], Detail::Refined)) && cut.proposal.is_none()
+    });
+    assert!(f.terrain.startup_coverage("yard", Vec3::ZERO).ready);
+    other.set_coverage_need(Some(capacity));
+    assert!(f.terrain.overview.samples.pressured());
+    tick(&mut f);
+    assert!(f.terrain.initial_near_visible("yard", root));
+    until(&mut f, true, |o| o.rooms["yard"].1.active == minimum);
+    assert!(f.terrain.revealed_coverage("yard", Vec3::ZERO).ready);
+    assert!(!f.terrain.startup_coverage("yard", Vec3::ZERO).ready);
 }

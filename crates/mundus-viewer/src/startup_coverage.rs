@@ -374,7 +374,7 @@ fn sample(
 ) {
     let space = &pilot.space;
     let evaluated = projected.evaluated_for(&stream, space);
-    let terrain = terrain.startup_coverage(space, Vec3::from_array(pilot.pose.translation));
+    let terrain = terrain.revealed_coverage(space, Vec3::from_array(pilot.pose.translation));
     let meshes = stream.startup_mesh_coverage(space, &meshes, &physical_meshes);
     let mut by_slot = BTreeMap::<_, Vec<MaterialSlot>>::new();
     for (room, slot, role, material) in stream.texture_bindings() {

@@ -1,4 +1,5 @@
 use mundus_world::{TerrainLayout, TerrainTile};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct CoverTile {
@@ -23,21 +24,86 @@ pub(super) fn select_cover(
     let selection = CoverSelection {
         layout,
         page_counts,
-        eye_page: std::array::from_fn(|axis| {
-            eye_page[axis].max(0.0).min(f64::from(page_counts[axis]))
-        }),
-        minimum_level: minimum_level.min(root.level),
+        splits: Splits::Distance {
+            eye: std::array::from_fn(|axis| {
+                eye_page[axis].max(0.0).min(f64::from(page_counts[axis]))
+            }),
+            minimum_level: minimum_level.min(root.level),
+        },
     };
     let mut cover = Vec::new();
     selection.visit(root, &mut cover);
     cover
 }
 
+/// Smallest balanced cut containing all pages of the guaranteed near core.
+pub(super) fn initial_cover(layout: &TerrainLayout, center: [u32; 2]) -> Vec<CoverTile> {
+    let Some(root) = layout.overview_root() else {
+        return Vec::new();
+    };
+    let counts = layout.page_counts();
+    let mut split = BTreeSet::new();
+    let span =
+        |i: usize| center[i].saturating_sub(1)..=center[i].saturating_add(1).min(counts[i] - 1);
+    for z in span(1) {
+        for x in span(0) {
+            for level in 1..=root.level {
+                split.insert(TerrainTile {
+                    level,
+                    coord: [x >> level, z >> level],
+                });
+            }
+        }
+    }
+    // Splitting a tile requires each edge neighbor to exist at its level
+    // or finer. Mark only the neighbor's parent. Working bottom-up propagates
+    // all necessary splits with work proportional to this cut, not the grid.
+    for level in 1..root.level {
+        let lo = TerrainTile {
+            level,
+            coord: [0; 2],
+        };
+        let hi = TerrainTile {
+            level,
+            coord: [u32::MAX; 2],
+        };
+        let parents: BTreeSet<_> = split
+            .range(lo..=hi)
+            .flat_map(|tile| {
+                let rect = layout
+                    .tile_page_rect(*tile)
+                    .expect("split tile intersects the terrain");
+                neighbors(rect, counts)
+                    .into_iter()
+                    .filter_map(move |(p, _)| {
+                        p.map(|p| TerrainTile {
+                            level: level + 1,
+                            coord: p.map(|x| x >> (level + 1)),
+                        })
+                    })
+            })
+            .collect();
+        split.extend(parents);
+    }
+    let selection = CoverSelection {
+        layout,
+        page_counts: counts,
+        splits: Splits::Marked(split),
+    };
+    let mut cover = Vec::new();
+    selection.visit(root, &mut cover);
+    cover
+}
+
+enum Splits {
+    Distance { eye: [f64; 2], minimum_level: u8 },
+    Marked(BTreeSet<TerrainTile>),
+}
+
 struct CoverSelection<'a> {
     layout: &'a TerrainLayout,
     page_counts: [u32; 2],
-    eye_page: [f64; 2],
-    minimum_level: u8,
+    splits: Splits,
 }
 
 impl CoverSelection<'_> {
@@ -45,7 +111,7 @@ impl CoverSelection<'_> {
         let Some(rect) = self.layout.tile_page_rect(tile) else {
             return;
         };
-        if !self.should_split(tile.level, rect) {
+        if !self.should_split(tile, rect) {
             cover.push(CoverTile {
                 tile,
                 stitch_mask: self.stitch_mask(tile.level, rect),
@@ -66,13 +132,16 @@ impl CoverSelection<'_> {
         }
     }
 
-    fn should_split(&self, level: u8, [min, max]: [[u32; 2]; 2]) -> bool {
-        if level <= self.minimum_level {
-            return false;
-        }
+    fn should_split(&self, tile: TerrainTile, [min, max]: [[u32; 2]; 2]) -> bool {
+        let level = tile.level;
+        let eye = match &self.splits {
+            Splits::Marked(split) => return split.contains(&tile),
+            Splits::Distance { eye, minimum_level } if level > *minimum_level => *eye,
+            Splits::Distance { .. } => return false,
+        };
         let gap = |axis: usize| {
-            (f64::from(min[axis]) - self.eye_page[axis])
-                .max(self.eye_page[axis] - f64::from(max[axis]))
+            (f64::from(min[axis]) - eye[axis])
+                .max(eye[axis] - f64::from(max[axis]))
                 .max(0.0)
         };
         gap(0).max(gap(1)) <= f64::from(1_u32 << level)
@@ -83,39 +152,38 @@ impl CoverSelection<'_> {
         if level == 0 {
             return 0;
         }
-        let [columns, rows] = self.page_counts;
-        let neighbors = [
-            (min_x.checked_sub(1).map(|x| [x, min_z]), TerrainTile::X_MIN),
-            (
-                (max_x < columns).then_some([max_x, min_z]),
-                TerrainTile::X_MAX,
-            ),
-            (min_z.checked_sub(1).map(|z| [min_x, z]), TerrainTile::Z_MIN),
-            ((max_z < rows).then_some([min_x, max_z]), TerrainTile::Z_MAX),
-        ];
-
-        // If a leaf bordered a tile two levels finer, the adjacent half-span
-        // ancestor of that finer tile must have split. Its transverse bounds
-        // lie within the leaf's span, even after clipping. The eye is within
-        // one half-span of that ancestor and hence two half-spans of the leaf,
-        // so the leaf would also have split. Thus a probe one level coarser
-        // finds a neighboring leaf exactly when that tile's split test is false.
+        // In a balanced cut the adjacent leaf can be at most one level coarser.
         let neighbor_level = level + 1;
         let mut mask = 0;
-        for (page, edge) in neighbors {
+        for (page, edge) in neighbors([[min_x, min_z], [max_x, max_z]], self.page_counts) {
             let Some(page) = page else { continue };
             let tile = TerrainTile {
                 level: neighbor_level,
                 coord: page.map(|coord| coord >> neighbor_level),
             };
             if let Some(rect) = self.layout.tile_page_rect(tile)
-                && !self.should_split(neighbor_level, rect)
+                && !self.should_split(tile, rect)
             {
                 mask |= edge;
             }
         }
         mask
     }
+}
+
+fn neighbors(
+    [[min_x, min_z], [max_x, max_z]]: [[u32; 2]; 2],
+    [columns, rows]: [u32; 2],
+) -> [(Option<[u32; 2]>, u8); 4] {
+    [
+        (min_x.checked_sub(1).map(|x| [x, min_z]), TerrainTile::X_MIN),
+        (
+            (max_x < columns).then_some([max_x, min_z]),
+            TerrainTile::X_MAX,
+        ),
+        (min_z.checked_sub(1).map(|z| [min_x, z]), TerrainTile::Z_MIN),
+        ((max_z < rows).then_some([min_x, max_z]), TerrainTile::Z_MAX),
+    ]
 }
 
 #[cfg(test)]
@@ -305,6 +373,40 @@ mod tests {
                     })
                     .sum();
                 assert_eq!(area, u64::from(columns) * u64::from(rows));
+            }
+        }
+    }
+
+    #[test]
+    fn initial_core_is_balanced_at_edges_and_covers_all_near_pages_at_full_detail() {
+        for (counts, center) in [
+            ([1, 1], [0, 0]),
+            ([20, 3], [19, 2]),
+            ([7, 22], [3, 9]),
+            ([160, 160], [67, 78]),
+        ] {
+            let layout = layout(counts);
+            let cover = initial_cover(&layout, center);
+            assert_bitmap_cover(&layout, &cover);
+            for z in center[1].saturating_sub(1)..=center[1].saturating_add(1).min(counts[1] - 1) {
+                for x in
+                    center[0].saturating_sub(1)..=center[0].saturating_add(1).min(counts[0] - 1)
+                {
+                    assert!(cover.contains(&CoverTile {
+                        tile: TerrainTile {
+                            level: 0,
+                            coord: [x, z]
+                        },
+                        stitch_mask: 0
+                    }));
+                }
+            }
+            if counts == [160, 160] {
+                assert_eq!(cover.len(), 117);
+                assert_eq!(
+                    select_cover(&layout, center.map(|v| f64::from(v) + 0.5), 0).len(),
+                    160
+                );
             }
         }
     }

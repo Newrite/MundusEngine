@@ -73,6 +73,13 @@ struct Job {
     stale: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Detail {
+    Root,
+    Near,
+    Refined,
+}
+
 #[derive(Default)]
 struct Cut {
     // A confirmed root can replace the entire refined cut under pressure.
@@ -83,7 +90,7 @@ struct Cut {
     // Only allocator-confirmed meshes enter this map. Common keys keep their handles.
     assets: BTreeMap<CoverTile, Allocation>,
     proposal: Option<Proposal>,
-    driver: Option<(Cell, bool)>,
+    driver: Option<(Cell, Detail)>,
     motion_eye: Option<Vec2>,
     motion_heading: Option<Vec2>,
     generation: u64,
@@ -103,11 +110,20 @@ struct Proposal {
 }
 
 impl Cut {
-    fn wants_refinement(&self, root: CoverTile, pressure: bool) -> bool {
-        !self.active.is_empty()
-            && !(pressure
-                && (self.dormant_root.is_some()
-                    || (self.active.len() == 1 && self.active.contains(&root))))
+    fn detail(&self, root: CoverTile, pressure: bool, main: bool, revealing: bool) -> Detail {
+        if self.active.is_empty() {
+            return Detail::Root;
+        }
+        if main && (revealing || pressure) {
+            return Detail::Near;
+        }
+        if pressure
+            && (self.dormant_root.is_some()
+                || self.active.len() == 1 && self.active.contains(&root))
+        {
+            return Detail::Root;
+        }
+        Detail::Refined
     }
 
     fn observe_motion(&mut self, room: &Room, frame: u64, read_only: bool) -> bool {
@@ -150,7 +166,7 @@ impl Cut {
 
     fn can_finish_near(&self, center: Cell, now: Instant, stall_timeout: Duration) -> bool {
         self.driver.is_some_and(|(anchor, refined)| {
-            refined && in_radius(center, anchor, MOTION_CENTER_RADIUS)
+            refined == Detail::Refined && in_radius(center, anchor, MOTION_CENTER_RADIUS)
         }) && self.proposal.as_ref().is_some_and(|p| {
             p.admitted
                 && (p.last_progress.is_some_and(|progress| {
@@ -341,8 +357,17 @@ pub(crate) enum StartupOverviewState {
     Published,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StartupDetail {
+    Near,
+    #[default]
+    Refined,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct StartupOverview {
+    pub target_detail: StartupDetail,
     pub overview_state: StartupOverviewState,
     pub generation: Option<u64>,
     pub target: Vec<[u32; 4]>,
@@ -459,8 +484,10 @@ impl Overview {
         space: &str,
         room: &Room,
         center: Cell,
+        required: StartupDetail,
     ) -> StartupOverview {
         let mut status = StartupOverview {
+            target_detail: required,
             overview_gpu_budget: self.ledger.budget.gpu_bytes,
             overview_read_budget: self.ledger.budget.read_bytes,
             ..default()
@@ -469,10 +496,13 @@ impl Overview {
             status.overview_state = StartupOverviewState::NotApplicable;
             return status;
         }
-        status.target = refined_keys(&room.source.layout, center)
-            .iter()
-            .map(tile_fields)
-            .collect();
+        status.target = match required {
+            StartupDetail::Near => super::cover::initial_cover(&room.source.layout, center),
+            StartupDetail::Refined => refined_keys(&room.source.layout, center),
+        }
+        .iter()
+        .map(tile_fields)
+        .collect();
         status.target.sort_unstable();
         if self.ledger.budget.gpu_bytes == 0 {
             status.overview_state = StartupOverviewState::Disabled;
@@ -502,6 +532,26 @@ impl Overview {
                 })
             })
             .count();
+        if required == StartupDetail::Near && self.initial_near_visible(space, room, center) {
+            if status.target != status.active {
+                let mut refined: Vec<_> = refined_keys(&room.source.layout, center)
+                    .iter()
+                    .map(tile_fields)
+                    .collect();
+                refined.sort_unstable();
+                if refined == status.active {
+                    status.target_detail = StartupDetail::Refined;
+                    status.target = refined;
+                }
+            }
+            if status.target == status.active && status.generation.is_some() {
+                // The independently verified initial cut can remain drawable
+                // while an optional far proposal builds. Settled captures still
+                // require their complete, fully refined target and no proposal.
+                status.overview_state = StartupOverviewState::Published;
+                return status;
+            }
+        }
         status.overview_state = if let Some(p) = &cut.proposal {
             if let Some((available, required)) = p.held_at.filter(|_| !p.admitted) {
                 status.held_available_bytes = Some(available);
@@ -525,6 +575,18 @@ impl Overview {
         self.rooms
             .get(space)
             .is_some_and(|(owner, cut)| *owner == root && !cut.active.is_empty())
+    }
+
+    pub(super) fn initial_near_visible(&self, space: &str, room: &Room, center: Cell) -> bool {
+        let cut = self
+            .rooms
+            .get(space)
+            .filter(|(root, _)| *root == room.root)
+            .map(|(_, cut)| cut);
+        room.source.window(center, 1).all(|coord| {
+            room.page(coord).is_some_and(|p| p.visible)
+                && cut.is_none_or(|cut| cut.near_owns(coord))
+        })
     }
 
     pub(super) fn initial_cover_available(&self, space: &str, room: &Room) -> bool {
@@ -734,16 +796,25 @@ impl Overview {
                     tile: room.source.layout.overview_root().expect("local layout"),
                     stitch_mask: 0,
                 };
+                let revealing =
+                    bootstrap && !room.ready && !stream.terrain_revealed(space, room.root);
                 let mut pressure = self.samples.pressured() && room.live.revision_committed();
                 let continuing = match self.rooms.get_mut(space) {
                     Some((_, cut)) => {
-                        if pressure && let Some(old) = cut.dormant.pop_oldest() {
+                        let wanted = center
+                            .map(|c| (c, cut.detail(root_key, pressure, room.main, revealing)));
+                        // Claim reusable members of a new floor before choosing
+                        // an undemanded tile to release under pressure.
+                        if pressure
+                            && cut.driver == wanted
+                            && let Some(old) = cut.dormant.pop_oldest()
+                        {
                             self.ledger.retire(old)?;
                             pressure = self.samples.pressured();
                         }
                         let continuing = cut.observe_motion(room, frame, editor.is_none());
-                        let refined = cut.wants_refinement(root_key, pressure);
-                        let driver = center.map(|c| (c, refined));
+                        let detail = cut.detail(root_key, pressure, room.main, revealing);
+                        let driver = center.map(|c| (c, detail));
                         if cut.proposal.is_none()
                             && !room.near_changed
                             && cut.driver == driver
@@ -765,16 +836,16 @@ impl Overview {
                     continuing.unwrap_or_else(|| cut.observe_motion(room, frame, editor.is_none()));
                 let mut next_after_publish = None;
                 if let Some(center) = center {
-                    let refined = cut.wants_refinement(root_key, pressure);
-                    let driver = (center, refined);
+                    let detail = cut.detail(root_key, pressure, room.main, revealing);
+                    let driver = (center, detail);
                     if cut.driver != Some(driver) {
-                        if refined
+                        if detail == Detail::Refined
                             && continuing
                             && cut.can_finish_near(center, now, self.stall_timeout)
                         {
                             next_after_publish = Some(center);
                         } else {
-                            self.retarget(space, room, &mut cut, center, refined, device_limit)?;
+                            self.retarget(space, room, &mut cut, center, detail, device_limit)?;
                         }
                     }
                 } else {
@@ -812,7 +883,10 @@ impl Overview {
                     cut.published_generation = None;
                     cut.driver = None;
                 }
-                let can_publish = room.ready || (bootstrap && cut.active.is_empty());
+                let bootstrap_cut = cut
+                    .driver
+                    .is_some_and(|(_, detail)| detail != Detail::Refined);
+                let can_publish = room.ready || (bootstrap && bootstrap_cut);
                 if can_publish {
                     self.advance(space, room, &mut cut, vfs, delay, editor)?;
                 }
@@ -846,7 +920,14 @@ impl Overview {
                     self.bind_draws(space, room, &mut cut, stream, commands)?;
                     self.ledger.cut_event("publish", space, room, &cut)?;
                     if let Some(center) = next_after_publish {
-                        self.retarget(space, room, &mut cut, center, true, device_limit)?;
+                        self.retarget(
+                            space,
+                            room,
+                            &mut cut,
+                            center,
+                            Detail::Refined,
+                            device_limit,
+                        )?;
                         self.advance(space, room, &mut cut, vfs, delay, editor)?;
                     }
                 } else if room.near_changed && (!cut.active.is_empty() || center.is_none()) {
@@ -866,21 +947,23 @@ impl Overview {
         room: &Room,
         cut: &mut Cut,
         center: Cell,
-        refined: bool,
+        detail: Detail,
         device_limit: u64,
     ) -> io::Result<()> {
-        if !refined && let Some(root) = cut.dormant_root.take() {
+        if detail == Detail::Root
+            && let Some(root) = cut.dormant_root.take()
+        {
             cut.assets.insert(root.ticket.key, root);
         }
-        cut.driver = Some((center, refined));
+        cut.driver = Some((center, detail));
         let layout = &room.source.layout;
-        let keys = if refined {
-            refined_keys(layout, center)
-        } else {
-            vec![CoverTile {
+        let keys = match detail {
+            Detail::Near => super::cover::initial_cover(layout, center),
+            Detail::Refined => refined_keys(layout, center),
+            Detail::Root => vec![CoverTile {
                 tile: layout.overview_root().expect("local layout"),
                 stitch_mask: 0,
-            }]
+            }],
         };
         self.propose(space, room, cut, keys, device_limit)
     }
@@ -1041,7 +1124,8 @@ impl Overview {
             match self.samples.reserve_cut(
                 p.sample_bytes,
                 p.waiting.iter().copied(),
-                cut.active.is_empty(),
+                cut.active.is_empty()
+                    || (room.main && cut.driver.is_some_and(|(_, detail)| detail == Detail::Near)),
             ) {
                 Ok(leases) => p.sample_leases = leases,
                 Err(available) => {

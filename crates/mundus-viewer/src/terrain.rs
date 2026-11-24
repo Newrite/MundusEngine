@@ -741,6 +741,12 @@ impl TerrainStream {
         ))
     }
 
+    pub(crate) fn was_auxiliary(&self, space: &str, root: Entity) -> bool {
+        self.rooms
+            .get(space)
+            .is_some_and(|room| room.root == root && !room.main)
+    }
+
     pub(crate) fn initial_cover_available(&self, space: &str, root: Entity) -> bool {
         self.rooms.get(space).is_some_and(|room| {
             room.root == root
@@ -749,7 +755,37 @@ impl TerrainStream {
         })
     }
 
-    pub(crate) fn startup_coverage(&self, space: &str, held_eye: Vec3) -> StartupTerrainCoverage {
+    /// Root coverage is sufficient for terrain-only preview. Once placements
+    /// appear the nearby terrain that supports them must own the actual draws.
+    pub(crate) fn initial_near_visible(&self, space: &str, root: Entity) -> bool {
+        if !self.initial_cover_available(space, root) {
+            return false;
+        }
+        let room = &self.rooms[space];
+        if !room.source.local() {
+            return true;
+        }
+        let Some(eye) = room.eye else {
+            return false;
+        };
+        self.overview
+            .initial_near_visible(space, room, room.source.center(eye))
+    }
+
+    pub(crate) fn revealed_coverage(&self, space: &str, eye: Vec3) -> StartupTerrainCoverage {
+        self.coverage_report(space, eye, overview::StartupDetail::Near)
+    }
+
+    pub(crate) fn startup_coverage(&self, space: &str, eye: Vec3) -> StartupTerrainCoverage {
+        self.coverage_report(space, eye, overview::StartupDetail::Refined)
+    }
+
+    fn coverage_report(
+        &self,
+        space: &str,
+        held_eye: Vec3,
+        required: overview::StartupDetail,
+    ) -> StartupTerrainCoverage {
         let Some(room) = self.rooms.get(space) else {
             return StartupTerrainCoverage::default();
         };
@@ -762,7 +798,9 @@ impl TerrainStream {
                 .iter()
                 .any(|&p| !room.source.local() || in_radius(p, center, 1));
         let main_room = room.main && room.eye.is_some_and(|p| room.source.center(p) == center);
-        let overview = self.overview.startup_coverage(space, room, center);
+        let overview = self
+            .overview
+            .startup_coverage(space, room, center, required);
         StartupTerrainCoverage {
             ready: main_room
                 && room.allowed

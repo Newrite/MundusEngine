@@ -155,7 +155,7 @@ impl Fixture {
         self.upload_at([x, 0], edit_epoch, ready);
     }
 
-    fn upload_at(&mut self, coord: [u32; 2], edit_epoch: u64, ready: bool) {
+    pub(super) fn upload_at(&mut self, coord: [u32; 2], edit_epoch: u64, ready: bool) {
         let room = &self.terrain.rooms["yard"];
         let cost = room.source.coarse_cost(coord);
         self.terrain.reserved += cost.gpu;
