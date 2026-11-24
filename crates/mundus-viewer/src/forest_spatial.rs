@@ -202,6 +202,16 @@ impl<'a> ForestSpatialTiers<'a> {
         self.scope
     }
 
+    pub(crate) fn proxy_admission(self, node: HlodNode, eye: [f32; 3]) -> Option<(bool, bool)> {
+        let bounds = self.plans.get(&node)?.bounds()?;
+        let distance = HlodDistance::to_bounds(eye, bounds).ok()?;
+        let band = self.index.bands.band(node.level());
+        Some((
+            band.wants_proxy(distance, false),
+            band.wants_proxy(distance, true),
+        ))
+    }
+
     /// The full authored plan cost over this node's complete footprint.
     pub(crate) fn authored_cost(self, node: HlodNode) -> Option<ForestTierDrawCost> {
         Some(self.index.footprints.get(&node)?.cost)

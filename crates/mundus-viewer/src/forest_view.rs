@@ -486,6 +486,10 @@ struct ForestView {
 }
 
 pub(crate) fn install(app: &mut App, steady_deferred: bool) {
+    if upper::draw_requested() {
+        upper::install_evidence(app);
+        return;
+    }
     if steady_deferred {
         if install_static_mesh_primary_steady(app) {
             app.add_systems(PostUpdate, issue_steady_intent.in_set(RequestStaticMeshPrimary));

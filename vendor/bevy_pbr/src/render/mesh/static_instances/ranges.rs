@@ -79,6 +79,18 @@ impl StaticMeshInstanceRange {
         }));
         Some(self)
     }
+
+    /// The only published frontier for this representative is its full range.
+    /// Use with a packet whose Children frontier has no representatives.
+    pub fn with_parent_only(mut self) -> Self {
+        let end = self.rows.end - self.rows.start;
+        self.partition = Some(Arc::new(Partition {
+            children: [0..end, end..end, end..end, end..end],
+            written: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+        }));
+        self
+    }
 }
 
 #[derive(Component, Default)]

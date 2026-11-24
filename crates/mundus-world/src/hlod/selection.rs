@@ -93,6 +93,15 @@ impl HlodDistanceBand {
     pub fn exit_meters(self) -> f64 {
         self.0.exit_meters
     }
+
+    /// Geometric admission of this proxy before checking its readiness.
+    pub fn wants_proxy(self, distance: HlodDistance, was_proxy: bool) -> bool {
+        if was_proxy {
+            distance.0 > self.0.exit_meters
+        } else {
+            distance.0 >= self.0.enter_meters
+        }
+    }
 }
 
 /// Authored distance bands for a single HLOD profile. The owner resolves the record
@@ -168,18 +177,15 @@ impl HlodDistanceBands {
         mut readiness: impl FnMut(HlodCoverageCheck) -> HlodCoverageReadiness,
     ) -> HlodSelection {
         let level = node.level();
-        let band = self.band(level).0;
+        let band = self.band(level);
         let finer = match level {
             HlodLevel::Cell128 => HlodCoverage::Source,
             _ => HlodCoverage::Children,
         };
         let meters = distance.0;
         let proxy_active = previous == HlodCoverage::Proxy;
-        let wants_proxy = if proxy_active {
-            meters > band.exit_meters
-        } else {
-            meters >= band.enter_meters
-        };
+        let wants_proxy = band.wants_proxy(distance, proxy_active);
+        let band = band.0;
 
         if wants_proxy && let Some(proxy) = current_proxy(node, &mut readiness) {
             return HlodSelection {

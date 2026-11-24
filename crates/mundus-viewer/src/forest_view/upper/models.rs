@@ -1,7 +1,10 @@
 //! Coalesced stock model buffers for fully visible authenticated upper tiers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use bevy::{
     camera::{
@@ -41,31 +44,36 @@ use crate::{
 use super::{Draw, ForestSpatialPrefetch, ForestTierScope, Layout, Material, UpperLayouts};
 
 #[derive(Resource, Default)]
-struct UpperModels {
+pub(super) struct UpperModels {
     scope: Option<(Entity, ForestTierScope)>,
-    nodes: BTreeMap<HlodNode, NodeModels>,
+    pub(super) nodes: BTreeMap<HlodNode, NodeModels>,
 }
 
-struct NodeModels {
-    bindings: BTreeMap<NodeTierBinding, Arc<Model>>,
+pub(super) struct NodeModels {
+    pub(super) bindings: BTreeMap<NodeTierBinding, Arc<Model>>,
     expected_bindings: usize,
+    pub(super) ready: Arc<AtomicBool>,
 }
 
-struct Model {
+pub(super) struct Model {
     storage: Entity,
-    representative: Entity,
+    pub(super) representative: Entity,
     mesh: Handle<Mesh>,
     key: ForestMeshKey,
     material: Handle<StandardMaterial>,
     recipe: Material,
-    rows: u32,
-    indices_per_instance: u32,
+    pub(super) rows: u32,
+    pub(super) indices_per_instance: u32,
     pose_bytes: u64,
     gpu_bytes: u64,
     _reservation: Arc<()>,
 }
 
 impl Model {
+    pub(super) fn deferred_phase(&self) -> usize {
+        if self.recipe.alpha.is_opaque() { 2 } else { 3 }
+    }
+
     fn confirmed_image(
         &self,
         geometry: &MeshStream,
@@ -125,13 +133,14 @@ pub(super) fn install(app: &mut App) {
         );
 }
 
-fn stage(
+pub(super) fn stage(
     layouts: Res<UpperLayouts>,
     mut models: ResMut<UpperModels>,
     mut geometry: ResMut<MeshStream>,
     mut stream: ResMut<Stream>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     textures: Res<TextureStream>,
+    cut: Option<Res<super::transaction::UpperCut>>,
     device: Res<RenderDevice>,
     mut commands: Commands,
 ) {
@@ -151,7 +160,9 @@ fn stage(
             let projected = projected.as_ref()?;
             let visible = projected.visibility?;
             (visible.all_inside
-                && projected.prefetch == Some(ForestSpatialPrefetch::Proxy(layout.node)))
+                && (projected.prefetch == Some(ForestSpatialPrefetch::Proxy(layout.node))
+                    || (projected.stay && models.nodes.contains_key(&layout.node))
+                    || cut.as_ref().is_some_and(|cut| cut.retains(layout.node))))
             .then_some(layout)
         })
     });
@@ -166,6 +177,7 @@ fn stage(
                     return true;
                 }
                 despawn(model, &mut commands);
+                staged.ready.store(false, Ordering::Release);
                 false
             });
             true
@@ -192,6 +204,7 @@ fn stage(
         let staged = models.nodes.entry(node).or_insert_with(|| NodeModels {
             bindings: BTreeMap::new(),
             expected_bindings: layout.draws.len(),
+            ready: Arc::new(AtomicBool::new(false)),
         });
         for (identity, draw) in &layout.draws {
             if staged.bindings.contains_key(identity) {
@@ -295,6 +308,11 @@ fn stage_binding(
         commands.entity(storage).despawn();
         return None;
     };
+    let range = if super::draw_requested() {
+        range.with_parent_only()
+    } else {
+        range
+    };
     commands.entity(storage).insert((
         ChildOf(room),
         Transform::IDENTITY,
@@ -347,7 +365,7 @@ fn retire(node: NodeModels, commands: &mut Commands) {
 }
 
 #[derive(Resource, Default)]
-struct ExtractedModels {
+pub(super) struct ExtractedModels {
     scope: Option<(Entity, ForestTierScope)>,
     app_frame: u32,
     nodes: BTreeMap<HlodNode, ExtractedNode>,
@@ -358,11 +376,27 @@ struct ExtractedNode {
     bindings: BTreeMap<NodeTierBinding, ExtractedBinding>,
     expected_bindings: usize,
     previous: Option<ModelProof>,
+    ready: Option<Arc<AtomicBool>>,
 }
 
 struct ExtractedBinding {
     model: Arc<Model>,
     image: Option<ModelImage>,
+}
+
+impl ExtractedModels {
+    pub(super) fn ready_for(&self, eye: Entity, node: HlodNode, expected: &[Arc<Model>]) -> bool {
+        self.scope.is_some_and(|(current, _)| current == eye)
+            && self.nodes.get(&node).is_some_and(|models| {
+                models.previous.is_some()
+                    && models.bindings.len() == expected.len()
+                    && models
+                        .bindings
+                        .values()
+                        .zip(expected)
+                        .all(|(actual, expected)| Arc::ptr_eq(&actual.model, expected))
+            })
+    }
 }
 
 fn extract(
@@ -417,6 +451,7 @@ fn extract(
     for (&node, current) in &models.nodes {
         let extracted = frame.nodes.entry(node).or_default();
         extracted.expected_bindings = current.expected_bindings;
+        extracted.ready = Some(current.ready.clone());
         for (identity, model) in &current.bindings {
             let image = model.confirmed_image(&geometry, &textures, &materials);
             if let Some(binding) = extracted.bindings.get_mut(identity) {
@@ -444,7 +479,7 @@ struct ModelProof {
     mask_indices_if_drawn: u64,
 }
 
-fn observe_models(
+pub(super) fn observe_models(
     mut frame: ResMut<ExtractedModels>,
     models: Res<StaticMeshInstanceBuffers>,
     meshes: Res<RenderAssets<RenderMesh>>,
@@ -457,6 +492,9 @@ fn observe_models(
     let app_frame = frame.app_frame;
     for (node, current) in &mut frame.nodes {
         let proof = model_proof(current, &models, &meshes, &allocator, &images);
+        if let Some(ready) = &current.ready {
+            ready.store(proof.is_some(), Ordering::Release);
+        }
         if proof != current.previous {
             info!(
                 ?eye,
@@ -464,7 +502,7 @@ fn observe_models(
                 ?node,
                 app_frame,
                 prepared_bindings = proof.as_ref().map_or(0, |ready| ready.buffers.len()),
-                issued_commands = 0,
+                model_preparation_only = true,
                 ?proof,
                 "forest upper coalesced model binding"
             );

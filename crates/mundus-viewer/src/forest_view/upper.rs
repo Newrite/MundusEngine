@@ -1,6 +1,8 @@
 //! Prepared upper-tier bindings over the authenticated 256 m slab roster.
 
 mod models;
+mod source;
+mod transaction;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -308,6 +310,8 @@ struct Visibility {
 struct Projection {
     visibility: Option<Visibility>,
     prefetch: Option<ForestSpatialPrefetch>,
+    enter: bool,
+    stay: bool,
 }
 
 struct Prepared {
@@ -321,8 +325,13 @@ struct Prepared {
 #[derive(Resource, Default)]
 struct UpperLayouts(Option<Prepared>);
 
+pub(super) fn draw_requested() -> bool {
+    std::env::var("MUNDUS_FOREST_UPPER_DRAW").as_deref() == Ok("1")
+}
+
 pub(super) fn install_evidence(app: &mut App) {
-    let prepare_models = std::env::var("MUNDUS_FOREST_UPPER_MODELS").as_deref() == Ok("1");
+    let draw = draw_requested();
+    let prepare_models = draw || std::env::var("MUNDUS_FOREST_UPPER_MODELS").as_deref() == Ok("1");
     if !prepare_models && std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() != Ok("1") {
         return;
     }
@@ -330,6 +339,9 @@ pub(super) fn install_evidence(app: &mut App) {
         .add_systems(PostUpdate, observe.after(VisibilitySystems::UpdateFrusta));
     if prepare_models {
         models::install(app);
+    }
+    if draw {
+        transaction::install(app);
     }
 }
 
@@ -391,7 +403,10 @@ fn observe(
             prepared.layouts.insert(node, layout.map(|layout| (layout, None)));
         }
         for (layout, previous) in prepared.layouts.values_mut().filter_map(Option::as_mut) {
+            let (enter, stay) = spatial.proxy_admission(layout.node, transform.translation().to_array()).unwrap_or_default();
             let projected = Projection {
+                enter,
+                stay,
                 visibility: layout.visibility(spatial, frustum, &geometry),
                 prefetch: spatial.select::<()>(
                     layout.node, transform.translation().to_array(), HlodCoverage::Source,
