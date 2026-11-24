@@ -24,6 +24,10 @@ Mesh reads and decodes can continue while prior uploads await render acknowledgm
 
 Private placement packs keep independently addressable canonical and effective keys. For identical cold payloads both entries reference one physical packed range. An override can replace the effective entry in a later transaction without rewriting the canonical payload.
 
+## Specialized ownership
+
+The shared broker covers the live shadow producer's caster buffers and alpha mip tails. The opt-in producer's small D32 atlas remains locally bounded. Withdrawal of the producer releases the atlas with its confirmed backing. Terrain retains specialized topology, and far grass keeps fixed draw support separate from its reclaimable source and view data. The authored editor retains its CPU scene for edits and uses its existing disk forest product builder. Its active draw pages share the residency broker with the other ordinary scene consumers.
+
 ## Verification
 
 Use [the current journal](STATE.md) for native receipts, software revisions and open acceptance items. Keep logical charge, sampled device memory, host commitment and cache reuse events separate. A reuse event is an observed handoff. Several returns may refer to the same underlying asset.
