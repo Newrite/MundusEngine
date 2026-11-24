@@ -19,6 +19,13 @@ use super::forest_source::{
     CurrentForestSource, ForestPageResidual, ForestSourceCoverage, ForestSourcePartition,
 };
 
+// The normal owner installs this path once the Update recovery systems consume its receipts.
+#[allow(
+    dead_code,
+    reason = "the normal cut producer and recovery gates activate together"
+)]
+pub(crate) mod scoped;
+
 #[repr(usize)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ForestProjectionPass {
@@ -61,6 +68,7 @@ struct TextureStandby {
     physical: TextureId,
     mip: u32,
     pixels: u32,
+    reserved_bytes: u64,
 }
 
 #[derive(PartialEq)]
@@ -76,6 +84,7 @@ struct ForestSourceStandby {
     textures: BTreeMap<usize, TextureStandby>,
     materials: BTreeMap<AssetId<StandardMaterial>, MaterialStandby>,
     retained_bytes: u64,
+    source_draws: usize,
 }
 
 #[derive(Clone)]
@@ -101,6 +110,11 @@ pub(crate) struct ForestProjectionCache {
     // Both views select from the one current authored root. They share its
     // source owners and reserve, while keeping distinct completion receipts.
     attempted: Option<StandbyAttempt>,
+    #[allow(
+        dead_code,
+        reason = "normal cut publication is gated until Update recovery is connected"
+    )]
+    pub(crate) scoped: scoped::ScopedForestProjectionCache,
 }
 
 #[derive(Default)]
@@ -208,28 +222,7 @@ impl ForestProjectionCache {
         }
         let source = partition.current(stream, cut.packet, cut.room, cut.space)?;
         let bindings = source.binding_revisions(stream, cut.source_eye)?;
-        let assets = cut
-            .packet
-            .buckets()
-            .iter()
-            .map(|bucket| {
-                let mesh = *slots.meshes.get(&bucket.mesh.id)?;
-                let texture = if let Some((texture, _)) = &bucket.texture {
-                    let slot = *slots.textures.get(&texture.id)?;
-                    Some((
-                        textures.confirmed_tail(slot),
-                        textures.shadow_tail_bytes_tainted(slot),
-                    ))
-                } else {
-                    None
-                };
-                Some(AssetStamp {
-                    mesh: geometry.spatial_lods(mesh).handles(),
-                    mesh_tainted: geometry.shadow_mesh_bytes_tainted(mesh),
-                    texture,
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let assets = asset_stamps(cut.packet, geometry, textures, slots)?;
         let matches = |attempt: &StandbyAttempt| {
             Arc::ptr_eq(&attempt.partition, partition)
                 && attempt.eye == cut.source_eye
@@ -241,7 +234,7 @@ impl ForestProjectionCache {
         };
         if !self.attempted.as_ref().is_some_and(matches) {
             let reusable = ForestSourceStandby::prepare(
-                cut, source, stream, geometry, textures, materials, slots, grant,
+                cut.packet, source, stream, geometry, textures, materials, slots, grant,
             )
             .map(Arc::new);
             if super::demand::trace_forest_visits() {
@@ -320,6 +313,35 @@ impl ForestProjectionCache {
     }
 }
 
+fn asset_stamps(
+    packet: &NodePacket,
+    geometry: &MeshStream,
+    textures: &TextureStream,
+    slots: &ModelSlots,
+) -> Option<Vec<AssetStamp>> {
+    packet
+        .buckets()
+        .iter()
+        .map(|bucket| {
+            let mesh = *slots.meshes.get(&bucket.mesh.id)?;
+            let texture = if let Some((texture, _)) = &bucket.texture {
+                let slot = *slots.textures.get(&texture.id)?;
+                Some((
+                    textures.confirmed_tail(slot),
+                    textures.shadow_tail_bytes_tainted(slot),
+                ))
+            } else {
+                None
+            };
+            Some(AssetStamp {
+                mesh: geometry.spatial_lods(mesh).handles(),
+                mesh_tainted: geometry.shadow_mesh_bytes_tainted(mesh),
+                texture,
+            })
+        })
+        .collect()
+}
+
 /// Visits of the actual selected iterators and retained authored texture slots.
 /// The caller owns reporting and keeps secondary consumers in their own fields.
 #[derive(Clone, Copy, Debug, Default)]
@@ -348,7 +370,7 @@ impl ForestSourceStandby {
     /// its confirmed authored mesh and exact current material tail.
     /// Independent renderer readiness still decides when to select the packet.
     fn prepare(
-        cut: &ForestViewCut<'_>,
+        packet: &NodePacket,
         source: CurrentForestSource<'_>,
         stream: &Stream,
         geometry: &MeshStream,
@@ -362,12 +384,14 @@ impl ForestSourceStandby {
             textures: BTreeMap::new(),
             materials: BTreeMap::new(),
             retained_bytes: 0,
+            source_draws: 0,
         };
         for (index, draw) in source.replaced_draws(stream)?.enumerate() {
             if index >= grant.max_source_draws {
                 return None;
             }
-            let bucket = cut.packet.buckets().get(draw.bucket)?;
+            out.source_draws += 1;
+            let bucket = packet.buckets().get(draw.bucket)?;
             let mesh_slot = *slots.meshes.get(&bucket.mesh.id)?;
             let confirmed = draw.mesh.and_then(|mesh| {
                 geometry.confirmed_forest_source_mesh(&stream.vfs, mesh_slot, mesh)
@@ -419,16 +443,15 @@ impl ForestSourceStandby {
                 if let std::collections::btree_map::Entry::Vacant(entry) = out.textures.entry(slot)
                 {
                     let tail = TextureLayout::new(texture.width, texture.height)?.tail(mip)?;
-                    out.retained_bytes = charge(
-                        out.retained_bytes,
-                        tail.range.end - tail.range.start,
-                        grant.max_retained_bytes,
-                    )?;
+                    let reserved_bytes = tail.range.end - tail.range.start;
+                    out.retained_bytes =
+                        charge(out.retained_bytes, reserved_bytes, grant.max_retained_bytes)?;
                     entry.insert(TextureStandby {
                         handle: handle.clone(),
                         physical,
                         mip,
                         pixels: (texture.width.max(texture.height) >> mip).max(1),
+                        reserved_bytes,
                     });
                 }
                 Some(slot)
@@ -503,6 +526,7 @@ impl ForestResidualProjection {
                 textures: BTreeMap::new(),
                 materials: BTreeMap::new(),
                 retained_bytes: 0,
+                source_draws: 0,
             }),
             placement_revision: stream.placement_revision,
             completion: ForestProjectionCompletion::Test,
