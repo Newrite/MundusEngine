@@ -127,7 +127,7 @@ impl Directional {
             let mut visited = 0;
             let mut offered = 0;
             for (footprint, basis) in roots.clone() {
-                let scope = footprint.scope();
+                let scope = footprint.scope_for(view.pass.eye);
                 if !same_tiers(scope, input.tiers) {
                     continue;
                 }

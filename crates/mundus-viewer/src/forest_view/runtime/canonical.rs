@@ -10,8 +10,6 @@ use mundus_world::hlod::{HlodLevel, HlodNode, node_packet::tier::NodeTierSlabRec
 
 use crate::forest_tier_startup::CurrentForestTiers;
 
-use super::{ForestFrontierScope, same_tiers};
-
 pub(super) struct CanonicalSlab {
     pub(super) identity: [u8; 32],
     pub(super) rows: NonZeroU32,
@@ -26,15 +24,12 @@ pub(super) struct CanonicalSlabs {
 }
 
 impl CanonicalSlabs {
-    pub(super) fn current(
-        scope: ForestFrontierScope,
-        tiers: &CurrentForestTiers<'_>,
-    ) -> Option<Self> {
-        if scope.root.level() != HlodLevel::Cell1024 || !same_tiers(scope, tiers) {
+    pub(super) fn current(root: HlodNode, tiers: &CurrentForestTiers<'_>) -> Option<Self> {
+        if root.level() != HlodLevel::Cell1024 {
             return None;
         }
         let mut slabs = Vec::new();
-        for branch in scope.root.children()? {
+        for branch in root.children()? {
             for node in branch.children()? {
                 let Some(slab) = tiers.slabs.get(&node) else {
                     continue;
@@ -52,12 +47,16 @@ impl CanonicalSlabs {
                     continue;
                 };
                 slabs.push(CanonicalSlab {
-                    identity: identity(scope, &receipt),
+                    identity: identity(root, tiers, &receipt),
                     rows,
                     receipt,
                 });
             }
         }
+        Self::new(slabs)
+    }
+
+    fn new(mut slabs: Vec<CanonicalSlab>) -> Option<Self> {
         slabs.sort_unstable_by_key(|slab| slab.identity);
         if slabs
             .windows(2)
@@ -78,6 +77,25 @@ impl CanonicalSlabs {
             slabs: slabs.into_boxed_slice(),
             basis,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_basis() -> Self {
+        use mundus_world::hlod::node_packet::tier::NodeTierPayload;
+        Self::new(vec![CanonicalSlab {
+            identity: [1; 32],
+            rows: NonZeroU32::MIN,
+            receipt: NodeTierSlabReceipt {
+                cell: [0, 0],
+                rows: 1,
+                membership: [2; 32],
+                layout: NodeTierPayload {
+                    len: 16,
+                    digest: [3; 32],
+                },
+            },
+        }])
+        .unwrap()
     }
 
     pub(super) fn same_basis(&self, other: &Self) -> bool {
@@ -112,13 +130,17 @@ impl CanonicalSlabs {
     }
 }
 
-fn identity(scope: ForestFrontierScope, slab: &NodeTierSlabReceipt) -> [u8; 32] {
+fn identity(
+    root: HlodNode,
+    tiers: &CurrentForestTiers<'_>,
+    slab: &NodeTierSlabReceipt,
+) -> [u8; 32] {
     let mut identity = blake3::Hasher::new_derive_key("mundus forest canonical slab v1");
-    identity.update(&scope.tier.room.to_bits().to_le_bytes());
-    identity.update(&scope.tier.authority);
-    identity.update(&scope.tier.request.source_generation.to_le_bytes());
-    identity.update(&scope.tier.request.sequence.to_le_bytes());
-    for axis in scope.root.xz().into_iter().chain(slab.cell) {
+    identity.update(&tiers.room.to_bits().to_le_bytes());
+    identity.update(&tiers.authority);
+    identity.update(&tiers.request.source_generation.to_le_bytes());
+    identity.update(&tiers.request.sequence.to_le_bytes());
+    for axis in root.xz().into_iter().chain(slab.cell) {
         identity.update(&axis.to_le_bytes());
     }
     identity.update(&slab.rows.to_le_bytes());

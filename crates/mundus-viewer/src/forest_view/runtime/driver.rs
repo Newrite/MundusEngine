@@ -112,7 +112,7 @@ struct MainInputs<'w, 's> {
 pub(super) struct Driver {
     scope: Option<ForestTierScope>,
     eyes: [EyeRoots; 2],
-    canonical: BTreeMap<HlodNode, CanonicalRoot>,
+    canonical: BTreeMap<HlodNode, Arc<CanonicalRoot>>,
     models: Models,
     directional_policy: Option<DirectionalForestHlod>,
     directional: directional::Directional,
@@ -129,6 +129,16 @@ impl Driver {
 
     pub(super) fn directional(&self) -> &directional::Directional {
         &self.directional
+    }
+
+    fn directional_roots<'a>(
+        canonical: &'a BTreeMap<HlodNode, Arc<CanonicalRoot>>,
+        roots: &'a BTreeSet<HlodNode>,
+    ) -> impl Iterator<Item = (&'a ForestFrontierFootprints, &'a Arc<CanonicalSlabs>)> + Clone {
+        roots.iter().filter_map(|node| {
+            let (footprint, basis) = canonical.get(node)?.coverage.as_ref()?;
+            Some((footprint, basis))
+        })
     }
 }
 
@@ -149,7 +159,7 @@ struct EyeRoots {
 
 struct CanonicalRoot {
     stamp: Vec<NodeTierSlabReceipt>,
-    basis: Arc<CanonicalSlabs>,
+    coverage: Option<(ForestFrontierFootprints, Arc<CanonicalSlabs>)>,
 }
 
 struct CameraView<'w> {
@@ -182,8 +192,7 @@ impl CameraView<'_> {
 
 struct Root {
     key: StaticMeshCutScope,
-    footprint: Option<(Vec<NodeTierSlabReceipt>, ForestFrontierFootprints)>,
-    canonical: Option<Arc<CanonicalSlabs>>,
+    canonical: Option<Arc<CanonicalRoot>>,
     incoming: Option<Arc<ForestFrontier<PreparedMember>>>,
     installed: Option<Arc<Attachment>>,
     submitted: Option<StaticMeshSubmittedCover>,
@@ -409,6 +418,7 @@ fn update(
     let mut demand = [Vec::new(), Vec::new()];
     let mut stages = Vec::new();
     let mut completed = None;
+    let mut shadow_roots = BTreeSet::new();
     let frozen_roots: BTreeSet<_> = driver
         .eyes
         .iter()
@@ -422,21 +432,38 @@ fn update(
             if tiers.space != space {
                 return;
             }
+            let mut directional_views = driver
+                .directional_policy
+                .zip(shadow_views.as_deref())
+                .map(|(policy, views)| (policy, views.current(source).peekable()));
+            let has_directional = directional_views
+                .as_mut()
+                .is_some_and(|(_, views)| views.peek().is_some());
+            if has_directional {
+                shadow_roots.extend(&visible);
+            }
+            if has_directional || views.iter().any(Option::is_some) {
+                for &node in &visible {
+                    if CanonicalRoot::refresh(
+                        &mut driver.canonical,
+                        node,
+                        &tiers,
+                        frozen_roots.contains(&node),
+                        driver.trace_frames,
+                    ) {
+                        driver.models.discard_foreign_root(
+                            node,
+                            driver.canonical[&node].basis().map(Arc::as_ref),
+                            &input.geometry,
+                            &mut commands,
+                            driver.retired.get_mut().unwrap(),
+                        );
+                    }
+                }
+            }
             for (index, (eye, view)) in driver.eyes.iter_mut().zip(&mut views).enumerate() {
                 let Some(view) = view else { continue };
-                eye.resolve(
-                    view.camera,
-                    &visible,
-                    &tiers,
-                    &mut driver.canonical,
-                    &mut driver.generation,
-                    &frozen_roots,
-                    &mut driver.models,
-                    &input.geometry,
-                    &mut commands,
-                    driver.retired.get_mut().unwrap(),
-                    driver.trace_frames,
-                );
+                eye.resolve(&visible, &driver.canonical, &mut driver.generation);
                 select_eye(
                     eye,
                     view,
@@ -450,26 +477,21 @@ fn update(
                     driver.trace_frames,
                 );
             }
-            let shadow_demand = match (driver.directional_policy, shadow_views.as_deref()) {
-                (Some(policy), Some(shadow_views)) => {
-                    let roots = driver.eyes[0].roots.values()
-                        .filter_map(|root| Some((&root.footprint.as_ref()?.1, root.canonical.as_ref()?)))
-                        .filter(|(footprint, _)| visible.contains(&footprint.scope().root));
-                    driver.directional.select(
-                        shadow_views.current(source),
-                        roots,
-                        bands,
-                        frame,
-                        policy,
-                        &directional::Inputs {
-                            tiers: &tiers,
-                            source: &owner.source,
-                            models: &driver.models,
-                            stream: &input.stream,
-                            geometry: &input.geometry,
-                        },
-                    )
-                }
+            let shadow_demand = match directional_views {
+                Some((policy, views)) => driver.directional.select(
+                    views,
+                    Driver::directional_roots(&driver.canonical, &shadow_roots),
+                    bands,
+                    frame,
+                    policy,
+                    &directional::Inputs {
+                        tiers: &tiers,
+                        source: &owner.source,
+                        models: &driver.models,
+                        stream: &input.stream,
+                        geometry: &input.geometry,
+                    },
+                ),
                 _ => directional::Demand::default(),
             };
             // A current main request precedes a current mirror request. Both
@@ -491,7 +513,7 @@ fn update(
                 stages.iter().filter_map(|&node| {
                     Some((
                         node,
-                        driver.canonical.get(&stable_root(node))?.basis.clone(),
+                        driver.canonical.get(&stable_root(node))?.basis()?.clone(),
                     ))
                 }),
                 &tiers,
@@ -549,9 +571,9 @@ fn update(
                 .map(|model| model.node),
         )
         .collect();
-    driver
-        .canonical
-        .retain(|node, _| driver.eyes.iter().any(|eye| eye.roots.contains_key(node)));
+    driver.canonical.retain(|node, _| {
+        shadow_roots.contains(node) || driver.eyes.iter().any(|eye| eye.roots.contains_key(node))
+    });
     driver.models.retain(
         &keep,
         &input.geometry,
@@ -586,23 +608,11 @@ impl EyeRoots {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "an eye's roots and the shared model and canonical banks"
-    )]
     fn resolve(
         &mut self,
-        camera: Entity,
         visible: &BTreeSet<HlodNode>,
-        tiers: &CurrentForestTiers<'_>,
-        canonical: &mut BTreeMap<HlodNode, CanonicalRoot>,
+        canonical: &BTreeMap<HlodNode, Arc<CanonicalRoot>>,
         generation: &mut u64,
-        frozen_roots: &BTreeSet<HlodNode>,
-        models: &mut Models,
-        geometry: &MeshStream,
-        commands: &mut Commands,
-        retired: &mut Vec<Arc<ModelAllocation>>,
-        trace: bool,
     ) {
         self.roots
             .retain(|node, root| visible.contains(node) || root.installed.is_some());
@@ -615,7 +625,6 @@ impl EyeRoots {
                     };
                     entry.insert(Root {
                         key,
-                        footprint: None,
                         canonical: None,
                         incoming: None,
                         installed: None,
@@ -627,22 +636,7 @@ impl EyeRoots {
                     })
                 }
             };
-            if root.resolve(
-                camera,
-                node,
-                tiers,
-                canonical,
-                frozen_roots.contains(&node),
-                trace,
-            ) {
-                models.discard_foreign_root(
-                    node,
-                    root.canonical.as_deref(),
-                    geometry,
-                    commands,
-                    retired,
-                );
-            }
+            root.canonical = canonical.get(&node).cloned();
         }
     }
 }
@@ -766,10 +760,11 @@ fn select_eye(
     for root in eye.roots.values_mut() {
         // Pending coverage must be nominated from this frame's own view.
         root.incoming = None;
-        let Some((_, footprint)) = &root.footprint else {
-            continue;
-        };
-        let Some(basis) = &root.canonical else {
+        let Some((footprint, basis)) = root
+            .canonical
+            .as_ref()
+            .and_then(|root| root.coverage.as_ref())
+        else {
             continue;
         };
         if root.refused_grazing != view.raster {
@@ -781,8 +776,13 @@ fn select_eye(
             .as_ref()
             .filter(|preview| preview.submitted_frame().is_some())
             .map(|preview| preview.target.frontier())
-            .or_else(|| owner.applied(footprint.scope()).map(|cut| cut.frontier()));
+            .or_else(|| {
+                owner
+                    .applied(footprint.scope_for(view.camera))
+                    .map(|cut| cut.frontier())
+            });
         let choice = footprint.select_with_ordinary(
+            view.camera,
             view.position.to_array(),
             *bands,
             previous,
@@ -904,7 +904,7 @@ fn install_one(
         let Some(incoming) = root.incoming.clone() else {
             continue;
         };
-        let Some(basis) = &root.canonical else {
+        let Some(basis) = root.canonical.as_ref().and_then(|root| root.basis()) else {
             continue;
         };
         let Some(prepared) = owner.compose(incoming, tiers, basis, stream).map(Arc::new) else {
@@ -998,13 +998,15 @@ fn install_one(
     false
 }
 
-impl Root {
-    fn resolve(
-        &mut self,
-        eye: Entity,
+impl CanonicalRoot {
+    fn basis(&self) -> Option<&Arc<CanonicalSlabs>> {
+        self.coverage.as_ref().map(|(_, basis)| basis)
+    }
+
+    fn refresh(
+        bank: &mut BTreeMap<HlodNode, Arc<Self>>,
         node: HlodNode,
         tiers: &CurrentForestTiers<'_>,
-        canonical: &mut BTreeMap<HlodNode, CanonicalRoot>,
         frozen: bool,
         trace: bool,
     ) -> bool {
@@ -1016,57 +1018,26 @@ impl Root {
                 }
             }
         }
-        if self
-            .footprint
-            .as_ref()
-            .is_some_and(|(prior, _)| *prior == stamp)
-        {
-            self.canonical = canonical.get(&node).map(|shared| shared.basis.clone());
-            return false;
-        }
-        // Keep an authenticated complete snapshot if another view's pending
-        // window temporarily has fewer slabs of this same stable root.
-        if self
-            .footprint
-            .as_ref()
-            .is_some_and(|(prior, _)| prior.len() > stamp.len())
-        {
-            self.canonical = canonical.get(&node).map(|shared| shared.basis.clone());
+        // A submitted color cut can pin this root's layout. While it does,
+        // all consumers keep the same footprint and canonical row basis.
+        if bank.get(&node).is_some_and(|prior| {
+            prior.stamp == stamp
+                || (prior.coverage.is_some()
+                    && (frozen
+                        || (prior.stamp.len() > stamp.len()
+                            && stamp.iter().all(|slab| prior.stamp.contains(slab)))))
+        }) {
             return false;
         }
         if trace {
-            info!(?eye, root = ?node, canonical_slabs = stamp.len(),
+            info!(root = ?node, canonical_slabs = stamp.len(),
                 occupied_slabs = stamp.iter().filter(|slab| slab.rows != 0).count(),
                 "forest runtime root slab acquisition gate");
         }
-        self.footprint = ForestFrontierFootprints::from_tiers(eye, node, tiers)
+        let coverage = ForestFrontierFootprints::from_tiers(node, tiers)
             .ok()
-            .map(|footprint| (stamp, footprint));
-        self.incoming = None;
-        if let Some(shared) = canonical.get(&node)
-            && (frozen
-                || self.footprint.as_ref().is_some_and(|(stamp, _)| {
-                    shared.stamp == *stamp || shared.stamp.len() > stamp.len()
-                }))
-        {
-            // A bound range in either eye pins this same room/root row table.
-            self.canonical = Some(shared.basis.clone());
-            return false;
-        }
-        self.canonical = self.footprint.as_ref().and_then(|(stamp, footprint)| {
-            let basis = Arc::new(CanonicalSlabs::current(footprint.scope(), tiers)?);
-            canonical.insert(
-                node,
-                CanonicalRoot {
-                    stamp: stamp.clone(),
-                    basis: basis.clone(),
-                },
-            );
-            Some(basis)
-        });
-        if self.canonical.is_none() {
-            canonical.remove(&node);
-        }
+            .zip(CanonicalSlabs::current(node, tiers).map(Arc::new));
+        bank.insert(node, Arc::new(Self { stamp, coverage }));
         true
     }
 }
@@ -1082,6 +1053,80 @@ fn next_serial(generation: &mut u64) -> Option<NonZeroU64> {
     let next = generation.checked_add(1)?;
     *generation = next;
     NonZeroU64::new(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forest_view::frontier::test_footprint;
+    use bevy::{
+        math::Affine3A,
+        shape::{HalfSpace, ViewFrustum},
+    };
+
+    #[test]
+    fn an_off_eye_directional_root_requests_models_without_a_color_cut() {
+        let footprint = test_footprint(None);
+        let eye = Entity::from_raw_u32(5).unwrap();
+        let root = footprint.scope_for(eye).root;
+        let bounds = footprint.bounds(root).unwrap();
+        let frustum = Frustum(ViewFrustum {
+            half_spaces: [
+                Vec3::X.extend(1.),
+                Vec3::NEG_X.extend(1024.),
+                Vec3::Y.extend(1.),
+                Vec3::NEG_Y.extend(1.),
+                Vec3::NEG_Z.extend(-2.),
+                Vec3::Z.extend(100.),
+            ]
+            .map(HalfSpace::new),
+        });
+        let aabb =
+            |bounds: mundus_world::Bounds| Aabb::from_min_max(bounds.min.into(), bounds.max.into());
+        assert!(!frustum.intersects_obb_identity(&aabb(bounds)));
+        let mut driver = Driver::default();
+        assert!(driver.eyes.iter().all(|eye| eye.roots.is_empty()));
+        let requested = BTreeSet::from([root]);
+        let basis = Arc::new(CanonicalSlabs::test_basis());
+        driver.canonical.insert(
+            root,
+            Arc::new(CanonicalRoot {
+                stamp: Vec::new(),
+                coverage: Some((footprint, basis.clone())),
+            }),
+        );
+        let bands = HlodDistanceBands::from_bytes(include_bytes!(
+            "../../../../../data/coastal-forest-tiers/settings/forest-spatial-bands.json"
+        ))
+        .unwrap();
+        let (footprint, shared_basis) = Driver::directional_roots(&driver.canonical, &requested)
+            .next()
+            .unwrap();
+        let cut = footprint
+            .select_directional::<()>(
+                eye,
+                [0., 4200., 0.],
+                bands,
+                None,
+                |_| true,
+                |_, _| None,
+                |bounds| frustum.intersects_obb(&aabb(bounds), &Affine3A::IDENTITY, false, true),
+            )
+            .unwrap();
+        assert!(cut.demand.iter().any(|item| item.node == root
+            && item.preparation == ForestPreparation::Proxy
+            && item.intent == ForestPreparationIntent::Current));
+        assert!(Arc::ptr_eq(shared_basis, &basis));
+
+        driver.eyes[0].resolve(&requested, &driver.canonical, &mut driver.generation);
+        let color_basis = driver.eyes[0].roots[&root]
+            .canonical
+            .as_ref()
+            .unwrap()
+            .basis()
+            .unwrap();
+        assert!(Arc::ptr_eq(color_basis, &basis));
+    }
 }
 
 fn detach(
@@ -1107,7 +1152,6 @@ fn detach(
         }
     }
     root.incoming = None;
-    root.footprint = None;
     root.canonical = None;
     root.declared_stock.clear();
 }

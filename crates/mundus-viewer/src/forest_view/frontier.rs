@@ -148,17 +148,21 @@ enum Footprint {
 /// Rebuild on a new authenticated CPU window. The snapshot walks at most 16
 /// canonical slabs and their bucket bounds once and never reads pose rows.
 pub(crate) struct ForestFrontierFootprints {
-    scope: ForestFrontierScope,
+    root: HlodNode,
+    tier: ForestTierScope,
     nodes: BTreeMap<HlodNode, Footprint>,
 }
 
 impl ForestFrontierFootprints {
-    pub(crate) fn scope(&self) -> ForestFrontierScope {
-        self.scope
+    pub(super) fn scope_for(&self, eye: Entity) -> ForestFrontierScope {
+        ForestFrontierScope {
+            eye,
+            root: self.root,
+            tier: self.tier,
+        }
     }
 
     pub(crate) fn from_tiers(
-        eye: Entity,
         root: HlodNode,
         tiers: &CurrentForestTiers<'_>,
     ) -> Result<Self, WorldError> {
@@ -167,18 +171,15 @@ impl ForestFrontierFootprints {
                 "forest frontier ownership requires a 1024 m root".into(),
             ));
         }
-        let scope = ForestFrontierScope {
-            eye,
-            root,
-            tier: ForestTierScope {
-                room: tiers.room,
-                authority: tiers.authority,
-                request: tiers.request,
-                geometry_manifest: tiers.geometry_manifest,
-            },
+        let tier = ForestTierScope {
+            room: tiers.room,
+            authority: tiers.authority,
+            request: tiers.request,
+            geometry_manifest: tiers.geometry_manifest,
         };
         let mut snapshot = Self {
-            scope,
+            root,
+            tier,
             nodes: BTreeMap::new(),
         };
         snapshot.read(root, tiers)?;
@@ -261,7 +262,8 @@ impl ForestFrontierFootprints {
     /// The caller pins the last applied cut and checks drawable tokens against
     /// actual residency. An old cut remains legal while another CPU window is
     /// incomplete as long as the authority and its tokens still match.
-    pub(crate) fn select<T>(
+    #[cfg(test)]
+    fn select<T>(
         &self,
         eye_position: [f32; 3],
         bands: HlodDistanceBands,
@@ -269,20 +271,39 @@ impl ForestFrontierFootprints {
         current: impl FnMut(&ForestFrontierReady<T>) -> bool,
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
-        self.select_inner(self.scope, eye_position, bands, previous, current, prepare, false, |_| true)
+        self.select_inner(
+            self.scope_for(Entity::PLACEHOLDER),
+            eye_position,
+            bands,
+            previous,
+            current,
+            prepare,
+            false,
+            |_| true,
+        )
     }
 
     /// Useful ready subtrees can acquire scoped replacement while unknown or
     /// independently pending siblings stay untouched in ordinary stock.
     pub(crate) fn select_with_ordinary<T>(
         &self,
+        eye: Entity,
         eye_position: [f32; 3],
         bands: HlodDistanceBands,
         previous: Option<&ForestFrontier<T>>,
         current: impl FnMut(&ForestFrontierReady<T>) -> bool,
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
-        self.select_inner(self.scope, eye_position, bands, previous, current, prepare, true, |_| true)
+        self.select_inner(
+            self.scope_for(eye),
+            eye_position,
+            bands,
+            previous,
+            current,
+            prepare,
+            true,
+            |_| true,
+        )
     }
 
     /// Use the same authenticated footprints for another physical eye and its
@@ -297,7 +318,7 @@ impl ForestFrontierFootprints {
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
         visible: impl FnMut(Bounds) -> bool,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
-        let scope = ForestFrontierScope { eye, ..self.scope };
+        let scope = self.scope_for(eye);
         self.select_inner(scope, eye_position, bands, previous, current, prepare, true, visible)
     }
 
@@ -633,6 +654,9 @@ where
 }
 
 #[cfg(test)]
+pub(super) use tests::snapshot as test_footprint;
+
+#[cfg(test)]
 mod tests {
     use mundus_vfs::ResourceFingerprint;
     use mundus_world::hlod::HlodRequest;
@@ -643,7 +667,7 @@ mod tests {
         HlodNode::new(level, [x, z]).unwrap()
     }
 
-    fn snapshot(missing: Option<HlodNode>) -> ForestFrontierFootprints {
+    pub(in crate::forest_view) fn snapshot(missing: Option<HlodNode>) -> ForestFrontierFootprints {
         fn populate(
             nodes: &mut BTreeMap<HlodNode, Footprint>,
             node: HlodNode,
@@ -675,20 +699,17 @@ mod tests {
         let mut nodes = BTreeMap::new();
         populate(&mut nodes, root, missing);
         ForestFrontierFootprints {
-            scope: ForestFrontierScope {
-                eye: Entity::PLACEHOLDER,
-                root,
-                tier: ForestTierScope {
-                    room: Entity::PLACEHOLDER,
-                    authority: [7; 32],
-                    request: HlodRequest {
-                        source_generation: 1,
-                        sequence: 1,
-                    },
-                    geometry_manifest: ResourceFingerprint {
-                        len: 32,
-                        digest: [4; 32],
-                    },
+            root,
+            tier: ForestTierScope {
+                room: Entity::PLACEHOLDER,
+                authority: [7; 32],
+                request: HlodRequest {
+                    source_generation: 1,
+                    sequence: 1,
+                },
+                geometry_manifest: ResourceFingerprint {
+                    len: 32,
+                    digest: [4; 32],
                 },
             },
             nodes,
@@ -789,7 +810,7 @@ mod tests {
                 Some(&near),
                 |_| true,
                 |_, member| {
-                    assert_eq!(member.node, map.scope.root);
+                    assert_eq!(member.node, map.root);
                     None
                 },
             )
@@ -798,7 +819,7 @@ mod tests {
         assert_eq!(
             blocked.demand,
             [ForestFrontierDemand {
-                node: map.scope.root,
+                node: map.root,
                 preparation: ForestPreparation::Proxy,
                 intent: ForestPreparationIntent::Current,
                 bounds: Some(Bounds {
@@ -814,7 +835,7 @@ mod tests {
         assert_eq!(
             drawn(&coarse),
             [ForestFrontierMember {
-                node: map.scope.root,
+                node: map.root,
                 kind: ForestFrontierKind::Proxy
             }]
         );
@@ -871,18 +892,12 @@ mod tests {
                 bands(),
                 None,
                 |_| true,
-                |scope, member| {
-                    (member.node != map.scope().root).then(|| ready(scope, member).unwrap())
-                },
+                |scope, member| (member.node != map.root).then(|| ready(scope, member).unwrap()),
             )
             .unwrap();
-        assert!(
-            desired
-                .demand
-                .iter()
-                .any(|entry| entry.node == map.scope().root
-                    && entry.intent == ForestPreparationIntent::Current)
-        );
+        assert!(desired.demand.iter().any(
+            |entry| entry.node == map.root && entry.intent == ForestPreparationIntent::Current
+        ));
         let fallback = apply(desired);
         assert_eq!(drawn(&fallback).len(), 2);
         assert!(
@@ -917,7 +932,7 @@ mod tests {
             new.select([0.0; 3], bands(), None, |_| true, ready)
                 .unwrap(),
         );
-        new.scope.tier.authority = [8; 32];
+        new.tier.authority = [8; 32];
         let wrong = new
             .select(
                 [0.0; 3],
@@ -933,7 +948,7 @@ mod tests {
         ));
 
         let mut empty = snapshot(None);
-        empty.nodes.insert(empty.scope.root, Footprint::Empty);
+        empty.nodes.insert(empty.root, Footprint::Empty);
         let empty_cut = apply(
             empty
                 .select(
@@ -946,7 +961,7 @@ mod tests {
                 .unwrap(),
         );
         assert!(
-            matches!(empty_cut.entries(), [ForestFrontierEntry::Empty(root)] if *root == empty.scope.root)
+            matches!(empty_cut.entries(), [ForestFrontierEntry::Empty(root)] if *root == empty.root)
         );
     }
 
@@ -955,7 +970,14 @@ mod tests {
         let missing = node(HlodLevel::Cell256, 3, 3);
         let map = snapshot(Some(missing));
         let selection = map
-            .select_with_ordinary([0.0; 3], bands(), None, |_| true, ready)
+            .select_with_ordinary(
+                Entity::PLACEHOLDER,
+                [0.0; 3],
+                bands(),
+                None,
+                |_| true,
+                ready,
+            )
             .unwrap();
         assert!(
             selection
@@ -988,6 +1010,7 @@ mod tests {
         let map = snapshot(Some(node(HlodLevel::Cell256, 3, 3)));
         let selection = map
             .select_with_ordinary(
+                Entity::PLACEHOLDER,
                 [0.0, 3700.0, 0.0],
                 bands(),
                 Some(&previous),
