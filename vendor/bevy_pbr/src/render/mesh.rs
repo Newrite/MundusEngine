@@ -13,6 +13,7 @@ pub use paired_cards::{PairedShadowCards, PairedShadowView};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
+    RequestStaticMeshPrimary,
     StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
     StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
     StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshSourceReceipt, StaticMeshSourceRecipes,

@@ -26,7 +26,8 @@ use bevy::{
     pbr::{
         PrepareStaticMeshInstances, StaticMeshInstanceBuffers, StaticMeshInstanceRange,
         StaticMeshInstances, StaticMeshPacketPhases, StaticMeshPrimaryPacket,
-        StaticMeshRangeFrontier,
+        StaticMeshRangeFrontier, StaticMeshPrimaryIntent, StaticMeshPrimarySteady,
+        RequestStaticMeshPrimary, install_static_mesh_primary_steady,
     },
     prelude::*,
     render::{
@@ -455,6 +456,9 @@ impl Node {
             parent_indices = ?self.parent.as_ref().map(|set| set.index_references),
             "forest main packet staged"
         );
+        if let Some(old) = &self.installed {
+            old.packet.withdraw_steady();
+        }
         self.installed = Some(Arc::new(Installed {
             id: self.id,
             packet,
@@ -474,7 +478,14 @@ struct ForestView {
     trace_frames: bool,
 }
 
-pub(crate) fn install(app: &mut App) {
+pub(crate) fn install(app: &mut App, steady_deferred: bool) {
+    if steady_deferred {
+        if install_static_mesh_primary_steady(app) {
+            app.add_systems(PostUpdate, issue_steady_intent.in_set(RequestStaticMeshPrimary));
+        } else {
+            warn!("forest primary deferred lease unavailable, using overlap");
+        }
+    }
     app.insert_resource(ForestView {
         node: None,
         serial: NonZeroU64::MIN,
@@ -756,9 +767,11 @@ impl Installed {
     }
 
     fn withdraw(&self, eye: Entity, commands: &mut Commands) {
+        self.packet.withdraw_steady();
         if let Ok(mut eye) = commands.get_entity(eye) {
             eye.remove::<(
                 StaticMeshPrimaryPacket,
+                StaticMeshPrimaryIntent,
                 CpuVisibilitySelection,
                 CpuVisibilitySelectionStats,
             )>();
@@ -931,6 +944,49 @@ fn install_aliases(
     })
 }
 
+/// A request lives for exactly this Update frame. On withdrawal the ordinary
+/// culler re-admits the original roster before render extraction.
+fn issue_steady_intent(
+    owner: Res<ForestView>,
+    startup: Res<ForestStartup>,
+    stream: Res<Stream>,
+    pilot: Res<Pilot>,
+    frame: Res<FrameCount>,
+    geometry: Res<MeshStream>,
+    textures: Res<TextureStream>,
+    materials: Res<Assets<StandardMaterial>>,
+    mut commands: Commands,
+) {
+    let Some(node) = &owner.node else { return };
+    let (Some(installed), Some(partition), Some(wanted)) =
+        (&node.installed, node.partition(), node.demand.coverage.frontier()) else { return };
+    if startup.with_current_main_packet(&stream, |input| {
+        input.space == pilot.space && Arc::ptr_eq(input.packet, &node.packet)
+            && partition.is_current(&stream, input.request)
+    }) != Some(true) { return; }
+    // A cold incoming tier must not invalidate a still-current outgoing tier.
+    let previous = Coverage::load(&installed.applied);
+    let outgoing = if previous == Coverage::Source { node.demand.coverage } else { previous };
+    let assets_ready = |coverage| {
+        installed.slot(coverage).and_then(|slot| installed.tiers()[slot]).is_some_and(|set| {
+            set.bindings.iter().zip(node.packet.buckets()).all(|(binding, bucket)| {
+                binding.image(bucket, &geometry, &textures, &materials).is_some()
+            })
+        })
+    };
+    if !assets_ready(outgoing) {
+        return;
+    }
+    let frontier = if outgoing == node.demand.coverage || assets_ready(node.demand.coverage) {
+        wanted
+    } else if let Some(active) = outgoing.frontier() {
+        active
+    } else {
+        return;
+    };
+    commands.entity(node.eye).insert(StaticMeshPrimaryIntent::new(&installed.packet, frame.0, frontier));
+}
+
 #[derive(Resource, Default)]
 struct RenderFrame {
     target: Option<RenderTargetPacket>,
@@ -941,6 +997,8 @@ struct RenderFrame {
     wanted: Option<Coverage>,
     source_readiness: Option<(usize, usize)>,
     trace_frames: bool,
+    lighting_ready: bool,
+    target_staged: bool,
 }
 
 #[derive(Default)]
@@ -973,7 +1031,10 @@ fn extract(
     textures: Extract<Res<TextureStream>>,
     materials: Extract<Res<Assets<StandardMaterial>>>,
     queue: Res<RenderQueue>,
+    steady: Option<Res<StaticMeshPrimarySteady>>,
 ) {
+    frame.lighting_ready = false;
+    frame.target_staged = false;
     frame.target = None;
     frame.selection = None;
     frame.wanted = None;
@@ -1012,12 +1073,6 @@ fn extract(
     if current != Some(true) {
         return;
     }
-    if node.demand.coverage == Coverage::Source
-        && Coverage::load(&installed.applied) != Coverage::Source
-        && let Some(sources) = partition.replaced_draws(&stream, node.packet.request())
-    {
-        frame.sources.extend(sources);
-    }
     for (tier, aliases) in frame.tiers.iter_mut().zip(installed.tiers()) {
         let Some(aliases) = aliases else { continue };
         let views = &mut tier.images;
@@ -1034,6 +1089,17 @@ fn extract(
                     views.extend(image);
                     true
                 });
+    }
+    let previous = Coverage::load(&installed.applied);
+    let restore = node.demand.coverage == Coverage::Source && previous != Coverage::Source;
+    let stage = steady.as_deref().is_some_and(|s| !s.is_exclusive(eye, &installed.packet))
+        && node.demand.coverage != Coverage::Source
+        && [node.demand.coverage, previous, Coverage::Children].into_iter()
+            .filter_map(|coverage| installed.slot(coverage)).any(|slot| frame.tiers[slot].assets_ready);
+    if (restore || stage)
+        && let Some(sources) = partition.replaced_draws(&stream, node.packet.request())
+    {
+        frame.sources.extend(sources);
     }
     frame.target = Some(RenderTargetPacket {
         installed: installed.clone(),
@@ -1053,12 +1119,37 @@ fn publish(
     phases: StaticMeshPacketPhases,
     view: DeferredReadiness,
     pipelines: Res<PipelineCache>,
+    mut steady: Option<ResMut<StaticMeshPrimarySteady>>,
 ) {
     let (Some(target), Some(wanted)) = (&frame.target, frame.wanted) else {
         return;
     };
     let packet = &target.installed.packet;
     let previous = Coverage::load(&target.installed.applied);
+    let lighting_ready = view.view_ready(target.camera, &pipelines) == Ok(true);
+    let geometry_ready = view.geometry_view_ready(target.eye, target.camera);
+    let tier_ready = |slot: usize| {
+        let tier = &frame.tiers[slot];
+        tier.assets_ready && tier.images.iter().all(|&(id, gpu)| {
+            images.get(id).is_some_and(|image| image.texture.id() == gpu)
+        })
+    };
+    if let Some(steady) = steady.as_deref_mut()
+        && let Some(active) = steady.frontier(target.eye, packet)
+    {
+        let applied = match active {
+            StaticMeshRangeFrontier::Parent => Coverage::Parent,
+            StaticMeshRangeFrontier::Children => Coverage::Children,
+        };
+        let staged = geometry_ready && wanted != applied
+            && wanted.frontier().zip(target.installed.slot(wanted)).is_some_and(|(frontier, slot)| {
+                tier_ready(slot) && steady.stage_target(target.eye, packet, frontier, &rows, &phases)
+            });
+        frame.selection = Some(applied);
+        frame.target_staged = staged;
+        frame.lighting_ready = lighting_ready;
+        return;
+    }
     let source_readiness = if wanted == Coverage::Source && previous != Coverage::Source {
         phases.source_ready(
             target.eye,
@@ -1073,7 +1164,9 @@ fn publish(
         None
     };
     let mut selected = Coverage::Source;
-    if view.view_ready(target.camera, &pipelines) == Ok(true)
+    let can_draw = if steady.is_some() { geometry_ready } else { lighting_ready };
+    let mut staged = false;
+    if can_draw
         && (wanted != Coverage::Source || source_readiness.is_none())
     {
         let fallback = if wanted == Coverage::Parent || previous == Coverage::Parent {
@@ -1091,15 +1184,13 @@ fn publish(
             else {
                 continue;
             };
-            let tier = &frame.tiers[slot];
-            if tier.assets_ready
-                && tier.images.iter().all(|&(id, gpu)| {
-                    images
-                        .get(id)
-                        .is_some_and(|image| image.texture.id() == gpu)
-                })
-                && rows.commit_primary_ranges(target.eye, packet, frontier, &phases)
-            {
+            if tier_ready(slot) && rows.commit_primary_ranges(target.eye, packet, frontier, &phases) {
+                if wanted != Coverage::Source && !frame.sources.is_empty()
+                    && let Some(steady) = steady.as_deref_mut()
+                {
+                    staged = steady.stage(target.eye, packet, &rows, &phases, frame.sources.iter()
+                        .map(|draw| (draw.entity.into(), draw.mesh, draw.material, draw.instances)));
+                }
                 selected = coverage;
                 break;
             }
@@ -1107,12 +1198,15 @@ fn publish(
     }
     frame.selection = Some(selected);
     frame.source_readiness = source_readiness;
+    frame.lighting_ready = lighting_ready;
+    frame.target_staged = staged;
 }
 
 fn observe(
     frame: Res<RenderFrame>,
     rows: Res<StaticMeshInstanceBuffers>,
     views: Query<&ExtractedView>,
+    steady: Option<Res<StaticMeshPrimarySteady>>,
 ) {
     let (Some(target), Some(wanted), Some(applied)) =
         (&frame.target, frame.wanted, frame.selection)
@@ -1120,11 +1214,12 @@ fn observe(
         return;
     };
     let previous = Coverage::load(&target.installed.applied);
-    target
-        .installed
-        .applied
-        .store(applied as u8, Ordering::Release);
-    if previous != applied {
+    let leased = steady.as_deref().filter(|s| s.is_exclusive(target.eye, &target.installed.packet));
+    let submitted = leased.is_none_or(|s| s.submitted_current(target.eye, &target.installed.packet, &rows));
+    if submitted {
+        target.installed.applied.store(applied as u8, Ordering::Release);
+    }
+    if submitted && previous != applied {
         info!(
             parent = ?target.packet.parent().xz(),
             request = ?target.packet.request(),
@@ -1153,7 +1248,11 @@ fn observe(
         .flatten()
         .flat_map(|set| set.aliases.iter().zip(target.packet.buckets()))
         .filter_map(|(&entity, bucket)| {
-            let receipt = rows.partition_receipt(entity.into(), target.eye)?;
+            let receipt = if let Some(lease) = leased {
+                lease.receipt(target.eye, entity.into())
+            } else {
+                rows.partition_receipt(entity.into(), target.eye)
+            }?;
             for phase in 0..6 {
                 let mask = receipt.masks[phase];
                 instance_totals_exact &= mask.count_ones() == receipt.draws[phase];
@@ -1189,6 +1288,14 @@ fn observe(
         ?wanted,
         ?applied,
         visits = ?target.visits,
+        exclusive = leased.is_some(),
+        submitted,
+        source_inputs = frame.sources.len(),
+        lighting_ready = frame.lighting_ready,
+        target_staged = frame.target_staged,
+        steady_reason = ?steady.as_deref().map(StaticMeshPrimarySteady::reason),
+        target_reason = ?steady.as_deref().map(StaticMeshPrimarySteady::target_reason),
+        steady_work = ?steady.as_deref().map(StaticMeshPrimarySteady::work),
         source_readiness = ?frame.source_readiness,
         ?source,
         ?alias_mesh_lod,

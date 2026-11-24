@@ -14,6 +14,10 @@ use bevy_render::render_phase::{
 use bevy_render::{Render, RenderApp, RenderSystems};
 use core::ops::Range;
 
+/// Author current room and asset intent after Update and before primary visibility selection.
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RequestStaticMeshPrimary;
+
 /// A current main-world request. The caller must reissue it after validating
 /// the room, immutable source partition, real textures and selected footprint
 /// for the current FrameCount. Source residency stays owned during recovery.
@@ -894,6 +898,14 @@ impl StaticMeshPrimarySteady {
             .as_ref()
             .is_some_and(|f| f.proof.eye == eye && Arc::ptr_eq(&f.proof.packet.0, &packet.0))
     }
+    pub fn submitted_current(
+        &self, eye: Entity, packet: &StaticMeshPrimaryPacket, rows: &StaticMeshInstanceBuffers,
+    ) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            self.is_exclusive(eye, packet) && completed(Some(active), &active.proof, rows)
+        })
+    }
+
     pub fn receipt(&self, eye: Entity, id: MainEntity) -> Option<StaticMeshRangeReceipt> {
         self.active
             .as_ref()
@@ -1213,7 +1225,7 @@ pub fn install_static_mesh_primary_steady(app: &mut App) -> bool {
         .init_resource::<SourceWatch>()
         .add_systems(
             PostUpdate,
-            propose.before(VisibilitySystems::CheckVisibility),
+            propose.after(RequestStaticMeshPrimary).before(VisibilitySystems::CheckVisibility),
         );
     true
 }

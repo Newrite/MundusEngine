@@ -45,6 +45,8 @@ struct Record {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MainViewRecord {
+    #[serde(default)]
+    steady_deferred: bool,
     parent: [i128; 2],
     distance_bands: String,
     parent_geometry: Option<ForestParentGeometry>,
@@ -60,6 +62,7 @@ pub struct ForestParentGeometry {
 
 #[derive(Clone)]
 pub struct ForestMainView {
+    pub steady_deferred: bool,
     pub parent: HlodNode,
     pub distance_bands: HlodDistanceBands,
     pub max_rows: NonZeroU32,
@@ -67,6 +70,7 @@ pub struct ForestMainView {
 }
 
 struct MainViewPolicy {
+    steady_deferred: bool,
     parent: HlodNode,
     bands: String,
     parent_geometry: Option<ForestParentGeometry>,
@@ -183,6 +187,7 @@ impl ForestPacketPolicy {
                 Ok(MainViewPolicy {
                     parent,
                     bands: record.distance_bands,
+                    steady_deferred: record.steady_deferred,
                     parent_geometry: record.parent_geometry,
                 })
             })
@@ -248,6 +253,7 @@ impl ForestPacketPolicy {
             parent: main.parent,
             distance_bands: HlodDistanceBands::from_bytes(&bytes)?,
             max_rows: self.limits.max_rows_per_node,
+            steady_deferred: main.steady_deferred,
             parent_geometry: main.parent_geometry.clone(),
         }))
     }
@@ -547,6 +553,9 @@ mod tests {
             "parent": [2, 1], "distance_bands": "settings/forest-distance-bands.json"
         });
         assert_eq!(parse(&record).unwrap().target(), original.target());
+        assert!(!parse(&record).unwrap().main_view.unwrap().steady_deferred);
+        record["main_view"]["steady_deferred"] = serde_json::json!(true);
+        assert!(parse(&record).unwrap().main_view.unwrap().steady_deferred);
         record["main_view"]["parent_geometry"] = serde_json::json!({
             "profile": "forest-far", "recipe": "settings/forest-far-lods.json", "metadata_bytes": 131072
         });

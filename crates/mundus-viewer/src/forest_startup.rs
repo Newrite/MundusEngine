@@ -157,6 +157,7 @@ pub(crate) fn install(
         });
     let retain = main.as_ref().map(|main| main.view.parent);
     let render_main = main.is_some();
+    let steady_deferred = main.as_ref().is_some_and(|m| m.view.steady_deferred);
     if let Some(geometry) = main
         .as_ref()
         .and_then(|main| main.view.parent_geometry.as_ref())
@@ -230,7 +231,7 @@ pub(crate) fn install(
     })
     .add_systems(Update, poll.after(stream::stream_spaces));
     if render_main {
-        crate::forest_view::install(app);
+        crate::forest_view::install(app, steady_deferred);
     }
     Ok(())
 }
