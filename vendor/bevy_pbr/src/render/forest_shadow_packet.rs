@@ -33,6 +33,7 @@ pub struct ForestShadowMember {
 pub struct ForestShadowRoster {
     members: Vec<ForestShadowMember>,
     others: Arc<CoveredShadowCasters>,
+    visibility_ids: std::sync::OnceLock<Arc<[Entity]>>,
 }
 impl ForestShadowRoster {
     pub fn new(mut members: Vec<ForestShadowMember>, expected_rows: usize) -> Option<Self> {
@@ -57,7 +58,19 @@ impl ForestShadowRoster {
         Some(Self {
             members,
             others: Arc::new(all),
+            visibility_ids: Default::default(),
         })
+    }
+
+    /// Sorted main-world originals omitted by this packet, excluding its stock carrier.
+    pub fn covered_entities(&self) -> Arc<[Entity]> {
+        self.visibility_ids
+            .get_or_init(|| {
+                let mut ids: Vec<_> = self.others.keys().map(|id| id.id()).collect();
+                ids.sort_unstable();
+                ids.into()
+            })
+            .clone()
     }
 }
 

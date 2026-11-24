@@ -599,6 +599,9 @@ pub struct ForestShadowPacketPolicy {
     /// Capture independent stock commands and qualify a held direct C3 packet.
     #[serde(default)]
     pub held_stock_standby: bool,
+    /// Reuse the exact stock C3 frustum result for held opaque originals.
+    #[serde(default)]
+    pub held_visibility_replay: bool,
     /// Native restore control, counted only after physical indexed packet draws.
     pub revoke_after: Option<NonZeroU32>,
 }

@@ -10,6 +10,7 @@ use bevy::pbr::{
 };
 use bevy::render::{MainWorld, sync_world::MainEntity};
 use std::{ops::Range, sync::Weak};
+mod visibility;
 
 #[derive(Resource)]
 struct Trial {
@@ -18,6 +19,7 @@ struct Trial {
     layout: Option<Layout>,
     attempted: Weak<()>,
     frame: Option<Offer>,
+    source_checks: usize,
     admitted: u32,
     gate: (&'static str, Option<MainEntity>),
     previous: Option<(
@@ -36,6 +38,7 @@ struct HeldTrial {
     physical: Option<ForestShadowHeld>,
     status: &'static str,
     failed_member: Option<MainEntity>,
+    qualified: bool,
 }
 
 impl HeldTrial {
@@ -47,6 +50,7 @@ impl HeldTrial {
         packet: &ForestShadowPacket,
     ) {
         self.stock_sample = false;
+        self.qualified = false;
         if !self.key.as_ref().is_some_and(|(v, r)| {
             v.same_layout(view) && Arc::ptr_eq(r, roster) && v.frame.wrapping_add(1) == view.frame
         }) {
@@ -70,11 +74,11 @@ impl HeldTrial {
                         .as_ref()
                         .is_some_and(|last| last.matches_inputs(packet, &restore)) =>
                 {
-                    self.status = if self
+                    self.qualified = self
                         .physical
                         .as_ref()
-                        .is_some_and(ForestShadowHeld::completed)
-                    {
+                        .is_some_and(ForestShadowHeld::completed);
+                    self.status = if self.qualified {
                         "current fenced held packet and independent stock restore"
                     } else {
                         "awaiting prior physical packet submission fence"
@@ -127,6 +131,7 @@ impl Member {
 
 struct Offer {
     eye: Entity,
+    eye_optics: Option<(Affine3A, Mat4)>,
     storage: MainEntity,
     target: OpaqueShadowSource,
     poses: Weak<[Affine3A]>,
@@ -149,6 +154,12 @@ pub(crate) fn install(app: &mut App, policy: ForestShadowPacketPolicy) -> Result
         return Ok(());
     }
     let held = policy.held_stock_standby;
+    if policy.held_visibility_replay {
+        if !held {
+            return Err("held_visibility_replay requires held_stock_standby".into());
+        }
+        visibility::install(app, policy.max_source_draws.get() as usize);
+    }
     let render = app.sub_app_mut(RenderApp);
     if held {
         render.add_systems(
@@ -163,6 +174,7 @@ pub(crate) fn install(app: &mut App, policy: ForestShadowPacketPolicy) -> Result
             layout: None,
             attempted: Weak::new(),
             frame: None,
+            source_checks: 0,
             previous: None,
             admitted: 0,
             gate: ("awaiting packet", None),
@@ -223,6 +235,7 @@ fn exact_rows(
 fn extract(world: &mut World) {
     world.resource_scope(|world, mut trial: Mut<Trial>| {
         trial.frame = None;
+        trial.source_checks = 0;
         let main = world.resource::<MainWorld>();
         let forest = main.resource::<ForestView>();
         let Some(node) = forest.node.as_ref() else {
@@ -326,6 +339,7 @@ fn prepare(
     let current = &mut layout.scratch;
     current.clear();
     for a in &layout.addresses {
+        trial.source_checks += 1;
         let (page, root, draw, entity, rows) = (a.page, a.root, a.draw, a.entity, a.rows);
         let (mesh, material) =
             stream.packed_shadow_draw(input.source, node.root, page, root, draw, entity)?;
@@ -395,6 +409,13 @@ fn prepare(
     };
     Some(Offer {
         eye: main.get::<RenderEntity>(node.eye)?.id(),
+        eye_optics: policy
+            .held_visibility_replay
+            .then(|| {
+                main.get::<Projection>(node.eye)
+                    .map(|projection| (camera.affine(), projection.get_clip_from_view()))
+            })
+            .flatten(),
         storage: storage.into(),
         target: OpaqueShadowSource {
             mesh: binding.mesh.id(),
@@ -529,6 +550,9 @@ fn observe_held(
             );
             *last = Some(status);
         }
+        if let Some(bridge) = world.get_resource::<visibility::Bridge>() {
+            bridge.update(&trial);
+        }
     });
 }
 
@@ -539,6 +563,13 @@ fn observe(
     queue: Res<RenderQueue>,
 ) {
     let state = packet.receipt();
+    if trial.policy.held_visibility_replay {
+        debug!(target:"forest_shadow_visibility", render_frame=frame.0,
+            extraction_source_checks=trial.source_checks,
+            omitted_queue_bins=state.map(|w|w.omitted_source_bins),
+            physical_packet_draws=state.map(|w|w.indexed_draws),
+            "forest C3 extraction and queue");
+    }
     if state.is_some_and(|work| work.indexed_draws > 0) {
         trial.admitted = trial.admitted.saturating_add(1);
     }
