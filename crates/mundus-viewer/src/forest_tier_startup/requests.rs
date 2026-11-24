@@ -21,7 +21,7 @@ pub(crate) enum ForestTierIntent {
     Prefetch,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ForestTierRequest {
     pub(crate) node: HlodNode,
     pub(crate) bounds: Bounds,
@@ -38,7 +38,7 @@ pub(crate) struct ForestTierRequestScope {
 }
 
 impl ForestTierRequestScope {
-    fn same(&self, other: &Self) -> bool {
+    pub(crate) fn same(&self, other: &Self) -> bool {
         self.room == other.room
             && self.authority == other.authority
             && self.request == other.request
@@ -147,6 +147,10 @@ impl Retry {
 }
 
 impl ForestTierStartup {
+    pub(crate) fn request_worker_pending(&self) -> bool {
+        self.requests.worker.is_some()
+    }
+
     pub(crate) fn request_max_nodes(&self) -> usize {
         self.job.policy.max_nodes()
     }
