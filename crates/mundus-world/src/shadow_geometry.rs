@@ -1,0 +1,284 @@
+//! Light-independent, exact depth streams for rigid mesh assets.
+use std::{io, ops::Range};
+
+use mundus_vfs::Vfs;
+
+use crate::{
+    BaseAlpha, BaseGeometry, BaseObject, Bounds, MeshAsset, MeshLod, WorldError, invalid,
+    resource_io,
+};
+
+const MAGIC: &[u8; 8] = b"MCAST001";
+const PREFIX_BYTES: usize = 40;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ShadowLayout {
+    Position,
+    PositionUv,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceRaster {
+    Primitive,
+    Deformed,
+    Blended,
+    MissingMask,
+}
+
+impl ShadowLayout {
+    /// For an ordinary stock base. A caller with additional vertex deformation
+    /// or a custom alpha shader must retain its own source raster.
+    pub fn for_base(base: &BaseObject) -> Result<(&str, Self), SourceRaster> {
+        let BaseGeometry::Mesh { mesh } = &base.geometry else {
+            return Err(SourceRaster::Primitive);
+        };
+        match base.alpha {
+            BaseAlpha::Opaque {} => Ok((mesh, Self::Position)),
+            BaseAlpha::Mask { .. } if base.base_color_texture.is_some() => {
+                Ok((mesh, Self::PositionUv))
+            }
+            BaseAlpha::Mask { .. } => Err(SourceRaster::MissingMask),
+            BaseAlpha::Blend { .. } => Err(SourceRaster::Blended),
+        }
+    }
+
+    pub fn stride(self) -> usize {
+        match self {
+            Self::Position => 12,
+            Self::PositionUv => 20,
+        }
+    }
+}
+
+/// Resolved from a validated descriptor and its immutable effective packed source.
+pub struct ShadowRecipe<'a> {
+    source: &'a Vfs,
+    mesh: &'a MeshAsset,
+    layout: ShadowLayout,
+    digest: blake3::Hash,
+}
+
+impl<'a> ShadowRecipe<'a> {
+    pub fn resolve(
+        vfs: &'a Vfs,
+        mesh: &'a MeshAsset,
+        layout: ShadowLayout,
+    ) -> Result<Option<Self>, WorldError> {
+        if mesh.skin.is_some() {
+            return Ok(None);
+        }
+        if !vfs.is_packed_snapshot() {
+            return Err(invalid(
+                "shadow geometry needs an immutable effective source",
+            ));
+        }
+        mesh.validate()?;
+        let body = vfs
+            .resource_fingerprint(&mesh.key, 0)
+            .map_err(|e| resource_io(&mesh.key, e))?
+            .fingerprint;
+        if Some(body.len) != mesh.byte_len() {
+            return Err(invalid(format!(
+                "shadow source length differs for {}",
+                mesh.key
+            )));
+        }
+        let mut hash = blake3::Hasher::new_derive_key("mundus.shadow-geometry/exact-rigid-v1");
+        hash.update(&body.digest);
+        hash.update(&[layout.stride() as u8, u8::from(mesh.tangents)]);
+        for value in mesh.bounds.min.into_iter().chain(mesh.bounds.max) {
+            hash.update(&value.to_le_bytes());
+        }
+        for lod in &mesh.lods {
+            hash.update(&lod.vertices.to_le_bytes());
+            hash.update(&lod.indices.to_le_bytes());
+            hash.update(&lod.error.to_le_bytes());
+        }
+        Ok(Some(Self {
+            source: vfs,
+            mesh,
+            layout,
+            digest: hash.finalize(),
+        }))
+    }
+
+    pub fn mesh(&self) -> &MeshAsset {
+        self.mesh
+    }
+    pub fn matches_source(&self, source: &Vfs) -> bool {
+        std::ptr::eq(self.source, source) || self.source.shares_packed_snapshot(source)
+    }
+    pub fn layout(&self) -> ShadowLayout {
+        self.layout
+    }
+    pub fn key(&self) -> String {
+        format!("shadow-geometry/v1/{}.caster", self.digest.to_hex())
+    }
+    pub fn header_len(&self) -> usize {
+        PREFIX_BYTES + 4 * self.mesh.lods.len()
+    }
+
+    /// Vertex counts are recorded after welding. Other layout fields are bound by the recipe.
+    pub fn header(&self, vertices: &[u32]) -> Result<Vec<u8>, WorldError> {
+        if vertices.len() != self.mesh.lods.len() {
+            return Err(invalid("invalid shadow tier count"));
+        }
+        let mut header = Vec::with_capacity(self.header_len());
+        header.extend_from_slice(MAGIC);
+        header.extend_from_slice(self.digest.as_bytes());
+        for (&count, source) in vertices.iter().zip(&self.mesh.lods) {
+            check_count(count, source)?;
+            header.extend_from_slice(&count.to_le_bytes());
+        }
+        Ok(header)
+    }
+
+    /// An absent key is a normal miss. Malformed or unreadable candidates return an error.
+    pub fn lookup(
+        &self,
+        store: &Vfs,
+        read_grant: u64,
+    ) -> Result<Option<ShadowProduct>, WorldError> {
+        if !store.is_packed_snapshot() {
+            return Err(invalid("shadow products need an immutable packed snapshot"));
+        }
+        let key = self.key();
+        let len = match store.resource_len(&key) {
+            Ok(len) => len,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(resource_io(&key, e)),
+        };
+        let mut offset = self.header_len() as u64;
+        let header = read_range(store, &key, len, 0..offset, read_grant)?;
+        if &header[..8] != MAGIC || &header[8..PREFIX_BYTES] != self.digest.as_bytes() {
+            return Err(invalid(
+                "shadow product has an incompatible version or source recipe",
+            ));
+        }
+        let mut tiers = Vec::with_capacity(self.mesh.lods.len());
+        for (chunk, source) in header[PREFIX_BYTES..].chunks_exact(4).zip(&self.mesh.lods) {
+            let vertices = u32::from_le_bytes(chunk.try_into().unwrap());
+            check_count(vertices, source)?;
+            let vertex_bytes = u64::from(vertices) * self.layout.stride() as u64;
+            let end = offset
+                .checked_add(vertex_bytes + u64::from(source.indices) * 4)
+                .ok_or_else(|| invalid("shadow product layout overflow"))?;
+            tiers.push(ShadowTier {
+                vertices,
+                indices: source.indices,
+                error: source.error,
+                bytes: offset..end,
+            });
+            offset = end;
+        }
+        if offset != len {
+            return Err(invalid(
+                "shadow product length differs from its tier layout",
+            ));
+        }
+        Ok(Some(ShadowProduct {
+            key,
+            store: store.clone(),
+            layout: self.layout,
+            bounds: self.mesh.bounds,
+            len,
+            tiers,
+        }))
+    }
+}
+
+fn check_count(count: u32, source: &MeshLod) -> Result<(), WorldError> {
+    if count == 0 || count > source.vertices.min(source.indices) {
+        return Err(invalid("invalid compact shadow vertex count"));
+    }
+    Ok(())
+}
+
+fn read_range(
+    vfs: &Vfs,
+    key: &str,
+    len: u64,
+    range: Range<u64>,
+    grant: u64,
+) -> Result<Vec<u8>, WorldError> {
+    let bound = Vfs::range_read_bound(range.clone(), len)
+        .ok_or_else(|| invalid("invalid shadow product range"))?;
+    if bound > grant {
+        return Err(WorldError::ReadGrant {
+            key: key.into(),
+            required_bytes: bound,
+            available_bytes: grant,
+        });
+    }
+    Ok(vfs
+        .read_range_exact_measured(key, range, len)
+        .map_err(|e| resource_io(key, e))?
+        .bytes)
+}
+
+pub struct ShadowProduct {
+    key: String,
+    store: Vfs,
+    layout: ShadowLayout,
+    bounds: Bounds,
+    len: u64,
+    tiers: Vec<ShadowTier>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShadowTier {
+    pub vertices: u32,
+    pub indices: u32,
+    pub error: f32,
+    pub bytes: Range<u64>,
+}
+
+impl ShadowProduct {
+    pub fn header_read_bound(&self) -> u64 {
+        Vfs::range_read_bound(0..self.tiers[0].bytes.start, self.len).unwrap()
+    }
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+    pub fn layout(&self) -> ShadowLayout {
+        self.layout
+    }
+    pub fn tiers(&self) -> &[ShadowTier] {
+        &self.tiers
+    }
+    pub fn read_bound(&self, level: usize) -> Option<u64> {
+        Vfs::range_read_bound(self.tiers.get(level)?.bytes.clone(), self.len)
+    }
+
+    /// Validated interleaved little-endian vertices followed by little-endian u32 triangles.
+    pub fn read_tier(&self, level: usize, read_grant: u64) -> Result<Vec<u8>, WorldError> {
+        let tier = self
+            .tiers
+            .get(level)
+            .ok_or_else(|| invalid("unknown shadow tier"))?;
+        let bytes = read_range(
+            &self.store,
+            &self.key,
+            self.len,
+            tier.bytes.clone(),
+            read_grant,
+        )?;
+        let stride = self.layout.stride();
+        let (vertices, indices) = bytes.split_at(tier.vertices as usize * stride);
+        for vertex in vertices.chunks_exact(stride) {
+            let float = |i: usize| f32::from_le_bytes(vertex[i..i + 4].try_into().unwrap());
+            if !self.bounds.contains([float(0), float(4), float(8)])
+                || (self.layout == ShadowLayout::PositionUv
+                    && !(float(12).is_finite() && float(16).is_finite()))
+            {
+                return Err(invalid("invalid shadow vertex"));
+            }
+        }
+        for index in indices.chunks_exact(4) {
+            if u32::from_le_bytes(index.try_into().unwrap()) >= tier.vertices {
+                return Err(invalid("invalid shadow vertex index"));
+            }
+        }
+        Ok(bytes)
+    }
+}

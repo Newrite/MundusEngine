@@ -9,6 +9,7 @@ use mundus_world::{Bounds, MeshAsset, MeshGeometry, MeshLod, MeshSkin, MeshVerte
 use serde::Deserialize;
 
 pub mod forest_lods;
+pub mod shadow;
 mod tangents;
 
 #[derive(Deserialize)]

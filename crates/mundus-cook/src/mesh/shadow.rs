@@ -1,0 +1,329 @@
+//! Shared incremental compiler for exact rigid caster streams.
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    error::Error,
+    ffi::OsString,
+    fs,
+    io::{self, BufWriter, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+use mundus_vfs::{DeltaPublication, Mount, Vfs, publish_delta_if_current};
+use mundus_world::{
+    MeshGeometry, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
+    shadow_geometry::{ShadowLayout, ShadowProduct, ShadowRecipe, SourceRaster},
+};
+
+pub type CompileError = Box<dyn Error + Send + Sync>;
+mod offline;
+pub use offline::prewarm;
+#[cfg(test)]
+mod tests;
+const STORE_MARKER: &str = "shadow-geometry/store-v1";
+const STORE_BYTES: &[u8] = b"mundus private rigid shadow geometry v1\n";
+
+/// Aggregate work limits per reconciliation. Packed integrity block reads count in full.
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowWork {
+    pub source_bytes: u64,
+    pub product_header_bytes: u64,
+    pub staged_bytes: u64,
+    /// Includes the VFS transaction catalog.
+    pub publish_bytes: u64,
+}
+
+#[derive(Default, Debug)]
+pub struct ShadowBuild {
+    pub built: usize,
+    pub reused: usize,
+    pub source_bytes: u64,
+    pub staged_bytes: u64,
+}
+
+pub struct ShadowCompiler {
+    source: Vfs,
+    world: WorldIndex,
+    meshes: BTreeMap<String, usize>,
+}
+
+impl ShadowCompiler {
+    pub fn open(source: Vfs, world_grant: u64) -> Result<Self, CompileError> {
+        if !source.is_packed_snapshot() {
+            return Err("shadow compiler requires an immutable effective source".into());
+        }
+        let len = source.resource_len(WORLD_INDEX_KEY)?;
+        if len > world_grant {
+            return Err("shadow world metadata exceeds read grant".into());
+        }
+        let world = WorldIndex::from_bytes(
+            &source
+                .read_range_exact_measured(WORLD_INDEX_KEY, 0..len, len)?
+                .bytes,
+        )?;
+        if world.representation != WorldRepresentation::Cooked {
+            return Err("shadow compiler requires a cooked world".into());
+        }
+        let meshes = world
+            .meshes
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id.clone(), i))
+            .collect();
+        Ok(Self {
+            source,
+            world,
+            meshes,
+        })
+    }
+
+    /// All supported registered stock bases, coalesced by mesh and depth layout.
+    pub fn selections(&self) -> BTreeSet<(&str, ShadowLayout)> {
+        self.world
+            .base_objects
+            .iter()
+            .filter_map(|base| ShadowLayout::for_base(base).ok())
+            .filter(|(id, _)| self.world.meshes[self.meshes[*id]].skin.is_none())
+            .collect()
+    }
+
+    pub fn recipe(
+        &self,
+        mesh_id: &str,
+        layout: ShadowLayout,
+    ) -> Result<Result<ShadowRecipe<'_>, SourceRaster>, CompileError> {
+        let index = self
+            .meshes
+            .get(mesh_id)
+            .ok_or_else(|| format!("unknown shadow source mesh {mesh_id}"))?;
+        Ok(
+            ShadowRecipe::resolve(&self.source, &self.world.meshes[*index], layout)?
+                .ok_or(SourceRaster::Deformed),
+        )
+    }
+
+    /// Resolve an explicitly supplied compatible stream before the private cache.
+    pub fn lookup(
+        &self,
+        recipe: &ShadowRecipe<'_>,
+        cache: &ShadowCache,
+        read_grant: u64,
+    ) -> Result<Option<ShadowProduct>, CompileError> {
+        if !recipe.matches_source(&self.source) {
+            return Err("shadow recipe belongs to another source snapshot".into());
+        }
+        if let Some(product) = recipe.lookup(&self.source, read_grant)? {
+            return Ok(Some(product));
+        }
+        match &cache.snapshot {
+            Some(store) => Ok(recipe.lookup(store, read_grant)?),
+            None => Ok(None),
+        }
+    }
+
+    /// One worker transaction, with exact source raster remaining usable throughout.
+    /// Re-open and retry a superseded writer after a WouldBlock error. Fence live
+    /// installation with the request generation in the caller.
+    pub fn reconcile<'a>(
+        &self,
+        cache: &mut ShadowCache,
+        selections: impl IntoIterator<Item = (&'a str, ShadowLayout)>,
+        grant: ShadowWork,
+        current: impl Fn() -> bool,
+    ) -> Result<ShadowBuild, CompileError> {
+        let mut stats = ShadowBuild::default();
+        let mut planned = BTreeMap::new();
+        let mut header_grant = grant.product_header_bytes;
+        for (id, layout) in selections {
+            check_current(&current)?;
+            let Ok(recipe) = self.recipe(id, layout)? else {
+                continue;
+            };
+            planned.entry(recipe.key()).or_insert(recipe);
+        }
+        let mut stage = None;
+        let mut changed = Vec::new();
+        for (key, recipe) in planned {
+            check_current(&current)?;
+            // Missing keys cost no payload I/O. A hit reads just its bounded header.
+            if let Some(product) = self.lookup(&recipe, cache, header_grant)? {
+                header_grant -= product.header_read_bound();
+                stats.reused += 1;
+                continue;
+            }
+            let stage = match &stage {
+                Some(stage) => stage,
+                None => stage.insert(
+                    tempfile::Builder::new()
+                        .prefix(".shadow-geometry-")
+                        .tempdir_in(cache.path.parent().unwrap())?,
+                ),
+            };
+            let mut out = BufWriter::new(crate::staged_file(stage.path(), &key)?);
+            let size = compile(&self.source, &recipe, &mut out, grant, &mut stats, &current)?;
+            out.flush()?;
+            stats.staged_bytes += size;
+            stats.built += 1;
+            changed.push(key);
+        }
+        let Some(stage) = stage else {
+            check_current(&current)?;
+            return Ok(stats);
+        };
+        if cache.snapshot.is_none() {
+            if STORE_BYTES.len() as u64 > grant.staged_bytes - stats.staged_bytes {
+                return Err("shadow store marker exceeds staging grant".into());
+            }
+            crate::staged_file(stage.path(), STORE_MARKER)?.write_all(STORE_BYTES)?;
+            stats.staged_bytes += STORE_BYTES.len() as u64;
+            changed.push(STORE_MARKER.to_owned());
+        }
+        let keys: Vec<_> = changed.iter().map(String::as_str).collect();
+        // The first publication must atomically establish ownership of this private pack.
+        let marker = if cache.snapshot.is_none() {
+            STORE_MARKER
+        } else {
+            keys[0]
+        };
+        publish_delta_if_current(
+            &Vfs::new(vec![Mount::loose(stage.path())?]),
+            &cache.path,
+            DeltaPublication {
+                marker,
+                expected_marker: None,
+                changed: &keys,
+                removed: &[],
+                aliases: &[],
+                max_written_bytes: grant.publish_bytes,
+            },
+            &current,
+        )?;
+        cache.refresh(&current)?;
+        check_current(&current)?;
+        Ok(stats)
+    }
+}
+
+pub struct ShadowCache {
+    path: PathBuf,
+    snapshot: Option<Vfs>,
+}
+
+impl ShadowCache {
+    pub fn open<'a>(
+        path: &Path,
+        authored_roots: impl IntoIterator<Item = &'a Path>,
+        current: impl Fn() -> bool,
+    ) -> Result<Self, CompileError> {
+        let path = crate::hlod::dedicated_output(path, authored_roots)?;
+        let mut cache = Self {
+            path,
+            snapshot: None,
+        };
+        cache.refresh(&current)?;
+        Ok(cache)
+    }
+
+    fn refresh(&mut self, current: &impl Fn() -> bool) -> Result<(), CompileError> {
+        let mount = match Mount::packed_if_current(&self.path, current) {
+            Ok(mount) => mount,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.snapshot = None;
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let store = Vfs::new(vec![mount]);
+        if store.resource_len(STORE_MARKER)? != STORE_BYTES.len() as u64
+            || store.read(STORE_MARKER)? != STORE_BYTES
+        {
+            return Err("unrecognized shadow geometry store".into());
+        }
+        self.snapshot = Some(store);
+        Ok(())
+    }
+
+    pub fn beside(base_pack: &Path) -> Result<PathBuf, CompileError> {
+        let mut name = OsString::from(base_pack.file_name().ok_or("expected a named base pack")?);
+        name.push(".shadow-geometry-v1");
+        Ok(base_pack.with_file_name(name))
+    }
+}
+
+fn check_current(current: &impl Fn() -> bool) -> io::Result<()> {
+    if !current() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "shadow source request was revoked",
+        ));
+    }
+    Ok(())
+}
+
+fn compile(
+    source: &Vfs,
+    recipe: &ShadowRecipe<'_>,
+    out: &mut BufWriter<fs::File>,
+    grant: ShadowWork,
+    stats: &mut ShadowBuild,
+    current: &impl Fn() -> bool,
+) -> Result<u64, CompileError> {
+    let mesh = recipe.mesh();
+    let layout = recipe.layout();
+    let header_len = recipe.header_len();
+    let mut size = header_len as u64;
+    let available = grant.staged_bytes - stats.staged_bytes;
+    if size > available {
+        return Err("shadow header exceeds staging grant".into());
+    }
+    out.seek(SeekFrom::Start(size))?;
+    let mut counts = Vec::with_capacity(mesh.lods.len());
+    let source_len = mesh.byte_len().unwrap();
+    for (level, lod) in mesh.lods.iter().enumerate() {
+        check_current(current)?;
+        let range = mesh.range(level).unwrap();
+        let bound = Vfs::range_read_bound(range.clone(), source_len).unwrap();
+        if bound > grant.source_bytes - stats.source_bytes {
+            return Err("shadow source exceeds work grant".into());
+        }
+        let read = source.read_range_exact_measured(&mesh.key, range, source_len)?;
+        stats.source_bytes += read.payload_bytes_read;
+        let geometry = mesh.decode_lod(level, &read.bytes)?;
+        drop(read);
+        let (vertices, indices) = remap(layout, geometry);
+        let count = u32::try_from(vertices.len() / layout.stride())?;
+        let bytes = vertices.len() as u64 + u64::from(lod.indices) * 4;
+        if bytes > available - size {
+            return Err("shadow stream exceeds staging grant".into());
+        }
+        out.write_all(&vertices)?;
+        for index in indices {
+            out.write_all(&index.to_le_bytes())?;
+        }
+        counts.push(count);
+        size += bytes;
+    }
+    out.seek(SeekFrom::Start(0))?;
+    out.write_all(&recipe.header(&counts)?)?;
+    Ok(size)
+}
+
+fn remap(layout: ShadowLayout, mut geometry: MeshGeometry) -> (Vec<u8>, Vec<u32>) {
+    let mut unique = HashMap::new();
+    let mut bytes = Vec::new();
+    for index in &mut geometry.indices {
+        let v = geometry.vertices[*index as usize];
+        let uv = match layout {
+            ShadowLayout::Position => [0.; 2],
+            ShadowLayout::PositionUv => v.uv,
+        };
+        let words = [v.position[0], v.position[1], v.position[2], uv[0], uv[1]].map(f32::to_bits);
+        *index = *unique.entry(words).or_insert_with(|| {
+            let remapped = (bytes.len() / layout.stride()) as u32;
+            for word in &words[..layout.stride() / 4] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            remapped
+        });
+    }
+    (bytes, geometry.indices)
+}

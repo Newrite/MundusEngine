@@ -34,6 +34,16 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
     if let [command, rest @ ..] = args.as_slice() {
+        if command == Path::new("shadow-geometry") {
+            let [output, source, overlays @ ..] = rest else {
+                return Err("usage: mundus-cook shadow-geometry <private-pack> <source-pack> [overlay-pack ...]".into());
+            };
+            let roots: Vec<_> = std::iter::once(source).chain(overlays).cloned().collect();
+            let receipt =
+                mesh::shadow::prewarm(output, &roots, || true).map_err(|e| e as Box<dyn Error>)?;
+            println!("Shadow geometry {receipt:?}");
+            return Ok(());
+        }
         if command == Path::new("hlod") {
             return hlod_command::run(rest);
         }
@@ -91,6 +101,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "       mundus-cook --loose [--placement-pages] <source-loose> <fresh-loose-destination> [user-layer]\n",
                 "       mundus-cook texture [base_color_srgb|normal_xy|metallic_roughness] <source.png> <destination>\n",
                 "       mundus-cook mesh <source.json> <new-output-directory>\n",
+                "       mundus-cook shadow-geometry <private-pack> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook forest-lods <new-pack> <recipe-key> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook hlod [--recipe-root <loose-dir>] <derived-pack> <recipe-key> <source-pack> [overlay-pack ...]",
             )
@@ -201,6 +212,20 @@ fn run() -> Result<(), Box<dyn Error>> {
             cache.terrain_tiles.built,
             cache.terrain_tiles.reused,
         );
+        // The optional acceleration store has its own atomic publication. The base
+        // remains usable if the process exits here, or the cache volume is full.
+        let shadow = mesh::shadow::ShadowCache::beside(destination).and_then(|output| {
+            let authoring_inputs =
+                std::iter::once(source.as_path()).chain(user_layer.map(PathBuf::as_path));
+            let output = mundus_cook::hlod::dedicated_output(&output, authoring_inputs)?;
+            mesh::shadow::prewarm(&output, std::slice::from_ref(destination), || true)
+        });
+        match shadow {
+            Ok(receipt) => println!("Shadow geometry {receipt:?}"),
+            Err(error) => eprintln!(
+                "Published base world. Optional shadow geometry prewarm deferred: {error}"
+            ),
+        }
     }
     Ok(())
 }

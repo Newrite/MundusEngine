@@ -1,0 +1,308 @@
+use super::*;
+use mundus_vfs::publish;
+use serde_json::{Value, json};
+
+const MESH_KEY: &str = "world/portal-lab/meshes/receiver.mesh";
+const WORK: ShadowWork = ShadowWork {
+    source_bytes: 1 << 20,
+    product_header_bytes: 1 << 20,
+    staged_bytes: 1 << 20,
+    publish_bytes: 1 << 20,
+};
+
+fn pack(root: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+    let dir = tempfile::tempdir_in(root).unwrap();
+    for &(key, bytes) in files {
+        crate::staged_file(dir.path(), key)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+    let path = root.join(name);
+    publish(&Vfs::new(vec![Mount::loose(dir.path()).unwrap()]), &path).unwrap();
+    path
+}
+
+fn world() -> Value {
+    let mut record: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../data/rtgi-wall/world/portal-lab/index.json"
+    ))
+    .unwrap();
+    record["representation"] = json!("cooked");
+    record["meshes"][0]["lods"] =
+        json!([{"vertices":4,"indices":6,"error":0},{"vertices":3,"indices":3,"error":0.2}]);
+    record["textures"] =
+        json!([{"id":"mask","key":"mask.rgba8","width":1,"height":1,"format":"base_color_srgb"}]);
+    let mut masked = record["base_objects"][0].clone();
+    masked["id"] = json!("masked");
+    masked["alpha"] = json!({"mode":"mask","cutoff":0.5});
+    masked["base_color_texture"] = json!("mask");
+    record["base_objects"].as_array_mut().unwrap().push(masked);
+    record
+}
+
+fn mesh() -> Vec<u8> {
+    let vertices = [
+        ([0., 0., 0.], [0., 0.]),
+        ([1., 0., 0.], [1., 0.]),
+        ([0., 1., 0.], [0., 1.]),
+        ([0., 0., 0.], [0.25, 0.]),
+    ];
+    let mut body = Vec::new();
+    for (count, indices) in [(4, &[0u32, 1, 2, 2, 1, 3][..]), (3, &[2, 1, 0][..])] {
+        for &(position, uv) in &vertices[..count] {
+            for word in position.into_iter().chain([0f32, 0., 1.]).chain(uv) {
+                body.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        for index in indices {
+            body.extend_from_slice(&index.to_le_bytes());
+        }
+    }
+    body
+}
+
+fn open(roots: &[&Path]) -> ShadowCompiler {
+    ShadowCompiler::open(
+        Vfs::new(roots.iter().map(|p| Mount::packed(p).unwrap()).collect()),
+        1 << 20,
+    )
+    .unwrap()
+}
+
+#[test]
+fn exact_streams_preserve_winding_uv_seams_and_authored_lod_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let bytes = mesh();
+    let base = pack(
+        temp.path(),
+        "base",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&world()).unwrap()),
+            (MESH_KEY, &bytes),
+        ],
+    );
+    let compiler = open(&[&base]);
+    let mut cache =
+        ShadowCache::open(&temp.path().join("cache"), [base.as_path()], || true).unwrap();
+    let stats = compiler
+        .reconcile(&mut cache, compiler.selections(), WORK, || true)
+        .unwrap();
+    assert_eq!(stats.built, 2);
+    for (layout, expected) in [(ShadowLayout::Position, 3), (ShadowLayout::PositionUv, 4)] {
+        let recipe = compiler.recipe("receiver-panel", layout).unwrap().unwrap();
+        let product = compiler.lookup(&recipe, &cache, 1 << 20).unwrap().unwrap();
+        assert_eq!(product.tiers()[0].vertices, expected);
+        assert_eq!(product.tiers()[1].error, 0.2);
+        assert!(product.read_tier(0, 0).is_err());
+        for (level, tier) in product.tiers().iter().enumerate() {
+            let cooked = product
+                .read_tier(level, product.read_bound(level).unwrap())
+                .unwrap();
+            let (vertices, indices) = cooked.split_at(tier.vertices as usize * layout.stride());
+            let range = recipe.mesh().range(level).unwrap();
+            let source = recipe
+                .mesh()
+                .decode_lod(level, &bytes[range.start as usize..range.end as usize])
+                .unwrap();
+            for (compact, original) in indices.chunks_exact(4).zip(&source.indices) {
+                let slot = u32::from_le_bytes(compact.try_into().unwrap()) as usize;
+                let vertex = &vertices[slot * layout.stride()..][..layout.stride()];
+                let original = source.vertices[*original as usize];
+                let expected: Vec<_> = original
+                    .position
+                    .into_iter()
+                    .chain(original.uv)
+                    .take(layout.stride() / 4)
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                assert_eq!(vertex, expected);
+            }
+        }
+    }
+    let warm = compiler
+        .reconcile(
+            &mut cache,
+            compiler.selections(),
+            ShadowWork {
+                source_bytes: 0,
+                staged_bytes: 0,
+                publish_bytes: 0,
+                ..WORK
+            },
+            || true,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            warm.reused,
+            warm.built,
+            warm.source_bytes,
+            warm.staged_bytes
+        ),
+        (2, 0, 0, 0)
+    );
+}
+
+#[test]
+fn interrupted_and_denied_prewarm_retry_and_overlays_resolve_changed_products() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut record = world();
+    let mut body = mesh();
+    let base = pack(
+        temp.path(),
+        "base",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&record).unwrap()),
+            (MESH_KEY, &body),
+        ],
+    );
+    let output = ShadowCache::beside(&base).unwrap();
+    let compiler = open(&[&base]);
+    let mut cache = ShadowCache::open(&output, [base.as_path()], || true).unwrap();
+    assert!(
+        compiler
+            .reconcile(&mut cache, compiler.selections(), WORK, || false)
+            .is_err()
+    );
+    assert!(
+        compiler
+            .reconcile(
+                &mut cache,
+                compiler.selections(),
+                ShadowWork {
+                    publish_bytes: 1,
+                    ..WORK
+                },
+                || true
+            )
+            .is_err()
+    );
+    let first = prewarm(&output, std::slice::from_ref(&base), || true).unwrap();
+    assert_eq!((first.built, first.reused), (2, 0));
+    record["base_objects"][0]["color"] = json!([0.3, 0.2, 0.1]);
+    record["base_objects"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["alpha"]["cutoff"] = json!(0.87);
+    let overlay = pack(
+        temp.path(),
+        "material",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&record).unwrap()),
+            ("mask.rgba8", &[0, 0, 0, 127]),
+        ],
+    );
+    let warm = prewarm(&output, &[base.clone(), overlay.clone()], || true).unwrap();
+    assert_eq!((warm.built, warm.reused, warm.source_bytes), (0, 2, 0));
+    body[..4].copy_from_slice(&0.25f32.to_le_bytes());
+    let changed = pack(temp.path(), "changed", &[(MESH_KEY, &body)]);
+    let rebuilt = prewarm(&output, &[base.clone(), overlay, changed.clone()], || true).unwrap();
+    assert_eq!((rebuilt.built, rebuilt.reused), (2, 0));
+    let original = prewarm(&output, std::slice::from_ref(&base), || true).unwrap();
+    assert_eq!((original.built, original.reused), (0, 2));
+    // A shipped compatible product resolves without any private output on this host.
+    let baked = open(&[&base, &changed, &output]);
+    let mut empty = ShadowCache::open(
+        &temp.path().join("fresh"),
+        [base.as_path(), changed.as_path(), output.as_path()],
+        || true,
+    )
+    .unwrap();
+    let stats = baked
+        .reconcile(
+            &mut empty,
+            baked.selections(),
+            ShadowWork {
+                source_bytes: 0,
+                staged_bytes: 0,
+                publish_bytes: 0,
+                ..WORK
+            },
+            || true,
+        )
+        .unwrap();
+    assert_eq!((stats.built, stats.reused), (0, 2));
+}
+
+#[test]
+fn stock_fallback_for_unknown_material_behavior() {
+    let record = WorldIndex::from_bytes(&serde_json::to_vec(&world()).unwrap()).unwrap();
+    let mut base = record.base_objects[0].clone();
+    base.alpha = mundus_world::BaseAlpha::Blend { opacity: 0.3 };
+    assert_eq!(ShadowLayout::for_base(&base), Err(SourceRaster::Blended));
+    base.alpha = mundus_world::BaseAlpha::Mask { cutoff: 0.5 };
+    assert_eq!(
+        ShadowLayout::for_base(&base),
+        Err(SourceRaster::MissingMask)
+    );
+    assert_eq!(
+        ShadowLayout::for_base(&record.base_objects[1]),
+        Err(SourceRaster::Primitive)
+    );
+}
+
+#[test]
+fn sparse_reconciliation_preserves_other_products_across_writers_and_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut record = world();
+    let mut other_mesh = record["meshes"][0].clone();
+    other_mesh["id"] = json!("other");
+    other_mesh["key"] = json!("other.mesh");
+    record["meshes"].as_array_mut().unwrap().push(other_mesh);
+    let mut other_base = record["base_objects"][0].clone();
+    other_base["id"] = json!("other-base");
+    other_base["geometry"]["mesh"] = json!("other");
+    record["base_objects"]
+        .as_array_mut()
+        .unwrap()
+        .push(other_base);
+    let mut other_body = mesh();
+    other_body[..4].copy_from_slice(&0.5f32.to_le_bytes());
+    let base = pack(
+        temp.path(),
+        "base",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&record).unwrap()),
+            (MESH_KEY, &mesh()),
+            ("other.mesh", &other_body),
+        ],
+    );
+    let output = ShadowCache::beside(&base).unwrap();
+    let compiler = open(&[&base]);
+    let open_cache = || ShadowCache::open(&output, [base.as_path()], || true).unwrap();
+    let mut first = open_cache();
+    let mut second = open_cache();
+    let one = [("other", ShadowLayout::Position)];
+    assert_eq!(
+        compiler
+            .reconcile(&mut first, one, WORK, || true)
+            .unwrap()
+            .built,
+        1
+    );
+    let race = compiler
+        .reconcile(&mut second, one, WORK, || true)
+        .unwrap_err();
+    assert_eq!(
+        race.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let rest = prewarm(&output, std::slice::from_ref(&base), || true).unwrap();
+    assert_eq!((rest.built, rest.reused), (2, 1));
+    other_body[..4].copy_from_slice(&0.75f32.to_le_bytes());
+    let overlay = pack(temp.path(), "overlay", &[("other.mesh", &other_body)]);
+    let modified = open(&[&base, &overlay]);
+    let old_recipe = compiler
+        .recipe("other", ShadowLayout::Position)
+        .unwrap()
+        .unwrap();
+    assert!(
+        modified
+            .lookup(&old_recipe, &first, WORK.product_header_bytes)
+            .is_err()
+    );
+    let changed = prewarm(&output, &[base, overlay], || true).unwrap();
+    assert_eq!((changed.built, changed.reused), (1, 2));
+}

@@ -17,6 +17,7 @@ mod placement_pages;
 mod portal;
 mod records;
 pub mod shadow_atlas;
+pub mod shadow_geometry;
 mod skin;
 pub mod sun_horizon;
 mod terrain;
