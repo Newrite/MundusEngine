@@ -14,6 +14,7 @@ use std::{
 };
 
 use crate::frame_budget::FrameBudget;
+use bevy::tasks::{AsyncComputeTaskPool, TaskPool};
 use mundus_world::Bounds;
 
 const MODEL_RECLAIM_PROBES_PER_ROOM: usize = 8;
@@ -525,6 +526,7 @@ pub(super) struct PageRoom {
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
     pub resident: BTreeMap<PlacementPageId, PageDraws>,
     pub announced_view: Option<RoomView>,
+    pub(super) main_ready_once: bool,
     shadow_revision: Arc<AtomicU64>,
     demand: Option<PageDemand>,
     logged_coverage: bool,
@@ -617,23 +619,36 @@ enum PageInput {
     },
 }
 
-struct PageLoad {
+struct PageJob {
+    request: PageRequest,
+    reserved: Reservation,
+    input: PageInput,
+}
+
+struct PageTicket {
     request: PageRequest,
     reserved: Reservation,
     cancelled: Arc<AtomicBool>,
-    task: Task<Option<Result<PreparedPage, String>>>,
+}
+
+type WorkerResult = Option<Result<PreparedPage, String>>;
+
+struct PageLoad {
+    tickets: Vec<PageTicket>,
+    task: Task<Vec<WorkerResult>>,
 }
 
 struct PageCompletion {
     request: PageRequest,
     reserved: Reservation,
-    result: Option<Result<PreparedPage, String>>,
+    result: WorkerResult,
 }
 
 #[derive(Default)]
 pub(super) struct PageWork {
     loads: Vec<PageLoad>,
     ready: VecDeque<PublishPage>,
+    bootstrap_stage_debt: Duration,
 }
 
 impl PageWork {
@@ -644,7 +659,8 @@ impl PageWork {
     pub(super) fn loading(&self) -> Option<&str> {
         self.loads
             .first()
-            .map(|load| load.request.space.as_str())
+            .and_then(|load| load.tickets.first())
+            .map(|ticket| ticket.request.space.as_str())
             .or_else(|| self.ready.front().map(|page| page.request.space.as_str()))
     }
 
@@ -652,13 +668,15 @@ impl PageWork {
     pub(super) fn reading(&self, generation: Entity) -> bool {
         self.loads
             .iter()
-            .any(|load| load.request.generation == generation)
+            .flat_map(|load| &load.tickets)
+            .any(|ticket| ticket.request.generation == generation)
     }
 
     fn reservations(&self) -> Reservation {
         self.loads
             .iter()
-            .map(|load| load.reserved)
+            .flat_map(|load| &load.tickets)
+            .map(|ticket| ticket.reserved)
             .chain(self.ready.iter().map(|page| page.reserved))
             .fold(Reservation::default(), |sum, active| Reservation {
                 read_bytes: sum.read_bytes + active.read_bytes,
@@ -668,7 +686,8 @@ impl PageWork {
     fn queued_ids(&self, generation: Entity) -> HashSet<PlacementPageId> {
         self.loads
             .iter()
-            .map(|load| &load.request)
+            .flat_map(|load| &load.tickets)
+            .map(|ticket| &ticket.request)
             .chain(self.ready.iter().map(|page| &page.request))
             .filter(|request| request.generation == generation)
             .map(|request| request.id)
@@ -679,6 +698,10 @@ impl PageWork {
         self.loads.len()
     }
 
+    pub(super) fn active_read_pages(&self) -> usize {
+        self.loads.iter().map(|load| load.tickets.len()).sum()
+    }
+
     fn take_completed(
         &mut self,
         mut owns: impl FnMut(&PageRequest) -> bool,
@@ -686,22 +709,26 @@ impl PageWork {
         let mut completions = Vec::new();
         let mut cursor = 0;
         while let Some(load) = self.loads.get_mut(cursor) {
-            if !owns(&load.request) {
-                // Cancellation is checked between stages. Keep the reservation
-                // until the worker has returned even when we reject its result.
-                load.cancelled.store(true, Ordering::Relaxed);
+            for ticket in &load.tickets {
+                if !owns(&ticket.request) {
+                    // Keep each reservation until its worker has returned.
+                    ticket.cancelled.store(true, Ordering::Relaxed);
+                }
             }
-            if let Some(result) = block_on(poll_once(&mut load.task)) {
+            if let Some(results) = block_on(poll_once(&mut load.task)) {
                 let load = self.loads.swap_remove(cursor);
-                completions.push(PageCompletion {
-                    request: load.request,
-                    reserved: load.reserved,
-                    result: if load.cancelled.load(Ordering::Relaxed) {
-                        None
-                    } else {
-                        result
+                assert_eq!(load.tickets.len(), results.len(), "one result per page");
+                completions.extend(load.tickets.into_iter().zip(results).map(
+                    |(ticket, result)| PageCompletion {
+                        request: ticket.request,
+                        reserved: ticket.reserved,
+                        result: if ticket.cancelled.load(Ordering::Relaxed) {
+                            None
+                        } else {
+                            result
+                        },
                     },
-                });
+                ));
             } else {
                 cursor += 1;
             }
@@ -808,6 +835,7 @@ impl PageRoom {
             environment: prepared.environment,
             resident: BTreeMap::new(),
             announced_view: None,
+            main_ready_once: false,
             shadow_revision: Arc::new(AtomicU64::new(0)),
             demand: None,
             logged_coverage: false,
@@ -976,6 +1004,7 @@ impl PageRoom {
         &'a self,
         work: &PageWork,
         generation: Entity,
+        required_only: bool,
     ) -> impl Iterator<Item = PageDescriptor> + use<'a> {
         let queued = work.queued_ids(generation);
         let refresh = match &self.source {
@@ -985,13 +1014,27 @@ impl PageRoom {
         let ranked = self
             .demand
             .iter()
-            .flat_map(|d| &d.ranked)
+            .flat_map(move |d| {
+                let len = if required_only {
+                    d.required.len()
+                } else {
+                    d.ranked.len()
+                };
+                &d.ranked[..len]
+            })
             .map(|&i| self.source.descriptor(i))
             .filter(move |page| !refresh.is_some_and(|ids| ids.contains(&page.id)));
         refresh
             .into_iter()
             .flatten()
             .filter_map(|&id| self.source.index_of(id))
+            .filter(move |index| {
+                !required_only
+                    || self
+                        .demand
+                        .as_ref()
+                        .is_some_and(|d| d.required.binary_search(index).is_ok())
+            })
             .map(|i| self.source.descriptor(i))
             .chain(ranked)
             .filter(move |page| {
@@ -1001,6 +1044,48 @@ impl PageRoom {
                         .get(&page.id)
                         .is_none_or(|draws| draws.revision != page.revision)
             })
+    }
+
+    fn job(
+        &self,
+        page: PageDescriptor,
+        space: &str,
+        generation: Entity,
+        scene: Option<&SpaceScene>,
+    ) -> Option<PageJob> {
+        let input = match &self.source {
+            PageSource::Packed(source) => PageInput::Packed(source.clone()),
+            PageSource::Authoring(catalog) => {
+                let scene = scene?;
+                let selected = catalog.page(page.id).expect("current authored page");
+                let rows = selected
+                    .ordinals
+                    .iter()
+                    .map(|&ordinal| scene.placements[ordinal].clone())
+                    .collect();
+                let previous = self
+                    .resident
+                    .get(&page.id)
+                    .map(|published| (published.draws.root, published.draws.authoring_snapshot()));
+                PageInput::Authoring {
+                    rows,
+                    ordinals: selected.ordinals.clone(),
+                    previous,
+                }
+            }
+        };
+        Some(PageJob {
+            request: PageRequest {
+                space: space.to_owned(),
+                generation,
+                id: page.id,
+                revision: page.revision,
+            },
+            reserved: Reservation {
+                read_bytes: page.input_bytes,
+            },
+            input,
+        })
     }
 }
 
@@ -1183,7 +1268,6 @@ pub(super) fn schedule(
         {
             continue;
         }
-        let model_page_budget = stream.model_page_budget.clone();
         let Some((generation, pages)) = stream
             .resident
             .get(space)
@@ -1191,60 +1275,81 @@ pub(super) fn schedule(
         else {
             continue;
         };
-        let forest_leaves = pages
-            .packed_source()
-            .and_then(|source| stream.forest_leaf_bases(source));
         let Some(bounds) = index.space(space).map(|space| space.bounds) else {
             continue;
         };
-        for page in pages.candidates(&stream.page_work, generation) {
+        let settings = batches::BatchSettings {
+            origin: bounds.min,
+            cell_meters: cell,
+            capacity,
+            forest_leaves: pages
+                .packed_source()
+                .and_then(|source| stream.forest_leaf_bases(source)),
+            model_page_budget: stream.model_page_budget.clone(),
+        };
+        let scene = editor.and_then(|editor| editor.world.scene(space));
+        if space == main
+            && pages.is_authoring()
+            && !pages.main_ready_once
+            && delay.is_zero()
+            && let Some(scene) = scene
+        {
+            let mut required = pages
+                .candidates(&stream.page_work, generation, true)
+                .take_while(|page| page.revision == 0)
+                .peekable();
+            if required.peek().is_some() {
+                let pool = AsyncComputeTaskPool::try_get()
+                    .map_or_else(|| &**IoTaskPool::get(), |pool| &**pool);
+                let workers = jobs
+                    .min(pool.thread_num().max(1))
+                    .saturating_sub(stream.page_work.loads.len());
+                let allowance = crate::frame_budget::repay_frame_debt(
+                    &mut stream.page_work.bootstrap_stage_debt,
+                    stream.placement_page_apply_budget,
+                );
+                if let Some(allowance) = allowance
+                    && workers > 0
+                {
+                    let mut groups: Vec<Vec<_>> = (0..workers).map(|_| Vec::new()).collect();
+                    let mut frame = FrameBudget::new(allowance, Instant::now);
+                    while let Some(job) = frame.run(|| {
+                        let page = required.next()?;
+                        if !can_read(reserved.read_bytes, page.input_bytes, read_budget) {
+                            return None;
+                        }
+                        let job = pages.job(page, space, generation, Some(scene))?;
+                        reserved.read_bytes += job.reserved.read_bytes;
+                        Some(job)
+                    }) {
+                        groups[(frame.completed - 1) % workers].push(job);
+                    }
+                    stream.page_work.bootstrap_stage_debt = frame.spent.saturating_sub(allowance);
+                    stream.page_work.loads.extend(
+                        groups
+                            .into_iter()
+                            .filter(|group| !group.is_empty())
+                            .map(|group| start_pages(group, index, settings.clone(), delay, pool)),
+                    );
+                }
+                return;
+            }
+        }
+        for page in pages.candidates(&stream.page_work, generation, false) {
             let read_bytes = page.input_bytes;
             if !can_read(reserved.read_bytes, read_bytes, read_budget) {
                 // Retain the oldest distance priority until it can be funded.
                 return;
             }
-            let input = match &pages.source {
-                PageSource::Packed(source) => PageInput::Packed(source.clone()),
-                PageSource::Authoring(catalog) => {
-                    let Some(scene) = editor.and_then(|editor| editor.world.scene(space)) else {
-                        continue;
-                    };
-                    let selected = catalog.page(page.id).expect("current authored page");
-                    let rows = selected
-                        .ordinals
-                        .iter()
-                        .map(|&ordinal| scene.placements[ordinal].clone())
-                        .collect();
-                    let previous = pages.resident.get(&page.id).map(|published| {
-                        (published.draws.root, published.draws.authoring_snapshot())
-                    });
-                    PageInput::Authoring {
-                        rows,
-                        ordinals: selected.ordinals.clone(),
-                        previous,
-                    }
-                }
+            let Some(job) = pages.job(page, space, generation, scene) else {
+                continue;
             };
-            let reservation = Reservation { read_bytes };
-            let request = PageRequest {
-                space: space.to_owned(),
-                generation,
-                id: page.id,
-                revision: page.revision,
-            };
-            stream.page_work.loads.push(start_page(
-                request,
-                reservation,
-                input,
+            stream.page_work.loads.push(start_pages(
+                vec![job],
                 index,
-                batches::BatchSettings {
-                    origin: bounds.min,
-                    cell_meters: cell,
-                    capacity,
-                    forest_leaves: forest_leaves.clone(),
-                    model_page_budget: model_page_budget.clone(),
-                },
+                settings.clone(),
                 delay,
+                IoTaskPool::get(),
             ));
             reserved.read_bytes += read_bytes;
             if stream.page_work.loads.len() >= jobs {
@@ -1258,78 +1363,114 @@ fn can_read(in_use: u64, bytes: u64, budget: u64) -> bool {
     in_use == 0 || bytes <= budget.saturating_sub(in_use)
 }
 
-fn start_page(
-    request: PageRequest,
-    reserved: Reservation,
+struct WorkerPage {
+    id: PlacementPageId,
+    generation: Entity,
     input: PageInput,
+    cancelled: Arc<AtomicBool>,
+}
+
+fn start_pages(
+    jobs: Vec<PageJob>,
     index: &SceneIndex,
     settings: batches::BatchSettings,
     delay: Duration,
+    pool: &TaskPool,
 ) -> PageLoad {
     let slots = index.2.clone();
     let world = index.0.clone();
-    let id = request.id;
-    let generation = request.generation;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let flag = cancelled.clone();
-    let task = IoTaskPool::get().spawn(async move {
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
+    let (tickets, inputs): (Vec<_>, Vec<_>) = jobs.into_iter().map(|job| {
+        let PageJob { request, reserved, input } = job;
+        let (id, generation) = (request.id, request.generation);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        debug!(space = %request.space, ?id, ?generation, bytes = reserved.read_bytes, "placement page requested");
+        (
+            PageTicket { request, reserved, cancelled: cancelled.clone() },
+            WorkerPage { id, generation, input, cancelled },
+        )
+    }).unzip();
+    let task = pool.spawn(async move {
+        inputs
+            .into_iter()
+            .map(|page| prepare_page(page, &world, &slots, settings.clone(), delay))
+            .collect()
+    });
+    PageLoad { tickets, task }
+}
+
+fn prepare_page(
+    page: WorkerPage,
+    world: &mundus_world::WorldIndex,
+    slots: &crate::ModelSlots,
+    settings: batches::BatchSettings,
+    delay: Duration,
+) -> WorkerResult {
+    let WorkerPage {
+        id,
+        generation,
+        input,
+        cancelled,
+    } = page;
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let read_started = Instant::now();
+    let (records, owner, previous) = {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.worker.placement_page.read").entered();
+        match input {
+            PageInput::Packed(source) => (
+                source.read_page(id).map_err(|error| error.to_string()),
+                PageOwner::Packed(Arc::downgrade(&source)),
+                None,
+            ),
+            PageInput::Authoring {
+                rows,
+                ordinals,
+                previous,
+            } => (Ok(rows), PageOwner::Authoring(ordinals), previous),
         }
-        if flag.load(Ordering::Relaxed) {
-            return None;
-        }
-        let read_started = Instant::now();
-        let (records, owner, previous) = {
-            #[cfg(feature = "tracy")]
-            let _zone = info_span!("streaming.worker.placement_page.read").entered();
-            match input {
-                PageInput::Packed(source) => (
-                    source.read_page(id).map_err(|error| error.to_string()),
-                    PageOwner::Packed(Arc::downgrade(&source)),
-                    None,
-                ),
-                PageInput::Authoring { rows, ordinals, previous } => {
-                    (Ok(rows), PageOwner::Authoring(ordinals), previous)
-                }
+    };
+    let read = read_started.elapsed();
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let prepare_started = Instant::now();
+    let placements = records.and_then(|records| {
+        PreparedPlacements::new(
+            records,
+            world,
+            slots,
+            matches!(owner, PageOwner::Authoring(_)),
+        )
+    });
+    let prepare = prepare_started.elapsed();
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(placements.map(|placements| {
+        let batch_started = Instant::now();
+        let prepared = if let Some((draw_root, previous)) = previous {
+            PreparedPage::AuthoringRefresh {
+                draw_root,
+                poses: authoring::PoseRefresh::new(placements, Some(previous), world, slots),
+            }
+        } else {
+            let batches = batches::BatchPlan::build(&placements, world, slots, settings);
+            PreparedPage::Admission {
+                owner,
+                placements,
+                batches,
             }
         };
-        let read = read_started.elapsed();
-        if flag.load(Ordering::Relaxed) {
-            return None;
-        }
-        let prepare_started = Instant::now();
-        let placements = records.and_then(|records| {
-            PreparedPlacements::new(records, &world, &slots, matches!(owner, PageOwner::Authoring(_)))
-        });
-        let prepare = prepare_started.elapsed();
-        if flag.load(Ordering::Relaxed) {
-            return None;
-        }
-        Some(placements.map(|placements| {
-            let batch_started = Instant::now();
-            let prepared = if let Some((draw_root, previous)) = previous {
-                PreparedPage::AuthoringRefresh {
-                    draw_root,
-                    poses: authoring::PoseRefresh::new(placements, Some(previous), &world, &slots),
-                }
-            } else {
-                let batches = batches::BatchPlan::build(&placements, &world, &slots, settings);
-                PreparedPage::Admission { owner, placements, batches }
-            };
-            debug!(?id, ?generation, read_validate_us = %read.as_micros(),
-                prepare_us = %prepare.as_micros(), batch_plan_us = %batch_started.elapsed().as_micros(),
-                "placement page prepared");
-            prepared
-        }))
-    });
-    debug!(space = %request.space, ?id, ?generation, bytes = reserved.read_bytes, "placement page requested");
-    PageLoad {
-        request,
-        reserved,
-        cancelled,
-        task,
-    }
+        debug!(?id, ?generation, read_validate_us = %read.as_micros(),
+            prepare_us = %prepare.as_micros(), batch_plan_us = %batch_started.elapsed().as_micros(),
+            "placement page prepared");
+        prepared
+    }))
 }
 
 fn owns(
@@ -1440,7 +1581,15 @@ fn apply_ready(world: &mut World, main: &str, allowance: Duration) {
         .is_some()
     {}
     // A whole page can overrun the allowance. Pay that time before next admission.
-    world.resource_mut::<Stream>().page_apply_debt = frame.spent.saturating_sub(allowance);
+    let mut stream = world.resource_mut::<Stream>();
+    stream.page_apply_debt = frame.spent.saturating_sub(allowance);
+    debug!(
+        pages = frame.completed,
+        remaining = stream.page_work.ready.len(),
+        work_us = %frame.spent.as_micros(),
+        debt_us = %stream.page_apply_debt.as_micros(),
+        "placement page apply window"
+    );
 }
 
 fn publish_page(
@@ -1739,19 +1888,25 @@ mod tests {
         };
         let mut scene =
             SpaceScene::from_bytes(&fs::read(data.join(&definition.scene)).unwrap()).unwrap();
-        scene.placements = [("far", 616.), ("near-first", 8.), ("near-second", 16.)]
-            .into_iter()
-            .map(|(id, x)| Placement {
-                id: id.into(),
-                base: "sculpture".into(),
-                pose: Pose {
-                    translation: [x, 0., -72.],
-                    ..Pose::IDENTITY
-                },
-                marker: None,
-                origin: None,
-            })
-            .collect();
+        scene.placements = [
+            ("far", 616., -72.),
+            ("near-first", 8., -72.),
+            ("near-second", 16., -72.),
+            ("near-west", -8., -72.),
+            ("near-depth", 8., -320.),
+        ]
+        .into_iter()
+        .map(|(id, x, z)| Placement {
+            id: id.into(),
+            base: "sculpture".into(),
+            pose: Pose {
+                translation: [x, 0., z],
+                ..Pose::IDENTITY
+            },
+            marker: None,
+            origin: None,
+        })
+        .collect();
         scene.sun = None;
         let path = base.path().join(&definition.scene);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1767,10 +1922,14 @@ mod tests {
             let mut stream = app.world_mut().resource_mut::<Stream>();
             stream.ray_environment = None;
             stream.static_mesh_batch = true;
+            stream.delay = Duration::ZERO;
+            stream.placement_page_jobs = 1;
+            stream.placement_page_read_bytes = 512;
+            stream.placement_page_apply_budget = Duration::from_millis(10);
         }
         app.world_mut().resource_mut::<Pilot>().pose = Pose::IDENTITY;
         app.insert_resource(ExteriorView {
-            camera_far_meters: Some(110.),
+            camera_far_meters: Some(380.),
             ..default()
         });
         until(&mut app, &|stream| stream.has_placement_pages(&space));
@@ -1784,17 +1943,35 @@ mod tests {
         };
         assert!(publish_test_page(app.world_mut(), &space, near, 8));
         app.update();
+        {
+            let stream = app.world().resource::<Stream>();
+            assert_eq!(stream.page_work.active_reads(), 1);
+            assert_eq!(stream.page_work.active_read_pages(), 2);
+            assert!(stream.page_work.reservations().read_bytes <= stream.placement_page_read_bytes);
+        }
+        until(&mut app, &|stream| {
+            stream.resident[&space]
+                .pages
+                .as_ref()
+                .unwrap()
+                .resident
+                .len()
+                == 3
+        });
         let (root, group, old_context, old_pick) = {
             let mut stream = app.world_mut().resource_mut::<Stream>();
             assert!(stream.placement_page_source(&space).is_none());
             stream.mark_test_view_ready(&space);
             let room = stream.resident.get_mut(&space).unwrap();
             let pages = room.pages.as_mut().unwrap();
-            assert_eq!(pages.demand.as_ref().unwrap().required, vec![0]);
+            assert_eq!(pages.demand.as_ref().unwrap().required, vec![0, 1, 2]);
             assert!(!pages.resident.contains_key(&far));
-            let page = pages.resident.get_mut(&near).unwrap();
+            pages.main_ready_once = true;
+            for page in pages.resident.values_mut() {
+                page.preparation = room.preparation;
+            }
+            let page = pages.resident.get(&near).unwrap();
             assert_eq!(page.draws.static_draws.counts, vec![2]);
-            page.preparation = room.preparation;
             let (root, group) = (page.draws.root, page.draws.assets[0].0);
             let context = stream
                 .placement_pick_context(&space, Entity::PLACEHOLDER)
@@ -1821,7 +1998,8 @@ mod tests {
             let stream = app.world().resource::<Stream>();
             let room = &stream.resident[&space];
             let pages = room.pages.as_ref().unwrap();
-            assert_eq!(pages.demand.as_ref().unwrap().approaching, vec![1]);
+            assert_eq!(pages.demand.as_ref().unwrap().approaching, vec![3]);
+            assert_eq!(stream.page_work.active_read_pages(), 1);
             assert!(!pages.covered_pose(attempted));
         }
         until(&mut app, &|stream| {
@@ -2224,48 +2402,55 @@ mod tests {
     }
 
     #[test]
-    fn completed_worker_bypasses_an_earlier_pending_job() {
+    fn completed_worker_bypasses_an_earlier_pending_job_and_rejects_only_the_stale_page() {
         let pool = IoTaskPool::get_or_init(TaskPool::new);
         let mut work = PageWork::default();
-        let large = Reservation {
-            read_bytes: 19,
-        };
-        let small = Reservation {
-            read_bytes: 11,
-        };
+        let large = Reservation { read_bytes: 19 };
+        let small = Reservation { read_bytes: 11 };
+        let stale = Reservation { read_bytes: 13 };
         work.loads.push(PageLoad {
-            request: request(1),
-            reserved: large,
-            cancelled: Arc::new(AtomicBool::new(false)),
+            tickets: vec![PageTicket {
+                request: request(1),
+                reserved: large,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }],
             task: pool.spawn(std::future::pending()),
         });
         work.loads.push(PageLoad {
-            request: request(2),
-            reserved: small,
-            cancelled: Arc::new(AtomicBool::new(false)),
+            tickets: vec![
+                PageTicket {
+                    request: request(2),
+                    reserved: small,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+                PageTicket {
+                    request: request(3),
+                    reserved: stale,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+            ],
             task: pool.spawn(async {
-                Some(Ok(PreparedPage::Admission {
-                    owner: PageOwner::Packed(Weak::new()),
-                    placements: PreparedPlacements {
-                        ray: None,
-                        records: Vec::new(),
-                        index: PlacementIndex::new(Vec::new()),
-                        pose_bytes: 0,
-                        skinned_bounds: Vec::new(),
-                    },
-                    batches: batches::BatchPlan::default(),
-                }))
+                vec![
+                    Some(Ok(PreparedPage::Admission {
+                        owner: PageOwner::Packed(Weak::new()),
+                        placements: PreparedPlacements {
+                            ray: None,
+                            records: Vec::new(),
+                            index: PlacementIndex::new(Vec::new()),
+                            pose_bytes: 0,
+                            skinned_bounds: Vec::new(),
+                        },
+                        batches: batches::BatchPlan::default(),
+                    })),
+                    Some(Err("stale input".into())),
+                ]
             }),
         });
-        assert_eq!(
-            work.reservations(),
-            Reservation {
-                read_bytes: 30,
-            }
-        );
+        assert_eq!(work.reservations(), Reservation { read_bytes: 43 });
         let started = Instant::now();
         let completed = loop {
-            if let Some(done) = work.take_completed(|_| true).pop() {
+            let done = work.take_completed(|ticket| ticket.id != request(3).id);
+            if !done.is_empty() {
                 break done;
             }
             assert!(
@@ -2274,13 +2459,18 @@ mod tests {
             );
             std::thread::yield_now();
         };
-        assert_eq!(completed.request.id, request(2).id);
-        assert_eq!(completed.reserved, small);
-        assert!(completed.result.unwrap().is_ok());
+        let [current, expired] = <[PageCompletion; 2]>::try_from(completed).ok().unwrap();
+        assert_eq!(current.request.id, request(2).id);
+        assert_eq!(current.reserved, small);
+        assert!(current.result.unwrap().is_ok());
+        assert_eq!(expired.request.id, request(3).id);
+        assert_eq!(expired.reserved, stale);
+        assert!(expired.result.is_none());
         assert_eq!(work.reservations(), large);
         let active = work.queued_ids(Entity::PLACEHOLDER);
         assert!(active.contains(&request(1).id));
         assert!(!active.contains(&request(2).id));
+        assert!(!active.contains(&request(3).id));
     }
 
     #[test]

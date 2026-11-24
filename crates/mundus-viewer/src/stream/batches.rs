@@ -12,6 +12,7 @@ use bevy::{
 use mundus_world::hlod::{HlodLevel, HlodNode, donors::geometry::GroupPlacementBases};
 use mundus_world::{BaseAlpha, BaseGeometry, Bounds, WorldIndex};
 
+#[derive(Clone)]
 pub(super) struct BatchSettings {
     pub origin: [f32; 3],
     pub cell_meters: NonZeroU32,

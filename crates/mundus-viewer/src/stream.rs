@@ -2680,6 +2680,7 @@ pub fn gpu_readiness(
                     if ready_view != pages.announced_view {
                         pages.announced_view = ready_view;
                         if let Some(view) = ready_view {
+                            pages.main_ready_once |= view.camera == main;
                             info!(
                                 "GPU ready {name} view={} shadows_enabled={} resident_pages={}",
                                 if view.camera == main { "main" } else { "portal" },
@@ -3184,7 +3185,8 @@ pub fn stream_spaces(
             || target.is_some_and(|target| stream.has_placement_pages(target))
         {
             let started = Instant::now();
-            let before = stream.page_work.active_reads();
+            let before = stream.page_work.active_read_pages();
+            let workers_before = stream.page_work.active_reads();
             placement_pages::schedule(
                 &mut stream,
                 &index,
@@ -3193,9 +3195,10 @@ pub fn stream_spaces(
                 target,
                 device.as_deref(),
             );
-            let submitted = stream.page_work.active_reads() - before;
+            let submitted = stream.page_work.active_read_pages() - before;
             if submitted != 0 {
-                debug!(submitted, dispatch_us = %started.elapsed().as_micros(), "placement page dispatch");
+                let workers = stream.page_work.active_reads() - workers_before;
+                debug!(submitted, workers, dispatch_us = %started.elapsed().as_micros(), "placement page dispatch");
             }
         }
         return;
