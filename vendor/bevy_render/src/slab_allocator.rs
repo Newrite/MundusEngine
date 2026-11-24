@@ -161,7 +161,7 @@ pub enum SlabGroupError {
     InvalidSize,
     /// Growth was declined. All tentative ranges have been returned.
     Deferred {
-        /// Additional buffer descriptor bytes the group would have committed.
+        /// Lowest additional descriptor-byte offer declined for this group.
         additional_buffer_bytes: u64,
     },
 }
@@ -547,40 +547,57 @@ where
     /// A first resize costs the full replacement descriptor while its source
     /// remains live. Extending the same planned resize costs only its increment.
     ///
-    /// The callback runs once when positive additional bytes are required and
-    /// is skipped for a zero-cost group. On error, no keys or growth are
-    /// published. Callers must commit the stage and upload each accepted key.
+    /// The callback is skipped for a zero-cost group. A positive offer first
+    /// prefers packing into existing slabs. If declined, a strictly cheaper
+    /// placement may be offered once. Returning false must leave no reservation;
+    /// returning true commits the group and ends the offers. On error, no keys
+    /// or growth are published. Commit the stage and upload each accepted key.
     pub fn try_allocate_group(
         &mut self,
         requests: &[SlabRequest<I>],
         settings: &SlabAllocatorSettings,
-        admit_growth: impl FnOnce(u64) -> bool,
+        mut admit_growth: impl FnMut(u64) -> bool,
     ) -> Result<(), SlabGroupError> {
         let mut keys = HashSet::<&I::Key>::default();
-        let mut trial = SlabGroupTrial {
-            stage: self,
-            ranges: Vec::new(),
-            growth: HashMap::default(),
-            fresh: Vec::new(),
-            dedicated: Vec::new(),
-        };
         for request in requests {
-            if trial.stage.allocator.key_to_slab.contains_key(&request.key)
-                || !keys.insert(&request.key)
-            {
+            if self.allocator.key_to_slab.contains_key(&request.key) || !keys.insert(&request.key) {
                 return Err(SlabGroupError::KeyInUse);
             }
-            trial.reserve(request, settings)?;
         }
 
-        let bytes = trial.additional_buffer_bytes()?;
-        if bytes != 0 && !admit_growth(bytes) {
-            return Err(SlabGroupError::Deferred {
-                additional_buffer_bytes: bytes,
-            });
+        let mut denied_cost = None;
+        loop {
+            let mut trial = SlabGroupTrial {
+                stage: self,
+                ranges: Vec::new(),
+                growth: HashMap::default(),
+                fresh: Vec::new(),
+                dedicated: Vec::new(),
+            };
+            for request in requests {
+                trial.reserve(request, settings, denied_cost.is_some())?;
+            }
+
+            let bytes = trial.additional_buffer_bytes()?;
+            if let Some(previous) = denied_cost
+                && bytes >= previous
+            {
+                return Err(SlabGroupError::Deferred {
+                    additional_buffer_bytes: previous,
+                });
+            }
+            if bytes == 0 || admit_growth(bytes) {
+                trial.publish(settings);
+                return Ok(());
+            }
+            if denied_cost.is_some() || trial.growth.is_empty() {
+                return Err(SlabGroupError::Deferred {
+                    additional_buffer_bytes: bytes,
+                });
+            }
+            // Dropping the first trial restores its offsets and capacities.
+            denied_cost = Some(bytes);
         }
-        trial.publish(settings);
-        Ok(())
     }
 
     /// Allocates an object into its own dedicated slab.
@@ -672,6 +689,7 @@ impl<'r, I: SlabItem> SlabGroupTrial<'_, '_, 'r, I> {
         &mut self,
         request: &'r SlabRequest<I>,
         settings: &SlabAllocatorSettings,
+        prefer_lower_cost: bool,
     ) -> Result<(), SlabGroupError> {
         let layout = &request.layout;
         let slot_size = layout
@@ -698,6 +716,7 @@ impl<'r, I: SlabItem> SlabGroupTrial<'_, '_, 'r, I> {
             return Ok(());
         }
 
+        let fresh_capacity = || initial_capacities(settings, slot_size, slots).0;
         let allocator = &mut *self.stage.allocator;
         let candidates = allocator
             .slab_layouts
@@ -714,6 +733,23 @@ impl<'r, I: SlabItem> SlabGroupTrial<'_, '_, 'r, I> {
                 let old_slot_capacity = slab.current_slot_capacity;
                 if let Some(range) = slab.reserve_range(slots, padding, placement, settings) {
                     if slab.current_slot_capacity != old_slot_capacity {
+                        // A resize first replaces the entire live descriptor.
+                        // Once a resize is planned, only its increment is new.
+                        if prefer_lower_cost {
+                            let incremental_slots =
+                                if self.stage.slabs_to_reallocate.contains_key(&id)
+                                    || self.growth.contains_key(&id)
+                                {
+                                    slab.current_slot_capacity - old_slot_capacity
+                                } else {
+                                    slab.current_slot_capacity
+                                };
+                            if incremental_slots > fresh_capacity() {
+                                slab.allocator.free(range.allocation);
+                                slab.current_slot_capacity = old_slot_capacity;
+                                continue;
+                            }
+                        }
                         self.growth
                             .entry(id)
                             .or_insert(SlabToReallocate { old_slot_capacity });
@@ -737,12 +773,11 @@ impl<'r, I: SlabItem> SlabGroupTrial<'_, '_, 'r, I> {
             }
         }
 
-        let (initial_capacity, _) = initial_capacities(settings, slot_size, slots);
         self.fresh.push(FreshSlab {
             first: request,
             slots,
             padding,
-            initial_capacity,
+            initial_capacity: fresh_capacity(),
             slab: None,
         });
         Ok(())
@@ -1748,15 +1783,17 @@ mod tests {
         ];
         for _ in 0..3 {
             // Full 64-byte replacement + new 32-byte slab + dedicated 8.
+            let mut offers = Vec::new();
             assert_eq!(
                 stage.try_allocate_group(&group, &settings, |cost| {
-                    assert_eq!(cost, 104);
+                    offers.push(cost);
                     false
                 }),
                 Err(SlabGroupError::Deferred {
-                    additional_buffer_bytes: 104
+                    additional_buffer_bytes: 72
                 })
             );
+            assert_eq!(offers, [104, 72]);
             assert_eq!(stage.allocator.memory_usage(), before);
             assert_eq!(stage.allocator.next_slab_id, next_id);
             assert_eq!(stage.allocator.key_to_slab.len(), 2);
@@ -1810,7 +1847,7 @@ mod tests {
         assert_eq!(
             stage.try_allocate_group(&[request(4, VERTEX, 4)], &settings, |_| false),
             Err(SlabGroupError::Deferred {
-                additional_buffer_bytes: 32
+                additional_buffer_bytes: 16
             })
         );
         stage
@@ -1824,6 +1861,47 @@ mod tests {
         assert_eq!(after.created_buffer_bytes, 16 + 64);
         assert_eq!(after.detached_buffer_bytes, 16);
         assert_eq!(after.current_buffer_bytes, 64);
+    }
+
+    #[test]
+    fn denied_replacement_can_use_a_cheaper_new_slab() {
+        let (device, queue) = create_dummy_device();
+        let settings = SlabAllocatorSettings {
+            min_slab_size: 16,
+            max_slab_size: 256,
+            growth_factor: 1.5,
+            ..test_settings()
+        };
+        for (budget, expected_offers) in [(16, &[96, 16][..]), (96, &[96][..])] {
+            let mut allocator = SlabAllocator::<TestItem>::new();
+            let mut stage = allocator.stage_allocation();
+            stage
+                .try_allocate_group(&[request(0, VERTEX, 64)], &settings, |cost| cost == 64)
+                .unwrap();
+            stage.commit(&device, &queue);
+
+            let mut stage = allocator.stage_allocation();
+            let mut offers = Vec::new();
+            stage
+                .try_allocate_group(&[request(1, VERTEX, 8)], &settings, |cost| {
+                    offers.push(cost);
+                    cost <= budget
+                })
+                .unwrap();
+            assert_eq!(offers, expected_offers);
+            let added_bytes = *offers.last().unwrap();
+            stage.commit(&device, &queue);
+            let shared = allocator.key_to_slab[&0] == allocator.key_to_slab[&1];
+            assert_eq!(shared, budget == 96);
+            assert_eq!(
+                allocator.memory_usage().created_buffer_bytes,
+                u128::from(64 + added_bytes)
+            );
+            assert_eq!(
+                allocator.memory_usage().detached_buffer_bytes,
+                if shared { 64 } else { 0 }
+            );
+        }
     }
 
     #[test]
