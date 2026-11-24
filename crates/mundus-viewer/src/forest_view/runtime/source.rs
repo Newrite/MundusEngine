@@ -199,7 +199,7 @@ enum SourceGate {
 struct Proof {
     slab: Arc<NodeTierSlab>,
     partition: Arc<ForestSourcePartition>,
-    _reservation: Arc<()>,
+    _reservation: crate::memory::Lease,
 }
 
 impl Proof {
@@ -385,7 +385,7 @@ impl SourceProofs {
             return false;
         }
         let node = completed.slab.packet().parent();
-        let Some(reservation) = stream.reserve_forest_model_bytes(completed.retained_bytes) else {
+        let Some(reservation) = stream.retain_forest_host(completed.retained_bytes) else {
             self.gate(node, SourceGate::Reservation(completed.retained_bytes));
             self.pause(node, Instant::now());
             return false;

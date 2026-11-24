@@ -787,7 +787,7 @@ pub(crate) struct ForestSourcePartition {
     pub coverage: ForestSourceCoverage,
     pages: Box<[ForestSourcePage]>,
     canonical_rows: bool,
-    _projection_reservation: Option<Arc<()>>,
+    _projection_reservation: Option<crate::memory::Lease>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -802,7 +802,7 @@ impl ForestSourcePartition {
     /// placements remain available to stock recovery and secondary views.
     pub(super) fn project_children(
         &self,
-        stream: &mut Stream,
+        stream: &Stream,
         packet: &Arc<NodePacket>,
         coverage: ForestSourceCoverage,
     ) -> Result<Arc<Self>, ForestProjectionRejection> {
@@ -817,8 +817,8 @@ impl ForestSourcePartition {
         let peak = self
             .projection_peak_bytes(stream, packet.request())
             .ok_or(Invalid)?;
-        let reservation = stream
-            .reserve_forest_model_bytes(peak)
+        let mut reservation = stream
+            .reserve_forest_host(peak)
             .ok_or(Budget(peak))?;
         let mut projected = self
             .build_projection(stream, packet, coverage)
@@ -828,16 +828,16 @@ impl ForestSourcePartition {
             .checked_add(Self::PROJECTION_OVERHEAD)
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or(Invalid)?;
-        stream
-            .settle_forest_model_bytes(&reservation, retained)
-            .ok_or(Invalid)?;
+        if retained == 0 || retained > peak {
+            return Err(Invalid);
+        }
+        reservation.confirm_upload(retained, 0);
         projected._projection_reservation = Some(reservation);
         Ok(Arc::new(projected))
     }
 
-    // The projected partition, generation, and retained budget lease each
-    // have two Arc reference counts.
-    const PROJECTION_OVERHEAD: usize = size_of::<Self>() + 6 * size_of::<usize>();
+    // The projected partition and generation each have two Arc reference counts.
+    const PROJECTION_OVERHEAD: usize = size_of::<Self>() + 4 * size_of::<usize>();
 
     fn projection_peak_bytes(&self, stream: &Stream, request: HlodRequest) -> Option<u64> {
         let published = self.published(stream, request)?;

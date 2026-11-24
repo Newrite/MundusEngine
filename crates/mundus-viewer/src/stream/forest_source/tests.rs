@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use bevy::material::OpaqueRendererMethod;
 use mundus_vfs::{Mount, Vfs};
@@ -64,7 +64,22 @@ impl Fixture {
         let mut stream = Stream::new(vfs.clone(), Duration::ZERO);
         stream.placement_page_jobs = 0;
         stream.static_mesh_batch_cell_meters = NonZeroU32::new(256).unwrap();
-        stream.static_mesh_batch_gpu_bytes = 1 << 20;
+        stream.static_mesh_batch = true;
+        crate::memory::install(
+            &mut app,
+            crate::memory::Settings {
+                host_limit_bytes: NonZeroU64::new(1 << 20),
+                ..default()
+            },
+        );
+        let owner = app.world().resource::<crate::memory::Memory>().account(
+            crate::memory::Consumer::StaticModel,
+            crate::memory::BackingKind::Dedicated,
+        );
+        stream.model_page_budget = Some(Arc::new(crate::memory::dedicated_render_budget(
+            owner.clone(),
+        )));
+        stream.model_host_account = Some(owner);
         stream
             .install_effective_placements(
                 &world,
@@ -343,28 +358,32 @@ fn partial_projection_reuses_canonical_whole_draws_and_keeps_sibling_placements(
     let peak = whole
         .projection_peak_bytes(fixture.stream(), REQUEST)
         .unwrap();
+    let available = fixture.stream().forest_host_headroom();
+    let texture = fixture.app.world().resource::<crate::memory::Memory>().account(
+        crate::memory::Consumer::Texture,
+        crate::memory::BackingKind::Dedicated,
+    );
     {
-        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
-        let original_budget = stream.static_mesh_batch_gpu_bytes;
-        let occupied = original_budget - stream.forest_model_available_bytes();
-        stream.static_mesh_batch_gpu_bytes = occupied + peak - 1;
+        let _other_owner = texture.reserve_staged(0, available - peak + 1, 0).unwrap();
         assert!(matches!(
-            whole.project_children(&mut stream, &packet, coverage),
+            whole.project_children(fixture.stream(), &packet, coverage),
             Err(ForestProjectionRejection::Budget(required)) if required == peak
         ));
-        assert_eq!(stream.forest_model_available_bytes(), peak - 1);
-        stream.static_mesh_batch_gpu_bytes = original_budget;
+        assert_eq!(fixture.stream().forest_host_headroom(), peak - 1);
     }
-    let available = fixture.stream().static_batch_bytes();
     let projected = whole
-        .project_children(
-            &mut fixture.app.world_mut().resource_mut::<Stream>(),
-            &packet,
-            coverage,
-        )
+        .project_children(fixture.stream(), &packet, coverage)
         .unwrap();
-    let retained = available - fixture.stream().static_batch_bytes();
-    assert!(retained > 0 && retained < peak);
+    let retained = available - fixture.stream().forest_host_headroom();
+    let expected = projected.retained_bytes() + ForestSourcePartition::PROJECTION_OVERHEAD;
+    assert_eq!(retained, expected as u64);
+    assert!(retained < peak);
+    texture.set_coverage_need(Some(texture.budget()));
+    assert!(!fixture.stream().allows_new_forest_standby());
+    assert!(matches!(
+        whole.project_children(fixture.stream(), &packet, coverage),
+        Err(ForestProjectionRejection::Budget(required)) if required == peak
+    ));
     let original = &fixture.stream().resident[&fixture.source.space().id]
         .pages
         .as_ref()
@@ -398,6 +417,7 @@ fn partial_projection_reuses_canonical_whole_draws_and_keeps_sibling_placements(
             .page_at(fixture.page, Entity::PLACEHOLDER)
             .is_none()
     );
+    texture.set_coverage_need(None);
     let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
     stream
         .resident
@@ -412,8 +432,11 @@ fn partial_projection_reuses_canonical_whole_draws_and_keeps_sibling_placements(
         .draws
         .root = Entity::PLACEHOLDER;
     assert!(projected.residual(&stream, REQUEST, fixture.page).is_none());
+    let shared = Arc::clone(&projected);
     drop(projected);
-    assert_eq!(stream.static_batch_bytes(), available);
+    assert_eq!(stream.forest_host_headroom(), available - retained);
+    drop(shared);
+    assert_eq!(stream.forest_host_headroom(), available);
 }
 
 #[test]
@@ -432,16 +455,12 @@ fn partial_projection_rejects_a_stock_draw_crossing_two_children() {
         .partition
         .unwrap();
     let coverage = ForestSourceCoverage::Children([true, false, false, false]);
-    let available = fixture.stream().forest_model_available_bytes();
+    let available = fixture.stream().forest_host_headroom();
     assert!(matches!(
-        whole.project_children(
-            &mut fixture.app.world_mut().resource_mut::<Stream>(),
-            &packet,
-            coverage,
-        ),
+        whole.project_children(fixture.stream(), &packet, coverage),
         Err(ForestProjectionRejection::Invalid)
     ));
-    assert_eq!(fixture.stream().forest_model_available_bytes(), available);
+    assert_eq!(fixture.stream().forest_host_headroom(), available);
 }
 
 #[test]

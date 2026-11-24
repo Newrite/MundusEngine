@@ -524,7 +524,6 @@ pub(super) struct PreparedPage {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Reservation {
     read_bytes: u64,
-    static_bytes: u64,
 }
 
 struct PageRequest {
@@ -578,12 +577,7 @@ impl PageWork {
             .chain(self.ready.iter().map(|page| page.reserved))
             .fold(Reservation::default(), |sum, active| Reservation {
                 read_bytes: sum.read_bytes + active.read_bytes,
-                static_bytes: sum.static_bytes + active.static_bytes,
             })
-    }
-
-    pub(super) fn reserved_static_bytes(&self) -> u64 {
-        self.reservations().static_bytes
     }
 
     fn queued_ids(&self, generation: Entity) -> HashSet<PlacementPageId> {
@@ -947,17 +941,14 @@ pub(super) fn schedule(
     device: Option<&RenderDevice>,
 ) {
     let jobs = stream.placement_page_jobs;
+    // Bound encoded input waiting for publication. A batch plan owns its
+    // physical permits separately, only for the groups it actually admits.
     let read_budget = stream.placement_page_read_bytes;
     let mut reserved = stream.page_work.reservations();
     if stream.page_work.loads.len() >= jobs || reserved.read_bytes >= read_budget {
         return;
     }
-    let static_budget = stream.static_batch_bytes();
-    let capacity = if static_budget > reserved.static_bytes {
-        device.map_or(0, StaticMeshInstances::capacity)
-    } else {
-        0
-    };
+    let capacity = stream.static_batch_capacity(device);
     let cell = stream.static_mesh_batch_cell_meters;
     let delay = stream.delay;
     for space in std::iter::once(main).chain(portal) {
@@ -991,13 +982,7 @@ pub(super) fn schedule(
                 // Retain the oldest distance priority until it can be funded.
                 return;
             }
-            let static_bytes = static_budget
-                .saturating_sub(reserved.static_bytes)
-                .min(page.placement_count as u64 * StaticMeshInstances::instance_stride());
-            let reservation = Reservation {
-                read_bytes,
-                static_bytes,
-            };
+            let reservation = Reservation { read_bytes };
             let request = PageRequest {
                 space: space.to_owned(),
                 generation,
@@ -1012,14 +997,12 @@ pub(super) fn schedule(
                     origin: bounds.min,
                     cell_meters: cell,
                     capacity,
-                    static_bytes,
                     forest_leaves: forest_leaves.clone(),
                     model_page_budget: model_page_budget.clone(),
                 },
                 delay,
             ));
             reserved.read_bytes += read_bytes;
-            reserved.static_bytes += static_bytes;
             if stream.page_work.loads.len() >= jobs {
                 return;
             }
@@ -1135,15 +1118,9 @@ pub(super) fn poll(
                 }
             }
             Ok(prepared) => {
-                let static_bytes = prepared.batches.reserved_bytes;
-                debug_assert!(static_bytes <= completed.reserved.static_bytes);
-                let reserved = Reservation {
-                    read_bytes: completed.reserved.read_bytes,
-                    static_bytes,
-                };
                 stream.page_work.ready.push_back(PublishPage {
                     request,
-                    reserved,
+                    reserved: completed.reserved,
                     prepared,
                 });
             }
@@ -1351,8 +1328,7 @@ pub(super) fn publish_test_page(
         batches::BatchSettings {
             origin: source.space().bounds.min,
             cell_meters: stream.static_mesh_batch_cell_meters,
-            capacity,
-            static_bytes: stream.static_batch_bytes(),
+            capacity: if stream.static_mesh_batch { capacity } else { 0 },
             forest_leaves: stream.forest_leaf_bases(source),
             model_page_budget: stream.model_page_budget.clone(),
         },
@@ -1411,7 +1387,7 @@ mod tests {
         let pressure = Arc::new(AtomicU64::new(0));
         {
             let mut stream = app.world_mut().resource_mut::<Stream>();
-            stream.static_mesh_batch_gpu_bytes = 1 << 20;
+            stream.static_mesh_batch = true;
             let observed = pressure.clone();
             stream.model_page_budget = Some(Arc::new(DedicatedGpuBudget::new(
                 |_| Some(Box::new(TestModelLease)),
@@ -1723,11 +1699,9 @@ mod tests {
         let mut work = PageWork::default();
         let large = Reservation {
             read_bytes: 19,
-            static_bytes: 200,
         };
         let small = Reservation {
             read_bytes: 11,
-            static_bytes: 100,
         };
         work.loads.push(PageLoad {
             request: request(1),
@@ -1757,7 +1731,6 @@ mod tests {
             work.reservations(),
             Reservation {
                 read_bytes: 30,
-                static_bytes: 300
             }
         );
         let started = Instant::now();

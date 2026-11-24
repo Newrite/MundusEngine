@@ -192,8 +192,9 @@ pub(crate) fn install_mesh_budget(app: &mut App) {
         ));
     if let Some(mut stream) = app.world_mut().get_resource_mut::<crate::stream::Stream>() {
         let account = pool.account(Consumer::StaticModel, BackingKind::Dedicated);
-        let budget = Arc::new(dedicated_render_budget(account));
+        let budget = Arc::new(dedicated_render_budget(account.clone()));
         stream.model_page_budget = Some(budget.clone());
+        stream.model_host_account = Some(account);
         app.sub_app_mut(RenderApp).add_systems(
             bevy::render::Render,
             (move |queue: Res<bevy::render::renderer::RenderQueue>| budget.fence_retired(&queue))

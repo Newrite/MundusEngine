@@ -148,7 +148,6 @@ fn select_main(
                     &index.2,
                     ForestStandbyGrant {
                         max_source_draws: input.max_rows,
-                        max_retained_bytes: stream.static_mesh_batch_gpu_bytes,
                     },
                     ForestProjectionCompletion::Renderer(installed.packet.clone(), completed),
                 );
@@ -252,7 +251,6 @@ fn select_reflected(
                         &index.2,
                         ForestStandbyGrant {
                             max_source_draws: input.max_rows,
-                            max_retained_bytes: stream.static_mesh_batch_gpu_bytes,
                         },
                         ForestProjectionCompletion::Reflected(witness),
                     )

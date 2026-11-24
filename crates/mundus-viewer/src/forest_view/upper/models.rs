@@ -77,7 +77,7 @@ pub(in crate::forest_view) struct ModelAllocation {
     pub(in crate::forest_view) indices_per_instance: u32,
     pose_bytes: u64,
     gpu_bytes: u64,
-    _reservation: Arc<()>,
+    _reservation: crate::memory::Lease,
 }
 
 impl Deref for Model {
@@ -449,8 +449,7 @@ pub(in crate::forest_view) fn stage_allocation(
     let page = stream.reserve_forest_model_page(draw.rows)?;
     let gpu_bytes = page.bytes();
     // The stock owner retains one packed affine allocation for a later binding rewrite.
-    let reservation = stream.reserve_forest_model_bytes(pose_bytes)?;
-    let _temporary = stream.reserve_forest_model_bytes(pose_bytes)?;
+    let mut reservation = stream.reserve_forest_host(pose_bytes.checked_mul(2)?)?;
     let mut packed = Vec::with_capacity(draw.rows as usize);
     for run in draw.runs.values() {
         if run.binding_rows.start as usize != packed.len() {
@@ -469,6 +468,7 @@ pub(in crate::forest_view) fn stage_allocation(
         return None;
     }
     let instances = StaticMeshInstances::new(packed.into())?.with_reserved_page(page)?;
+    reservation.confirm_upload(pose_bytes, 0);
     let storage = commands.spawn_empty().id();
     let Some(range) = StaticMeshInstanceRange::new(
         storage,

@@ -1,7 +1,7 @@
 //! Sparse Update projections borrowed from independently submitted live forest roots.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashSet},
     sync::Weak,
 };
 
@@ -82,7 +82,6 @@ struct PreparationBudget {
 enum ScopedStandbyAttempt {
     Ready(Weak<StandbyAttempt>),
     Rejected(Arc<StandbyAttempt>),
-    Denied(Arc<StandbyAttempt>, StandbyCost),
 }
 
 impl ScopedStandbyAttempt {
@@ -90,7 +89,6 @@ impl ScopedStandbyAttempt {
         match self {
             Self::Ready(ready) => ready.upgrade(),
             Self::Rejected(rejected) => Some(rejected.clone()),
-            Self::Denied(rejected, _) => Some(rejected.clone()),
         }
     }
 }
@@ -118,64 +116,7 @@ struct ProjectedSection {
 #[derive(Clone, Default)]
 struct StandbyUsage {
     sections: HashSet<usize>,
-    meshes: HashSet<AssetId<Mesh>>,
-    textures: HashSet<TextureId>,
     draws: usize,
-    bytes: u64,
-}
-
-/// Retain just the logical reservations after admission fails. The denied
-/// section holds no mesh or texture handles and needs no covered-draw replay
-/// until this exact cost fits or its source stamps change.
-struct StandbyCost {
-    draws: usize,
-    meshes: HashMap<AssetId<Mesh>, u64>,
-    textures: HashMap<TextureId, u64>,
-}
-
-impl StandbyCost {
-    fn of(standby: &ForestSourceStandby) -> Self {
-        let mut result = Self {
-            draws: standby.source_draws,
-            meshes: HashMap::new(),
-            textures: HashMap::new(),
-        };
-        for mesh in standby.meshes.values() {
-            result
-                .meshes
-                .entry(mesh.handle.id())
-                .or_insert(mesh.reserved_bytes);
-        }
-        for texture in standby.textures.values() {
-            result
-                .textures
-                .entry(texture.physical)
-                .or_insert(texture.reserved_bytes);
-        }
-        result
-    }
-
-    fn fits(&self, usage: &StandbyUsage, grant: ForestStandbyGrant) -> bool {
-        usage
-            .draws
-            .checked_add(self.draws)
-            .is_some_and(|draws| draws <= grant.max_source_draws)
-            && self
-                .meshes
-                .iter()
-                .filter(|(id, _)| !usage.meshes.contains(id))
-                .map(|(_, &bytes)| bytes)
-                .chain(
-                    self.textures
-                        .iter()
-                        .filter(|(id, _)| !usage.textures.contains(id))
-                        .map(|(_, &bytes)| bytes),
-                )
-                .try_fold(usage.bytes, |current, bytes| {
-                    charge(current, bytes, grant.max_retained_bytes)
-                })
-                .is_some()
-    }
 }
 
 impl StandbyUsage {
@@ -186,16 +127,6 @@ impl StandbyUsage {
         self.draws = self.draws.checked_add(standby.source_draws)?;
         if self.draws > limit.max_source_draws {
             return None;
-        }
-        for mesh in standby.meshes.values() {
-            if self.meshes.insert(mesh.handle.id()) {
-                self.bytes = charge(self.bytes, mesh.reserved_bytes, limit.max_retained_bytes)?;
-            }
-        }
-        for texture in standby.textures.values() {
-            if self.textures.insert(texture.physical) {
-                self.bytes = charge(self.bytes, texture.reserved_bytes, limit.max_retained_bytes)?;
-            }
         }
         Some(())
     }
@@ -258,9 +189,10 @@ impl ScopedForestProjectionCache {
         let mut roots = BTreeMap::new();
         // A new partial section builds its residual page indices. The
         // remaining sections keep their stock demand until their turn.
+        let allow_standby = inputs.stream.allows_new_forest_standby();
         let mut preparation = PreparationBudget {
-            partial: true,
-            standby: true,
+            partial: allow_standby,
+            standby: allow_standby,
             available_bytes: None,
         };
         for (cut, sections) in candidates {
@@ -268,17 +200,17 @@ impl ScopedForestProjectionCache {
             if duplicates.contains(&root) {
                 continue;
             }
-            let mut reservation = usage.clone();
+            let mut candidate_usage = usage.clone();
             if let Some(cut) = self.prepare_root(
                 &view,
                 cut,
                 sections,
                 inputs,
                 grant.standby,
-                &mut reservation,
+                &mut candidate_usage,
                 &mut preparation,
             ) {
-                usage = reservation;
+                usage = candidate_usage;
                 roots.insert(root, Arc::new(cut));
             }
         }
@@ -293,7 +225,7 @@ impl ScopedForestProjectionCache {
         sections: impl IntoIterator<Item = ScopedForestSection<'a>>,
         inputs: &mut ScopedProjectionInputs<'_>,
         grant: ForestStandbyGrant,
-        reservation: &mut StandbyUsage,
+        usage: &mut StandbyUsage,
         preparation: &mut PreparationBudget,
     ) -> Option<ProjectedRoot> {
         let scope = cut.scope;
@@ -350,7 +282,7 @@ impl ScopedForestProjectionCache {
                 source,
                 inputs,
                 grant,
-                reservation,
+                usage,
                 &mut preparation.standby,
             ) else {
                 continue;
@@ -396,7 +328,7 @@ impl ScopedForestProjectionCache {
                     if !preparation.partial
                         || *preparation
                             .available_bytes
-                            .get_or_insert_with(|| inputs.stream.forest_model_available_bytes())
+                            .get_or_insert_with(|| inputs.stream.forest_host_headroom())
                             < *required
                     {
                         return None;
@@ -422,7 +354,7 @@ impl ScopedForestProjectionCache {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Current source and shared standby admission"
+        reason = "Current source and shared fallback draw bound"
     )]
     fn section(
         &mut self,
@@ -432,7 +364,7 @@ impl ScopedForestProjectionCache {
         source: CurrentForestSource<'_>,
         inputs: &ScopedProjectionInputs<'_>,
         grant: ForestStandbyGrant,
-        reservation: &mut StandbyUsage,
+        usage: &mut StandbyUsage,
         prepare: &mut bool,
     ) -> Option<Arc<StandbyAttempt>> {
         let bindings = source.binding_revisions(inputs.stream, address.source_eye)?;
@@ -459,22 +391,17 @@ impl ScopedForestProjectionCache {
             Some((ScopedStandbyAttempt::Ready(_), standby)) => {
                 let ready = standby.reusable.as_ref()?;
                 if is_current(ready) {
-                    let mut next = reservation.clone();
-                    if next.add(ready, grant).is_some() {
-                        *reservation = next;
-                        return Some(standby);
-                    }
-                    Some(ready.clone())
+                    let mut next = usage.clone();
+                    next.add(ready, grant)?;
+                    *usage = next;
+                    return Some(standby);
                 } else {
                     None
                 }
             }
             Some((ScopedStandbyAttempt::Rejected(_), _)) => return None,
-            Some((ScopedStandbyAttempt::Denied(_, cost), _)) if !cost.fits(reservation, grant) => {
-                return None;
-            }
             _ => {
-                if reservation
+                if usage
                     .draws
                     .checked_add(source.replaced_draw_count()?)?
                     > grant.max_source_draws
@@ -496,7 +423,7 @@ impl ScopedForestProjectionCache {
                 .map(Arc::new)
             }
         };
-        let mut attempt = StandbyAttempt {
+        let attempt = StandbyAttempt {
             partition: partition.clone(),
             eye: address.source_eye,
             room: address.room,
@@ -507,22 +434,15 @@ impl ScopedForestProjectionCache {
             reusable,
         };
         if let Some(ready) = &attempt.reusable {
-            let mut next = reservation.clone();
-            if next.add(ready, grant).is_some() {
-                *reservation = next;
-                let attempt = Arc::new(attempt);
-                self.attempted.insert(
-                    address,
-                    ScopedStandbyAttempt::Ready(Arc::downgrade(&attempt)),
-                );
-                return Some(attempt);
-            }
-            let cost = StandbyCost::of(ready);
-            attempt.reusable = None;
+            let mut next = usage.clone();
+            next.add(ready, grant)?;
+            *usage = next;
+            let attempt = Arc::new(attempt);
             self.attempted.insert(
                 address,
-                ScopedStandbyAttempt::Denied(Arc::new(attempt), cost),
+                ScopedStandbyAttempt::Ready(Arc::downgrade(&attempt)),
             );
+            return Some(attempt);
         } else {
             self.attempted
                 .insert(address, ScopedStandbyAttempt::Rejected(Arc::new(attempt)));
@@ -594,7 +514,7 @@ impl ScopedForestProjectionCache {
             .retain(|key, _| self.requested.iter().any(|scope| scope.contains(key)));
         self.attempted.retain(|key, attempt| match attempt {
             ScopedStandbyAttempt::Ready(attempt) => attempt.strong_count() != 0,
-            ScopedStandbyAttempt::Rejected(_) | ScopedStandbyAttempt::Denied(_, _) => {
+            ScopedStandbyAttempt::Rejected(_) => {
                 self.requested.iter().any(|scope| scope.contains(key))
             }
         });
@@ -792,7 +712,6 @@ mod tests {
                     physical,
                     mip: 0,
                     pixels: 4,
-                    reserved_bytes: 20,
                 },
             )]),
             surface_pixels: BTreeMap::new(),
@@ -803,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn views_share_exact_section_and_roots_share_physical_byte_reservations() {
+    fn views_share_the_exact_section_under_a_single_source_draw_bound() {
         let meshes = Assets::<Mesh>::default();
         let images = Assets::<Image>::default();
         let mesh = meshes.reserve_handle();
@@ -814,23 +733,15 @@ mod tests {
         let third = standby(mesh, texture, TextureId::new());
         let grant = ForestStandbyGrant {
             max_source_draws: 6,
-            max_retained_bytes: 50,
         };
         let mut usage = StandbyUsage::default();
         assert!(usage.add(&one, grant).is_some());
         assert!(usage.add(&one, grant).is_some());
-        assert_eq!((usage.draws, usage.bytes), (2, 50));
+        assert_eq!(usage.draws, 2);
         assert!(usage.add(&two, grant).is_some());
-        assert_eq!((usage.draws, usage.bytes), (4, 50));
-
-        // A failed root works on a tentative reservation, so the remaining
-        // current roots keep their complete grant.
-        assert!(usage.clone().add(&third, grant).is_none());
-        assert_eq!((usage.draws, usage.bytes), (4, 50));
-        let cost = StandbyCost::of(&third);
-        assert!(!cost.fits(&usage, grant));
-        assert!(cost.fits(&StandbyUsage::default(), grant));
-        assert!(StandbyCost::of(&two).fits(&usage, grant));
+        assert_eq!(usage.draws, 4);
+        assert!(usage.add(&third, grant).is_some());
+        assert_eq!(usage.draws, 6);
         let smaller = ForestStandbyGrant {
             max_source_draws: 3,
             ..grant
@@ -838,6 +749,6 @@ mod tests {
         let mut usage = StandbyUsage::default();
         assert!(usage.add(&one, smaller).is_some());
         assert!(usage.clone().add(&two, smaller).is_none());
-        assert_eq!((usage.draws, usage.bytes), (2, 50));
+        assert_eq!(usage.draws, 2);
     }
 }

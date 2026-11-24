@@ -925,7 +925,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .static_shadow_lod
             .as_ref()
             .is_some_and(|policy| policy.cooked_upload.is_some());
-    stream.static_mesh_batch_gpu_bytes = settings.static_mesh_batch_gpu_bytes;
+    stream.static_mesh_batch = settings.static_mesh_batch;
     stream.static_mesh_batch_cell_meters = settings.static_mesh_batch_cell_meters;
     stream.static_mesh_batch_spatial_lod = settings.static_mesh_batch_spatial_lod;
     stream.static_mesh_batch_deferred = settings.static_mesh_batch_deferred;

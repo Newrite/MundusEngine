@@ -7,7 +7,7 @@
     "cascade_count": 2,
     "first_cascade_far_meters": 12
   },
-  "static_mesh_batch_gpu_bytes": 1048576,
+  "static_mesh_batch": true,
   "static_mesh_batch_cell_meters": 128,
   "static_mesh_batch_deferred": true,
   "window": {

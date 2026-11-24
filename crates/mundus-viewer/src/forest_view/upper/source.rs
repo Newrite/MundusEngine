@@ -31,7 +31,7 @@ struct SlabPartition {
     slab: Arc<NodeTierSlab>,
     proof: ForestSourcePartition,
     census: ForestSourceCensus,
-    _reservation: Arc<()>,
+    _reservation: crate::memory::Lease,
 }
 
 pub(super) struct SourceUnion {
@@ -187,7 +187,7 @@ impl SlabPartitions {
             census,
         } = completed;
         let parent = slab.packet().parent();
-        let Some(reservation) = stream.reserve_forest_model_bytes(census.retained_bytes as u64)
+        let Some(reservation) = stream.retain_forest_host(census.retained_bytes as u64)
         else {
             self.blocked.insert(parent);
             bevy::log::debug!(

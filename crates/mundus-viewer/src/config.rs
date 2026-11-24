@@ -75,7 +75,7 @@ pub struct Overrides {
     #[serde(deserialize_with = "optional_object")]
     texture_retention: Option<texture_retention::TextureRetention>,
     #[serde(deserialize_with = "specified")]
-    pub static_mesh_batch_gpu_bytes: Option<u64>,
+    pub static_mesh_batch: Option<bool>,
     #[serde(deserialize_with = "specified")]
     static_mesh_batch_cell_meters: Option<NonZeroU32>,
     #[serde(deserialize_with = "specified")]
@@ -907,7 +907,7 @@ pub struct Settings {
     pub static_shadow_lod: Option<StaticShadowLod>,
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
-    pub static_mesh_batch_gpu_bytes: u64,
+    pub static_mesh_batch: bool,
     pub static_mesh_batch_cell_meters: NonZeroU32,
     pub static_mesh_batch_spatial_lod: bool,
     pub main_spatial_middle_lod: bool,
@@ -1004,9 +1004,9 @@ impl Overrides {
                 } else {
                     MeshAttachments::Placements
                 }),
-            static_mesh_batch_gpu_bytes: self
-                .static_mesh_batch_gpu_bytes
-                .or(file.static_mesh_batch_gpu_bytes)
+            static_mesh_batch: self
+                .static_mesh_batch
+                .or(file.static_mesh_batch)
                 .unwrap_or_default(),
             static_mesh_batch_cell_meters: file
                 .static_mesh_batch_cell_meters
@@ -1573,10 +1573,10 @@ impl Overrides {
             if !settings.static_mesh_batch_spatial_lod
                 || !settings.main_spatial_middle_lod
                 || !settings.main_spatial_visual_projection
-                || settings.static_mesh_batch_gpu_bytes == 0
+                || !settings.static_mesh_batch
                 || settings.mesh_retained_detail_bytes == 0
             {
-                return Err("main_forest_distance_lod requires main spatial LODs and static batch and retained detail budgets".into());
+                return Err("main_forest_distance_lod requires main spatial LODs, static mesh batching and retained mesh detail".into());
             }
         }
         Ok(settings)
@@ -2496,7 +2496,7 @@ mod tests {
         fs::write(
             &path,
             r#"{
-                "static_mesh_batch_gpu_bytes": 67108864,
+                "static_mesh_batch": true,
                 "static_mesh_batch_cell_meters": 256,
                 "mesh_retained_detail_bytes": 2097152,
                 "texture_read_ahead": false,
@@ -2528,7 +2528,7 @@ mod tests {
 
         let file_only = resolve_args(config.clone().into_iter());
         assert!(!file_only.texture_read_ahead);
-        assert_eq!(file_only.static_mesh_batch_gpu_bytes, 64 << 20);
+        assert!(file_only.static_mesh_batch);
         assert_eq!(file_only.static_mesh_batch_cell_meters.get(), 256);
         assert_eq!(file_only.mesh_retained_detail_bytes, 2097152);
         assert_eq!(file_only.resolution.physical_size().to_array(), [800, 450]);
@@ -2612,7 +2612,7 @@ mod tests {
     fn omitted_fields_keep_previous_startup_defaults() {
         let settings = resolve_args(std::iter::empty());
         assert!(settings.texture_read_ahead);
-        assert_eq!(settings.static_mesh_batch_gpu_bytes, 0);
+        assert!(!settings.static_mesh_batch);
         assert!(!settings.static_mesh_batch_deferred);
         assert!(
             Overrides::from_json(br#"{"static_mesh_batch_deferred":true}"#)

@@ -51,7 +51,6 @@ pub(crate) struct ForestViewCut<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForestStandbyGrant {
     pub max_source_draws: usize,
-    pub max_retained_bytes: u64,
 }
 
 struct MeshStandby {
@@ -64,7 +63,6 @@ struct TextureStandby {
     physical: TextureId,
     mip: u32,
     pixels: u32,
-    reserved_bytes: u64,
 }
 
 #[derive(PartialEq)]
@@ -227,6 +225,10 @@ impl ForestProjectionCache {
                 && attempt.grant == grant
         };
         if !self.attempted.as_ref().is_some_and(matches) {
+            if !stream.allows_new_forest_standby() {
+                self.attempted = None;
+                return None;
+            }
             let reusable = ForestSourceStandby::prepare(
                 cut.packet, source, stream, geometry, textures, materials, slots, grant,
             )
@@ -404,7 +406,7 @@ impl ForestSourceStandby {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 out.meshes.entry((mesh_slot, level))
             {
-                out.retained_bytes = charge(out.retained_bytes, bytes, grant.max_retained_bytes)?;
+                out.retained_bytes = out.retained_bytes.checked_add(bytes)?;
                 entry.insert(MeshStandby {
                     handle: mesh.clone(),
                     reserved_bytes: bytes,
@@ -433,14 +435,12 @@ impl ForestSourceStandby {
                 {
                     let tail = texture.layout()?.tail(mip)?;
                     let reserved_bytes = tail.range.end - tail.range.start;
-                    out.retained_bytes =
-                        charge(out.retained_bytes, reserved_bytes, grant.max_retained_bytes)?;
+                    out.retained_bytes = out.retained_bytes.checked_add(reserved_bytes)?;
                     entry.insert(TextureStandby {
                         handle: handle.clone(),
                         physical,
                         mip,
                         pixels: (texture.width.max(texture.height) >> mip).max(1),
-                        reserved_bytes,
                     });
                 }
                 Some(slot)
@@ -532,10 +532,6 @@ impl ForestSourceStandby {
                 .is_some_and(|(current, _, bytes)| current == level && bytes == mesh.reserved_bytes)
         })
     }
-}
-
-fn charge(current: u64, bytes: u64, limit: u64) -> Option<u64> {
-    current.checked_add(bytes).filter(|&next| next <= limit)
 }
 
 impl ForestResidualProjection {

@@ -16,7 +16,7 @@
   "mesh": {
     "read_bytes": 16777216
   },
-  "static_mesh_batch_gpu_bytes": 33554432,
+  "static_mesh_batch": true,
   "static_mesh_batch_cell_meters": 128,
   "terrain": {
     "gpu_bytes": 201326592,

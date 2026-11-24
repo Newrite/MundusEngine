@@ -99,7 +99,6 @@ fn select_main(mut input: Selection, mut cache: ResMut<ForestProjectionCache>) {
         max_roots_per_view: input.startup.request_max_nodes(),
         standby: ForestStandbyGrant {
             max_source_draws: input.startup.source_draw_grant(),
-            max_retained_bytes: input.stream.static_mesh_batch_gpu_bytes,
         },
     };
     let cuts: Vec<_> = input

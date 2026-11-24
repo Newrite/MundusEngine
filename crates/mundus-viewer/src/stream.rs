@@ -545,8 +545,8 @@ pub struct Stream {
     placement_assets: PlacementAssets,
     resident: BTreeMap<String, Resident>,
     pub(crate) model_page_budget: Option<Arc<bevy::render::dedicated_memory::DedicatedGpuBudget>>,
-    pub(crate) static_mesh_batch_gpu_bytes: u64,
-    forest_model_reservations: Vec<(Weak<()>, u64)>,
+    pub(crate) model_host_account: Option<crate::memory::Account>,
+    pub(crate) static_mesh_batch: bool,
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
     pub(crate) static_mesh_batch_spatial_lod: bool,
     pub(crate) planar_lods: bool,
@@ -814,8 +814,8 @@ impl Stream {
             placement_assets: default(),
             resident: BTreeMap::new(),
             model_page_budget: None,
-            static_mesh_batch_gpu_bytes: 0,
-            forest_model_reservations: Vec::new(),
+            model_host_account: None,
+            static_mesh_batch: false,
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
             static_mesh_batch_spatial_lod: false,
             planar_lods: false,
@@ -1840,35 +1840,25 @@ impl Stream {
             .find(|layer| self.resident.values().all(|room| room.layer != *layer))
     }
 
-    fn static_batch_bytes(&self) -> u64 {
-        let left = self.forest_model_reservations.iter().fold(
-            self.static_mesh_batch_gpu_bytes,
-            |left, (lifetime, bytes)| {
-                if lifetime.strong_count() != 0 {
-                    left.saturating_sub(*bytes)
-                } else {
-                    left
-                }
-            },
-        );
-        self.resident
-            .values()
-            .flat_map(Resident::draw_sets)
-            .fold(left, |left, draws| {
-                left.saturating_sub(draws.static_draws.reserved_bytes)
-            })
+    fn forest_host_headroom(&self) -> u64 {
+        self.model_host_account
+            .as_ref()
+            .map_or(0, |account| account.host_headroom(0, false))
     }
 
-    fn forest_model_available_bytes(&self) -> u64 {
-        self.static_batch_bytes()
-            .saturating_sub(self.page_work.reserved_static_bytes())
+    fn static_batch_capacity(&self, device: Option<&RenderDevice>) -> u32 {
+        if self.static_mesh_batch && self.model_page_budget.is_some() {
+            device.map_or(0, StaticMeshInstances::capacity)
+        } else {
+            0
+        }
     }
 
     pub(crate) fn reserve_forest_model_page(
         &self,
         rows: u32,
     ) -> Option<bevy::render::dedicated_memory::DedicatedGpuReservation> {
-        if self.static_mesh_batch_gpu_bytes == 0 || rows == 0 {
+        if !self.static_mesh_batch || rows == 0 {
             return None;
         }
         self.model_page_budget
@@ -1876,28 +1866,29 @@ impl Stream {
             .reserve(u64::from(rows) * StaticMeshInstances::instance_stride())
     }
 
-    pub(crate) fn reserve_forest_model_bytes(&mut self, bytes: u64) -> Option<Arc<()>> {
-        self.forest_model_reservations
-            .retain(|(lifetime, _)| lifetime.strong_count() != 0);
-        if bytes == 0 || bytes > self.forest_model_available_bytes() {
+    pub(crate) fn reserve_forest_host(&self, bytes: u64) -> Option<crate::memory::Lease> {
+        if !self.static_mesh_batch || bytes == 0 {
             return None;
         }
-        let lifetime = Arc::new(());
-        self.forest_model_reservations
-            .push((Arc::downgrade(&lifetime), bytes));
-        Some(lifetime)
+        self.model_host_account
+            .as_ref()?
+            .reserve_staged(0, bytes, 0)
     }
 
-    fn settle_forest_model_bytes(&mut self, lease: &Arc<()>, bytes: u64) -> Option<()> {
-        let (_, charge) = self
-            .forest_model_reservations
-            .iter_mut()
-            .find(|(owner, _)| owner.as_ptr() == Arc::as_ptr(lease))?;
-        if bytes == 0 || bytes > *charge {
-            return None;
-        }
-        *charge = bytes;
-        Some(())
+    pub(crate) fn retain_forest_host(&self, bytes: u64) -> Option<crate::memory::Lease> {
+        let mut lease = self.reserve_forest_host(bytes)?;
+        lease.confirm_upload(bytes, 0);
+        Some(lease)
+    }
+
+    pub(crate) fn allows_new_forest_standby(&self) -> bool {
+        // Source bindings already own their leases. Pressure gates new
+        // standby, while each selector revalidates its current binding first.
+        self.static_mesh_batch
+            && self
+                .model_page_budget
+                .as_ref()
+                .is_none_or(|budget| budget.pressure() == 0)
     }
 
     pub(crate) fn forest_material(
@@ -3161,15 +3152,8 @@ pub fn stream_spaces(
     let vfs = Arc::clone(&stream.vfs);
     let slots = Arc::clone(&index.2);
     let index = Arc::clone(&index.0);
-    // There is a single room admission worker. Its budget cannot shrink before
-    // publication: other rooms may only leave while this request is in flight.
-    let bytes = if input.is_some() || index.representation == mundus_world::WorldRepresentation::Cooked {
-        stream.static_batch_bytes()
-    } else {
-        0
-    };
-    let capacity = if bytes > 0 {
-        device.as_deref().map_or(0, StaticMeshInstances::capacity)
+    let capacity = if input.is_some() || index.representation == mundus_world::WorldRepresentation::Cooked {
+        stream.static_batch_capacity(device.as_deref())
     } else {
         0
     };
@@ -3233,7 +3217,6 @@ pub fn stream_spaces(
                             origin: space.bounds.min,
                             cell_meters,
                             capacity,
-                            static_bytes: bytes,
                             model_page_budget,
                             forest_leaves: None,
                         },

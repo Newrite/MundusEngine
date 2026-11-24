@@ -16,7 +16,6 @@ pub(super) struct BatchSettings {
     pub origin: [f32; 3],
     pub cell_meters: NonZeroU32,
     pub capacity: u32,
-    pub static_bytes: u64,
     pub model_page_budget: Option<Arc<bevy::render::dedicated_memory::DedicatedGpuBudget>>,
     pub forest_leaves: Option<Arc<GroupPlacementBases>>,
 }
@@ -118,9 +117,13 @@ impl BatchPlan {
     ) -> Self {
         let mut plan = Self::default();
         let stride = StaticMeshInstances::instance_stride();
-        let bytes = settings.static_bytes;
         let capacity = settings.capacity.min(256) as usize;
-        if capacity < 2 || bytes / stride < 2 {
+        if capacity < 2
+            || settings
+                .model_page_budget
+                .as_ref()
+                .is_some_and(|budget| budget.pressure() > 0)
+        {
             return plan;
         }
         #[cfg(feature = "tracy")]
@@ -164,17 +167,12 @@ impl BatchPlan {
         }
         // The ordinal tie-break preserves authored order inside each draw.
         candidates.sort_unstable();
-        'runs: for run in candidates.chunk_by(|a, b| a.0 == b.0) {
+        for run in candidates.chunk_by(|a, b| a.0 == b.0) {
             for chunk in run.chunks(capacity) {
-                let available = (bytes - plan.reserved_bytes) / stride;
-                let count = available.min(chunk.len() as u64) as usize;
-                if available < 2 {
-                    break 'runs;
-                }
+                let count = chunk.len();
                 if count < 2 {
                     continue;
                 }
-                let chunk = &chunk[..count];
                 let poses: Vec<_> = chunk
                     .iter()
                     .map(|(_, i)| transform(placements.records[*i].pose).compute_affine())
@@ -208,6 +206,9 @@ impl BatchPlan {
         let groups = plan.groups.iter_mut().map(|group| &mut group.instances);
         if let Some(budget) = &settings.model_page_budget {
             let admitted = StaticMeshInstances::admit_pages(groups, settings.capacity, budget);
+            if admitted == 0 {
+                return Self::default();
+            }
             if admitted < plan.groups.len() {
                 for group in plan.groups.drain(admitted..) {
                     plan.reserved_bytes -= stride * u64::from(group.count);
@@ -319,7 +320,6 @@ mod tests {
                     origin: [-30000.0, -240.0, -30000.0],
                     cell_meters: NonZeroU32::new(128).unwrap(),
                     capacity: 256,
-                    static_bytes: u64::MAX,
                     forest_leaves,
                     model_page_budget,
                 },
@@ -559,7 +559,7 @@ mod tests {
         let placements = PreparedPlacements::new(records, &index.0, &index.2, false).unwrap();
         assert_eq!(placements.pose_bytes, 6 * 8 * 64 * 2);
         let stride = StaticMeshInstances::instance_stride();
-        let build = |cap, bytes| {
+        let build = |cap, model_page_budget| {
             BatchPlan::build(
                 &placements,
                 &index.0,
@@ -568,14 +568,13 @@ mod tests {
                     origin,
                     cell_meters,
                     capacity: cap,
-                    static_bytes: bytes,
                     forest_leaves: None,
-                    model_page_budget: None,
+                    model_page_budget,
                 },
             )
         };
         for cap in [3, 255, 1024] {
-            let plan = build(cap, u64::MAX);
+            let plan = build(cap, None);
             let mut page_end = 0;
             let mut next_first = 0;
             let mut page_bytes = 0;
@@ -672,19 +671,37 @@ mod tests {
             let members = reference.iter().map(Vec::len).sum::<usize>();
             assert_eq!(plan.reserved_bytes, members as u64 * stride);
         }
-        for (cap, bytes) in [(0, u64::MAX), (1, u64::MAX), (256, 2 * stride - 1)] {
-            let plan = build(cap, bytes);
+        let memory = |limit| {
+            let mut app = App::new();
+            crate::memory::install(
+                &mut app,
+                crate::memory::Settings {
+                    streaming_limit_bytes: std::num::NonZeroU64::new(limit),
+                    ..default()
+                },
+            );
+            let owner = app.world().resource::<crate::memory::Memory>().account(
+                crate::memory::Consumer::StaticModel,
+                crate::memory::BackingKind::Dedicated,
+            );
+            Arc::new(crate::memory::dedicated_render_budget(owner))
+        };
+        for plan in [
+            build(0, None),
+            build(1, None),
+            build(256, Some(memory(2 * stride - 1))),
+        ] {
             assert!(plan.groups.is_empty() && plan.by_ordinal.is_empty());
             assert_eq!(plan.reserved_bytes, 0);
         }
-        let partial = build(256, 2 * stride + 1);
-        assert_eq!(partial.reserved_bytes, 2 * stride);
-        assert_eq!(partial.by_ordinal.iter().flatten().count(), 2);
-        for &ordinal in &expected["color"][..2] {
+        let partial = build(256, Some(memory(5 * stride + 1)));
+        assert_eq!(partial.reserved_bytes, 5 * stride);
+        assert_eq!(partial.by_ordinal.iter().flatten().count(), 5);
+        for &ordinal in &expected["color"] {
             assert_eq!(partial.by_ordinal[ordinal], Some(0));
         }
         assert_eq!(partial.groups.len(), 1);
-        assert_eq!(partial.groups[0].instances.instance_range(), 0..2);
-        assert_eq!(partial.groups[0].instances.page_instance_count(), 2);
+        assert_eq!(partial.groups[0].instances.instance_range(), 0..5);
+        assert_eq!(partial.groups[0].instances.page_instance_count(), 5);
     }
 }

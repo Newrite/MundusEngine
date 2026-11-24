@@ -76,7 +76,7 @@
   "mesh": {
     "read_bytes": 33554432
   },
-  "static_mesh_batch_gpu_bytes": 100663296,
+  "static_mesh_batch": true,
   "static_mesh_batch_cell_meters": 128,
   "static_mesh_batch_spatial_lod": true,
   "terrain_detail_radius_meters": 112.0,

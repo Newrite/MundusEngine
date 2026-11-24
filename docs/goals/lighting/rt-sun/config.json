@@ -7,7 +7,7 @@
     "cascade_count": 1,
     "first_cascade_far_meters": 0.5
   },
-  "static_mesh_batch_gpu_bytes": 0,
+  "static_mesh_batch": false,
   "dlaa": false,
   "window": {
     "resolution": [
