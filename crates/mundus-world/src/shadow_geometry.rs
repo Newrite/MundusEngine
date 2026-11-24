@@ -1,15 +1,19 @@
 //! Light-independent, exact depth streams for rigid mesh assets.
 use std::{io, ops::Range};
 
-use mundus_vfs::Vfs;
+use mundus_vfs::{ResourceFingerprint, Vfs};
 
 use crate::{
-    BaseAlpha, BaseGeometry, BaseObject, Bounds, MeshAsset, MeshLod, WorldError, invalid,
-    resource_io,
+    BaseAlpha, BaseGeometry, BaseObject, Bounds, MeshAsset, MeshGeometry, MeshLod, WorldError,
+    invalid, resource_io,
 };
 
 const MAGIC: &[u8; 8] = b"MCAST001";
 const PREFIX_BYTES: usize = 40;
+
+mod source;
+pub use source::ShadowMeshSource;
+use source::TierSource;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ShadowLayout {
@@ -50,9 +54,9 @@ impl ShadowLayout {
     }
 }
 
-/// Resolved from a validated descriptor and its immutable effective packed source.
+/// Resolved from a validated descriptor and an immutable source for its exact bytes.
 pub struct ShadowRecipe<'a> {
-    source: &'a Vfs,
+    source: TierSource<'a>,
     mesh: &'a MeshAsset,
     layout: ShadowLayout,
     digest: blake3::Hash,
@@ -73,16 +77,21 @@ impl<'a> ShadowRecipe<'a> {
             ));
         }
         mesh.validate()?;
-        let body = vfs
-            .resource_fingerprint(&mesh.key, 0)
-            .map_err(|e| resource_io(&mesh.key, e))?
-            .fingerprint;
-        if Some(body.len) != mesh.byte_len() {
-            return Err(invalid(format!(
-                "shadow source length differs for {}",
-                mesh.key
-            )));
-        }
+        let body = source::packed_body(vfs, mesh)?;
+        Ok(Some(Self::from_body(
+            TierSource::Packed(vfs),
+            mesh,
+            layout,
+            body,
+        )))
+    }
+
+    fn from_body(
+        source: TierSource<'a>,
+        mesh: &'a MeshAsset,
+        layout: ShadowLayout,
+        body: ResourceFingerprint,
+    ) -> Self {
         let mut hash = blake3::Hasher::new_derive_key("mundus.shadow-geometry/exact-rigid-v1");
         hash.update(&body.digest);
         hash.update(&[layout.stride() as u8, u8::from(mesh.tangents)]);
@@ -94,19 +103,37 @@ impl<'a> ShadowRecipe<'a> {
             hash.update(&lod.indices.to_le_bytes());
             hash.update(&lod.error.to_le_bytes());
         }
-        Ok(Some(Self {
-            source: vfs,
+        Self {
+            source,
             mesh,
             layout,
             digest: hash.finalize(),
-        }))
+        }
     }
 
     pub fn mesh(&self) -> &MeshAsset {
         self.mesh
     }
     pub fn matches_source(&self, source: &Vfs) -> bool {
-        std::ptr::eq(self.source, source) || self.source.shares_packed_snapshot(source)
+        self.authored_products().is_some_and(|packed| {
+            std::ptr::eq(packed, source) || packed.shares_packed_snapshot(source)
+        })
+    }
+    /// Packed product overrides, available on an immutable authored stack.
+    pub fn authored_products(&self) -> Option<&Vfs> {
+        match self.source {
+            TierSource::Packed(vfs) => Some(vfs),
+            TierSource::Captured(_) => None,
+        }
+    }
+    /// Decode the exact source tier and account for new VFS reads. Captured
+    /// bytes already belong to the admitted source handle.
+    pub fn decode_source_tier(
+        &self,
+        level: usize,
+        read_grant: u64,
+    ) -> Result<(MeshGeometry, u64), WorldError> {
+        self.source.decode(self.mesh, level, read_grant)
     }
     pub fn layout(&self) -> ShadowLayout {
         self.layout

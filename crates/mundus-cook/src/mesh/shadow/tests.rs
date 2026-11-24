@@ -1,6 +1,7 @@
 use super::*;
 use mundus_vfs::publish;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 const MESH_KEY: &str = "world/portal-lab/meshes/receiver.mesh";
 const WORK: ShadowWork = ShadowWork {
@@ -305,4 +306,171 @@ fn sparse_reconciliation_preserves_other_products_across_writers_and_edits() {
     );
     let changed = prewarm(&output, &[base, overlay], || true).unwrap();
     assert_eq!((changed.built, changed.reused), (1, 2));
+}
+
+#[test]
+fn capture_pins_exact_loose_winner_and_attests_stock_tiers_after_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let original = mesh();
+    let mut replacement = original.clone();
+    replacement[..4].copy_from_slice(&0.25f32.to_le_bytes());
+    let base = pack(temp.path(), "base", &[(MESH_KEY, &original)]);
+    let loose = tempfile::tempdir_in(temp.path()).unwrap();
+    crate::staged_file(loose.path(), MESH_KEY)
+        .unwrap()
+        .write_all(&replacement)
+        .unwrap();
+    let loose_mount = Mount::loose(loose.path()).unwrap();
+    let packed_mount = Mount::packed(&base).unwrap();
+    let mixed = Vfs::new(vec![packed_mount.clone(), loose_mount.clone()]);
+    let reversed = Vfs::new(vec![loose_mount, packed_mount.clone()]);
+    let packed = Vfs::new(vec![packed_mount]);
+    let world = WorldIndex::from_bytes(&serde_json::to_vec(&world()).unwrap()).unwrap();
+    let mesh = Arc::new(world.meshes[0].clone());
+    let len = original.len() as u64;
+    let capture = |vfs, grant| {
+        ShadowMeshSource::capture(vfs, mesh.clone(), grant, || true)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(ShadowMeshSource::capture(&mixed, mesh.clone(), len - 1, || true).is_err());
+    let layout = ShadowLayout::PositionUv;
+    let old = capture(&mixed, len);
+    let packed_source = capture(&packed, 0);
+    let lower = capture(&reversed, len);
+    assert_eq!(old.captured_bytes(), len);
+    assert_eq!(packed_source.captured_bytes(), 0);
+    assert_ne!(old.recipe(layout).key(), lower.recipe(layout).key());
+    assert_eq!(
+        lower.recipe(layout).key(),
+        packed_source.recipe(layout).key()
+    );
+    assert_eq!(
+        packed_source.recipe(layout).key(),
+        ShadowRecipe::resolve(&packed, &mesh, layout)
+            .unwrap()
+            .unwrap()
+            .key()
+    );
+    fs::write(loose.path().join(MESH_KEY), &original).unwrap();
+    let new = capture(&mixed, len);
+    assert_eq!(new.recipe(layout).key(), packed_source.recipe(layout).key());
+    let consumed = |bytes: &[u8], level| {
+        let range = mesh.range(level).unwrap();
+        let tier = &bytes[range.start as usize..range.end as usize];
+        mundus_vfs::ResourceFingerprint {
+            len: tier.len() as u64,
+            digest: *blake3::hash(tier).as_bytes(),
+        }
+    };
+    assert_eq!(
+        old.captured_tier_fingerprint(0),
+        Some(consumed(&replacement, 0))
+    );
+    assert_ne!(
+        old.captured_tier_fingerprint(0),
+        Some(consumed(&original, 0))
+    );
+    assert_eq!(
+        new.captured_tier_fingerprint(0),
+        Some(consumed(&original, 0))
+    );
+    assert_eq!(
+        old.captured_tier_fingerprint(1),
+        new.captured_tier_fingerprint(1)
+    );
+    assert!(new.captured_tier_fingerprint(2).is_none());
+    let output = temp.path().join("cache");
+    let mut cache = ShadowCache::open(&output, [base.as_path(), loose.path()], || true).unwrap();
+    let work = ShadowWork {
+        source_bytes: 0,
+        ..WORK
+    };
+    let built = cache.reconcile_asset(&old, layout, work, || true).unwrap();
+    assert_eq!((built.built, built.source_bytes), (1, 0));
+    let product = cache
+        .lookup_asset(&old, layout, WORK.product_header_bytes)
+        .unwrap()
+        .unwrap();
+    let tier = product
+        .read_tier(0, product.read_bound(0).unwrap())
+        .unwrap();
+    assert_eq!(tier[..4], replacement[..4]);
+    assert!(
+        cache
+            .lookup_asset(&new, layout, WORK.product_header_bytes)
+            .unwrap()
+            .is_none()
+    );
+    // A packed producer warms the identical product for the recaptured loose winner.
+    let built = cache
+        .reconcile_asset(&packed_source, layout, WORK, || true)
+        .unwrap();
+    assert_eq!(built.built, 1);
+    let warm = cache
+        .reconcile_asset(
+            &new,
+            layout,
+            ShadowWork {
+                staged_bytes: 0,
+                publish_bytes: 0,
+                ..work
+            },
+            || true,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            warm.reused,
+            warm.built,
+            warm.source_bytes,
+            warm.staged_bytes
+        ),
+        (1, 0, 0, 0)
+    );
+}
+
+#[test]
+fn revoked_capture_and_transaction_do_not_install_an_asset() {
+    use std::cell::Cell;
+    let loose = tempfile::tempdir().unwrap();
+    let bytes = mesh();
+    crate::staged_file(loose.path(), MESH_KEY)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
+    let vfs = Vfs::new(vec![Mount::loose(loose.path()).unwrap()]);
+    let record = WorldIndex::from_bytes(&serde_json::to_vec(&world()).unwrap()).unwrap();
+    let asset = Arc::new(record.meshes[0].clone());
+    let first_check = Cell::new(true);
+    assert!(
+        ShadowMeshSource::capture(&vfs, asset.clone(), bytes.len() as u64, || first_check
+            .replace(false))
+        .is_err()
+    );
+    let source = ShadowMeshSource::capture(&vfs, asset, bytes.len() as u64, || true)
+        .unwrap()
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("cache");
+    let mut cache = ShadowCache::open(&output, [loose.path()], || true).unwrap();
+    // The VFS publisher creates its lock after compilation and polls revocation
+    // while holding it before the catalog commit.
+    let current = || !output.join("publish.lock").exists();
+    assert!(
+        cache
+            .reconcile_asset(&source, ShadowLayout::Position, WORK, current)
+            .is_err()
+    );
+    assert!(
+        cache
+            .lookup_asset(&source, ShadowLayout::Position, WORK.product_header_bytes)
+            .unwrap()
+            .is_none()
+    );
+    let mut cache = ShadowCache::open(&output, [loose.path()], || true).unwrap();
+    let recovered = cache
+        .reconcile_asset(&source, ShadowLayout::Position, WORK, || true)
+        .unwrap();
+    assert_eq!(recovered.built, 1);
 }

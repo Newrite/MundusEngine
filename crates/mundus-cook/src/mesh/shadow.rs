@@ -15,6 +15,7 @@ use mundus_world::{
 };
 
 pub type CompileError = Box<dyn Error + Send + Sync>;
+pub use mundus_world::shadow_geometry::ShadowMeshSource;
 mod offline;
 pub use offline::prewarm;
 #[cfg(test)]
@@ -111,13 +112,7 @@ impl ShadowCompiler {
         if !recipe.matches_source(&self.source) {
             return Err("shadow recipe belongs to another source snapshot".into());
         }
-        if let Some(product) = recipe.lookup(&self.source, read_grant)? {
-            return Ok(Some(product));
-        }
-        match &cache.snapshot {
-            Some(store) => Ok(recipe.lookup(store, read_grant)?),
-            None => Ok(None),
-        }
+        cache.lookup_recipe(recipe, read_grant)
     }
 
     /// One worker transaction, with exact source raster remaining usable throughout.
@@ -130,9 +125,7 @@ impl ShadowCompiler {
         grant: ShadowWork,
         current: impl Fn() -> bool,
     ) -> Result<ShadowBuild, CompileError> {
-        let mut stats = ShadowBuild::default();
         let mut planned = BTreeMap::new();
-        let mut header_grant = grant.product_header_bytes;
         for (id, layout) in selections {
             check_current(&current)?;
             let Ok(recipe) = self.recipe(id, layout)? else {
@@ -140,12 +133,67 @@ impl ShadowCompiler {
             };
             planned.entry(recipe.key()).or_insert(recipe);
         }
+        cache.reconcile_recipes(planned, grant, current)
+    }
+}
+
+pub struct ShadowCache {
+    path: PathBuf,
+    snapshot: Option<Vfs>,
+}
+
+impl ShadowCache {
+    /// Resolve a single demanded asset from a captured or immutable packed source.
+    pub fn lookup_asset(
+        &self,
+        source: &ShadowMeshSource,
+        layout: ShadowLayout,
+        read_grant: u64,
+    ) -> Result<Option<ShadowProduct>, CompileError> {
+        self.lookup_recipe(&source.recipe(layout), read_grant)
+    }
+
+    fn lookup_recipe(
+        &self,
+        recipe: &ShadowRecipe<'_>,
+        read_grant: u64,
+    ) -> Result<Option<ShadowProduct>, CompileError> {
+        if let Some(authored) = recipe.authored_products()
+            && let Some(product) = recipe.lookup(authored, read_grant)?
+        {
+            return Ok(Some(product));
+        }
+        match &self.snapshot {
+            Some(store) => Ok(recipe.lookup(store, read_grant)?),
+            None => Ok(None),
+        }
+    }
+
+    pub fn reconcile_asset(
+        &mut self,
+        source: &ShadowMeshSource,
+        layout: ShadowLayout,
+        grant: ShadowWork,
+        current: impl Fn() -> bool,
+    ) -> Result<ShadowBuild, CompileError> {
+        let recipe = source.recipe(layout);
+        self.reconcile_recipes([(recipe.key(), recipe)], grant, current)
+    }
+
+    fn reconcile_recipes<'a>(
+        &mut self,
+        planned: impl IntoIterator<Item = (String, ShadowRecipe<'a>)>,
+        grant: ShadowWork,
+        current: impl Fn() -> bool,
+    ) -> Result<ShadowBuild, CompileError> {
+        let mut stats = ShadowBuild::default();
+        let mut header_grant = grant.product_header_bytes;
         let mut stage = None;
         let mut changed = Vec::new();
         for (key, recipe) in planned {
             check_current(&current)?;
             // Missing keys cost no payload I/O. A hit reads just its bounded header.
-            if let Some(product) = self.lookup(&recipe, cache, header_grant)? {
+            if let Some(product) = self.lookup_recipe(&recipe, header_grant)? {
                 header_grant -= product.header_read_bound();
                 stats.reused += 1;
                 continue;
@@ -155,11 +203,11 @@ impl ShadowCompiler {
                 None => stage.insert(
                     tempfile::Builder::new()
                         .prefix(".shadow-geometry-")
-                        .tempdir_in(cache.path.parent().unwrap())?,
+                        .tempdir_in(self.path.parent().unwrap())?,
                 ),
             };
             let mut out = BufWriter::new(crate::staged_file(stage.path(), &key)?);
-            let size = compile(&self.source, &recipe, &mut out, grant, &mut stats, &current)?;
+            let size = compile(&recipe, &mut out, grant, &mut stats, &current)?;
             out.flush()?;
             stats.staged_bytes += size;
             stats.built += 1;
@@ -169,7 +217,7 @@ impl ShadowCompiler {
             check_current(&current)?;
             return Ok(stats);
         };
-        if cache.snapshot.is_none() {
+        if self.snapshot.is_none() {
             if STORE_BYTES.len() as u64 > grant.staged_bytes - stats.staged_bytes {
                 return Err("shadow store marker exceeds staging grant".into());
             }
@@ -179,14 +227,14 @@ impl ShadowCompiler {
         }
         let keys: Vec<_> = changed.iter().map(String::as_str).collect();
         // The first publication must atomically establish ownership of this private pack.
-        let marker = if cache.snapshot.is_none() {
+        let marker = if self.snapshot.is_none() {
             STORE_MARKER
         } else {
             keys[0]
         };
         publish_delta_if_current(
             &Vfs::new(vec![Mount::loose(stage.path())?]),
-            &cache.path,
+            &self.path,
             DeltaPublication {
                 marker,
                 expected_marker: None,
@@ -197,18 +245,10 @@ impl ShadowCompiler {
             },
             &current,
         )?;
-        cache.refresh(&current)?;
+        self.refresh(&current)?;
         check_current(&current)?;
         Ok(stats)
     }
-}
-
-pub struct ShadowCache {
-    path: PathBuf,
-    snapshot: Option<Vfs>,
-}
-
-impl ShadowCache {
     pub fn open<'a>(
         path: &Path,
         authored_roots: impl IntoIterator<Item = &'a Path>,
@@ -260,7 +300,6 @@ fn check_current(current: &impl Fn() -> bool) -> io::Result<()> {
 }
 
 fn compile(
-    source: &Vfs,
     recipe: &ShadowRecipe<'_>,
     out: &mut BufWriter<fs::File>,
     grant: ShadowWork,
@@ -277,18 +316,11 @@ fn compile(
     }
     out.seek(SeekFrom::Start(size))?;
     let mut counts = Vec::with_capacity(mesh.lods.len());
-    let source_len = mesh.byte_len().unwrap();
     for (level, lod) in mesh.lods.iter().enumerate() {
         check_current(current)?;
-        let range = mesh.range(level).unwrap();
-        let bound = Vfs::range_read_bound(range.clone(), source_len).unwrap();
-        if bound > grant.source_bytes - stats.source_bytes {
-            return Err("shadow source exceeds work grant".into());
-        }
-        let read = source.read_range_exact_measured(&mesh.key, range, source_len)?;
-        stats.source_bytes += read.payload_bytes_read;
-        let geometry = mesh.decode_lod(level, &read.bytes)?;
-        drop(read);
+        let (geometry, read) =
+            recipe.decode_source_tier(level, grant.source_bytes - stats.source_bytes)?;
+        stats.source_bytes += read;
         let (vertices, indices) = remap(layout, geometry);
         let count = u32::try_from(vertices.len() / layout.stride())?;
         let bytes = vertices.len() as u64 + u64::from(lod.indices) * 4;
