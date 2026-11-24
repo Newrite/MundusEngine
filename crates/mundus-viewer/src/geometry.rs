@@ -1303,22 +1303,24 @@ impl MeshStream {
                 });
                 continue;
             };
-            self.held.remove(&slot);
             if self
                 .shadow
                 .loaded
                 .get(&slot)
                 .is_some_and(|entry| entry.loaded.allocation.tier == tier)
             {
+                self.held.remove(&slot);
                 self.transfer_ready(slot, Self::promote_shadow, budget);
             } else if self
                 .retained
                 .get(&slot)
                 .is_some_and(|r| r.loaded.allocation.tier == tier)
             {
+                self.held.remove(&slot);
                 self.transfer_ready(slot, Self::reuse_detail, budget);
             } else {
                 if range.bytes > free {
+                    self.held.remove(&slot);
                     if shadow_bytes > 0 {
                         self.release_shadow_bytes(range.bytes - free);
                     } else {
@@ -1327,6 +1329,7 @@ impl MeshStream {
                     return;
                 }
                 if self.start(tier, wanted, shadow::Owner::Visible, range) {
+                    self.held.remove(&slot);
                     return;
                 }
                 self.hold(tier);
