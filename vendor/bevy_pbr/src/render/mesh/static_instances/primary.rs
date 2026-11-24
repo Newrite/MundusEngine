@@ -54,6 +54,7 @@ struct Membership {
 
 #[derive(Default)]
 struct SourceAuthority {
+    extended: core::sync::atomic::AtomicBool,
     // These atomics only carry proposals and completed physical receipts.
     offer_hint: core::sync::atomic::AtomicU8,
     completed: AtomicU64,
@@ -197,6 +198,16 @@ impl StaticMeshPrimaryPacket {
         {
             return false;
         }
+        // Two competing filled slots cannot share a receipt cell.
+        if old
+            .0
+            .authority
+            .extended
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
         next.authority = old.0.authority.clone();
         true
     }
@@ -278,10 +289,9 @@ impl StaticMeshPrimaryPacket {
             return None;
         }
         let v = self.0.authority.completed.load(Ordering::Acquire);
-        Some((
-            (v >> 2) as u32,
-            StaticMeshRangeFrontier::from_hint((v & 3) as u8)?,
-        ))
+        let tier = StaticMeshRangeFrontier::from_hint((v & 3) as u8)?;
+        self.frontier_aliases(tier)?;
+        Some(((v >> 2) as u32, tier))
     }
 }
 
@@ -1054,6 +1064,13 @@ mod tests {
         assert!(next.continue_with_added_tier(&old));
         assert!(next.same_tier(&old, Children));
         assert!(!next.same_tier(&old, Parent));
+        assert!(!make(s, a, Some(other)).continue_with_added_tier(&old));
+        next.0
+            .authority
+            .completed
+            .store((45 << 2) | u64::from(Parent.hint()), Ordering::Release);
+        assert_eq!(next.completed_frontier(), Some((45, Parent)));
+        assert!(old.completed_frontier().is_none());
         old.withdraw_steady();
         assert!(next.0.authority.withdrawn.load(Ordering::Acquire));
     }
