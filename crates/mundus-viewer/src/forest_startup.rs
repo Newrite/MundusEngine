@@ -61,6 +61,7 @@ pub(crate) fn install(
             &output,
             request,
             || worker_current.load(Ordering::Acquire),
+            || true,
         )
         .map_err(|error| error.to_string())
     });

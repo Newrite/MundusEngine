@@ -644,12 +644,21 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 .chain(user_dir.as_deref())
                 .chain(hlod_recipe_root.as_deref());
             let output = mundus_cook::hlod::dedicated_output(cache, authored)?;
-            let recipe = mundus_cook::hlod::HlodCookRecipe::read_overlay(
+            let forest = mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_editor_optional(
+                &vfs,
+                hlod_recipe_root.as_deref(),
+            )?;
+            let recipe = match mundus_cook::hlod::HlodCookRecipe::read_overlay(
                 &vfs,
                 hlod_recipe_root.as_deref(),
                 "settings/compact-planar-hlod.json",
-            )?;
-            editor.enable_hlod(recipe, output)?;
+            ) {
+                Ok(recipe) => Some(recipe),
+                Err(mundus_world::WorldError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound && forest.is_some() => None,
+                Err(error) => return Err(error.into()),
+            };
+            editor.enable_hlod_products(recipe, forest, output)?;
             editor.attach_hlod_base(pack, source, vfs.clone())?;
         }
         (Arc::new(editor.world.index().clone()), None, None, None)

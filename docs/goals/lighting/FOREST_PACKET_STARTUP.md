@@ -33,3 +33,17 @@ $game = @(
 ```
 
 The cold run expects three products with rows `[1302, 1702, 310]` in parent order `[32,19]`, `[33,19]`, `[37,20]`. The warm run expects three warm nodes, zero source placement bytes and zero catalog bytes. The mod moves the real valley oak crown and trunk into `[32,19]`. That run expects one warm node, two dirty nodes, five written entries and rows `[1304, 1700, 310]`. Repeating the modded run expects zero source placement or catalog bytes. The control expects ordinary room startup without a forest readiness line.
+
+## Editor smoke
+
+Use the same forest policy in `settings/forest-node-packets.json` under the loose world or the `--hlod-recipe-root` overlay. For a forest-only session, add the existing editor source grants under `limits.editor_source`. A compact HLOD recipe may share the verified source when both target the same world and room.
+
+```powershell
+mundus-cook --placement-pages --authoring-provenance <loose-world> <editor-base-pack>
+mundus-viewer --loose <loose-world> --editor <user-layer-directory> --hlod-editor-base <editor-base-pack> --hlod-cache <private-cache> --hlod-recipe-root <loose-policy-root>
+cargo test -p mundus-viewer forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication
+```
+
+The test uses a provenance-backed Portal Lab baseline and a rigid placement. It moves that placement across the 256 m boundary, checks the old and new products and an unchanged control packet, then undoes the move. It also holds the product catalog lock during a superseded move and checks that no stale publication or ready receipt survives. The editor reports `editor forest CPU node packets ready` for the current request.
+
+The editor journal supports pose edits to existing placement IDs, including undo and redo. Packed game mods can add and remove placements through `PlacementOverride`. The editor currently has no add or delete authoring command. Reopen with a current cooked baseline after replacing an authored source file or editing terrain.

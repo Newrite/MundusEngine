@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, IoTaskPool, Task, block_on, poll_once};
+use mundus_cook::hlod::forest_packets::ForestPacketPolicy;
 use mundus_cook::hlod::{self, HlodCookReceipt, HlodCookRecipe, PreparedHlodCook};
 use mundus_vfs::Vfs;
 use mundus_world::hlod::HlodRequest;
@@ -14,6 +15,7 @@ use mundus_world::hlod::service::HlodProductTarget;
 use mundus_world::hlod::service::HlodPublished;
 use mundus_world::{PlacementPages, ResolvedPlacements, WorldEditor};
 
+mod forest;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -44,7 +46,8 @@ impl Worker {
 }
 
 pub(super) struct Rebuild {
-    recipe: Arc<HlodCookRecipe>,
+    recipe: Option<Arc<HlodCookRecipe>>,
+    forest: Option<forest::Rebuild>,
     target: HlodProductTarget,
     output: PathBuf,
     request: Option<HlodRequest>,
@@ -70,13 +73,16 @@ impl Drop for Rebuild {
 
 impl Rebuild {
     pub(super) fn new(
-        recipe: HlodCookRecipe,
+        recipe: Option<HlodCookRecipe>,
+        forest: Option<ForestPacketPolicy>,
         target: HlodProductTarget,
         output: PathBuf,
         revision: u64,
     ) -> Self {
         Self {
-            recipe: Arc::new(recipe),
+            recipe: recipe.map(Arc::new),
+            forest: forest
+                .map(|policy| forest::Rebuild::new(policy, output.join("forest-node-packets"))),
             target,
             output,
             request: Some(HlodRequest {
@@ -103,7 +109,18 @@ impl Rebuild {
     }
 
     pub(super) fn status(&self) -> &str {
+        if self.recipe.is_none()
+            && self.pages.is_some()
+            && let Some(forest) = &self.forest
+        {
+            return forest.status();
+        }
         &self.status
+    }
+
+    pub(super) fn forest_status(&self) -> Option<&str> {
+        self.recipe.as_ref()?;
+        Some(self.forest.as_ref()?.status())
     }
 
     #[cfg(test)]
@@ -120,7 +137,9 @@ impl Rebuild {
     ) -> Result<(), String> {
         let grant = self
             .recipe
-            .editor_source_grant()
+            .as_ref()
+            .and_then(|recipe| recipe.editor_source_grant())
+            .or_else(|| self.forest.as_ref().and_then(forest::Rebuild::source_grant))
             .ok_or("the HLOD recipe requires limits.editor_source to verify an editor baseline")?;
         self.source = Some(source::Source::new(
             pack,
@@ -173,6 +192,9 @@ impl Rebuild {
         self.pages = None;
         self.issued = false;
         self.source_issued = false;
+        if let Some(forest) = &mut self.forest {
+            forest.invalidate();
+        }
         #[cfg(test)]
         {
             self.published = None;
@@ -224,6 +246,19 @@ impl Rebuild {
                 self.invalidate(revision);
             }
         }
+        if let Some(forest) = &mut self.forest
+            && !forest.poll(
+                self.request,
+                self.pages.as_ref(),
+                self.verified.as_ref(),
+                &self.sequence,
+            )
+        {
+            self.source_invalidated = true;
+            self.verified = None;
+            self.invalidate(revision);
+            return;
+        }
         if let Some((issued, worker)) = &mut self.worker {
             let Some(result) = worker.poll() else {
                 return;
@@ -254,6 +289,9 @@ impl Rebuild {
                             );
                             self.verified = Some(proof);
                             self.next_source_file = 0;
+                            if let (Some(forest), Some(pages)) = (&mut self.forest, &self.pages) {
+                                forest.accept_source(pages.clone(), resolved.authority);
+                            }
                         }
                     }
                     Ok(Completed::Cook(work)) if self.pages.is_some() => {
@@ -277,11 +315,12 @@ impl Rebuild {
             self.start_source(world, request);
             return;
         };
+        let Some(recipe) = &self.recipe else { return };
         if self.issued {
             return;
         }
         let pages = pages.clone();
-        let recipe = self.recipe.clone();
+        let recipe = recipe.clone();
         let output = self.output.clone();
         let sequence = self.sequence.clone();
         self.issued = true;

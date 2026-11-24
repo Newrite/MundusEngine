@@ -206,9 +206,19 @@ impl Editor {
         self.save = Save::Queued;
     }
 
+    #[cfg(test)]
     pub(crate) fn enable_hlod(
         &mut self,
         recipe: mundus_cook::hlod::HlodCookRecipe,
+        output: PathBuf,
+    ) -> Result<(), WorldError> {
+        self.enable_hlod_products(Some(recipe), None, output)
+    }
+
+    pub(crate) fn enable_hlod_products(
+        &mut self,
+        recipe: Option<mundus_cook::hlod::HlodCookRecipe>,
+        forest: Option<mundus_cook::hlod::forest_packets::ForestPacketPolicy>,
         output: PathBuf,
     ) -> Result<(), WorldError> {
         if self.hlod.is_some() {
@@ -216,7 +226,12 @@ impl Editor {
                 "editor HLOD source is already configured".into(),
             ));
         }
-        let target = recipe.target()?;
+        let target = recipe
+            .as_ref()
+            .map(|recipe| recipe.target())
+            .transpose()?
+            .or_else(|| forest.as_ref().map(|policy| policy.target().clone()))
+            .ok_or_else(|| WorldError::Invalid("editor requires an HLOD product policy".into()))?;
         if self.world.index().id != target.world
             || self.world.index().space(&target.space).is_none()
         {
@@ -224,8 +239,15 @@ impl Editor {
                 "editor HLOD recipe targets a different world or space".into(),
             ));
         }
+        if forest.as_ref().is_some_and(|policy| {
+            policy.target().world != target.world || policy.target().space != target.space
+        }) {
+            return Err(WorldError::Invalid(
+                "editor HLOD products must share their verified world and room".into(),
+            ));
+        }
         let revision = self.world.scene_revision(&target.space);
-        self.hlod = Some(hlod::Rebuild::new(recipe, target, output, revision));
+        self.hlod = Some(hlod::Rebuild::new(recipe, forest, target, output, revision));
         Ok(())
     }
 
@@ -767,6 +789,9 @@ fn show_panel(
             }
             if let Some(hlod) = &editor.hlod {
                 ui.label(hlod.status());
+                if let Some(status) = hlod.forest_status() {
+                    ui.label(status);
+                }
             }
         });
 }
