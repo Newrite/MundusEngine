@@ -11,7 +11,7 @@ use std::{
 use bevy::{app::AppExit, prelude::*};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::PoolSnapshot;
+use super::{HostSnapshot, PoolSnapshot};
 
 const SCRIPT_ENV: &str = "MUNDUS_MEMORY_PRESSURE_SCRIPT";
 
@@ -29,6 +29,7 @@ struct Stage {
     phase: Phase,
     #[serde(deserialize_with = "deserialize_limit")]
     streaming_limit_bytes: Option<NonZeroU64>,
+    host_limit_bytes: Option<NonZeroU64>,
     hold_frames: NonZeroU64,
     hold_ms: Option<NonZeroU64>,
 }
@@ -58,8 +59,13 @@ impl Script {
             if stage.name.trim().is_empty() || !names.insert(stage.name.as_str()) {
                 return Err(format!("stage {index} must have a unique nonblank name"));
             }
-            if matches!(stage.phase, Phase::Pressure) && stage.streaming_limit_bytes.is_none() {
-                return Err(format!("pressure stage {index} requires a streaming limit"));
+            if matches!(stage.phase, Phase::Pressure)
+                && stage.streaming_limit_bytes.is_none()
+                && stage.host_limit_bytes.is_none()
+            {
+                return Err(format!(
+                    "pressure stage {index} requires a GPU or host limit"
+                ));
             }
         }
         Ok(script)
@@ -116,13 +122,17 @@ impl PressureRoute {
     }
 
     /// Observe after the streaming systems, then change the policy for the next Update.
-    /// The callback returns a snapshot with the newly applied limit.
+    /// The callback returns snapshots with the newly applied limits.
     pub(super) fn step(
         &mut self,
         now: Instant,
         readiness: Readiness<'_>,
         snapshot: PoolSnapshot,
-        apply_limit: impl FnOnce(Option<NonZeroU64>) -> PoolSnapshot,
+        host: HostSnapshot,
+        apply_limits: impl FnOnce(
+            Option<NonZeroU64>,
+            Option<NonZeroU64>,
+        ) -> (PoolSnapshot, HostSnapshot),
     ) -> Option<AppExit> {
         let stage = self.script.stages.get(self.stage)?;
         self.frame += 1;
@@ -137,7 +147,7 @@ impl PressureRoute {
             if now.duration_since(self.started)
                 >= Duration::from_millis(self.script.ready_timeout_ms.get())
             {
-                let mut marker = self.marker("error", now, readiness, snapshot);
+                let mut marker = self.marker("error", now, readiness, snapshot, host);
                 marker.error =
                     Some("timed out waiting for the ordinary world and both streaming owners");
                 marker.emit();
@@ -147,12 +157,13 @@ impl PressureRoute {
             if !crate::spawn_capture::settled_for_capture(&mut self.ready_frames, ready) {
                 return None;
             }
-            self.marker("ready", now, readiness, snapshot).emit();
+            self.marker("ready", now, readiness, snapshot, host).emit();
         }
 
         let Some(active) = self.active else {
-            let snapshot = apply_limit(stage.streaming_limit_bytes);
-            let mut marker = self.marker("start", now, readiness, snapshot);
+            let (snapshot, host) =
+                apply_limits(stage.streaming_limit_bytes, stage.host_limit_bytes);
+            let mut marker = self.marker("start", now, readiness, snapshot, host);
             marker.stage = Some(self.stage_marker(stage));
             marker.emit();
             self.active = Some(ActiveStage {
@@ -170,7 +181,7 @@ impl PressureRoute {
             return None;
         }
 
-        let mut marker = self.marker("end", now, readiness, snapshot);
+        let mut marker = self.marker("end", now, readiness, snapshot, host);
         marker.stage = Some(self.stage_marker(stage));
         marker.held_frames = Some(held_frames);
         marker.held_ms = Some(held.as_millis());
@@ -179,7 +190,8 @@ impl PressureRoute {
         self.active = None;
         self.stage += 1;
         if self.stage == self.script.stages.len() {
-            self.marker("complete", now, readiness, snapshot).emit();
+            self.marker("complete", now, readiness, snapshot, host)
+                .emit();
             return Some(AppExit::Success);
         }
         None
@@ -191,12 +203,14 @@ impl PressureRoute {
         now: Instant,
         readiness: Readiness<'a>,
         snapshot: PoolSnapshot,
+        host: HostSnapshot,
     ) -> Marker<'a> {
         Marker {
             event,
             frame: self.frame,
             elapsed_ms: now.duration_since(self.started).as_millis(),
             snapshot,
+            host,
             stage: None,
             readiness,
             held_frames: None,
@@ -212,6 +226,7 @@ impl PressureRoute {
             name: &stage.name,
             phase: stage.phase,
             requested: stage.streaming_limit_bytes,
+            requested_host: stage.host_limit_bytes,
         }
     }
 }
@@ -223,6 +238,7 @@ struct Marker<'a> {
     elapsed_ms: u128,
     #[serde(flatten)]
     snapshot: PoolSnapshot,
+    host: HostSnapshot,
     #[serde(flatten)]
     stage: Option<StageMarker<'a>>,
     #[serde(flatten)]
@@ -250,6 +266,8 @@ struct StageMarker<'a> {
     name: &'a str,
     phase: Phase,
     requested: Option<NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_host: Option<NonZeroU64>,
 }
 
 #[derive(Serialize)]
@@ -312,6 +330,18 @@ mod tests {
         mesh_confirmed: 40,
     };
 
+    const HOST: HostSnapshot = HostSnapshot {
+        limit: 80,
+        unified_limit: None,
+        unified_hard_limit: None,
+        reserved: 40,
+        pending: 12,
+        uploading: 4,
+        retained: 24,
+        retiring: 6,
+        committed: 8,
+    };
+
     #[test]
     fn rejects_invalid_stage_plans() {
         for (old, new) in [
@@ -324,6 +354,10 @@ mod tests {
             ),
             (r#""streaming_limit_bytes":null,"#, ""),
             (r#""hold_frames":1"#, r#""hold_frames":1,"unknown":true"#),
+            (
+                r#""hold_frames":1"#,
+                r#""hold_frames":1,"host_limit_bytes":0"#,
+            ),
         ] {
             assert!(Script::parse(SCRIPT.replace(old, new).as_bytes()).is_err());
         }
@@ -335,22 +369,22 @@ mod tests {
         let started = Instant::now();
         let mut route = PressureRoute::new(Script::parse(SCRIPT.as_bytes()).unwrap(), started);
         let at = |ms| started + Duration::from_millis(ms);
-        let no_change = |_| panic!("unexpected cap application");
+        let no_change = |_, _| panic!("unexpected cap application");
 
         for ms in 0..3 {
-            assert_eq!(route.step(at(ms), READY, SNAPSHOT, no_change), None);
+            assert_eq!(route.step(at(ms), READY, SNAPSHOT, HOST, no_change), None);
         }
         assert_eq!(
-            route.step(at(3), READY, SNAPSHOT, |limit| {
-                assert_eq!(limit, None);
-                SNAPSHOT
+            route.step(at(3), READY, SNAPSHOT, HOST, |gpu_limit, host_limit| {
+                assert_eq!((gpu_limit, host_limit), (None, None));
+                (SNAPSHOT, HOST)
             }),
             None
         );
-        assert_eq!(route.step(at(4), READY, SNAPSHOT, no_change), None);
-        assert_eq!(route.step(at(5), READY, SNAPSHOT, no_change), None);
+        assert_eq!(route.step(at(4), READY, SNAPSHOT, HOST, no_change), None);
+        assert_eq!(route.step(at(5), READY, SNAPSHOT, HOST, no_change), None);
         assert_eq!(route.stage, 0);
-        assert_eq!(route.step(at(23), READY, SNAPSHOT, no_change), None);
+        assert_eq!(route.step(at(23), READY, SNAPSHOT, HOST, no_change), None);
         assert_eq!(route.stage, 1);
 
         let capped = PoolSnapshot {
@@ -359,17 +393,72 @@ mod tests {
             ..SNAPSHOT
         };
         assert_eq!(
-            route.step(at(24), READY, SNAPSHOT, |limit| {
-                assert_eq!(limit, NonZeroU64::new(32));
-                capped
+            route.step(at(24), READY, SNAPSHOT, HOST, |gpu_limit, host_limit| {
+                assert_eq!((gpu_limit, host_limit), (NonZeroU64::new(32), None));
+                (capped, HOST)
             }),
             None
         );
         assert_eq!(
-            route.step(at(25), READY, capped, no_change),
+            route.step(at(25), READY, capped, HOST, no_change),
             Some(AppExit::Success)
         );
-        assert_eq!(route.step(at(26), READY, capped, no_change), None);
+        assert_eq!(route.step(at(26), READY, capped, HOST, no_change), None);
+    }
+
+    #[test]
+    fn applies_host_only_pressure_and_reports_it_separately_from_gpu_residency() {
+        let script = Script::parse(
+            br#"{
+                "ready_timeout_ms":1000,
+                "stages":[
+                    {"name":"host","phase":"pressure","streaming_limit_bytes":null,"host_limit_bytes":32,"hold_frames":1},
+                    {"name":"recover","phase":"recovery","streaming_limit_bytes":null,"host_limit_bytes":null,"hold_frames":1}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let started = Instant::now();
+        let mut route = PressureRoute::new(script, started);
+        let no_change = |_, _| panic!("unexpected cap application");
+        let capped = HostSnapshot { limit: 32, ..HOST };
+
+        for _ in 0..3 {
+            assert_eq!(route.step(started, READY, SNAPSHOT, HOST, no_change), None);
+        }
+        assert_eq!(
+            route.step(started, READY, SNAPSHOT, HOST, |gpu_limit, host_limit| {
+                assert_eq!((gpu_limit, host_limit), (None, NonZeroU64::new(32)));
+                (SNAPSHOT, capped)
+            }),
+            None
+        );
+
+        let mut marker = route.marker("start", started, READY, SNAPSHOT, capped);
+        marker.stage = Some(route.stage_marker(&route.script.stages[0]));
+        let json = serde_json::to_value(marker).unwrap();
+        assert!(json["requested"].is_null());
+        assert_eq!(json["limit"], 100);
+        assert_eq!(json["reserved"], 80);
+        assert_eq!(json["requested_host"], 32);
+        assert_eq!(json["host"]["limit"], 32);
+        assert_eq!(json["host"]["reserved"], 40);
+
+        assert_eq!(
+            route.step(started, READY, SNAPSHOT, capped, no_change),
+            None
+        );
+        assert_eq!(
+            route.step(started, READY, SNAPSHOT, capped, |gpu_limit, host_limit| {
+                assert_eq!((gpu_limit, host_limit), (None, None));
+                (SNAPSHOT, HOST)
+            }),
+            None
+        );
+        assert_eq!(
+            route.step(started, READY, SNAPSHOT, HOST, no_change),
+            Some(AppExit::Success)
+        );
     }
 
     #[test]
@@ -382,13 +471,13 @@ mod tests {
             mesh_confirmed: 0,
             ..SNAPSHOT
         };
-        let no_change = |_| panic!("unexpected cap application");
+        let no_change = |_, _| panic!("unexpected cap application");
         for _ in 0..4 {
-            assert_eq!(route.step(started, READY, pending, no_change), None);
+            assert_eq!(route.step(started, READY, pending, HOST, no_change), None);
         }
         let deadline = started + Duration::from_millis(1000);
         assert_eq!(
-            route.step(deadline, READY, pending, no_change),
+            route.step(deadline, READY, pending, HOST, no_change),
             Some(AppExit::error())
         );
     }
