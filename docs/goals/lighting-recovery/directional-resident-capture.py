@@ -28,6 +28,7 @@ def main():
     repo = Path(__file__).resolve().parents[3]
     baseline = args.recovery / "selected-oak-cohort/composed-09eb-optics/A1"
     previous = read(baseline / "launch.json")
+    previous_config = read(baseline / "config.json")
     config = read(repo / "config/viewer-coastal-continental.json")
     category = args.category_pack.resolve()
     authored = (repo / "data/coastal-lod-categories/lod-categories/coastal-highlands.json").read_bytes()
@@ -38,7 +39,8 @@ def main():
     if b"lod-categories/coastal-highlands.json" not in category_index:
         raise ValueError("The pack index is missing the Coastal category VFS key")
     output = args.output.resolve()
-    config["profiling"] = read(baseline / "config.json")["profiling"]
+    for name in ("profiling", "dlaa", "exterior_water"):
+        config[name] = previous_config[name]
     config["static_shadow_lod"].update(primary_c3_lod_before_queue=True, far_cascade_lods=True,
                                        independent_resident_lods=args.arm == "B")
     argv = list(previous["args"])
@@ -72,6 +74,9 @@ def main():
                                     stdout=stdout, stderr=stderr)
         save(output / "exit.json", {"exit_code": result.returncode})
         result.check_returncode()
+        log = (output / "viewer.stderr.log").read_text(encoding="utf-8-sig")
+        if any(token not in log for token in ("RTX 4070", "backend: Vulkan", "mode=DLAA render=3440x1440 output=3440x1440", "terrain flight completed")):
+            raise ValueError("Capture lacks a completed native Coastal route on the pinned device")
 
 
 if __name__ == "__main__":
