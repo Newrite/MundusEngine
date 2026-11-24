@@ -1016,6 +1016,10 @@ impl TerrainFlightRoute {
         Ok((coverage, outcome))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The route observes streaming readiness and uses the combined run's startup timeout"
+    )]
     fn update(
         &mut self,
         commands: &mut Commands,
@@ -1024,6 +1028,7 @@ impl TerrainFlightRoute {
         terrain: &TerrainStream,
         capture_assets_ready: bool,
         mut probe: Option<&mut crate::startup_coverage::StartupCoverage>,
+        startup_timeout: Duration,
     ) -> Result<bool, Box<dyn Error>> {
         let sample = self.sample.take().ok_or("missing flight motion sample")?;
         let actual = pose(camera);
@@ -1050,14 +1055,19 @@ impl TerrainFlightRoute {
         if let Some(error) = self.failure.take() {
             return Err(error.into());
         }
-        if self.last_progress.elapsed() > STALL_TIMEOUT {
+        let watchdog = if matches!(self.phase, Phase::Startup) {
+            startup_timeout
+        } else {
+            STALL_TIMEOUT
+        };
+        if self.last_progress.elapsed() > watchdog {
             if matches!(self.phase, Phase::Startup)
                 && let Some(probe) = probe.as_deref_mut()
             {
                 probe.timeout()?;
             }
             return Err(format!(
-                "terrain flight stalled for {STALL_TIMEOUT:?} at {}",
+                "terrain flight stalled for {watchdog:?} at {}",
                 camera.translation
             )
             .into());
@@ -1167,6 +1177,7 @@ impl TerrainFlightRoute {
                     return Ok(false);
                 }
                 let observed = self.last_frame.expect("recorded this flight row");
+                self.last_progress = observed;
                 let duration = self
                     .camera
                     .hold_duration(hold.direction, self.standing_hold);
@@ -1182,7 +1193,6 @@ impl TerrainFlightRoute {
                         hold.direction.direction()
                     )?;
                     events.flush()?;
-                    self.last_progress = observed;
                     if event == "hold_finished" {
                         if let Some(next) = self.camera.profile.hold(hold.number + 1) {
                             self.phase = Phase::Standing(next);
@@ -1376,6 +1386,12 @@ pub(crate) fn record(
     if route.end.is_some() {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let startup_timeout = pressure
+        .as_deref()
+        .map_or(STALL_TIMEOUT, crate::memory::PressureRoute::ready_timeout);
+    #[cfg(target_arch = "wasm32")]
+    let startup_timeout = STALL_TIMEOUT;
     let result = if route.space == pilot.space {
         route.update(
             &mut commands,
@@ -1384,6 +1400,7 @@ pub(crate) fn record(
             &terrain,
             meshes.settled() && textures.settled(),
             probe.as_deref_mut(),
+            startup_timeout,
         )
     } else {
         Err("terrain flight unexpectedly changed space".into())

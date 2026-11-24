@@ -106,6 +106,10 @@ struct ActiveStage {
 }
 
 impl PressureRoute {
+    pub(crate) fn ready_timeout(&self) -> Duration {
+        Duration::from_millis(self.script.ready_timeout_ms.get())
+    }
+
     pub(super) fn from_env() -> Result<Option<Self>, String> {
         let Some(path) = env::var_os(SCRIPT_ENV).map(PathBuf::from) else {
             return Ok(None);
@@ -214,9 +218,7 @@ impl PressureRoute {
                 && snapshot.texture_confirmed > 0
                 && snapshot.mesh_confirmed > 0
                 && snapshot.reserved > snapshot.pending.saturating_add(snapshot.retiring);
-            if now.duration_since(self.started)
-                >= Duration::from_millis(self.script.ready_timeout_ms.get())
-            {
+            if now.duration_since(self.started) >= self.ready_timeout() {
                 return Err("timed out waiting for the ordinary world and both streaming owners");
             }
             if !crate::spawn_capture::settled_for_capture(&mut self.ready_frames, ready)
