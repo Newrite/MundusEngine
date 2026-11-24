@@ -65,4 +65,4 @@ $config = 'config/viewer-coastal-continental.json'
 & $viewer --loose "$expanded/authoring" --config $config --editor "$expanded/edits" --hlod-editor-base "$expanded/pack" --hlod-cache "$expanded/hlod-cache"
 ```
 
-The [native memory pressure route](../adaptive-memory/STATE.md) can apply and recover controlled limits in the ordinary game or editor session. At `5fce4266`, the viewer accepts that route on ordinary launches and the sweep and snap-turn routes on diagnostic launches. Measuring pressure changes during automated traversal requires combining the controls in the viewer.
+Set `MUNDUS_MEMORY_PRESSURE_SCRIPT` on the sweep or snap-turn launch to apply and recover controlled limits during the selected profile. The [pressure route markers](../adaptive-memory/STATE.md#pressure-during-terrain-flight) identify the camera observations at each stage boundary. The same script runs on ordinary game and editor launches.

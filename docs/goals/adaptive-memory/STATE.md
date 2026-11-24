@@ -56,6 +56,8 @@ Set `MUNDUS_MEMORY_PRESSURE_SCRIPT` for a native `--terrain-flight-route` run to
 
 The `memory pressure route` markers include a `flight` record with the one-based row in `flight.csv`, route elapsed time, motion outcome, distance traveled in that observation, direction, and active lap/leg or standing hold. Each start marker names the observation after which its new limits were applied. A combined run succeeds after the pressure plan and the flight both complete. It fails with the remaining stage named when the flight finishes before enough eligible observations. Fit the stage durations to the selected flight or snap-turn profile.
 
+The stationary verifier `tools/verify_adaptive_memory.py` checks fixed poses. For a flight run, join each pressure stage's start and end markers to `flight.csv` and count eligible rows after the start row through the end row. Correlate camera position and direction through the same rows and confirm route completion in `flight_events.csv`.
+
 ## Resource Residency integration
 
 - `memory::Account` is the point of logical residency ownership and host staging admission. Keep the staging peak separate from read throughput and work scheduling. Hold reservations while asynchronous reads and queue-owned staging are live. Cancel a request only with exact confirmation that its pending work cannot later submit.
