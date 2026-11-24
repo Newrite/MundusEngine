@@ -23,6 +23,21 @@ $inputs = @(
 
 Mount the far pack after the matching authored packs. The version 1 manifest is `forest-geometry/coastal-highlands/forest-far/index.json`. It describes the standard rigid `MeshAsset` payloads, tier mapping, original donor and material fingerprints, exact texture and mesh body receipts, conservative bounds, and probe evidence. A tier consumer resolves these from the same VFS, verifies its current donor and material closure, and uses the declared local mesh range. The derived pack contains twelve shared mesh blobs and the manifest. Instance rows come from the existing spatial packet.
 
+`ForestGeometry::open` reads only the bounded manifest and recipe records. It checks the effective source mesh, material, texture, and derived mesh identities from the packed catalogs. Mount the current authored recipe pack along with the derived pack. If the manifest is missing, the profile is unavailable. If a source mesh, material, texture or recipe changes, cook a fresh derived pack against those effective mounts. Consumers retain their existing ready coverage while a new tier is unavailable.
+
+The viewer's shared mesh stream accepts exact base and spatial level bindings from the profile. A packet bucket can reuse its poses and material after each represented base matches the packet's source and agrees on the derived binding. The consumer submits the union of current and preparing tiers across views. The stream publishes one handle per tier after VFS read, decode and render acknowledgement. Views retain old tiers through an acknowledged transition and release their handles on withdrawal. A required ordinary coarse read can reclaim the optional forest allocation. The view must drop a revoked handle and return to ready ordinary coverage. This interface leaves camera selection to the coverage owner.
+
+## Registry checks
+
+With the prepared packs above, run the reader test to check current catalog identities, exact levels and rejection after a packed texture or mesh override. The viewer test exercises the same data through one shared stream allocation and simulates render acknowledgement.
+
+```powershell
+$env:MUNDUS_COASTAL_INPUTS = (Get-Location).Path
+$env:MUNDUS_FOREST_FAR_PACKS = (Resolve-Path $proof).Path
+cargo test -p mundus-world forest_geometry_reopens_current_packed_variants -- --ignored
+cargo test -p mundus-viewer packed_forest_mesh_is_shared_withdrawn_and_keeps_ordinary_lod2 -- --ignored
+```
+
 ## Packed input proof
 
 The native producer ran against the original effective Coastal placeholder meshes and textures. The current decoder reopened each output level. An independent payload comparison verified exact nested oriented position, normal and UV triangles and matching conservative AABBs and material receipts. Two cooks emitted identical catalogs and payload bytes. [Packed validation](../../../artifacts/lighting/recovery/coastal-forest-far-lods-native-v1/final-validation.json)
