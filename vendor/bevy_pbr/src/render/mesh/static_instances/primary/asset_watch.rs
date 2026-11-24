@@ -144,6 +144,44 @@ mod tests {
     }
 
     #[test]
+    fn actual_material_mutation_reaches_the_guard_through_stock_asset_events() {
+        use bevy_app::{App, TaskPoolPlugin};
+        use bevy_asset::{AssetApp, AssetPlugin};
+        let mut app = App::new();
+        app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
+            .init_asset::<StandardMaterial>();
+        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        let owned = materials.add(StandardMaterial::default());
+        let foreign = materials.add(StandardMaterial::default());
+        let mut cursor = Cursor::default();
+        let read = |app: &App, cursor: &mut Cursor| {
+            cursor
+                .observe(
+                    app.world()
+                        .resource::<Messages<AssetEvent<StandardMaterial>>>(),
+                    &[owned.id()],
+                )
+                .unwrap()
+        };
+        app.update();
+        let start = read(&app, &mut cursor);
+        app.world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .get_mut(&foreign)
+            .unwrap()
+            .perceptual_roughness = 0.29;
+        app.update();
+        assert_eq!(read(&app, &mut cursor), start);
+        app.world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .get_mut(&owned)
+            .unwrap()
+            .alpha_mode = AlphaMode::Mask(0.38);
+        app.update();
+        assert_ne!(read(&app, &mut cursor), start);
+    }
+
+    #[test]
     fn unrelated_upload_is_ignored_and_same_frame_owned_write_or_history_gap_revokes() {
         let mut events = Messages::<AssetEvent<Image>>::default();
         let watched = AssetId::default();
