@@ -213,8 +213,12 @@ impl Pool {
     }
 
     pub(super) fn host_snapshot(&self) -> HostSnapshot {
+        let _observation = self.0.observations.lock().unwrap();
+        self.host_snapshot_locked()
+    }
+
+    fn host_snapshot_locked(&self) -> HostSnapshot {
         let state = &self.0;
-        let _observation = state.observations.lock().unwrap();
         let reserved = state.host_reserved.load(Relaxed);
         let uploading = state.host_uploading.load(Relaxed);
         let retained = state.host_retained.load(Relaxed);
@@ -232,8 +236,21 @@ impl Pool {
     }
 
     pub(super) fn snapshot(&self) -> PoolSnapshot {
+        let coverage = self.0.observations.lock().unwrap();
+        self.snapshot_locked(&coverage)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn snapshots(&self) -> (PoolSnapshot, HostSnapshot) {
+        let observation = self.0.observations.lock().unwrap();
+        (
+            self.snapshot_locked(&observation),
+            self.host_snapshot_locked(),
+        )
+    }
+
+    fn snapshot_locked(&self, coverage: &Observations) -> PoolSnapshot {
         let state = &self.0;
-        let coverage = state.observations.lock().unwrap();
         let texture_confirmed = state.confirmed[0].load(Relaxed);
         let mesh_confirmed = state.confirmed[1].load(Relaxed);
         PoolSnapshot {

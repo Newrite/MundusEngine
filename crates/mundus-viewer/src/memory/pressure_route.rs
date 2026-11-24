@@ -11,7 +11,7 @@ use std::{
 use bevy::{app::AppExit, prelude::*};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{HostSnapshot, PoolSnapshot};
+use super::ledger::{HostSnapshot, PoolSnapshot};
 
 const SCRIPT_ENV: &str = "MUNDUS_MEMORY_PRESSURE_SCRIPT";
 

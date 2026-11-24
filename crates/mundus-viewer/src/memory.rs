@@ -26,6 +26,7 @@ pub(crate) struct Settings {
     pub fallback_streaming_bytes: NonZeroU64,
     pub fallback_host_bytes: NonZeroU64,
     pub streaming_limit_bytes: Option<NonZeroU64>,
+    pub host_limit_bytes: Option<NonZeroU64>,
     pub gpu_headroom_bytes: u64,
     pub host_headroom_bytes: u64,
     pub sample_ms: NonZeroU64,
@@ -37,6 +38,7 @@ impl Default for Settings {
             fallback_streaming_bytes: NonZeroU64::new(512 << 20).unwrap(),
             fallback_host_bytes: NonZeroU64::new(512 << 20).unwrap(),
             streaming_limit_bytes: None,
+            host_limit_bytes: None,
             gpu_headroom_bytes: 128 << 20,
             host_headroom_bytes: 512 << 20,
             sample_ms: NonZeroU64::new(1000).unwrap(),
@@ -173,7 +175,7 @@ pub(crate) fn install_pressure_route(
             let ready = stream.ready(&pilot.space)
                 && memory.sample.is_some()
                 && cameras.iter().any(|camera| camera.is_active);
-            let snapshot = memory.snapshot();
+            let (snapshot, host) = memory.pool.snapshots();
             let readiness = pressure_route::Readiness {
                 world_ready: ready,
                 mode,
@@ -181,11 +183,18 @@ pub(crate) fn install_pressure_route(
                 translation: pilot.pose.translation,
                 rotation: pilot.pose.rotation,
             };
-            if let Some(status) = route.step(Instant::now(), readiness, snapshot, |limit| {
-                memory.settings.streaming_limit_bytes = limit;
-                memory.apply_limits();
-                memory.snapshot()
-            }) {
+            if let Some(status) = route.step(
+                Instant::now(),
+                readiness,
+                snapshot,
+                host,
+                |gpu_limit, host_limit| {
+                    memory.settings.streaming_limit_bytes = gpu_limit;
+                    memory.settings.host_limit_bytes = host_limit;
+                    memory.apply_limits();
+                    memory.pool.snapshots()
+                },
+            ) {
                 exit.write(status);
             }
         })
@@ -304,7 +313,9 @@ fn streaming_limits(
     StreamingLimits {
         gpu: cap(settings, gpu_remaining(settings.gpu_headroom_bytes)),
         gpu_transition: gpu_remaining(settings.gpu_headroom_bytes.div_ceil(2)),
-        host,
+        host: settings
+            .host_limit_bytes
+            .map_or(host, |cap| host.min(cap.get())),
         unified,
     }
 }
