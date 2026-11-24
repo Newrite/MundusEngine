@@ -679,19 +679,16 @@ impl MeshStream {
         free: u64,
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
     ) {
-        if !self.shadow.admit
-            || self.shadow.wanted.is_empty()
-            || self.demand.iter().any(|(&slot, d)| {
-                self.active(slot)
-                    .is_none_or(|l| l.allocation.tier.level != d.level())
-            })
-        {
+        if !self.shadow.admit || self.shadow.wanted.is_empty() {
             return;
         }
         let can_start = self.can_start_mesh(super::ManagedMeshPriority::Ordinary);
         for (&slot, &level) in &self.shadow.wanted {
             let tier = Tier { slot, level };
+            // A shadow tier can replace an already published caster while
+            // independent color requests continue using their coverage tiers.
             if self.confirmed(tier).is_some()
+                || self.active(slot).is_none()
                 || self.jobs.contains_key(&tier)
                 || self.jobs.values().any(|job| {
                     job.allocation.tier.slot == slot && job.allocation.owner == Owner::Shadow
@@ -1230,5 +1227,34 @@ mod tests {
             (2, 1, Owner::Shadow)
         );
         assert_eq!(s.reserved(), s.budgets.gpu_bytes);
+    }
+
+    #[test]
+    fn covered_shadow_caster_prefetches_while_an_unrelated_color_tier_is_pending() {
+        IoTaskPool::get_or_init(TaskPool::default);
+        let (mut stream, mut meshes) = warm(1);
+        let asset = stream.index.meshes[0].clone();
+        Arc::make_mut(&mut stream.index).meshes.push(asset);
+        stream.demand.get_mut(&0).unwrap().main = Some(2);
+        assert_eq!(stream.active(0).unwrap().allocation.tier.level, 0);
+
+        stream.demand.insert(
+            1,
+            Demand {
+                main: Some(0),
+                ..default()
+            },
+        );
+        stream.confirm_test_lod(&mut meshes, 1, 3);
+        stream.confirm_test_lod(&mut meshes, 1, 0);
+        stream.shadow.set_target(1, Some(1), true);
+        let free = stream.free_gpu_bytes();
+        let mut budget = FrameBudget::new(Duration::from_secs(1), Instant::now);
+        stream.schedule_shadow_with_budget(free, &mut budget);
+
+        let allocation = stream.only_job().unwrap().allocation;
+        assert_eq!(allocation.tier, Tier { slot: 1, level: 1 });
+        assert_eq!(allocation.owner, Owner::Shadow);
+        assert_eq!(stream.active(0).unwrap().allocation.tier.level, 0);
     }
 }
