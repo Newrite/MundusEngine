@@ -588,6 +588,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .or(large_edit_evidence.as_deref())
         .or(authoring_evidence.as_deref())
         .or(ray_editor_evidence.as_deref());
+    let alpha_evidence = output
+        .or_else(|| capture_spawn.as_deref().and_then(Path::parent))
+        .map(Path::to_path_buf);
     let mut settings = overrides.resolve(
         config_path.as_deref(),
         edit_evidence.is_some(),
@@ -1263,7 +1266,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     };
     let alpha_mask_proof = render::alpha_mask_proof::install(
         &mut app,
-        output.or_else(|| capture_spawn.as_deref().and_then(Path::parent)),
+        alpha_evidence.as_deref(),
         settings.gpu_frame_timing || settings.gpu_pass_rows,
     )?;
     let captured = capture_spawn.map(|path| {
