@@ -3,9 +3,10 @@
 use super::*;
 use crate::render::water::{ForestCapture, Mirror};
 use bevy::{
-    camera::CameraProjection,
+    camera::{CameraProjection, CameraUpdateSystems, Hdr},
     core_pipeline::prepass::DepthPrepass,
     pbr::{PlanarBinding, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver},
+    transform::TransformSystems,
 };
 
 #[derive(Clone, Copy)]
@@ -15,6 +16,32 @@ struct Request {
     clip_from_view: Mat4,
     size: UVec2,
     wanted: Coverage,
+}
+
+impl Request {
+    fn camera_matches(
+        self,
+        camera: &Camera,
+        transform: &GlobalTransform,
+        capture: &PlanarWaterCapture,
+        receiver_camera: &Camera,
+        receiver: &PlanarWaterReceiver,
+    ) -> bool {
+        camera.is_active
+            && receiver_camera.is_active
+            && camera.order < receiver_camera.order
+            && camera.viewport.is_none()
+            && camera.physical_viewport_size() == Some(self.size)
+            && receiver_camera
+                .physical_viewport_size()
+                .is_some_and(|extent| {
+                    UVec2::new(extent.x.div_ceil(2), extent.y.div_ceil(2)) == self.size
+                })
+            && self.link == capture.0
+            && self.link == receiver.0
+            && transform.to_matrix() == self.world_from_view
+            && camera.clip_from_view() == self.clip_from_view
+    }
 }
 
 #[derive(Default)]
@@ -98,8 +125,13 @@ impl View {
     }
 
     pub(super) fn wants_parent(&self) -> bool {
-        self.request
-            .is_some_and(|request| request.wanted == Coverage::Parent)
+        self.request.is_some_and(|request| {
+            request.wanted == Coverage::Parent
+                || self.installed.as_ref().is_some_and(|installed| {
+                    installed.link == request.link
+                        && Coverage::load(&installed.applied) == Coverage::Parent
+                })
+        })
     }
 
     pub(super) fn withdraw(&mut self, commands: &mut Commands) {
@@ -114,10 +146,12 @@ impl View {
         if let Ok(mut eye) = commands.get_entity(old.link.mirror) {
             eye.remove::<(
                 StaticMeshPrimaryPacket,
+                StaticMeshPrimaryIntent,
                 CpuVisibilitySelection,
                 CpuVisibilitySelectionStats,
             )>();
         }
+        old.packet.withdraw_steady();
         for aliases in &old.aliases {
             despawn_aliases(commands, aliases, &[]);
         }
@@ -238,6 +272,9 @@ struct Frame {
     target: Option<Target>,
     tiers: [RenderTier; 2],
     applied: Coverage,
+    sources: Vec<ForestSourceDraw>,
+    target_staged: bool,
+    planar_confirmed: bool,
 }
 
 struct Target {
@@ -250,7 +287,17 @@ struct Target {
     trace: bool,
 }
 
-pub(super) fn install(app: &mut App) {
+pub(super) fn install(app: &mut App, steady: bool) {
+    if steady {
+        app.add_systems(
+            PostUpdate,
+            issue_intent
+                .after(TransformSystems::Propagate)
+                .after(CameraUpdateSystems)
+                .after(bevy::asset::AssetEventSystems)
+                .in_set(RequestStaticMeshPrimary),
+        );
+    }
     app.sub_app_mut(RenderApp)
         .init_resource::<Frame>()
         .add_systems(ExtractSchedule, extract)
@@ -268,11 +315,137 @@ pub(super) fn install(app: &mut App) {
         );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the exact live room, planar view and asset witnesses"
+)]
+fn issue_intent(
+    owner: Res<ForestView>,
+    startup: Res<ForestStartup>,
+    stream: Res<Stream>,
+    pilot: Res<Pilot>,
+    frame: Res<FrameCount>,
+    mirror: Res<Mirror>,
+    mirrors: Query<
+        (
+            &Camera,
+            &GlobalTransform,
+            &PlanarWaterCapture,
+            &RenderTarget,
+        ),
+        (
+            With<Hdr>,
+            With<DeferredPrepass>,
+            With<DepthPrepass>,
+            With<NoIndirectDrawing>,
+        ),
+    >,
+    receivers: Query<(&Camera, &PlanarWaterReceiver), (With<MainEye>, With<Hdr>)>,
+    geometry: Res<MeshStream>,
+    textures: Res<TextureStream>,
+    materials: Res<Assets<StandardMaterial>>,
+    mut commands: Commands,
+) {
+    let Some(node) = &owner.node else { return };
+    let (Some(packet), Some(request), Some(partition), Some(capture)) = (
+        &node.reflection.installed,
+        node.reflection.request,
+        node.partition(),
+        mirror.forest_capture(),
+    ) else {
+        return;
+    };
+    let Ok((camera, transform, captured, target)) = mirrors.get(request.link.mirror) else {
+        return;
+    };
+    let Ok((receiver_camera, receiver)) = receivers.get(request.link.eye) else {
+        return;
+    };
+    if capture.root != node.root
+        || capture.link != request.link
+        || packet.link != request.link
+        || !matches!(target, RenderTarget::Image(image) if image.handle.id() == request.link.mirror_target)
+        || !request.camera_matches(camera, transform, captured, receiver_camera, receiver)
+        || !current_source(node, partition, &startup, &stream, &pilot.space)
+    {
+        return;
+    }
+    let ready =
+        |coverage| {
+            packet
+                .shared
+                .slot(coverage)
+                .and_then(|slot| packet.shared.tiers()[slot])
+                .is_some_and(|tier| {
+                    tier.bindings.len() == node.packet.buckets().len()
+                        && tier.bindings.iter().zip(node.packet.buckets()).all(
+                            |(binding, bucket)| {
+                                binding
+                                    .image(bucket, &geometry, &textures, &materials)
+                                    .is_some()
+                            },
+                        )
+                })
+        };
+    let previous = Coverage::load(&packet.applied);
+    let Some(frontier) = intended_frontier(request.wanted, previous, ready) else {
+        return;
+    };
+    commands
+        .entity(request.link.mirror)
+        .insert(StaticMeshPrimaryIntent::planar(
+            &packet.packet,
+            frame.0,
+            frontier,
+            request.link,
+            request.world_from_view,
+            request.clip_from_view,
+            request.size,
+        ));
+}
+
+fn current_source(
+    node: &Node,
+    partition: &ForestSourcePartition,
+    startup: &ForestStartup,
+    stream: &Stream,
+    space: &str,
+) -> bool {
+    startup.with_current_main_packet(stream, |input| {
+        input.space == space
+            && Arc::ptr_eq(input.packet, &node.packet)
+            && partition.is_current(stream, input.request)
+    }) == Some(true)
+}
+
+fn intended_frontier(
+    wanted: Coverage,
+    previous: Coverage,
+    ready: impl Fn(Coverage) -> bool,
+) -> Option<StaticMeshRangeFrontier> {
+    let requested = wanted.frontier()?;
+    if wanted == previous {
+        return ready(wanted).then_some(requested);
+    }
+    let outgoing = previous.frontier();
+    if outgoing.is_some() && !ready(previous) {
+        return None;
+    }
+    if ready(wanted) {
+        return Some(requested);
+    }
+    outgoing.or_else(|| {
+        (wanted == Coverage::Parent && ready(Coverage::Children))
+            .then_some(StaticMeshRangeFrontier::Children)
+    })
+}
+
 fn extract(
     mut frame: ResMut<Frame>,
     owner: Extract<Res<ForestView>>,
     startup: Extract<Res<ForestStartup>>,
     stream: Extract<Res<Stream>>,
+    pilot: Extract<Res<Pilot>>,
     mirror: Extract<Res<Mirror>>,
     cameras: Extract<
         Query<
@@ -296,9 +469,13 @@ fn extract(
     textures: Extract<Res<TextureStream>>,
     materials: Extract<Res<Assets<StandardMaterial>>>,
     queue: Res<RenderQueue>,
+    steady: Option<Res<StaticMeshPrimarySteady>>,
 ) {
     frame.target = None;
     frame.applied = Coverage::Source;
+    frame.target_staged = false;
+    frame.planar_confirmed = false;
+    frame.sources.clear();
     for tier in &mut frame.tiers {
         tier.assets_ready = false;
         tier.images.clear();
@@ -321,32 +498,31 @@ fn extract(
     ) else {
         return;
     };
-    let current = startup.with_current_main_packet(&stream, |input| {
-        Arc::ptr_eq(input.packet, &node.packet) && partition.is_current(&stream, input.request)
-    });
     let Ok((render_eye, camera, transform, link, visits)) = cameras.get(request.link.mirror) else {
         return;
     };
     let Ok((receiver_camera, receiver)) = receivers.get(request.link.eye) else {
         return;
     };
-    if current != Some(true)
+    if capture.root != node.root
         || request.link != capture.link
         || request.link != installed.link
-        || request.link != link.0
-        || request.link != receiver.0
-        || !receiver_camera.is_active
-        || !camera.is_active
-        || camera.viewport.is_some()
-        || camera.physical_viewport_size() != Some(request.size)
-        || transform.to_matrix() != request.world_from_view
-        || camera.clip_from_view() != request.clip_from_view
+        || !request.camera_matches(camera, transform, link, receiver_camera, receiver)
+        || !current_source(node, partition, &startup, &stream, &pilot.space)
     {
         return;
     }
     for (tier, shared) in frame.tiers.iter_mut().zip(installed.shared.tiers()) {
         let Some(shared) = shared else { continue };
         tier.refresh(shared, &node.packet, &geometry, &textures, &materials);
+    }
+    if steady
+        .as_deref()
+        .is_some_and(|steady| !steady.is_exclusive(render_eye, &installed.packet))
+        && frame.tiers.iter().any(|tier| tier.assets_ready)
+        && let Some(sources) = partition.replaced_draws(&stream, node.packet.request())
+    {
+        frame.sources.extend(sources);
     }
     frame.target = Some(Target {
         request,
@@ -368,6 +544,7 @@ fn publish(
     pipelines: Res<PipelineCache>,
     mirrors: Query<(&PlanarWaterCapture, &ExtractedView)>,
     receivers: Query<(&PlanarWaterReceiver, &ExtractedView), With<PlanarBinding>>,
+    mut steady: Option<ResMut<StaticMeshPrimarySteady>>,
 ) {
     let Some(target) = &frame.target else { return };
     let Ok((capture, mirror)) = mirrors.get(target.render_eye) else {
@@ -386,37 +563,84 @@ fn publish(
         || UVec2::new(mirror.viewport.z, mirror.viewport.w) != request.size
         || mirror.world_from_view.to_matrix() != request.world_from_view
         || mirror.clip_from_view != request.clip_from_view
+        || !view.geometry_view_ready(target.render_eye, request.link.mirror)
         || view.view_ready(request.link.mirror, &pipelines) != Ok(true)
     {
         return;
     }
-    let fallback = if request.wanted == Coverage::Parent {
+    let render_eye = target.render_eye;
+    let packet = &target.packet.packet;
+    let previous = Coverage::load(&target.packet.applied);
+    let planar_confirmed = steady
+        .as_deref_mut()
+        .is_some_and(|s| s.confirm_planar(render_eye, packet, request.link));
+    if let Some(s) = steady.as_deref_mut()
+        && let Some(active) = s.frontier(render_eye, packet)
+    {
+        if planar_confirmed {
+            let applied = match active {
+                StaticMeshRangeFrontier::Parent => Coverage::Parent,
+                StaticMeshRangeFrontier::Children => Coverage::Children,
+            };
+            let staged = request.wanted != applied
+                && request
+                    .wanted
+                    .frontier()
+                    .zip(target.packet.shared.slot(request.wanted))
+                    .is_some_and(|(frontier, slot)| {
+                        frame.tiers[slot].ready(&images)
+                            && s.stage_target(render_eye, packet, frontier, &rows, &phases)
+                    });
+            frame.applied = applied;
+            frame.target_staged = staged;
+            frame.planar_confirmed = true;
+        }
+        return;
+    }
+    let fallback = if request.wanted == Coverage::Parent || previous == Coverage::Parent {
         Coverage::Children
     } else {
         Coverage::Source
     };
-    for coverage in [request.wanted, fallback] {
+    let choices = [request.wanted, previous, fallback];
+    for (i, coverage) in choices.into_iter().enumerate() {
+        if choices[..i].contains(&coverage) {
+            continue;
+        }
         let (Some(frontier), Some(slot)) =
             (coverage.frontier(), target.packet.shared.slot(coverage))
         else {
             continue;
         };
         let tier = &frame.tiers[slot];
-        if tier.ready(&images)
-            && rows.commit_primary_ranges(
-                target.render_eye,
-                &target.packet.packet,
-                frontier,
-                &phases,
-            )
+        if tier.ready(&images) && rows.commit_primary_ranges(render_eye, packet, frontier, &phases)
         {
+            let staged = planar_confirmed
+                && !frame.sources.is_empty()
+                && steady.as_deref_mut().is_some_and(|s| {
+                    s.stage(
+                        render_eye,
+                        packet,
+                        &rows,
+                        &phases,
+                        frame.sources.iter().map(|draw| {
+                            (draw.entity.into(), draw.mesh, draw.material, draw.instances)
+                        }),
+                    )
+                });
             frame.applied = coverage;
+            frame.target_staged = staged;
+            frame.planar_confirmed = planar_confirmed;
             return;
         }
     }
 }
 
-fn observe(frame: Res<Frame>, rows: Res<StaticMeshInstanceBuffers>) {
+fn observe(
+    frame: Res<Frame>,
+    rows: Res<StaticMeshInstanceBuffers>,
+    steady: Option<Res<StaticMeshPrimarySteady>>,
+) {
     let Some(target) = &frame.target else {
         if let Some(last) = &frame.last {
             last.applied
@@ -426,10 +650,17 @@ fn observe(frame: Res<Frame>, rows: Res<StaticMeshInstanceBuffers>) {
     };
     let applied = frame.applied;
     let old = Coverage::load(&target.packet.applied);
-    target
-        .packet
-        .applied
-        .store(applied as u8, Ordering::Release);
+    let eye = target.render_eye;
+    let packet = &target.packet.packet;
+    let leased = steady.as_deref().filter(|s| s.is_exclusive(eye, packet));
+    let submitted =
+        leased.is_none_or(|s| frame.planar_confirmed && s.submitted_current(eye, packet, &rows));
+    if submitted {
+        target
+            .packet
+            .applied
+            .store(applied as u8, Ordering::Release);
+    }
     if !target.trace && old == applied {
         return;
     }
@@ -448,7 +679,12 @@ fn observe(frame: Res<Frame>, rows: Res<StaticMeshInstanceBuffers>) {
             .zip(&shared.storage)
             .zip(target.node.buckets())
         {
-            if let Some(receipt) = rows.partition_receipt(alias.into(), target.render_eye) {
+            let receipt = if let Some(leased) = leased {
+                leased.receipt(eye, alias.into())
+            } else {
+                rows.partition_receipt(alias.into(), eye)
+            };
+            if let Some(receipt) = receipt {
                 for i in 0..6 {
                     let mask = receipt.masks[i];
                     instances_exact &= mask.count_ones() == receipt.draws[i];
@@ -475,18 +711,54 @@ fn observe(frame: Res<Frame>, rows: Res<StaticMeshInstanceBuffers>) {
             }
         }
     }
-    let source = rows.primary_source_receipt(target.render_eye, &target.packet.packet);
+    let source = rows.primary_source_receipt(eye, packet);
     info!(app_frame = target.application_frame,
         camera = target.request.link.mirror.to_bits(), eye = target.request.link.eye.to_bits(),
         generation = target.request.link.revision, packet = target.packet.packet.generation().get(),
         wanted = ?target.request.wanted, ?applied, ?authored_lod, ?commands,
         instances = ?instances_exact.then_some(instances), ?indices, ?source,
-        ?owners, visits = ?target.visits, "forest reflected color packet recorded");
+        ?owners, visits = ?target.visits, exclusive = leased.is_some(), submitted,
+        planar_confirmed = frame.planar_confirmed, target_staged = frame.target_staged,
+        source_inputs = frame.sources.len(),
+        steady_reason = ?steady.as_deref().map(|s| s.reason(eye)), target_reason = ?steady.as_deref().map(|s| s.target_reason(eye)),
+        steady_work = ?steady.as_deref().map(|s| s.work(eye)),
+        source_demand_visits = ?Option::<usize>::None, source_binding_visits = ?Option::<usize>::None,
+        "forest reflected color packet recorded");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_reflected_tiers_keep_a_current_outgoing_owner() {
+        let children = |coverage| coverage == Coverage::Children;
+        let parent = |coverage| coverage == Coverage::Parent;
+        assert_eq!(
+            intended_frontier(Coverage::Parent, Coverage::Source, children),
+            Some(StaticMeshRangeFrontier::Children)
+        );
+        assert_eq!(
+            intended_frontier(Coverage::Parent, Coverage::Children, children),
+            Some(StaticMeshRangeFrontier::Children)
+        );
+        assert_eq!(
+            intended_frontier(Coverage::Children, Coverage::Parent, parent),
+            Some(StaticMeshRangeFrontier::Parent)
+        );
+        assert_eq!(
+            intended_frontier(Coverage::Parent, Coverage::Children, |_| true),
+            Some(StaticMeshRangeFrontier::Parent)
+        );
+        assert_eq!(
+            intended_frontier(Coverage::Children, Coverage::Parent, children),
+            None
+        );
+        assert_eq!(
+            intended_frontier(Coverage::Source, Coverage::Parent, parent),
+            None
+        );
+    }
 
     #[test]
     fn packet_must_stay_above_water_and_in_front_of_the_reflected_eye() {

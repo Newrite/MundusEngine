@@ -484,6 +484,7 @@ struct ForestView {
     node: Option<Node>,
     serial: NonZeroU64,
     trace_frames: bool,
+    steady_deferred: bool,
 }
 
 pub(crate) fn install(app: &mut App, steady_deferred: bool) {
@@ -491,26 +492,27 @@ pub(crate) fn install(app: &mut App, steady_deferred: bool) {
         upper::install_evidence(app);
         return;
     }
-    if steady_deferred {
-        if install_static_mesh_primary_steady(app) {
-            app.add_systems(PostUpdate, issue_steady_intent.in_set(RequestStaticMeshPrimary));
-            sparse::install(app);
-        } else {
-            warn!("forest primary deferred lease unavailable, using overlap");
-        }
-    }
     let use_reflection = app.world().get_resource::<crate::config::ExteriorView>()
         .and_then(|exterior| exterior.water)
         .is_some_and(|water| water.planar_forest_hlod && water.compact_planar.is_none());
+    let lease = (steady_deferred || use_reflection) && install_static_mesh_primary_steady(app);
+    if (steady_deferred || use_reflection) && !lease {
+        warn!("forest deferred lease unavailable, using overlap");
+    }
+    if steady_deferred && lease {
+        app.add_systems(PostUpdate, issue_steady_intent.in_set(RequestStaticMeshPrimary));
+        sparse::install(app);
+    }
     app.insert_resource(ForestView {
         node: None,
         serial: NonZeroU64::MIN,
         trace_frames: std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() == Ok("1"),
+        steady_deferred: steady_deferred && lease,
     });
     let update = update.after(crate::geometry::update);
     if use_reflection {
         app.add_systems(Update, update.after(crate::render::water::PreparePlanarCamera));
-        reflection::install(app);
+        reflection::install(app, lease);
     } else {
         app.add_systems(Update, update);
     }
@@ -561,6 +563,7 @@ fn update(
         node,
         serial,
         trace_frames,
+        ..
     } = &mut *owner;
     let current = eye
         .single()
@@ -1039,6 +1042,7 @@ struct RenderFrame {
     trace_frames: bool,
     lighting_ready: bool,
     target_staged: bool,
+    steady_deferred: bool,
 }
 
 #[derive(Default)]
@@ -1110,6 +1114,7 @@ fn extract(
     }
     frame.sources.clear();
     frame.trace_frames = owner.trace_frames;
+    frame.steady_deferred = owner.steady_deferred;
 
     let current_binding = owner.node.as_ref().and_then(|node| node.installed.as_ref());
     let changed = match (&frame.last_published, current_binding) {
@@ -1144,7 +1149,7 @@ fn extract(
     }
     let previous = Coverage::load(&installed.applied);
     let restore = node.demand.coverage == Coverage::Source && previous != Coverage::Source;
-    let stage = steady.as_deref().is_some_and(|s| !s.is_exclusive(eye, &installed.packet))
+    let stage = frame.steady_deferred && steady.as_deref().is_some_and(|s| !s.is_exclusive(eye, &installed.packet))
         && node.demand.coverage != Coverage::Source
         && [node.demand.coverage, previous, Coverage::Children].into_iter()
             .filter_map(|coverage| installed.slot(coverage)).any(|slot| frame.tiers[slot].assets_ready);
@@ -1176,6 +1181,9 @@ fn publish(
     let (Some(target), Some(wanted)) = (&frame.target, frame.wanted) else {
         return;
     };
+    if !frame.steady_deferred {
+        steady = None;
+    }
     let packet = &target.installed.packet;
     let previous = Coverage::load(&target.installed.applied);
     let lighting_ready = view.view_ready(target.camera, &pipelines) == Ok(true);
@@ -1260,6 +1268,7 @@ fn observe(
     views: Query<&ExtractedView>,
     steady: Option<Res<StaticMeshPrimarySteady>>,
 ) {
+    let steady = steady.filter(|_| frame.steady_deferred);
     let (Some(target), Some(wanted), Some(applied)) =
         (&frame.target, frame.wanted, frame.selection)
     else {
