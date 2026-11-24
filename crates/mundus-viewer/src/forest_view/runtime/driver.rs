@@ -1159,6 +1159,13 @@ struct StockControlFrame {
     prepared: Mutex<Option<(usize, usize)>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PanoramaAlias {
+    pub node: HlodNode,
+    pub mesh: AssetId<Mesh>,
+    pub indices: u32,
+}
+
 impl Extracted {
     /// One owner per representative, across both the incumbent and dark/wide preview.
     pub(crate) fn panorama_aliases(
@@ -1166,7 +1173,7 @@ impl Extracted {
         camera: Entity,
         eye: Entity,
         app_frame: u32,
-    ) -> Option<BTreeMap<Entity, (HlodNode, u32)>> {
+    ) -> Option<BTreeMap<Entity, PanoramaAlias>> {
         if self.application_frame != app_frame {
             return None;
         }
@@ -1178,7 +1185,11 @@ impl Extracted {
                 .map(|entry| entry.preview.cut()));
         let mut aliases = BTreeMap::new();
         for model in cuts.flat_map(|cut| cut.models().iter()) {
-            let label = (model.node, model.indices_per_instance);
+            let label = PanoramaAlias {
+                node: model.node,
+                mesh: model.mesh_id(),
+                indices: model.indices_per_instance,
+            };
             if aliases.insert(model.representative, label).is_some_and(|prior| prior != label) {
                 return None;
             }

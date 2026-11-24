@@ -3,7 +3,7 @@ mod main_detail;
 pub(crate) mod paired_cards;
 mod retention;
 mod visual_tier;
-pub(crate) use main_detail::{ForestDistanceBands, MainDetailLod, MainVisualLods};
+pub(crate) use main_detail::{ForestDistanceBands, MainDetailLod, MainVisualLods, PanoramaMeshVariant};
 pub(crate) mod shadow;
 #[cfg(test)]
 mod tests;

@@ -5,7 +5,7 @@ use crate::{
         BindGroup, BindGroupEntries, Buffer, BufferUsages, PipelineCache,
         SpecializedRenderPipeline, SpecializedRenderPipelines, Texture, TextureUsages, TextureView,
     },
-    renderer::RenderDevice,
+    renderer::{QueueSubmitSnapshot, RenderDevice},
     sync_world::MainEntity,
     texture::{GpuImage, ManualTextureViews, OutputColorAttachment},
     view::{
@@ -42,6 +42,7 @@ use core::ops::Deref;
 use std::{
     path::Path,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender},
         Mutex,
     },
@@ -120,6 +121,7 @@ struct ScreenshotPreparedState {
     pub bind_group: BindGroup,
     pub pipeline_id: CachedRenderPipelineId,
     pub size: Extent3d,
+    copy_encoded: AtomicBool,
 }
 
 #[derive(Resource, Deref, DerefMut)]
@@ -136,6 +138,31 @@ pub fn screenshot_is_prepared(world: &World, request: Entity) -> bool {
     world
         .get_resource::<RenderScreenshotsPrepared>()
         .is_some_and(|prepared| prepared.contains_key(&request))
+}
+
+/// This frame's screenshot requests whose texture copies were encoded and submitted
+/// on an observed render queue.
+#[derive(Resource, Default)]
+pub struct ScreenshotCopySubmissions(EntityHashMap<QueueSubmitSnapshot>);
+
+impl ScreenshotCopySubmissions {
+    /// Get the copy submission for this exact main-world request entity.
+    pub fn get(&self, request: Entity) -> Option<QueueSubmitSnapshot> {
+        self.0.get(&request).copied()
+    }
+}
+
+pub(crate) fn record_screenshot_copy_submission(
+    world: &mut World,
+    submission: Option<QueueSubmitSnapshot>,
+) {
+    let Some(submission) = submission else { return };
+    world.resource_scope(|world, mut copies: Mut<ScreenshotCopySubmissions>| {
+        let prepared = world.resource::<RenderScreenshotsPrepared>();
+        copies.0.extend(prepared.iter().filter_map(|(&entity, state)| {
+            state.copy_encoded.load(Ordering::Relaxed).then_some((entity, submission))
+        }));
+    });
 }
 
 #[derive(Resource, Deref, DerefMut)]
@@ -329,6 +356,7 @@ fn extract_screenshots(
 fn prepare_screenshots(
     targets: Res<RenderScreenshotTargets>,
     mut prepared: ResMut<RenderScreenshotsPrepared>,
+    mut copies: ResMut<ScreenshotCopySubmissions>,
     window_surfaces: Query<(MainEntity, &SurfaceData)>,
     render_device: Res<RenderDevice>,
     screenshot_pipeline: Res<ScreenshotToScreenPipeline>,
@@ -339,6 +367,7 @@ fn prepare_screenshots(
     mut view_target_attachments: ResMut<ViewTargetAttachments>,
 ) {
     prepared.clear();
+    copies.0.clear();
     for (entity, target) in targets.iter() {
         match target {
             NormalizedRenderTarget::Window(window) => {
@@ -463,6 +492,7 @@ fn prepare_screenshot_state(
             bind_group,
             pipeline_id,
             size,
+            copy_encoded: AtomicBool::new(false),
         },
     )
 }
@@ -493,6 +523,7 @@ impl Plugin for ScreenshotPlugin {
             .insert_resource(RenderScreenshotsSender(tx))
             .init_resource::<RenderScreenshotTargets>()
             .init_resource::<RenderScreenshotsPrepared>()
+            .init_resource::<ScreenshotCopySubmissions>()
             .init_gpu_resource::<SpecializedRenderPipelines<ScreenshotToScreenPipeline>>()
             .add_systems(RenderStartup, init_screenshot_to_screen_pipeline)
             .add_systems(ExtractSchedule, extract_screenshots.ambiguous_with_all())
@@ -667,6 +698,9 @@ fn render_screenshot(
             height,
             depth_or_array_layers: 1,
         };
+        if prepared_state.size != extent || prepared_state.texture.format() != texture_format {
+            return;
+        }
         encoder.copy_texture_to_buffer(
             prepared_state.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -675,6 +709,7 @@ fn render_screenshot(
             },
             extent,
         );
+        prepared_state.copy_encoded.store(true, Ordering::Relaxed);
 
         if let Some(pipeline) = pipelines.get_render_pipeline(prepared_state.pipeline_id) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -708,6 +743,10 @@ pub(crate) fn collect_screenshots(world: &mut World) {
     let prepared = world.resource::<RenderScreenshotsPrepared>();
 
     for (entity, prepared) in prepared.iter() {
+        if !prepared.copy_encoded.load(Ordering::Relaxed) {
+            warn!(?entity, "Screenshot copy was not encoded");
+            continue;
+        }
         let entity = *entity;
         let sender = sender.clone();
         let width = prepared.size.width;

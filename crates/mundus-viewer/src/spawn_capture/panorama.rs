@@ -18,13 +18,19 @@ use bevy::{
             PendingCommandBuffers, PendingSubmitBoundary, RenderGraph, RenderGraphSystems,
             RenderQueue,
         },
-        view::{ExtractedView, NoIndirectDrawing, screenshot::screenshot_is_prepared},
+        view::{
+            ExtractedView, NoIndirectDrawing,
+            screenshot::{ScreenshotCopySubmissions, screenshot_is_prepared},
+        },
     },
 };
 use mundus_world::hlod::HlodNode;
 use serde::Serialize;
 
-use crate::{forest_view::runtime::driver::Extracted as Forest, geometry::MeshStream};
+use crate::{
+    forest_view::runtime::driver::Extracted as Forest,
+    geometry::{MeshStream, PanoramaMeshVariant},
+};
 
 const PHASES: [&str; 6] = [
     "early_prepass_opaque",
@@ -81,6 +87,18 @@ impl Panorama {
         out.write_all(b"\n")?;
         out.flush()
     }
+
+    pub(super) fn failure(&self) -> Option<&'static str> {
+        self.0
+            .lock()
+            .unwrap()
+            .receipt
+            .as_ref()?
+            .1
+            .as_ref()
+            .err()
+            .copied()
+    }
 }
 
 #[derive(Default, Resource)]
@@ -88,7 +106,7 @@ struct Capture {
     request: Option<Request>,
     app_frame: u32,
     render_frame: u64,
-    variants: BTreeMap<AssetId<Mesh>, Option<usize>>,
+    variants: BTreeMap<AssetId<Mesh>, PanoramaMeshVariant>,
     view: Option<View>,
     extract: Option<PendingSubmitBoundary>,
     before_submit: Option<PendingSubmitBoundary>,
@@ -265,7 +283,7 @@ fn finish(
     mut ledger: ResMut<IndexedColorDraws>,
     forest: Option<Res<Forest>>,
     steady: Option<Res<StaticMeshPrimarySteady>>,
-    queue: Res<RenderQueue>,
+    copies: Res<ScreenshotCopySubmissions>,
 ) {
     let (Some(request), Some(view), Some(eye)) =
         (capture.request, capture.view.take(), ledger.eye())
@@ -275,9 +293,9 @@ fn finish(
     let draws = ledger.finish();
     let receipt = (|| {
         let graph = capture.graph.ok_or("graph submission was not observed")??;
-        let copy = queue
-            .submission_snapshot()
-            .ok_or("screenshot copy was not observed")?;
+        let copy = copies
+            .get(request.screenshot)
+            .ok_or("this screenshot request has no encoded and submitted texture copy")?;
         if copy.queue_id != graph.queue_id || copy.submitted.checked_sub(graph.submitted) != Some(1)
         {
             return Err("screenshot copy did not follow the physical main graph");
@@ -309,17 +327,16 @@ fn finish(
         };
         let mut leased = BTreeSet::new();
         if let Some(steady) = steady.as_deref() {
-            for (representative, per_instance, physical) in
+            for (representative, mesh, per_instance, physical) in
                 steady.physical_indexed_draw_receipts(eye)
             {
                 let owner = representative.id();
-                let counts = if let Some(&(node, expected)) = aliases.get(&owner) {
-                    if expected != per_instance {
-                        return Err("leased geometry differs from the HLOD owner");
+                let counts = match aliases.get(&owner) {
+                    Some(alias) if alias.mesh == mesh && alias.indices == per_instance => {
+                        tiles.entry(alias.node).or_default()
                     }
-                    tiles.entry(node).or_default()
-                } else {
-                    &mut receipt.unclassified_leased_meshes
+                    Some(_) => return Err("leased geometry differs from the HLOD owner"),
+                    None => &mut receipt.unclassified_leased_meshes,
                 };
                 let per_instance = u64::from(per_instance);
                 for phase in 0..PHASES.len() {
@@ -347,19 +364,29 @@ fn finish(
             if leased.contains(&(draw.representative.id(), draw.phase)) {
                 return Err("one representative emitted both stock and leased draws in a phase");
             }
-            let counts = if let Some(&(node, _)) = aliases.get(&draw.representative.id()) {
-                tiles.entry(node).or_default()
+            let counts = if let Some(alias) = aliases.get(&draw.representative.id()) {
+                if alias.mesh != draw.mesh || alias.indices != draw.count {
+                    return Err("direct geometry differs from the HLOD owner");
+                }
+                tiles.entry(alias.node).or_default()
             } else {
                 match capture.variants.get(&draw.mesh) {
-                    Some(Some(level)) => receipt.original_lods.entry(*level).or_default(),
-                    Some(None) => &mut receipt.other_authored_meshes,
-                    None if capture
-                        .variants
-                        .get(&draw.source)
-                        .is_some_and(Option::is_some) =>
+                    Some(PanoramaMeshVariant::Forest(level)) => {
+                        receipt.original_lods.entry(*level).or_default()
+                    }
+                    Some(PanoramaMeshVariant::UnverifiedForest) => {
+                        &mut receipt.forest_unknown_variant
+                    }
+                    _ if matches!(
+                        capture.variants.get(&draw.source),
+                        Some(
+                            PanoramaMeshVariant::Forest(_) | PanoramaMeshVariant::UnverifiedForest
+                        )
+                    ) =>
                     {
                         &mut receipt.forest_unknown_variant
                     }
+                    Some(PanoramaMeshVariant::OtherAuthored) => &mut receipt.other_authored_meshes,
                     None => &mut receipt.unclassified_indexed_meshes,
                 }
             };

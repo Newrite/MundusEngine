@@ -89,6 +89,10 @@ impl Deref for Model {
 }
 
 impl ModelAllocation {
+    pub(in crate::forest_view) fn mesh_id(&self) -> AssetId<Mesh> {
+        self.mesh.id()
+    }
+
     pub(in crate::forest_view) fn storage(&self) -> Entity {
         self.storage
     }

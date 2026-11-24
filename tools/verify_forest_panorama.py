@@ -43,7 +43,11 @@ def breakdown(rows):
     }
 
 
-def inspect_image(image, view):
+def inspect_image(image, view, expected_blake3):
+    try:
+        from blake3 import blake3
+    except ModuleNotFoundError as error:
+        raise ValueError("PNG verification requires the Python blake3 package") from error
     with image.open("rb") as file:
         header = file.read(24)
         require(header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR",
@@ -55,7 +59,9 @@ def inspect_image(image, view):
                 and x + width_view <= width and y + height_view <= height,
                 "the submitted eye viewport falls outside the captured image")
         file.seek(0)
-        return {"path": str(image), "sha256": hashlib.file_digest(file, "sha256").hexdigest(),
+        digest = hashlib.file_digest(file, blake3).hexdigest()
+        require(digest == expected_blake3, "PNG bytes differ from the rendered panorama receipt")
+        return {"path": str(image), "blake3": digest,
                 "width": width, "height": height}
 
 
@@ -108,8 +114,7 @@ def reduce(image):
     unsupported.extend(f"HLOD{level}" for level, counts in hlod.items()
                        if counts["color"]["unsupported_commands"])
     unassigned = [role for role, counts in unresolved.items() if counts["color"]["commands"]]
-    photo = inspect_image(image, row["view"])
-    photo["renderer_blake3"] = row["image_blake3"]
+    photo = inspect_image(image, row["view"], row["image_blake3"])
     return {
         "image": photo,
         "identity": identity,

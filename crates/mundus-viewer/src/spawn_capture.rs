@@ -175,6 +175,12 @@ fn request_capture(
         return;
     }
     if capture.requested_frame().is_some() {
+        if let Some(error) = streams.panorama.as_deref().and_then(panorama::Panorama::failure) {
+            error!("spawn capture forest census failed: {error}");
+            capture.progress = Progress::Finished;
+            exit.write(AppExit::error());
+            return;
+        }
         if let Some(result) = capture
             .ambient_occlusion
             .as_ref()

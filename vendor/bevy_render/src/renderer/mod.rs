@@ -95,7 +95,7 @@ pub fn render_system(
 
     world.run_schedule(RenderGraph);
 
-    {
+    let screenshot_copy_submission = {
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
 
@@ -106,7 +106,9 @@ pub fn render_system(
         crate::gpu_readback::submit_readback_commands(world, &mut encoder);
 
         render_queue.submit([encoder.finish()]);
-    }
+        render_queue.submission_snapshot()
+    };
+    crate::view::screenshot::record_screenshot_copy_submission(world, screenshot_copy_submission);
 
     {
         #[cfg(feature = "trace")]

@@ -72,6 +72,13 @@ struct ForestDistancePolicy {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum PanoramaMeshVariant {
+    Forest(usize),
+    UnverifiedForest,
+    OtherAuthored,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct ForestDistanceBands {
     lod1_squared: f64,
     lod2_squared: f64,
@@ -96,23 +103,31 @@ impl ForestDistanceBands {
 
 impl MeshStream {
     /// Label exact handles in the indexed draw ledger from the authored mesh category.
-    pub(crate) fn panorama_variant_handles(&self) -> BTreeMap<AssetId<Mesh>, Option<usize>> {
+    pub(crate) fn panorama_variant_handles(&self) -> BTreeMap<AssetId<Mesh>, PanoramaMeshVariant> {
         let mut handles = BTreeMap::new();
-        let mut record = |allocation: super::Reservation, handle| {
-            let tier = allocation.tier;
-            if allocation.authored_bytes_current {
-                let forest = self.forest_distance_bands(tier.slot).is_some();
-                handles.insert(handle, forest.then_some(tier.level));
-            }
-        };
         for loaded in self.live.values()
             .chain(self.retained.values().map(|retained| &retained.loaded))
             .chain((0..self.index.meshes.len()).filter_map(|slot| self.shadow.confirmed(slot)))
         {
-            record(loaded.allocation, loaded.mesh.id());
+            let allocation = loaded.allocation;
+            let tier = allocation.tier;
+            let label = if self.forest_distance_bands(tier.slot).is_some() {
+                if allocation.authored_bytes_current {
+                    PanoramaMeshVariant::Forest(tier.level)
+                } else {
+                    PanoramaMeshVariant::UnverifiedForest
+                }
+            } else if allocation.authored_bytes_current {
+                PanoramaMeshVariant::OtherAuthored
+            } else {
+                continue;
+            };
+            handles.insert(loaded.mesh.id(), label);
         }
         for &(allocation, handle) in &self.retired {
-            record(allocation, handle);
+            if self.forest_distance_bands(allocation.tier.slot).is_some() {
+                handles.entry(handle).or_insert(PanoramaMeshVariant::UnverifiedForest);
+            }
         }
         handles
     }

@@ -1686,7 +1686,7 @@ impl StaticMeshPrimarySteady {
     pub fn physical_indexed_draw_receipts(
         &self,
         eye: Entity,
-    ) -> impl Iterator<Item = (MainEntity, u32, StaticMeshRangeReceipt)> + '_ {
+    ) -> impl Iterator<Item = (MainEntity, AssetId<Mesh>, u32, StaticMeshRangeReceipt)> + '_ {
         self.eyes
             .iter()
             .filter(move |(key, _)| key.0 == eye)
@@ -1696,6 +1696,7 @@ impl StaticMeshPrimarySteady {
                     let receipt = active.receipt(bucket.main)?;
                     receipt.draws.iter().any(|&count| count != 0).then_some((
                         bucket.main,
+                        bucket.mesh_id,
                         bucket.indices.end - bucket.indices.start,
                         receipt,
                     ))
