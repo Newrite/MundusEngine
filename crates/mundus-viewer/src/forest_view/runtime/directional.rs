@@ -16,8 +16,8 @@ use bevy::{
     mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh},
     pbr::{
         ForestDirectionalCuts, ForestDirectionalGroup, ForestDirectionalOffer,
-        ForestDirectionalReceipt, ForestShadowMember, OpaqueShadowSource, StaticMeshInstances,
-        StaticMeshStockRoster,
+        ForestDirectionalReceipt, ForestDirectionalSelection, ForestShadowMember,
+        OpaqueShadowSource, StaticMeshInstances, StaticMeshStockRoster,
     },
     prelude::*,
     render::{Extract, sync_world::RenderEntity},
@@ -56,7 +56,8 @@ use super::{
 
 #[derive(Default)]
 pub(super) struct Directional {
-    cuts: BTreeMap<(DirectionalForestPass, HlodNode), Cut>,
+    cuts: BTreeMap<(DirectionalForestPass, HlodNode), Arc<Cut>>,
+    incumbents: BTreeMap<(DirectionalForestPass, HlodNode), Arc<Cut>>,
     groups: BTreeMap<HlodNode, Arc<Group>>,
     refused: BTreeMap<(DirectionalForestPass, HlodNode), u32>,
 }
@@ -67,12 +68,9 @@ const REFUSAL_RETRY_FRAMES: u32 = 8;
 
 struct Cut {
     frontier: ForestFrontier<Member>,
-    offers: Box<[GroupOffer]>,
-}
-
-struct GroupOffer {
-    group: Arc<Group>,
-    receipts: Box<[Arc<ForestDirectionalReceipt>]>,
+    groups: Box<[Arc<Group>]>,
+    receipt: Arc<ForestDirectionalReceipt>,
+    source_draws: usize,
 }
 
 enum Member {
@@ -120,6 +118,7 @@ impl Directional {
     ) -> Demand {
         let mut demand = Demand::default();
         let mut cuts = BTreeMap::new();
+        let mut incumbents = BTreeMap::new();
         let mut asked = BTreeSet::new();
         self.refused
             .retain(|_, refused| frame.wrapping_sub(*refused) < REFUSAL_RETRY_FRAMES);
@@ -135,19 +134,31 @@ impl Directional {
                 visited += 1;
                 let address = (view.pass, scope.root);
                 let last = self.cuts.remove(&address);
-                if let Some(last) = &last {
-                    for offer in &*last.offers {
-                        if offer.refused(frame) {
-                            self.refused.insert((view.pass, offer.group.node), frame);
-                        }
+                let recent = |value: u32| frame.wrapping_sub(value) <= 1;
+                if let Some(last) = &last
+                    && last.receipt.refusal_frame().is_some_and(recent)
+                {
+                    for group in &last.groups {
+                        self.refused.insert((view.pass, group.node), frame);
                     }
                 }
-                let applied = last.as_ref().filter(|cut| cut.submitted(frame));
+                let old = self.incumbents.remove(&address);
+                let applied = last
+                    .as_ref()
+                    .filter(|cut| cut.receipt.frame().is_some())
+                    .cloned()
+                    .or(old)
+                    .filter(|cut| {
+                        cut.groups.iter().all(|group| {
+                            view.intersects(group.bounds) && group.current(basis, input)
+                        })
+                    });
+                let mut remaining = policy.max_source_draws.get() as usize;
                 let selection = footprint.select_directional(
                     view.pass.eye,
                     view.position,
                     bands,
-                    applied.map(|cut| &cut.frontier),
+                    applied.as_ref().map(|cut| &cut.frontier),
                     |ready| match &*ready.token {
                         Member::Source => true,
                         Member::Proxy(group) => {
@@ -169,14 +180,9 @@ impl Directional {
                                     basis,
                                     input,
                                 )?;
-                                if !group.materials.iter().any(|material| {
-                                    material.stock.draw_count()
-                                        <= policy.max_source_draws.get() as usize
-                                }) {
-                                    // Retain stock at this width and let the
-                                    // same solver evaluate complete children.
-                                    return None;
-                                }
+                                // Leave oversized branches in current stock
+                                // while the solver considers smaller groups.
+                                remaining = remaining.checked_sub(group.source.covered.len())?;
                                 Member::Proxy(group)
                             }
                         };
@@ -204,23 +210,27 @@ impl Directional {
                     }
                 }
                 let cut = match selection.decision {
-                    ForestFrontierDecision::Retain => last,
+                    ForestFrontierDecision::Retain => applied.clone(),
                     ForestFrontierDecision::Apply(frontier) => {
                         if last.as_ref().is_some_and(|old| old.same_groups(&frontier)) {
                             last
                         } else {
-                            Cut::new(frontier)
+                            Cut::new(frontier).map(Arc::new)
                         }
                     }
                     ForestFrontierDecision::Unavailable => None,
                 };
                 if let Some(cut) = cut {
                     offered += cut
-                        .offers
+                        .groups
                         .iter()
-                        .map(|offer| offer.receipts.len())
+                        .map(|group| group.materials.len())
                         .sum::<usize>();
-                    asked.extend(cut.offers.iter().map(|offer| offer.group.node));
+                    asked.extend(cut.groups.iter().map(|group| group.node));
+                    if let Some(prior) = applied.filter(|prior| !Arc::ptr_eq(prior, &cut)) {
+                        asked.extend(prior.groups.iter().map(|group| group.node));
+                        incumbents.insert(address, prior);
+                    }
                     cuts.insert(address, cut);
                 }
             }
@@ -229,6 +239,7 @@ impl Directional {
                 "directional forest selection");
         }
         self.cuts = cuts;
+        self.incumbents = incumbents;
         self.groups.retain(|node, _| asked.contains(node));
         demand.models.sort_unstable();
         demand.models.dedup();
@@ -265,14 +276,20 @@ impl Directional {
             .into_iter()
             .filter_map(|(material, models)| {
                 let stock = source.canonical_stock_where(|id| id == material)?;
-                (stock.draw_count() > models.len()).then_some(MaterialGroup {
+                Some(MaterialGroup {
                     material,
                     models,
                     stock,
                 })
             })
             .collect();
-        if materials.is_empty() {
+        if materials.is_empty()
+            || materials
+                .iter()
+                .map(|part| part.stock.draw_count())
+                .sum::<usize>()
+                != source.covered.len()
+        {
             return None;
         }
         let group = Arc::new(Group {
@@ -292,21 +309,21 @@ impl Directional {
     pub(super) fn retained_nodes(&self) -> impl Iterator<Item = HlodNode> + '_ {
         self.cuts
             .values()
-            .flat_map(|cut| cut.offers.iter().map(|offer| offer.group.node))
+            .chain(self.incumbents.values())
+            .flat_map(|cut| cut.groups.iter().map(|group| group.node))
     }
 }
 
 impl Cut {
     fn new(frontier: ForestFrontier<Member>) -> Option<Self> {
-        let offers: Box<[_]> = Self::groups(&frontier)
-            .map(|group| GroupOffer {
-                group: group.clone(),
-                receipts: std::iter::repeat_with(|| Arc::new(ForestDirectionalReceipt::default()))
-                    .take(group.materials.len())
-                    .collect(),
-            })
-            .collect();
-        (!offers.is_empty()).then_some(Self { frontier, offers })
+        let groups: Box<[_]> = Self::groups(&frontier).cloned().collect();
+        let source_draws = groups.iter().map(|group| group.source.covered.len()).sum();
+        (!groups.is_empty()).then(|| Self {
+            frontier,
+            groups,
+            source_draws,
+            receipt: Arc::default(),
+        })
     }
 
     fn groups(frontier: &ForestFrontier<Member>) -> impl Iterator<Item = &Arc<Group>> {
@@ -324,33 +341,8 @@ impl Cut {
     fn same_groups(&self, next: &ForestFrontier<Member>) -> bool {
         self.frontier.same_members(next)
             && Self::groups(next)
-                .zip(&self.offers)
-                .all(|(group, old)| Arc::ptr_eq(group, &old.group))
-    }
-
-    fn submitted(&self, frame: u32) -> bool {
-        // The render subapp may complete one additional frame behind Update.
-        self.offers.iter().all(|offer| {
-            offer.receipts.iter().any(|receipt| {
-                receipt
-                    .frame()
-                    .is_some_and(|issued| frame.wrapping_sub(issued) <= 1)
-            })
-        })
-    }
-}
-
-impl GroupOffer {
-    fn refused(&self, frame: u32) -> bool {
-        let recent = |value: u32| frame.wrapping_sub(value) <= 1;
-        !self
-            .receipts
-            .iter()
-            .any(|receipt| receipt.frame().is_some_and(recent))
-            && self
-                .receipts
-                .iter()
-                .any(|receipt| receipt.refusal_frame().is_some_and(recent))
+                .zip(&self.groups)
+                .all(|(group, old)| Arc::ptr_eq(group, old))
     }
 }
 
@@ -418,49 +410,66 @@ pub(super) fn extract(
         let mut groups = BTreeMap::new();
         for view in views.current(&scope) {
             let mut remaining = limit;
-            for ((pass, _), cut) in &driver.directional().cuts {
+            let mut capture_selection = |cut: &Cut| {
+                if cut.source_draws > remaining
+                    || cut
+                        .groups
+                        .iter()
+                        .any(|group| !view.intersects(group.bounds))
+                {
+                    return None;
+                }
+                remaining -= cut.source_draws;
+                let parts = cut
+                    .groups
+                    .iter()
+                    .flat_map(|group| group.materials.iter().map(move |part| (group, part)));
+                let payloads = parts
+                    .map(|(group, part)| {
+                        groups
+                            .entry((group.node, part.material))
+                            .or_insert_with(|| {
+                                capture(
+                                    group,
+                                    part,
+                                    &stream,
+                                    scope.request,
+                                    &stock,
+                                    &storage,
+                                    &bindings,
+                                )
+                            })
+                            .clone()
+                    })
+                    .collect::<Option<Box<[_]>>>();
+                let Some(payloads) = payloads else {
+                    cut.receipt.refuse(frame.0);
+                    return None;
+                };
+                Some(ForestDirectionalSelection {
+                    groups: payloads,
+                    receipt: cut.receipt.clone(),
+                })
+            };
+            for (address @ (pass, _), cut) in &driver.directional().cuts {
                 if *pass != view.pass {
                     continue;
                 }
-                for offer in &*cut.offers {
-                    let group = &*offer.group;
-                    if !view.intersects(group.bounds) {
-                        continue;
-                    }
-                    for (part, receipt) in group.materials.iter().zip(&offer.receipts) {
-                        let count = part.stock.draw_count();
-                        if count > remaining {
-                            continue;
-                        }
-                        remaining -= count;
-                        let payload =
-                            groups
-                                .entry((group.node, part.material))
-                                .or_insert_with(|| {
-                                    capture(
-                                        group,
-                                        part,
-                                        &stream,
-                                        scope.request,
-                                        &stock,
-                                        &storage,
-                                        &bindings,
-                                    )
-                                });
-                        if let Some(payload) = payload {
-                            offers.push(ForestDirectionalOffer {
-                                eye: pass.eye.into(),
-                                sun: pass.sun.into(),
-                                cascade: pass.cascade,
-                                clip_from_world: view.clip_from_world,
-                                group: payload.clone(),
-                                receipt: receipt.clone(),
-                            });
-                        } else {
-                            receipt.refuse(frame.0);
-                        }
-                    }
-                }
+                let mut standby = driver
+                    .directional()
+                    .incumbents
+                    .get(address)
+                    .and_then(|prior| capture_selection(prior));
+                let primary = capture_selection(cut).or_else(|| standby.take());
+                let Some(primary) = primary else { continue };
+                offers.push(ForestDirectionalOffer {
+                    eye: pass.eye.into(),
+                    sun: pass.sun.into(),
+                    cascade: pass.cascade,
+                    clip_from_world: view.clip_from_world,
+                    primary,
+                    standby,
+                });
             }
             debug!(?view.pass, bounded_source_checks = limit - remaining, "directional forest extraction");
         }

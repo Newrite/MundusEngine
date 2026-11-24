@@ -78,27 +78,29 @@ fn desired(world: &World) -> Option<BTreeMap<Address, Desired>> {
             camera: view.pass.eye,
             light: view.pass.sun,
         };
-        for ((pass, _), cut) in &driver.directional().cuts {
+        for ((pass, _), cut) in driver
+            .directional()
+            .cuts
+            .iter()
+            .chain(&driver.directional().incumbents)
+        {
             if *pass != view.pass {
                 continue;
             }
-            for offer in &*cut.offers {
-                let group = &offer.group;
+            if cut.source_draws > remaining
+                || cut
+                    .receipt
+                    .frame()
+                    .is_none_or(|issued| frame.wrapping_sub(issued) > 1)
+            {
+                continue;
+            }
+            remaining -= cut.source_draws;
+            for group in &*cut.groups {
                 if !view.intersects(group.bounds) {
                     continue;
                 }
-                for (index, (part, receipt)) in
-                    group.materials.iter().zip(&offer.receipts).enumerate()
-                {
-                    let count = part.stock.draw_count();
-                    if count > remaining
-                        || receipt
-                            .frame()
-                            .is_none_or(|issued| frame.wrapping_sub(issued) > 1)
-                    {
-                        continue;
-                    }
-                    remaining -= count;
+                for (index, part) in group.materials.iter().enumerate() {
                     result
                         .entry((group.node, part.material))
                         .or_insert_with(|| Desired {
