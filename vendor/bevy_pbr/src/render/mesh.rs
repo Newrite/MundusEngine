@@ -12,7 +12,9 @@ pub(crate) use masked_shadow::supported_raster as supported_shadow_raster;
 pub use paired_cards::{PairedShadowCards, PairedShadowView};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
-pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
+pub use static_instances::{
+    StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshUploadStats,
+};
 
 use crate::contact_shadows::ContactShadows;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world, ExtractedSsaoSettings};
@@ -226,6 +228,7 @@ impl Plugin for MeshRenderPlugin {
                         extract_skins,
                         extract_morphs,
                         static_instances::extract,
+                        static_instances::extract_ranges.after(static_instances::extract),
                         gpu_preprocessing::clear_batched_gpu_instance_buffers::<MeshPipeline>
                             .before(MeshExtractionSystems),
                     ),
@@ -240,6 +243,11 @@ impl Plugin for MeshRenderPlugin {
                         static_instances::prepare
                             .in_set(RenderSystems::PrepareBindGroups)
                             .in_set(PrepareStaticMeshInstances),
+                        static_instances::prepare_ranges
+                            .in_set(RenderSystems::PrepareBindGroups)
+                            .in_set(PrepareStaticMeshInstances)
+                            .after(static_instances::prepare)
+                            .after(bevy_render::material_bind_groups::prepare_material_bind_groups),
                         prepare_mesh_view_bind_groups
                             .in_set(RenderSystems::PrepareBindGroups)
                             .after(prepare_oit_buffers)
@@ -4670,13 +4678,13 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
         SRes<MeshMetadataFallbackBuffer>,
         SRes<StaticMeshInstanceBuffers>,
     );
-    type ViewQuery = Has<MotionVectorPrepass>;
+    type ViewQuery = (Entity, Has<MotionVectorPrepass>, Has<NoIndirectDrawing>);
     type ItemQuery = ();
 
     #[inline]
     fn render<'w>(
         item: &P,
-        has_motion_vector_prepass: bool,
+        (view, has_motion_vector_prepass, direct): ROQueryItem<Self::ViewQuery>,
         _item_query: Option<()>,
         (
             render_device,
@@ -4701,7 +4709,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
         let mesh_asset_id = mesh_instances.mesh_asset_id(*entity);
         match static_instances
             .into_inner()
-            .draw(item, mesh_asset_id)
+            .draw_in_view(item, mesh_asset_id, direct.then_some(view))
         {
             static_instances::Draw::Ordinary => {}
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
@@ -4858,6 +4866,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
     ) -> RenderCommandResult {
         DrawMesh::render_geometry(
             item,
+            None,
             preprocess,
             params,
             pass,
@@ -4957,6 +4966,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         });
         Self::render_geometry(
             item,
+            direct.then_some(view),
             preprocess,
             params,
             pass,
@@ -4983,6 +4993,7 @@ impl DrawMesh {
     #[inline]
     fn render_geometry<'w, P: PhaseItem>(
         item: &P,
+        range_eye: Option<Entity>,
         has_preprocess_bind_group: bool,
         (
             meshes,
@@ -5022,9 +5033,8 @@ impl DrawMesh {
         let Some(mesh_asset_id) = mesh_instances.mesh_asset_id(item.main_entity()) else {
             return RenderCommandResult::Skip;
         };
-        let static_range = match static_instances
-            .into_inner()
-            .draw(item, Some(mesh_asset_id))
+        let static_instances = static_instances.into_inner();
+        let static_range = match static_instances.draw_in_view(item, Some(mesh_asset_id), range_eye)
         {
             static_instances::Draw::Ordinary => None,
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
@@ -5048,9 +5058,20 @@ impl DrawMesh {
             && geometry.draw_ready_indexed(pass, instances.clone(), |_| {})
         {
             if let RenderMeshBufferInfo::Indexed { count, .. } = geometry.mesh.buffer_info {
+                if tracing::enabled!(target: "mundus_static_ranges", tracing::Level::DEBUG)
+                    && static_instances.is_range(item.main_entity())
+                {
+                    tracing::debug!(target: "mundus_static_ranges", eye = ?range_eye,
+                        representative = ?item.main_entity(), phase = core::any::type_name::<P>(),
+                        mesh = ?geometry.id, first = instances.start, end = instances.end,
+                        index_count = count, "submitted static indexed range");
+                }
                 submitted_static(geometry.id, count, instances.end - instances.start);
             }
             return RenderCommandResult::Success;
+        }
+        if static_instances.is_range(item.main_entity()) {
+            return RenderCommandResult::Skip;
         }
         let vertex_buffer_slice = geometry.vertex;
         let (vertex_offset, vertices) = if static_range.is_some() {

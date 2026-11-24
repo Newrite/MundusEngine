@@ -5,6 +5,10 @@
 //! same rows. The selected assets must resolve on every frame. A change to the
 //! material slot or metadata index rewrites the rows. Changing only the
 //! metadata buffer needs a new bind group.
+mod ranges;
+pub use ranges::StaticMeshInstanceRange;
+pub(super) use ranges::{extract_ranges, prepare_ranges};
+
 use super::*;
 use bevy_camera::visibility::NoAutoAabb;
 use bevy_math::Affine3A;
@@ -121,7 +125,7 @@ impl StaticMeshInstances {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Source {
     mesh: Option<AssetId<Mesh>>,
     material: Option<AssetId<StandardMaterial>>,
@@ -235,6 +239,7 @@ struct Page {
     _plan: Option<Arc<PagePlan>>,
     count: u32,
     groups: usize,
+    used_by_ranges: bool,
     buffer: Option<Buffer>,
     // Own these through prepare: even if every member changes LOD together,
     // the same metadata slab can immediately reuse its existing bind group.
@@ -246,6 +251,7 @@ fn retain_page(pages: &mut HashMap<PageKey, Page>, key: PageKey, instances: &Sta
         _plan: instances.page.as_ref().map(|page| page.plan.clone()),
         count: instances.page_instance_count(),
         groups: 0,
+        used_by_ranges: false,
         buffer: None,
         bindings: HashMap::default(),
     });
@@ -257,7 +263,7 @@ fn release_page(
     key: PageKey,
     entity: MainEntity,
     bytes: &mut u64,
-) {
+) -> Option<Buffer> {
     let Entry::Occupied(mut entry) = pages.entry(key) else {
         unreachable!("extracted static group owns a page");
     };
@@ -265,6 +271,9 @@ fn release_page(
     if entry.get().groups == 0 {
         let page = entry.remove();
         if let Some(buffer) = page.buffer {
+            if page.used_by_ranges {
+                return Some(buffer);
+            }
             *bytes -= buffer.size();
             tracing::debug!(target: "mundus_static_pages", event = "release", page = ?buffer.id(),
                 entity = ?entity, entity_bits = entity.id().to_bits(), count = page.count,
@@ -272,6 +281,7 @@ fn release_page(
                 "static model page");
         }
     }
+    None
 }
 
 /// Current render-world model buffer and binding readiness for opted-in draws.
@@ -279,6 +289,8 @@ fn release_page(
 pub struct StaticMeshInstanceBuffers {
     groups: MainEntityHashMap<Group>,
     pages: HashMap<PageKey, Page>,
+    ranges: MainEntityHashMap<Option<ranges::Candidate>>,
+    retired: ranges::RetiredPages,
     bytes: u64,
 }
 
@@ -390,7 +402,7 @@ impl StaticMeshInstanceBuffers {
 
     /// Whether a queued entity belongs to the static model path, including pending groups.
     pub fn contains_group(&self, entity: MainEntity) -> bool {
-        self.groups.contains_key(&entity)
+        self.groups.contains_key(&entity) || self.ranges.contains_key(&entity)
     }
 
     /// Returns the number of instances prepared for this entity generation and exact mesh.
@@ -404,12 +416,35 @@ impl StaticMeshInstanceBuffers {
         Some(self.groups.get(&entity)?.prepared.as_ref().ok()?.key.rows.material_slot)
     }
 
-    /// Bytes of live model storage, including any pending ranges on allocated pages.
+    /// Bytes of model storage, including range pages awaiting their last GPU readers.
     pub fn resident_bytes(&self) -> u64 {
         self.bytes
     }
 
     pub(crate) fn draw<P: PhaseItem>(&self, item: &P, mesh: Option<AssetId<Mesh>>) -> Draw<'_> {
+        self.draw_in_view(item, mesh, None)
+    }
+
+    pub(super) fn draw_in_view<P: PhaseItem>(
+        &self,
+        item: &P,
+        mesh: Option<AssetId<Mesh>>,
+        eye: Option<Entity>,
+    ) -> Draw<'_> {
+        if let Some(candidate) = self.ranges.get(&item.main_entity()) {
+            let Some(candidate) = candidate else { return Draw::Pending };
+            if eye == Some(candidate.eye)
+                && matches!(item.extra_index(), PhaseItemExtraIndex::None)
+                && stock_planar_lods::static_color_phase::<P>().is_some()
+                && candidate.source.mesh == mesh
+                && let Some(range) = &candidate.ready
+                && let Some(group) = self.groups.get(&candidate.owner)
+                && let Ok(prepared) = &group.prepared
+            {
+                return Draw::Ready(&prepared.bind_group, range.clone());
+            }
+            return Draw::Pending;
+        }
         let Some(group) = self.groups.get(&item.main_entity()) else {
             return Draw::Ordinary;
         };
@@ -443,6 +478,7 @@ pub(super) fn local_vertex_stream(
 
 pub(super) fn extract(
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
+    queue: Res<RenderQueue>,
     mut removed: Extract<RemovedComponents<StaticMeshInstances>>,
     query: Extract<
         Query<(
@@ -461,13 +497,16 @@ pub(super) fn extract(
         groups,
         pages,
         bytes,
+        retired,
+        ..
     } = &mut *buffers;
+    retired.collect(bytes);
     for entity in removed.read() {
         let entity = MainEntity::from(entity);
         if let Some(group) = groups.remove(&entity) {
             let page = group.page;
             drop(group);
-            release_page(pages, page, entity, bytes);
+            retired.enqueue(release_page(pages, page, entity, bytes), &queue);
         }
     }
     for (entity, instances, mesh, material, transform, no_shadow, transmitted, tag) in &query {
@@ -499,7 +538,7 @@ pub(super) fn extract(
                 if group.page != page || group.range != range {
                     group.resident_rows = None;
                     group.invalidate(UploadReason::PageRange);
-                    release_page(pages, group.page, entity, bytes);
+                    retired.enqueue(release_page(pages, group.page, entity, bytes), &queue);
                     retain_page(pages, page, instances);
                     group.page = page;
                     group.range = range;
@@ -633,6 +672,7 @@ impl UploadScratch {
             groups,
             pages,
             bytes,
+            ..
         } = buffers;
         pending.sort_unstable_by_key(|upload| (upload.page, upload.range.start));
         let mut remaining = pending.as_slice();
@@ -730,6 +770,7 @@ pub(super) fn prepare(
         groups,
         pages,
         bytes,
+        ..
     } = &mut *buffers;
     for (&entity, group) in groups.iter_mut() {
         let Some((mesh, material)) = group.source.mesh.zip(group.source.material) else {
@@ -1082,11 +1123,11 @@ mod tests {
         retain_page(&mut pages, key(&first), &first);
         retain_page(&mut pages, key(&second), &second);
         retain_page(&mut pages, key(&reloaded), &reloaded);
-        release_page(&mut pages, key(&first), entity, &mut bytes);
+        assert!(release_page(&mut pages, key(&first), entity, &mut bytes).is_none());
         assert_eq!(pages[&key(&second)].count, 5);
         assert_eq!(pages[&key(&second)].groups, 1);
         assert_eq!(second.instance_range(), 2..5);
-        release_page(&mut pages, key(&second), entity, &mut bytes);
+        assert!(release_page(&mut pages, key(&second), entity, &mut bytes).is_none());
         assert!(!pages.contains_key(&key(&second)));
         assert!(pages.contains_key(&key(&reloaded)));
         assert_eq!(bytes, 0);
