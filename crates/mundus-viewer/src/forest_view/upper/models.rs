@@ -446,9 +446,10 @@ pub(in crate::forest_view) fn stage_allocation(
         return None;
     }
     let pose_bytes = u64::from(draw.rows) * size_of::<Affine3A>() as u64;
-    let gpu_bytes = u64::from(draw.rows) * StaticMeshInstances::instance_stride();
+    let page = stream.reserve_forest_model_page(draw.rows)?;
+    let gpu_bytes = page.bytes();
     // The stock owner retains one packed affine allocation for a later binding rewrite.
-    let reservation = stream.reserve_forest_model_bytes(pose_bytes.checked_add(gpu_bytes)?)?;
+    let reservation = stream.reserve_forest_model_bytes(pose_bytes)?;
     let _temporary = stream.reserve_forest_model_bytes(pose_bytes)?;
     let mut packed = Vec::with_capacity(draw.rows as usize);
     for run in draw.runs.values() {
@@ -467,7 +468,7 @@ pub(in crate::forest_view) fn stage_allocation(
     if packed.len() != draw.rows as usize {
         return None;
     }
-    let instances = StaticMeshInstances::new(packed.into())?;
+    let instances = StaticMeshInstances::new(packed.into())?.with_reserved_page(page)?;
     let storage = commands.spawn_empty().id();
     let Some(range) = StaticMeshInstanceRange::new(
         storage,

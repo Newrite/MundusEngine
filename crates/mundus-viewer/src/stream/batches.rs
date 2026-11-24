@@ -17,6 +17,7 @@ pub(super) struct BatchSettings {
     pub cell_meters: NonZeroU32,
     pub capacity: u32,
     pub static_bytes: u64,
+    pub model_page_budget: Option<Arc<bevy::render::dedicated_memory::DedicatedGpuBudget>>,
     pub forest_leaves: Option<Arc<GroupPlacementBases>>,
 }
 
@@ -204,10 +205,22 @@ impl BatchPlan {
                 plan.reserved_bytes += stride * count as u64;
             }
         }
-        StaticMeshInstances::assign_pages(
-            plan.groups.iter_mut().map(|group| &mut group.instances),
-            settings.capacity,
-        );
+        let groups = plan.groups.iter_mut().map(|group| &mut group.instances);
+        if let Some(budget) = &settings.model_page_budget {
+            let admitted = StaticMeshInstances::admit_pages(groups, settings.capacity, budget);
+            if admitted < plan.groups.len() {
+                for group in plan.groups.drain(admitted..) {
+                    plan.reserved_bytes -= stride * u64::from(group.count);
+                }
+                for slot in &mut plan.by_ordinal {
+                    if slot.is_some_and(|index| index >= admitted) {
+                        *slot = None;
+                    }
+                }
+            }
+        } else {
+            StaticMeshInstances::assign_pages(groups, settings.capacity);
+        }
         plan
     }
 }
@@ -297,7 +310,7 @@ mod tests {
             })
             .collect();
         let placements = PreparedPlacements::new(records, &index.0, &index.2, false).unwrap();
-        let build = |forest_leaves| {
+        let build = |forest_leaves, model_page_budget| {
             BatchPlan::build(
                 &placements,
                 &index.0,
@@ -308,16 +321,18 @@ mod tests {
                     capacity: 256,
                     static_bytes: u64::MAX,
                     forest_leaves,
+                    model_page_budget,
                 },
             )
         };
-        let ordinary = build(None);
+        let ordinary = build(None, None);
         assert_eq!(ordinary.groups.len(), 1);
         assert_eq!(ordinary.groups[0].count, 6);
 
         let bases =
             GroupPlacementBases::try_from(BTreeSet::from(["sculpture".to_owned()])).unwrap();
-        let aligned = build(Some(Arc::new(bases)));
+        let bases = Arc::new(bases);
+        let aligned = build(Some(bases.clone()), None);
         assert_eq!(aligned.groups.len(), 3);
         let group = |row: usize| aligned.by_ordinal[row].unwrap();
         assert_eq!(group(0), group(1));
@@ -327,6 +342,45 @@ mod tests {
         assert_ne!(group(0), group(4));
         assert_ne!(group(2), group(4));
         assert_eq!(aligned.reserved_bytes, ordinary.reserved_bytes);
+
+        let stride = StaticMeshInstances::instance_stride();
+        let mut app = App::new();
+        let (other, _) = crate::memory::install(
+            &mut app,
+            crate::memory::Settings {
+                streaming_limit_bytes: std::num::NonZeroU64::new(6 * stride),
+                ..default()
+            },
+        );
+        let account = app.world().resource::<crate::memory::Memory>().account(
+            crate::memory::Consumer::StaticModel,
+            crate::memory::BackingKind::Dedicated,
+        );
+        let budget = Arc::new(crate::memory::dedicated_render_budget(account));
+        let occupied = other.reserve(2 * stride).unwrap();
+        let partial = build(Some(bases.clone()), Some(budget.clone()));
+        assert_eq!(partial.groups.len(), 2);
+        assert_eq!(partial.reserved_bytes, 4 * stride);
+        assert_eq!(partial.by_ordinal.iter().filter(|x| x.is_none()).count(), 2);
+        assert_eq!(other.free(), 0);
+        assert!(
+            build(Some(bases.clone()), Some(budget.clone()))
+                .by_ordinal
+                .iter()
+                .all(Option::is_none)
+        );
+        drop(partial);
+        drop(occupied);
+
+        // Three draws share one unallocated page. Canceling one group must not
+        // release the reservation while its siblings still own ranges.
+        let mut full = build(Some(bases), Some(budget));
+        assert_eq!(full.groups.len(), 3);
+        assert_eq!(full.groups[0].instances.page_instance_count(), 6);
+        full.groups.pop();
+        assert_eq!(other.free(), 0);
+        drop(full);
+        assert_eq!(other.free(), 6 * stride);
     }
 
     #[test]
@@ -516,6 +570,7 @@ mod tests {
                     capacity: cap,
                     static_bytes: bytes,
                     forest_leaves: None,
+                    model_page_budget: None,
                 },
             )
         };

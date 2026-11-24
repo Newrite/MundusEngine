@@ -544,6 +544,7 @@ pub struct Stream {
     placement_step: Option<PlacementEyes>,
     placement_assets: PlacementAssets,
     resident: BTreeMap<String, Resident>,
+    pub(crate) model_page_budget: Option<Arc<bevy::render::dedicated_memory::DedicatedGpuBudget>>,
     pub(crate) static_mesh_batch_gpu_bytes: u64,
     forest_model_reservations: Vec<(Weak<()>, u64)>,
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
@@ -812,6 +813,7 @@ impl Stream {
             placement_step: None,
             placement_assets: default(),
             resident: BTreeMap::new(),
+            model_page_budget: None,
             static_mesh_batch_gpu_bytes: 0,
             forest_model_reservations: Vec::new(),
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
@@ -1813,6 +1815,18 @@ impl Stream {
     fn forest_model_available_bytes(&self) -> u64 {
         self.static_batch_bytes()
             .saturating_sub(self.page_work.reserved_static_bytes())
+    }
+
+    pub(crate) fn reserve_forest_model_page(
+        &self,
+        rows: u32,
+    ) -> Option<bevy::render::dedicated_memory::DedicatedGpuReservation> {
+        if self.static_mesh_batch_gpu_bytes == 0 || rows == 0 {
+            return None;
+        }
+        self.model_page_budget
+            .as_ref()?
+            .reserve(u64::from(rows) * StaticMeshInstances::instance_stride())
     }
 
     pub(crate) fn reserve_forest_model_bytes(&mut self, bytes: u64) -> Option<Arc<()>> {
@@ -3117,6 +3131,7 @@ pub fn stream_spaces(
         return;
     }
     let delay = stream.delay;
+    let model_page_budget = stream.model_page_budget.clone();
     info!("request {name}");
     stream.requested += 1;
     let load = Load {
@@ -3166,6 +3181,7 @@ pub fn stream_spaces(
                             cell_meters,
                             capacity,
                             static_bytes: bytes,
+                            model_page_budget,
                             forest_leaves: None,
                         },
                     );

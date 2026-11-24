@@ -867,6 +867,7 @@ pub(super) fn schedule(
         };
         let source = source.clone();
         let forest_leaves = stream.forest_leaf_bases(&source);
+        let model_page_budget = stream.model_page_budget.clone();
         let Some(pages) = stream
             .resident
             .get(space)
@@ -906,6 +907,7 @@ pub(super) fn schedule(
                     capacity,
                     static_bytes,
                     forest_leaves: forest_leaves.clone(),
+                    model_page_budget: model_page_budget.clone(),
                 },
                 delay,
             ));
@@ -1245,6 +1247,7 @@ pub(super) fn publish_test_page(
             capacity,
             static_bytes: stream.static_batch_bytes(),
             forest_leaves: stream.forest_leaf_bases(source),
+            model_page_budget: stream.model_page_budget.clone(),
         },
     );
     let input = PublishPage {

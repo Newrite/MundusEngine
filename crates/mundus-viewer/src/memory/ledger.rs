@@ -265,16 +265,18 @@ pub(crate) enum Consumer {
     Terrain,
     Shadow,
     Vegetation,
+    StaticModel,
 }
 
 impl Consumer {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Texture,
         Self::Mesh,
         Self::Reflection,
         Self::Terrain,
         Self::Shadow,
         Self::Vegetation,
+        Self::StaticModel,
     ];
 }
 

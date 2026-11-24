@@ -169,6 +169,16 @@ pub(crate) fn install(app: &mut App, settings: Settings) -> (Account, Account) {
 
 pub(crate) fn install_mesh_budget(app: &mut App) {
     let pool = app.world().resource::<Memory>().pool.clone();
+    if let Some(mut stream) = app.world_mut().get_resource_mut::<crate::stream::Stream>() {
+        let account = pool.account(Consumer::StaticModel, BackingKind::Dedicated);
+        let budget = Arc::new(dedicated_render_budget(account));
+        stream.model_page_budget = Some(budget.clone());
+        app.sub_app_mut(RenderApp).add_systems(
+            bevy::render::Render,
+            (move |queue: Res<bevy::render::renderer::RenderQueue>| budget.fence_retired(&queue))
+                .in_set(bevy::render::RenderSystems::Cleanup),
+        );
+    }
     app.sub_app_mut(RenderApp)
         .insert_resource(ManagedMeshUpload::new(Arc::new(pool)));
     #[cfg(not(target_arch = "wasm32"))]

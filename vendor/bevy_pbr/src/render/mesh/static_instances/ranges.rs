@@ -346,11 +346,11 @@ impl RetiredPages {
         }
     }
 
-    pub(super) fn collect(&mut self, bytes: &mut u64) {
+    pub(super) fn collect(&mut self, bytes: &AtomicU64) {
         self.0.retain(|(buffer, done)| {
             if done.load(Ordering::Acquire) {
                 let owned_bytes = buffer.size();
-                *bytes -= owned_bytes;
+                bytes.fetch_sub(owned_bytes, Ordering::Relaxed);
                 tracing::debug!(
                     target: "mundus_static_pages",
                     event = "retire_release",

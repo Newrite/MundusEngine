@@ -837,7 +837,6 @@ struct AliasSet {
     model_bytes: u64,
     index_references: u64,
     authored_lod: usize,
-    _model_reservation: Arc<()>,
 }
 
 impl AliasSet {
@@ -924,17 +923,18 @@ fn install_aliases(
         bindings.push(binding);
         index_references += u64::from(indices) * bucket.parent.rows.len() as u64;
     }
-    let reservation = stream.reserve_forest_model_bytes(bytes)?;
     let mut prepared = Vec::with_capacity(bindings.len());
     for (bucket, poses) in state.packet.buckets().iter().zip(model_poses) {
         let bounds = bucket.parent.bounds?;
         let base = bucket.parent.rows.start;
-        let instances = StaticMeshInstances::new(poses.clone())?;
+        let count = u32::try_from(poses.len()).ok()?;
+        let page = stream.reserve_forest_model_page(count)?;
+        let instances = StaticMeshInstances::new(poses.clone())?.with_reserved_page(page)?;
         let children = bucket
             .children
             .each_ref()
             .map(|child| child.rows.start - base..child.rows.end - base);
-        prepared.push((bounds, instances, children, poses.len() as u32));
+        prepared.push((bounds, instances, children, count));
     }
     let mut storage_entities = Vec::with_capacity(bindings.len());
     let mut aliases = Vec::with_capacity(bindings.len());
@@ -993,7 +993,6 @@ fn install_aliases(
         } else {
             state.packet.buckets().first()?.mesh_lod
         },
-        _model_reservation: reservation,
     })
 }
 
