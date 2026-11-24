@@ -100,24 +100,11 @@ impl Startup {
             Some(path) => cache_directory(path, authored)?,
             None => native_cache_root(authored)?,
         };
-        let base = base_pack.canonicalize()?;
-        let namespace = blake3::derive_key(
-            "mundus.game-placement-cache/v1",
-            base.as_os_str().as_encoded_bytes(),
-        );
-        let namespace = cache_directory(
-            &root.join(blake3::Hash::from_bytes(namespace).to_hex().as_str()),
-            authored,
-        )?;
+        let namespace = cache_namespace(&root, base_pack, authored)?;
         let placement_store = cache_directory(&namespace.join("placements"), authored)?;
         let products = donor_room.map(|_| mundus_cook::hlod::dedicated_output(&namespace.join("products"), authored.iter().copied())).transpose()?;
         let forest_products = forest_room
-            .map(|_| {
-                mundus_cook::hlod::dedicated_output(
-                    &namespace.join("forest-node-packets"),
-                    authored.iter().copied(),
-                )
-            })
+            .map(|_| forest_products_in(&namespace, authored))
             .transpose()?;
         let budget = policy.budget;
         let cut = StartupPlacementCut::resolve_scoped(
@@ -152,6 +139,35 @@ impl Startup {
         info!(world = %world.id, placements, ?authorities, page_cache = ?receipts, "packed placement startup sealed");
         Ok(())
     }
+}
+
+pub(crate) fn forest_product_store(
+    cache_root: &Path,
+    base_pack: &Path,
+    authored: &[&Path],
+) -> io::Result<PathBuf> {
+    let root = cache_directory(cache_root, authored)?;
+    let namespace = cache_namespace(&root, base_pack, authored)?;
+    forest_products_in(&namespace, authored)
+}
+
+fn cache_namespace(root: &Path, base_pack: &Path, authored: &[&Path]) -> io::Result<PathBuf> {
+    let base = base_pack.canonicalize()?;
+    let namespace = blake3::derive_key(
+        "mundus.game-placement-cache/v1",
+        base.as_os_str().as_encoded_bytes(),
+    );
+    cache_directory(
+        &root.join(blake3::Hash::from_bytes(namespace).to_hex().as_str()),
+        authored,
+    )
+}
+
+fn forest_products_in(namespace: &Path, authored: &[&Path]) -> io::Result<PathBuf> {
+    mundus_cook::hlod::dedicated_output(
+        &namespace.join("forest-node-packets"),
+        authored.iter().copied(),
+    )
 }
 
 fn read_policy(vfs: &Vfs) -> Result<Option<PackedPlacementStartup>, Box<dyn Error>> {

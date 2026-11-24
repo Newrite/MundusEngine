@@ -220,6 +220,267 @@ fn undo_supersedes_source_backed_move_while_placement_catalog_is_locked() {
     assert_eq!(editor.published_hlod().unwrap().reused, 1);
 }
 
+#[test]
+fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
+    const SPACE: &str = "courtyard";
+    const ID: &str = "sculpture-west";
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("derived");
+    let SculptureFixture { raw, cooked, .. } =
+        sculpture_fixture_with_rows(directory.path(), |rows| {
+            rows[0].as_object_mut().unwrap().remove("marker");
+            let mut control = rows[0].clone();
+            control["id"] = "sculpture-control".into();
+            control["pose"]["translation"][2] = serde_json::json!(-0.2);
+            rows.push(control);
+        });
+    let policy_dir = directory.path().join("policy");
+    let settings = policy_dir.join("settings");
+    fs::create_dir_all(&settings).unwrap();
+    let policy = serde_json::json!({
+        "version": 1,
+        "world": "portal-lab",
+        "space": SPACE,
+        "profile": "forest-editor-proof",
+        "bases": ["sculpture"],
+        "mesh_lod": 2,
+        "startup_parents": [[-1, 0], [-1, -1]],
+        "limits": {
+            "metadata_bytes": 65536, "product_bytes": 262144,
+            "staged_product_bytes": 1048576, "write_bytes": 2097152,
+            "source_payload_bytes": 1048576, "working_bytes": 2097152,
+            "max_rows_per_node": 4096, "jobs_per_window": 1,
+            "editor_source": {
+                "world_bytes": 1048576, "provenance_bytes": 1048576,
+                "raw_input_bytes": 134217728, "asset_resources": 64,
+                "placement_source_bytes": 134217728, "placement_metadata_bytes": 67108864,
+                "placement_staged_bytes": 16777216, "placement_write_bytes": 16777216,
+                "placements": 10000, "move_records": 4096
+            }
+        }
+    });
+    fs::write(
+        settings.join("forest-node-packets.json"),
+        policy.to_string(),
+    )
+    .unwrap();
+    fs::write(
+        settings.join("packed-placements.json"),
+        br#"{"version":1,"budget":{"world_bytes":1048576,"source_bytes":4194304,
+        "metadata_bytes":4194304,"staged_bytes":4194304,"published_bytes":4194304,
+        "max_placements":1024,"max_override_ids":16,"max_rooms":2}}"#,
+    )
+    .unwrap();
+    let policy_pack = directory.path().join("policy-pack");
+    let staged = Vfs::new(vec![Mount::loose(&policy_dir).unwrap()]);
+    mundus_vfs::publish(&staged, &policy_pack).unwrap();
+    let game_vfs = Arc::new(Vfs::new(vec![
+        Mount::packed(&cooked).unwrap(),
+        Mount::packed(&policy_pack).unwrap(),
+    ]));
+    let game_policy = ForestPacketPolicy::read_optional(&game_vfs)
+        .unwrap()
+        .unwrap();
+    let game = crate::placement_startup::Startup::prepare(
+        game_vfs,
+        &cooked,
+        &[&cooked, &policy_pack],
+        Some(&output),
+        None,
+        Some(("portal-lab", SPACE)),
+    )
+    .unwrap();
+    let (game_pages, _) = game.cut.as_ref().unwrap().room(SPACE).unwrap();
+    let derived = crate::placement_startup::forest_product_store(
+        &output,
+        &cooked,
+        &[&raw, &cooked, &policy_dir],
+    )
+    .unwrap();
+    assert_eq!(game.forest_products.as_deref(), Some(derived.as_path()));
+    assert_ne!(
+        crate::placement_startup::forest_product_store(
+            &output,
+            &policy_pack,
+            &[&cooked, &policy_pack],
+        )
+        .unwrap(),
+        derived,
+    );
+    assert!(
+        crate::placement_startup::forest_product_store(&raw, &cooked, &[&raw, &cooked]).is_err()
+    );
+    let reconcile_game = |sequence| {
+        mundus_cook::hlod::forest_packets::reconcile(
+            game_pages,
+            &game_policy,
+            game_policy.startup_parents(),
+            &derived,
+            HlodRequest {
+                source_generation: 1,
+                sequence,
+            },
+            || true,
+            || true,
+        )
+        .unwrap()
+    };
+    let cold_game = reconcile_game(1);
+    assert_eq!(cold_game.hits, 0);
+    assert_eq!(cold_game.nodes.len(), 2);
+    assert!(cold_game.publication.is_some());
+
+    let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
+    let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
+    let mut editor = Editor::new(world, directory.path().join("edits"));
+    assert!(editor.hlod.is_none());
+    assert!(
+        ForestPacketPolicy::read_editor_optional(&loose, None)
+            .unwrap()
+            .is_none()
+    );
+    let forest = ForestPacketPolicy::read_editor_optional(&loose, Some(&policy_dir))
+        .unwrap()
+        .unwrap();
+    editor
+        .enable_hlod_products(None, Some((forest, derived.clone())), output.clone())
+        .unwrap();
+    editor
+        .attach_hlod_base(&cooked, &raw, loose.clone())
+        .unwrap();
+    load_courtyard(&mut editor, &loose);
+    let mut moved = editor.world.scene(SPACE).unwrap().placements[0].pose;
+    moved.translation[0] = 0.25;
+    let set_move = |app: &mut App| {
+        assert!(
+            app.world_mut()
+                .resource_mut::<Editor>()
+                .world
+                .set_placement_pose(SPACE, ID, moved)
+                .unwrap()
+        );
+    };
+    let undo = |app: &mut App| {
+        assert!(app.world_mut().resource_mut::<Editor>().world.undo());
+    };
+    AsyncComputeTaskPool::get_or_init(TaskPool::default);
+    IoTaskPool::get_or_init(TaskPool::default);
+    let mut app = App::new();
+    app.insert_resource(editor)
+        .add_systems(Update, editor::poll_hlod);
+    wait_until(&mut app, |editor| forest_publication(editor).is_some());
+    let first = forest_publication(app.world().resource::<Editor>()).unwrap();
+    assert_eq!(first.nodes, cold_game.nodes);
+    assert_eq!(first.hits, 2);
+    assert_eq!(first.placement_payload_bytes, 0);
+    assert!(first.publication.is_none());
+    let first = first.request;
+    let control = "hlod/portal-lab/courtyard/forest-editor-proof/node-packets/256/-1/-1";
+    let control_fingerprints = || {
+        let vfs = Vfs::new(vec![Mount::packed(&derived).unwrap()]);
+        ["packet.bin", "receipt.json"].map(|name| {
+            vfs.resource_fingerprint(&format!("{control}/{name}"), 0)
+                .unwrap()
+                .fingerprint
+        })
+    };
+    let original_control = control_fingerprints();
+    let report_rows = |report: &mundus_cook::hlod::forest_packets::ForestPacketReport| {
+        report
+            .nodes
+            .iter()
+            .map(|node| (node.parent.xz(), node.rows))
+            .collect::<Vec<_>>()
+    };
+    set_move(&mut app);
+    wait_until(&mut app, |editor| {
+        forest_publication(editor).is_some_and(|report| report.request.sequence > first.sequence)
+    });
+    let report = forest_publication(app.world().resource::<Editor>()).unwrap();
+    assert_eq!(
+        report_rows(report),
+        [([-1, -1], 1), ([-1, 0], 0), ([0, 0], 1)]
+    );
+    assert_eq!(report.hits, 1);
+    assert_eq!(
+        report.publication.as_ref().unwrap().entries.written_entries,
+        5
+    );
+    assert_eq!(control_fingerprints(), original_control);
+    let moved_request = report.request;
+    undo(&mut app);
+    wait_until(&mut app, |editor| {
+        forest_publication(editor)
+            .is_some_and(|report| report.request.sequence > moved_request.sequence)
+    });
+    let report = forest_publication(app.world().resource::<Editor>()).unwrap();
+    assert_eq!(
+        report_rows(report),
+        [([-1, -1], 1), ([-1, 0], 1), ([0, 0], 0)]
+    );
+    assert_eq!(report.hits, 1);
+    assert_eq!(control_fingerprints(), original_control);
+    let warm_game = reconcile_game(2);
+    assert_eq!(warm_game.nodes, cold_game.nodes);
+    assert_eq!(warm_game.hits, 2);
+    assert_eq!(warm_game.placement_payload_bytes, 0);
+    assert!(warm_game.publication.is_none());
+
+    let restored = report.request;
+    let active = derived.join("active.idx");
+    let stable_catalog = fs::read(&active).unwrap();
+    let catalog_gate = open_lock(&derived.join("catalog.lock"));
+    catalog_gate.lock_shared().unwrap();
+    let publisher = open_lock(&derived.join("publish.lock"));
+    set_move(&mut app);
+    wait_until(&mut app, |editor| {
+        assert!(forest_publication(editor).is_none());
+        match publisher.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => true,
+            Ok(()) => {
+                publisher.unlock().unwrap();
+                false
+            }
+            Err(error) => panic!("could not inspect forest publisher lock: {error}"),
+        }
+    });
+    let withdrawn = app
+        .world()
+        .resource::<Editor>()
+        .hlod
+        .as_ref()
+        .unwrap()
+        .request();
+    assert!(withdrawn.sequence > restored.sequence);
+    undo(&mut app);
+    wait_until(&mut app, |editor| {
+        forest_publication(editor)
+            .is_some_and(|report| report.request.sequence > withdrawn.sequence)
+    });
+    let report = forest_publication(app.world().resource::<Editor>()).unwrap();
+    assert_eq!(report.hits, 3);
+    assert!(report.publication.is_none());
+    assert_eq!(fs::read(&active).unwrap(), stable_catalog);
+    catalog_gate.unlock().unwrap();
+
+    // The same file proof which admits the forest source also withdraws it.
+    let scene = raw.join("world/portal-lab/spaces/courtyard.json");
+    let mut contents = fs::read(&scene).unwrap();
+    contents.push(b'\n');
+    fs::write(scene, contents).unwrap();
+    wait_until(&mut app, |editor| {
+        editor.hlod.as_ref().unwrap().source_invalidated
+    });
+    assert!(forest_publication(app.world().resource::<Editor>()).is_none());
+    assert_eq!(fs::read(&active).unwrap(), stable_catalog);
+}
+
+fn forest_publication(
+    editor: &Editor,
+) -> Option<&mundus_cook::hlod::forest_packets::ForestPacketReport> {
+    editor.hlod.as_ref()?.forest.as_ref()?.published()
+}
+
 fn load_courtyard(editor: &mut Editor, source: &Vfs) {
     let scene = editor
         .world
@@ -274,16 +535,22 @@ struct SculptureFixture {
 }
 
 fn sculpture_fixture(root: &Path) -> SculptureFixture {
+    sculpture_fixture_with_rows(root, |_| {})
+}
+
+fn sculpture_fixture_with_rows(
+    root: &Path,
+    edit_rows: impl FnOnce(&mut Vec<Value>),
+) -> SculptureFixture {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
     let index = WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap();
     let room = "courtyard";
     let key = index.space(room).unwrap().scene.as_str();
     let mut scene: Value = serde_json::from_slice(&source.read(key).unwrap()).unwrap();
-    scene["placements"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|row| row["id"] == "sculpture-west");
+    let rows = scene["placements"].as_array_mut().unwrap();
+    rows.retain(|row| row["id"] == "sculpture-west");
+    edit_rows(rows);
     let scene = scene.as_object_mut().unwrap();
     scene.remove("terrain");
     scene.insert("grass_patches".into(), Value::Array(Vec::new()));

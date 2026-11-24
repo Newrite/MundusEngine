@@ -639,17 +639,33 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             let [Source::Loose(source)] = sources.as_slice() else {
                 return Err("--hlod-editor-base requires one loose authoring source".into());
             };
-            let authored = [source.as_path(), pack]
+            let authored: Vec<_> = [source.as_path(), pack]
                 .into_iter()
                 .chain(user_dir.as_deref())
-                .chain(hlod_recipe_root.as_deref());
-            let output = mundus_cook::hlod::dedicated_output(cache, authored)?;
-            let recipe = mundus_cook::hlod::HlodCookRecipe::read_overlay(
+                .chain(hlod_recipe_root.as_deref())
+                .collect();
+            let output = mundus_cook::hlod::dedicated_output(cache, authored.iter().copied())?;
+            let forest = mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_editor_optional(
+                &vfs,
+                hlod_recipe_root.as_deref(),
+            )?;
+            let recipe = match mundus_cook::hlod::HlodCookRecipe::read_overlay(
                 &vfs,
                 hlod_recipe_root.as_deref(),
                 "settings/compact-planar-hlod.json",
-            )?;
-            editor.enable_hlod(recipe, output)?;
+            ) {
+                Ok(recipe) => Some(recipe),
+                Err(mundus_world::WorldError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound && forest.is_some() => None,
+                Err(error) => return Err(error.into()),
+            };
+            let forest = forest
+                .map(|policy| {
+                    placement_startup::forest_product_store(&output, pack, &authored)
+                        .map(|store| (policy, store))
+                })
+                .transpose()?;
+            editor.enable_hlod_products(recipe, forest, output)?;
             editor.attach_hlod_base(pack, source, vfs.clone())?;
         }
         (Arc::new(editor.world.index().clone()), None, None, None)

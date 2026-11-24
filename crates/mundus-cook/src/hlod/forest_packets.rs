@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
-use mundus_vfs::{DeltaPublishStats, Vfs};
+use mundus_vfs::{DeltaPublishStats, Mount, Vfs};
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::hlod::donors::{DonorRecipe, DonorResolver};
 use mundus_world::hlod::node_packet::codec::{
@@ -16,7 +16,7 @@ use mundus_world::hlod::{HlodLevel, HlodNode, HlodReadBudget, HlodRequest};
 use mundus_world::{PlacementPages, WorldError};
 use serde::Deserialize;
 
-use super::{invalid, io, json, keyed};
+use super::{EditorSourceGrant, invalid, io, json, keyed};
 
 pub const POLICY_KEY: &str = "settings/forest-node-packets.json";
 const VERSION: u32 = 1;
@@ -46,6 +46,7 @@ struct Limits {
     working_bytes: NonZeroU64,
     max_rows_per_node: NonZeroU32,
     jobs_per_window: NonZeroUsize,
+    editor_source: Option<EditorSourceGrant>,
 }
 
 pub struct ForestPacketPolicy {
@@ -58,12 +59,31 @@ pub struct ForestPacketPolicy {
 
 impl ForestPacketPolicy {
     pub fn read_optional(vfs: &Vfs) -> Result<Option<Self>, WorldError> {
+        Self::read_optional_from(vfs, true)
+    }
+
+    /// Like the compact editor recipe, a present authored overlay wins over
+    /// the editor's loose world source. The cooker still requires packed pages.
+    pub fn read_editor_optional(
+        source: &Vfs,
+        loose_root: Option<&Path>,
+    ) -> Result<Option<Self>, WorldError> {
+        if let Some(root) = loose_root {
+            let mount = Mount::loose(root).map_err(|error| io(POLICY_KEY, error))?;
+            if let Some(policy) = Self::read_optional_from(&Vfs::new(vec![mount]), false)? {
+                return Ok(Some(policy));
+            }
+        }
+        Self::read_optional_from(source, false)
+    }
+
+    fn read_optional_from(vfs: &Vfs, require_packed: bool) -> Result<Option<Self>, WorldError> {
         let len = match vfs.resource_len(POLICY_KEY) {
             Ok(len) => len,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io(POLICY_KEY, error)),
         };
-        if !vfs.is_packed_snapshot() {
+        if require_packed && !vfs.is_packed_snapshot() {
             return Err(invalid(
                 "forest node packet policy requires an immutable packed source",
             ));
@@ -132,6 +152,14 @@ impl ForestPacketPolicy {
         &self.startup_parents
     }
 
+    pub fn includes_base(&self, base: &str) -> bool {
+        self.bases.contains(base)
+    }
+
+    pub fn editor_source_grant(&self) -> Option<EditorSourceGrant> {
+        self.limits.editor_source
+    }
+
     fn publication_grant(&self) -> HlodPublicationGrant {
         HlodPublicationGrant {
             metadata_bytes: self.limits.metadata_bytes.get(),
@@ -159,6 +187,8 @@ pub struct ForestPacketReport {
 
 /// Reopen an exact requested set against an immutable room, cook only misses,
 /// and verify the complete CPU product set after an atomic publication.
+/// The cheap generation predicate is used throughout, including under pack locks.
+/// The source owner can revalidate file witnesses once before publication.
 pub fn reconcile(
     pages: &PlacementPages,
     policy: &ForestPacketPolicy,
@@ -166,6 +196,7 @@ pub fn reconcile(
     output: &Path,
     request: HlodRequest,
     current: impl Fn() -> bool,
+    before_publish: impl FnOnce() -> bool,
 ) -> Result<ForestPacketReport, WorldError> {
     if !parents.windows(2).all(|pair| pair[0] < pair[1]) {
         return Err(invalid("forest requested parents must be strictly ordered"));
@@ -243,7 +274,12 @@ pub fn reconcile(
                 },
             )?;
         }
-        let committed = batch.finish()?.publish_if_current(request, &current)?;
+        let prepared = batch.finish()?;
+        require_current(&current)?;
+        if !before_publish() {
+            return Err(invalid("forest packet source changed before publication"));
+        }
+        let committed = prepared.publish_if_current(request, &current)?;
         let store = open()?;
         nodes.clear();
         for &parent in parents {
