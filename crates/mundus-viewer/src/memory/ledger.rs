@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
 #[derive(Clone)]
@@ -21,6 +21,15 @@ struct Ledger {
     confirmed: [AtomicU64; 2],
     coverage_needs: [AtomicU64; 2],
     last_coverage: AtomicUsize,
+    host_limit: AtomicU64,
+    unified: AtomicBool,
+    unified_limit: AtomicU64,
+    unified_hard_limit: AtomicU64,
+    host_reserved: AtomicU64,
+    host_uploading: AtomicU64,
+    host_retained: AtomicU64,
+    host_retiring: AtomicU64,
+    host_committed: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +49,26 @@ pub(crate) struct Lease {
     bytes: u64,
     state: State,
     replacement: bool,
+    host: HostCharge,
+}
+
+/// Mapped staging buffers remain charged while the queue can still read them.
+/// The submission completion callback owns this lease.
+pub(crate) struct UploadLease {
+    pool: Pool,
+    bytes: u64,
+}
+
+enum HostCharge {
+    Pending { peak: u64, upload: u64 },
+    Retained { reserved: u64, committed: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum Admission<'a> {
+    Ordinary,
+    Coverage,
+    Replacement(&'a Lease),
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -60,6 +89,22 @@ pub(crate) struct PoolSnapshot {
     pub(crate) mesh_confirmed: u64,
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct HostSnapshot {
+    pub(crate) limit: u64,
+    pub(crate) unified_limit: Option<u64>,
+    pub(crate) unified_hard_limit: Option<u64>,
+    /// All accepted host charges, partitioned into pending, uploading and retained.
+    pub(crate) reserved: u64,
+    pub(crate) pending: u64,
+    pub(crate) uploading: u64,
+    pub(crate) retained: u64,
+    /// Retained charges for resources awaiting their retirement fence.
+    pub(crate) retiring: u64,
+    /// Known retained backing eligible for native sample credit.
+    pub(crate) committed: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Pending,
@@ -72,6 +117,7 @@ impl Pool {
         Self(Arc::new(Ledger {
             limit: AtomicU64::new(limit),
             hard_limit: AtomicU64::new(limit),
+            host_limit: AtomicU64::new(u64::MAX),
             ..Default::default()
         }))
     }
@@ -85,6 +131,32 @@ impl Pool {
 
     pub(super) fn set_limits(&self, limit: u64, hard_limit: u64) {
         let _observation = self.0.observations.lock().unwrap();
+        self.set_gpu_limits(limit, hard_limit);
+    }
+
+    /// GPU limits count logical GPU allocations; the host limit counts host
+    /// payloads, sidecars and mapped upload buffers. On UMA the optional
+    /// (target, hard) limits cap the sum of those two reservations.
+    pub(super) fn set_memory_limits(
+        &self,
+        limit: u64,
+        hard_limit: u64,
+        host_limit: u64,
+        unified_limits: Option<(u64, u64)>,
+    ) {
+        let state = &self.0;
+        let _observation = state.observations.lock().unwrap();
+        let (unified_limit, unified_hard_limit) = unified_limits.unwrap_or_default();
+        self.set_gpu_limits(limit, hard_limit);
+        state.host_limit.store(host_limit, Relaxed);
+        state
+            .unified_limit
+            .store(unified_limit.min(unified_hard_limit), Relaxed);
+        state.unified_hard_limit.store(unified_hard_limit, Relaxed);
+        state.unified.store(unified_limits.is_some(), Relaxed);
+    }
+
+    fn set_gpu_limits(&self, limit: u64, hard_limit: u64) {
         self.0.hard_limit.store(hard_limit, Relaxed);
         self.0.limit.store(limit.min(hard_limit), Relaxed);
     }
@@ -99,6 +171,31 @@ impl Pool {
 
     pub(super) fn committed(&self) -> u64 {
         self.reserved().saturating_sub(self.0.pending.load(Relaxed))
+    }
+
+    /// Only the known backing of observed CPU sidecars can be credited to a
+    /// native sample. Worker and queue buffers are transient reservation demand.
+    pub(super) fn host_committed(&self) -> u64 {
+        self.0.host_committed.load(Relaxed)
+    }
+
+    pub(super) fn host_snapshot(&self) -> HostSnapshot {
+        let state = &self.0;
+        let _observation = state.observations.lock().unwrap();
+        let reserved = state.host_reserved.load(Relaxed);
+        let uploading = state.host_uploading.load(Relaxed);
+        let retained = state.host_retained.load(Relaxed);
+        HostSnapshot {
+            limit: state.host_limit.load(Relaxed),
+            unified_limit: state.active_unified_limit(&state.unified_limit),
+            unified_hard_limit: state.active_unified_limit(&state.unified_hard_limit),
+            reserved,
+            pending: reserved - uploading - retained,
+            uploading,
+            retained,
+            retiring: state.host_retiring.load(Relaxed),
+            committed: self.host_committed(),
+        }
     }
 
     pub(super) fn snapshot(&self) -> PoolSnapshot {
@@ -125,11 +222,27 @@ impl Pool {
     }
 
     fn coverage_claim(&self) -> Option<(usize, u64)> {
-        let limit = self.limit();
+        let limit = self.limit().min(
+            self.0
+                .active_unified_limit(&self.0.unified_limit)
+                .unwrap_or(u64::MAX),
+        );
         let last = self.0.last_coverage.load(Relaxed);
         [1 - last, last].into_iter().find_map(|owner| {
             let bytes = self.0.coverage_needs[owner].load(Relaxed);
             (bytes != 0 && bytes <= limit).then_some((owner, bytes))
+        })
+    }
+}
+
+impl Ledger {
+    fn active_unified_limit(&self, limit: &AtomicU64) -> Option<u64> {
+        self.unified.load(Relaxed).then(|| limit.load(Relaxed))
+    }
+
+    fn unified_gpu_limit(&self, limit: &AtomicU64) -> u64 {
+        self.active_unified_limit(limit).map_or(u64::MAX, |limit| {
+            limit.saturating_sub(self.host_reserved.load(Relaxed))
         })
     }
 }
@@ -144,8 +257,10 @@ impl Account {
     }
 
     fn available(&self, protected: u64) -> u64 {
+        let state = &self.pool.0;
         self.pool
             .limit()
+            .min(state.unified_gpu_limit(&state.unified_limit))
             .saturating_sub(protected)
             .saturating_sub(self.pool.reserved())
     }
@@ -161,6 +276,30 @@ impl Account {
         self.pool.limit()
     }
 
+    /// Advisory host bytes left after the proposed GPU charge. This reads
+    /// only atomics so a candidate scan can skip work when host is the blocker.
+    /// The final admission checks the same limits together under the lock.
+    pub(crate) fn host_headroom(&self, gpu_bytes: u64, replacement: bool) -> u64 {
+        let state = &self.pool.0;
+        let unified_limit = if replacement {
+            &state.unified_hard_limit
+        } else {
+            &state.unified_limit
+        };
+        let unified_host = state
+            .active_unified_limit(unified_limit)
+            .map_or(u64::MAX, |limit| {
+                limit
+                    .saturating_sub(self.pool.reserved())
+                    .saturating_sub(gpu_bytes)
+            });
+        state
+            .host_limit
+            .load(Relaxed)
+            .min(unified_host)
+            .saturating_sub(state.host_reserved.load(Relaxed))
+    }
+
     pub(crate) fn set_coverage_need(&self, bytes: Option<u64>) {
         self.pool.0.coverage_needs[self.consumer as usize].store(bytes.unwrap_or(0), Relaxed);
     }
@@ -172,13 +311,30 @@ impl Account {
     }
 
     pub(crate) fn pressure(&self) -> u64 {
+        let state = &self.pool.0;
         let need = self.pool.coverage_claim().map_or(0, |(_, bytes)| bytes);
-        self.pool
-            .reserved()
-            .saturating_add(need)
+        let demand = self.pool.reserved().saturating_add(need);
+        let retiring = state.retiring.load(Relaxed);
+        let replacing = state.replacement_source.load(Relaxed);
+        let gpu = demand
             .saturating_sub(self.pool.limit())
-            .saturating_sub(self.pool.0.retiring.load(Relaxed))
-            .saturating_sub(self.pool.0.replacement_source.load(Relaxed))
+            .saturating_sub(retiring)
+            .saturating_sub(replacing);
+        // Worker and queue buffers will release on their own. Reclaim only
+        // resident GPU and host demand when a unified limit is cut.
+        let retained = state.host_retained.load(Relaxed);
+        let retiring_host = state.host_retiring.load(Relaxed);
+        let unified = state
+            .active_unified_limit(&state.unified_limit)
+            .map_or(0, |limit| {
+                let demand = u128::from(demand) + u128::from(retained);
+                let relief = u128::from(limit)
+                    + u128::from(retiring)
+                    + u128::from(retiring_host)
+                    + u128::from(replacing);
+                u64::try_from(demand.saturating_sub(relief)).unwrap_or(u64::MAX)
+            });
+        gpu.max(unified)
     }
 
     pub(crate) fn allows_growth(&self) -> bool {
@@ -186,22 +342,24 @@ impl Account {
     }
 
     pub(crate) fn reserve(&self, bytes: u64) -> Option<Lease> {
-        let protected = self.pool.coverage_claim().map_or(0, |(_, bytes)| bytes);
-        self.reserve_with_limit(bytes, self.pool.limit().saturating_sub(protected), false)
+        self.reserve_staged(bytes, 0, 0)
+    }
+
+    pub(crate) fn reserve_staged(&self, bytes: u64, host_peak: u64, upload: u64) -> Option<Lease> {
+        self.reserve_for(bytes, host_peak, upload, Admission::Ordinary)
     }
 
     pub(crate) fn reserve_coverage(&self, bytes: u64) -> Option<Lease> {
-        let lease = self.reserve_with_limit(
-            bytes,
-            self.pool.limit().saturating_sub(self.coverage_protection()),
-            false,
-        )?;
-        self.pool
-            .0
-            .last_coverage
-            .store(self.consumer as usize, Relaxed);
-        self.set_coverage_need(None);
-        Some(lease)
+        self.reserve_coverage_staged(bytes, 0, 0)
+    }
+
+    pub(crate) fn reserve_coverage_staged(
+        &self,
+        bytes: u64,
+        host_peak: u64,
+        upload: u64,
+    ) -> Option<Lease> {
+        self.reserve_for(bytes, host_peak, upload, Admission::Coverage)
     }
 
     pub(crate) fn replacement_headroom(&self) -> u64 {
@@ -212,49 +370,90 @@ impl Account {
         state
             .hard_limit
             .load(Relaxed)
+            .min(state.unified_gpu_limit(&state.unified_hard_limit))
             .saturating_sub(self.pool.reserved())
     }
 
     pub(crate) fn reserve_replacement(&self, bytes: u64, incumbent: &Lease) -> Option<Lease> {
-        if bytes == 0
-            || bytes >= incumbent.bytes
-            || incumbent.state != State::Resident
-            || incumbent.replacement
-            || incumbent.account.consumer as usize != self.consumer as usize
-            || !Arc::ptr_eq(&incumbent.account.pool.0, &self.pool.0)
-            || bytes > self.replacement_headroom()
+        self.reserve_replacement_staged(bytes, 0, 0, incumbent)
+    }
+
+    pub(crate) fn reserve_replacement_staged(
+        &self,
+        bytes: u64,
+        host_peak: u64,
+        upload: u64,
+        incumbent: &Lease,
+    ) -> Option<Lease> {
+        self.reserve_for(bytes, host_peak, upload, Admission::Replacement(incumbent))
+    }
+
+    fn reserve_for(
+        &self,
+        bytes: u64,
+        host_peak: u64,
+        upload: u64,
+        admission: Admission<'_>,
+    ) -> Option<Lease> {
+        let pool = &self.pool;
+        let state = &pool.0;
+        let _observation = state.observations.lock().unwrap();
+        let (protected, replacement_source) = match admission {
+            Admission::Ordinary => (pool.coverage_claim().map_or(0, |(_, bytes)| bytes), 0),
+            Admission::Coverage => (self.coverage_protection(), 0),
+            Admission::Replacement(incumbent) => {
+                if bytes == 0
+                    || bytes >= incumbent.bytes
+                    || incumbent.state != State::Resident
+                    || incumbent.replacement
+                    || incumbent.account.consumer as usize != self.consumer as usize
+                    || !Arc::ptr_eq(&incumbent.account.pool.0, state)
+                    || bytes > self.replacement_headroom()
+                {
+                    return None;
+                }
+                (0, incumbent.bytes)
+            }
+        };
+        let (limit, unified_limit) = if replacement_source == 0 {
+            (pool.limit(), &state.unified_limit)
+        } else {
+            (state.hard_limit.load(Relaxed), &state.unified_hard_limit)
+        };
+        let next = pool.reserved().checked_add(bytes)?;
+        let host = state.host_reserved.load(Relaxed).checked_add(host_peak)?;
+        let unified_limit = match state.active_unified_limit(unified_limit) {
+            Some(limit) => limit.checked_sub(host)?,
+            None => u64::MAX,
+        };
+        if upload > host_peak
+            || host > state.host_limit.load(Relaxed)
+            || next.checked_add(protected)? > limit.min(unified_limit)
         {
             return None;
         }
-        let state = &self.pool.0;
-        state
-            .replacement_source
-            .compare_exchange(0, incumbent.bytes, Relaxed, Relaxed)
-            .ok()?;
-        let lease = self.reserve_with_limit(bytes, state.hard_limit.load(Relaxed), true);
-        if lease.is_none() {
-            state.replacement_source.store(0, Relaxed);
+        // Commit both charges and the replacement claim together. No partial
+        // reservation is visible to another admission or a snapshot.
+        if replacement_source != 0 {
+            state.replacement_source.store(replacement_source, Relaxed);
         }
-        lease
-    }
-
-    fn reserve_with_limit(&self, bytes: u64, limit: u64, replacement: bool) -> Option<Lease> {
-        let pool = &self.pool;
-        let _observation = pool.0.observations.lock().unwrap();
-        pool.0
-            .reserved
-            .try_update(Relaxed, Relaxed, |reserved| {
-                let next = reserved.checked_add(bytes)?;
-                (next <= limit).then_some(next)
-            })
-            .ok()?;
-        pool.0.streams[self.consumer as usize].fetch_add(bytes, Relaxed);
-        pool.0.pending.fetch_add(bytes, Relaxed);
+        state.reserved.store(next, Relaxed);
+        state.host_reserved.store(host, Relaxed);
+        state.streams[self.consumer as usize].fetch_add(bytes, Relaxed);
+        state.pending.fetch_add(bytes, Relaxed);
+        if matches!(admission, Admission::Coverage) {
+            state.last_coverage.store(self.consumer as usize, Relaxed);
+            self.set_coverage_need(None);
+        }
         Some(Lease {
             account: self.clone(),
             bytes,
             state: State::Pending,
-            replacement,
+            replacement: replacement_source != 0,
+            host: HostCharge::Pending {
+                peak: host_peak,
+                upload,
+            },
         })
     }
 }
@@ -262,53 +461,107 @@ impl Account {
 impl Lease {
     pub(crate) fn confirm(&mut self) {
         if self.state == State::Pending {
-            let state = &self.account.pool.0;
-            let _observation = state.observations.lock().unwrap();
-            state.pending.fetch_sub(self.bytes, Relaxed);
-            state.confirmed[self.account.consumer as usize].fetch_add(self.bytes, Relaxed);
-            self.state = State::Resident;
+            let ledger = &self.account.pool.0;
+            let _observation = ledger.observations.lock().unwrap();
+            confirm(ledger, self.account.consumer, &mut self.state, self.bytes);
         }
+    }
+
+    /// After Bevy finishes preparation, keep CPU sidecars with this lease
+    /// and transfer the queued upload buffers to the returned fence lease.
+    /// The caller supplies the sidecar reservation and its known backing,
+    /// both covered by the admitted peak.
+    pub(crate) fn confirm_upload(&mut self, retained: u64, committed: u64) -> Option<UploadLease> {
+        let HostCharge::Pending { peak, upload } = self.host else {
+            return None;
+        };
+        assert_ne!(self.state, State::Retiring);
+        assert!(committed <= retained && retained <= peak - upload);
+
+        let pool = &self.account.pool;
+        let ledger = &pool.0;
+        let _observation = ledger.observations.lock().unwrap();
+        confirm(ledger, self.account.consumer, &mut self.state, self.bytes);
+        ledger
+            .host_reserved
+            .fetch_sub(peak - upload - retained, Relaxed);
+        ledger.host_uploading.fetch_add(upload, Relaxed);
+        ledger.host_retained.fetch_add(retained, Relaxed);
+        ledger.host_committed.fetch_add(committed, Relaxed);
+        self.host = HostCharge::Retained {
+            reserved: retained,
+            committed,
+        };
+        (upload != 0).then(|| UploadLease {
+            pool: pool.clone(),
+            bytes: upload,
+        })
     }
 
     pub(crate) fn retire(&mut self) {
         debug_assert_ne!(self.state, State::Retiring);
-        // An upload rejected by the asset verifier can still own GPU memory.
-        self.confirm();
-        let state = &self.account.pool.0;
-        {
-            let _observation = state.observations.lock().unwrap();
-            state.retiring.fetch_add(self.bytes, Relaxed);
+        let ledger = &self.account.pool.0;
+        let _observation = ledger.observations.lock().unwrap();
+        // A rejected GPU allocation can still own memory. Preserve its host
+        // charge through retirement even when preparation wasn't verified.
+        confirm(ledger, self.account.consumer, &mut self.state, self.bytes);
+        ledger.retiring.fetch_add(self.bytes, Relaxed);
+        if let HostCharge::Retained { reserved, .. } = self.host {
+            ledger.host_retiring.fetch_add(reserved, Relaxed);
         }
         self.state = State::Retiring;
-        self.clear_replacement();
-    }
-
-    fn clear_replacement(&mut self) -> bool {
-        if std::mem::take(&mut self.replacement) {
-            self.account.pool.0.replacement_source.store(0, Relaxed);
-            true
-        } else {
-            false
-        }
+        clear_replacement(ledger, &mut self.replacement);
     }
 
     pub(crate) fn finish_replacement(&mut self) {
-        if self.clear_replacement() {
+        if self.replacement {
+            let ledger = &self.account.pool.0;
+            let _observation = ledger.observations.lock().unwrap();
             debug_assert_eq!(self.state, State::Resident);
-            self.account.pool.0.replacements.fetch_add(1, Relaxed);
+            ledger.replacements.fetch_add(1, Relaxed);
+            clear_replacement(ledger, &mut self.replacement);
         }
+    }
+}
+
+fn confirm(ledger: &Ledger, consumer: Consumer, state: &mut State, bytes: u64) {
+    if *state == State::Pending {
+        ledger.pending.fetch_sub(bytes, Relaxed);
+        ledger.confirmed[consumer as usize].fetch_add(bytes, Relaxed);
+        *state = State::Resident;
+    }
+}
+
+fn clear_replacement(ledger: &Ledger, replacement: &mut bool) {
+    if std::mem::take(replacement) {
+        ledger.replacement_source.store(0, Relaxed);
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.clear_replacement();
         let pool = &self.account.pool.0;
         let _observation = pool.observations.lock().unwrap();
         pool.streams[self.account.consumer as usize].fetch_sub(self.bytes, Relaxed);
         // Publish the released capacity before clearing the reclaim already in
         // flight, so a concurrent pressure check cannot over-evict.
         pool.reserved.fetch_sub(self.bytes, Relaxed);
+        match self.host {
+            HostCharge::Pending { peak, .. } => {
+                pool.host_reserved.fetch_sub(peak, Relaxed);
+            }
+            HostCharge::Retained {
+                reserved,
+                committed,
+            } => {
+                pool.host_reserved.fetch_sub(reserved, Relaxed);
+                pool.host_retained.fetch_sub(reserved, Relaxed);
+                pool.host_committed.fetch_sub(committed, Relaxed);
+                if self.state == State::Retiring {
+                    pool.host_retiring.fetch_sub(reserved, Relaxed);
+                }
+            }
+        }
         match self.state {
             State::Pending => {
                 pool.pending.fetch_sub(self.bytes, Relaxed);
@@ -319,6 +572,16 @@ impl Drop for Lease {
                 pool.released.fetch_add(self.bytes, Relaxed);
             }
         }
+        clear_replacement(pool, &mut self.replacement);
+    }
+}
+
+impl Drop for UploadLease {
+    fn drop(&mut self) {
+        let pool = &self.pool.0;
+        let _observation = pool.observations.lock().unwrap();
+        pool.host_reserved.fetch_sub(self.bytes, Relaxed);
+        pool.host_uploading.fetch_sub(self.bytes, Relaxed);
     }
 }
 
@@ -405,5 +668,102 @@ mod tests {
         assert_eq!(pool.snapshot().released, 80);
         assert_eq!(pool.reserved(), 5);
         assert!(texture.allows_growth());
+    }
+
+    #[test]
+    fn roles_share_host_allowance_and_a_cut_waits_for_stale_read_or_upload_fence() {
+        let pool = Pool::new(100);
+        pool.set_memory_limits(100, 100, 80, None);
+        let mesh = pool.account(Consumer::Mesh);
+        let texture = pool.account(Consumer::Texture);
+        let mut lod = mesh.reserve_staged(45, 50, 28).unwrap();
+        let tail = texture.reserve_coverage_staged(30, 30, 14).unwrap();
+        assert_eq!((pool.reserved(), pool.host_snapshot().pending), (75, 80));
+        assert_eq!(pool.host_committed(), 0);
+        assert!(texture.reserve_staged(1, 1, 1).is_none());
+        assert_eq!(pool.reserved(), 75);
+
+        pool.set_memory_limits(100, 100, 40, None);
+        drop(tail); // Completed read discarded before reaching render preparation.
+        assert_eq!((pool.reserved(), pool.host_snapshot().reserved), (45, 50));
+        assert!(texture.reserve_coverage_staged(1, 1, 0).is_none());
+        let callback = lod.confirm_upload(8, 6).unwrap();
+        let host = pool.host_snapshot();
+        assert_eq!((host.reserved, host.pending, host.uploading), (36, 0, 28));
+        assert_eq!((host.retained, host.committed), (8, 6));
+        assert_eq!(pool.committed(), 45);
+        assert!(texture.reserve_staged(1, 5, 2).is_none());
+        assert!(lod.confirm_upload(8, 6).is_none());
+
+        drop(callback); // Queue completion releases only the upload.
+        assert_eq!(pool.host_snapshot().reserved, 8);
+        assert_eq!(texture.host_headroom(99, false), 32);
+        let tail = texture.reserve_staged(1, 32, 16).unwrap();
+        lod.retire();
+        assert_eq!(pool.host_snapshot().retiring, 8);
+        assert_eq!(pool.host_committed(), 6);
+        drop(lod); // The residency fence releases the CPU sidecar charge.
+        assert_eq!(pool.host_committed(), 0);
+        assert_eq!(pool.host_snapshot().reserved, 32);
+        drop(tail);
+        assert_eq!(pool.host_snapshot().reserved, 0);
+    }
+
+    #[test]
+    fn unified_admission_charges_host_and_gpu_once_per_request() {
+        let pool = Pool::new(100);
+        pool.set_memory_limits(100, 100, 80, Some((75, 85)));
+        let mesh = pool.account(Consumer::Mesh);
+        let texture = pool.account(Consumer::Texture);
+        let mut lod = mesh.reserve_staged(32, 24, 12).unwrap();
+        assert_eq!(texture.host_headroom(9, false), 10);
+        assert_eq!(texture.host_headroom(9, true), 20);
+        assert!(texture.reserve_staged(10, 10, 6).is_none());
+        let tail = texture.reserve_staged(9, 10, 6).unwrap();
+        assert_eq!((pool.reserved(), pool.host_snapshot().reserved), (41, 34));
+        assert_eq!(texture.free(), 0);
+        assert_eq!(texture.pressure(), 0);
+        drop(tail);
+
+        let upload = lod.confirm_upload(6, 4).unwrap();
+        pool.set_memory_limits(100, 100, 80, Some((40, 50)));
+        assert_eq!(texture.pressure(), 0); // Transient buffers will clear unaided.
+        assert!(texture.reserve_staged(1, 1, 1).is_none());
+        drop(upload);
+        assert!(texture.reserve_staged(1, 1, 1).is_some());
+        pool.set_memory_limits(100, 100, 80, Some((35, 50)));
+        assert_eq!(texture.pressure(), 3);
+        lod.retire();
+        assert_eq!(texture.pressure(), 0);
+        assert!(texture.reserve_staged(1, 1, 1).is_none());
+        drop(lod);
+        assert!(texture.reserve_staged(1, 1, 1).is_some());
+        pool.set_memory_limits(u64::MAX, u64::MAX, u64::MAX, Some((u64::MAX, u64::MAX)));
+        assert!(texture.reserve_staged(u64::MAX, 1, 0).is_none());
+        assert_eq!(pool.host_snapshot().unified_limit, Some(u64::MAX));
+    }
+
+    #[test]
+    fn failed_replacement_leaves_credit_and_unverified_upload_waits_for_retirement() {
+        let pool = Pool::new(100);
+        let texture = pool.account(Consumer::Texture);
+        let mut old = texture.reserve(80).unwrap();
+        old.confirm();
+        pool.set_memory_limits(30, 90, 12, Some((35, 98)));
+        assert!(texture.reserve_replacement_staged(5, 13, 4, &old).is_none());
+        assert!(texture.reserve_replacement_staged(8, 11, 4, &old).is_none());
+        assert_eq!(texture.replacement_headroom(), 10);
+        assert_eq!(pool.host_snapshot().reserved, 0);
+
+        let mut next = texture.reserve_replacement_staged(5, 9, 4, &old).unwrap();
+        next.retire(); // The verifier rejected a real allocation before host transfer.
+        assert_eq!(pool.host_snapshot().reserved, 9);
+        assert_eq!(pool.host_committed(), 0);
+        assert_eq!(texture.replacement_headroom(), 4);
+        drop(next); // Safe after final queue acknowledgement.
+        assert_eq!(pool.host_snapshot().reserved, 0);
+        assert_eq!(texture.replacement_headroom(), 10);
+        assert_eq!(pool.committed(), 80);
+        assert_eq!(pool.snapshot().replacements, 0);
     }
 }
