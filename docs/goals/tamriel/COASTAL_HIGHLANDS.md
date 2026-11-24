@@ -6,7 +6,7 @@
 
 Замеры и эксперименты ниже относятся к указанным ревизиям. Для их повторения используй конфиг и сборку той ревизии. Настройки текущего рендерера описаны в [README](../../../README.md).
 
-Основная камера пресета `viewer-coastal-continental.json` выбирает для стволов и крон леса LOD1 от 100 м и LOD2 от 250 м по ближайшей точке bounds статической группы. Смена разрешена после готовности геометрии, при недоступности нового уровня остаётся текущее штатное представление. Тени, отражения и портал сохраняют собственную политику. Здесь используются обычные LOD мешей. Проверка запечённых групп и замеры ведутся в [журнале lighting recovery](../lighting-recovery/STATE.md#пространственная-иерархия-hlod).
+Основная камера пресета `viewer-coastal-continental.json` выбирает для категории `forest-tree` LOD1 от 100 м и LOD2 от 250 м по ближайшей точке bounds статической группы. Категория из VFS-записи `lod-categories/coastal-highlands.json` задаёт состав стволов и крон. Смена разрешена после готовности геометрии, при недоступности нового уровня остаётся текущее штатное представление. Тени, отражения и портал выбирают детализацию по своим правилам. Проверка запечённых групп и замеры ведутся в [журнале lighting recovery](../lighting-recovery/STATE.md#пространственная-иерархия-hlod).
 
 ## Сборка
 
@@ -24,6 +24,8 @@ $bin = 'target/release'
 
 Повтор `mundus-cook "$scene/authoring" "$scene/pack"` переиспользует неизменившиеся объекты. В каталоге `dcc` есть переносимый `coastal-highlands.blend` с запакованными текстурами, `topology.json` и лист силуэтов `asset-lod-sheet.png`. Для 22 meshes подготовлено 66 LOD. Четыре текстуры генерируются в 2048 × 2048, остальные в 512 × 512. Кукер валидирует геометрию, bounds и порядок LOD перед публикацией.
 
+Генератор включает авторскую запись категорий в `authoring`, а `mundus-cook` проверяет её ссылки и сохраняет запись в pack или cooked loose. В версии 1 запись содержит `world` и массив `categories`, в каждой категории есть `id` и `mesh_ids`. Правила отображения выбирают категории по `id`. Один меш может входить в несколько категорий. [Запись Coastal](../../../data/coastal-lod-categories/lod-categories/coastal-highlands.json).
+
 ## Запуск и пролёты
 
 ```powershell
@@ -32,6 +34,14 @@ $config = 'config/viewer-coastal-continental.json'
 & "$bin/mundus-viewer.exe" --pack "$scene/pack" --config $config --capture-spawn "$scene/hero.png" --capture-spawn-wait-terrain
 & "$bin/mundus-viewer.exe" --pack "$scene/pack" --config $config --terrain-flight-route "$scene/straight" --flight-profile straight --flight-laps 1 --flight-speed 150 --flight-pitch -4 --flight-altitude 250
 & "$bin/mundus-viewer.exe" --pack "$scene/pack" --config $config --terrain-flight-route "$scene/sweep" --flight-profile sweep --flight-laps 1 --flight-speed 150 --flight-pitch -4 --flight-altitude 250 --flight-sweep-rise 180
+```
+
+Для существующего неизменяемого Coastal pack без записи категорий соберите небольшой pack с той же записью и добавьте его после исходного мира. Для запуска с другими Coastal packs добавьте архив категорий к их списку монтирования. Путь назначения архива категорий при генерации должен быть свободен.
+
+```powershell
+$categories = 'target/coastal-lod-categories-pack'
+& "$bin/examples/coastal_highlands.exe" --lod-category-overlay $categories
+& "$bin/mundus-viewer.exe" --pack "$scene/pack" --pack $categories --config $config
 ```
 
 Оба профиля идут по оси z=5152 м с x=224 до x=10016 и обратно. Скорость 150 м/с туда и 187,5 м/с обратно. `straight` летит на высоте 250 м с наклоном −4°. `sweep` поворачивает до ±55°, меняет наклон на ±8° и плавно поднимается на 180 м. Правила остановки перед ещё не готовым terrain одинаковы. Параметры профиля и фактическая поза входят в evidence.

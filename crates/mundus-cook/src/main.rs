@@ -34,6 +34,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         if command == Path::new("hlod") {
             return hlod_command::run(rest);
         }
+        if command == Path::new("forest-lods") {
+            return mesh::forest_lods::run(rest);
+        }
         if command == Path::new("sun-horizon") {
             return sun_horizon::run(rest, false);
         }
@@ -77,6 +80,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "       mundus-cook --loose [--placement-pages] <source-loose> <fresh-loose-destination> [user-layer]\n",
                 "       mundus-cook texture <source.png> <destination.rgba8>\n",
                 "       mundus-cook mesh <source.json> <new-output-directory>\n",
+                "       mundus-cook forest-lods <new-pack> <recipe-key> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook hlod [--recipe-root <loose-dir>] <derived-pack> <recipe-key> <source-pack> [overlay-pack ...]",
             )
             .into());

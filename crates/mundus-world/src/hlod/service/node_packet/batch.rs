@@ -1,10 +1,14 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use mundus_vfs::DeltaPublication;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
+
+use crate::hlod::node_packet::tier::{
+    NodeTierGrant, NodeTierPlan, NodeTierSlabReceipt, TierRecord,
+};
 
 use super::super::{ProductWriter, ensure_stage, publish_staged_delta, retained_body, stage_file};
 use super::{
@@ -70,6 +74,28 @@ pub struct PublishedNodePacketBatch {
 }
 
 impl NodePacketStore {
+    /// Publish the selected tier plans with one CAS on the existing node-packet
+    /// publication marker. Their exact lower slabs must already be current.
+    pub fn publish_tiers_if_current<'p>(
+        &self,
+        source: NodePacketSource<'_>,
+        plans: impl IntoIterator<Item = &'p NodeTierPlan>,
+        request: HlodRequest,
+        grant: NodeTierGrant,
+        current: impl Fn() -> bool,
+    ) -> Result<DeltaPublishStats, WorldError> {
+        let mut batch = self.prepare_batch(source, request, [])?;
+        let mut staged = BTreeSet::new();
+        let mut slabs = BTreeMap::new();
+        for plan in plans {
+            if !staged.insert(plan.node()) {
+                return Err(invalid("duplicate node in HLOD tier publication"));
+            }
+            batch.stage_tier(plan, grant, &mut slabs, &current)?;
+        }
+        Ok(batch.finish()?.publish_if_current(request, current)?.stats)
+    }
+
     pub fn prepare_batch<'a>(
         &'a self,
         source: NodePacketSource<'a>,
@@ -121,6 +147,63 @@ impl NodePacketStore {
 }
 
 impl NodePacketBatch<'_> {
+    fn stage_tier(
+        &mut self,
+        plan: &NodeTierPlan,
+        grant: NodeTierGrant,
+        slabs: &mut BTreeMap<[i128; 2], NodeTierSlabReceipt>,
+        current: &impl Fn() -> bool,
+    ) -> Result<(), WorldError> {
+        if !current() || plan.request() != self.prepared.request {
+            return Err(invalid("HLOD tier publication request changed"));
+        }
+        self.store.require_tier_scope(plan)?;
+        plan.admit(grant)?;
+        if !plan.lower_donors_are_current(self.source)? {
+            return Err(invalid(
+                "HLOD tier publication refers to stale lower donors",
+            ));
+        }
+        for slab in plan.slabs() {
+            match slabs.entry(slab.cell) {
+                std::collections::btree_map::Entry::Occupied(entry) if entry.get() == slab => {}
+                std::collections::btree_map::Entry::Vacant(entry)
+                    if self.store.tier_slab_is_current(
+                        self.source,
+                        slab,
+                        &mut self.read_metadata,
+                    )? =>
+                {
+                    entry.insert(*slab);
+                }
+                _ => {
+                    return Err(invalid(
+                        "HLOD tier publication refers to a stale lower slab",
+                    ));
+                }
+            }
+        }
+        let key = self.store.tier_key(plan.node())?;
+        if let Some((body, previous)) = read_receipt::<TierRecord>(
+            &self.store.derived,
+            &key,
+            self.read_metadata.min(grant.record_bytes),
+        )? {
+            self.read_metadata -= body.len;
+            if plan.validate_record(previous)?.is_some() {
+                return Ok(());
+            }
+        }
+        let bytes = self.prepared.stage_record(
+            &key,
+            plan.record(),
+            self.write_metadata.min(grant.record_bytes),
+        )?;
+        self.write_metadata -= bytes;
+        self.prepared.changed.push(key);
+        Ok(())
+    }
+
     pub fn pending(&self) -> usize {
         self.pending.len()
     }

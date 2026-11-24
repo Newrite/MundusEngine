@@ -5,7 +5,12 @@ use super::{
     StaticShadowSeed, ViewLightEntities, ViewShadowBindings,
     directional_shadow_source::linked_planar_camera, linked_planar_shadow_camera,
 };
-use crate::{PlanarWaterReceiver, opaque_snapshot::planar_shadow_bounds::Footprint};
+use crate::{
+    PlanarWaterReceiver,
+    opaque_snapshot::{
+        PlanarBinding, planar_shadow_bounds::Footprint, planar_shadows::raw_receiver_footprint,
+    },
+};
 use bevy_app::SubApp;
 use bevy_ecs::prelude::*;
 use bevy_math::Vec3;
@@ -21,6 +26,8 @@ pub(super) struct Stamp {
     revision: u64,
     view: ShadowOverlayView,
     rays: [u32; 3],
+    early_raster: Result<Footprint, &'static str>,
+    binding_seen_early: bool,
 }
 
 /// Record direct C2 view identity and issued draw counts for the GPU timing ledger.
@@ -54,6 +61,11 @@ fn prepare(world: &mut World) {
                 });
             let view = views.next()?;
             let rays = current_rays(world, view.view)?;
+            let early_raster = if camera == primary {
+                Err("primary_full")
+            } else {
+                raw_receiver_footprint(world, camera, view.view)
+            };
             views.next().is_none().then_some(Stamp {
                 camera,
                 primary,
@@ -61,6 +73,8 @@ fn prepare(world: &mut World) {
                 revision: link.revision,
                 view,
                 rays,
+                early_raster,
+                binding_seen_early: world.get::<PlanarBinding>(primary).is_some(),
             })
         };
         let main = stamp(primary, link.eye, "main")?;
@@ -103,6 +117,7 @@ pub(super) fn current(world: &World, camera: Entity, shadow: Entity) -> Option<&
 }
 
 pub(super) fn record(
+    world: &World,
     stamp: &Stamp,
     footprint: Footprint,
     seed: Option<(&StaticShadowSeed, StaticShadowDepthGeneration)>,
@@ -112,11 +127,10 @@ pub(super) fn record(
     let Some(camera) = view.retained.auxiliary_entity else {
         return;
     };
-    let raster = match footprint {
-        Footprint::Full => [0, 0, view.size[0], view.size[1]],
-        Footprint::Scissor(rect) => rect.to_array(),
-        Footprint::ClearOnly => return,
-    };
+    if footprint == Footprint::ClearOnly {
+        return;
+    }
+    let raster = raster_rect(footprint, view.size);
     let source = if seed.is_some() { "packed" } else { "stock" };
     tracing::info!(
         target: "mundus_c2_lattice",
@@ -130,4 +144,30 @@ pub(super) fn record(
         seed.map_or(0, |(seed, _)| seed.covered.len()),
         commands.draws, commands.direct_draws, commands.indexed_indirect_draws, commands.raw_accesses,
     );
+    let reason = stamp
+        .early_raster
+        .as_ref()
+        .err()
+        .copied()
+        .unwrap_or("raw_cascade");
+    let early = stamp
+        .early_raster
+        .ok()
+        .map(|area| raster_rect(area, view.size));
+    // prepare_planar creates/removes the current binding in PrepareResources.
+    // A binding already present during PrepareViews belongs to an older frame.
+    tracing::info!(
+        target: "mundus_c2_lattice",
+        "c2_early_bounds app_frame={} role={} camera={} shadow_view={} revision={} reason={} early={:?} late={:?} binding_seen_early={} binding_authoritative_early=false binding_late={}",
+        view.frame, stamp.role, camera.id().to_bits(), view.view.to_bits(), stamp.revision, reason,
+        early, raster, stamp.binding_seen_early, world.get::<PlanarBinding>(stamp.primary).is_some(),
+    );
+}
+
+fn raster_rect(footprint: Footprint, size: [u32; 2]) -> [u32; 4] {
+    match footprint {
+        Footprint::Full => [0, 0, size[0], size[1]],
+        Footprint::ClearOnly => [0; 4],
+        Footprint::Scissor(rect) => rect.to_array(),
+    }
 }

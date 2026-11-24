@@ -6,7 +6,7 @@
 //! material slot or metadata index rewrites the rows. Changing only the
 //! metadata buffer needs a new bind group.
 mod primary;
-pub use primary::{StaticMeshPrimaryPacket, StaticMeshPacketPhases, StaticMeshSourceReceipt};
+pub use primary::{StaticMeshPrimaryPacket, StaticMeshPacketPhases, StaticMeshSourceRecipes, StaticMeshSourceReceipt};
 pub(super) use primary::extract_primary;
 mod ranges;
 pub use ranges::{StaticMeshInstanceRange, StaticMeshRangeFrontier, StaticMeshRangeReceipt};

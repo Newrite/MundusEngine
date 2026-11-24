@@ -1,7 +1,9 @@
+use super::visual_tier;
 use super::shadow::Owner;
 use super::{FrameBudget, Instant, Loaded, MeshStream, RetainedDetail, SpatialLods, Stage, Tier};
 use crate::config::MainForestDistanceLod;
 use bevy::{math::DVec3, prelude::*};
+use mundus_world::LodCategories;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io,
@@ -22,22 +24,44 @@ pub(crate) struct MainDetailLod {
     pub(crate) ready: Option<AssetId<Mesh>>,
 }
 
-/// Authored readiness of each tier in the matching shared draw snapshot.
+/// Confirmed authored geometry available to the main color view. A resident
+/// tier becomes the visual choice only when the view's own policy selects it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MainVisualLods([bool; 3]);
+pub(crate) struct MainVisualLods {
+    shared: [bool; 3],
+    retained: Option<(Tier, AssetId<Mesh>)>,
+    shadow: Option<(Tier, AssetId<Mesh>)>,
+}
 
 impl MainVisualLods {
-    fn authored(
+    fn shared<'a>(
         self,
-        spatial: &SpatialLods,
-    ) -> impl Iterator<Item = (Tier, AssetId<Mesh>)> + Clone + '_ {
+        spatial: &'a SpatialLods,
+    ) -> impl Iterator<Item = (Tier, AssetId<Mesh>)> + Clone + 'a {
         spatial
             .levels
             .iter()
-            .zip(self.0)
-            .filter_map(|(entry, authored)| {
-                entry.filter(|_| authored).map(|(tier, id, _)| (tier, id))
+            .zip(self.shared)
+            .filter_map(|(entry, current)| {
+                entry.filter(|_| current).map(|(tier, id, _)| (tier, id))
             })
+    }
+
+    fn select(
+        self,
+        spatial: &SpatialLods,
+        middle: Option<MainDetailLod>,
+        exclude: Option<Tier>,
+        acceptable: impl Fn(usize) -> bool,
+    ) -> Option<(usize, AssetId<Mesh>)> {
+        let candidates = self
+            .shared(spatial)
+            .chain(self.retained)
+            .chain(self.shadow)
+            .chain(middle.and_then(|lod| Some((lod.tier, lod.ready?))))
+            .filter(|(tier, _)| Some(*tier) != exclude)
+            .map(|(tier, id)| (tier.level, id));
+        visual_tier::select(candidates, acceptable)
     }
 }
 
@@ -85,30 +109,40 @@ impl MeshStream {
         policy: Option<&MainForestDistanceLod>,
     ) -> io::Result<Self> {
         if let Some(policy) = policy {
-            let slots = policy
-                .mesh_ids
-                .iter()
-                .map(|id| {
-                    let slot = *self.slots.get(id).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("main_forest_distance_lod: unknown mesh {id}"),
-                        )
-                    })?;
-                    let mesh = &self.index.meshes[slot];
-                    if mesh.skin.is_some() || self.coarse(slot) != 2 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "main_forest_distance_lod: mesh {id} must be rigid with pinned LOD2"
-                            ),
-                        ));
-                    }
-                    Ok(slot)
-                })
-                .collect::<io::Result<_>>()?;
+            let categories = LodCategories::read(&self.index, |key| self.vfs.read(key))
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "main_forest_distance_lod requires {}",
+                            LodCategories::key(&self.index.id)
+                        ),
+                    )
+                })?;
+            let category = categories.category(&policy.category).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "main_forest_distance_lod: unknown LOD category {}",
+                        policy.category
+                    ),
+                )
+            })?;
+            for &slot in category.mesh_slots() {
+                let mesh = &self.index.meshes[slot];
+                if mesh.skin.is_some() || self.coarse(slot) != 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "main_forest_distance_lod: mesh {} must be rigid with pinned LOD2",
+                            mesh.id
+                        ),
+                    ));
+                }
+            }
             self.main_detail.forest = Some(ForestDistancePolicy {
-                slots,
+                slots: category.mesh_slots().iter().copied().collect(),
                 bands: ForestDistanceBands {
                     lod1_squared: f64::from(policy.lod1_distance_m).powi(2),
                     lod2_squared: f64::from(policy.lod2_distance_m).powi(2),
@@ -124,12 +158,39 @@ impl MeshStream {
     }
 
     pub(crate) fn main_visual_lods(&self, spatial: &SpatialLods) -> Option<MainVisualLods> {
-        (self.main_detail.enabled && self.main_detail.visual_projection).then(|| {
-            MainVisualLods(spatial.levels.map(|entry| {
-                entry
-                    .and_then(|(tier, _, _)| self.confirmed(tier))
-                    .is_some_and(|loaded| loaded.allocation.authored_bytes_current)
-            }))
+        if !self.main_detail.enabled || !self.main_detail.visual_projection {
+            return None;
+        }
+        let slot = spatial.levels.iter().flatten().next()?.0.slot;
+        let authored = |l: &Loaded| {
+            l.allocation
+                .authored_bytes_current
+                .then_some((l.allocation.tier, l.mesh.id()))
+        };
+        let extra = |loaded: &Loaded| {
+            let (tier, id) = authored(loaded)?;
+            (!spatial
+                .levels
+                .iter()
+                .flatten()
+                .any(|(_, shared, _)| *shared == id))
+            .then_some((tier, id))
+        };
+        let retained = self.retained.get(&slot).and_then(|r| extra(&r.loaded));
+        let shadow = self.shadow.confirmed(slot).and_then(extra);
+        if spatial.levels[1].is_none() && retained.is_none() && shadow.is_none() {
+            return None;
+        }
+        Some(MainVisualLods {
+            shared: spatial.levels.map(|entry| {
+                entry.is_some_and(|(tier, id, _)| {
+                    self.confirmed(tier)
+                        .and_then(authored)
+                        .is_some_and(|(_, handle)| handle == id)
+                })
+            }),
+            retained,
+            shadow,
         })
     }
 
@@ -142,30 +203,27 @@ impl MeshStream {
         pixels: u32,
         instances: usize,
     ) -> (Option<AssetId<Mesh>>, u64) {
-        let shared = visual.authored(spatial);
-        if pixels == 0 || !shared.clone().any(|(tier, _)| tier == source) {
+        if pixels == 0 || !visual.shared(spatial).any(|(tier, _)| tier == source) {
             return (None, 0);
         }
         let lods = &self.index.meshes[source.slot].lods;
         let fits = |tier: usize| lods[tier].error * pixels as f32 <= spatial.diameter;
-        let optional = middle.and_then(|lod| Some((lod.tier, lod.ready?)));
-        let ready = shared
-            .chain(optional)
-            .filter(|&(tier, _)| {
-                tier.level > source.level
-                    && fits(tier.level)
-                    && lods[tier.level].indices < lods[source.level].indices
-            })
-            .max_by_key(|&(tier, _)| tier.level);
+        let target = visual.select(spatial, middle, None, fits);
         let savings = middle
             .filter(|lod| {
                 !fits(self.coarse(source.slot))
-                    && ready.is_none_or(|(tier, _)| tier.level <= lod.tier.level)
+                    && target.is_none_or(|(level, _)| level <= lod.tier.level)
             })
+            .filter(|lod| fits(lod.tier.level))
             .map_or(0, |lod| {
-                self.main_detail_savings(lod, spatial, source, pixels, instances)
+                self.visual_middle_savings(visual, spatial, lod, instances, fits)
             });
-        (ready.map(|(_, id)| id), savings)
+        (
+            target
+                .filter(|(level, _)| *level != source.level)
+                .map(|(_, id)| id),
+            savings,
+        )
     }
 
     pub(crate) fn main_forest_choice(
@@ -178,24 +236,46 @@ impl MeshStream {
         instances: usize,
     ) -> (Option<AssetId<Mesh>>, u64) {
         let level = usize::from(level);
-        let mut shared = visual.authored(spatial);
-        if level <= source.level || !shared.clone().any(|(tier, _)| tier == source) {
-            return (None, 0);
-        }
         let lods = &self.index.meshes[source.slot].lods;
-        let Some(target) = lods.get(level) else {
-            return (None, 0);
-        };
-        let saved = lods[source.level].indices.saturating_sub(target.indices);
-        if saved == 0 {
+        if !visual.shared(spatial).any(|(tier, _)| tier == source) || level >= lods.len() {
             return (None, 0);
         }
-        let middle = middle.filter(|lod| level == 1 && lod.tier.level == level);
-        let ready = shared
-            .find_map(|(tier, id)| (tier.level == level).then_some(id))
-            .or_else(|| middle.and_then(|lod| lod.ready));
-        let demand = middle.map_or(0, |_| u64::from(saved).saturating_mul(instances as u64));
-        (ready, demand)
+        let target = visual.select(spatial, middle, None, |candidate| candidate <= level);
+        let savings = middle
+            .filter(|lod| lod.tier.level == level)
+            .map_or(0, |lod| {
+                self.visual_middle_savings(visual, spatial, lod, instances, |candidate| {
+                    candidate <= level
+                })
+            });
+        (
+            target
+                .filter(|(level, _)| *level != source.level)
+                .map(|(_, id)| id),
+            savings,
+        )
+    }
+
+    /// Keep the optional middle allocation only for index work this color view would save.
+    fn visual_middle_savings(
+        &self,
+        visual: MainVisualLods,
+        spatial: &SpatialLods,
+        middle: MainDetailLod,
+        instances: usize,
+        acceptable: impl Fn(usize) -> bool,
+    ) -> u64 {
+        let Some((fallback, _)) = visual.select(spatial, None, Some(middle.tier), acceptable)
+        else {
+            return 0;
+        };
+        let lods = &self.index.meshes[middle.tier.slot].lods;
+        u64::from(
+            lods[fallback]
+                .indices
+                .saturating_sub(lods[middle.tier.level].indices),
+        )
+        .saturating_mul(instances as u64)
     }
 
     pub(crate) fn main_detail_lod(&self, slot: usize) -> Option<MainDetailLod> {
@@ -447,9 +527,16 @@ mod tests {
 
     #[test]
     fn authored_forest_bands_use_the_nearest_world_bounds_and_inclusive_endpoints() {
-        let (stream, _, _, _, _) = visible();
+        let (mut stream, _, _, _, _) = visible();
+        let authored = tempfile::tempdir().unwrap();
+        let path = authored.path().join(LodCategories::key(&stream.index.id));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"{"version":1,"world":"world","categories":[{"id":"near-trees","mesh_ids":["test"]}]}"#).unwrap();
+        stream.vfs = std::sync::Arc::new(mundus_vfs::Vfs::new(vec![
+            mundus_vfs::Mount::loose(authored.path()).unwrap(),
+        ]));
         let policy = MainForestDistanceLod {
-            mesh_ids: vec!["test".into()],
+            category: "near-trees".into(),
             lod1_distance_m: 100.0,
             lod2_distance_m: 250.0,
         };
@@ -475,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn forest_probe_requests_only_middle_band_and_keeps_already_coarser_source() {
+    fn forest_band_requests_middle_and_can_select_it_from_either_source() {
         let (stream, mut meshes, _, coarse, fine) = visible();
         let stream = stream.with_main_spatial_visual_projection(true);
         let spatial = stream.spatial_lods(0);
@@ -508,8 +595,71 @@ mod tests {
         assert_eq!(source_id, coarse);
         assert_eq!(
             stream.main_forest_choice(visual, &spatial, middle, source, 1, 17),
-            (None, 0)
+            (Some(ready_middle.id()), 102)
         );
+    }
+
+    #[test]
+    fn color_targets_stay_constant_when_the_radial_shadow_floor_changes_the_shared_mesh() {
+        let (stream, _, _, coarse, fine) = visible();
+        let stream = stream.with_main_spatial_visual_projection(true);
+        let spatial = stream.spatial_lods(0);
+        let visual = stream.main_visual_lods(&spatial).unwrap();
+        let volume = crate::texture::TextureView::main(Transform::IDENTITY, UVec2::new(900, 600))
+            .culling_volume()
+            .unwrap();
+        let bounds = [Vec3::splat(-1.), Vec3::splat(1.)];
+        let bands = ForestDistanceBands {
+            lod1_squared: 100_f64.powi(2),
+            lod2_squared: 250_f64.powi(2),
+        };
+        let level = bands.level(DVec3::ZERO, bounds);
+        assert_eq!(level, 0);
+        let visible_pixels = 3;
+        let without = spatial.choose(visible_pixels).unwrap();
+        let with = spatial
+            .choose(volume.with_shadow_draw_floor(bounds, 3., visible_pixels))
+            .unwrap();
+        assert_eq!((without.1, with.1), (coarse, fine));
+        for (source, id) in [without, with] {
+            let (near, _) = stream.main_forest_choice(visual, &spatial, None, source, level, 17);
+            assert_eq!(near.unwrap_or(id), fine);
+            let (color, _) =
+                stream.main_visual_choice(visual, &spatial, None, source, visible_pixels, 17);
+            assert_eq!(color.unwrap_or(id), coarse);
+            let (pending_middle, demand) =
+                stream.main_forest_choice(visual, &spatial, stream.main_detail_lod(0), source, 1, 17);
+            assert_eq!(demand, 102);
+            assert_eq!(pending_middle.unwrap_or(id), fine);
+        }
+    }
+
+    #[test]
+    fn near_main_color_borrows_a_ready_finer_standby_without_promoting_the_shared_mesh() {
+        let (stream, _, _, coarse, fine) = visible();
+        let mut stream = stream.with_main_spatial_visual_projection(true);
+        let tier = Tier { slot: 0, level: 0 };
+        let loaded = stream.live.remove(&tier).unwrap();
+        stream.retained.insert(
+            0,
+            RetainedDetail {
+                loaded,
+                since: stream.frame(),
+            },
+        );
+        let spatial = stream.spatial_lods(0);
+        let (source, id) = spatial.choose(u32::MAX).unwrap();
+        assert_eq!(id, coarse);
+        let visual = stream.main_visual_lods(&spatial).unwrap();
+        assert_eq!(
+            stream
+                .main_forest_choice(visual, &spatial, None, source, 0, 1)
+                .0,
+            Some(fine)
+        );
+        assert_eq!(stream.selected(0).unwrap().1.id(), coarse);
+        stream.taint_authored_mesh(fine);
+        assert!(stream.main_visual_lods(&spatial).is_none());
     }
 
     #[test]

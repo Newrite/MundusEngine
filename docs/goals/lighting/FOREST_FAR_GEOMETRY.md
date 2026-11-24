@@ -1,0 +1,46 @@
+# Coastal far forest geometry
+
+The 128 m forest tier uses the existing packed LOD2. The far geometry pack supplies one shared mesh series for each authored crown or trunk. Its manifest maps 256 m, 512 m, and 1024 m to authored LOD3, LOD4, and LOD5 and local variant levels 0, 1, and 2. Each ordinary mesh keeps its original key and LOD2 pin. The 1024 m section is a candidate for optical acceptance.
+
+The native cooker resolves each selected rigid donor against the effective packed world. It identifies complete crown cards by welded position and UV, checks their reverse-wound faces, and keeps both sides together. Trunks retain their tallest opaque stem component. The nested selection gives priority to relative silhouette coverage across eight azimuths at two pitches, using each current crown atlas and mask cutoff. Meshoptimizer compacts the selected source corners and indices. The output retains the original UVs, normals, oriented triangles, base color, alpha mode, texture reference and enclosing source AABB.
+
+## Regenerate and load
+
+Use the repository release tools and fresh output directories. The authored component counts and all source, analysis, staging and publication grants are in `data/coastal-forest-lods/settings/forest-far-lods.json`.
+
+```powershell
+$proof = 'artifacts/coastal-forest-far-lods'
+New-Item -ItemType Directory -Path $proof
+& target/release/mundus-pack.exe pack data/coastal-forest-lods "$proof/recipe-pack"
+$inputs = @(
+    'target/cooked-placement-pages/coastal-pack',
+    'artifacts/rtgi-120/far-sun-runtime/spawn-pack',
+    'artifacts/rtgi-120/sun-horizon-wide/union-pack',
+    "$proof/recipe-pack"
+)
+& target/release/mundus-cook.exe forest-lods "$proof/far-pack" settings/forest-far-lods.json @inputs
+```
+
+Mount the far pack after the matching authored packs. The version 1 manifest is `forest-geometry/coastal-highlands/forest-far/index.json`. It describes the standard rigid `MeshAsset` payloads, tier mapping, original donor and material fingerprints, exact texture and mesh body receipts, conservative bounds, and probe evidence. A tier consumer resolves these from the same VFS, verifies its current donor and material closure, and uses the declared local mesh range. The derived pack contains twelve shared mesh blobs and the manifest. Instance rows come from the existing spatial packet.
+
+## Packed input proof
+
+The native producer ran against the original effective Coastal placeholder meshes and textures. The current decoder reopened each output level. An independent payload comparison verified exact nested oriented position, normal and UV triangles and matching conservative AABBs and material receipts. Two cooks emitted identical catalogs and payload bytes. [Packed validation](../../../artifacts/lighting/recovery/coastal-forest-far-lods-native-v1/final-validation.json)
+
+| Asset | LOD2 triangles | LOD3 | LOD4 | LOD5 candidate |
+|---|---:|---:|---:|---:|
+| Alpine snag crown | 72 | 48 | 32 | 24 |
+| Alpine snag trunk | 176 | 116 | 80 | 44 |
+| Coast spruce crown | 120 | 72 | 48 | 24 |
+| Coast spruce trunk | 174 | 114 | 78 | 42 |
+| Highland fir crown | 120 | 72 | 48 | 24 |
+| Highland fir trunk | 174 | 138 | 102 | 54 |
+| Silver birch, valley oak, woody alder crown, each | 140 | 84 | 52 | 28 |
+| Silver birch, valley oak, woody alder trunk, each | 126 | 90 | 66 | 42 |
+| **Total** | **1,634** | **1,082** | **742** | **422** |
+
+Total index counts are 4,902, 3,246, 2,226, and 1,266. The derived geometry occupies 189,544 bytes, with a 64,331-byte manifest and 1,981-byte catalog. The cook reads 7,039,184 bytes of packed mesh and crown atlas payloads. The repeated catalog SHA-256 is `66746ab6d0b2b2dd3389be4fef37a35b3c3d1e1f1f80a44bb4ea82f8cc5ae3ac`.
+
+The normalized alpha-cutout probes have mean silhouette IoU of 0.860, 0.726, and 0.571 against LOD2. The worst views reach 0.541, 0.321, and 0.258. Alpine snag uses a third complete card in LOD5, which keeps the strict reduction and raises the earlier two-card minimum from 0.143 to 0.258. These diagnostics use mip-zero alpha and fixed orthographic projections.
+
+For optical acceptance, compare the 4 km Coastal forest scene under the same camera, exposure and lighting, then fly the authored band transitions in both directions. Capture matched silhouette and alpha coverage crops, inspect persistent holes and silhouette pops, and record indexed work and alpha fragment invocations. Include sparse snag and dense conifer and oak cohorts. Use the existing independently selected shadow and reflection paths as controls. Release LOD5 after the actual 1024 m consumer passes that scene and motion check.

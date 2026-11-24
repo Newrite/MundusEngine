@@ -16,6 +16,7 @@ use super::placement_contributions::{LeafPlacementContribution, PlacementShardCo
 use super::*;
 
 mod node_packet_coastal;
+mod node_packet_tiers;
 
 const MODEL: &str = "assets/tree.mesh";
 const SPACE: &str = "coast";

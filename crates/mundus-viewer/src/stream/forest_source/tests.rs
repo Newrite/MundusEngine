@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
+use bevy::material::OpaqueRendererMethod;
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::hlod::HlodReadBudget;
 use mundus_world::hlod::donors::{DonorRecipe, DonorResolver};
@@ -158,6 +159,40 @@ impl Fixture {
 
 fn bases(base: &str) -> GroupPlacementBases {
     GroupPlacementBases::try_from(BTreeSet::from([base.to_owned()])).unwrap()
+}
+
+#[test]
+fn authored_singleton_scope_uses_deferred_only_for_covered_rigid_members() {
+    let mut fixture = Fixture::new();
+    let parent = HlodNode::new(HlodLevel::Cell256, fixture.page.cell).unwrap();
+    {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        stream.static_mesh_batch_deferred = true;
+        stream
+            .configure_forest_deferred_singletons(&fixture.source, parent, fixture.bases.clone())
+            .unwrap();
+    }
+    fixture.publish();
+    let placements = &fixture.stream().resident[&fixture.source.space().id]
+        .pages
+        .as_ref()
+        .unwrap()
+        .resident[&fixture.page]
+        .draws;
+    let materials = fixture.app.world().resource::<Assets<StandardMaterial>>();
+    for (id, method) in [
+        ("covered-direct", OpaqueRendererMethod::Deferred),
+        ("uncovered", OpaqueRendererMethod::Auto),
+    ] {
+        let member = placements
+            .mesh_placements
+            .iter()
+            .find(|p| p.record.id == id)
+            .unwrap();
+        assert_eq!(draw_instances(placements, member.draw), 1);
+        let material = materials.get(placements.assets[member.draw].2).unwrap();
+        assert_eq!(material.opaque_render_method, method);
+    }
 }
 
 #[test]

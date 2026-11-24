@@ -8,6 +8,8 @@ use meshopt::{SimplifyOptions, VertexDataAdapter};
 use mundus_world::{Bounds, MeshAsset, MeshGeometry, MeshLod, MeshSkin, MeshVertex, SkinLayout};
 use serde::Deserialize;
 
+pub(super) mod forest_lods;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MeshSource {

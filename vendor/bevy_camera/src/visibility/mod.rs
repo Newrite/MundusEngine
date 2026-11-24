@@ -751,6 +751,93 @@ type CpuVisibilityItem = (
     Has<VisibilityRange>,
 );
 
+
+struct CpuCandidateView<'a> {
+    eye: Entity,
+    frustum: &'a Frustum,
+    mask: &'a RenderLayers,
+    no_cpu_culling: bool,
+    ranges: Option<&'a VisibleEntityRanges>,
+}
+
+impl CpuCandidateView<'_> {
+    fn check(
+        &self,
+        queue: &mut TypeIdHashMap<Vec<Entity>>,
+        query_item: bevy_ecs::query::QueryItem<'_, '_, CpuVisibilityItem>,
+    ) {
+        let (
+            entity,
+            inherited_visibility,
+            mut view_visibility,
+            visibility_class,
+            maybe_entity_mask,
+            maybe_model_aabb,
+            maybe_model_sphere,
+            transform,
+            no_frustum_culling,
+            has_visibility_range,
+        ) = query_item;
+
+        // Skip computing visibility for entities that are configured to be hidden.
+        // ViewVisibility has already been reset in `reset_view_visibility`.
+        if !inherited_visibility.get() {
+            return;
+        }
+
+        let entity_mask = maybe_entity_mask.unwrap_or_default();
+        if !self.mask.intersects(entity_mask) {
+            return;
+        }
+
+        // If outside of the visibility range, cull.
+        if has_visibility_range
+            && self.ranges.is_some_and(|visible_entity_ranges| {
+                !visible_entity_ranges.entity_is_in_range_of_view(entity, self.eye)
+            })
+        {
+            return;
+        }
+
+        // If we have an aabb or a bounding sphere, do frustum culling
+        if !no_frustum_culling && !self.no_cpu_culling {
+            if let Some(model_aabb) = maybe_model_aabb {
+                let world_from_local = transform.affine();
+                let model_sphere = Sphere {
+                    center: world_from_local.transform_point3a(model_aabb.center),
+                    radius: transform.radius_vec3a(model_aabb.half_extents),
+                };
+                // Do quick sphere-based frustum culling
+                if !self.frustum.intersects_sphere(&model_sphere, false) {
+                    return;
+                }
+                // Do aabb-based frustum culling
+                if !self.frustum.intersects_obb(model_aabb, &world_from_local, true, false) {
+                    return;
+                }
+            } else if let Some(model_sphere) = maybe_model_sphere
+                && !self.frustum.intersects_sphere(model_sphere, false)
+            {
+                // Do sphere-based frustum culling in this case
+                return;
+            }
+        }
+
+        view_visibility.set_visible();
+
+        // The visibility class may be None here because AABB gizmos can be enabled via
+        // config without a renderable component being added to the entity. This workaround
+        // allows view visibility to be set for entities without a renderable component, but
+        // still need to render gizmos.
+        if let Some(visibility_class) = visibility_class {
+            // Add the entity to the queue for all visibility classes the entity is in.
+            for visibility_class_id in visibility_class.iter() {
+                queue.entry(*visibility_class_id).or_default().push(entity);
+            }
+        }
+    }
+}
+
 /// System updating the visibility of entities, other than those that have opted
 /// out of CPU culling, each frame.
 ///
@@ -810,85 +897,12 @@ pub fn check_visibility_cpu_culling(
             continue;
         }
 
-        let view_mask = maybe_view_mask.unwrap_or_default();
-        let check =
-            |queue: &mut TypeIdHashMap<Vec<Entity>>,
-             query_item: bevy_ecs::query::QueryItem<'_, '_, CpuVisibilityItem>| {
-                let (
-                    entity,
-                    inherited_visibility,
-                    mut view_visibility,
-                    visibility_class,
-                    maybe_entity_mask,
-                    maybe_model_aabb,
-                    maybe_model_sphere,
-                    transform,
-                    no_frustum_culling,
-                    has_visibility_range,
-                ) = query_item;
-
-                // Skip computing visibility for entities that are configured to be hidden.
-                // ViewVisibility has already been reset in `reset_view_visibility`.
-                if !inherited_visibility.get() {
-                    return;
-                }
-
-                let entity_mask = maybe_entity_mask.unwrap_or_default();
-                if !view_mask.intersects(entity_mask) {
-                    return;
-                }
-
-                // If outside of the visibility range, cull.
-                if has_visibility_range
-                    && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                        !visible_entity_ranges.entity_is_in_range_of_view(entity, view)
-                    })
-                {
-                    return;
-                }
-
-                // If we have an aabb or a bounding sphere, do frustum culling
-                if !no_frustum_culling && !no_cpu_culling_camera {
-                    if let Some(model_aabb) = maybe_model_aabb {
-                        let world_from_local = transform.affine();
-                        let model_sphere = Sphere {
-                            center: world_from_local.transform_point3a(model_aabb.center),
-                            radius: transform.radius_vec3a(model_aabb.half_extents),
-                        };
-                        // Do quick sphere-based frustum culling
-                        if !frustum.intersects_sphere(&model_sphere, false) {
-                            return;
-                        }
-                        // Do aabb-based frustum culling
-                        if !frustum.intersects_obb(model_aabb, &world_from_local, true, false) {
-                            return;
-                        }
-                    } else if let Some(model_sphere) = maybe_model_sphere
-                        && !frustum.intersects_sphere(model_sphere, false)
-                    {
-                        // Do sphere-based frustum culling in this case
-                        return;
-                    }
-                }
-
-                view_visibility.set_visible();
-
-                // The visibility class may be None here because AABB gizmos can be enabled via
-                // config without a renderable component being added to the entity. This workaround
-                // allows view visibility to be set for entities without a renderable component, but
-                // still need to render gizmos.
-                if let Some(visibility_class) = visibility_class {
-                    // Add the entity to the queue for all visibility classes the entity is in.
-                    for visibility_class_id in visibility_class.iter() {
-                        queue.entry(*visibility_class_id).or_default().push(entity);
-                    }
-                }
-            };
+        let check = CpuCandidateView {eye: view, frustum, mask: maybe_view_mask.unwrap_or_default(), no_cpu_culling: no_cpu_culling_camera, ranges: visible_entity_ranges};
 
         if let Some(selection) = selection {
             candidates.p1().par_iter_mut().for_each_init(
                 || thread_queues.borrow_local_mut(),
-                |queue, item| check(queue, item),
+                |queue, item| check.check(queue, item),
             );
             let mut managed = candidates.p2();
             let mut queue = thread_queues.borrow_local_mut();
@@ -902,13 +916,13 @@ pub fn check_visibility_cpu_culling(
                             visits.source_visits += 1;
                         }
                     }
-                    check(&mut queue, item);
+                    check.check(&mut queue, item);
                 }
             }
         } else {
             candidates.p0().par_iter_mut().for_each_init(
                 || thread_queues.borrow_local_mut(),
-                |queue, item| check(queue, item),
+                |queue, item| check.check(queue, item),
             );
         }
         if let Some(mut stats) = stats {

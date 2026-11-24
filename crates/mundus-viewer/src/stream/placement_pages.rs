@@ -1133,6 +1133,7 @@ fn publish_page(
             .checked_add(prepared.batches.groups.len())?;
         budget.reserve(draw_count)
     });
+    let singletons = stream.forest_singleton_bases(&space, id, &prepared.source);
     let draws = spawn_placements(
         &space,
         layer_root,
@@ -1144,6 +1145,7 @@ fn publish_page(
         stream.static_mesh_batch_spatial_lod,
         stream.planar_lods,
         stream.static_mesh_batch_deferred,
+        singletons.as_deref(),
         &mut commands,
         &mut stream.placement_assets,
         &mut meshes,

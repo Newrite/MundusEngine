@@ -87,6 +87,27 @@ pub struct StaticMeshSourceReceipt {
     pub index_references: [u64; 6],
 }
 
+/// Classification of the complete authored source roster, including culled
+/// members. Evaluate during overlap or a source-generation change. This is a
+/// recipe check; physical admission also needs the current phase and bindings.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct StaticMeshSourceRecipes {
+    pub deferred_opaque: usize,
+    pub deferred_mask: usize,
+    pub forward: usize,
+    pub unsupported: usize,
+    pub pending: usize,
+}
+
+impl StaticMeshSourceRecipes {
+    pub fn all_deferred(&self) -> bool {
+        self.deferred_opaque + self.deferred_mask > 0
+            && self.forward == 0
+            && self.unsupported == 0
+            && self.pending == 0
+    }
+}
+
 struct Current {
     view: RetainedViewEntity,
     eye: Entity,
@@ -156,6 +177,16 @@ pub(in crate::render::mesh) fn extract_primary(
                     .filter(|id| next.is_none_or(|next| !next.packet.0.sources.contains(*id)))
                     .copied(),
             );
+            ids.extend(
+                old.packet
+                    .0
+                    .aliases
+                    .iter()
+                    .filter(|id| {
+                        next.is_none_or(|next| next.packet.0.aliases.binary_search(id).is_err())
+                    })
+                    .copied(),
+            );
         }
         if let Some(new) = &current {
             let previous = frame.current.as_ref().filter(|old| old.view == new.view);
@@ -166,6 +197,16 @@ pub(in crate::render::mesh) fn extract_primary(
                     .sources
                     .iter()
                     .filter(|id| previous.is_none_or(|prev| !prev.packet.0.sources.contains(*id)))
+                    .copied(),
+            );
+            ids.extend(
+                new.packet
+                    .0
+                    .aliases
+                    .iter()
+                    .filter(|id| {
+                        previous.is_none_or(|prev| prev.packet.0.aliases.binary_search(id).is_err())
+                    })
                     .copied(),
             );
         }
@@ -213,6 +254,96 @@ fn prepared_direct<P: BinnedPhaseItem>(
 }
 
 impl StaticMeshPacketPhases<'_, '_> {
+    /// Reads each covered draw once, including members outside the camera. An
+    /// incomplete, duplicated or superseded source roster yields no report.
+    /// A nonzero pending, forward or unsupported count prevents a deferred-only
+    /// handoff even if all *visible* phase items are currently deferred.
+    pub fn source_recipes(
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        rows: &StaticMeshInstanceBuffers,
+        sources: impl IntoIterator<
+            Item = (
+                MainEntity,
+                Option<AssetId<Mesh>>,
+                AssetId<StandardMaterial>,
+                u32,
+            ),
+        >,
+    ) -> Option<StaticMeshSourceRecipes> {
+        let current = rows.primary.current.as_ref()?;
+        if current.eye != eye || !current.overlap || !Arc::ptr_eq(&packet.0, &current.packet.0) {
+            return None;
+        }
+        let mut seen = MainEntityHashSet::default();
+        let mut result = StaticMeshSourceRecipes::default();
+        for (id, mesh, material, instances) in sources {
+            if instances == 0 || !packet.0.sources.contains(&id) || !seen.insert(id) {
+                return None;
+            }
+            let Some(material) = self.materials.get(material.untyped()) else {
+                result.pending += 1;
+                continue;
+            };
+            if material.properties.reads_view_transmission_texture
+                || !matches!(
+                    (
+                        &material.properties.render_phase_type,
+                        &material.properties.alpha_mode
+                    ),
+                    (RenderPhaseType::Opaque, AlphaMode::Opaque)
+                        | (RenderPhaseType::AlphaMask, AlphaMode::Mask(_))
+                )
+            {
+                result.unsupported += 1;
+                continue;
+            }
+            if material.properties.render_method != OpaqueRendererMethod::Deferred {
+                result.forward += 1;
+                continue;
+            }
+            let Some(geometry) =
+                mesh.and_then(|id| ShadowDrawGeometry::get(id, &self.meshes, &self.allocator))
+            else {
+                result.pending += 1;
+                continue;
+            };
+            let asset = geometry.mesh;
+            let RenderMeshBufferInfo::Indexed { count, .. } = asset.buffer_info else {
+                result.unsupported += 1;
+                continue;
+            };
+            if count == 0
+                || geometry.index.as_ref().is_none_or(|index| {
+                    index
+                        .range
+                        .start
+                        .checked_add(count)
+                        .is_none_or(|end| end > index.range.end)
+                })
+            {
+                result.pending += 1;
+                continue;
+            }
+            if asset.primitive_topology() != PrimitiveTopology::TriangleList
+                || asset.has_morph_targets()
+                || asset.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+                || asset.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
+            {
+                result.unsupported += 1;
+            } else if matches!(
+                material.properties.render_phase_type,
+                RenderPhaseType::Opaque
+            ) {
+                result.deferred_opaque += 1;
+            } else {
+                result.deferred_mask += 1;
+            }
+        }
+        (seen.len() == packet.0.sources.len()).then_some(result)
+    }
+
     /// Revalidate the complete source partition on an inward transition. Culled
     /// sources are counted separately. They must belong to the full CPU overlap
     /// selection; only CPU-visible sources need current stock direct items.
@@ -388,10 +519,20 @@ impl StaticMeshPacketPhases<'_, '_> {
             };
             match mat.properties.render_phase_type {
                 RenderPhaseType::Opaque => {
-                    prepared_direct(self.opaque.get(&current.view)?, batch, bin, id)?
+                    self.opaque
+                        .get(&current.view)?
+                        .non_mesh_items
+                        .get(&(batch, bin))?
+                        .entities
+                        .get(&id)?;
                 }
                 RenderPhaseType::AlphaMask => {
-                    prepared_direct(self.masked.get(&current.view)?, batch, bin, id)?
+                    self.masked
+                        .get(&current.view)?
+                        .non_mesh_items
+                        .get(&(batch, bin))?
+                        .entities
+                        .get(&id)?;
                 }
                 _ => return None,
             }
@@ -416,6 +557,40 @@ impl StaticMeshInstanceBuffers {
             .current
             .as_ref()
             .is_some_and(|s| s.view == view && s.packet.0.sources.contains(&id))
+    }
+
+    /// A named deferred alias supplies all model rows itself. Its phase item
+    /// still uses the stock pipeline and material but needs no automatic GPU
+    /// preprocessing output, including for other entities sharing its bin.
+    pub(crate) fn primary_alias(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
+        self.primary
+            .current
+            .as_ref()
+            .is_some_and(|s| s.view == view && s.packet.0.aliases.binary_search(&id).is_ok())
+    }
+
+    pub(in crate::render::mesh) fn admitted_deferred_alias<P: PhaseItem>(
+        &self,
+        eye: Option<Entity>,
+        id: MainEntity,
+    ) -> bool {
+        let Some(eye) = eye else {
+            return false;
+        };
+        self.primary.selected.is_some()
+            && self
+                .primary
+                .current
+                .as_ref()
+                .is_some_and(|s| s.eye == eye && s.packet.0.aliases.binary_search(&id).is_ok())
+            && matches!(stock_planar_lods::static_color_phase::<P>(), Some(2 | 3))
+            && self
+                .ranges
+                .get(&id)
+                .and_then(Option::as_ref)
+                .is_some_and(|candidate| {
+                    candidate.eye == eye && candidate.ready.is_some() && candidate.admitted()
+                })
     }
 
     pub(crate) fn primary_rebin(
@@ -536,6 +711,23 @@ mod tests {
     use super::*;
     use crate::Shadow;
     use bevy_core_pipeline::core_3d::Opaque3d;
+
+    #[test]
+    fn complete_deferred_recipe_rejects_each_incomplete_or_mixed_roster() {
+        let mut recipe = StaticMeshSourceRecipes::default();
+        assert!(!recipe.all_deferred());
+        recipe.deferred_opaque = 44;
+        recipe.deferred_mask = 44;
+        assert!(recipe.all_deferred());
+        recipe.forward = 6;
+        assert!(!recipe.all_deferred());
+        recipe.forward = 0;
+        recipe.pending = 1;
+        assert!(!recipe.all_deferred());
+        recipe.pending = 0;
+        recipe.unsupported = 1;
+        assert!(!recipe.all_deferred());
+    }
 
     #[test]
     fn one_eye_switches_sources_and_aliases_without_gating_shadow_commands() {

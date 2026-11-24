@@ -3554,7 +3554,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .then(|| render_pass.end_draw_census())
         .flatten();
     if result.is_ok() && let (Some(stamp), Some(counts)) = (lattice, counts.as_ref()) {
-        super::shadow_c2_probe::record(stamp, footprint, static_depth, counts);
+        super::shadow_c2_probe::record(world, stamp, footprint, static_depth, counts);
     }
     if census && let Some(counts) = counts.as_ref() {
         let cascade = extracted_light_view.retained_view_entity.subview_index;

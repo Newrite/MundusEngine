@@ -17,6 +17,7 @@ use bevy_render::{
     camera::TemporalJitter,
     extract_component::ExtractComponent,
     occlusion_culling::OcclusionCulling,
+    render_resource::Texture,
     sync_world::MainEntity,
     view::{ExtractedView, NoIndirectDrawing},
 };
@@ -99,6 +100,126 @@ pub(super) fn extract_transmission(
     state.0 = !receivers.is_empty();
 }
 
+/// The unchanged cascade interval for an already matched reciprocal mirror.
+/// A current PlanarBinding and live donor queues are prepared later.
+pub(crate) fn raw_receiver_footprint(
+    world: &World,
+    camera: Entity,
+    shadow: Entity,
+) -> Result<Footprint, &'static str> {
+    if world
+        .get_resource::<TransmittedReaders>()
+        .is_none_or(|readers| readers.0)
+    {
+        return Err("transmitted_shadow_readers");
+    }
+    if world.get::<PlanarSurfaceShadows>(camera).is_none()
+        || world.get::<NoIndirectDrawing>(camera).is_none()
+        || world.get::<TemporalJitter>(camera).is_some()
+        || world.get::<MainPassResolutionOverride>(camera).is_some()
+        || world.get::<VolumetricFog>(camera).is_some()
+        || world.get::<OcclusionCulling>(camera).is_some()
+        || world.get::<OcclusionCulling>(shadow).is_some()
+    {
+        return Err("unsupported_mirror_readers");
+    }
+    let capture = world
+        .get::<PlanarWaterCapture>(camera)
+        .ok_or("mirror_capture_missing")?;
+    let view = world
+        .get::<ExtractedView>(camera)
+        .ok_or("mirror_view_missing")?;
+    if !receiver_projection_valid(view, capture, world.get::<ShadowFilteringMethod>(camera)) {
+        return Err("unsupported_mirror_projection");
+    }
+    let bindings = world
+        .get::<ViewShadowBindings>(camera)
+        .ok_or("mirror_shadow_binding_missing")?;
+    let Some(LightEntity::Directional {
+        light_entity,
+        cascade_index,
+    }) = world.get::<LightEntity>(shadow)
+    else {
+        return Err("directional_view_missing");
+    };
+    let shadow_view = world
+        .get::<ExtractedView>(shadow)
+        .ok_or("shadow_view_missing")?;
+    let sun = world
+        .get::<MainEntity>(*light_entity)
+        .ok_or("sun_owner_missing")?;
+    let light = world
+        .get::<ExtractedDirectionalLight>(*light_entity)
+        .ok_or("sun_missing")?;
+    let slice = receiver_slice(
+        camera,
+        view,
+        shadow_view,
+        &bindings.directional_light_depth_texture,
+        *cascade_index,
+        *sun,
+        light,
+    )
+    .ok_or("unsupported_shadow_projection")?;
+    Ok(slice.footprint())
+}
+
+fn receiver_projection_valid(
+    view: &ExtractedView,
+    capture: &PlanarWaterCapture,
+    filter: Option<&ShadowFilteringMethod>,
+) -> bool {
+    view.retained_view_entity.main_entity.id() == capture.0.mirror
+        && view.clip_from_world.is_none()
+        && !matches!(filter, Some(ShadowFilteringMethod::Temporal))
+}
+
+fn receiver_slice(
+    camera: Entity,
+    view: &ExtractedView,
+    shadow: &ExtractedView,
+    texture: &Texture,
+    cascade_index: usize,
+    sun: MainEntity,
+    light: &ExtractedDirectionalLight,
+) -> Option<ReceiverSlice> {
+    let owner = shadow.retained_view_entity;
+    if owner.main_entity != sun
+        || owner.auxiliary_entity != Some(view.retained_view_entity.main_entity)
+        || owner.subview_index as usize != cascade_index
+        || light.occlusion_culling
+        || light.soft_shadow_size.is_some_and(|r| r != 0.)
+        || texture.width() != texture.height()
+        || shadow.viewport.xy() != UVec2::ZERO
+        || shadow.viewport.zw() != UVec2::splat(texture.width())
+    {
+        return None;
+    }
+    let cascade = light.cascades.get(&camera)?.get(cascade_index)?;
+    if Some(cascade.clip_from_world) != shadow.clip_from_world {
+        return None;
+    }
+    let config = &light.cascade_shadow_config;
+    let &far = config.bounds.get(cascade_index)?;
+    if !(0.0..=1.0).contains(&config.overlap_proportion) {
+        return None;
+    }
+    let near = cascade_index
+        .checked_sub(1)
+        .map_or(0., |i| config.bounds[i] * (1. - config.overlap_proportion));
+    Some(ReceiverSlice {
+        projection: view.clip_from_view,
+        world_from_view: view.world_from_view.to_matrix(),
+        clip_from_world: cascade.clip_from_world,
+        viewport: view.viewport.zw(),
+        shadow_size: texture.width(),
+        near,
+        far,
+        bias_distance: light.shadow_depth_bias.abs()
+            + light.shadow_normal_bias.abs() * cascade.texel_size,
+    })
+}
+
 pub(super) fn prepare(
     mut result: ResMut<PlanarShadowFootprints>,
     frame: Res<FrameCount>,
@@ -146,11 +267,7 @@ pub(super) fn prepare(
     else {
         return;
     };
-    if capture.0 != receiver.0
-        || view.retained_view_entity.main_entity.id() != capture.0.mirror
-        || view.clip_from_world.is_some()
-        || matches!(filter, Some(ShadowFilteringMethod::Temporal))
-    {
+    if capture.0 != receiver.0 || !receiver_projection_valid(view, capture, filter) {
         return;
     }
     let coverage = if bound_donors {
@@ -180,55 +297,25 @@ pub(super) fn prepare(
         let Ok((main_light, light)) = lights.get(*light_entity) else {
             continue;
         };
-        let owner = shadow_view.retained_view_entity;
-        if owner.main_entity != *main_light
-            || owner.auxiliary_entity != Some(view.retained_view_entity.main_entity)
-            || owner.subview_index as usize != *cascade_index
-            || light.occlusion_culling
-            || light.soft_shadow_size.is_some_and(|r| r != 0.)
-            || texture.width() != texture.height()
-            || shadow_view.viewport.xy() != UVec2::ZERO
-            || shadow_view.viewport.zw() != UVec2::splat(texture.width())
-        {
-            continue;
-        }
-        let Some(cascade) = light
-            .cascades
-            .get(&camera)
-            .and_then(|c| c.get(*cascade_index))
-        else {
+        let Some(mut slice) = receiver_slice(
+            camera,
+            view,
+            shadow_view,
+            texture,
+            *cascade_index,
+            *main_light,
+            light,
+        ) else {
             continue;
         };
-        if Some(cascade.clip_from_world) != shadow_view.clip_from_world {
-            continue;
-        }
-        let config = &light.cascade_shadow_config;
-        let Some(&far) = config.bounds.get(*cascade_index) else {
-            continue;
-        };
-        if !(0.0..=1.0).contains(&config.overlap_proportion) {
-            continue;
-        }
-        let near = cascade_index
-            .checked_sub(1)
-            .map_or(0., |i| config.bounds[i] * (1. - config.overlap_proportion));
-        let Some((near, far)) = coverage.clip(near, far) else {
+        let Some((near, far)) = coverage.clip(slice.near, slice.far) else {
             result.maps.insert(shadow, Footprint::ClearOnly);
             result.no_donors += 1;
             continue;
         };
-        let footprint = ReceiverSlice {
-            projection: view.clip_from_view,
-            world_from_view: view.world_from_view.to_matrix(),
-            clip_from_world: cascade.clip_from_world,
-            viewport: view.viewport.zw(),
-            shadow_size: texture.width(),
-            near,
-            far,
-            bias_distance: light.shadow_depth_bias.abs()
-                + light.shadow_normal_bias.abs() * cascade.texel_size,
-        }
-        .footprint();
+        slice.near = near;
+        slice.far = far;
+        let footprint = slice.footprint();
         if footprint != Footprint::Full {
             result.maps.insert(shadow, footprint);
         }

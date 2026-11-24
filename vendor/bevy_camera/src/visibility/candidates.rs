@@ -50,6 +50,106 @@ impl CpuVisibilitySelection {
     }
 }
 
+/// A precomputed increase from a managed selection to its complete standby
+/// selection. Recovery visits only the additionally requested entity IDs.
+#[derive(Clone)]
+pub struct CpuVisibilityRecovery {
+    selected: CpuVisibilitySelection,
+    standby: CpuVisibilitySelection,
+    additions: Arc<[Entity]>,
+}
+
+impl CpuVisibilityRecovery {
+    /// A recovery can add candidates, never subtract any previously admitted one.
+    pub fn new(selected: CpuVisibilitySelection, standby: CpuVisibilitySelection) -> Option<Self> {
+        if selected
+            .candidates()
+            .iter()
+            .any(|id| standby.candidates().binary_search(id).is_err())
+        {
+            return None;
+        }
+        let additions = standby
+            .candidates()
+            .iter()
+            .copied()
+            .filter(|id| selected.candidates().binary_search(id).is_err())
+            .collect();
+        Some(Self {
+            selected,
+            standby,
+            additions,
+        })
+    }
+
+    /// Restore a completed visibility check before extraction, using the same
+    /// inherited visibility, layers, range, frustum and class tests as the
+    /// scheduled camera system. The union visibility bit is restored for mesh
+    /// extraction, including when no other camera or light needed the source.
+    pub fn restore(&self, world: &mut World, eye: Entity) -> Option<CpuVisibilitySelectionStats> {
+        world
+            .run_system_cached_with(restore_cpu_candidates, (eye, self.clone()))
+            .ok()
+            .flatten()
+    }
+}
+
+fn restore_cpu_candidates(
+    In((eye, recovery)): In<(Entity, CpuVisibilityRecovery)>,
+    mut views: Query<(
+        &super::Camera,
+        &super::Frustum,
+        Option<&super::RenderLayers>,
+        Has<super::NoCpuCulling>,
+        &mut CpuVisibilitySelection,
+        &mut super::VisibleEntities,
+    )>,
+    mut candidates: Query<
+        (super::CpuVisibilityItem, Has<ListedVisibilityCandidate>),
+        (
+            Without<super::NoCpuCulling>,
+            With<ManagedVisibilityCandidate>,
+        ),
+    >,
+    ranges: Option<Res<super::VisibleEntityRanges>>,
+) -> Option<CpuVisibilitySelectionStats> {
+    let (camera, frustum, layers, no_cpu_culling, mut selection, mut visible) =
+        views.get_mut(eye).ok()?;
+    if !camera.is_active || !selection.same_selection(&recovery.selected) {
+        return None;
+    }
+    let view = super::CpuCandidateView {
+        eye,
+        frustum,
+        mask: layers.unwrap_or_default(),
+        no_cpu_culling,
+        ranges: ranges.as_deref(),
+    };
+    let mut additions = super::TypeIdHashMap::default();
+    let mut counts = CpuVisibilitySelectionStats {
+        requested: recovery.additions.len(),
+        ..Default::default()
+    };
+    for &id in recovery.additions.iter() {
+        if let Ok((item, listed)) = candidates.get_mut(id) {
+            if listed {
+                counts.list_only_visits += 1;
+            } else {
+                counts.source_visits += 1;
+            }
+            view.check(&mut additions, item);
+        }
+    }
+    for (class, mut extra) in additions {
+        let entities = visible.get_mut(class);
+        entities.append(&mut extra);
+        entities.sort_unstable();
+        entities.dedup();
+    }
+    *selection = recovery.standby;
+    Some(counts)
+}
+
 /// Optional per-camera evidence from the most recent CPU visibility check.
 /// Counts direct selected visits before visibility tests, including candidates
 /// rejected by those tests. Unmanaged enumeration is outside this counter.
@@ -194,6 +294,65 @@ mod tests {
             *world.get::<CpuVisibilitySelectionStats>(primary).unwrap(),
             CpuVisibilitySelectionStats::default()
         );
+    }
+
+    #[test]
+    fn sparse_recovery_checks_current_frustum_and_restores_global_visibility_before_extract() {
+        let mut world = World::new();
+        let main = camera(&mut world);
+        let other = camera(&mut world);
+        world.entity_mut(other).insert(RenderLayers::layer(1));
+        let near = candidate(&mut world, ManagedVisibilityCandidate);
+        let distant = candidate(
+            &mut world,
+            (
+                ManagedVisibilityCandidate,
+                Aabb::from_min_max(Vec3::splat(40.), Vec3::splat(42.)),
+            ),
+        );
+        let proxy = candidate(&mut world, ListedVisibilityCandidate);
+        let selected = CpuVisibilitySelection::new([proxy]);
+        let full = CpuVisibilitySelection::new([near, proxy, distant]);
+        let recovery = CpuVisibilityRecovery::new(selected.clone(), full.clone()).unwrap();
+        assert!(CpuVisibilityRecovery::new(full.clone(), selected.clone()).is_none());
+        let mut check = schedule();
+        for moved in [false, true, false] {
+            world.entity_mut(main).insert(selected.clone());
+            let clip_from_world = if moved {
+                Mat4::from_translation(Vec3::splat(-41.0))
+            } else {
+                Mat4::IDENTITY
+            };
+            world
+                .entity_mut(main)
+                .insert(Frustum(ViewFrustum::from_clip_from_world(&clip_from_world)));
+            check.run(&mut world);
+            visible(&world, main, vec![proxy]);
+            assert!(!world.get::<ViewVisibility>(near).unwrap().get());
+            let visits = recovery.restore(&mut world, main).unwrap();
+            assert_eq!(
+                (
+                    visits.requested,
+                    visits.source_visits,
+                    visits.list_only_visits
+                ),
+                (2, 2, 0)
+            );
+            assert!(world.get::<ViewVisibility>(near).unwrap().get());
+            let mut expected = vec![proxy, near];
+            if moved {
+                expected.push(distant);
+            }
+            visible(&world, main, expected);
+            visible(&world, other, vec![]);
+            assert!(
+                world
+                    .get::<CpuVisibilitySelection>(main)
+                    .unwrap()
+                    .same_selection(&full)
+            );
+            assert!(recovery.restore(&mut world, main).is_none());
+        }
     }
 
     #[test]

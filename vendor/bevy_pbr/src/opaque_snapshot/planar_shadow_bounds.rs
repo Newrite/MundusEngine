@@ -198,6 +198,21 @@ mod tests {
     }
 
     #[test]
+    fn narrowing_the_cascade_interval_stays_inside_the_raw_rectangle() {
+        let mut slice = slice();
+        let Footprint::Scissor(raw) = slice.footprint() else {
+            panic!("expected raw scissor");
+        };
+        slice.near = 3.;
+        slice.far = 6.;
+        let Footprint::Scissor(narrow) = slice.footprint() else {
+            panic!("expected narrowed scissor");
+        };
+        assert!(raw.x <= narrow.x && narrow.x + narrow.z <= raw.x + raw.z);
+        assert!(raw.y <= narrow.y && narrow.y + narrow.w <= raw.y + raw.w);
+    }
+
+    #[test]
     fn tilted_clip_and_rotated_world_cascade_keep_their_sampled_texels() {
         use bevy_math::Quat;
         let mut s = slice();

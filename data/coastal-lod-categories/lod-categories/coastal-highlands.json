@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "world": "coastal-highlands",
+  "categories": [
+    {
+      "id": "forest-tree",
+      "mesh_ids": [
+        "alpine-snag-crown", "alpine-snag-trunk",
+        "coast-spruce-crown", "coast-spruce-trunk",
+        "highland-fir-crown", "highland-fir-trunk",
+        "silver-birch-crown", "silver-birch-trunk",
+        "valley-oak-crown", "valley-oak-trunk",
+        "woody-alder-crown", "woody-alder-trunk"
+      ]
+    }
+  ]
+}
