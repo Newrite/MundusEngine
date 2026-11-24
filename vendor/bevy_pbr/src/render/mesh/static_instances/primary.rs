@@ -360,6 +360,7 @@ pub struct StaticMeshSourceReceipt {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct StaticMeshStockWorkItem {
     pub entity: MainEntity,
+    pub mesh: AssetId<Mesh>,
     pub phase: usize,
     pub indices: u64,
 }
@@ -716,6 +717,7 @@ pub struct StaticMeshPacketPhases<'w, 's> {
     visible: Query<'w, 's, &'static RenderVisibleEntities, With<NoIndirectDrawing>>,
     main_lod_views: Query<'w, 's, (), With<MainViewMeshLodCamera>>,
     main_lods: Query<'w, 's, &'static MainViewMeshLod>,
+    planar_lods: Option<Res<'w, StockPlanarLods>>,
     forward_specialized: Res<'w, SpecializedMaterialPipelineCache>,
     forward_opaque: Res<'w, ViewBinnedRenderPhases<Opaque3d>>,
     forward_mask: Res<'w, ViewBinnedRenderPhases<AlphaMask3d>>,
@@ -742,6 +744,14 @@ fn prepared_direct<P: BinnedPhaseItem>(
     phase
         .has_prepared_direct_unbatchable(batch, bin, id)
         .then_some(())
+}
+
+fn checked_index_count(geometry: &ShadowDrawGeometry<'_>) -> Option<u32> {
+    let RenderMeshBufferInfo::Indexed { count, .. } = geometry.mesh.buffer_info else {
+        return None;
+    };
+    let range = &geometry.index.as_ref()?.range;
+    (count != 0 && range.start.checked_add(count)? <= range.end).then_some(count)
 }
 
 impl StaticMeshPacketPhases<'_, '_> {
@@ -935,15 +945,9 @@ impl StaticMeshPacketPhases<'_, '_> {
                 return None;
             }
             let physical = ShadowDrawGeometry::get(mesh, &self.meshes, &self.allocator)?;
-            let RenderMeshBufferInfo::Indexed { count: indices, .. } = physical.mesh.buffer_info
-            else {
-                return None;
-            };
-            let index = physical.index?;
-            if indices == 0 || index.range.start.checked_add(indices)? > index.range.end {
-                return None;
-            }
-            if rows.contains_group(id) {
+            let indices = checked_index_count(&physical)?;
+            let static_group = rows.contains_group(id);
+            if static_group {
                 if rows.instance_count(id, mesh)? != instances {
                     return None;
                 }
@@ -1027,21 +1031,61 @@ impl StaticMeshPacketPhases<'_, '_> {
                 if !deferred {
                     return None;
                 }
-                let mut effective_indices = indices;
-                if self.main_lod_views.contains(eye)
-                    && let Ok(lod) = self.main_lods.get(visible.entities_cpu_culling[visible_index].0)
-                    && lod.0.current(id, mesh, rows)
-                    && let Some((geometry, _)) = lod.0.compatible_target(&self.meshes, &self.allocator)
-                    && let RenderMeshBufferInfo::Indexed { count, .. } = geometry.mesh.buffer_info
-                {
-                    effective_indices = count;
+                let mut effective = (mesh, indices);
+                let main = self
+                    .main_lod_views
+                    .contains(eye)
+                    .then(|| {
+                        self.main_lods
+                            .get(visible.entities_cpu_culling[visible_index].0)
+                            .ok()
+                            .filter(|lod| {
+                                if static_group {
+                                    lod.0.current(id, mesh, rows)
+                                } else {
+                                    self.mesh_instances
+                                        .render_mesh_queue_data(id)
+                                        .is_some_and(|mesh| mesh.main_view_singleton_lod())
+                                        && lod.singleton_current(mesh, Some(material.untyped()))
+                                }
+                            })
+                    })
+                    .flatten();
+                let planar = if static_group {
+                    self.planar_lods
+                        .as_deref()
+                        .and_then(|planar| {
+                            if opaque {
+                                planar.phase::<Opaque3dDeferred>(eye)
+                            } else {
+                                planar.phase::<AlphaMask3dDeferred>(eye)
+                            }
+                        })
+                        .and_then(|phase| phase.choice(id))
+                } else {
+                    None
+                };
+                if let Some(alternate) = DrawMesh::color_geometry_override(
+                    mesh,
+                    main,
+                    planar,
+                    &self.meshes,
+                    &self.allocator,
+                ) {
+                    effective = (alternate.id, checked_index_count(&alternate)?);
                 }
+                let (effective_mesh, effective_indices) = effective;
                 let phase = if opaque { 2 } else { 3 };
                 let indexed = u64::from(instances) * u64::from(effective_indices);
                 work.draws[phase] = work.draws[phase].checked_add(1)?;
                 work.instances[phase] = work.instances[phase].checked_add(u64::from(instances))?;
                 work.index_references[phase] = work.index_references[phase].checked_add(indexed)?;
-                items.push(StaticMeshStockWorkItem { entity: id, phase: phase - 2, indices: indexed });
+                items.push(StaticMeshStockWorkItem {
+                    entity: id,
+                    mesh: effective_mesh,
+                    phase: phase - 2,
+                    indices: indexed,
+                });
             }
             count += 1;
         }

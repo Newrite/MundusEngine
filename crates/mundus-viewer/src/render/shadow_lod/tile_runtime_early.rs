@@ -120,7 +120,7 @@ fn request_shadow_tails(restore: Res<Restore>, early: Res<Early>, mut main: ResM
         return;
     };
     let request = restore.proof_source().and_then(|proof| {
-        let placements = proof.caster.source.placements();
+        let placements = proof.placements;
         (early.authority.current(placements, proof.room) && early.asset_wait.is_none()).then(|| {
             ShadowTailRetention {
                 bytes,
@@ -206,7 +206,7 @@ impl SourceInputs<'_> {
         }
         let proof = self.restored.as_ref()?.proof_source()?;
         Some(WriterSource {
-            placements: proof.caster.source.placements(),
+            placements: proof.placements,
             room: proof.room,
             eye: Some(proof.eye),
             generation: Some(SourceGeneration::Restored(proof.texture)),
@@ -896,7 +896,7 @@ fn prepare(
                 proof.eye,
                 proof.sun,
                 proof.room,
-                proof.caster.source.placements(),
+                proof.placements,
                 SourceGeneration::Restored(proof.texture),
             )
         }

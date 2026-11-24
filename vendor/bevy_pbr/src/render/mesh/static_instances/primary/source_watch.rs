@@ -354,6 +354,67 @@ mod tests {
         assert!(current(&mut world, alias, None).1.is_none());
     }
     #[test]
+    fn deferred_second_eye_declaration_keeps_both_source_subscriptions() {
+        let mut world = World::new();
+        world.init_resource::<SourceWatch>();
+        install(&mut world);
+        let source = world
+            .spawn((
+                ManagedVisibilityCandidate,
+                Mesh3d(default()),
+                MeshMaterial3d::<StandardMaterial>(default()),
+            ))
+            .id();
+        let [main, mirror, main_alias, mirror_alias] =
+            core::array::from_fn(|_| world.spawn_empty().id());
+        world.entity_mut(mirror).insert(crate::PlanarWaterCapture(
+            crate::PlanarWaterLink {
+                eye: main,
+                mirror,
+                eye_target: crate::WaterEyeTarget::Window(main),
+                mirror_target: AssetId::default(),
+                plane_height: 0.0,
+                revision: 1,
+            },
+        ));
+        let packet = |alias| {
+            StaticMeshPrimaryPacket::new(NonZeroU64::MIN, [source.into()], [alias]).unwrap()
+        };
+        let old = packet(main_alias.into());
+        let incoming = packet(mirror_alias.into());
+        let (_, main_watch) = current(&mut world, main, Some(&old));
+        let (_, mirror_watch) = current(&mut world, mirror, Some(&incoming));
+        let (main_epoch, main_roster) = main_watch.unwrap();
+        let (mirror_epoch, mirror_roster) = mirror_watch.unwrap();
+
+        let mut queue = bevy_ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, &world);
+        for _ in [main, mirror] {
+            commands.entity(source).insert_if_new(ManagedVisibilityCandidate);
+        }
+        queue.apply(&mut world);
+
+        for (eye, packet, epoch, roster) in [
+            (main, &old, main_epoch, &main_roster),
+            (mirror, &incoming, mirror_epoch, &mirror_roster),
+        ] {
+            let (visits, current) = current(&mut world, eye, Some(packet));
+            let (current_epoch, current_roster) = current.unwrap();
+            assert_eq!(visits, 0);
+            assert_eq!(current_epoch, epoch);
+            assert!(Arc::ptr_eq(&current_roster, roster));
+        }
+        assert!(current(&mut world, mirror, None).1.is_none());
+        assert!(world.get::<ManagedVisibilityCandidate>(source).is_some());
+        assert!(current(&mut world, main, Some(&old)).1.is_some());
+
+        assert!(current(&mut world, mirror, Some(&incoming)).1.is_some());
+        world.entity_mut(source).insert(Transform::from_xyz(1.0, 0.0, 0.0));
+        assert!(current(&mut world, main, Some(&old)).1.is_none());
+        assert!(current(&mut world, mirror, Some(&incoming)).1.is_none());
+    }
+
+    #[test]
     fn retiring_or_revoking_promotion_tranche_never_rechecks_the_incumbent() {
         let mut w = World::new();
         w.init_resource::<SourceWatch>();

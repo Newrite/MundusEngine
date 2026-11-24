@@ -35,7 +35,7 @@ use super::{
 const ALL_LEAVES: u8 = 0b1111;
 
 pub(super) struct SourceShape {
-    slabs: BTreeMap<HlodNode, Vec<Range<u32>>>,
+    slabs: BTreeMap<HlodNode, (ForestSourceCoverage, Vec<Range<u32>>)>,
     covered_rows: u64,
 }
 
@@ -44,17 +44,28 @@ impl SourceShape {
         frontier: &ForestFrontier<PreparedMember>,
         tiers: &CurrentForestTiers<'_>,
     ) -> Option<Self> {
+        Self::proxies(
+            frontier.scope().root,
+            frontier.entries().iter().filter_map(|entry| match entry {
+                ForestFrontierEntry::Drawable(draw) if draw.member.kind == ForestFrontierKind::Proxy =>
+                    Some(draw.member.node),
+                _ => None,
+            }),
+            tiers,
+        )
+    }
+
+    pub(super) fn proxies(
+        root: HlodNode,
+        nodes: impl IntoIterator<Item = HlodNode>,
+        tiers: &CurrentForestTiers<'_>,
+    ) -> Option<Self> {
         let mut masks = BTreeMap::new();
-        for entry in frontier.entries() {
-            if let ForestFrontierEntry::Drawable(draw) = entry
-                && draw.member.kind == ForestFrontierKind::Proxy
-            {
-                mark_leaves(draw.member.node, &mut masks)?;
-            }
+        for node in nodes {
+            mark_leaves(node, &mut masks)?;
         }
         let mut slabs = BTreeMap::new();
         let mut covered_rows = 0u64;
-        let root = frontier.scope().root;
         for (node, mask) in masks {
             if node.parent()?.parent()? != root {
                 return None;
@@ -69,7 +80,12 @@ impl SourceShape {
                 continue;
             }
             covered_rows = covered_rows.checked_add(rows)?;
-            slabs.insert(node, ranges);
+            let coverage = if rows == u64::from(slab.receipt().rows) {
+                ForestSourceCoverage::Parent
+            } else {
+                ForestSourceCoverage::Children(std::array::from_fn(|i| mask & (1 << i) != 0))
+            };
+            slabs.insert(node, (coverage, ranges));
         }
         Some(Self {
             slabs,
@@ -223,7 +239,8 @@ impl SourceProofs {
     }
 
     pub(super) fn share(&mut self, roster: &SourceRoster) {
-        for proof in &roster.proof {
+        for section in &roster.sections {
+            let proof = &section.proof;
             self.ready
                 .entry(proof.slab.packet().parent())
                 .or_insert_with(|| proof.clone());
@@ -235,6 +252,7 @@ impl SourceProofs {
     pub(super) fn advance(
         &mut self,
         requested: &BTreeSet<HlodNode>,
+        preferred: &BTreeSet<HlodNode>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
     ) -> SourceProgress {
@@ -322,8 +340,7 @@ impl SourceProofs {
                 }
             };
         }
-        let Some(&node) = requested
-            .iter()
+        let Some(&node) = preferred.iter().chain(requested)
             .find(|node| !self.ready.contains_key(node) && !self.paused.contains_key(node))
         else {
             return if requested.len() == self.ready.len() {
@@ -395,12 +412,11 @@ impl SourceProofs {
         if !shape.requests().all(|node| self.ready.contains_key(&node)) {
             return None;
         }
-        let mut proof = Vec::new();
-        let mut fully_covered = Vec::new();
+        let mut sections = Vec::new();
         let mut stock = BTreeSet::new();
         let mut covered = BTreeMap::new();
         let mut selected_rows = 0u64;
-        for (node, ranges) in &shape.slabs {
+        for (node, (coverage, ranges)) in &shape.slabs {
             let item = self.ready.get(node)?;
             for draw in item.partition.canonical_draws(stream, request)? {
                 if !stock.insert(draw.entity) {
@@ -442,10 +458,10 @@ impl SourceProofs {
                     },
                 );
             }
-            if range_rows(ranges) == u64::from(item.slab.receipt().rows) {
-                fully_covered.push(proof.len());
-            }
-            proof.push(item.clone());
+            sections.push(SourceSection {
+                proof: item.clone(),
+                coverage: *coverage,
+            });
         }
         if selected_rows != shape.covered_rows {
             return None;
@@ -457,8 +473,7 @@ impl SourceProofs {
             .filter(|draw| !covered.contains_key(draw))
             .collect();
         Some(SourceRoster {
-            proof: proof.into_boxed_slice(),
-            fully_covered: fully_covered.into_boxed_slice(),
+            sections: sections.into_boxed_slice(),
             draws: covered.into_values().collect(),
             stock: stock.into_iter().collect(),
             covered: ids,
@@ -498,9 +513,13 @@ impl CoveredDraw {
     }
 }
 
+struct SourceSection {
+    proof: Arc<Proof>,
+    coverage: ForestSourceCoverage,
+}
+
 pub(super) struct SourceRoster {
-    proof: Box<[Arc<Proof>]>,
-    fully_covered: Box<[usize]>,
+    sections: Box<[SourceSection]>,
     draws: Box<[CoveredDraw]>,
     pub(super) stock: Box<[Entity]>,
     pub(super) covered: Box<[Entity]>,
@@ -509,23 +528,24 @@ pub(super) struct SourceRoster {
 }
 
 impl SourceRoster {
-    pub(super) fn full_source_sections(
+    pub(super) fn source_sections(
         &self,
     ) -> impl Iterator<
         Item = (
             &Arc<mundus_world::hlod::node_packet::NodePacket>,
             &Arc<ForestSourcePartition>,
+            ForestSourceCoverage,
         ),
     > {
-        self.fully_covered.iter().map(|&i| {
-            let proof = &self.proof[i];
-            (proof.slab.packet_arc(), &proof.partition)
+        self.sections.iter().map(|section| {
+            let proof = &section.proof;
+            (proof.slab.packet_arc(), &proof.partition, section.coverage)
         })
     }
     pub(super) fn current(&self, stream: &Stream, request: HlodRequest) -> bool {
-        self.proof
+        self.sections
             .iter()
-            .all(|proof| proof.current(stream, request))
+            .all(|section| section.proof.current(stream, request))
     }
 
     /// Resolve the exact covered binds during initial overlap or stock return.
@@ -534,14 +554,30 @@ impl SourceRoster {
         stream: &Stream,
         request: HlodRequest,
     ) -> Option<Vec<ForestSourceDraw>> {
-        self.draws
-            .iter()
-            .map(|draw| draw.live(stream, request))
-            .collect()
+        self.source_inputs_where(stream, request, |_| true)
     }
 
     pub(super) fn canonical_stock(&self) -> Option<StaticMeshStockRoster> {
-        StaticMeshStockRoster::new(self.draws.iter().map(CoveredDraw::witness).collect())
+        self.canonical_stock_where(|_| true)
+    }
+
+    pub(super) fn canonical_stock_where(
+        &self,
+        material: impl Fn(AssetId<StandardMaterial>) -> bool,
+    ) -> Option<StaticMeshStockRoster> {
+        StaticMeshStockRoster::new(
+            self.draws.iter().filter(|draw| material(draw.material)).map(CoveredDraw::witness).collect(),
+        )
+    }
+
+    pub(super) fn source_inputs_where(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        material: impl Fn(AssetId<StandardMaterial>) -> bool,
+    ) -> Option<Vec<ForestSourceDraw>> {
+        self.draws.iter().filter(|draw| material(draw.material))
+            .map(|draw| draw.live(stream, request)).collect()
     }
 
     pub(super) fn delta(&self, outgoing: &Self) -> Option<SourceDelta> {

@@ -192,10 +192,25 @@ impl StaticMeshStockRoster {
         let cover = Cover::collect(basis, draws.iter().map(|d| (d.material, &d.rows)))?;
         Some(Self(Arc::new(CanonicalStock { draws, cover })))
     }
+    pub fn draw_count(&self) -> usize {
+        self.0.draws.len()
+    }
+    pub fn draws(&self) -> impl ExactSizeIterator<Item = MainEntity> + '_ {
+        self.0.draws.iter().map(|draw| draw.draw)
+    }
     pub(super) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
-    pub(super) fn binding(
+    /// Prove identical canonical rows and materials between whole stock draws
+    /// and a proposed replacement. Draw order and bucket boundaries may differ.
+    pub(crate) fn matches_rows<'a>(
+        &self,
+        draws: impl IntoIterator<Item = (AssetId<StandardMaterial>, &'a StaticMeshCanonicalRows)>,
+    ) -> bool {
+        Cover::collect(&self.0.cover.basis, draws)
+            .is_some_and(|cover| self.0.cover.same(&cover))
+    }
+    pub(crate) fn binding(
         &self,
         id: MainEntity,
         material: AssetId<StandardMaterial>,
@@ -210,7 +225,7 @@ impl StaticMeshStockRoster {
                 d.material == material && d.rows.row_count() == count
             })
     }
-    pub(super) fn permits(&self, source: &MainEntityHashSet) -> bool {
+    pub(crate) fn permits(&self, source: &MainEntityHashSet) -> bool {
         source.len() == self.0.draws.len() && self.0.draws.iter().all(|d| source.contains(&d.draw))
     }
     pub(super) fn certifies(&self, receipt: &StaticMeshSubmittedCover) -> bool {

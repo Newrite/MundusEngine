@@ -281,6 +281,25 @@ impl Models {
             .collect()
     }
 
+    /// Borrow the shared current allocations without creating color aliases.
+    pub(super) fn directional_ready(
+        &self,
+        node: HlodNode,
+        basis: &CanonicalSlabs,
+    ) -> Option<Box<[Arc<ModelAllocation>]>> {
+        let staged = self.nodes.get(&node)?;
+        if !staged.basis.same_basis(basis)
+            || staged.buffers.len() != staged.layout.draws.len()
+            || !staged.ready.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let models: Box<[_]> = staged.buffers.values()
+            .filter(|model| model.directional_material().is_some())
+            .cloned().collect();
+        (!models.is_empty()).then_some(models)
+    }
+
     /// Removing one eye's representatives leaves the buffer owner and other
     /// eyes intact.
     pub(super) fn release_eye(&mut self, eye: Entity, commands: &mut Commands) {

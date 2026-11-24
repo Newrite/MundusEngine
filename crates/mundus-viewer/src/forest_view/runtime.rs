@@ -2,6 +2,7 @@
 
 mod canonical;
 mod cpu_receipt;
+mod directional;
 mod driver;
 mod grazing;
 mod mirror;
@@ -23,18 +24,14 @@ use bevy::{
     },
     prelude::*,
 };
-use mundus_world::{
-    PlacementPages,
-    hlod::{HlodNode, node_packet::NodePacket},
-};
+use mundus_world::{PlacementPages, hlod::HlodNode};
 
 use crate::{
     forest_spatial::ForestTierScope,
     forest_tier_startup::CurrentForestTiers,
-    stream::{
-        Stream,
-        forest_source::{ForestSourceDraw, ForestSourcePartition},
-    },
+    geometry::MeshStream,
+    stream::{Stream, forest_source::ForestSourceDraw},
+    texture::TextureStream,
 };
 
 use super::{
@@ -103,6 +100,10 @@ impl ActiveForestCut {
         &self.cut
     }
 
+    fn cut_handle(&self) -> &Arc<PreparedCut> {
+        &self.cut
+    }
+
     pub(crate) fn packet(&self) -> &StaticMeshPrimaryPacket {
         &self.packet
     }
@@ -130,10 +131,11 @@ impl ForestRuntime {
     pub(super) fn prepare_sources<'a>(
         &mut self,
         incoming: impl IntoIterator<Item = &'a ForestFrontier<PreparedMember>>,
+        directional: impl IntoIterator<Item = HlodNode>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
     ) -> SourceProgress {
-        let mut requested = BTreeSet::new();
+        let mut preferred = BTreeSet::new();
         for frontier in incoming {
             if !same_tiers(frontier.scope(), tiers) {
                 continue;
@@ -141,14 +143,16 @@ impl ForestRuntime {
             let Some(shape) = SourceShape::current(frontier, tiers) else {
                 continue;
             };
-            requested.extend(shape.requests());
+            preferred.extend(shape.requests());
         }
+        let mut requested = preferred.clone();
+        requested.extend(directional);
         if !requested.is_empty() {
             for cut in self.active.values() {
                 self.source.share(&cut.cut.roster);
             }
         }
-        self.source.advance(&requested, tiers, stream)
+        self.source.advance(&requested, &preferred, tiers, stream)
     }
 
     pub(super) fn compose(
@@ -393,10 +397,30 @@ impl PreparedCut {
             && self.roster.current(stream, scope.request)
     }
 
-    pub(crate) fn full_source_sections(
+    fn source_sections(
         &self,
-    ) -> impl Iterator<Item = (&Arc<NodePacket>, &Arc<ForestSourcePartition>)> {
-        self.roster.full_source_sections()
+    ) -> impl Iterator<Item = crate::stream::forest_projection::scoped::ScopedForestSection<'_>>
+    {
+        self.roster.source_sections()
+    }
+
+    pub(crate) fn proxy_meshes_current(&self, geometry: &MeshStream) -> bool {
+        self.aliases
+            .iter()
+            .all(|model| model.mesh_current(geometry))
+    }
+
+    pub(crate) fn proxy_bindings_current(
+        &self,
+        geometry: &MeshStream,
+        textures: &TextureStream,
+        materials: &Assets<StandardMaterial>,
+    ) -> bool {
+        self.aliases.iter().all(|model| {
+            model
+                .confirmed_image(geometry, textures, materials)
+                .is_some()
+        })
     }
 
     /// Source-only selections return no replacement packet. The stable owner

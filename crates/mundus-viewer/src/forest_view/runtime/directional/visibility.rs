@@ -1,0 +1,242 @@
+//! Positive stock visibility replay after a physical directional group draw.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Instant,
+};
+
+use bevy::{
+    diagnostic::FrameCount,
+    light::{
+        check_dir_light_mesh_visibility,
+        directional_shadow_candidates::{
+            DirectionalShadowCandidateOf, DirectionalShadowCandidateScopes, DirectionalShadowScope,
+            DirectionalShadowScopeReader, DirectionalShadowView,
+        },
+    },
+    prelude::*,
+};
+use mundus_world::hlod::HlodNode;
+
+use crate::forest_discovery::dispatch::DispatchForestDiscovery;
+
+use super::{DirectionalForestViews, Driver, ForestTierStartup, Group, Stream};
+
+type Address = (HlodNode, AssetId<StandardMaterial>);
+
+#[derive(Resource, Default)]
+struct VisibilityOwner {
+    scopes: BTreeMap<Address, MemberScope>,
+    views: BTreeSet<DirectionalShadowView>,
+}
+
+struct MemberScope {
+    root: Entity,
+    group: Arc<Group>,
+    ids: Box<[Entity]>,
+    replays: BTreeMap<DirectionalShadowView, Replay>,
+}
+
+struct Replay {
+    cascades: Box<[usize]>,
+    scope: Option<DirectionalShadowScope>,
+}
+
+struct Desired {
+    group: Arc<Group>,
+    part: usize,
+    views: BTreeMap<DirectionalShadowView, BTreeSet<usize>>,
+}
+
+pub(in crate::forest_view::runtime) fn install(app: &mut App) {
+    app.init_resource::<DirectionalShadowCandidateScopes>()
+        .init_resource::<VisibilityOwner>()
+        .add_systems(
+            PostUpdate,
+            (bind, publish)
+                .chain()
+                .after(DispatchForestDiscovery)
+                .before(check_dir_light_mesh_visibility),
+        )
+        .add_systems(PostUpdate, observe.after(check_dir_light_mesh_visibility));
+}
+
+fn desired(world: &World) -> Option<BTreeMap<Address, Desired>> {
+    let driver = world.get_resource::<Driver>()?;
+    let frame = world.get_resource::<FrameCount>()?.0;
+    let policy = driver.directional_policy()?;
+    let scope = world
+        .get_resource::<ForestTierStartup>()?
+        .request_scope(world.get_resource::<Stream>()?)?;
+    let views = world.get_resource::<DirectionalForestViews>()?;
+    let mut result = BTreeMap::new();
+    for view in views.current(&scope) {
+        let mut remaining = policy.max_source_draws.get() as usize;
+        let cascade = usize::try_from(view.pass.cascade).ok()?;
+        let shadow_view = DirectionalShadowView {
+            camera: view.pass.eye,
+            light: view.pass.sun,
+        };
+        for ((pass, _), cut) in driver
+            .directional()
+            .cuts
+            .iter()
+            .chain(&driver.directional().incumbents)
+        {
+            if *pass != view.pass {
+                continue;
+            }
+            if cut.source_draws > remaining
+                || cut
+                    .receipt
+                    .frame()
+                    .is_none_or(|issued| frame.wrapping_sub(issued) > 1)
+            {
+                continue;
+            }
+            remaining -= cut.source_draws;
+            for group in &*cut.groups {
+                if !view.intersects(group.bounds) {
+                    continue;
+                }
+                for (index, part) in group.materials.iter().enumerate() {
+                    result
+                        .entry((group.node, part.material))
+                        .or_insert_with(|| Desired {
+                            group: group.clone(),
+                            part: index,
+                            views: BTreeMap::new(),
+                        })
+                        .views
+                        .entry(shadow_view)
+                        .or_default()
+                        .insert(cascade);
+                }
+            }
+        }
+    }
+    Some(result)
+}
+
+fn bind(world: &mut World) {
+    let wanted = desired(world).unwrap_or_default();
+    world.resource_scope(|world, mut owner: Mut<VisibilityOwner>| {
+        owner.scopes.retain(|key, scope| {
+            if wanted
+                .get(key)
+                .is_some_and(|next| Arc::ptr_eq(&next.group, &scope.group))
+            {
+                return true;
+            }
+            world.despawn(scope.root);
+            false
+        });
+        for (key, next) in wanted {
+            use std::collections::btree_map::Entry;
+            let scope = match owner.scopes.entry(key) {
+                Entry::Occupied(scope) => scope.into_mut(),
+                Entry::Vacant(slot) => {
+                    let mut ids: Box<[_]> = next.group.materials[next.part]
+                        .stock
+                        .draws()
+                        .map(|draw| draw.id())
+                        .collect();
+                    ids.sort_unstable();
+                    if ids.iter().any(|&id| {
+                        world.get_entity(id).is_err()
+                            || world.get::<DirectionalShadowCandidateOf>(id).is_some()
+                    }) {
+                        continue;
+                    }
+                    let root = world.spawn_empty().id();
+                    for &id in &ids {
+                        world
+                            .entity_mut(id)
+                            .insert(DirectionalShadowCandidateOf(root));
+                    }
+                    slot.insert(MemberScope {
+                        root,
+                        group: next.group,
+                        ids,
+                        replays: BTreeMap::new(),
+                    })
+                }
+            };
+            scope
+                .replays
+                .retain(|view, _| next.views.contains_key(view));
+            for (view, cascades) in next.views {
+                let cascades: Box<[_]> = cascades.into_iter().collect();
+                let replay = scope.replays.entry(view).or_insert_with(|| Replay {
+                    cascades: Box::new([]),
+                    scope: None,
+                });
+                if replay.cascades != cascades {
+                    *replay = Replay {
+                        cascades,
+                        scope: None,
+                    };
+                }
+            }
+        }
+    });
+}
+
+fn publish(
+    reader: DirectionalShadowScopeReader,
+    mut selections: ResMut<DirectionalShadowCandidateScopes>,
+    mut owner: ResMut<VisibilityOwner>,
+) {
+    let started = Instant::now();
+    let VisibilityOwner { scopes, views } = &mut *owner;
+    views.clear();
+    for scope in scopes.values_mut() {
+        for (&view, replay) in &mut scope.replays {
+            if replay.scope.is_none() {
+                // Only the first matching source generation gathers bounds.
+                // A later move is handled by the stock per-entity test.
+                replay.scope = reader.prepare_enclosed_replay(
+                    scope.root,
+                    view,
+                    replay.cascades.clone(),
+                    &scope.ids,
+                    scope.ids.len(),
+                );
+            }
+            let Some(prepared) = replay.scope.as_ref() else {
+                continue;
+            };
+            if reader.publish(&mut selections, view, prepared, None) {
+                views.insert(view);
+            } else {
+                replay.scope = None;
+            }
+        }
+    }
+    if !scopes.is_empty() {
+        debug!(
+            scopes = scopes.len(),
+            views = views.len(),
+            publish_us = started.elapsed().as_micros() as u64,
+            "directional forest visibility scopes"
+        );
+    }
+}
+
+fn observe(
+    frame: Res<FrameCount>,
+    selections: Res<DirectionalShadowCandidateScopes>,
+    owner: Res<VisibilityOwner>,
+) {
+    for &view in &owner.views {
+        if let Some(stats) = selections.stats(view) {
+            debug!(
+                frame = frame.0,
+                ?view,
+                ?stats,
+                "directional forest stock visibility work"
+            );
+        }
+    }
+}

@@ -1,4 +1,5 @@
 use super::*;
+use bevy_asset::UntypedAssetId;
 use bevy_math::{Affine3A, Mat4, UVec2, Vec4Swizzles};
 use bevy_render::RenderApp;
 use bevy_render::sync_world::{MainEntity, MainEntityHashMap};
@@ -10,7 +11,7 @@ pub(crate) struct PlanarChoice {
     pub target: AssetId<Mesh>,
     pub levels: (usize, usize),
     pub(super) material: AssetId<crate::StandardMaterial>,
-    poses: Weak<[Affine3A]>,
+    poses: Option<Weak<[Affine3A]>>,
 }
 
 /// A ready authored mesh alternative for the direct main-eye static draw.
@@ -30,10 +31,39 @@ impl MainViewMeshLod {
             target,
             levels: (0, 0),
             material,
-            poses,
+            poses: Some(poses),
         })
     }
+
+    pub fn for_singleton(
+        source: AssetId<Mesh>,
+        target: AssetId<Mesh>,
+        material: AssetId<crate::StandardMaterial>,
+    ) -> Self {
+        Self(PlanarChoice {
+            source,
+            target,
+            levels: (0, 0),
+            material,
+            poses: None,
+        })
+    }
+
+    pub(super) fn singleton_current(
+        &self,
+        source: AssetId<Mesh>,
+        material: Option<UntypedAssetId>,
+    ) -> bool {
+        self.0.poses.is_none()
+            && self.0.source == source
+            && material == Some(self.0.material.untyped())
+    }
 }
+
+/// Keep this rigid entity's ordinary main-eye draw separate for a mesh LOD
+/// override. Secondary views retain their own stock batching.
+#[derive(Component)]
+pub struct MainViewSingletonLod;
 
 /// Mark only the game's main color view, never a shadow or secondary eye.
 #[derive(Component, Clone, Copy, bevy_render::extract_component::ExtractComponent)]
@@ -137,7 +167,7 @@ impl PlanarMeshLods {
                     target,
                     levels: (from, to),
                     material,
-                    poses,
+                    poses: Some(poses),
                 },
             );
         }
@@ -208,7 +238,10 @@ impl PlanarChoice {
             && models.depth_source(entity).is_some_and(|model| {
                 model.mesh == source
                     && model.material == self.material
-                    && models.matches_cooked_poses(entity, &self.poses)
+                    && self
+                        .poses
+                        .as_ref()
+                        .is_some_and(|poses| models.matches_cooked_poses(entity, poses))
             })
     }
 
@@ -278,6 +311,23 @@ fn indexed_count(geometry: &ShadowDrawGeometry<'_>) -> Option<u32> {
         && u64::from(vertex_end).checked_mul(stride)? <= geometry.vertex.buffer.size()
         && u64::from(index_end) * width <= index.buffer.size())
     .then_some(count)
+}
+
+#[cfg(test)]
+#[test]
+fn main_singleton_alternate_requires_the_exact_source_and_material() {
+    let assets = bevy_asset::Assets::<Mesh>::default();
+    let source = assets.reserve_handle().id();
+    let target = assets.reserve_handle().id();
+    let material = AssetId::<crate::StandardMaterial>::default();
+    let singleton = MainViewMeshLod::for_singleton(source, target, material);
+    assert!(singleton.singleton_current(source, Some(material.untyped())));
+    assert!(!singleton.singleton_current(source, None));
+    assert!(!singleton.singleton_current(target, Some(material.untyped())));
+    assert!(!singleton.singleton_current(source, Some(source.untyped())));
+    let poses: Arc<[Affine3A]> = Arc::from([Affine3A::IDENTITY]);
+    let batch = MainViewMeshLod::new(source, target, material, Arc::downgrade(&poses));
+    assert!(!batch.singleton_current(source, Some(material.untyped())));
 }
 
 #[cfg(test)]

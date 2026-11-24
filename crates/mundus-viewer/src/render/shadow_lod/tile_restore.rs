@@ -123,6 +123,7 @@ pub(crate) fn install(
     c2: Option<CookedShadowC2Restore>,
     original: &Vfs,
     index: &WorldIndex,
+    resume_on_return: bool,
 ) -> Status<(Outcome, Option<Outcome>)> {
     if index.representation != WorldRepresentation::Cooked {
         return Err("shadow atlas restore requires a cooked immutable world".into());
@@ -133,7 +134,7 @@ pub(crate) fn install(
         let (c3_upload, c2_upload) = c2
             .partition(&config, upload)
             .ok_or("invalid budget partition for simultaneous C2 and C3 restores")?;
-        let mut restore = Restore::new(c2.source, c2_upload, input, index)?;
+        let mut restore = Restore::new(c2.source, c2_upload, input, index, resume_on_return)?;
         if c2.linked_mirror {
             let receiver = upload
                 .raster
@@ -146,7 +147,7 @@ pub(crate) fn install(
         (upload, None)
     };
     let working_set = config.c2_resident_layers.is_some() || c2_restore.is_some();
-    let primary = Restore::new(config, primary_upload, input, index)?;
+    let primary = Restore::new(config, primary_upload, input, index, resume_on_return)?;
     let primary_outcome = primary.outcome.clone();
     let render = app.sub_app_mut(RenderApp);
     if primary.shadow_tail_retention_bytes().is_some() {
@@ -219,6 +220,21 @@ impl SunPin {
     }
 }
 
+/// A normal game keeps one fixed-sun atlas and its existing grants across temporary room loss.
+#[derive(Default)]
+struct SessionRoom {
+    origin: Option<Arc<PlacementPages>>,
+    observed: Option<Owner>,
+}
+
+impl SessionRoom {
+    fn admits(&self, pages: &Arc<PlacementPages>) -> bool {
+        self.origin
+            .as_ref()
+            .is_none_or(|origin| Arc::ptr_eq(origin, pages) || origin.shares_packed_source(pages))
+    }
+}
+
 #[derive(Resource)]
 pub(super) struct Restore {
     config: CookedShadowRestore,
@@ -228,6 +244,7 @@ pub(super) struct Restore {
     world: String,
     space: String,
     owner: Option<Owner>,
+    session: Option<SessionRoom>,
     c2_views: [Option<C2View>; 2],
     c2_mirror_table_bytes: Option<usize>,
     pin: Option<SunPin>,
@@ -288,6 +305,7 @@ pub(super) struct RestoredProof<'a> {
     pub(super) sun: Entity,
     pub(super) texture: TextureId,
     pub(super) caster: &'a RestoredCasterSource,
+    pub(super) placements: &'a Arc<PlacementPages>,
 }
 
 #[allow(dead_code, reason = "the early consumer integrates separately")]
@@ -314,17 +332,24 @@ impl Restore {
     }
 
     fn proof<'a>(
-        &self,
+        &'a self,
         caster: &'a RestoredCasterSource,
         texture: TextureId,
     ) -> Option<RestoredProof<'a>> {
         let owner = self.owner.as_ref()?;
-        Arc::ptr_eq(caster.source.placements(), &owner.placements).then_some(RestoredProof {
+        // Owner admission already authenticated a reopened reader against this exact origin.
+        let origin = self
+            .session
+            .as_ref()
+            .and_then(|room| room.origin.as_ref())
+            .unwrap_or(&owner.placements);
+        Arc::ptr_eq(caster.source.placements(), origin).then_some(RestoredProof {
             eye: owner.eye,
             room: owner.root,
             sun: owner.sun,
             texture,
             caster,
+            placements: &owner.placements,
         })
     }
 
@@ -534,6 +559,9 @@ fn restore(
         (entity.id() == owner.sun && light.shadow_maps_enabled).then_some(light)
     });
     let Some(light) = light else {
+        if state.session.is_some() {
+            return;
+        }
         if state.pin.is_some() {
             state.fail("restore no longer has a current extracted sun".to_owned());
         }
@@ -545,6 +573,11 @@ fn restore(
         }
         return;
     };
+    // A parked generation can serve the unchanged pin again. Queue admission
+    // independently checks the exact current rays and both biases every frame.
+    if state.session.is_some() && state.pin.is_some_and(|pin| pin != SunPin::current(light)) {
+        return;
+    }
     let capture = diagnostics.is_some();
     if let Err(error) = state.step(&mut ctx, &queue, owner.clone(), light, frame.0, capture) {
         state.fail(error.to_string());
@@ -553,6 +586,9 @@ fn restore(
     // share one in-flight body while retaining independent atlas textures.
     if let Some(c2) = c2.as_mut() {
         let c2 = &mut c2.0;
+        if c2.owner.as_ref() != Some(&owner) {
+            return;
+        }
         if let Phase::Ready { atlas_bytes, .. } = &state.phase
             && !matches!(c2.phase, Phase::Failed)
         {
@@ -590,6 +626,7 @@ impl Restore {
         upload: CookedShadowUpload,
         input: [u8; 32],
         index: &WorldIndex,
+        resume_on_return: bool,
     ) -> Status<Self> {
         let derived = Vfs::new(vec![Mount::packed(&config.pack)?]);
         if derived.packed_input_digest(PREFIX) != Vfs::new(Vec::new()).packed_input_digest(PREFIX) {
@@ -603,6 +640,7 @@ impl Restore {
             world: index.id.clone(),
             space: index.spawn.space.clone(),
             owner: None,
+            session: resume_on_return.then(SessionRoom::default),
             c2_views: [None, None],
             c2_mirror_table_bytes: None,
             pin: None,
@@ -612,6 +650,25 @@ impl Restore {
     }
 
     fn set_owner(&mut self, owner: Option<Owner>) {
+        if let Some(session) = &mut self.session {
+            if session.observed == owner {
+                return;
+            }
+            session.observed = owner.clone();
+            self.c2_views = [None, None];
+            let active = self.owner.is_some();
+            self.owner = owner.filter(|candidate| {
+                !matches!(self.phase, Phase::Failed) && session.admits(&candidate.placements)
+            });
+            if !matches!(self.phase, Phase::Failed)
+                && session.origin.is_some()
+                && active != self.owner.is_some()
+            {
+                info!(c2 = self.config.c2_resident_layers.is_some(), room = ?self.owner.as_ref().map(|owner| owner.root),
+                    "packed shadow restore room admission changed");
+            }
+            return;
+        }
         if self.owner != owner && !matches!(self.phase, Phase::Waiting | Phase::Failed) {
             self.fail("restore source ownership changed".to_owned());
         }
@@ -669,6 +726,9 @@ impl Restore {
                 let upload = self.upload;
                 let derived = self.derived.clone();
                 let layer_limit = ctx.render_device().limits().max_texture_array_layers;
+                if let Some(session) = &mut self.session {
+                    session.origin = Some(owner.placements.clone());
+                }
                 self.pin = Some(current);
                 Phase::Planning(IoTaskPool::get().spawn(async move {
                     Plan::read(
@@ -1307,6 +1367,100 @@ mod tests {
         CookedShadowC2Restore, CookedShadowRestore, CookedShadowRestoreMode, CookedShadowUpload,
         c2_write_capacity, staging_bytes,
     };
+
+    #[test]
+    fn normal_room_return_reopens_only_the_current_pinned_source_and_preserves_terminal_failure() {
+        use super::{Owner, Phase, Restore};
+        use bevy::prelude::World;
+        use mundus_vfs::{Mount, Vfs};
+        use mundus_world::{CookOptions, PlacementPages, WORLD_INDEX_KEY, WorldIndex};
+        use std::{fs, path::Path, sync::Arc};
+
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("stage");
+        let source = Vfs::new(vec![
+            Mount::loose(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab"))
+                .unwrap(),
+        ]);
+        CookOptions {
+            placement_pages: true,
+        }
+        .cook_to(
+            |key| source.read(key),
+            |key, bytes| {
+                let path = stage.join(key);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, bytes)
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let packed = temp.path().join("packed");
+        mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&stage).unwrap()]), &packed).unwrap();
+        let vfs = Vfs::new(vec![Mount::packed(&packed).unwrap()]);
+        let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let pages = |vfs: &Vfs| {
+            Arc::new(PlacementPages::read(vfs, world.clone(), &world.spawn.space).unwrap())
+        };
+        let mut ecs = World::new();
+        let owner = Owner {
+            eye: ecs.spawn_empty().id(),
+            root: ecs.spawn_empty().id(),
+            sun: ecs.spawn_empty().id(),
+            placements: pages(&vfs),
+        };
+
+        let config = serde_json::from_value(serde_json::json!({
+            "pack": "sidecar", "catalog_bytes": 1024, "read_bytes": 8192, "staging_bytes": 1024
+        }))
+        .unwrap();
+        let upload = serde_json::from_value(serde_json::json!({
+            "texel_meters":4.0,"tile_links":64,"packet_bytes":1024,"gpu_bytes":32768,
+            "upload_write_bytes":256,"upload_write_bound_us":10,"upload_in_flight_bytes":1024,"upload_budget_us":10
+        })).unwrap();
+        let mut restore = Restore {
+            config,
+            upload,
+            derived: Vfs::new(Vec::new()),
+            input: [0; 32],
+            world: world.id.clone(),
+            space: world.spawn.space.clone(),
+            owner: None,
+            session: Some(Default::default()),
+            c2_views: [None, None],
+            c2_mirror_table_bytes: None,
+            pin: None,
+            phase: Phase::Waiting,
+            outcome: Default::default(),
+        };
+        restore.set_owner(Some(owner.clone()));
+        restore.session.as_mut().unwrap().origin = Some(owner.placements.clone());
+        restore.set_owner(None);
+        assert!(restore.owner.is_none());
+        let reopened = Owner {
+            root: ecs.spawn_empty().id(),
+            placements: pages(&vfs),
+            ..owner.clone()
+        };
+        assert!(!Arc::ptr_eq(&reopened.placements, &owner.placements));
+        restore.set_owner(Some(reopened.clone()));
+        assert!(restore.owner.as_ref() == Some(&reopened));
+
+        let other_mount = Vfs::new(vec![Mount::packed(&packed).unwrap()]);
+        let alternate = Owner {
+            placements: pages(&other_mount),
+            ..reopened.clone()
+        };
+        restore.set_owner(Some(alternate.clone()));
+        restore.set_owner(Some(alternate));
+        assert!(restore.owner.is_none());
+        restore.set_owner(Some(owner.clone()));
+        assert!(restore.owner.as_ref() == Some(&owner));
+        restore.fail("permanently invalid body".into());
+        restore.set_owner(None);
+        restore.set_owner(Some(reopened));
+        assert!(restore.owner.is_none() && matches!(restore.phase, Phase::Failed));
+    }
 
     #[test]
     fn simultaneous_atlases_charge_resolves_for_each_admitted_view() {

@@ -1258,12 +1258,14 @@ pub fn queue_material_meshes(
         &ExtractedView,
         &RenderVisibleEntities,
         Has<ScreenSpaceTransmission>,
+        Has<crate::MainViewMeshLodCamera>,
+        Has<bevy_render::view::NoIndirectDrawing>,
     )>,
     specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
-    for (view, visible_entities, has_transmission) in &views {
+    for (view, visible_entities, has_transmission, main_lod, direct) in &views {
         let (
             Some(opaque_phase),
             Some(alpha_mask_phase),
@@ -1439,7 +1441,10 @@ pub fn queue_material_meshes(
                         (Entity::PLACEHOLDER, *visible_entity),
                         mesh_instance.current_uniform_index,
                         BinnedRenderPhaseType::mesh(
-                            mesh_instance.should_batch() && !packet_buffers.primary_source(view.retained_view_entity, *visible_entity),
+                            mesh_instance.should_batch()
+                                && !packet_buffers
+                                    .primary_source(view.retained_view_entity, *visible_entity)
+                                && !(main_lod && direct && mesh_instance.main_view_singleton_lod()),
                             &gpu_preprocessing_support,
                         ),
                     );
@@ -1475,7 +1480,10 @@ pub fn queue_material_meshes(
                         (Entity::PLACEHOLDER, *visible_entity),
                         mesh_instance.current_uniform_index,
                         BinnedRenderPhaseType::mesh(
-                            mesh_instance.should_batch() && !packet_buffers.primary_source(view.retained_view_entity, *visible_entity),
+                            mesh_instance.should_batch()
+                                && !packet_buffers
+                                    .primary_source(view.retained_view_entity, *visible_entity)
+                                && !(main_lod && direct && mesh_instance.main_view_singleton_lod()),
                             &gpu_preprocessing_support,
                         ),
                     );

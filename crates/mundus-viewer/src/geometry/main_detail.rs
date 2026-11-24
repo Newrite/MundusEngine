@@ -3,7 +3,7 @@ use super::shadow::Owner;
 use super::{FrameBudget, Instant, Loaded, MeshStream, RetainedDetail, SpatialLods, Stage, Tier};
 use crate::config::MainForestDistanceLod;
 use bevy::{math::DVec3, prelude::*};
-use mundus_world::LodCategories;
+use mundus_world::{BaseAlpha, BaseGeometry, LodCategories, Placement};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io,
@@ -67,6 +67,7 @@ impl MainVisualLods {
 
 struct ForestDistancePolicy {
     slots: HashSet<usize>,
+    singleton_bases: HashSet<String>,
     bands: ForestDistanceBands,
 }
 
@@ -141,8 +142,23 @@ impl MeshStream {
                     ));
                 }
             }
+            let slots: HashSet<_> = category.mesh_slots().iter().copied().collect();
+            let singleton_bases = self
+                .index
+                .base_objects
+                .iter()
+                .filter_map(|base| {
+                    let BaseGeometry::Mesh { mesh } = &base.geometry else {
+                        return None;
+                    };
+                    (slots.contains(self.slots.get(mesh)?)
+                        && matches!(base.alpha, BaseAlpha::Opaque {} | BaseAlpha::Mask { .. }))
+                    .then(|| base.id.clone())
+                })
+                .collect();
             self.main_detail.forest = Some(ForestDistancePolicy {
-                slots: category.mesh_slots().iter().copied().collect(),
+                slots,
+                singleton_bases,
                 bands: ForestDistanceBands {
                     lod1_squared: f64::from(policy.lod1_distance_m).powi(2),
                     lod2_squared: f64::from(policy.lod2_distance_m).powi(2),
@@ -155,6 +171,15 @@ impl MeshStream {
     pub(crate) fn forest_distance_bands(&self, slot: usize) -> Option<ForestDistanceBands> {
         let forest = self.main_detail.forest.as_ref()?;
         forest.slots.contains(&slot).then_some(forest.bands)
+    }
+
+    pub(crate) fn allows_forest_singleton(&self, placement: &Placement) -> bool {
+        placement.marker.is_none()
+            && self
+                .main_detail
+                .forest
+                .as_ref()
+                .is_some_and(|forest| forest.singleton_bases.contains(&placement.base))
     }
 
     pub(crate) fn main_visual_lods(&self, spatial: &SpatialLods) -> Option<MainVisualLods> {
@@ -279,7 +304,9 @@ impl MeshStream {
     }
 
     pub(crate) fn main_detail_lod(&self, slot: usize) -> Option<MainDetailLod> {
-        if !self.main_detail.enabled || !self.demand.get(&slot)?.spatial {
+        if !self.main_detail.enabled
+            || !(self.demand.get(&slot)?.spatial || self.forest_distance_bands(slot).is_some())
+        {
             return None;
         }
         let active = self.active(slot)?;
@@ -350,10 +377,9 @@ impl MeshStream {
             .wanted
             .get(&tier.slot)
             .is_some_and(|&(wanted, _)| wanted == tier)
-            && self
-                .demand
-                .get(&tier.slot)
-                .is_some_and(|d| d.spatial && d.main.is_some())
+            && self.demand.get(&tier.slot).is_some_and(|d| {
+                d.main.is_some() && (d.spatial || self.forest_distance_bands(tier.slot).is_some())
+            })
             && self
                 .active(tier.slot)
                 .is_some_and(|active| active.allocation.tier.level < tier.level)
@@ -540,7 +566,7 @@ mod tests {
             lod1_distance_m: 100.0,
             lod2_distance_m: 250.0,
         };
-        let stream = stream.with_main_forest_distance_lod(Some(&policy)).unwrap();
+        let mut stream = stream.with_main_forest_distance_lod(Some(&policy)).unwrap();
         let bands = stream.forest_distance_bands(0).unwrap();
         assert!(stream.forest_distance_bands(1).is_none());
         for (nearest, expected) in [
@@ -559,6 +585,16 @@ mod tests {
             ),
             1
         );
+        // A slot represented only by eligible direct draws can request the
+        // same optional middle mesh without enabling shared spatial LOD.
+        stream.demand.get_mut(&0).unwrap().spatial = false;
+        let middle = stream.main_detail_lod(0).unwrap();
+        assert_eq!(middle.tier.level, 1);
+        assert!(middle.ready.is_none());
+        let bytes = stream.range_size(middle.tier).1;
+        stream.request_main_detail(middle.tier, 1);
+        assert!(stream.wants_main_detail(middle.tier, bytes));
+        assert!(!stream.demand[&0].spatial);
     }
 
     #[test]

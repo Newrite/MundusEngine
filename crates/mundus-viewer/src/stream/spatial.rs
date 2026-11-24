@@ -39,23 +39,51 @@ struct Node {
 
 impl PlacementIndex {
     pub(crate) fn new(subjects: Vec<PlacementSubject>) -> Self {
-        Self::with_picking(subjects, false)
+        Self::with_picking(subjects, false, None)
     }
 
     pub(super) fn authoring(subjects: Vec<PlacementSubject>) -> Self {
-        Self::with_picking(subjects, true)
+        Self::with_picking(subjects, true, None)
     }
 
-    fn with_picking(subjects: Vec<PlacementSubject>, pickable: bool) -> Self {
-        let mut ordinals: Vec<_> = (0..subjects.len())
-            .filter(|&i| subjects[i].texture.is_some() || subjects[i].mesh.is_some())
-            .collect();
+    /// Build a filtered copy using the original group's and node counts as
+    /// storage bounds. Removing subjects cannot add groups or increase the
+    /// node count of a median-split tree with the same leaf size.
+    pub(super) fn project(&self, kept: &[usize]) -> Self {
+        let mut subjects = Vec::with_capacity(kept.len());
+        subjects.extend(kept.iter().map(|&ordinal| *self.subject(ordinal)));
+        Self::with_picking(subjects, false, Some(self))
+    }
+
+    /// Subject payload, positions, an ordering scratch vector, and the fixed
+    /// source bounds on projected tree/group storage.
+    pub(super) fn projection_peak_bytes(&self) -> Option<usize> {
+        self.len()
+            .checked_mul(size_of::<PlacementSubject>() + 2 * size_of::<usize>())?
+            .checked_add(self.nodes.len().checked_mul(size_of::<Node>())?)?
+            .checked_add(self.groups.len().checked_mul(size_of::<PlacementGroup>())?)
+    }
+
+    fn with_picking(
+        subjects: Vec<PlacementSubject>,
+        pickable: bool,
+        source: Option<&Self>,
+    ) -> Self {
+        let indexed = (0..subjects.len())
+            .filter(|&i| subjects[i].texture.is_some() || subjects[i].mesh.is_some());
+        let mut ordinals = if source.is_some() {
+            let mut ordinals = Vec::with_capacity(subjects.len());
+            ordinals.extend(indexed);
+            ordinals
+        } else {
+            indexed.collect()
+        };
         let mut index = Self {
             subject_positions: Vec::new(),
             pick_ordinals: None,
             subjects,
-            nodes: Vec::new(),
-            groups: Vec::new(),
+            nodes: source.map_or_else(Vec::new, |index| Vec::with_capacity(index.nodes.len())),
+            groups: source.map_or_else(Vec::new, |index| Vec::with_capacity(index.groups.len())),
         };
         let slots = |s: &PlacementSubject| (s.texture, s.mesh);
         ordinals.sort_unstable_by_key(|&i| slots(&index.subjects[i]));

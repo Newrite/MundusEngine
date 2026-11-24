@@ -1,7 +1,7 @@
 //! Sparse native samples of the primary deferred alpha-mask pass.
 
 use super::Surface;
-use crate::route::TerrainFlightRoute;
+use crate::{route::TerrainFlightRoute, stream::forest_projection::receipts};
 use bevy::{
     core_pipeline::{
         core_3d::CORE_3D_DEPTH_FORMAT,
@@ -24,7 +24,7 @@ use std::{
     fs::File,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 const SAMPLES_ENV: &str = "MUNDUS_ALPHA_MASK_SAMPLES";
@@ -34,6 +34,13 @@ const READBACK_BYTES: u64 = 16;
 const COVERAGE_OFFSET: u64 = 8;
 // One 8×8 reduction workgroup covers 2×2 image pixels per lane.
 const TILE_WIDTH: u32 = 16;
+static FOOTPRINT_SAMPLES: OnceLock<BTreeSet<u64>> = OnceLock::new();
+
+pub(crate) fn forest_alpha_sample(app_frame: u32) -> bool {
+    FOOTPRINT_SAMPLES
+        .get()
+        .is_some_and(|samples| samples.contains(&u64::from(app_frame)))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,13 +117,28 @@ pub(crate) fn install(
     evidence: Option<&Path>,
     timing: bool,
 ) -> Result<Option<Output>, Box<dyn std::error::Error>> {
+    let footprint = receipts::alpha_calibration_enabled();
     let Some(spec) = std::env::var_os(SAMPLES_ENV) else {
+        if footprint {
+            return Err("alpha footprint calibration requires MUNDUS_ALPHA_MASK_SAMPLES".into());
+        }
         return Ok(None);
     };
+    if footprint && receipts::requested().is_none() {
+        return Err(
+            "alpha footprint calibration requires MUNDUS_FOREST_FOOTPRINT_CPU=width:x:z".into(),
+        );
+    }
     let spec = spec
         .to_str()
         .ok_or("alpha-mask sample specification must be UTF-8")?;
     let selection = Selection::parse(spec)?;
+    if footprint {
+        if selection.clock != Clock::AppFrame {
+            return Err("alpha footprint calibration selects app frames".into());
+        }
+        let _ = FOOTPRINT_SAMPLES.set(selection.requested.clone());
+    }
     if timing {
         return Err("alpha-mask proof requires a separate run from quiet GPU timing".into());
     }
@@ -282,6 +304,7 @@ fn begin<'w>(
         render_eye: Some(render_eye.to_bits()),
         world_from_view: Some(view.world_from_view.to_matrix().to_cols_array()),
         clip_from_view: Some(view.clip_from_view.to_cols_array()),
+        viewport: receipts::alpha_calibration_enabled().then(|| view.viewport.to_array()),
         coverage_status: "unobserved",
         ..default()
     };
@@ -443,11 +466,17 @@ fn encode_coverage(
     let depth = textures
         .depth_only_view()
         .ok_or("copied_depth_view_missing")?;
-    let cohort = deferred_mask_coverage_cohort(world, render_eye, view.retained_view_entity)
-        .ok_or("phase_cohort_unobserved")?;
+    let cohort = deferred_mask_coverage_cohort(
+        world,
+        render_eye,
+        view.retained_view_entity,
+        receipts::alpha_calibration_enabled(),
+    )
+    .ok_or("phase_cohort_unobserved")?;
+    let verified_opaque = cohort.verified_opaque_items == cohort.opaque_items;
     sample.viewport_pixels = Some(pixels);
-    sample.cohort = Some(Cohort::from(&cohort));
-    if cohort.verified_opaque_items != cohort.opaque_items {
+    sample.cohort = Some(Cohort::from(cohort));
+    if !verified_opaque {
         return Err("unverified_opaque_writers");
     }
 
@@ -499,6 +528,8 @@ struct Sample {
     render_eye: Option<u64>,
     world_from_view: Option<[f32; 16]>,
     clip_from_view: Option<[f32; 16]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    viewport: Option<[u32; 4]>,
     fragment_status: &'static str,
     coverage_status: &'static str,
     cohort: Option<Cohort>,
@@ -516,10 +547,12 @@ struct Cohort {
     marked_mask_items: u64,
     packet_mask_prepared_items: u64,
     whole_mask_phase: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mask_main_entities: Option<Vec<u64>>,
 }
 
-impl From<&DeferredMaskCoverageCohort> for Cohort {
-    fn from(cohort: &DeferredMaskCoverageCohort) -> Self {
+impl From<DeferredMaskCoverageCohort> for Cohort {
+    fn from(cohort: DeferredMaskCoverageCohort) -> Self {
         Self {
             opaque_prepared_items: cohort.opaque_items,
             verified_opaque_items: cohort.verified_opaque_items,
@@ -528,6 +561,7 @@ impl From<&DeferredMaskCoverageCohort> for Cohort {
             packet_mask_prepared_items: cohort.packet_mask_items,
             whole_mask_phase: cohort.verified_opaque_items == cohort.opaque_items
                 && cohort.marked_mask_items == cohort.mask_items,
+            mask_main_entities: cohort.mask_main_entities,
         }
     }
 }

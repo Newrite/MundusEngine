@@ -5,8 +5,12 @@ mod masked_shadow;
 mod planar_lods;
 mod stock_planar_lods;
 pub use planar_lods::PlanarMeshLods;
-pub use planar_lods::{MainViewMeshLod, MainViewMeshLodCamera, install_main_view_mesh_lods};
-pub use stock_planar_lods::{StockPlanarLods, install_stock_planar_lods};
+pub use planar_lods::{
+    MainViewMeshLod, MainViewMeshLodCamera, MainViewSingletonLod, install_main_view_mesh_lods,
+};
+pub use stock_planar_lods::{
+    PrepareStockPlanarLods, StockPlanarLods, install_stock_planar_lods,
+};
 pub use masked_shadow::PreparedMaskedShadowDraw;
 pub(crate) use masked_shadow::supported_raster as supported_shadow_raster;
 pub use paired_cards::{PairedShadowCards, PairedShadowView};
@@ -955,6 +959,7 @@ bitflags::bitflags! {
         /// CPU culling has been disabled because the `NoCpuCulling` component
         /// is present on the mesh instance.
         const NO_CPU_CULLING          = 1 << 5;
+        const MAIN_VIEW_SINGLETON_LOD = 1 << 6;
     }
 }
 
@@ -1028,6 +1033,11 @@ impl_atomic_pod!(
 );
 
 impl RenderMeshInstanceSharedFlatBlob {
+    pub(crate) fn main_view_singleton_lod(&self) -> bool {
+        self.flags()
+            .contains(RenderMeshInstanceFlags::MAIN_VIEW_SINGLETON_LOD)
+    }
+
     pub fn mesh_asset_id(&self) -> AssetId<Mesh> {
         self.mesh_asset_id_flat().into()
     }
@@ -1958,6 +1968,7 @@ pub fn extract_meshes_for_cpu_building(
             Has<TransmittedShadowReceiver>,
             Has<NotShadowCaster>,
             Has<NoAutomaticBatching>,
+            Has<MainViewSingletonLod>,
             Option<&VisibilityRange>,
             Option<&RenderLayers>,
         )>,
@@ -1978,6 +1989,7 @@ pub fn extract_meshes_for_cpu_building(
             transmitted_receiver,
             not_shadow_caster,
             no_automatic_batching,
+            main_view_singleton_lod,
             visibility_range,
             render_layers,
         )| {
@@ -2005,13 +2017,17 @@ pub fn extract_meshes_for_cpu_building(
                 .and_then(|mesh_material| render_material_bindings.get(&mesh_material).copied())
                 .unwrap_or_default();
 
-            let shared = RenderMeshInstanceSharedFlat::for_cpu_building(
+            let mut shared = RenderMeshInstanceSharedFlat::for_cpu_building(
                 previous_transform,
                 mesh,
                 tag,
                 material_bindings_index,
                 not_shadow_caster,
                 no_automatic_batching,
+            );
+            shared.flags.set(
+                RenderMeshInstanceFlags::MAIN_VIEW_SINGLETON_LOD,
+                main_view_singleton_lod,
             );
 
             let world_from_local = transform.affine();
@@ -2068,6 +2084,7 @@ type GpuMeshExtractionQuery = (
         Has<NotShadowCaster>,
         Has<NoAutomaticBatching>,
         Has<NoCpuCulling>,
+        Has<MainViewSingletonLod>,
     ),
     Option<Read<VisibilityRange>>,
     Option<Read<RenderLayers>>,
@@ -2103,6 +2120,7 @@ pub fn extract_meshes_for_gpu_building(
                     Changed<NotShadowCaster>,
                     Changed<NoAutomaticBatching>,
                     Changed<NoCpuCulling>,
+                    Changed<MainViewSingletonLod>,
                 )>,
                 Changed<VisibilityRange>,
                 Changed<SkinnedMesh>,
@@ -2121,6 +2139,7 @@ pub fn extract_meshes_for_gpu_building(
         mut removed_not_shadow_caster_query,
         mut removed_no_automatic_batching_query,
         mut removed_no_cpu_culling_query,
+        mut removed_main_view_singleton_lod_query,
         mut removed_visibility_range_query,
         mut removed_skinned_mesh_query,
         mut removed_render_layers_query,
@@ -2135,6 +2154,7 @@ pub fn extract_meshes_for_gpu_building(
         Extract<RemovedComponents<NotShadowCaster>>,
         Extract<RemovedComponents<NoAutomaticBatching>>,
         Extract<RemovedComponents<NoCpuCulling>>,
+        Extract<RemovedComponents<MainViewSingletonLod>>,
         Extract<RemovedComponents<VisibilityRange>>,
         Extract<RemovedComponents<SkinnedMesh>>,
         Extract<RemovedComponents<RenderLayers>>,
@@ -2175,6 +2195,7 @@ pub fn extract_meshes_for_gpu_building(
             .chain(removed_transmitted_receiver_query.read())
             .chain(removed_not_shadow_caster_query.read())
             .chain(removed_no_automatic_batching_query.read())
+            .chain(removed_main_view_singleton_lod_query.read())
             .chain(removed_no_cpu_culling_query.read())
             .chain(removed_visibility_range_query.read())
             .chain(removed_skinned_mesh_query.read())
@@ -2285,6 +2306,7 @@ fn extract_mesh_for_gpu_building(
             not_shadow_caster,
             no_automatic_batching,
             no_cpu_culling,
+            main_view_singleton_lod,
         ),
         visibility_range,
         render_layers,
@@ -2317,13 +2339,17 @@ fn extract_mesh_for_gpu_building(
     );
 
     // Calculate shared mesh data.
-    let shared = RenderMeshInstanceSharedFlat::for_gpu_building(
+    let mut shared = RenderMeshInstanceSharedFlat::for_gpu_building(
         previous_transform,
         mesh,
         tag,
         not_shadow_caster,
         no_automatic_batching,
         no_cpu_culling,
+    );
+    shared.flags.set(
+        RenderMeshInstanceFlags::MAIN_VIEW_SINGLETON_LOD,
+        main_view_singleton_lod,
     );
 
     // Calculate the lightmap UV rect, if applicable.
@@ -4893,9 +4919,10 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
             item,
             None,
             preprocess,
+            false,
             params,
             pass,
-            |source, meshes, allocator, pipelines| {
+            |source, _, meshes, allocator, pipelines| {
                 Self::geometry_override(
                     item,
                     view,
@@ -4965,7 +4992,11 @@ type MeshGeometryParams = (
 );
 
 impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
-    type Param = (MeshGeometryParams, Option<SRes<StockPlanarLods>>);
+    type Param = (
+        MeshGeometryParams,
+        Option<SRes<StockPlanarLods>>,
+        SRes<RenderMaterialInstances>,
+    );
     type ViewQuery = (
         Entity,
         Has<PreprocessBindGroups>,
@@ -4978,32 +5009,42 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         item: &P,
         (view, preprocess, main_eye, direct): ROQueryItem<Self::ViewQuery>,
         item_query: Option<Option<&'w MainViewMeshLod>>,
-        (params, stock): SystemParamItem<'w, '_, Self::Param>,
+        (params, stock, materials): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let phase = stock.as_deref().and_then(|stock| stock.phase::<P>(view));
         let choice = phase.and_then(|phase| phase.choice(item.main_entity()));
-        let main_choice = item_query.flatten().filter(|lod| {
-            main_eye
-                && direct
-                && stock_planar_lods::static_color_phase::<P>().is_some()
-                && lod.0.current(item.main_entity(), lod.0.source, &params.7)
+        let main_choice = item_query.flatten().filter(|_| {
+            main_eye && direct && stock_planar_lods::static_color_phase::<P>().is_some()
+        });
+        let static_choice =
+            main_choice.filter(|lod| lod.0.current(item.main_entity(), lod.0.source, &params.7));
+        let singleton_choice = main_choice.filter(|lod| {
+            item.batch_range().len() == 1
+                && matches!(
+                    item.extra_index(),
+                    PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_)
+                )
+                && params
+                    .1
+                    .render_mesh_queue_data(item.main_entity())
+                    .is_some_and(|mesh| mesh.main_view_singleton_lod())
+                && lod.singleton_current(lod.0.source, materials.mesh_material(item.main_entity()))
         });
         Self::render_geometry(
             item,
             direct.then_some(view),
             preprocess,
+            singleton_choice.is_some(),
             params,
             pass,
-            |source, meshes, allocator, _| {
-                if let Some(lod) = main_choice.filter(|lod| lod.0.source == source) {
-                    return lod
-                        .0
-                        .compatible_target(meshes, allocator)
-                        .map(|(geometry, _)| geometry);
-                }
-                let choice = choice.filter(|choice| choice.source == source)?;
-                ShadowDrawGeometry::get(choice.target, meshes, allocator)
+            |source, static_range, meshes, allocator, _| {
+                let (main, planar) = if static_range {
+                    (static_choice, choice)
+                } else {
+                    (singleton_choice, None)
+                };
+                Self::color_geometry_override(source, main, planar, meshes, allocator)
             },
             |mesh, count, instances| {
                 if let Some(phase) = phase {
@@ -5015,11 +5056,29 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
 }
 
 impl DrawMesh {
+    fn color_geometry_override<'w>(
+        source: AssetId<Mesh>,
+        main: Option<&MainViewMeshLod>,
+        planar: Option<&stock_planar_lods::Selection>,
+        meshes: &'w RenderAssets<RenderMesh>,
+        allocator: &'w MeshAllocator,
+    ) -> Option<ShadowDrawGeometry<'w>> {
+        if let Some(main) = main.filter(|main| main.0.source == source) {
+            return main
+                .0
+                .compatible_target(meshes, allocator)
+                .map(|(geometry, _)| geometry);
+        }
+        let planar = planar.filter(|planar| planar.source == source)?;
+        ShadowDrawGeometry::get(planar.target, meshes, allocator)
+    }
+
     #[inline]
     fn render_geometry<'w, P: PhaseItem>(
         item: &P,
         range_eye: Option<Entity>,
         has_preprocess_bind_group: bool,
+        ordinary_lod: bool,
         (
             meshes,
             mesh_instances,
@@ -5033,6 +5092,7 @@ impl DrawMesh {
         pass: &mut TrackedRenderPass<'w>,
         replacement: impl FnOnce(
             AssetId<Mesh>,
+            bool,
             &'w RenderAssets<RenderMesh>,
             &'w MeshAllocator,
             &'w PipelineCache,
@@ -5066,15 +5126,18 @@ impl DrawMesh {
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
             static_instances::Draw::Ready(_, range) => Some(range),
         };
-        // Only a ready static instance range can substitute shadow geometry.
-        let alternate = static_range.as_ref().and_then(|_| {
+        // Shadow and reflected overrides still require a ready static range.
+        let alternate = if static_range.is_some() || ordinary_lod {
             replacement(
                 mesh_asset_id,
+                static_range.is_some(),
                 meshes,
                 mesh_allocator,
                 pipeline_cache.into_inner(),
             )
-        });
+        } else {
+            None
+        };
         let Some(geometry) =
             alternate.or_else(|| ShadowDrawGeometry::get(mesh_asset_id, meshes, mesh_allocator))
         else {

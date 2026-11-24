@@ -65,10 +65,19 @@ def bound_geometry(route, frame):
 def caster_roster(path, frame, handles):
     census_frame, direct_batches, members = read(path)
     require(census_frame == frame, "caster census and D32 flight rows differ")
+    require(members, "empty caster census")
+    counts = Counter(row["kind"] for row in members)
+    keys = Counter((row["kind"], row["key"]) for row in members if row["key"])
+    missing = Counter(row["kind"] for row in members if not row["key"])
+    duplicate = Counter()
+    for (kind, _), occurrences in keys.items():
+        if occurrences > 1:
+            duplicate[kind] += occurrences
+    if missing or duplicate:
+        return direct_batches, None, counts, {"unidentified_rows": missing, "duplicate_rows": duplicate}
     roster = {}
     for row in members:
         key = (row["kind"], row["key"])
-        require(key[1] and key not in roster, "missing or duplicate stable caster identity")
         source, effective = row["source"], row["effective"]
         if row["kind"] == "rigid":
             source = one(handles[source], "source authored tier")
@@ -77,8 +86,7 @@ def caster_roster(path, frame, handles):
             require(source == effective, "unresolved non-rigid caster replacement")
             source = effective = None  # Stable authored draw/pose key names this member.
         roster[key] = (source, effective, row["instances"], row["mask"])
-    require(roster, "empty caster census")
-    return direct_batches, roster
+    return direct_batches, roster, counts, {"unidentified_rows": {}, "duplicate_rows": {}}
 
 
 def native_views(route, frame):
@@ -150,10 +158,10 @@ def capture(root):
             and flight[frame - 1]["guard"] == "stationary", "D32 frame missed the stationary hold")
     pose = [flight[frame - 1]["actual_" + key] for key in ("x", "y", "z", "qx", "qy", "qz", "qw")]
     handles, bound = bound_geometry(route, int(mesh_frame))
-    direct_batches, roster = caster_roster(root / "settled.casters.json", frame, handles)
+    direct_batches, roster, caster_counts, identity = caster_roster(root / "settled.casters.json", frame, handles)
     views, epoch = native_views(route, frame)
     counts = {scope: {field: int(row[field]) for field in COUNTS} for scope, row in views.items()}
-    require(sum(key[0] == "rigid" for key in roster) == counts["main_c3"]["ready_static"],
+    require(caster_counts["rigid"] == counts["main_c3"]["ready_static"],
             "main C3 direct rigid census and view totals differ")
     require((root / "settled.png").stat().st_size > 0, "missing settled main-eye screenshot")
     depth = np.fromfile(root / "c3-depth.d32", dtype="<u4")
@@ -195,7 +203,7 @@ def capture(root):
         category=[launch["category_index_sha256"], launch["category_payload_sha256"]],
         flight_row=frame, mesh_frame=int(mesh_frame), app_frame=app_frame, shadow_view=shadow_view,
         pose=pose, clip=clip, sun_elevation_degrees=elevation, epoch=epoch,
-        counts=counts, refinement=receipt, bound_groups=sum(bound.values()),
+        counts=counts, refinement=receipt, bound_groups=sum(bound.values()), caster_identity=identity,
         main_camera=views["main_c3"]["camera"], mirror_camera=views["other_c3"]["camera"],
         physical_planar_color=mirror_draws, fixture_sha256=launch.get("receiver_fixture_sha256"),
         split_far_m=[float(views[scope]["far_bound"]) for scope in ("main_c2", "main_c3")],
@@ -248,16 +256,13 @@ def compare(data, mode, report):
         "cooked_restore", "cooked_c2_restore", "cooked_upload", "selected_opaque_c3", "forest_shadow_packet",
     )) for shadow in shadows), "capture used a cooked or packet shadow route")
     require(report["depth"]["A_A2"]["words_changed"] == 0, "A/A2 stock C3 D32 differs")
-    require(aa["counts"] == rr["counts"] and a["roster"] == repeat["roster"] and a["bound"] == repeat["bound"],
-            "A/A2 stock phase, caster or color source-binding control differs")
+    require(aa["counts"] == rr["counts"] and a["bound"] == repeat["bound"],
+            "A/A2 stock phase or color source-binding control differs")
     require(a["direct_batches"] == b["direct_batches"] == repeat["direct_batches"],
             "main C3 batchable stock submission changed")
     require(a["bound"] == b["bound"], "stock color source tier histogram changed")
     require(aa["physical_planar_color"] == bb["physical_planar_color"] == rr["physical_planar_color"],
             "physical planar color counts or authored tier substitutions changed")
-    require(a["roster"].keys() == b["roster"].keys(), "physical primary C3 caster membership changed")
-    changed = [key for key, old in a["roster"].items() if old != b["roster"][key]]
-    report["changed_casters"] = len(changed)
     report["changed_counts"] = {
         scope: {field: after[field] - before[field] for field in COUNTS if after[field] != before[field]}
         for scope in SCOPES
@@ -268,6 +273,7 @@ def compare(data, mode, report):
         require(not any(x["refinement"] for x in (aa, bb, rr)), "unexpected near-receiver receipt")
         require(all(aa["counts"][scope]["replaced_static"] > 0 for scope in SCOPES),
                 "ordinary control lacks physical coarser substitutions")
+        changed = changed_casters(a, b, repeat, report)
         differences = []
         if any(report["changed_counts"].values()):
             differences.append("physical directional counts")
@@ -301,21 +307,41 @@ def compare(data, mode, report):
             <= policy["max_groups"] and 0 <= charged <= policy["max_added_index_references"],
             "receiver receipt violates the authored caps or admission stages")
     require(admitted > 0 and charged > 0, "receiver proof prepared but admitted no positive bounded work")
-    require(len(changed) == admitted and 3 * (after["indexed_triangles"] - before["indexed_triangles"]) == charged,
-            "physical caster count or added index references disagree with the admission receipt")
+    require(3 * (after["indexed_triangles"] - before["indexed_triangles"]) == charged,
+            "main C3 index references disagree with the admission receipt")
+    report["receiver_span_m"] = [near, far]
+    # This marker permits independent negative optical diagnosis. The strict
+    # geometry verdict still requires every caster identity below.
+    report["matched_receiver_projection_inputs"] = True
+    changed = changed_casters(a, b, repeat, report)
+    require(len(changed) == admitted, "physical caster count disagrees with the admission receipt")
     for key in changed:
         source, old, members, mask = a["roster"][key]
         new_source, target, new_members, new_mask = b["roster"][key]
         require(key[0] == "rigid" and not mask and not new_mask and source == new_source and members == new_members
                 and source[0] == old[0] == target[0] and target[1] < old[1],
                 "changed caster is not an exact ready opaque authored refinement")
-    report["receiver_span_m"] = [near, far]
     report["missing_evidence"] = [
-        "Per-group world bounds and the matched receiver-footprint attestations are not in these receipts.",
-        "Full C3 D32 contains caster depth. A matched camera-depth/world-position export plus the settled RGB screenshots are needed to locate the near receiver surface ROI and establish its optical change.",
-        "Stock color source bindings and GPU prepass submission match. This capture has no per-draw physical color census.",
+        "Per-group world bounds and matched receiver-footprint attestations are unavailable.",
+        "Main color source bindings and GPU prepass submission match. Main color per-draw tier counts are unavailable.",
     ]
+    if not bb["fixture_sha256"]:
+        report["missing_evidence"].append("This route has no matched main-eye opaque depth and HDR receiver pair.")
     return "near_geometry_confirmed_receiver_optics_pending"
+
+
+def changed_casters(a, b, repeat, report):
+    incomplete = {
+        arm: sample["summary"]["caster_identity"]
+        for arm, sample in zip(ARMS, (a, b, repeat))
+        if sample["roster"] is None
+    }
+    require(not incomplete, f"unresolved C3 caster identity: {json.dumps(incomplete, sort_keys=True)}")
+    require(a["roster"] == repeat["roster"], "A/A2 stock caster control differs")
+    require(a["roster"].keys() == b["roster"].keys(), "physical primary C3 caster membership changed")
+    changed = [key for key, old in a["roster"].items() if old != b["roster"][key]]
+    report["changed_casters"] = len(changed)
+    return changed
 
 
 def main():

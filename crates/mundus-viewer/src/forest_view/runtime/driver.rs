@@ -22,8 +22,8 @@ use bevy::{
     diagnostic::FrameCount,
     ecs::system::SystemParam,
     pbr::{
-        PlanarBinding, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
-        PrepareStaticMeshInstances, RequestStaticMeshPrimary, StaticMeshCutScope,
+        ForestDirectionalCuts, PlanarBinding, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
+        PrepareStaticMeshInstances, PrepareStockPlanarLods, RequestStaticMeshPrimary, StaticMeshCutScope,
         StaticMeshInstanceBuffers, StaticMeshPacketPhases, StaticMeshPrimaryCut,
         StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
         StaticMeshRangeFrontier, StaticMeshSourceRecipes, StaticMeshSubmittedCover,
@@ -47,6 +47,8 @@ use mundus_world::hlod::{
 
 use crate::{
     Pilot, SceneIndex,
+    config::{DirectionalForestHlod, ExteriorView},
+    forest_discovery::dispatch::DirectionalForestViews,
     forest_spatial::ForestTierScope,
     forest_tier_startup::{CurrentForestTiers, ForestTierStartup},
     geometry::MeshStream,
@@ -66,6 +68,7 @@ use super::{
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope, ForestRuntime,
     PendingCut, PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
+    directional,
     grazing, mirror,
     models::{GeometryGate, ModelProbe, Models},
     promotion::{ExtractedPreview, Preview},
@@ -106,15 +109,27 @@ struct MainInputs<'w, 's> {
 }
 
 #[derive(Resource, Default)]
-struct Driver {
+pub(super) struct Driver {
     scope: Option<ForestTierScope>,
     eyes: [EyeRoots; 2],
     canonical: BTreeMap<HlodNode, CanonicalRoot>,
     models: Models,
+    directional_policy: Option<DirectionalForestHlod>,
+    directional: directional::Directional,
     retired: Mutex<Vec<Arc<ModelAllocation>>>,
     generation: u64,
     trace_frames: bool,
     stock_control: Option<super::cpu_receipt::StockControl>,
+}
+
+impl Driver {
+    pub(super) fn directional_policy(&self) -> Option<DirectionalForestHlod> {
+        self.directional_policy
+    }
+
+    pub(super) fn directional(&self) -> &directional::Directional {
+        &self.directional
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -144,6 +159,7 @@ struct CameraView<'w> {
     frustum: Frustum,
     raster: Option<grazing::CameraStamp>,
     stationary: bool,
+    stock_floor_required: bool,
     cut: Option<Mut<'w, StaticMeshPrimaryCut>>,
     selections: Option<Mut<'w, CpuVisibilityScopes>>,
 }
@@ -216,10 +232,14 @@ impl Attachment {
 }
 
 pub(super) fn install(app: &mut App, trace: bool) {
+    let directional_policy = app.world().get_resource::<ExteriorView>()
+        .and_then(|view| view.shadows)
+        .and_then(|shadows| shadows.forest_hlod);
     crate::geometry::install_authored_mesh_tracking(app);
     app.insert_resource(Driver {
         trace_frames: trace,
         stock_control: super::cpu_receipt::StockControl::requested(),
+        directional_policy,
         ..default()
     })
     .add_systems(
@@ -228,6 +248,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
             .after(CameraUpdateSystems)
             .after(VisibilitySystems::UpdateFrusta)
             .after(crate::geometry::track_authored_mesh_changes)
+            .after(crate::texture::track_authored_image_changes)
             .before(VisibilitySystems::VisibilityPropagate)
             .in_set(RequestStaticMeshPrimary),
     );
@@ -239,7 +260,9 @@ pub(super) fn install(app: &mut App, trace: bool) {
             (
                 (
                     probe_models,
-                    publish.after(bevy::pbr::deferred::prepare_deferred_lighting_pipelines),
+                    publish
+                        .after(bevy::pbr::deferred::prepare_deferred_lighting_pipelines)
+                        .after(PrepareStockPlanarLods),
                     prepare_previews,
                 )
                     .chain()
@@ -250,12 +273,21 @@ pub(super) fn install(app: &mut App, trace: bool) {
                     .before(RenderSystems::Cleanup),
             ),
         );
+    if directional_policy.is_some() {
+        app.sub_app_mut(RenderApp)
+            .init_resource::<ForestDirectionalCuts>()
+            .add_systems(ExtractSchedule, directional::extract);
+    }
+    if directional_policy.is_some_and(|policy| policy.visibility_replay) {
+        directional::visibility::install(app);
+    }
 }
 
 fn update(
     mut input: MainInputs,
     mut mirrors: mirror::Cameras,
     exterior: Option<Res<crate::config::ExteriorView>>,
+    shadow_views: Option<Res<DirectionalForestViews>>,
     mut owner: ResMut<ForestRuntime>,
     mut driver: ResMut<Driver>,
     mut commands: Commands,
@@ -289,6 +321,7 @@ fn update(
                     frustum: *frustum,
                     raster: grazing::CameraStamp::current(view, pose.to_matrix()),
                     stationary: false,
+                    stock_floor_required: false,
                     cut,
                     selections,
                 })
@@ -303,14 +336,13 @@ fn update(
         optics: Some(view.optics),
         position: view.position,
         frustum: view.frustum,
-        raster: view.raster.filter(|_| {
-            exterior
-                .as_ref()
-                .and_then(|exterior| exterior.water)
-                .and_then(|water| water.planar_mesh_lods)
-                .is_none_or(|policy| !policy.enabled)
-        }),
+        raster: view.raster,
         stationary: false,
+        stock_floor_required: exterior
+            .as_ref()
+            .and_then(|exterior| exterior.water)
+            .and_then(|water| water.planar_mesh_lods)
+            .is_some_and(|policy| policy.enabled),
         cut: view.cut,
         selections: view.selections,
     });
@@ -333,6 +365,7 @@ fn update(
         eye.raster = view.as_ref().and_then(|view| view.raster);
     }
     if driver.scope != scope {
+        driver.directional = directional::Directional::default();
         driver.canonical.clear();
         driver.models.retain(
             &BTreeSet::new(),
@@ -348,8 +381,12 @@ fn update(
     };
     let next_window = input.startup.current_window(&input.stream);
     let Some(bands) = input.startup.request_distance_bands(&input.stream) else {
+        driver.directional = directional::Directional::default();
         return;
     };
+    if next_window.is_none() {
+        driver.directional = directional::Directional::default();
+    }
     let space = &source.source.space().id;
     let layers = input.stream.layers(space);
     let frame = input.frame.0;
@@ -413,12 +450,35 @@ fn update(
                     driver.trace_frames,
                 );
             }
+            let shadow_demand = match (driver.directional_policy, shadow_views.as_deref()) {
+                (Some(policy), Some(shadow_views)) => {
+                    let roots = driver.eyes[0].roots.values()
+                        .filter_map(|root| Some((&root.footprint.as_ref()?.1, root.canonical.as_ref()?)))
+                        .filter(|(footprint, _)| visible.contains(&footprint.scope().root));
+                    driver.directional.select(
+                        shadow_views.current(source),
+                        roots,
+                        bands,
+                        frame,
+                        policy,
+                        &directional::Inputs {
+                            tiers: &tiers,
+                            source: &owner.source,
+                            models: &driver.models,
+                            stream: &input.stream,
+                            geometry: &input.geometry,
+                        },
+                    )
+                }
+                _ => directional::Demand::default(),
+            };
             // A current main request precedes a current mirror request. Both
             // take precedence over speculative requests in either view.
             let mut ordered = demand[0]
                 .iter()
                 .map(|&(intent, node)| (intent, 0, node))
                 .chain(demand[1].iter().map(|&(intent, node)| (intent, 1, node)))
+                .chain(shadow_demand.models.into_iter().map(|(intent, node)| (intent, 2, node)))
                 .collect::<Vec<_>>();
             ordered.sort_unstable();
             let mut seen = BTreeSet::new();
@@ -444,7 +504,7 @@ fn update(
                 .flat_map(|eye| eye.roots.values())
                 .filter_map(|root| root.incoming.as_deref());
             if let SourceProgress::Prepared(proof) =
-                owner.prepare_sources(requested, &tiers, &input.stream)
+                owner.prepare_sources(requested, shadow_demand.slabs, &tiers, &input.stream)
             {
                 completed = Some(proof);
             }
@@ -472,6 +532,7 @@ fn update(
     let keep = stages
         .iter()
         .copied()
+        .chain(driver.directional.retained_nodes())
         .chain(
             driver
                 .eyes
@@ -857,7 +918,11 @@ fn install_one(
             let Some(raster) = view.raster.filter(|_| view.stationary) else {
                 continue;
             };
-            Some(grazing::Proof::new(raster, view.frustum))
+            Some(grazing::Proof::new(
+                raster,
+                view.frustum,
+                view.stock_floor_required,
+            ))
         } else {
             None
         };
@@ -902,7 +967,10 @@ fn install_one(
             continue;
         }
         for &source in prepared.stock() {
-            commands.entity(source).insert(ManagedVisibilityCandidate);
+            // Adding a second eye must not republish this shared source marker.
+            commands
+                .entity(source)
+                .insert_if_new(ManagedVisibilityCandidate);
         }
         for alias in prepared.aliases() {
             let mut representative = commands.entity(alias);
@@ -1377,14 +1445,16 @@ fn publish(
                             epoch,
                         );
                     }
-                    if let Some(support) = grazing.motion_support(frame.authored_stock_revision)
-                        && !steady.using_stock_motion_support(eye, packet, frontier, &support)
-                    {
-                        if epoch.is_none() {
-                            grazing.invalidate_motion();
+                    if let Some(support) = grazing.motion_support(frame.authored_stock_revision) {
+                        if !steady.using_stock_motion_support(eye, packet, frontier, &support) {
+                            if epoch.is_none() {
+                                grazing.invalidate_motion();
+                            }
+                            // Wait for the early guard to see the same proof.
+                            continue;
                         }
-                        // Wait for the renderer's main-world guard to see the
-                        // exact same support before publishing an offer.
+                    } else if !grazing.allow_stationary_without_floor() {
+                        attachment.report_stock_gate(StockGate::GrazingStockRejected);
                         continue;
                     }
                 }
@@ -1428,7 +1498,7 @@ fn observe(
                     packet,
                     frame.application_frame,
                     target.eye,
-                    target.source.len(),
+                    &target.source,
                     prepared,
                     stock,
                     frame

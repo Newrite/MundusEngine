@@ -289,8 +289,12 @@ impl PlacementDemand {
     }
 
     pub(super) fn main_draw_pixels(&self, draw: &super::SpatialDraw) -> u32 {
+        self.main_bounds_pixels(draw.bounds, draw.widths, draw.diameter)
+    }
+
+    pub(super) fn main_bounds_pixels(&self, bounds: [Vec3; 2], widths: Vec3, diameter: f64) -> u32 {
         self.main_volume.as_ref().map_or(u32::MAX, |volume| {
-            volume.color_draw_pixels(draw.bounds, draw.widths, draw.diameter)
+            volume.color_draw_pixels(bounds, widths, diameter)
         })
     }
 
@@ -740,7 +744,6 @@ mod tests {
             main_pixels: 0,
             main_forest_lod: 0,
             members: Vec::new(),
-            poses: Arc::downgrade(&Arc::<[bevy::math::Affine3A]>::from([])),
             main_detail: None,
         };
         let pixels = demand.main_draw_pixels(&draw);

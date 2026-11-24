@@ -1,0 +1,534 @@
+//! Independently choose whole directional groups from the shared forest bank.
+
+pub(super) mod visibility;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Instant,
+};
+
+use bevy::{
+    camera::visibility::VisibilityRange,
+    diagnostic::FrameCount,
+    light::NotShadowCaster,
+    math::Affine3A,
+    mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh},
+    pbr::{
+        ForestDirectionalCuts, ForestDirectionalGroup, ForestDirectionalOffer,
+        ForestDirectionalReceipt, ForestDirectionalSelection, ForestShadowMember,
+        OpaqueShadowSource, StaticMeshInstances, StaticMeshStockRoster,
+    },
+    prelude::*,
+    render::{Extract, sync_world::RenderEntity},
+};
+use mundus_world::{
+    Bounds,
+    hlod::{HlodNode, selection::HlodDistanceBands},
+};
+
+use crate::{
+    config::DirectionalForestHlod,
+    forest_discovery::dispatch::{
+        DirectionalForestPass, DirectionalForestView, DirectionalForestViews,
+    },
+    forest_tier_startup::{CurrentForestTiers, ForestTierStartup},
+    geometry::MeshStream,
+    stream::Stream,
+    texture::TextureStream,
+};
+
+use super::{
+    super::{
+        frontier::{
+            ForestFrontierDecision, ForestFrontierFootprints, ForestFrontierReady,
+            ForestPreparation, ForestPreparationIntent,
+        },
+        upper::models::ModelAllocation,
+    },
+    ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope,
+    canonical::CanonicalSlabs,
+    driver::Driver,
+    models::Models,
+    same_tiers,
+    source::{SourceProofs, SourceRoster, SourceShape},
+};
+
+#[derive(Default)]
+pub(super) struct Directional {
+    cuts: BTreeMap<(DirectionalForestPass, HlodNode), Arc<Cut>>,
+    incumbents: BTreeMap<(DirectionalForestPass, HlodNode), Arc<Cut>>,
+    groups: BTreeMap<HlodNode, Arc<Group>>,
+    refused: BTreeMap<(DirectionalForestPass, HlodNode), u32>,
+}
+
+// Give a smaller ready branch time to submit before retrying an unprofitable
+// or only partially visible wide group. Ordinary stock remains current.
+const REFUSAL_RETRY_FRAMES: u32 = 8;
+
+struct Cut {
+    frontier: ForestFrontier<Member>,
+    groups: Box<[Arc<Group>]>,
+    receipt: Arc<ForestDirectionalReceipt>,
+    source_draws: usize,
+}
+
+enum Member {
+    Source,
+    Proxy(Arc<Group>),
+}
+
+struct Group {
+    node: HlodNode,
+    bounds: Bounds,
+    basis: Arc<CanonicalSlabs>,
+    source: SourceRoster,
+    materials: Box<[MaterialGroup]>,
+}
+
+struct MaterialGroup {
+    material: AssetId<StandardMaterial>,
+    models: Vec<Arc<ModelAllocation>>,
+    stock: StaticMeshStockRoster,
+}
+
+#[derive(Default)]
+pub(super) struct Demand {
+    pub(super) models: Vec<(ForestPreparationIntent, HlodNode)>,
+    pub(super) slabs: BTreeSet<HlodNode>,
+}
+
+pub(super) struct Inputs<'a> {
+    pub(super) tiers: &'a CurrentForestTiers<'a>,
+    pub(super) source: &'a SourceProofs,
+    pub(super) models: &'a Models,
+    pub(super) stream: &'a Stream,
+    pub(super) geometry: &'a MeshStream,
+}
+
+impl Directional {
+    pub(super) fn select<'a>(
+        &mut self,
+        views: impl IntoIterator<Item = DirectionalForestView>,
+        roots: impl Iterator<Item = (&'a ForestFrontierFootprints, &'a Arc<CanonicalSlabs>)> + Clone,
+        bands: HlodDistanceBands,
+        frame: u32,
+        policy: DirectionalForestHlod,
+        input: &Inputs<'_>,
+    ) -> Demand {
+        let mut demand = Demand::default();
+        let mut cuts = BTreeMap::new();
+        let mut incumbents = BTreeMap::new();
+        let mut asked = BTreeSet::new();
+        self.refused
+            .retain(|_, refused| frame.wrapping_sub(*refused) < REFUSAL_RETRY_FRAMES);
+        for view in views {
+            let started = Instant::now();
+            let mut visited = 0;
+            let mut offered = 0;
+            for (footprint, basis) in roots.clone() {
+                let scope = footprint.scope();
+                if !same_tiers(scope, input.tiers) {
+                    continue;
+                }
+                visited += 1;
+                let address = (view.pass, scope.root);
+                let last = self.cuts.remove(&address);
+                let recent = |value: u32| frame.wrapping_sub(value) <= 1;
+                if let Some(last) = &last
+                    && last.receipt.refusal_frame().is_some_and(recent)
+                {
+                    for group in &last.groups {
+                        self.refused.insert((view.pass, group.node), frame);
+                    }
+                }
+                let old = self.incumbents.remove(&address);
+                let applied = last
+                    .as_ref()
+                    .filter(|cut| cut.receipt.frame().is_some())
+                    .cloned()
+                    .or(old)
+                    .filter(|cut| {
+                        cut.groups.iter().all(|group| {
+                            view.intersects(group.bounds) && group.current(basis, input)
+                        })
+                    });
+                let mut remaining = policy.max_source_draws.get() as usize;
+                let selection = footprint.select_directional(
+                    view.pass.eye,
+                    view.position,
+                    bands,
+                    applied.as_ref().map(|cut| &cut.frontier),
+                    |ready| match &*ready.token {
+                        Member::Source => true,
+                        Member::Proxy(group) => {
+                            view.intersects(group.bounds) && group.current(basis, input)
+                        }
+                    },
+                    |scope, member| {
+                        let token = match member.kind {
+                            ForestFrontierKind::Source => Member::Source,
+                            ForestFrontierKind::Proxy => {
+                                if self.refused.contains_key(&(view.pass, member.node)) {
+                                    return None;
+                                }
+                                asked.insert(member.node);
+                                let group = self.group(
+                                    scope,
+                                    member.node,
+                                    footprint.bounds(member.node)?,
+                                    basis,
+                                    input,
+                                )?;
+                                // Leave oversized branches in current stock
+                                // while the solver considers smaller groups.
+                                remaining = remaining.checked_sub(group.source.covered.len())?;
+                                Member::Proxy(group)
+                            }
+                        };
+                        Some(ForestFrontierReady {
+                            scope,
+                            member,
+                            token: Arc::new(token),
+                        })
+                    },
+                    |bounds| view.intersects(bounds),
+                );
+                let Ok(selection) = selection else { continue };
+                for item in selection.demand {
+                    if item.preparation != ForestPreparation::Proxy
+                        || item.bounds.is_none_or(|bounds| !view.intersects(bounds))
+                    {
+                        continue;
+                    }
+                    demand.models.push((item.intent, item.node));
+                    if item.intent == ForestPreparationIntent::Current
+                        && let Some(shape) =
+                            SourceShape::proxies(scope.root, [item.node], input.tiers)
+                    {
+                        demand.slabs.extend(shape.requests());
+                    }
+                }
+                let cut = match selection.decision {
+                    ForestFrontierDecision::Retain => applied.clone(),
+                    ForestFrontierDecision::Apply(frontier) => {
+                        if last.as_ref().is_some_and(|old| old.same_groups(&frontier)) {
+                            last
+                        } else {
+                            Cut::new(frontier).map(Arc::new)
+                        }
+                    }
+                    ForestFrontierDecision::Unavailable => None,
+                };
+                if let Some(cut) = cut {
+                    offered += cut
+                        .groups
+                        .iter()
+                        .map(|group| group.materials.len())
+                        .sum::<usize>();
+                    asked.extend(cut.groups.iter().map(|group| group.node));
+                    if let Some(prior) = applied.filter(|prior| !Arc::ptr_eq(prior, &cut)) {
+                        asked.extend(prior.groups.iter().map(|group| group.node));
+                        incumbents.insert(address, prior);
+                    }
+                    cuts.insert(address, cut);
+                }
+            }
+            debug!(?view.pass, roots_visited = visited, groups_offered = offered,
+                selection_us = started.elapsed().as_micros() as u64,
+                "directional forest selection");
+        }
+        self.cuts = cuts;
+        self.incumbents = incumbents;
+        self.groups.retain(|node, _| asked.contains(node));
+        demand.models.sort_unstable();
+        demand.models.dedup();
+        demand
+    }
+
+    fn group(
+        &mut self,
+        scope: ForestFrontierScope,
+        node: HlodNode,
+        bounds: Bounds,
+        basis: &Arc<CanonicalSlabs>,
+        input: &Inputs<'_>,
+    ) -> Option<Arc<Group>> {
+        if let Some(group) = self.groups.get(&node)
+            && group.current(basis, input)
+        {
+            return Some(group.clone());
+        }
+        self.groups.remove(&node);
+        let models = input.models.directional_ready(node, basis)?;
+        let shape = SourceShape::proxies(scope.root, [node], input.tiers)?;
+        let source = input
+            .source
+            .roster(&shape, basis, input.stream, scope.tier.request)?;
+        let mut by_material = BTreeMap::<_, Vec<_>>::new();
+        for model in models {
+            by_material
+                .entry(model.directional_material()?)
+                .or_default()
+                .push(model);
+        }
+        let materials: Box<[_]> = by_material
+            .into_iter()
+            .filter_map(|(material, models)| {
+                let stock = source.canonical_stock_where(|id| id == material)?;
+                Some(MaterialGroup {
+                    material,
+                    models,
+                    stock,
+                })
+            })
+            .collect();
+        if materials.is_empty()
+            || materials
+                .iter()
+                .map(|part| part.stock.draw_count())
+                .sum::<usize>()
+                != source.covered.len()
+        {
+            return None;
+        }
+        let group = Arc::new(Group {
+            node,
+            bounds,
+            basis: basis.clone(),
+            source,
+            materials,
+        });
+        if !group.current(basis, input) {
+            return None;
+        }
+        self.groups.insert(node, group.clone());
+        Some(group)
+    }
+
+    pub(super) fn retained_nodes(&self) -> impl Iterator<Item = HlodNode> + '_ {
+        self.cuts
+            .values()
+            .chain(self.incumbents.values())
+            .flat_map(|cut| cut.groups.iter().map(|group| group.node))
+    }
+}
+
+impl Cut {
+    fn new(frontier: ForestFrontier<Member>) -> Option<Self> {
+        let groups: Box<[_]> = Self::groups(&frontier).cloned().collect();
+        let source_draws = groups.iter().map(|group| group.source.covered.len()).sum();
+        (!groups.is_empty()).then(|| Self {
+            frontier,
+            groups,
+            source_draws,
+            receipt: Arc::default(),
+        })
+    }
+
+    fn groups(frontier: &ForestFrontier<Member>) -> impl Iterator<Item = &Arc<Group>> {
+        frontier.entries().iter().filter_map(|entry| {
+            let ForestFrontierEntry::Drawable(draw) = entry else {
+                return None;
+            };
+            let Member::Proxy(group) = &*draw.token else {
+                return None;
+            };
+            Some(group)
+        })
+    }
+
+    fn same_groups(&self, next: &ForestFrontier<Member>) -> bool {
+        self.frontier.same_members(next)
+            && Self::groups(next)
+                .zip(&self.groups)
+                .all(|(group, old)| Arc::ptr_eq(group, old))
+    }
+}
+
+impl Group {
+    fn current(&self, basis: &CanonicalSlabs, input: &Inputs<'_>) -> bool {
+        self.basis.same_basis(basis)
+            && self.source.current(input.stream, input.tiers.request)
+            && self
+                .materials
+                .iter()
+                .flat_map(|material| &material.models)
+                .all(|model| model.mesh_current(input.geometry))
+    }
+}
+
+type Stock<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static RenderEntity,
+        &'static StaticMeshInstances,
+        &'static GlobalTransform,
+        &'static InheritedVisibility,
+        &'static Mesh3d,
+        &'static MeshMaterial3d<StandardMaterial>,
+    ),
+    (
+        Without<NotShadowCaster>,
+        Without<VisibilityRange>,
+        Without<SkinnedMesh>,
+        Without<MeshMorphWeights>,
+    ),
+>;
+
+struct Bindings<'a> {
+    geometry: &'a MeshStream,
+    textures: &'a TextureStream,
+    materials: &'a Assets<StandardMaterial>,
+}
+
+pub(super) fn extract(
+    driver: Extract<Res<Driver>>,
+    startup: Extract<Res<ForestTierStartup>>,
+    stream: Extract<Res<Stream>>,
+    views: Extract<Res<DirectionalForestViews>>,
+    frame: Extract<Res<FrameCount>>,
+    geometry: Extract<Res<MeshStream>>,
+    textures: Extract<Res<TextureStream>>,
+    materials: Extract<Res<Assets<StandardMaterial>>>,
+    stock: Extract<Stock>,
+    storage: Extract<Query<(&StaticMeshInstances, &GlobalTransform), With<NotShadowCaster>>>,
+    mut cuts: ResMut<ForestDirectionalCuts>,
+) {
+    let Some(policy) = driver.directional_policy() else {
+        return;
+    };
+    let limit = policy.max_source_draws.get() as usize;
+    let bindings = Bindings {
+        geometry: &geometry,
+        textures: &textures,
+        materials: &materials,
+    };
+    let mut offers = Vec::new();
+    if let Some(scope) = startup.request_scope(&stream) {
+        let mut groups = BTreeMap::new();
+        for view in views.current(&scope) {
+            let mut remaining = limit;
+            let mut capture_selection = |cut: &Cut| {
+                if cut.source_draws > remaining
+                    || cut
+                        .groups
+                        .iter()
+                        .any(|group| !view.intersects(group.bounds))
+                {
+                    return None;
+                }
+                remaining -= cut.source_draws;
+                let parts = cut
+                    .groups
+                    .iter()
+                    .flat_map(|group| group.materials.iter().map(move |part| (group, part)));
+                let payloads = parts
+                    .map(|(group, part)| {
+                        groups
+                            .entry((group.node, part.material))
+                            .or_insert_with(|| {
+                                capture(
+                                    group,
+                                    part,
+                                    &stream,
+                                    scope.request,
+                                    &stock,
+                                    &storage,
+                                    &bindings,
+                                )
+                            })
+                            .clone()
+                    })
+                    .collect::<Option<Box<[_]>>>();
+                let Some(payloads) = payloads else {
+                    cut.receipt.refuse(frame.0);
+                    return None;
+                };
+                Some(ForestDirectionalSelection {
+                    groups: payloads,
+                    receipt: cut.receipt.clone(),
+                })
+            };
+            for (address @ (pass, _), cut) in &driver.directional().cuts {
+                if *pass != view.pass {
+                    continue;
+                }
+                let mut standby = driver
+                    .directional()
+                    .incumbents
+                    .get(address)
+                    .and_then(|prior| capture_selection(prior));
+                let primary = capture_selection(cut).or_else(|| standby.take());
+                let Some(primary) = primary else { continue };
+                offers.push(ForestDirectionalOffer {
+                    eye: pass.eye.into(),
+                    sun: pass.sun.into(),
+                    cascade: pass.cascade,
+                    clip_from_world: view.clip_from_world,
+                    primary,
+                    standby,
+                });
+            }
+            debug!(?view.pass, bounded_source_checks = limit - remaining, "directional forest extraction");
+        }
+    }
+    cuts.replace(limit, offers);
+}
+
+fn capture(
+    group: &Group,
+    part: &MaterialGroup,
+    stream: &Stream,
+    request: mundus_world::hlod::HlodRequest,
+    stock: &Stock<'_, '_>,
+    storage: &Query<(&StaticMeshInstances, &GlobalTransform), With<NotShadowCaster>>,
+    bindings: &Bindings<'_>,
+) -> Option<Arc<ForestDirectionalGroup>> {
+    let sources = group
+        .source
+        .source_inputs_where(stream, request, |material| part.material == material)?
+        .into_iter()
+        .map(|draw| {
+            let (render, rows, pose, visible, mesh, material) = stock.get(draw.entity).ok()?;
+            let poses = draw.poses?;
+            if !visible.get()
+                || pose.affine() != Affine3A::IDENTITY
+                || !poses.ptr_eq(&rows.pose_lifetime())
+                || bindings.geometry.shadow_mesh_bytes_tainted(draw.mesh_slot?)
+                || mesh.id() != draw.mesh?
+                || material.id() != draw.material
+            {
+                return None;
+            }
+            Some(ForestShadowMember {
+                main: draw.entity.into(),
+                render: render.id(),
+                source: OpaqueShadowSource {
+                    mesh: mesh.id(),
+                    material: draw.material,
+                    members: draw.instances,
+                },
+                poses: Some(poses),
+            })
+        })
+        .collect::<Option<Box<[_]>>>()?;
+    let models = part
+        .models
+        .iter()
+        .map(|model| {
+            let (rows, pose) = storage.get(model.storage()).ok()?;
+            let image =
+                model.confirmed_image(bindings.geometry, bindings.textures, bindings.materials)?;
+            (pose.affine() == Affine3A::IDENTITY)
+                .then(|| model.directional_model(rows, image))
+                .flatten()
+        })
+        .collect::<Option<Box<[_]>>>()?;
+    Some(Arc::new(ForestDirectionalGroup::new(
+        sources,
+        &part.stock,
+        models,
+    )?))
+}

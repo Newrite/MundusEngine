@@ -200,11 +200,11 @@ fn prepare(
         .proof_source()
         .ok_or("common C3 writer source is unavailable")?;
     let wanted = c2.c2_proof_source().ok_or("C2 packed atlas is pending")?;
-    let placements = certified.caster.source.placements();
+    let placements = certified.placements;
     if wanted.eye != certified.eye
         || wanted.sun != certified.sun
         || wanted.room != certified.room
-        || !Arc::ptr_eq(placements, wanted.caster.source.placements())
+        || !Arc::ptr_eq(placements, wanted.placements)
         || certified.caster.mesh_slots != wanted.caster.mesh_slots
         || certified.caster.alpha_slots != wanted.caster.alpha_slots
     {
