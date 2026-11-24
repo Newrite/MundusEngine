@@ -83,11 +83,10 @@ mod tests {
     use crate::{ShadowBatchSetKey, ShadowBinKey};
     use bevy_render::{
         batching::gpu_preprocessing::GpuPreprocessingMode,
-        render_phase::{BinnedRenderPhaseType, PhaseItem, PhaseItemExtraIndex, ViewBinnedRenderPhases},
+        render_phase::{BinnedRenderPhaseType, ViewBinnedRenderPhases},
         render_resource::CachedRenderPipelineId,
         view::RetainedViewEntity,
     };
-    use core::convert::Infallible;
 
     #[test]
     fn culled_local_phase_issues_only_the_group_direct_and_can_restore_its_stock_bin() {
@@ -112,18 +111,13 @@ mod tests {
             Default::default(), BinnedRenderPhaseType::MultidrawableMesh);
         let mut direct = stock.clone();
         direct.draw_function = commands.direct(stock.draw_function).unwrap();
-        phase.add(direct, bin.clone(), (group, group.into()),
+        phase.add(direct.clone(), bin.clone(), (group, group.into()),
             Default::default(), BinnedRenderPhaseType::NonMesh);
         for _ in 0..2 {
-            let mut direct_draws = 0;
-            phase.visit_prepared::<Infallible>(&world, |item, kind| {
-                assert_eq!(item.main_entity(), group.into());
-                assert!(matches!(item.extra_index(), PhaseItemExtraIndex::None));
-                assert!(!commands.renders_late(kind, item.draw_function()));
-                direct_draws += 1;
-                Ok(true)
-            }).unwrap();
-            assert_eq!(direct_draws, 1);
+            let members = &phase.non_mesh_items[&(direct.clone(), bin.clone())].entities;
+            assert_eq!(members.len(), 1);
+            assert_eq!(members.get(&group.into()), Some(&group));
+            assert!(!commands.renders_late(PreparedBinnedItemKind::NonMesh, direct.draw_function));
             assert!(phase.has_queued_mesh(conventional.into(), &stock, &bin));
             phase.prepare_for_new_frame();
         }
