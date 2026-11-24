@@ -9,7 +9,7 @@ use super::{
     tile_payload::{CasterAlpha, CasterGeometry},
     tile_pipeline::{compact_pipeline, depth_pipeline},
     tile_receiver::ReceiverTable,
-    tile_selected::SelectedOpaqueWriter,
+    tile_selected::SelectedOpaqueCohort,
     tile_timing::{TileCosts, TileTiming},
     tile_upload::CasterArena,
 };
@@ -30,7 +30,7 @@ use std::{
 use wgpu::util::DeviceExt;
 
 pub(super) struct PackedTileProducer {
-    selected: Option<(Arc<SelectedOpaqueWriter>, Arc<()>)>,
+    selected: Option<(Arc<SelectedOpaqueCohort>, Arc<()>)>,
     atlas: StaticTileAtlas,
     depth: wgpu::RenderPipeline,
     compact: wgpu::ComputePipeline,
@@ -114,7 +114,7 @@ impl PackedTileProducer {
         match (&arena.selected, arena.source.selection()) {
             (None, None) => (),
             (Some(writer), Some(page))
-                if Arc::ptr_eq(writer.page(), page)
+                if Arc::ptr_eq(&writer.pages, page)
                     && writer.assets_current()
                     && export_layers.is_none() =>
             {
@@ -284,7 +284,7 @@ impl PackedTileProducer {
     pub(super) fn selected_receiver(
         &mut self,
         arena: &CasterArena,
-        writer: &Arc<SelectedOpaqueWriter>,
+        writer: &Arc<SelectedOpaqueCohort>,
         footprint: &ReceiverFootprint<'_>,
         submission: u64,
         table_bytes: usize,

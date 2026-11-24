@@ -1337,7 +1337,7 @@ pub fn queue_prepass_material_meshes(
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     render_material_instances: Res<RenderMaterialInstances>,
     mesh_allocator: Res<MeshAllocator>,
-    gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
+    (gpu_preprocessing_support, packet_buffers): (Res<GpuPreprocessingSupport>, Res<crate::StaticMeshInstanceBuffers>),
     mut opaque_prepass_render_phases: ResMut<ViewBinnedRenderPhases<Opaque3dPrepass>>,
     mut alpha_mask_prepass_render_phases: ResMut<ViewBinnedRenderPhases<AlphaMask3dPrepass>>,
     mut opaque_deferred_render_phases: ResMut<ViewBinnedRenderPhases<Opaque3dDeferred>>,
@@ -1392,7 +1392,7 @@ pub fn queue_prepass_material_meshes(
         for &main_entity in dirty_specializations.iter_to_dequeue(
             extracted_view.retained_view_entity,
             render_visible_mesh_entities,
-        ) {
+        ).chain(packet_buffers.primary_rebin(extracted_view.retained_view_entity)) {
             if let Some(ref mut opaque_phase) = opaque_phase {
                 opaque_phase.remove(main_entity);
             }
@@ -1413,7 +1413,13 @@ pub fn queue_prepass_material_meshes(
             render_visible_mesh_entities,
             &view_pending_prepass_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
-        ) {
+        )
+        .filter(|(render, id)| {
+            !packet_buffers.primary_rebin_contains(extracted_view.retained_view_entity, id)
+                && (!packet_buffers.primary_source(extracted_view.retained_view_entity, **id)
+                    || render_visible_mesh_entities.entity_pair_is_visible(**render, **id))
+        })
+        .chain(packet_buffers.primary_requeue(extracted_view.retained_view_entity, render_visible_mesh_entities)) {
             let Some(&(_, pipeline_id, draw_function)) =
                 view_specialized_material_pipeline_cache.get(visible_entity)
             else {
@@ -1470,7 +1476,7 @@ pub fn queue_prepass_material_meshes(
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
                             BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch(),
+                                mesh_instance.should_batch() && !packet_buffers.primary_source(extracted_view.retained_view_entity, *visible_entity),
                                 &gpu_preprocessing_support,
                             ),
                         );
@@ -1497,7 +1503,7 @@ pub fn queue_prepass_material_meshes(
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
                             BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch(),
+                                mesh_instance.should_batch() && !packet_buffers.primary_source(extracted_view.retained_view_entity, *visible_entity),
                                 &gpu_preprocessing_support,
                             ),
                         );
@@ -1518,7 +1524,7 @@ pub fn queue_prepass_material_meshes(
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
                             BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch(),
+                                mesh_instance.should_batch() && !packet_buffers.primary_source(extracted_view.retained_view_entity, *visible_entity),
                                 &gpu_preprocessing_support,
                             ),
                         );
@@ -1536,7 +1542,7 @@ pub fn queue_prepass_material_meshes(
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
                             BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch(),
+                                mesh_instance.should_batch() && !packet_buffers.primary_source(extracted_view.retained_view_entity, *visible_entity),
                                 &gpu_preprocessing_support,
                             ),
                         );

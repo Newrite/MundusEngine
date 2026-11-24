@@ -92,9 +92,44 @@ impl SelectedPage {
     }
 }
 
+/// Every selected writer uses the same physical mesh variant. Page rows share
+/// the immutable member lists independently verified against the pack on I/O.
+pub(super) struct SelectedPages {
+    pub mesh: usize,
+    pub level: usize,
+    pub index_count: u32,
+    pub bounds: WorldBounds,
+    groups: BTreeMap<PlacementPageId, Vec<Arc<SelectedPage>>>,
+}
+
+impl SelectedPages {
+    pub fn new(mut groups: impl Iterator<Item = Arc<SelectedPage>>) -> Option<Self> {
+        let first = groups.next()?;
+        let mut selected = Self {
+            mesh: first.mesh,
+            level: first.level,
+            index_count: first.index_count,
+            bounds: first.bounds,
+            groups: BTreeMap::new(),
+        };
+        for group in std::iter::once(first).chain(groups) {
+            if group.members.is_empty()
+                || group.mesh != selected.mesh
+                || group.level != selected.level
+                || group.index_count != selected.index_count
+            {
+                return None;
+            }
+            selected.bounds = selected.bounds.union(group.bounds);
+            selected.groups.entry(group.id).or_default().push(group);
+        }
+        Some(selected)
+    }
+}
+
 #[derive(Clone)]
 pub struct ShadowPageSource {
-    selected: Option<Arc<SelectedPage>>,
+    selected: Option<Arc<SelectedPages>>,
     vfs: Vfs,
     world: Arc<WorldIndex>,
     pages: Arc<PlacementPages>,
@@ -185,34 +220,36 @@ impl ShadowPageSource {
         })
     }
 
-    pub(super) fn select(&self, page: Arc<SelectedPage>) -> Result<Self, PayloadError> {
+    pub(super) fn select(&self, pages: Arc<SelectedPages>) -> Result<Self, PayloadError> {
         if self.selected.is_some()
-            || self.placement_count(page.id).is_none()
-            || page.members.is_empty()
+            || pages
+                .groups
+                .keys()
+                .any(|id| self.placement_count(*id).is_none())
         {
             return Err(PayloadError::InvalidDescriptor);
         }
         Ok(Self {
-            selected: Some(page),
+            selected: Some(pages),
             identity: Arc::new(()),
             ..self.clone()
         })
     }
 
-    pub(super) fn selection(&self) -> Option<&Arc<SelectedPage>> {
+    pub(super) fn selection(&self) -> Option<&Arc<SelectedPages>> {
         self.selected.as_ref()
     }
 
-    pub(super) fn descriptors(&self) -> &[PlacementPage] {
+    pub(super) fn descriptors(&self) -> Box<dyn ExactSizeIterator<Item = &PlacementPage> + '_> {
         let pages = self.pages.pages();
         match &self.selected {
-            None => pages,
-            Some(selected) => {
-                let slot = pages
-                    .binary_search_by_key(&selected.id, |page| page.id)
+            None => Box::new(pages.iter()),
+            Some(selected) => Box::new(selected.groups.keys().map(|id| {
+                let index = pages
+                    .binary_search_by_key(id, |page| page.id)
                     .expect("validated immutable page selection");
-                &pages[slot..=slot]
-            }
+                &pages[index]
+            })),
         }
     }
 
@@ -257,7 +294,15 @@ impl ShadowPageSource {
         for page in self.descriptors() {
             if let Some(selected) = &self.selected {
                 coverage
-                    .set_bounded_page(page.id, selected.bounds, false)
+                    .set_bounded_page(
+                        page.id,
+                        selected.groups[&page.id]
+                            .iter()
+                            .map(|g| g.bounds)
+                            .reduce(WorldBounds::union)
+                            .ok_or(PayloadError::InvalidDescriptor)?,
+                        false,
+                    )
                     .map_err(PayloadError::Catalog)?;
                 continue;
             }
@@ -312,10 +357,18 @@ impl ShadowPageSource {
         }
         let capacity =
             u64::try_from(descriptor.placement_count).map_err(|_| PayloadError::ResidentLimit)?;
-        let member_capacity = self
+        let selection = self
             .selected
             .as_ref()
-            .map_or(capacity, |s| s.members.len() as u64);
+            .map(|s| s.groups.get(&id).ok_or(PayloadError::InvalidDescriptor))
+            .transpose()?;
+        let member_capacity = match selection {
+            Some(groups) => groups
+                .iter()
+                .try_fold(0u64, |n, g| n.checked_add(g.members.len() as u64))
+                .ok_or(PayloadError::ResidentLimit)?,
+            None => capacity,
+        };
         let upper = member_capacity
             .checked_mul(size_of::<Pose>() as u64 + size_of::<CasterGroup>() as u64)
             .and_then(|bytes| bytes.checked_add(capacity.checked_mul(4)?))
@@ -327,10 +380,12 @@ impl ShadowPageSource {
         let mut items = Vec::with_capacity(member_capacity as usize);
         let mut slots = vec![u32::MAX; records.len()].into_boxed_slice();
         let mut unresolved = 0;
-        if let Some(selected) = &self.selected {
-            selected.collect(&records, &mut slots, &mut items, |base| {
-                self.caster_key(base)
-            })?;
+        if let Some(groups) = selection {
+            for group in groups {
+                group.collect(&records, &mut slots, &mut items, |base| {
+                    self.caster_key(base)
+                })?;
+            }
         } else {
             for (ordinal, record) in records.into_iter().enumerate() {
                 let key = self
@@ -631,6 +686,53 @@ impl ShadowPagePayloads {
 #[cfg(test)]
 mod selected_tests {
     use super::*;
+
+    #[test]
+    fn cohort_requires_one_variant_and_disjoint_member_ordinals_per_page() {
+        let make = |x, level, ordinal| {
+            Arc::new(SelectedPage {
+                id: PlacementPageId {
+                    cell: [x, 0],
+                    shard: 0,
+                },
+                mesh: 5,
+                level,
+                index_count: 12,
+                members: vec![(ordinal, Pose::IDENTITY)].into_boxed_slice(),
+                bounds: WorldBounds::new([x as f64; 3], [x as f64 + 1.; 3]).unwrap(),
+            })
+        };
+        let first = make(0, 1, 0);
+        assert!(SelectedPages::new([first.clone(), make(3, 2, 1)].into_iter()).is_none());
+        let cohort =
+            SelectedPages::new([first.clone(), make(0, 1, 1), make(3, 1, 0)].into_iter()).unwrap();
+        assert_eq!(cohort.groups.len(), 2);
+        let mut slots = [u32::MAX; 2];
+        let rows = ["one", "two"].map(|id| Placement {
+            id: id.into(),
+            pose: Pose::IDENTITY,
+            base: "oak".into(),
+            marker: None,
+            origin: None,
+        });
+        let key = |_: &str| {
+            Some(CasterKey {
+                geometry: CasterGeometry::Mesh(5),
+                alpha: CasterAlpha::Opaque,
+            })
+        };
+        let mut items = Vec::new();
+        for group in &cohort.groups[&first.id] {
+            group.collect(&rows, &mut slots, &mut items, key).unwrap();
+        }
+        assert_eq!(items.iter().map(|i| i.2).collect::<Vec<_>>(), [0, 1]);
+        assert!(first.collect(&rows, &mut slots, &mut items, key).is_err());
+        assert!(
+            cohort.groups[&make(3, 1, 0).id][0]
+                .collect(&rows, &mut [u32::MAX; 2], &mut Vec::new(), key)
+                .is_ok()
+        );
+    }
 
     #[test]
     fn opaque_selection_preserves_instance_order_and_rejects_mismatched_members() {

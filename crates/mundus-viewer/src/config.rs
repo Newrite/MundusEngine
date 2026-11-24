@@ -585,16 +585,75 @@ impl StaticShadowLod {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedOpaqueC3 {
-    pub page: mundus_world::PlacementPageId,
+    pub page: Option<mundus_world::PlacementPageId>,
     pub mesh: String,
-    pub ordered_pose_hash: String,
+    pub ordered_pose_hash: Option<String>,
+    /// All certified static groups of the named opaque mesh on each listed page.
+    #[serde(default)]
+    pub pages: Vec<mundus_world::PlacementPageId>,
+    /// A page cohort waits for every group to use this effective packed tier.
+    pub effective_level: Option<usize>,
     /// Optional exact primary cascade layout for a stationary native qualification hold.
     pub clip_from_world_bits: Option<[u32; 16]>,
     pub offer: bool,
+    /// Keep the same GPU partition and physical publisher while measuring ordinary stock.
+    #[serde(default)]
+    pub skip_warmup: bool,
     /// Withdraw after this many admitted frames for a same-run stock restoration.
     pub revoke_after: Option<NonZeroU32>,
     /// Dedicated cap taken out of the configured cooked GPU grant.
     pub gpu_bytes: NonZeroU32,
+}
+
+impl SelectedOpaqueC3 {
+    fn valid_selection(&self) -> bool {
+        if self.skip_warmup && self.offer {
+            return false;
+        }
+        match (&self.page, &self.ordered_pose_hash, self.effective_level) {
+            (Some(_), Some(hash), None) => {
+                self.pages.is_empty() && blake3::Hash::from_hex(hash).is_ok()
+            }
+            (None, None, Some(_)) => {
+                !self.pages.is_empty()
+                    && self
+                        .pages
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == self.pages.len()
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod selected_c3_tests {
+    use super::SelectedOpaqueC3;
+    #[test]
+    fn complete_page_cohort_is_unique_tiered_and_can_hold_cold_stock() {
+        let mut target: SelectedOpaqueC3 = serde_json::from_value(serde_json::json!({
+            "mesh":"oak", "pages":[{"cell":[3,8],"shard":0},{"cell":[4,8],"shard":0}],
+            "effective_level":1,"offer":false,"skip_warmup":true,"gpu_bytes":256
+        }))
+        .unwrap();
+        assert!(target.valid_selection());
+        target.offer = true;
+        assert!(!target.valid_selection());
+        target.skip_warmup = false;
+        assert!(target.valid_selection());
+        target.pages.push(target.pages[0]);
+        assert!(!target.valid_selection());
+        target.pages.pop();
+        target.effective_level = None;
+        assert!(!target.valid_selection());
+        target.page = Some(target.pages[0]);
+        target.ordered_pose_hash = Some("00".repeat(32));
+        assert!(!target.valid_selection());
+        target.pages.clear();
+        assert!(target.valid_selection());
+    }
 }
 
 /// Opt-in warm-up of the immutable cooked rigid caster arena.
@@ -634,13 +693,16 @@ pub struct CookedShadowRestore {
     pub c2_read_window_ms: Option<NonZeroU32>,
 }
 
-/// A simultaneously owned primary C2 atlas with its own packed grid and cap.
+/// One simultaneously owned C2 atlas with its own packed grid and cap.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CookedShadowC2Restore {
     pub source: CookedShadowRestore,
     pub texel_meters: f64,
     pub atlas_bytes: NonZeroU32,
+    /// Allow the reciprocal planar camera to request and read the same C2 atlas.
+    #[serde(default)]
+    pub linked_mirror: bool,
 }
 
 impl CookedShadowC2Restore {
@@ -670,7 +732,7 @@ impl CookedShadowC2Restore {
             .checked_add(self.source.staging_bytes.get())?;
         let c3_bytes = u64::from(upload.gpu_bytes.get())
             .checked_sub(c2_bytes)?
-            .checked_sub(resolve_bytes)?;
+            .checked_sub((1 + u64::from(self.linked_mirror)) * resolve_bytes)?;
         let c3_required = u64::from(raster.atlas_bytes.get())
             .checked_add(c3.staging_bytes.get())?
             .checked_add(2 * resolve_bytes)?;
@@ -1142,7 +1204,7 @@ impl Overrides {
                 if !allowed
                     || !lod.primary_c3_lod_before_queue
                     || target.mesh.is_empty()
-                    || blake3::Hash::from_hex(&target.ordered_pose_hash).is_err()
+                    || !target.valid_selection()
                 {
                     return Err("selected_opaque_c3 requires a packed writer, early C3 LOD, early receiver and a bounded GPU partition".into());
                 }

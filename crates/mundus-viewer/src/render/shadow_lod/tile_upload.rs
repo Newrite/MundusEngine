@@ -3,7 +3,7 @@
 use super::{
     tile_arena::{AlphaMipDigests, AlphaUpload, CasterArenaUpload, MeshVariant, raster_variant},
     tile_payload::{ShadowPagePayloads, ShadowPageSource},
-    tile_selected::SelectedOpaqueWriter,
+    tile_selected::SelectedOpaqueCohort,
     tile_transfer::{UploadQueue, WriteBudget, alpha_copy},
 };
 use bevy::render::{
@@ -38,7 +38,7 @@ pub(super) struct ArenaAlpha {
 }
 
 pub struct CasterArena {
-    pub(super) selected: Option<std::sync::Arc<SelectedOpaqueWriter>>,
+    pub(super) selected: Option<std::sync::Arc<SelectedOpaqueCohort>>,
     pub source: ShadowPageSource,
     pub payloads: ShadowPagePayloads,
     pub pages: BTreeMap<PlacementPageId, Range<u32>>,

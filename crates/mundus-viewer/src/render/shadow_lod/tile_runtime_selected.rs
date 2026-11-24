@@ -8,7 +8,7 @@ use crate::{
         PrepareShadowLods,
         tile_arena::{CasterArenaUpload, build_selected_caster_upload},
         tile_payload::ShadowPageSource,
-        tile_selected::SelectedOpaqueWriter,
+        tile_selected::{SelectedOpaqueCohort, SelectedOpaqueWriter},
     },
     stream::{CookedShadowLease, CookedShadowPages},
 };
@@ -23,8 +23,12 @@ use std::sync::{
 };
 
 pub(in super::super) fn install_selected(render: &mut SubApp, target: SelectedOpaqueC3) {
+    let skip_warmup = target.skip_warmup;
+    render.insert_resource(Selected::new(target));
+    if skip_warmup {
+        return;
+    }
     render
-        .insert_resource(Selected::new(target))
         .add_systems(ExtractSchedule, extract.after(super::super::extract))
         .add_systems(
             Render,
@@ -35,14 +39,23 @@ pub(in super::super) fn install_selected(render: &mut SubApp, target: SelectedOp
         );
 }
 
-struct Address {
+struct DrawAddress {
+    ordinal: usize,
+    offsets: Arc<[usize]>,
+    poses: Weak<[Affine3A]>,
+}
+
+struct PageAddress {
     root: Entity,
     lease: Weak<CookedShadowLease>,
-    ordinal: Option<usize>,
-    poses: Option<Weak<[Affine3A]>>,
+    bytes: u64,
+    draws: Vec<DrawAddress>,
 }
 
 struct Target {
+    page: PlacementPageId,
+    draw: usize,
+    offsets: Arc<[usize]>,
     main: MainEntity,
     render: Entity,
     poses: Weak<[Affine3A]>,
@@ -52,12 +65,14 @@ struct Target {
 #[derive(Resource)]
 pub(super) struct Selected {
     config: SelectedOpaqueC3,
-    hash: blake3::Hash,
-    address: Option<Address>,
-    target: Option<Target>,
-    warm: Option<WarmOpaqueShadowDraw>,
-    writer: Option<Arc<SelectedOpaqueWriter>>,
-    covered: Arc<CoveredShadowCasters>,
+    hash: Option<blake3::Hash>,
+    pages: Vec<PlacementPageId>,
+    addresses: BTreeMap<PlacementPageId, PageAddress>,
+    targets: Vec<Target>,
+    warm: VecDeque<WarmOpaqueShadowDraw>,
+    preparing: Vec<SelectedOpaqueWriter>,
+    prepared_bytes: u64,
+    writer: Option<Arc<SelectedOpaqueCohort>>,
     job: Option<(Arc<AtomicBool>, Task<Result<CasterArenaUpload, ArenaError>>)>,
     rays: Option<[u32; 3]>,
     valid_submission: Option<u64>,
@@ -72,16 +87,25 @@ pub(super) struct Selected {
 
 impl Selected {
     fn new(config: SelectedOpaqueC3) -> Self {
-        let hash =
-            blake3::Hash::from_hex(&config.ordered_pose_hash).expect("validated writer digest");
+        let hash = config
+            .ordered_pose_hash
+            .as_ref()
+            .map(|h| blake3::Hash::from_hex(h).expect("validated writer digest"));
+        let pages = config
+            .page
+            .into_iter()
+            .chain(config.pages.iter().copied())
+            .collect();
         Self {
             config,
             hash,
-            address: None,
-            target: None,
-            warm: None,
+            pages,
+            addresses: BTreeMap::new(),
+            targets: Vec::new(),
+            warm: VecDeque::new(),
+            preparing: Vec::new(),
+            prepared_bytes: 0,
             writer: None,
-            covered: Arc::default(),
             job: None,
             rays: None,
             valid_submission: None,
@@ -116,11 +140,12 @@ impl Selected {
         if let Some((cancel, _)) = self.job.take() {
             cancel.store(true, Ordering::Release);
         }
-        self.warm = None;
+        self.warm.clear();
+        self.preparing.clear();
+        self.prepared_bytes = 0;
         self.writer = None;
-        self.covered = Arc::default();
         self.valid_submission = None;
-        self.target = None;
+        self.targets.clear();
         self.audited = None;
         self.previous = None;
         self.rays = None;
@@ -128,52 +153,113 @@ impl Selected {
         upload.retire(queue);
     }
 
-    fn select_address(&mut self, pages: &CookedShadowPages) -> Option<usize> {
-        let page = pages.ready_page(self.config.page)?;
+    /// Build the inverse packed member index once per current page lease.
+    fn refresh_address(
+        &mut self,
+        pages: &CookedShadowPages,
+        id: PlacementPageId,
+        limit: u64,
+    ) -> Option<bool> {
+        let page = pages.ready_page(id)?;
         let lease = page.lease();
-        if let Some(address) = &self.address
-            && address.root == page.root()
-            && address.lease.ptr_eq(&lease)
-        {
-            let ordinal = address.ordinal?;
-            let current = page.certified_draw(ordinal)?.writer.instances.as_ref()?;
-            if address.poses.as_ref()?.ptr_eq(current) {
-                return Some(ordinal);
-            }
+        if self.addresses.get(&id).is_some_and(|a| {
+            a.root == page.root()
+                && a.lease.ptr_eq(&lease)
+                && a.draws.iter().all(|draw| {
+                    page.certified_draw(draw.ordinal)
+                        .and_then(|c| c.writer.instances.as_ref())
+                        .is_some_and(|p| p.ptr_eq(&draw.poses))
+                })
+        }) {
+            return (!self.addresses[&id].draws.is_empty()).then_some(false);
         }
+        let mut bytes = self
+            .addresses
+            .iter()
+            .filter(|(page, _)| **page != id)
+            .try_fold(0u64, |sum, (_, address)| sum.checked_add(address.bytes))?;
+        let previous = bytes;
+        let mut candidates = BTreeMap::new();
         let meshes = &pages.placements().source().1.meshes;
-        let mut found = None;
         for ordinal in 0..page.certified_draw_count()? {
-            let writer = page.certified_draw(ordinal)?.writer;
-            if meshes.get(writer.slot)?.id != self.config.mesh
+            let certified = page.certified_draw(ordinal)?;
+            let writer = certified.writer;
+            if writer.members < 2
+                || meshes.get(writer.slot)?.id != self.config.mesh
                 || !matches!(writer.alpha, BaseAlpha::Opaque {})
             {
                 continue;
             }
-            let Some(poses) = writer.instances.as_ref().and_then(Weak::upgrade) else {
-                continue;
-            };
-            let mut hash = blake3::Hasher::new();
-            for pose in poses.iter() {
-                for value in pose.to_cols_array() {
-                    hash.update(&value.to_bits().to_le_bytes());
+            let poses = writer.instances.as_ref()?.upgrade()?;
+            if let Some(hash) = self.hash {
+                let mut digest = blake3::Hasher::new();
+                for pose in poses.iter() {
+                    for value in pose.to_cols_array() {
+                        digest.update(&value.to_bits().to_le_bytes());
+                    }
+                }
+                if digest.finalize() != hash {
+                    continue;
                 }
             }
-            if hash.finalize() == self.hash {
-                if found.is_some() {
-                    found = None;
-                    break;
-                }
-                found = Some((ordinal, Arc::downgrade(&poses)));
+            bytes = bytes
+                .checked_add(
+                    (size_of::<DrawAddress>()
+                        + size_of::<Target>()
+                        + size_of::<WarmOpaqueShadowDraw>()) as u64,
+                )?
+                .checked_add(u64::from(writer.members).checked_mul(size_of::<usize>() as u64)?)?;
+            if bytes > limit {
+                return None;
+            }
+            if candidates
+                .insert(
+                    certified.entity,
+                    (ordinal, Vec::new(), Arc::downgrade(&poses)),
+                )
+                .is_some()
+            {
+                return None;
             }
         }
-        self.address = Some(Address {
-            root: page.root(),
-            lease,
-            ordinal: found.as_ref().map(|f| f.0),
-            poses: found.map(|f| f.1),
-        });
-        self.address.as_ref()?.ordinal
+        if candidates.is_empty() || self.hash.is_some() && candidates.len() != 1 {
+            self.addresses.insert(
+                id,
+                PageAddress {
+                    root: page.root(),
+                    lease,
+                    bytes: 0,
+                    draws: Vec::new(),
+                },
+            );
+            return None;
+        }
+        let mut offset = 0;
+        while let Some(member) = page.member(offset) {
+            if let Some((_, offsets, _)) = candidates.get_mut(&member.entity) {
+                offsets.push(offset);
+            }
+            offset += 1;
+        }
+        let mut draws: Vec<_> = candidates
+            .into_values()
+            .map(|(ordinal, offsets, poses)| DrawAddress {
+                ordinal,
+                offsets: Arc::from(offsets),
+                poses,
+            })
+            .collect();
+        draws.sort_unstable_by_key(|r| r.ordinal);
+        self.addresses.insert(
+            id,
+            PageAddress {
+                root: page.root(),
+                lease,
+                bytes: bytes - previous,
+                draws,
+            },
+        );
+        Some(true)
     }
 }
 
@@ -202,81 +288,141 @@ fn extract(
             &scene.placements,
             eye,
         )?;
-        let ordinal = state.select_address(&pages)?;
-        let page = pages.ready_page(state.config.page)?;
-        let certified = page.certified_draw(ordinal)?;
-        if !authority::root_current(main.get_entity(scene.room).ok()?, None)
-            || !authority::root_current(main.get_entity(page.root()).ok()?, Some(scene.room))
-        {
+        if !authority::root_current(main.get_entity(scene.room).ok()?, None) {
             return None;
         }
         let layers = stream.layers(&scene.placements.space().id);
         let geometry = main.get_resource::<MeshStream>()?;
-        let entity = main.get_entity(certified.entity).ok()?;
-        if entity.contains::<NoFrustumCulling>() {
+        let materials = main.get_resource::<Assets<StandardMaterial>>()?;
+        let mut targets = std::mem::take(&mut state.targets);
+        targets.clear();
+        let policy = upload.settings.raster?.receiver?;
+        let slice = Duration::from_micros(u64::from(policy.prepare_budget_us.get()));
+        let since = Instant::now();
+        for pi in 0..state.pages.len() {
+            let id = state.pages[pi];
+            if state.refresh_address(&pages, id, u64::from(upload.settings.packet_bytes.get()))? {
+                if state.writer.is_some()
+                    || !state.warm.is_empty()
+                    || !state.preparing.is_empty()
+                    || since.elapsed() >= slice
+                {
+                    return None;
+                }
+            }
+            let address = state.addresses.get(&id)?;
+            let page = pages.ready_page(id)?;
+            if !authority::root_current(main.get_entity(page.root()).ok()?, Some(scene.room)) {
+                return None;
+            }
+            for entry in &address.draws {
+                let ordinal = &entry.ordinal;
+                let offsets = &entry.offsets;
+                let certified = page.certified_draw(*ordinal)?;
+                let entity = main.get_entity(certified.entity).ok()?;
+                if entity.contains::<NoFrustumCulling>() {
+                    return None;
+                }
+                let recipe = certified.writer;
+                let poses = recipe.instances.clone()?;
+                let writer = Writer {
+                    page: id,
+                    draw: *ordinal,
+                    parent: page.root(),
+                    material: certified.material,
+                    slot: recipe.slot,
+                    render: authority::phase_render_entity(entity),
+                    pose: recipe.pose,
+                    instances: Some(poses.clone()),
+                    group_bounds: recipe.group_bounds,
+                };
+                writer
+                    .validate(entity, &layers, certified.mesh, |mesh| {
+                        authority::authored_mesh(geometry, recipe.slot, mesh)
+                    })
+                    .ok()?;
+                authority::validate_material(
+                    CasterAlpha::Opaque,
+                    materials.get(certified.material),
+                    |_| None,
+                    |_, _| false,
+                )
+                .ok()?;
+                let pair = (MainEntity::from(certified.entity), writer.render);
+                if let Some(set) = &state.writer {
+                    let active = set.writers.get(targets.len())?;
+                    let observed = active.stock().observed_draw();
+                    if !Arc::ptr_eq(active.placements(), &scene.placements)
+                        || active.address() != (id, page.root(), *ordinal)
+                        || !active.assets_current()
+                        || active.covered_pair() != pair
+                        || !active.stock().matches_pose_owner(&poses)
+                        || Some(observed.mesh) != certified.mesh
+                        || observed.material != certified.material
+                        || state.rays != Some(rays)
+                    {
+                        return None;
+                    }
+                }
+                targets.push(Target {
+                    page: id,
+                    draw: *ordinal,
+                    offsets: offsets.clone(),
+                    main: pair.0,
+                    render: pair.1,
+                    poses,
+                    layers: layers.clone(),
+                });
+            }
+        }
+        if targets.is_empty()
+            || state
+                .writer
+                .as_ref()
+                .is_some_and(|set| set.writers.len() != targets.len())
+        {
             return None;
         }
-        let recipe = certified.writer;
-        let poses = recipe.instances.clone()?;
-        let writer = Writer {
-            page: state.config.page,
-            draw: ordinal,
-            parent: page.root(),
-            material: certified.material,
-            slot: recipe.slot,
-            render: authority::phase_render_entity(entity),
-            pose: recipe.pose,
-            instances: Some(poses.clone()),
-            group_bounds: recipe.group_bounds,
-        };
-        writer
-            .validate(entity, &layers, certified.mesh, |id| {
-                authority::authored_mesh(geometry, recipe.slot, id)
-            })
-            .ok()?;
-        authority::validate_material(
-            CasterAlpha::Opaque,
-            main.get_resource::<Assets<StandardMaterial>>()?
-                .get(certified.material),
-            |_| None,
-            |_, _| false,
-        )
-        .ok()?;
-        let pair = (MainEntity::from(certified.entity), writer.render);
-        if let Some(active) = &state.writer {
-            let observed = active.stock().observed_draw();
-            if !Arc::ptr_eq(active.placements(), &scene.placements)
-                || active.address() != (state.config.page, page.root(), ordinal)
-                || !active.assets_current()
-                || active.covered_pair() != pair
-                || !active.stock().matches_pose_owner(&poses)
-                || Some(observed.mesh) != certified.mesh
-                || observed.material != certified.material
-                || state.rays != Some(rays)
+        state.targets = targets;
+        let settings = upload.settings;
+        let limit = state
+            .addresses
+            .values()
+            .try_fold(u64::from(settings.packet_bytes.get()), |remaining, page| {
+                remaining.checked_sub(page.bytes)
+            })?;
+        while let Some(stock) = state.warm.pop_front() {
+            let target = state.targets.get(state.preparing.len())?;
+            let writer = SelectedOpaqueWriter::capture(
+                &pages,
+                target.page,
+                target.draw,
+                &target.offsets,
+                stock,
+                geometry,
+                limit,
+            )?;
+            if state
+                .config
+                .effective_level
+                .is_some_and(|level| writer.page().level != level)
             {
                 return None;
             }
+            state.prepared_bytes = state.prepared_bytes.checked_add(writer.bytes()?)?;
+            if state.prepared_bytes > limit {
+                return None;
+            }
+            state.preparing.push(writer);
+            if since.elapsed() >= slice {
+                break;
+            }
         }
-        state.target = Some(Target {
-            main: pair.0,
-            render: pair.1,
-            poses,
-            layers,
-        });
-        if let Some(stock) = state.warm.take() {
-            let settings = upload.settings;
-            let active = Arc::new(SelectedOpaqueWriter::capture(
-                &pages,
-                state.config.page,
-                ordinal,
-                stock,
-                geometry,
-                u64::from(settings.packet_bytes.get()),
+        if !state.preparing.is_empty() && state.preparing.len() == state.targets.len() {
+            let active = Arc::new(SelectedOpaqueCohort::new(
+                std::mem::take(&mut state.preparing),
+                limit,
             )?);
-            let mut covered = CoveredShadowCasters::default();
-            let (main, render) = active.covered_pair();
-            covered.insert(main, render);
-            state.covered = Arc::new(covered);
             state.rays = Some(rays);
             state.writer = Some(active.clone());
             let cancel = Arc::new(AtomicBool::new(false));
@@ -297,7 +443,7 @@ fn extract(
                     3,
                     ArenaLimits {
                         body_bytes: u64::from(settings.gpu_bytes.get()),
-                        packet_bytes: u64::from(settings.packet_bytes.get()),
+                        packet_bytes: limit,
                         tile_links: u64::from(settings.tile_links.get()),
                     },
                     &worker_cancel,
@@ -321,7 +467,7 @@ fn extract(
         state.job = None;
         match result {
             Ok(plan) => {
-                info!(page=?state.config.page,draw=?state.address.as_ref().and_then(|a|a.ordinal),poses=plan.pose_count,body=plan.body_bytes,
+                info!(pages=?state.pages,draws=state.targets.len(),poses=plan.pose_count,body=plan.body_bytes,
                     "selected opaque C3 upload prepared");
                 upload.pending = ArenaUploader::new(&device, plan);
                 upload.projected_rays = state.rays;
@@ -345,63 +491,91 @@ fn current_view(
 
 fn observe(world: &mut World) {
     world.resource_scope(|world, mut mode: Mut<Selected>| {
-        if let Some(writer) = &mode.writer {
-            let admitted = mode.admitted_view.is_some();
-            if mode.audited != Some(admitted) {
-                let audited = world.resource_scope(|world, upload: Mut<Upload>| {
-                    let (_, view) = current_view(world,&upload,mode.target.as_ref()?)?;
-                    let draw = writer.stock().observed_draw();
-                    let phase = world.get_resource::<bevy::render::render_phase::ViewBinnedRenderPhases<bevy::pbr::Shadow>>()?.get(&view.retained)?;
-                    let present = phase.unbatchable_meshes.iter().any(|((_,bin), group)| {
-                        bin.asset_id == draw.mesh.untyped() && group.entities.get(&draw.entity) == Some(&draw.render_entity)
-                    });
-                    info!(frame=view.frame,submission=upload.submission,admitted,present,
-                        page=?mode.config.page,draw=writer.address().2,members=draw.instances.len(),indices=draw.indices.len(),
-                        "selected opaque C3 prepared stock bin");
-                    Some(())
-                });
-                if audited.is_some() { mode.audited=Some(admitted); }
-            }
-        }
-        if mode.warm.is_some() || mode.writer.is_some() || mode.reset {
-            return;
-        }
-        world.resource_scope(|world, upload: Mut<Upload>| {
-            let Some(target) = &mode.target else { return };
-            let Some((_, view)) = current_view(world, &upload, target) else {
-                return;
-            };
-            if mode.config.clip_from_world_bits.is_some_and(|clip| clip != view.clip_from_world) {
-                mode.previous = None;
-                return;
-            }
-            let stable = mode.previous.as_ref().is_some_and(|last| {
-                ShadowOverlayView {
-                    frame: view.frame,
-                    ..last.clone()
-                } == view
-            });
-            let observed = stable
-                .then(|| {
-                    WarmOpaqueShadowDraw::capture_entity(
-                        world,
-                        &view,
-                        target.main,
-                        target.render,
-                        target.poses.clone(),
-                    )
-                })
-                .flatten();
-            if let Some(warm) = &observed {
-                let draw = warm.observed_draw();
-                info!(frame=view.frame, main=draw.entity.id().to_bits(), render=draw.render_entity.to_bits(),
-                    instances=draw.instances.len(), indices=draw.indices.len(), source=?draw.mesh, effective=?draw.effective_mesh,
-                    "selected opaque C3 stock item observed");
-            }
-            mode.previous = Some(view);
-            mode.warm = observed;
-        });
+        world.resource_scope(|world, upload: Mut<Upload>| observe_view(world, &mut mode, &upload));
     });
+}
+
+fn observe_view(world: &mut World, mode: &mut Selected, upload: &Upload) {
+    let Some(first) = mode.targets.first() else {
+        return;
+    };
+    let Some((_, view)) = current_view(world, upload, first) else {
+        return;
+    };
+    if let Some(cohort) = &mode.writer {
+        let admitted = mode.admitted_view.is_some();
+        if mode.audited != Some(admitted)
+            && let Some(phase) = world.get_resource::<bevy::render::render_phase::ViewBinnedRenderPhases<bevy::pbr::Shadow>>()
+                .and_then(|phases| phases.get(&view.retained)) {
+            let mut present_count = 0;
+            for writer in &cohort.writers {
+                let draw = writer.stock().observed_draw();
+                let bin = bevy::pbr::ShadowBinKey { asset_id: draw.mesh.untyped() };
+                let present = phase.queued_batch(draw.entity)
+                    .and_then(|batch| phase.unbatchable_meshes.get(&(batch.clone(), bin)))
+                    .is_some_and(|group| group.entities.get(&draw.entity) == Some(&draw.render_entity));
+                present_count += usize::from(present);
+                if cohort.writers.len() == 1 {
+                    info!(frame=view.frame, submission=upload.submission, admitted, present, page=?writer.address().0,
+                          draw=writer.address().2, members=draw.instances.len(), indices=draw.indices.len(),
+                          "selected opaque C3 prepared stock bin");
+                }
+            }
+            if cohort.writers.len() > 1 {
+                info!(frame=view.frame, submission=upload.submission, admitted, present_count, writers=cohort.writers.len(),
+                      "selected opaque C3 prepared stock cohort");
+            }
+            mode.audited = Some(admitted);
+        }
+        return;
+    }
+    if mode.reset {
+        return;
+    }
+    let stable = mode.previous.as_ref().is_some_and(|last| {
+        ShadowOverlayView {
+            frame: view.frame,
+            ..last.clone()
+        } == view
+    });
+    if !stable
+        || mode
+            .config
+            .clip_from_world_bits
+            .is_some_and(|clip| clip != view.clip_from_world)
+    {
+        mode.preparing.clear();
+        mode.prepared_bytes = 0;
+        mode.warm.clear();
+        mode.previous = Some(view);
+        return;
+    }
+    let started = Instant::now();
+    let Some(policy) = upload.settings.raster.and_then(|r| r.receiver) else {
+        return;
+    };
+    let budget = Duration::from_micros(u64::from(policy.prepare_budget_us.get()));
+    while let Some(target) = mode.targets.get(mode.preparing.len() + mode.warm.len()) {
+        let Some(warm) = WarmOpaqueShadowDraw::capture_entity(
+            world,
+            &view,
+            target.main,
+            target.render,
+            target.poses.clone(),
+        ) else {
+            break;
+        };
+        if mode.targets.len() == 1 {
+            let draw = warm.observed_draw();
+            info!(frame=view.frame, main=draw.entity.id().to_bits(), render=draw.render_entity.to_bits(), instances=draw.instances.len(),
+                  indices=draw.indices.len(), source=?draw.mesh, effective=?draw.effective_mesh, "selected opaque C3 stock item observed");
+        }
+        mode.warm.push_back(warm);
+        if started.elapsed() >= budget {
+            break;
+        }
+    }
+    mode.previous = Some(view);
 }
 
 pub(super) fn offer(
@@ -434,14 +608,18 @@ fn seed(
     if state.valid_submission != Some(upload.submission) {
         return Err("current packed writer is unavailable");
     }
-    let target = state.target.as_ref().ok_or("target is unavailable")?;
+    let target = state.targets.first().ok_or("target is unavailable")?;
     let (camera, view) =
         current_view(world, upload, target).ok_or("physical primary C3 is unavailable")?;
     let writer = state
         .writer
         .as_ref()
         .ok_or("waiting for an observed stock item")?;
-    if writer.stock().current(world, &view).is_none() {
+    if writer
+        .writers
+        .iter()
+        .any(|w| w.stock().current(world, &view).is_none())
+    {
         state.reset = true;
         return Err("stock rows, selection or view changed");
     }
@@ -484,7 +662,7 @@ fn seed(
         .ok_or("selected light grid is missing")?;
     let clip = Mat4::from_cols_array(&view.clip_from_world.map(f32::from_bits));
     let (footprint, inverse) = grid
-        .stock_layer_footprint(clip, view.size, writer.page().bounds)
+        .stock_layer_footprint(clip, view.size, writer.pages.bounds)
         .ok_or("selected C3 texel lattice differs")?;
     let tiles = u32::try_from(footprint.tiles().count())
         .ok()
@@ -522,7 +700,7 @@ fn seed(
         generation,
         seed: StaticShadowSeed {
             view,
-            covered: state.covered.clone(),
+            covered: writer.covered.clone(),
             pipeline: pipeline.clone(),
             inputs,
             tiles,
@@ -537,10 +715,21 @@ pub(super) fn record_admission(world: &mut World, views: &[Entity]) {
     if state.mark_accepted(views) {
         if state.admitted == 1 {
             let writer = state.writer.as_ref().expect("offered writer");
-            let d = writer.stock().observed_draw();
-            info!(page=?state.config.page,draw=writer.address().2, source=?d.mesh,effective=?d.effective_mesh,
-                main=d.entity.id().to_bits(),render=d.render_entity.to_bits(),members=d.instances.len(),indices=d.indices.len(),
-                hash=%state.config.ordered_pose_hash,"selected opaque C3 primary stock omission offered");
+            if writer.writers.len() == 1 {
+                let member = &writer.writers[0];
+                let d = member.stock().observed_draw();
+                info!(page=?member.address().0,draw=member.address().2,source=?d.mesh,effective=?d.effective_mesh,
+                    main=d.entity.id().to_bits(),render=d.render_entity.to_bits(),members=d.instances.len(),indices=d.indices.len(),
+                    hash=state.config.ordered_pose_hash.as_deref().unwrap_or(""),"selected opaque C3 primary stock omission offered");
+            } else {
+                let members: usize = writer
+                    .writers
+                    .iter()
+                    .map(|w| w.stock().observed_draw().instances.len())
+                    .sum();
+                info!(pages=?state.pages,writers=writer.writers.len(),members,level=writer.pages.level,indices_per_instance=writer.pages.index_count,
+                    "selected opaque C3 primary stock cohort offered");
+            }
         }
     }
 }
