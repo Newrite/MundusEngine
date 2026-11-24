@@ -20,6 +20,7 @@ use bevy_render::sync_world::RenderEntity;
 use bevy_render::view::RenderVisibleEntities;
 use bevy_render::view::{NoIndirectDrawing, RenderVisibleEntitiesClass, RetainedViewEntity};
 use core::num::NonZeroU64;
+mod asset_watch;
 mod lease;
 mod source_watch;
 pub use lease::{

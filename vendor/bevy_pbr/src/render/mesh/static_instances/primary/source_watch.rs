@@ -18,7 +18,30 @@ type AuthoringComponents = (
     RenderLayers,
     Aabb,
 );
-pub(super) type SourceBindings = Arc<MainEntityHashMap<(AssetId<Mesh>, AssetId<StandardMaterial>)>>;
+pub(super) type SourceBindings = Arc<SourceRoster>;
+pub(super) struct SourceRoster {
+    pub(super) draws: MainEntityHashMap<(AssetId<Mesh>, AssetId<StandardMaterial>)>,
+    pub(super) meshes: Box<[AssetId<Mesh>]>,
+    pub(super) materials: Box<[AssetId<StandardMaterial>]>,
+}
+impl SourceRoster {
+    fn new(
+        draws: MainEntityHashMap<(AssetId<Mesh>, AssetId<StandardMaterial>)>,
+        mut meshes: Vec<AssetId<Mesh>>,
+    ) -> Self {
+        meshes.extend(draws.values().map(|x| x.0));
+        let mut materials: Vec<_> = draws.values().map(|x| x.1).collect();
+        meshes.sort_unstable();
+        meshes.dedup();
+        materials.sort_unstable();
+        materials.dedup();
+        Self {
+            draws,
+            meshes: meshes.into(),
+            materials: materials.into(),
+        }
+    }
+}
 
 #[derive(Default, Resource)]
 pub(super) struct SourceWatch(Option<Watched>, pub(super) usize);
@@ -68,7 +91,9 @@ pub(super) fn current(
             let inserted = world
                 .spawn(
                     Observer::new(
-                        move |_: On<Insert<(Mesh3d, MeshMaterial3d<StandardMaterial>)>>| {
+                        move |_: On<
+                            Insert<(Mesh3d, MeshMaterial3d<StandardMaterial>, MainViewMeshLod)>,
+                        >| {
                             on_insert.fetch_add(1, Ordering::Release);
                         },
                     )
@@ -78,7 +103,9 @@ pub(super) fn current(
             let removed = world
                 .spawn(
                     Observer::new(
-                        move |_: On<Remove<(Mesh3d, MeshMaterial3d<StandardMaterial>)>>| {
+                        move |_: On<
+                            Remove<(Mesh3d, MeshMaterial3d<StandardMaterial>, MainViewMeshLod)>,
+                        >| {
                             on_remove.fetch_add(1, Ordering::Release);
                         },
                     )
@@ -146,6 +173,7 @@ pub(super) fn current(
         let epoch = w.revision.load(Ordering::Acquire);
         if epoch != w.checked {
             w.checked = epoch;
+            let mut alternatives = Vec::new();
             w.source = packet
                 .0
                 .sources
@@ -162,16 +190,18 @@ pub(super) fn current(
                     {
                         return None;
                     }
-                    Some((
-                        id,
-                        (
-                            e.get::<Mesh3d>()?.id(),
-                            e.get::<MeshMaterial3d<StandardMaterial>>()?.id(),
-                        ),
-                    ))
+                    let mesh = e.get::<Mesh3d>()?.id();
+                    let material = e.get::<MeshMaterial3d<StandardMaterial>>()?.id();
+                    if let Some(alternate) = e.get::<MainViewMeshLod>() {
+                        if alternate.0.source != mesh || alternate.0.material != material {
+                            return None;
+                        }
+                        alternatives.push(alternate.0.target);
+                    }
+                    Some((id, (mesh, material)))
                 })
                 .collect::<Option<_>>()
-                .map(Arc::new);
+                .map(|draws| Arc::new(SourceRoster::new(draws, alternatives)));
         }
         Some((epoch, w.source.clone()?))
     })

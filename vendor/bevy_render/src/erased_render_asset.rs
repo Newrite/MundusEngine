@@ -360,6 +360,13 @@ pub struct PrepareNextFrameAssets<A: ErasedRenderAsset> {
 }
 
 impl<A: ErasedRenderAsset> PrepareNextFrameAssets<A> {
+    /// Requires sorted IDs. A missing retry queue or any matching pending device
+    /// re-extraction invalidates an owner that retains an older bind group.
+    pub fn is_quiescent_for(world: &bevy_ecs::world::World, ids: &[AssetId<A::SourceAsset>]) -> bool {
+        world.get_resource::<Self>().is_some_and(|q| q.assets.iter().all(|(id, _)| ids.binary_search(id).is_err()))
+            && world.get_resource::<ErasedRenderAssetsToReExtract<A>>().is_none_or(|q| q.ids.iter().all(|id| ids.binary_search(id).is_err()))
+    }
+
     /// Returns true only when this installed asset pipeline has no prepared
     /// retries or device-recovery extractions outstanding. New main-world
     /// source events must be checked separately before extraction.

@@ -1,13 +1,14 @@
 //! A direct G-buffer packet can retain its actual device bindings across the
 //! main-world visibility check. It never retains the camera's uniform offset.
-use super::source_watch::{self, SourceBindings, SourceWatch};
+use super::asset_watch::{AssetScope, ScopeClock};
+use super::source_watch::{self, SourceBindings, SourceRoster, SourceWatch};
 use super::*;
 use bevy_app::{App, PostUpdate};
 use bevy_asset::{Asset, AssetEvent};
 use bevy_camera::visibility::{ListedVisibilityCandidate, ManagedVisibilityCandidate};
 use bevy_camera::visibility::{VisibilitySystems, VisibleEntities};
 use bevy_ecs::change_detection::Tick;
-use bevy_image::Image;
+use bevy_math::Mat4;
 use bevy_render::render_phase::{
     AddRenderCommand, BinnedRenderPhaseType, CachedRenderPipelinePhaseItem, DrawFunctions,
 };
@@ -47,7 +48,9 @@ struct PhysicalInputs {
     main: Entity,
     viewport: UVec2,
     target_size: UVec2,
-    camera_recipe: [Option<Tick>; 6],
+    camera_recipe: [Option<Tick>; 7],
+    clip_from_view: Mat4,
+    scope: AssetScope,
     assets: [usize; 5],
     source_epoch: u64,
     representatives: Box<[(Entity, Entity, [Option<Tick>; 16], [Option<Tick>; 16])]>,
@@ -89,6 +92,8 @@ impl PhysicalInputs {
         main: Entity,
         aliases: &[MainEntity],
         source_epoch: u64,
+        source: &SourceRoster,
+        clock: &mut ScopeClock,
     ) -> Option<Self> {
         let eye = world.get_entity(main).ok()?;
         let camera = eye.get::<Camera>()?;
@@ -101,6 +106,7 @@ impl PhysicalInputs {
             return None;
         }
         let selected = eye.get::<VisibleEntities>()?.get(TypeId::of::<Mesh3d>());
+        let mut scope = AssetScope::new(source);
         let representatives = aliases
             .iter()
             .map(|id| {
@@ -113,6 +119,10 @@ impl PhysicalInputs {
                 {
                     return None;
                 }
+                scope.add(
+                    alias.get::<Mesh3d>()?.id(),
+                    alias.get::<MeshMaterial3d<StandardMaterial>>()?.id(),
+                );
                 let owner_id = alias.get::<StaticMeshInstanceRange>()?.storage_owner();
                 let owner = world.get_entity(owner_id).ok()?;
                 for entity in [&alias, &owner] {
@@ -132,7 +142,10 @@ impl PhysicalInputs {
                 ))
             })
             .collect::<Option<_>>()?;
+        scope.finish(world)?;
+        let [mesh, image, material] = clock.sample(world, &scope)?;
         Some(Self {
+            scope,
             main,
             viewport: camera.physical_viewport_size()?,
             target_size: camera.physical_target_size()?,
@@ -143,11 +156,13 @@ impl PhysicalInputs {
                 tick::<NormalPrepass>(&eye),
                 tick::<MotionVectorPrepass>(&eye),
                 tick::<DeferredPrepass>(&eye),
+                tick::<RenderLayers>(&eye),
             ],
+            clip_from_view: camera.clip_from_view(),
             assets: [
-                event_watermark::<Mesh>(world)?,
-                event_watermark::<Image>(world)?,
-                event_watermark::<StandardMaterial>(world)?,
+                mesh,
+                image,
+                material,
                 event_watermark::<Shader>(world)?,
                 event_watermark::<bevy_render::storage::ShaderBuffer>(world)?,
             ],
@@ -277,27 +292,6 @@ fn completed(
     })
 }
 
-fn pending(render: &World) -> Option<&'static str> {
-    use bevy_render::{
-        erased_render_asset, render_asset::PrepareNextFrameAssets, storage::GpuShaderBuffer,
-    };
-    type StandardMaterials =
-        erased_render_asset::PrepareNextFrameAssets<MeshMaterial3d<StandardMaterial>>;
-    if !PrepareNextFrameAssets::<RenderMesh>::is_quiescent(render) {
-        return Some("mesh GPU retry");
-    }
-    if !PrepareNextFrameAssets::<GpuImage>::is_quiescent(render) {
-        return Some("image GPU retry");
-    }
-    if !PrepareNextFrameAssets::<GpuShaderBuffer>::is_quiescent(render) {
-        return Some("shader buffer GPU retry");
-    }
-    if !StandardMaterials::is_quiescent(render) {
-        return Some("material GPU retry");
-    }
-    None
-}
-
 fn guard(main: &mut World, render: &mut World) {
     let trial = main.resource::<Trial>().current.clone();
     let omitted = main.resource::<Trial>().omitted;
@@ -333,7 +327,7 @@ fn guard(main: &mut World, render: &mut World) {
                     && Arc::ptr_eq(&i.packet.0, &packet.0)
             });
         let mut inputs: [Option<Arc<PhysicalInputs>>; 2] = [None, None];
-        if current && let Some((epoch, _)) = &roster {
+        if current && let Some((epoch, source)) = &roster {
             for tier in [
                 StaticMeshRangeFrontier::Children,
                 StaticMeshRangeFrontier::Parent,
@@ -352,8 +346,15 @@ fn guard(main: &mut World, render: &mut World) {
                                 .is_some_and(|ts| s.same_selection(&ts[tier.slot()].0))
                     });
                 if allowed && let Some(ids) = packet.frontier_aliases(tier) {
-                    inputs[tier.slot()] =
-                        PhysicalInputs::sample(main, eye, ids, *epoch).map(Arc::new);
+                    inputs[tier.slot()] = PhysicalInputs::sample(
+                        main,
+                        eye,
+                        ids,
+                        *epoch,
+                        source,
+                        &mut state.clocks[tier.slot()],
+                    )
+                    .map(Arc::new);
                 }
             }
         }
@@ -363,8 +364,6 @@ fn guard(main: &mut World, render: &mut World) {
             Some("unsupported source entities")
         } else if recovery.is_none() {
             Some("overlap warmup")
-        } else if let Some(reason) = pending(render) {
-            Some(reason)
         } else if let Some(proof) = &old {
             proof
                 .rejection(render, packet, inputs[proof.tier.slot()].as_ref())
@@ -606,7 +605,6 @@ struct Published {
     eye: Entity,
     sample: Arc<PhysicalInputs>,
     buckets: Box<[Bucket]>,
-    allocator_generation: u64,
 }
 
 struct FrameDraws {
@@ -629,6 +627,7 @@ impl Published {
         if current.eye != eye || !Arc::ptr_eq(&current.packet.0, &packet.0) {
             return None;
         }
+        phases.allocator.content_generation()?;
         let buckets = packet
             .frontier_aliases(tier)?
             .iter()
@@ -641,7 +640,6 @@ impl Published {
             eye,
             sample: input.clone(),
             buckets,
-            allocator_generation: phases.allocator.content_generation()?,
         })
     }
 
@@ -752,12 +750,22 @@ impl Published {
         if self.sample.as_ref() != input.as_ref() {
             return Some("changed bindings or view layout");
         }
+        if let Some(reason) = input.scope.pending(render) {
+            return Some(reason);
+        }
+        if !bevy_render::render_asset::PrepareNextFrameAssets::<bevy_render::storage::GpuShaderBuffer>::is_quiescent(render) {
+            return Some("shader buffer GPU retry");
+        }
+        // Live allocator regions are disjoint. Unrelated growth can replace a slab
+        // buffer, but cannot overwrite this mesh's range in a retained buffer.
+        // Same-mesh writes are guarded by its own extraction messages/retries.
+        // Refuse writable allocator configurations with external GPU producers.
         if render
             .get_resource::<MeshAllocator>()
             .and_then(MeshAllocator::content_generation)
-            != Some(self.allocator_generation)
+            .is_none()
         {
-            return Some("mesh allocator changed");
+            return Some("mesh allocator cannot certify immutable bytes");
         }
         if self.bindings_current(render).is_none() {
             return Some("current GPU bindings changed");
@@ -777,8 +785,15 @@ impl Published {
         for b in &self.buckets {
             let g = rows.groups.get(&b.owner)?;
             let geometry = ShadowDrawGeometry::get(b.mesh_id, meshes, allocator)?;
-            let (_, v, i) = geometry.stock_indexed()?;
-            let (offset, _) = super::super::local_vertex_stream(
+            let (mesh, v, i) = geometry.stock_indexed()?;
+            let RenderMeshBufferInfo::Indexed {
+                count,
+                index_format,
+            } = mesh.buffer_info
+            else {
+                return None;
+            };
+            let (offset, verts) = super::super::local_vertex_stream(
                 v.range.clone(),
                 geometry.mesh.layout.0.layout().array_stride,
             );
@@ -791,6 +806,9 @@ impl Published {
                 || v.buffer.id() != b.vertex.id()
                 || offset != b.vertex_offset
                 || i.buffer.id() != b.index.id()
+                || i32::try_from(verts.start).ok()? != b.base_vertex
+                || count != b.indices.end - b.indices.start
+                || index_format != b.index_format
                 || i.range.start != b.indices.start
                 || b.indices.end > i.range.end
             {
@@ -848,6 +866,7 @@ impl FrameDraws {
 /// No extra GPU buffers, model uploads, render targets or passes are created.
 #[derive(Resource, Default)]
 pub struct StaticMeshPrimarySteady {
+    clocks: [ScopeClock; 2],
     work: StaticMeshPrimaryWork,
     sample: Option<(
         Entity,
@@ -1000,7 +1019,7 @@ impl StaticMeshPrimarySteady {
         }
         let sources: Vec<_> = sources
             .into_iter()
-            .take(roster.len().saturating_add(1))
+            .take(roster.draws.len().saturating_add(1))
             .collect();
         let Some(source_rows) = sources
             .iter()
@@ -1009,9 +1028,10 @@ impl StaticMeshPrimarySteady {
             return false;
         };
         self.work.stage_source_inputs += sources.len();
-        if sources.len() != roster.len()
+        if sources.len() != roster.draws.len()
             || sources.iter().any(|&(id, mesh, mat, _)| {
                 !roster
+                    .draws
                     .get(&id)
                     .is_some_and(|&(m, a)| Some(m) == mesh && a == mat)
             })
