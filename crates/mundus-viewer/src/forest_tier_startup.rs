@@ -173,6 +173,13 @@ pub(crate) fn install(
         .selected_placement_source(&space)
         .ok_or("missing sealed placement source for forest tiers")?;
     let pages = pages.clone();
+    match policy.validate_source(&pages, lower.node_packet_recipe()) {
+        Ok(()) => app
+            .world_mut()
+            .resource_mut::<Stream>()
+            .configure_forest_leaf_batches(&pages, lower.placement_bases().clone()),
+        Err(error) => warn!(%space, %error, "forest stock leaf grouping unavailable"),
+    }
     let bands = match ForestSpatialIndex::read_bands(pages.source().0) {
         Ok(bands) => bands,
         Err(error) => {

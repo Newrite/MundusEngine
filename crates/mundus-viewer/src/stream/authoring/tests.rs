@@ -561,10 +561,13 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
         &prepared.placements,
         &index,
         slots,
-        [0.; 3],
-        DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
-        256,
-        u64::MAX,
+        batches::BatchSettings {
+            origin: [0.; 3],
+            cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
+            capacity: 256,
+            static_bytes: u64::MAX,
+            forest_leaves: None,
+        },
     );
     assert_eq!(prepared.static_batches.groups.len(), 3);
     {

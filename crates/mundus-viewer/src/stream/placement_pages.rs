@@ -533,13 +533,6 @@ struct PageCompletion {
     result: Option<Result<PreparedPage, String>>,
 }
 
-struct BatchSettings {
-    origin: [f32; 3],
-    cell_meters: NonZeroU32,
-    capacity: u32,
-    static_bytes: u64,
-}
-
 #[derive(Default)]
 pub(super) struct PageWork {
     loads: Vec<PageLoad>,
@@ -836,6 +829,7 @@ pub(super) fn schedule(
             continue;
         };
         let source = source.clone();
+        let forest_leaves = stream.forest_leaf_bases(&source);
         let Some(pages) = stream
             .resident
             .get(space)
@@ -869,11 +863,12 @@ pub(super) fn schedule(
                 reservation,
                 source.clone(),
                 index,
-                BatchSettings {
+                batches::BatchSettings {
                     origin: bounds.min,
                     cell_meters: cell,
                     capacity,
                     static_bytes,
+                    forest_leaves: forest_leaves.clone(),
                 },
                 delay,
             ));
@@ -895,7 +890,7 @@ fn start_page(
     reserved: Reservation,
     source: Arc<PlacementPages>,
     index: &SceneIndex,
-    settings: BatchSettings,
+    settings: batches::BatchSettings,
     delay: Duration,
 ) -> PageLoad {
     let slots = index.2.clone();
@@ -934,10 +929,7 @@ fn start_page(
                 &placements,
                 &world,
                 &slots,
-                settings.origin,
-                settings.cell_meters,
-                settings.capacity,
-                settings.static_bytes,
+                settings,
             );
             debug!(?id, ?generation, read_validate_us = %read.as_micros(),
                 prepare_us = %prepare.as_micros(), batch_plan_us = %batch_started.elapsed().as_micros(),
@@ -1210,10 +1202,13 @@ pub(super) fn publish_test_page(
         &placements,
         &index.0,
         &index.2,
-        source.space().bounds.min,
-        stream.static_mesh_batch_cell_meters,
-        capacity,
-        stream.static_batch_bytes(),
+        batches::BatchSettings {
+            origin: source.space().bounds.min,
+            cell_meters: stream.static_mesh_batch_cell_meters,
+            capacity,
+            static_bytes: stream.static_batch_bytes(),
+            forest_leaves: stream.forest_leaf_bases(source),
+        },
     );
     let input = PublishPage {
         request: PageRequest {

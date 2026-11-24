@@ -516,6 +516,7 @@ pub struct Stream {
     pub(crate) static_mesh_batch_spatial_lod: bool,
     pub(crate) planar_lods: bool,
     pub(crate) static_mesh_batch_deferred: bool,
+    forest_leaf_batches: Option<ForestLeafBatches>,
     forest_deferred_singletons: Option<ForestDeferredSingletons>,
     draw_lod_trace: Option<DrawLodTrace>,
     pub(crate) skin_settings: crate::config::SkinSettings,
@@ -553,6 +554,11 @@ struct EffectivePlacementSource {
 struct ForestDeferredSingletons {
     space: String,
     parent: HlodNode,
+    source: Weak<PlacementPages>,
+    bases: Arc<GroupPlacementBases>,
+}
+
+struct ForestLeafBatches {
     source: Weak<PlacementPages>,
     bases: Arc<GroupPlacementBases>,
 }
@@ -777,6 +783,7 @@ impl Stream {
             static_mesh_batch_spatial_lod: false,
             planar_lods: false,
             static_mesh_batch_deferred: false,
+            forest_leaf_batches: None,
             forest_deferred_singletons: None,
             draw_lod_trace: None,
             skin_settings: default(),
@@ -1703,6 +1710,22 @@ impl Stream {
             bases: Arc::new(bases),
         });
         Ok(())
+    }
+
+    pub(crate) fn configure_forest_leaf_batches(
+        &mut self,
+        source: &Arc<PlacementPages>,
+        bases: GroupPlacementBases,
+    ) {
+        self.forest_leaf_batches = Some(ForestLeafBatches {
+            source: Arc::downgrade(source),
+            bases: Arc::new(bases),
+        });
+    }
+
+    fn forest_leaf_bases(&self, source: &Arc<PlacementPages>) -> Option<Arc<GroupPlacementBases>> {
+        let scope = self.forest_leaf_batches.as_ref()?;
+        (scope.source.as_ptr() == Arc::as_ptr(source)).then(|| scope.bases.clone())
     }
 
     fn forest_singleton_bases(
@@ -2853,10 +2876,13 @@ pub fn stream_spaces(
                         &room.placements,
                         &index,
                         &slots,
-                        space.bounds.min,
-                        cell_meters,
-                        capacity,
-                        bytes,
+                        batches::BatchSettings {
+                            origin: space.bounds.min,
+                            cell_meters,
+                            capacity,
+                            static_bytes: bytes,
+                            forest_leaves: None,
+                        },
                     );
                     LoadedRoom::Admission(room, None)
                 })

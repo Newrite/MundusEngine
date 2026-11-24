@@ -8,6 +8,7 @@ use std::sync::Arc;
 use mundus_vfs::{DeltaPublishStats, Vfs};
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::hlod::forest_geometry::{FAR_FOREST_LEVELS, FOREST_SOURCE_LOD, ForestGeometry};
+use mundus_world::hlod::node_packet::NodePacketRecipe;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::node_packet::tier::{
     NodeTierBinding, NodeTierGrant, NodeTierInputs, NodeTierPlan, NodeTierSlab, NodeTierVariant,
@@ -15,7 +16,7 @@ use mundus_world::hlod::node_packet::tier::{
 use mundus_world::hlod::service::HlodPublicationGrant;
 use mundus_world::hlod::service::node_packet::NodePacketStore;
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
-use mundus_world::{LodCategories, WorldError};
+use mundus_world::{LodCategories, PlacementPages, WorldError};
 use serde::Deserialize;
 
 use super::{invalid, io, json};
@@ -166,6 +167,35 @@ impl ForestTierPolicy {
         (&self.world, &self.space)
     }
 
+    /// The stock grouping and tier cook must use the same effective rigid
+    /// source category and canonical lower recipe.
+    pub fn validate_source(
+        &self,
+        pages: &PlacementPages,
+        recipe: NodePacketRecipe<'_>,
+    ) -> Result<(), WorldError> {
+        let (vfs, world) = pages.source();
+        if self.world != world.id || self.space != pages.space().id {
+            return Err(invalid(
+                "forest tier policy belongs to another world or space",
+            ));
+        }
+        let categories = LodCategories::read(world, |key| vfs.read(key))?
+            .ok_or_else(|| invalid("forest tier policy requires current LOD categories"))?;
+        let category = categories
+            .category(&self.category)
+            .ok_or_else(|| invalid(format!("unknown forest tier category {}", self.category)))?;
+        let bases = GroupPlacementBases::try_from(
+            category.base_ids().iter().cloned().collect::<BTreeSet<_>>(),
+        )?;
+        if recipe.bases != &bases || recipe.donor.tier as usize != FOREST_SOURCE_LOD {
+            return Err(invalid(
+                "forest tier policy requires canonical LOD2 slabs for its exact category",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn startup_nodes(&self) -> &[HlodNode] {
         &self.startup_nodes
     }
@@ -267,25 +297,8 @@ impl<'source> ForestTierWork<'source> {
     ) -> Result<Option<Self>, WorldError> {
         let ordered = policy.dependency_window(requested)?;
         let lower_count = ordered.partition_point(|node| node.level() == HlodLevel::Cell256);
+        policy.validate_source(source.pages, source.recipe)?;
         let (vfs, world) = source.pages.source();
-        if policy.world != world.id || policy.space != source.pages.space().id {
-            return Err(invalid(
-                "forest tier policy belongs to another world or space",
-            ));
-        }
-        let categories = LodCategories::read(world, |key| vfs.read(key))?
-            .ok_or_else(|| invalid("forest tier policy requires current LOD categories"))?;
-        let category = categories
-            .category(&policy.category)
-            .ok_or_else(|| invalid(format!("unknown forest tier category {}", policy.category)))?;
-        let bases = GroupPlacementBases::try_from(
-            category.base_ids().iter().cloned().collect::<BTreeSet<_>>(),
-        )?;
-        if source.recipe.bases != &bases || source.recipe.donor.tier as usize != FOREST_SOURCE_LOD {
-            return Err(invalid(
-                "forest tier policy requires canonical LOD2 slabs for its exact category",
-            ));
-        }
         let Some(geometry) = policy.open_geometry(Arc::new(vfs.clone()), world.clone())? else {
             return Ok(None);
         };
