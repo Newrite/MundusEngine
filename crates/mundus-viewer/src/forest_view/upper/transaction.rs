@@ -415,6 +415,7 @@ fn observe(frame: Res<RenderCut>, rows: Res<StaticMeshInstanceBuffers>) {
     if complete || previous || frame.selected_proxy || recorded {
         info!(
             node = ?cut.node, scope = ?cut.scope, eye = ?eye, app_frame = frame.app_frame,
+            main_camera_bits = cut.camera.to_bits(), render_eye_bits = eye.to_bits(),
             control = frame.control, eye_position = ?frame.eye_position,
             ?previous, wants_proxy = frame.wants_proxy, selected_proxy = frame.selected_proxy,
             applied_proxy = complete,

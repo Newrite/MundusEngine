@@ -22,6 +22,24 @@ With `--capture-spawn`, use the `app` clock. The viewer writes `main-alpha-mask-
 
 For timing runs, remove `MUNDUS_ALPHA_MASK_SAMPLES`. The proof mode rejects GPU frame timing and raw pass-row capture, and only proof mode specializes the diagnostic mask bit.
 
+## Upper Coastal tiers
+
+Use an accepted `upper-physical` station run as the input template. The diagnostic runner reuses its signed mounts, camera path, native DLAA settings and independent cache copies. Pass a native binary pin that includes the upper transaction's main camera and render-eye bits.
+
+```powershell
+$stations = 'artifacts/lighting/recovery/resume-v2/main-lod-census/forest-cec9d88/forest-tier-game-inputs/spatial-tier-native-preflight/upper-physical/runs'
+python -B docs/goals/lighting/upper_alpha.py run "$stations/upper512-87d2-01" $pin 'artifacts/upper512-alpha-01' --check-only
+python -B docs/goals/lighting/upper_alpha.py run "$stations/upper512-87d2-01" $pin 'artifacts/upper512-alpha-01'
+python -B docs/goals/lighting/upper_alpha.py run "$stations/upper1024-87d2-01" $pin 'artifacts/upper1024-alpha-01'
+python -B docs/goals/lighting/upper_alpha.py reduce 'artifacts/upper1024-alpha-01'
+```
+
+The reducer matches sample frames to physically submitted stock or upper-tier commands for the exact main eye, verifies identical view matrices and authored scope across A/B/A, and requires complete marked coverage. It samples the long far hold before the route enters the hysteresis band. `upper-alpha-comparison.json` reports invocation counts, unique surviving mask pixels and invocations per surviving pixel for the whole primary early deferred mask phase. The scoped draw and index counters identify the forest replacement within that phase.
+
+In the accepted stock captures, the 512 m footprint submitted 2,293 masked rows to deferred and 14 to forward. The 1,024 m footprint submitted 6,640 masked rows to deferred and 69 to forward. Each upper proxy submitted all its masked rows to deferred. The report retains these phase counts. Forward masked work needs a separate phase measurement.
+
+A full primary mask profile would also query the forward alpha-mask phase and any active alpha-mask prepass on the same frame and eye. A whole-view visible mask count would need to track the final depth winner through deferred and forward rendering.
+
 ## Earlier RTX baseline
 
 On RTX 4070 Vulkan, revision `34bdaba1` measured 23,049,177 → 22,987,017 → 23,048,433 fragment invocations in the previous ordinary asset-LOD A/B/A at app frame 280. Unique mask pixels were 1,550,839 → 1,550,830 → 1,550,839. Those runs used the earlier raw timestamp observer and contained ordinary asset-LOD changes. This fixture is a comparison reference for the measurement path. [Archived receipts](../../../artifacts/lighting/recovery/resume-v2/main-lod-census/visual-34bdaba/comparison.json)
