@@ -67,7 +67,9 @@ impl Preview {
                 return None;
             }
             for &entity in &added {
-                commands.entity(entity).insert(ManagedVisibilityCandidate);
+                commands
+                    .entity(entity)
+                    .insert_if_new(ManagedVisibilityCandidate);
             }
             declared_stock.extend(added);
         }

@@ -966,7 +966,10 @@ fn install_one(
             continue;
         }
         for &source in prepared.stock() {
-            commands.entity(source).insert(ManagedVisibilityCandidate);
+            // Adding a second eye must not republish this shared source marker.
+            commands
+                .entity(source)
+                .insert_if_new(ManagedVisibilityCandidate);
         }
         for alias in prepared.aliases() {
             let mut representative = commands.entity(alias);
