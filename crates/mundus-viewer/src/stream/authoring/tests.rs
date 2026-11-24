@@ -1138,7 +1138,7 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
 
 pub(crate) fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldIndex) -> App {
     IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
-    let (vfs, editor) = open_inputs(&[Source::Loose(base.to_owned())], Some(layer)).unwrap();
+    let (vfs, editor, _) = open_inputs(&[Source::Loose(base.to_owned())], Some(layer)).unwrap();
     let editor = editor.unwrap();
     assert_eq!(editor.world.resident_scene_count(), 0);
     let mut stream = Stream::new(vfs, Duration::from_millis(12));
@@ -1261,7 +1261,7 @@ fn failed_file_replacement_keeps_inherited_overlay_pending_and_rechecks_the_sour
     let output = layer.path().join(USER_LAYER_KEY);
     fs::create_dir_all(output.parent().unwrap()).unwrap();
     fs::write(&output, &original).unwrap();
-    let (vfs, editor) =
+    let (vfs, editor, _) =
         open_inputs(&[Source::Loose(base.path().to_owned())], Some(layer.path())).unwrap();
     let mut editor = editor.unwrap();
     let mut stream = Stream::new(vfs, Duration::ZERO);

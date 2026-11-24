@@ -10,7 +10,7 @@ fn editor_hlod_coalesces_committed_moves_and_waits_for_effective_pages() {
     let temp = tempfile::tempdir().unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let layer = temp.path().join("edits");
-    let (source, editor) = open_inputs(&[Source::Loose(fixture)], Some(&layer)).unwrap();
+    let (source, editor, _) = open_inputs(&[Source::Loose(fixture)], Some(&layer)).unwrap();
     let mut editor = editor.unwrap();
     let space = "courtyard";
     let scene = editor
@@ -259,7 +259,7 @@ fn editor_widgets_save_reopen() {
         None => tempfile::tempdir().unwrap(),
     };
     let open = || {
-        let (vfs, editor) =
+        let (vfs, editor, _) =
             open_inputs(&[Source::Loose(fixture.clone())], Some(dir.path())).unwrap();
         let mut editor = editor.unwrap();
         assert_eq!(editor.world.resident_scene_count(), 0);
@@ -526,7 +526,7 @@ fn editor_widgets_apply_portal_sides_and_opening_as_one_edit() {
     fs::write(index_path, serde_json::to_vec(&authored).unwrap()).unwrap();
     let layer = tempfile::tempdir().unwrap();
     let open = || {
-        let (vfs, editor) = open_inputs(
+        let (vfs, editor, _) = open_inputs(
             &[Source::Loose(source.path().to_owned())],
             Some(layer.path()),
         )
@@ -647,7 +647,7 @@ fn editor_widgets_virtualize_dense_placement_picker() {
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let layer = tempfile::tempdir().unwrap();
-    let (vfs, editor) = open_inputs(&[Source::Loose(fixture)], Some(layer.path())).unwrap();
+    let (vfs, editor, _) = open_inputs(&[Source::Loose(fixture)], Some(layer.path())).unwrap();
     let editor = editor.unwrap();
     let space = "courtyard";
     let scene_key = &editor.world.index().space(space).unwrap().scene;
@@ -755,7 +755,7 @@ fn editor_widgets_virtualize_dense_placement_picker() {
 fn viewport_selection_shares_combo_identity_and_preserves_the_draft() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let layer = tempfile::tempdir().unwrap();
-    let (vfs, editor) = open_inputs(&[Source::Loose(fixture)], Some(layer.path())).unwrap();
+    let (vfs, editor, _) = open_inputs(&[Source::Loose(fixture)], Some(layer.path())).unwrap();
     let mut editor = editor.unwrap();
     let space = "courtyard";
     let scene = editor

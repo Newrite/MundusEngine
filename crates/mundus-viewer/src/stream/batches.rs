@@ -319,7 +319,7 @@ mod tests {
             GroupPlacementBases::try_from(BTreeSet::from(["sculpture".to_owned()])).unwrap();
         let aligned = build(Some(Arc::new(bases)));
         assert_eq!(aligned.groups.len(), 3);
-        let group = |row| aligned.by_ordinal[row].unwrap();
+        let group = |row: usize| aligned.by_ordinal[row].unwrap();
         assert_eq!(group(0), group(1));
         assert_eq!(group(2), group(3));
         assert_eq!(group(4), group(5));
