@@ -3,6 +3,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 
+use super::physical::{LocalFallback, NativeLimits, PendingGrowth, Physical, SampleTicket};
+
 #[derive(Clone)]
 pub(super) struct Pool(Arc<Ledger>);
 
@@ -31,21 +33,135 @@ struct Ledger {
     host_committed: AtomicU64,
     observe_host_activity: AtomicBool,
     host_denied_attempts: AtomicU64,
+    physical_unified: AtomicBool,
+    physical_revision: AtomicU64,
 }
 
 #[derive(Default)]
 struct Observations {
     needs: [CoverageNeed; 2],
     last: usize,
-    gpu_committed_released: u128,
     host_committed_released: u128,
     host_activity: HostActivity,
+    backing: Option<Backing>,
+    test_mesh_growth_limit: Option<u64>,
+    test_mesh_growth_denial: Option<u64>,
+}
+
+#[derive(Default)]
+struct Backing {
+    budget: Physical,
+    fallback_local: u64,
+    fallback_unified: Option<u64>,
+    texture_live: u64,
+    texture_retiring: u64,
+    texture_released: u128,
+    texture_release_at_sample: u128,
+    mesh_live: u64,
+    mesh_copying: u64,
+    slab_created: u128,
+    mesh_created_before_observation: u128,
+    host_credit: u64,
+    host_release_at_sample: u128,
+    native_deficit: u128,
+}
+
+impl Backing {
+    fn uncredited_host(&self, host: u64, released: u128) -> u64 {
+        let surviving = u128::from(self.host_credit)
+            .saturating_sub(released - self.host_release_at_sample) as u64;
+        host.saturating_sub(surviving)
+    }
+
+    fn accounted(&self) -> u128 {
+        u128::from(self.texture_live)
+            + u128::from(self.mesh_live)
+            + u128::from(self.mesh_copying)
+            + self.mesh_created_before_observation
+            + u128::from(self.budget.pending_bytes())
+    }
+
+    fn shared_free(&self, host: u64, native: Option<u64>) -> u64 {
+        native
+            .or_else(|| {
+                self.fallback_unified.map(|limit| {
+                    u128::from(limit).saturating_sub(self.accounted() + u128::from(host)) as u64
+                })
+            })
+            .unwrap_or(u64::MAX)
+    }
+
+    fn free(&self, host: u64, uncredited: u64, transition: bool) -> u64 {
+        let native = self.budget.available_growth(uncredited, transition);
+        native
+            .local
+            .unwrap_or_else(|| {
+                u128::from(self.fallback_local).saturating_sub(self.accounted()) as u64
+            })
+            .min(self.shared_free(host, native.unified))
+    }
+
+    fn shared_fits(&self, host: u64, uncredited: u64, protected: u64) -> bool {
+        self.budget.overage(uncredited, false).unified == 0
+            && self.fallback_unified.is_none_or(|limit| {
+                self.accounted() + u128::from(host) + u128::from(protected) <= u128::from(limit)
+            })
+            && protected
+                <= self.shared_free(
+                    host,
+                    self.budget.available_growth(uncredited, false).unified,
+                )
+    }
+
+    fn shortage(&self, retained_host: u64) -> u128 {
+        let live = u128::from(self.texture_live)
+            + u128::from(self.mesh_live)
+            + self.mesh_created_before_observation;
+        let local = if self.budget.needs_local_fallback() {
+            live.saturating_sub(u128::from(self.fallback_local))
+        } else {
+            0
+        };
+        let unified = self.fallback_unified.map_or(0, |limit| {
+            (live + u128::from(retained_host)).saturating_sub(u128::from(limit))
+        });
+        let observed = self
+            .native_deficit
+            .saturating_sub(self.texture_released - self.texture_release_at_sample);
+        local
+            .max(unified)
+            .max(observed)
+            .saturating_sub(u128::from(self.texture_retiring))
+    }
+
+    fn reserve(
+        &mut self,
+        bytes: u64,
+        protected: u64,
+        host: u64,
+        released: u128,
+        transition: bool,
+    ) -> Option<PendingGrowth> {
+        let uncredited = self.uncredited_host(host, released);
+        if bytes == 0 {
+            return self
+                .budget
+                .try_reserve(0, uncredited, transition, LocalFallback::Granted);
+        }
+        let free = self.free(host, uncredited, transition);
+        if bytes.checked_add(protected)? > free {
+            return None;
+        }
+        self.budget
+            .try_reserve(bytes, uncredited, transition, LocalFallback::Granted)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
 struct CoverageNeed {
     gpu: u64,
     host: u64,
+    physical: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +182,21 @@ pub(crate) struct Lease {
     state: State,
     replacement: bool,
     host: HostCharge,
+    physical: TextureBacking,
+}
+
+#[derive(Default)]
+enum TextureBacking {
+    #[default]
+    None,
+    Pending(PendingGrowth),
+    Live,
+}
+
+pub(super) struct MeshGrowth {
+    pool: Pool,
+    permit: Option<PendingGrowth>,
+    bytes: u64,
 }
 
 /// Mapped staging buffers remain charged while the queue can still read them.
@@ -140,9 +271,7 @@ pub(super) struct HostActivity {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct NativeSampleBasis {
-    pub(super) gpu_committed: u64,
     pub(super) host_committed: u64,
-    pub(super) gpu_released: u128,
     pub(super) host_released: u128,
 }
 
@@ -167,6 +296,139 @@ impl Pool {
         Account {
             pool: self.clone(),
             consumer,
+        }
+    }
+
+    pub(super) fn enable_physical(&self, fallback_local: u64, fallback_host: u64) {
+        let state = &self.0;
+        let mut observation = state.observations.lock().unwrap();
+        assert!(observation.backing.is_none());
+        observation.backing = Some(Backing {
+            fallback_local,
+            fallback_unified: Some(fallback_host),
+            ..Default::default()
+        });
+        state.physical_unified.store(true, Relaxed);
+    }
+
+    pub(super) fn start_physical_sample(&self) -> (SampleTicket, NativeSampleBasis) {
+        let state = &self.0;
+        let mut observation = state.observations.lock().unwrap();
+        let basis = self.native_sample_basis_locked(&observation);
+        let backing = observation
+            .backing
+            .as_mut()
+            .expect("physical budget enabled");
+        (backing.budget.start_sample(), basis)
+    }
+
+    pub(super) fn apply_physical_sample(
+        &self,
+        ticket: SampleTicket,
+        limits: NativeLimits,
+        host_start: NativeSampleBasis,
+        fallback_unified: Option<u64>,
+    ) -> u64 {
+        let state = &self.0;
+        let mut observation = state.observations.lock().unwrap();
+        let released = observation.host_committed_released;
+        let host_credit = (u128::from(host_start.host_committed)
+            .saturating_sub(released.saturating_sub(host_start.host_released))
+            as u64)
+            .min(self.host_committed());
+        let backing = observation
+            .backing
+            .as_mut()
+            .expect("physical budget enabled");
+        if backing.budget.apply_sample(ticket, limits) {
+            backing.host_credit = host_credit;
+            backing.host_release_at_sample = released;
+            backing.texture_release_at_sample = backing.texture_released;
+            backing.fallback_unified = fallback_unified;
+            backing.native_deficit = [limits.local, limits.unified]
+                .into_iter()
+                .flatten()
+                .map(|limit| limit.target.min(limit.hard).min(0).unsigned_abs())
+                .max()
+                .unwrap_or_default();
+            state.physical_unified.store(
+                limits.unified.is_some() || fallback_unified.is_some(),
+                Relaxed,
+            );
+            state.physical_revision.fetch_add(1, Relaxed);
+        }
+        host_credit
+    }
+
+    pub(super) fn physical_revision(&self) -> u64 {
+        self.0.physical_revision.load(Relaxed)
+    }
+
+    /// Optional route-only ceiling for one positive mesh backing request.
+    pub(super) fn set_test_mesh_growth_limit(&self, limit: Option<u64>) {
+        let state = &self.0;
+        let mut observation = state.observations.lock().unwrap();
+        observation.test_mesh_growth_denial = None;
+        if observation.test_mesh_growth_limit != limit {
+            observation.test_mesh_growth_limit = limit;
+            state.physical_revision.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(super) fn test_mesh_growth_denial(&self) -> Option<u64> {
+        self.0.observations.lock().unwrap().test_mesh_growth_denial
+    }
+
+    pub(super) fn reserve_mesh_growth(&self, bytes: u64, coverage: bool) -> Option<MeshGrowth> {
+        let state = &self.0;
+        let mut observation = state.observations.lock().unwrap();
+        if observation
+            .test_mesh_growth_limit
+            .is_some_and(|limit| bytes > limit)
+        {
+            observation.test_mesh_growth_denial = Some(bytes);
+            return None;
+        }
+        let protected = self
+            .coverage_claim(&observation)
+            .filter(|&(owner, _)| !coverage || owner != Consumer::Mesh as usize);
+        let protected = protected.map_or_else(CoverageNeed::default, |(_, need)| need);
+        let host = state
+            .host_reserved
+            .load(Relaxed)
+            .checked_add(protected.host)?;
+        let released = observation.host_committed_released;
+        let backing = observation.backing.as_mut()?;
+        let permit = backing.reserve(bytes, protected.physical, host, released, false)?;
+        Some(MeshGrowth {
+            pool: self.clone(),
+            permit: Some(permit),
+            bytes,
+        })
+    }
+
+    pub(super) fn observe_mesh_backing(&self, current: u64, copying: u64, created: u128) {
+        let state = &self.0;
+        let mut observation = state.observations.lock().unwrap();
+        let Some(backing) = &mut observation.backing else {
+            return;
+        };
+        let before = backing.accounted();
+        // A renderer reset publishes its new allocator counter before grants.
+        let increment = created.checked_sub(backing.slab_created).unwrap_or(created);
+        let unmanaged = increment
+            .checked_sub(backing.mesh_created_before_observation)
+            .expect("managed backing creation is present in the allocator receipt");
+        backing
+            .budget
+            .record_unmanaged_creation(unmanaged)
+            .expect("mesh backing growth is representable");
+        backing.slab_created = created;
+        backing.mesh_created_before_observation = 0;
+        backing.mesh_live = current;
+        backing.mesh_copying = copying;
+        if backing.accounted() < before {
+            state.physical_revision.fetch_add(1, Relaxed);
         }
     }
 
@@ -210,6 +472,7 @@ impl Pool {
         self.0.reserved.load(Relaxed)
     }
 
+    #[cfg(test)]
     pub(super) fn committed(&self) -> u64 {
         self.reserved().saturating_sub(self.0.pending.load(Relaxed))
     }
@@ -223,12 +486,15 @@ impl Pool {
     /// Capture committed backing and cumulative releases together. A later
     /// observation can discount anything released during sampling, even if
     /// new allocations bring the committed byte totals back to the same values.
-    pub(super) fn native_sample_basis(&self) -> NativeSampleBasis {
+    #[cfg(test)]
+    fn native_sample_basis(&self) -> NativeSampleBasis {
         let observations = self.0.observations.lock().unwrap();
+        self.native_sample_basis_locked(&observations)
+    }
+
+    fn native_sample_basis_locked(&self, observations: &Observations) -> NativeSampleBasis {
         NativeSampleBasis {
-            gpu_committed: self.committed(),
             host_committed: self.host_committed(),
-            gpu_released: observations.gpu_committed_released,
             host_released: observations.host_committed_released,
         }
     }
@@ -366,15 +632,19 @@ impl Account {
             self.pool
                 .coverage_claim(&coverage)
                 .map_or_else(CoverageNeed::default, |(_, need)| need),
+            &coverage,
         )
     }
 
     pub(crate) fn coverage_free(&self) -> u64 {
         let coverage = self.pool.0.observations.lock().unwrap();
-        self.available(self.coverage_protection(self.pool.coverage_claim(&coverage)))
+        self.available(
+            self.coverage_protection(self.pool.coverage_claim(&coverage)),
+            &coverage,
+        )
     }
 
-    fn available(&self, protected: CoverageNeed) -> u64 {
+    fn available(&self, protected: CoverageNeed, observation: &Observations) -> u64 {
         let state = &self.pool.0;
         // Physical host pressure consumes GPU headroom only when the two
         // domains share RAM. Admission still checks the independent host cap.
@@ -385,11 +655,26 @@ impl Account {
         let unified = state
             .active_unified_limit(&state.unified_limit)
             .map_or(u64::MAX, |limit| limit.saturating_sub(host));
-        self.pool
+        let logical = self
+            .pool
             .limit()
             .min(unified)
             .saturating_sub(protected.gpu)
-            .saturating_sub(self.pool.reserved())
+            .saturating_sub(self.pool.reserved());
+        logical.min(
+            self.physical_free(observation, host, false)
+                .saturating_sub(protected.physical),
+        )
+    }
+
+    fn physical_free(&self, observation: &Observations, host: u64, transition: bool) -> u64 {
+        if matches!(self.consumer, Consumer::Texture)
+            && let Some(backing) = &observation.backing
+        {
+            let uncredited = backing.uncredited_host(host, observation.host_committed_released);
+            return backing.free(host, uncredited, transition);
+        }
+        u64::MAX
     }
 
     fn coverage_protection(&self, claim: Option<(usize, CoverageNeed)>) -> CoverageNeed {
@@ -402,8 +687,8 @@ impl Account {
         self.pool.limit()
     }
 
-    /// Advisory host bytes left after the proposed GPU charge. This reads
-    /// only atomics so a candidate scan can skip work when host is the blocker.
+    /// Advisory host bytes left after the proposed GPU charge. Discrete
+    /// adapters can determine this from the independent host charge alone.
     /// The final admission checks the same limits together under the lock.
     pub(crate) fn host_headroom(&self, gpu_bytes: u64, replacement: bool) -> u64 {
         let state = &self.pool.0;
@@ -419,11 +704,33 @@ impl Account {
                     .saturating_sub(self.pool.reserved())
                     .saturating_sub(gpu_bytes)
             });
-        state
+        let host = state.host_reserved.load(Relaxed);
+        let independent = state
             .host_limit
             .load(Relaxed)
             .min(unified_host)
-            .saturating_sub(state.host_reserved.load(Relaxed))
+            .saturating_sub(host);
+        if !state.physical_unified.load(Relaxed) {
+            return independent;
+        }
+        let observation = state.observations.lock().unwrap();
+        let backing = observation
+            .backing
+            .as_ref()
+            .expect("physical budget enabled");
+        let host = state.host_reserved.load(Relaxed);
+        let uncredited = backing.uncredited_host(host, observation.host_committed_released);
+        let physical = if matches!(self.consumer, Consumer::Texture) {
+            gpu_bytes
+        } else {
+            0
+        };
+        let native = backing.budget.available_growth(uncredited, replacement);
+        independent.min(
+            backing
+                .shared_free(host, native.unified)
+                .saturating_sub(physical),
+        )
     }
 
     /// The texture scheduler has a current, GPU-fitting candidate whose
@@ -449,14 +756,27 @@ impl Account {
     pub(crate) fn set_staged_coverage_need(&self, request: Option<(u64, u64)>) {
         let (gpu, host) = request.unwrap_or_default();
         self.pool.0.observations.lock().unwrap().needs[self.consumer as usize] =
-            CoverageNeed { gpu, host };
+            self.coverage_need(gpu, host);
+    }
+
+    fn coverage_need(&self, gpu: u64, host: u64) -> CoverageNeed {
+        let physical = if matches!(self.consumer, Consumer::Texture) {
+            gpu
+        } else {
+            0
+        };
+        CoverageNeed {
+            gpu,
+            host,
+            physical,
+        }
     }
 
     /// Check whether a candidate can request reclaim, including GPU bytes
     /// that may become available on UMA. Final admission checks live charges.
     pub(crate) fn can_request_coverage(&self, gpu: u64, host: u64) -> bool {
         self.pool.can_request_coverage(
-            CoverageNeed { gpu, host },
+            self.coverage_need(gpu, host),
             self.pool.0.host_reclaimable.load(Relaxed),
         )
     }
@@ -487,10 +807,14 @@ impl Account {
 
     pub(crate) fn pressure(&self) -> u64 {
         let coverage = self.pool.0.observations.lock().unwrap();
-        self.pressure_for(self.pool.coverage_claim(&coverage))
+        self.pressure_for(self.pool.coverage_claim(&coverage), &coverage)
     }
 
-    fn pressure_for(&self, claim: Option<(usize, CoverageNeed)>) -> u64 {
+    fn pressure_for(
+        &self,
+        claim: Option<(usize, CoverageNeed)>,
+        observation: &Observations,
+    ) -> u64 {
         let state = &self.pool.0;
         let need = claim.map_or_else(CoverageNeed::default, |(_, need)| need);
         let gpu_demand = u128::from(self.pool.reserved()) + u128::from(need.gpu);
@@ -508,7 +832,16 @@ impl Account {
                 let relief = u128::from(limit) + gpu_relief + u128::from(retiring_host);
                 demand.saturating_sub(relief)
             });
-        u64::try_from(gpu.max(unified)).unwrap_or(u64::MAX)
+        let backing = if matches!(self.consumer, Consumer::Texture) {
+            observation.backing.as_ref().map_or(0, |backing| {
+                backing
+                    .shortage(state.live_host_retained())
+                    .saturating_sub(u128::from(state.replacement_source.load(Relaxed)))
+            })
+        } else {
+            0
+        };
+        u64::try_from(gpu.max(unified).max(backing)).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn allows_growth(&self) -> bool {
@@ -522,8 +855,8 @@ impl Account {
             .checked_sub(state.host_reserved.load(Relaxed));
         state.replacement_source.load(Relaxed) == 0
             && host.is_some_and(|free| protected.host <= free)
-            && self.available(protected) > 0
-            && self.pressure_for(claim) == 0
+            && self.available(protected, &coverage) > 0
+            && self.pressure_for(claim, &coverage) == 0
     }
 
     pub(crate) fn reserve(&self, bytes: u64) -> Option<Lease> {
@@ -550,7 +883,7 @@ impl Account {
     pub(crate) fn replacement_headroom(&self) -> u64 {
         let state = &self.pool.0;
         let coverage = state.observations.lock().unwrap();
-        if self.pressure_for(self.pool.coverage_claim(&coverage)) == 0
+        if self.pressure_for(self.pool.coverage_claim(&coverage), &coverage) == 0
             || state.replacement_source.load(Relaxed) != 0
         {
             return 0;
@@ -560,6 +893,7 @@ impl Account {
             .load(Relaxed)
             .min(state.unified_gpu_limit(&state.unified_hard_limit))
             .saturating_sub(self.pool.reserved())
+            .min(self.physical_free(&coverage, state.host_reserved.load(Relaxed), true))
     }
 
     pub(crate) fn reserve_replacement(&self, bytes: u64, incumbent: &Lease) -> Option<Lease> {
@@ -601,7 +935,7 @@ impl Account {
                     || incumbent.account.consumer as usize != self.consumer as usize
                     || !Arc::ptr_eq(&incumbent.account.pool.0, state)
                     || state.replacement_source.load(Relaxed) != 0
-                    || self.pressure_for(claim) == 0
+                    || self.pressure_for(claim, &coverage) == 0
                 {
                     return None;
                 }
@@ -634,6 +968,25 @@ impl Account {
         if gpu_with_coverage > unified_limit {
             return None;
         }
+        let mut physical = TextureBacking::None;
+        let released = coverage.host_committed_released;
+        if let Some(backing) = &mut coverage.backing {
+            let transition = replacement_source != 0;
+            if matches!(self.consumer, Consumer::Texture) && bytes > 0 {
+                physical = TextureBacking::Pending(backing.reserve(
+                    bytes,
+                    protected.physical,
+                    host_with_coverage,
+                    released,
+                    transition,
+                )?);
+            } else if host_peak > 0 {
+                let uncredited = backing.uncredited_host(host_with_coverage, released);
+                if !backing.shared_fits(host_with_coverage, uncredited, protected.physical) {
+                    return None;
+                }
+            }
+        }
         // Commit both charges and the replacement claim together. No partial
         // reservation is visible to another admission or a snapshot.
         if replacement_source != 0 {
@@ -656,6 +1009,7 @@ impl Account {
             bytes,
             state: State::Pending,
             replacement: replacement_source != 0,
+            physical,
             host: HostCharge::Pending {
                 peak: host_peak,
                 upload,
@@ -699,7 +1053,8 @@ impl Lease {
 
         let pool = &self.account.pool;
         let ledger = &pool.0;
-        let _observation = ledger.observations.lock().unwrap();
+        let mut observation = ledger.observations.lock().unwrap();
+        commit_texture(&mut self.physical, self.bytes, &mut observation);
         confirm(ledger, self.account.consumer, &mut self.state, self.bytes);
         ledger
             .host_reserved
@@ -713,6 +1068,9 @@ impl Lease {
             committed,
             optional: false,
         };
+        if peak > upload + retained && ledger.physical_unified.load(Relaxed) {
+            ledger.physical_revision.fetch_add(1, Relaxed);
+        }
         let upload = (upload != 0).then(|| UploadLease {
             pool: pool.clone(),
             bytes: upload,
@@ -722,6 +1080,7 @@ impl Lease {
             bytes: 0,
             state: State::Resident,
             replacement: false,
+            physical: TextureBacking::None,
             host: HostCharge::Retained {
                 reserved: optional,
                 committed: 0,
@@ -735,6 +1094,12 @@ impl Lease {
         debug_assert_ne!(self.state, State::Retiring);
         let ledger = &self.account.pool.0;
         let mut observations = ledger.observations.lock().unwrap();
+        // An unverified texture can have reached the device. Only an
+        // abandoned read cancels its physical reservation without creation.
+        commit_texture(&mut self.physical, self.bytes, &mut observations);
+        if matches!(self.physical, TextureBacking::Live) {
+            observations.backing.as_mut().unwrap().texture_retiring += self.bytes;
+        }
         // A rejected GPU allocation can still own memory. Preserve its host
         // charge through retirement even when preparation wasn't verified.
         confirm(ledger, self.account.consumer, &mut self.state, self.bytes);
@@ -770,6 +1135,21 @@ impl Lease {
     }
 }
 
+fn commit_texture(texture: &mut TextureBacking, bytes: u64, observation: &mut Observations) {
+    if matches!(texture, TextureBacking::Pending(_)) {
+        let TextureBacking::Pending(permit) = std::mem::replace(texture, TextureBacking::Live)
+        else {
+            unreachable!();
+        };
+        let backing = observation
+            .backing
+            .as_mut()
+            .expect("live texture belongs to physical budget");
+        backing.budget.finish(permit, bytes);
+        backing.texture_live += bytes;
+    }
+}
+
 fn confirm(ledger: &Ledger, consumer: Consumer, state: &mut State, bytes: u64) {
     if *state == State::Pending {
         ledger.pending.fetch_sub(bytes, Relaxed);
@@ -788,6 +1168,25 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let pool = &self.account.pool.0;
         let mut observations = pool.observations.lock().unwrap();
+        let mut revise = false;
+        if let Some(backing) = &mut observations.backing {
+            match std::mem::take(&mut self.physical) {
+                TextureBacking::Pending(permit) => {
+                    backing.budget.finish(permit, 0);
+                    revise = true;
+                }
+                TextureBacking::Live => {
+                    backing.texture_live -= self.bytes;
+                    backing.texture_released += u128::from(self.bytes);
+                    if self.state == State::Retiring {
+                        backing.texture_retiring -= self.bytes;
+                    }
+                    revise =
+                        backing.budget.needs_local_fallback() || backing.fallback_unified.is_some();
+                }
+                TextureBacking::None => {}
+            }
+        }
         pool.streams[self.account.consumer as usize].fetch_sub(self.bytes, Relaxed);
         // Publish the released capacity before clearing the reclaim already in
         // flight, so a concurrent pressure check cannot over-evict.
@@ -795,6 +1194,7 @@ impl Drop for Lease {
         match self.host {
             HostCharge::Pending { peak, .. } => {
                 pool.host_reserved.fetch_sub(peak, Relaxed);
+                revise |= peak != 0 && pool.physical_unified.load(Relaxed);
             }
             HostCharge::Retained {
                 reserved,
@@ -805,6 +1205,7 @@ impl Drop for Lease {
                 pool.host_retained.fetch_sub(reserved, Relaxed);
                 pool.host_committed.fetch_sub(committed, Relaxed);
                 observations.host_committed_released += u128::from(committed);
+                revise |= reserved != 0 && pool.physical_unified.load(Relaxed);
                 if self.state == State::Retiring {
                     pool.host_retiring.fetch_sub(reserved, Relaxed);
                 } else if optional {
@@ -822,8 +1223,8 @@ impl Drop for Lease {
                 pool.released.fetch_add(self.bytes, Relaxed);
             }
         }
-        if self.state != State::Pending {
-            observations.gpu_committed_released += u128::from(self.bytes);
+        if revise {
+            pool.physical_revision.fetch_add(1, Relaxed);
         }
         clear_replacement(pool, &mut self.replacement);
     }
@@ -837,6 +1238,39 @@ impl Drop for UploadLease {
         pool.host_uploading.fetch_sub(self.bytes, Relaxed);
         if pool.observe_host_activity.load(Relaxed) {
             observation.host_activity.upload_completed_bytes += u128::from(self.bytes);
+        }
+        if pool.physical_unified.load(Relaxed) {
+            pool.physical_revision.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+impl MeshGrowth {
+    pub(super) fn commit(mut self) {
+        let state = &self.pool.0;
+        let mut observation = state.observations.lock().unwrap();
+        let backing = observation
+            .backing
+            .as_mut()
+            .expect("mesh permit belongs to physical budget");
+        backing
+            .budget
+            .finish(self.permit.take().unwrap(), self.bytes);
+        backing.mesh_created_before_observation += u128::from(self.bytes);
+    }
+}
+
+impl Drop for MeshGrowth {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            let state = &self.pool.0;
+            let mut observation = state.observations.lock().unwrap();
+            let backing = observation
+                .backing
+                .as_mut()
+                .expect("mesh permit belongs to physical budget");
+            backing.budget.finish(permit, 0);
+            state.physical_revision.fetch_add(1, Relaxed);
         }
     }
 }
@@ -1128,8 +1562,7 @@ mod tests {
         let mut previous = mesh.reserve_staged(80, 30, 10).unwrap();
         let upload = previous.confirm_upload(15, 12).unwrap();
         let start = pool.native_sample_basis();
-        assert_eq!((start.gpu_committed, start.host_committed), (80, 12));
-        assert_eq!((start.gpu_released, start.host_released), (0, 0));
+        assert_eq!((start.host_committed, start.host_released), (12, 0));
 
         let pending = texture.reserve_staged(20, 10, 5).unwrap();
         drop(pending);
@@ -1138,20 +1571,126 @@ mod tests {
 
         previous.retire();
         let retiring = pool.native_sample_basis();
-        assert_eq!((retiring.gpu_committed, retiring.host_committed), (80, 0));
-        assert_eq!((retiring.gpu_released, retiring.host_released), (0, 12));
+        assert_eq!((retiring.host_committed, retiring.host_released), (0, 12));
         assert_eq!(pool.host_snapshot().retained, 15);
         drop(previous);
 
         let mut replacement = mesh.reserve_staged(80, 30, 10).unwrap();
         let upload = replacement.confirm_upload(15, 12).unwrap();
         let receipt = pool.native_sample_basis();
-        assert_eq!((receipt.gpu_committed, receipt.host_committed), (80, 12));
-        assert_eq!((receipt.gpu_released, receipt.host_released), (80, 12));
+        assert_eq!((receipt.host_committed, receipt.host_released), (12, 12));
         drop(upload);
         drop(replacement);
         let released = pool.native_sample_basis();
-        assert_eq!((released.gpu_committed, released.host_committed), (0, 0));
-        assert_eq!((released.gpu_released, released.host_released), (160, 24));
+        assert_eq!((released.host_committed, released.host_released), (0, 24));
+    }
+
+    fn physical_sample(pool: &Pool, local: Option<i128>, unified: Option<i128>) -> u64 {
+        use super::super::physical::Headroom;
+        let same = |available| Headroom {
+            target: available,
+            hard: available,
+        };
+        let (ticket, basis) = pool.start_physical_sample();
+        pool.apply_physical_sample(
+            ticket,
+            NativeLimits {
+                local: local.map(same),
+                unified: unified.map(same),
+            },
+            basis,
+            None,
+        )
+    }
+
+    #[test]
+    fn known_backing_fallback_counts_copy_overlap_and_new_grants_before_observation() {
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        physical_sample(&pool, None, None);
+        pool.observe_mesh_backing(60, 20, 80);
+        pool.reserve_mesh_growth(20, false).unwrap().commit();
+        assert!(pool.reserve_mesh_growth(1, false).is_none());
+        pool.observe_mesh_backing(80, 20, 100);
+        physical_sample(&pool, None, None);
+        assert!(pool.reserve_mesh_growth(1, false).is_none());
+        pool.observe_mesh_backing(80, 0, 100);
+        assert!(pool.reserve_mesh_growth(20, false).is_some());
+    }
+
+    #[test]
+    fn gross_native_budget_charges_unmanaged_and_managed_once_and_never_refunds_retirement() {
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        physical_sample(&pool, Some(100), None);
+        pool.observe_mesh_backing(30, 0, 30);
+        pool.reserve_mesh_growth(40, false).unwrap().commit();
+        pool.observe_mesh_backing(70, 0, 70);
+        let texture = pool.account(Consumer::Texture);
+        let read = texture.reserve_staged(30, 0, 0).unwrap();
+        assert!(pool.reserve_mesh_growth(1, false).is_none());
+        drop(read);
+        let mut image = texture.reserve_staged(30, 0, 0).unwrap();
+        drop(image.confirm_upload(0, 0));
+        image.retire();
+        drop(image);
+        assert!(pool.reserve_mesh_growth(1, false).is_none());
+        let mesh = pool.account(Consumer::Mesh);
+        assert!(mesh.reserve_staged(200, 20, 5).is_some());
+        assert_eq!((texture.pressure(), mesh.pressure()), (0, 0));
+        physical_sample(&pool, Some(30), None);
+        assert!(pool.reserve_mesh_growth(30, false).is_some());
+    }
+
+    #[test]
+    fn essential_texture_protects_physical_growth_and_unified_host_is_separate_from_slots() {
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        physical_sample(&pool, Some(100), Some(40));
+        let mesh = pool.account(Consumer::Mesh);
+        let texture = pool.account(Consumer::Texture);
+        let large_reused_mesh = mesh.reserve_coverage_staged(500, 10, 5).unwrap();
+        texture.set_staged_coverage_need(Some((15, 5)));
+        assert!(pool.reserve_mesh_growth(11, false).is_none());
+        let permitted = pool.reserve_mesh_growth(10, false).unwrap();
+        let image = texture.reserve_coverage_staged(15, 5, 0).unwrap();
+        assert!(mesh.reserve_staged(1, 1, 0).is_none());
+        drop((permitted, image, large_reused_mesh));
+        assert!(mesh.reserve_staged(500, 40, 0).is_some());
+    }
+
+    #[test]
+    fn observed_shortage_reclaims_only_textures_and_waits_for_the_next_sample() {
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        let texture = pool.account(Consumer::Texture);
+        let mesh = pool.account(Consumer::Mesh);
+        let mut image = texture.reserve(20).unwrap();
+        drop(image.confirm_upload(0, 0));
+        physical_sample(&pool, Some(-15), None);
+        assert_eq!((texture.pressure(), mesh.pressure()), (15, 0));
+        image.retire();
+        assert_eq!(texture.pressure(), 0);
+        drop(image);
+        assert_eq!(texture.pressure(), 0);
+        assert!(texture.reserve(1).is_none());
+        assert!(mesh.reserve(100).is_some());
+    }
+
+    #[test]
+    fn route_growth_ceiling_records_a_positive_offer_and_leaves_reuse_available() {
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        physical_sample(&pool, Some(100), None);
+        pool.set_test_mesh_growth_limit(Some(0));
+        assert!(pool.reserve_mesh_growth(0, false).is_some());
+        assert_eq!(pool.test_mesh_growth_denial(), None);
+        assert!(pool.reserve_mesh_growth(40, false).is_none());
+        assert_eq!(pool.test_mesh_growth_denial(), Some(40));
+        let revision = pool.physical_revision();
+        pool.set_test_mesh_growth_limit(None);
+        assert_eq!(pool.test_mesh_growth_denial(), None);
+        assert_ne!(pool.physical_revision(), revision);
+        assert!(pool.reserve_mesh_growth(40, false).is_some());
     }
 }
