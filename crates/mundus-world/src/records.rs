@@ -618,7 +618,8 @@ impl Placement {
         Ok(())
     }
 
-    pub(crate) fn bounds_in_space<'a>(
+    /// Conservative world-space bounds, checked against the containing space.
+    pub fn bounds_in_space<'a>(
         &self,
         space: &Space,
         find_base: impl Fn(&str) -> Option<&'a BaseObject>,

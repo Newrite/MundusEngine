@@ -33,6 +33,14 @@ pub struct PlacementPageId {
     pub shard: u64,
 }
 
+impl PlacementPageId {
+    pub const MAX_ROWS: usize = PAGE_ROWS;
+
+    pub fn cell_for_pose(pose: crate::Pose) -> [i128; 2] {
+        pose_cell(pose)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementPage {

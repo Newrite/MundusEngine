@@ -882,6 +882,17 @@ impl Stream {
         }
     }
 
+    pub(crate) fn placement_changed_at(&mut self, space: &str, ordinal: usize) {
+        self.placement_changed(space);
+        if let Some(pages) = self
+            .resident
+            .get_mut(space)
+            .and_then(|room| room.pages.as_mut())
+        {
+            pages.mark_editor_change(ordinal);
+        }
+    }
+
     pub(crate) fn sun_changed(&mut self, space: &str, sun: Sun) {
         if let Some(room) = self.resident.get_mut(space) {
             room.pending_sun = Some(sun);
@@ -1031,7 +1042,9 @@ impl Stream {
         main_camera: Entity,
     ) -> Option<PlacementPickContext> {
         let room = self.resident.get(space)?;
-        if !self.aperture_ready || !room.placements.index.is_pickable() {
+        let pickable = room.placements.index.is_pickable()
+            || room.pages.as_ref().is_some_and(PageRoom::is_authoring);
+        if !self.aperture_ready || !pickable {
             return None;
         }
         (room.ready_view()?.camera == main_camera).then_some(PlacementPickContext {
@@ -1051,11 +1064,30 @@ impl Stream {
         if self.placement_pick_context(space, context.camera)? != context {
             return None;
         }
-        self.resident
-            .get(space)?
-            .placements
-            .index
-            .pick_hit(ray, max_distance)
+        let room = self.resident.get(space)?;
+        if let Some(pages) = &room.pages {
+            pages.pick(ray, max_distance)
+        } else {
+            room.placements.index.pick_hit(ray, max_distance)
+        }
+    }
+
+    pub(crate) fn placement_pick_is_current(
+        &self,
+        space: &str,
+        context: PlacementPickContext,
+        ordinal: usize,
+        draw_page: Option<Entity>,
+    ) -> bool {
+        if self.placement_pick_context(space, context.camera) != Some(context) {
+            return false;
+        }
+        let room = &self.resident[space];
+        match (&room.pages, draw_page) {
+            (Some(pages), Some(owner)) => pages.owns_pick(ordinal, owner),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     #[cfg(test)]
@@ -1184,13 +1216,19 @@ impl Stream {
         self.resident.keys().map(String::as_str)
     }
 
+    fn has_placement_pages(&self, space: &str) -> bool {
+        self.resident
+            .get(space)
+            .is_some_and(|room| room.pages.is_some())
+    }
+
     /// Pinned data for a worker building geometry for this room generation.
     pub(crate) fn placement_page_source(
         &self,
         space: &str,
     ) -> Option<(Entity, &Arc<PlacementPages>)> {
         let room = self.resident.get(space)?;
-        Some((room.root, &room.pages.as_ref()?.source))
+        Some((room.root, room.pages.as_ref()?.packed_source()?))
     }
 
     /// Consume the verified room set once, before a room worker can observe it.
@@ -1681,7 +1719,9 @@ impl Stream {
         self.resident.get(space).is_none_or(|room| {
             room.pages
                 .as_ref()
-                .is_none_or(|pages| pages.covered_pose(pose))
+                .is_none_or(|pages| {
+                    room.revision == room.requested_revision && pages.covered_pose(pose)
+                })
         })
     }
 
@@ -2592,6 +2632,9 @@ pub fn gpu_readiness(
                 }
                 if let Some(pages) = &mut room.pages {
                     let mut shadow_became_ready = false;
+                    let packed_source = trace_placement_draws
+                        .then(|| pages.packed_source().cloned())
+                        .flatten();
                     for (id, page) in &mut pages.resident {
                         if let Some(view) = page.preparation.check()
                             && shadows_for(view)?.is_some()
@@ -2607,7 +2650,8 @@ pub fn gpu_readiness(
                             }
                             debug!(space = name, ?id, generation = ?room.root, "placement page GPU ready");
                         }
-                        if trace_placement_draws && page.draws.ray_watch.pending()
+                        if let Some(source) = &packed_source
+                            && page.draws.ray_watch.pending()
                             && let Some(view) = page.draws.ray_watch.check()
                             && matches!(page.preparation, Preparation::Ready(raster) if raster == view)
                             && shadows_for(view)?.is_some()
@@ -2616,7 +2660,7 @@ pub fn gpu_readiness(
                                 if let Some(proofs) = ray_proofs.as_deref_mut() {
                                     proofs.extract(world, ray_draws::Owner {
                                         space: name, room: room.root, layer: room.layer, view,
-                                        id: *id, source: &pages.source, revision: room.revision,
+                                        id: *id, source, revision: room.revision,
                                     }, &mut page.draws, &mut ray_budget, extracted_mesh);
                                 }
                             } else if placement_ready(view, &page.draws)? {
@@ -2753,10 +2797,31 @@ pub fn stream_spaces(
                 .as_ref()
                 .map_or(usize::MAX, |d| d.limits().max_texture_dimension_2d as usize),
         );
+    let mut refreshed_catalogs = 0;
     for (name, room) in &mut stream.resident {
         let Some(pages) = &mut room.pages else {
             continue;
         };
+        if pages.is_authoring() && room.revision != room.requested_revision {
+            let Some(scene) = editor.as_ref().and_then(|editor| editor.world.scene(name)) else {
+                error!(
+                    space = name,
+                    "placement page catalog lost its authored scene"
+                );
+                exit.write(AppExit::error());
+                return;
+            };
+            let space = index.space(name).expect("resident authored space");
+            if let Err(error) =
+                pages.update_authoring(scene, space, &index, room.requested_revision)
+            {
+                error!(space = name, %error, "updating authored placement page catalog");
+                exit.write(AppExit::error());
+                return;
+            }
+            room.revision = room.requested_revision;
+            refreshed_catalogs += 1;
+        }
         let main = name == &pilot.space;
         let (eye, far) = if main {
             (pilot.pose, exterior.main_far())
@@ -2789,6 +2854,7 @@ pub fn stream_spaces(
             water.planar_height_meters.filter(|_| !room.water_draws.is_empty())
         });
         pages.demand(
+            name,
             eye,
             attempted,
             placement_pages::ViewSettings {
@@ -2802,6 +2868,7 @@ pub fn stream_spaces(
             },
         );
     }
+    stream.placement_revision += refreshed_catalogs;
     placement_pages::reclaim_model_page(
         &mut stream,
         &pilot.space,
@@ -2857,7 +2924,13 @@ pub fn stream_spaces(
                             .resident
                             .get_mut(&load.space)
                             .expect("current pose request");
-                        authoring::apply_poses(room, &load.space, poses, &mut commands);
+                        authoring::apply_poses(
+                            &mut room.placements,
+                            &mut room.preparation,
+                            &load.space,
+                            poses,
+                            &mut commands,
+                        );
                         room.revision = load.revision;
                         stream.placement_revision += 1;
                         event = "refresh";
@@ -3107,12 +3180,19 @@ pub fn stream_spaces(
                     .is_some_and(|r| r.revision == r.requested_revision)
         });
     let Some(name) = next else {
-        if stream.placement_page_source(&pilot.space).is_some()
-            || target.is_some_and(|target| stream.placement_page_source(target).is_some())
+        if stream.has_placement_pages(&pilot.space)
+            || target.is_some_and(|target| stream.has_placement_pages(target))
         {
             let started = Instant::now();
             let before = stream.page_work.active_reads();
-            placement_pages::schedule(&mut stream, &index, &pilot.space, target, device.as_deref());
+            placement_pages::schedule(
+                &mut stream,
+                &index,
+                editor.as_deref(),
+                &pilot.space,
+                target,
+                device.as_deref(),
+            );
             let submitted = stream.page_work.active_reads() - before;
             if submitted != 0 {
                 debug!(submitted, dispatch_us = %started.elapsed().as_micros(), "placement page dispatch");
@@ -3186,7 +3266,7 @@ pub fn stream_spaces(
             let result = if let Some(input) = input {
                 input.prepare(
                     &vfs,
-                    space.bounds,
+                    &space,
                     &index,
                     &slots,
                     &mut raw_bytes,

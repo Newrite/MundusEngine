@@ -2,7 +2,7 @@ use super::MaterialTextures;
 use crate::texture::{CullingVolume, SubjectBounds};
 use bevy::{
     math::DVec3,
-    prelude::{Ray3d, Vec3},
+    prelude::{Entity, Ray3d, Vec3},
 };
 use std::{num::NonZeroUsize, ops::Range};
 
@@ -255,6 +255,7 @@ impl PlacementIndex {
         Some(PlacementHit {
             ordinal: query.ordinal?,
             distance: query.distance,
+            draw_page: None,
         })
     }
 
@@ -322,6 +323,7 @@ impl PlacementIndex {
 pub(crate) struct PlacementHit {
     pub ordinal: usize,
     pub distance: f64,
+    pub draw_page: Option<Entity>,
 }
 
 struct RayPick<'a, F> {

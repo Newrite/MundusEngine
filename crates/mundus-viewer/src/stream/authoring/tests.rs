@@ -1203,6 +1203,8 @@ pub(crate) fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldInd
     let editor = editor.unwrap();
     assert_eq!(editor.world.resident_scene_count(), 0);
     let mut stream = Stream::new(vfs, Duration::from_millis(12));
+    // These fixtures exercise the authored whole-room owner retained by ray views.
+    stream.ray_environment = Some(crate::rtgi::environment::EnvironmentBudget::new(0));
     stream.trace_authoring(layer, &editor).unwrap();
     let mut app = App::new();
     app.insert_resource(Pilot {

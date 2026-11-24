@@ -300,7 +300,9 @@ impl Page {
             && room.layer == self.layer
             && room.revision == self.revision
             && room.requested_revision == self.revision
-            && self.source.as_ptr() == Arc::as_ptr(&pages.source)
+            && pages
+                .packed_source()
+                .is_some_and(|source| self.source.as_ptr() == Arc::as_ptr(source))
             && pages.resident.get(&self.id).is_some_and(|d| {
                 d.draws.root == page
                     && matches!(d.preparation, Preparation::Ready(v) if v == self.view)
@@ -739,6 +741,7 @@ mod tests {
                         .pages
                         .as_mut()
                         .unwrap();
+                    let source = pages.packed_source().unwrap().clone();
                     let p = pages.resident.get_mut(&id).unwrap();
                     proofs.extract(
                         w,
@@ -748,7 +751,7 @@ mod tests {
                             layer,
                             view,
                             id,
-                            source: &pages.source,
+                            source: &source,
                             revision,
                         },
                         &mut p.draws,

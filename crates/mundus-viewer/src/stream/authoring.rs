@@ -1,6 +1,6 @@
 use super::{
-    Load, LoadedRoom, PlacementDraws, PlacementIdentity, Preparation, PreparedPlacements, Resident,
-    Stream, batches, prepare,
+    Load, LoadedRoom, PlacementDraws, PlacementIdentity, Preparation, PreparedPlacements, Stream,
+    batches, prepare,
 };
 use crate::{ModelSlots, editor::Editor, transform};
 use bevy::{
@@ -10,7 +10,7 @@ use bevy::{
     prelude::{AppExit, Commands, EntityWorldMut, MessageWriter, Vec3, error},
 };
 use mundus_vfs::Vfs;
-use mundus_world::{AuthoringSceneRequest, Bounds, Placement, SpaceScene, WorldIndex};
+use mundus_world::{AuthoringSceneRequest, Placement, SpaceScene, WorldIndex};
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
@@ -136,7 +136,7 @@ impl EditorInput {
     pub(super) fn prepare(
         self,
         vfs: &Vfs,
-        bounds: Bounds,
+        space: &mundus_world::Space,
         index: &WorldIndex,
         slots: &ModelSlots,
         raw_bytes: &mut usize,
@@ -152,13 +152,24 @@ impl EditorInput {
                     })
                     .map_err(|e| e.to_string())?;
                 let scene = loaded.scene();
-                let mut room = prepare(metadata(scene), bounds, true, index, slots)?;
+                let mut room = prepare(
+                    metadata(scene, budget.is_some()),
+                    space.bounds,
+                    true,
+                    index,
+                    slots,
+                )?;
+                if budget.is_none() {
+                    room.page_source = Some(super::placement_pages::prepare_authoring(
+                        scene, space, index, slots,
+                    )?);
+                }
                 room.placements.ray = budget.and_then(|budget| {
                     let context = crate::rtgi::authored::Context::reserve(
                         budget,
                         scene.placements.len(),
                         scene,
-                        bounds,
+                        space.bounds,
                     );
                     if context.is_none() {
                         bevy::log::warn!(
@@ -171,17 +182,30 @@ impl EditorInput {
                 Ok(LoadedRoom::Admission(room, Some(Box::new(loaded))))
             }
             Self::Resident(placements, previous) => {
-                let mut prepared = PreparedPlacements::new(placements, index, slots, true)?;
-                let batches = previous.as_ref().map_or_else(Vec::new, |snapshot| {
-                    snapshot.refresh_batches(&prepared.records, index)
-                });
-                prepared.ray =
-                    previous.and_then(|snapshot| prepared.ray_manifest(snapshot.ray?, slots));
-                Ok(LoadedRoom::Refresh(PoseRefresh {
-                    placements: prepared,
-                    batches,
-                }))
+                let prepared = PreparedPlacements::new(placements, index, slots, true)?;
+                Ok(LoadedRoom::Refresh(PoseRefresh::new(
+                    prepared, previous, index, slots,
+                )))
             }
+        }
+    }
+}
+
+impl PoseRefresh {
+    pub(super) fn new(
+        mut placements: PreparedPlacements,
+        previous: Option<DrawSnapshot>,
+        world: &WorldIndex,
+        slots: &ModelSlots,
+    ) -> Self {
+        let batches = previous.as_ref().map_or_else(Vec::new, |snapshot| {
+            snapshot.refresh_batches(&placements.records, world)
+        });
+        placements.ray =
+            previous.and_then(|snapshot| placements.ray_manifest(snapshot.ray?, slots));
+        Self {
+            placements,
+            batches,
         }
     }
 }
@@ -206,19 +230,19 @@ impl PreparedPlacements {
 // Pose refresh keeps the live root, draw bindings and terrain leases.
 // Sun edits are applied independently to the existing light in this Update.
 pub(super) fn apply_poses(
-    room: &mut Resident,
+    room: &mut PlacementDraws,
+    preparation: &mut Preparation,
     space: &str,
     refresh: PoseRefresh,
     commands: &mut Commands,
 ) {
     let warm_edited_batches = !refresh.batches.is_empty()
-        && match room.preparation {
+        && match *preparation {
             Preparation::Unassigned => false,
             Preparation::AwaitExtraction(view)
             | Preparation::Checking(view)
-            | Preparation::Ready(view) => room.preparation.assign(view, true),
+            | Preparation::Ready(view) => preparation.assign(view, true),
         };
-    let room = &mut room.placements;
     let PoseRefresh {
         placements: updates,
         batches,
@@ -308,11 +332,15 @@ pub(super) fn apply_poses(
 }
 
 // Terrain stays owned by the editable scene. Terrain jobs snapshot only admitted samples.
-fn metadata(scene: &SpaceScene) -> SpaceScene {
+fn metadata(scene: &SpaceScene, include_placements: bool) -> SpaceScene {
     SpaceScene {
         terrain: None,
         terrain_pages: scene.terrain.as_ref().map(Into::into),
-        placements: scene.placements.clone(),
+        placements: if include_placements {
+            scene.placements.clone()
+        } else {
+            Vec::new()
+        },
         sun: scene.sun,
         water_surfaces: scene.water_surfaces.clone(),
         grass_patches: scene.grass_patches.clone(),

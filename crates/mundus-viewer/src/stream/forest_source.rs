@@ -146,7 +146,7 @@ impl ForestSourceOwner {
             && room.revision == self.room_revision
             && room.requested_revision == self.room_revision
             && Arc::as_ptr(source) == self.source.as_ptr()
-            && Arc::ptr_eq(source, &pages.source)
+            && Arc::ptr_eq(source, pages.packed_source()?)
             && !stream.failed.contains_key(&self.space))
         .then_some(pages)
     }
@@ -219,7 +219,10 @@ impl Stream {
             return Err("forest node packet has an unauthorized base".into());
         }
 
-        let descriptors = pages.source.pages();
+        let descriptors = pages
+            .packed_source()
+            .ok_or("missing packed forest source")?
+            .pages();
         let cell = packet.parent().xz();
         let start = descriptors.partition_point(|page| page.id.cell < cell);
         let end = descriptors.partition_point(|page| page.id.cell <= cell);

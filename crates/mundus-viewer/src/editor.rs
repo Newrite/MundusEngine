@@ -608,11 +608,12 @@ impl Editor {
                         self.portal_draft = None;
                         *index = SceneIndex::new(Arc::new(self.world.index().clone()));
                     }
-                    EditorChange::Placement { space } => {
-                        if let Some(hlod) = self.hlod.as_mut().filter(|hlod| hlod.space() == space) {
+                    EditorChange::Placement { space, ordinal } => {
+                        if let Some(hlod) = self.hlod.as_mut().filter(|hlod| hlod.space() == space)
+                        {
                             hlod.invalidate(self.world.scene_revision(&space));
                         }
-                        stream.placement_changed(&space);
+                        stream.placement_changed_at(&space, ordinal);
                     }
                     EditorChange::Sun { space, sun } => {
                         if let Some(hlod) = self.hlod.as_mut().filter(|hlod| hlod.space() == space)

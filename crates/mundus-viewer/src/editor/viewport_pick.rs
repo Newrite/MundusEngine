@@ -385,6 +385,7 @@ pub(crate) fn pick(
             space: pilot.space.clone(),
             view,
             ordinal: hit.ordinal,
+            draw_page: hit.draw_page,
             entry_depth,
         });
     }
@@ -398,7 +399,14 @@ pub(crate) fn pick(
                 outcome = outcome.label(),
                 "viewport depth resolved"
             );
-            if outcome == DepthOutcome::Accepted {
+            if outcome == DepthOutcome::Accepted
+                && stream.placement_pick_is_current(
+                    &pending.space,
+                    pending.view.view.scene,
+                    pending.ordinal,
+                    pending.draw_page,
+                )
+            {
                 editor.select_placement(&pending.space, pending.ordinal);
             }
         } else {
@@ -424,6 +432,7 @@ struct DepthPick<C> {
     space: String,
     view: DepthView<C>,
     ordinal: usize,
+    draw_page: Option<Entity>,
     entry_depth: f32,
 }
 
@@ -687,6 +696,7 @@ mod depth_tests {
             space: SPACE.into(),
             view,
             ordinal: 4,
+            draw_page: None,
             entry_depth: 0.1,
         };
         assert!(current.matches_view(Some(view), SPACE));

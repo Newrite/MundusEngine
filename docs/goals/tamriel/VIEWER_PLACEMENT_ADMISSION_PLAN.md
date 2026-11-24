@@ -1,6 +1,8 @@
 # Viewer Placement Admission
 
-Activate the placement-page derivative when a cooked room has its index. Read only the checked index and cooked environment during room admission. The authoring and legacy cooked paths still use one room draw set. A room whose derivative is present reports derivative errors through the existing primary/portal failure policy.
+Activate the placement-page derivative when a cooked room has its index. Read only the checked index and cooked environment during room admission. A room whose derivative is present reports derivative errors through the existing primary/portal failure policy. Legacy cooked rooms without a page index use one room draw set.
+
+Ordinary raster editing uses the same page cut with live rows from the admitted authoring scene. The editor keeps one complete CPU source for terrain, selection, history and save. Page workers copy only the admitted rows. Published page-local draw ordinals map to the stable authored ordinals, and a delayed depth pick checks the exact page owner. Live pose edits refit affected page bounds and update existing groups in place. The cooked HLOD cache verifies its source independently. Authored ray diagnostics still use their full-scene manifest, while packed shadow and ray proofs require their cooked page authority.
 
 Use the exact VFS mounted by the viewer and share its pinned placement source across a bounded I/O worker. Prepare the candidate page with the existing placement index, skin estimates and static batch planner. Reuse draw construction, resource binding and Render acknowledgement for each page. A room owns its environment, portal layer and page draw sets. Page completions carry the room root generation, and admission or cancellation never replaces the room origin.
 

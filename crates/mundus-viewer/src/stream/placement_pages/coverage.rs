@@ -1,8 +1,8 @@
-//! Conservative demand over cooked world-space page bounds. A missing caster
+//! Conservative demand over world-space page bounds. A missing caster
 //! can be behind the camera: only reject it when no point on its light ray
 //! can reach the receiver frustum.
 use bevy::{math::DVec3, prelude::*};
-use mundus_world::{Bounds, PlacementPage, Pose};
+use mundus_world::{Bounds, Pose};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::stream) struct ViewSettings {
@@ -173,17 +173,21 @@ struct Node {
 pub(super) struct Index(Vec<Node>);
 
 impl Index {
-    pub(super) fn new(pages: &[PlacementPage]) -> Self {
+    pub(super) fn new(len: usize, bounds_at: impl Fn(usize) -> Bounds) -> Self {
         let mut tree = Self(Vec::new());
-        if !pages.is_empty() {
-            tree.build(pages, 0..pages.len());
+        if len != 0 {
+            tree.build(&bounds_at, 0..len);
         }
         tree
     }
 
-    fn build(&mut self, pages: &[PlacementPage], range: std::ops::Range<usize>) -> usize {
+    fn build(
+        &mut self,
+        bounds_at: &impl Fn(usize) -> Bounds,
+        range: std::ops::Range<usize>,
+    ) -> usize {
         let slot = self.0.len();
-        let mut bounds = pages[range.start].bounds;
+        let mut bounds = bounds_at(range.start);
         self.0.push(Node {
             bounds,
             range: range.clone(),
@@ -192,14 +196,14 @@ impl Index {
         let children = if range.len() > 8 {
             let mid = range.start + range.len() / 2;
             let children = [
-                self.build(pages, range.start..mid),
-                self.build(pages, mid..range.end),
+                self.build(bounds_at, range.start..mid),
+                self.build(bounds_at, mid..range.end),
             ];
             bounds = union(self.0[children[0]].bounds, self.0[children[1]].bounds);
             Some(children)
         } else {
-            for page in &pages[range.start + 1..range.end] {
-                bounds = union(bounds, page.bounds);
+            for index in range.start + 1..range.end {
+                bounds = union(bounds, bounds_at(index));
             }
             None
         };
@@ -208,17 +212,45 @@ impl Index {
         slot
     }
 
+    pub(super) fn refit(&mut self, index: usize, bounds_at: impl Fn(usize) -> Bounds) {
+        fn update(
+            nodes: &mut [Node],
+            slot: usize,
+            index: usize,
+            bounds_at: &impl Fn(usize) -> Bounds,
+        ) {
+            let bounds = if let Some([left, right]) = nodes[slot].children {
+                let target = if nodes[left].range.contains(&index) {
+                    left
+                } else {
+                    right
+                };
+                update(nodes, target, index, bounds_at);
+                union(nodes[left].bounds, nodes[right].bounds)
+            } else {
+                nodes[slot]
+                    .range
+                    .clone()
+                    .map(bounds_at)
+                    .reduce(union)
+                    .expect("coverage leaf")
+            };
+            nodes[slot].bounds = bounds;
+        }
+        update(&mut self.0, 0, index, &bounds_at);
+    }
+
     pub(super) fn visit(
         &self,
-        pages: &[PlacementPage],
         volume: &Volume,
+        bounds_at: impl Fn(usize) -> Bounds,
         mut visit: impl FnMut(usize) -> bool,
     ) -> bool {
         fn walk(
             tree: &Index,
             slot: usize,
-            pages: &[PlacementPage],
             volume: &Volume,
+            bounds_at: &impl Fn(usize) -> Bounds,
             visit: &mut impl FnMut(usize) -> bool,
         ) -> bool {
             let node = &tree.0[slot];
@@ -226,18 +258,19 @@ impl Index {
                 return true;
             }
             if let Some([left, right]) = node.children {
-                walk(tree, left, pages, volume, visit) && walk(tree, right, pages, volume, visit)
+                walk(tree, left, volume, bounds_at, visit)
+                    && walk(tree, right, volume, bounds_at, visit)
             } else {
                 node.range
                     .clone()
-                    .all(|index| !volume.includes(pages[index].bounds) || visit(index))
+                    .all(|index| !volume.includes(bounds_at(index)) || visit(index))
             }
         }
-        self.0.is_empty() || walk(self, 0, pages, volume, &mut visit)
+        self.0.is_empty() || walk(self, 0, volume, &bounds_at, &mut visit)
     }
 }
 
-fn union(a: Bounds, b: Bounds) -> Bounds {
+pub(super) fn union(a: Bounds, b: Bounds) -> Bounds {
     Bounds {
         min: std::array::from_fn(|i| a.min[i].min(b.min[i])),
         max: std::array::from_fn(|i| a.max[i].max(b.max[i])),

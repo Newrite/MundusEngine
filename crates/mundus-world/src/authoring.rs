@@ -272,6 +272,7 @@ pub enum EditorChange {
     Portal,
     Placement {
         space: String,
+        ordinal: usize,
     },
     Sun {
         space: String,
@@ -980,6 +981,7 @@ impl WorldEditor {
                 journal.revision += 1;
                 EditorChange::Placement {
                     space: space.clone(),
+                    ordinal: *slot,
                 }
             }
             Edit::Terrain {
