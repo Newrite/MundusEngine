@@ -1,2 +1,3 @@
 *.rgba8 binary
 *.mesh binary
+/data/coastal-forest-lods/settings/forest-far-lods.json text eol=lf
