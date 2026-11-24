@@ -1013,6 +1013,87 @@ fn unallocated_upload_releases_private_payload_without_retiring_the_incumbent() 
 }
 
 #[test]
+fn deferred_detail_yields_to_feasible_uncovered_main_coarse_after_acknowledgment() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    let mut stream = stream();
+    let detail = Tier { slot: 0, level: 0 };
+    let detail_range = stream.mesh_range(detail);
+    let _detail_payload = mount_test_tier(&mut stream, detail, &detail_range);
+    let settings = crate::memory::Settings {
+        streaming_limit_bytes: NonZeroU64::new(detail_range.bytes + 16),
+        ..Default::default()
+    };
+    let (texture, mesh) = crate::memory::install(&mut App::new(), settings);
+    let _texture_lease = texture.reserve_staged(16, 16, 0).unwrap();
+    stream = stream.with_memory(mesh.clone());
+    let mut meshes = Assets::default();
+    let mut skins = Assets::default();
+    let incumbent = stream.confirm_test_lod(&mut meshes, 0, 2);
+    assert!(stream.start(detail, detail.level, shadow::Owner::Visible, detail_range));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline);
+        stream.poll(&mut meshes, &mut skins).unwrap();
+        if matches!(stream.job.as_ref().unwrap().stage, Stage::Uploading { .. }) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let deferred = Some(ManagedMeshUploadStatus::Deferred {
+        additional_buffer_bytes: 4096,
+    });
+    assert!(!stream.should_cancel_managed_upload(stream.job.as_ref().unwrap(), deferred));
+    assert_eq!(mesh.coverage_free(), 0);
+
+    let mut asset = stream.index.meshes[0].clone();
+    asset.id = "cold".to_owned();
+    Arc::make_mut(&mut stream.index).meshes.push(asset);
+    let cold = Tier { slot: 1, level: 2 };
+    let cold_range = stream.mesh_range(cold);
+    let _cold_payload = mount_test_tier(&mut stream, cold, &cold_range);
+    stream.demand.insert(
+        1,
+        Demand {
+            portal: Some(2),
+            ..default()
+        },
+    );
+    assert!(!stream.should_cancel_managed_upload(stream.job.as_ref().unwrap(), deferred));
+    stream.demand.get_mut(&1).unwrap().main = Some(2);
+    let old_read_budget = stream.budgets.read_bytes;
+    stream.budgets.read_bytes = 0;
+    assert!(!stream.should_cancel_managed_upload(stream.job.as_ref().unwrap(), deferred));
+    stream.budgets.read_bytes = old_read_budget;
+    assert!(!stream.should_cancel_managed_upload(stream.job.as_ref().unwrap(), None));
+    assert!(stream.should_cancel_managed_upload(stream.job.as_ref().unwrap(), deferred));
+    let generation = stream.job.as_ref().unwrap().allocation.generation;
+    stream.schedule();
+    assert_eq!(
+        stream.job.as_ref().unwrap().allocation.generation,
+        generation
+    );
+    assert_eq!(mesh.coverage_free(), 0);
+
+    let Stage::Uploading { state, .. } = &mut stream.job.as_mut().unwrap().stage else {
+        unreachable!()
+    };
+    *state = UploadState::Unallocated(UploadDiscard::Canceled);
+    stream.poll(&mut meshes, &mut skins).unwrap();
+    stream.schedule();
+    let job = stream.job.as_ref().unwrap();
+    assert_eq!(job.allocation.tier, cold);
+    assert_eq!(job.admission_priority, ManagedMeshPriority::Coverage);
+    assert!(!stream.memory_leases.contains_key(&generation));
+    assert_eq!(stream.memory_leases.len(), 1);
+    assert_eq!(
+        mesh.coverage_free(),
+        settings.streaming_limit_bytes.unwrap().get() - 16 - cold_range.bytes
+    );
+    assert_eq!(stream.selected(0).unwrap().1.id(), incumbent);
+    assert!(stream.retired.is_empty());
+}
+
+#[test]
 fn detail_read_failure_keeps_coarse_and_prevents_same_demand_retry() {
     let mut s = stream();
     let mut assets = Assets::<Mesh>::default();

@@ -999,6 +999,45 @@ impl MeshStream {
             }
     }
 
+    fn should_cancel_managed_upload(
+        &self,
+        job: &Job,
+        status: Option<ManagedMeshUploadStatus>,
+    ) -> bool {
+        self.upload_is_stale(job)
+            || !job.allocation.authored_bytes_current
+            || (matches!(status, Some(ManagedMeshUploadStatus::Deferred { .. }))
+                && job.admission_priority == ManagedMeshPriority::Ordinary
+                && self.has_uncovered_main_coverage(job.allocation.bytes))
+    }
+
+    fn has_uncovered_main_coverage(&self, deferred_bytes: u64) -> bool {
+        let Some(account) = &self.memory else {
+            return false;
+        };
+        // Cancellation can return this job's logical charge without releasing
+        // existing mesh slices or consuming backing for another view.
+        let available = account.coverage_free().saturating_add(deferred_bytes);
+        self.main_slots()
+            .filter(|&slot| self.active(slot).is_none())
+            .any(|slot| {
+                let tier = Tier {
+                    slot,
+                    level: self.coarse(slot),
+                };
+                if self.failed_detail.get(&slot) == Some(&tier.level) || !self.device_fits(tier) {
+                    return false;
+                }
+                let range = self.mesh_range(tier);
+                range.bytes <= available
+                    && range.read_bound <= self.budgets.read_bytes
+                    && self
+                        .staging_cost(tier, &range, self.shadow.certifies_pair(tier))
+                        .and_then(StagingCost::host_peak_bytes)
+                        .is_some_and(|peak| account.can_request_coverage(range.bytes, peak))
+            })
+    }
+
     /// Returns whether the allocator has committed this exact mesh ID.
     fn sync_managed_upload(&mut self, gate: &mut ManagedMeshUpload) -> bool {
         if self.memory.is_none() {
@@ -1023,8 +1062,8 @@ impl MeshStream {
             Some(ManagedMeshUploadStatus::Allocated) => return true,
             Some(ManagedMeshUploadStatus::Canceled) => UploadDiscard::Canceled,
             Some(ManagedMeshUploadStatus::Rejected) => UploadDiscard::Rejected,
-            None | Some(ManagedMeshUploadStatus::Deferred { .. }) => {
-                if self.upload_is_stale(job) || !job.allocation.authored_bytes_current {
+            status @ (None | Some(ManagedMeshUploadStatus::Deferred { .. })) => {
+                if self.should_cancel_managed_upload(job, status) {
                     gate.cancel(id);
                 }
                 return false;
@@ -1256,6 +1295,9 @@ impl MeshStream {
             let current = self.active(slot).map(|l| l.allocation.tier);
             let coarse = self.coarse(slot);
             let cold_main = current.is_none() && d.main.is_some();
+            if !cold_main && self.memory_coverage.is_some() {
+                break;
+            }
             let free = if cold_main {
                 coverage_free
             } else {
@@ -1450,7 +1492,9 @@ impl MeshStream {
                 return;
             }
         }
-        self.schedule_shadow(growth_free);
+        if self.memory_coverage.is_none() {
+            self.schedule_shadow(growth_free);
+        }
     }
 
     fn clear_memory_coverage(&mut self) {
@@ -1859,8 +1903,10 @@ pub fn update(
         exit.write(AppExit::error());
         return;
     }
-    geometry.schedule_main_detail(&mut budget);
-    geometry.schedule_forest_geometry(&mut budget);
+    if geometry.memory_coverage.is_none() {
+        geometry.schedule_main_detail(&mut budget);
+        geometry.schedule_forest_geometry(&mut budget);
+    }
     if let Some(err) = geometry.trace_error.take() {
         error!("mesh trace: {err}");
         exit.write(AppExit::error());
