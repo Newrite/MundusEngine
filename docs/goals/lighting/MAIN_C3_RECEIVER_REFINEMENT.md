@@ -52,3 +52,17 @@ python directional-receiver-optics.py $output
 ```
 
 Keep the same physical device and linked mirror settings for all arms. The runner turns on existing mirror static draw receipts in every fixture arm. The physical reducer requires equal stock main C2, mirror C2/C3, actual mirror color tier counts, and the main color source-tier ledger. The optics reducer joins the named standing mesh/app/flight capture to the C3 pass, opaque main/prepass depth equality, reconstructed current world hits, jittered main clip, and linear main-eye HDR. It reports current projected C3 center and bias/filter-neighbor support for the receiver and the nearby control. A receiver HDR change must exceed both stock-repeat and nearby-control deltas. A matched physical change with no optical support, a ray hitting the wrong surface, and an absent live mirror are distinct unconfirmed outcomes.
+
+### Native terrain attempt
+
+The `a0cb4edc` A/B/A2 fixture returned two matching main/prepass opaque hits. The receiver ray hit [3764.078, 189.235, 1228.4127] at 1055.78 m, 124.03 m ahead of its authored surface. The control hit [3762.463, 187.57625, 1186.4446] at 1085.54 m, missing by 93.29 m. Measured depth and scene-linear HDR matched in all three arms. B admitted 64 opaque groups and added 607,260 index references, matching the 202,420-triangle main C3 increase. C2, mirror C2/C3, and mirror color tier counts matched.
+
+All 41 changed D32 words remained occluding throughout the authored interval. Their reverse-Z values span 0.355418–0.393414. The guarded 1125–1250 m receiver volume reaches 0.145214. Stock A/A2 D32 matched bitwise. The strict caster reducer refused 52 rigid and 12 batchable Alpine snag rows in each arm because their keys were missing. Its diagnostic report still retains the matched physical counts and optical negative. A fresh capture with the verified default-image witness is needed to certify the full caster roster.
+
+### Optional lower shore preflight
+
+`coastal-five-degree-receiver-shore.json` positions the eye at [1750, 1050, 1350] and aims 43.23 degrees from -Z toward -X, down 61.37 degrees, at a packed terrain receiver near [1365.83, 22.61, 941.37]. Its view depth is 1170.51 m. The nearby terrain control is at 1175.76 m. The packed fine terrain leaves 12.22 m of clearance over the center ray at least 20 m from the receiver and 37.14 m at least 64 m away. Those distances exclude nearer vegetation and other opaque blockers.
+
+In the actual `a0cb4edc` shadow map, the terrain receiver is 13.99 m and 12.34 m inside the two stored depths of changed texel (1325, 859), in light-axis meters. The estimated normal/depth bias is 8.91 m toward the light. One comparison in the biased neighboring block can change in the archive. The nearby control has zero such comparisons. Those values nominate a potential receiver. A new fitting/snapping and visibility result still determines the actual comparison.
+
+Use the existing fixture command with the shore JSON and the same 1125–1250 m interval. Start with stock A and check both sampled opaque world hits and distances before capturing B and A2. Keep the policy opt-in until a matched run has a complete caster roster, both actual surfaces inside the authored band, a changed C3 comparison near the receiver with an unchanged nearby control, an HDR delta above A/A2 variation, and an acceptable independent quiet frame cost.
