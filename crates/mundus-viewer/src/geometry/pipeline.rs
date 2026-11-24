@@ -350,6 +350,9 @@ impl MeshStream {
                     self.add_decoded_mesh(meshes, tier, decoded.mesh)
                 };
                 let id = handle.id();
+                if let Some(source) = decoded.compact_source {
+                    self.record_compact_shadow_source(id, r, source);
+                }
                 if r.owner != shadow::Owner::Forest
                     && let Some(sources) = &mut self.planar_sources
                 {
@@ -752,6 +755,7 @@ impl MeshStream {
                 .clone()
         });
         let delay = self.delay;
+        let attest_compact_source = self.compact_shadow_sources.is_some() && forest.is_none();
         let queued = self.trace.as_ref().map(|_| Instant::now());
         let MeshRange {
             range,
@@ -797,7 +801,16 @@ impl MeshStream {
                     #[cfg(feature = "tracy")]
                     let _zone = info_span!("streaming.worker.geometry.decode_mesh").entered();
                     let asset = forest::registered_asset(&index, forest.as_deref(), tier.slot);
-                    decode_mesh(asset, tier, certify, &read.bytes)
+                    let mut decoded = decode_mesh(asset, tier, certify, &read.bytes);
+                    if attest_compact_source && asset.skin.is_none()
+                        && let Ok(mesh) = &mut decoded
+                    {
+                        mesh.compact_source = Some(compact_shadow_sources::StockBytes::from_read(
+                            &vfs,
+                            &read.bytes,
+                        ));
+                    }
+                    decoded
                 };
                 if let Some(timing) = &mut timing {
                     timing.decode_finished = Some(Instant::now());

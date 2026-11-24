@@ -1,5 +1,6 @@
 //! Optional rigid geometry selection for camera-owned far exterior sun cascades.
 pub(crate) mod depth_probe;
+pub(crate) mod products;
 pub(super) mod near_receiver;
 mod tile_arena;
 #[allow(dead_code, reason = "static receiver publication requires a certified overlay")]

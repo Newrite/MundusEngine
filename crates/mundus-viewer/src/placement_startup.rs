@@ -496,7 +496,7 @@ fn check_cache_owner(output: &Path, authored: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
-fn native_cache_root(authored: &[&Path]) -> io::Result<PathBuf> {
+pub(crate) fn native_cache_root(authored: &[&Path]) -> io::Result<PathBuf> {
     let absolute_env = |key| {
         std::env::var_os(key)
             .map(PathBuf::from)

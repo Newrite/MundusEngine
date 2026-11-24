@@ -1,3 +1,4 @@
+pub(crate) mod compact_shadow_sources;
 pub(crate) mod forest;
 mod main_detail;
 pub(crate) mod paired_cards;
@@ -140,6 +141,7 @@ struct DecodedMesh {
     mesh: Mesh,
     skin: Option<(PreparedSkinRig, SkinnedMeshInverseBindposes)>,
     paired_indices: Option<(Arc<[u32]>, blake3::Hash)>,
+    compact_source: Option<compact_shadow_sources::StockBytes>,
 }
 
 #[derive(Clone)]
@@ -206,6 +208,7 @@ pub struct MeshStream {
     retained_reclaim: retention::RetainedReclaim,
     standby: retention::DormantMeshes,
     main_detail: main_detail::MainDetail,
+    compact_shadow_sources: Option<HashMap<AssetId<Mesh>, compact_shadow_sources::StockTier>>,
     shadow: shadow::Prefetch,
     forest: Option<forest::ForestMeshes>,
     // Populated only by fresh, validated mesh decodes when the mirror requests authored LODs.
@@ -279,6 +282,7 @@ impl MeshStream {
             retained_reclaim: default(),
             standby: default(),
             main_detail: default(),
+            compact_shadow_sources: None,
             shadow: default(),
             forest: None,
             planar_sources: None,
@@ -1596,6 +1600,7 @@ fn render_mesh(geometry: MeshGeometry) -> io::Result<DecodedMesh> {
         mesh,
         skin,
         paired_indices: None,
+        compact_source: None,
     })
 }
 

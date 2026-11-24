@@ -136,10 +136,7 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
         meshes.shadow.paired_mirror_c3 = paired_mirror_c3;
     }
     if policy.has_paired_mask() || app.world().resource::<MeshStream>().cooked_bounds.is_some() {
-        app.add_systems(
-            PostUpdate,
-            invalidate_modified_shadow_mesh.after(bevy::asset::AssetEventSystems),
-        );
+        install_source_invalidation(app);
     }
     if !policy.prefetch {
         return;
@@ -161,6 +158,19 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
         update_view
             .after(crate::stream::update_placement_demand)
             .before(super::update),
+    );
+}
+
+#[derive(Resource, Default)]
+struct ShadowSourceInvalidation;
+
+pub(crate) fn install_source_invalidation(app: &mut App) {
+    if app.world().contains_resource::<ShadowSourceInvalidation>() {
+        return;
+    }
+    app.init_resource::<ShadowSourceInvalidation>().add_systems(
+        PostUpdate,
+        invalidate_modified_shadow_mesh.after(bevy::asset::AssetEventSystems),
     );
 }
 
@@ -280,6 +290,7 @@ impl MeshStream {
     }
 
     pub(super) fn revoke_cooked_bounds(&mut self, id: AssetId<Mesh>) {
+        self.revoke_compact_shadow_source(id);
         if let Some(receipt) = self
             .cooked_bounds
             .as_mut()

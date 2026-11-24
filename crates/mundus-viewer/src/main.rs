@@ -1175,6 +1175,28 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some(policy) = settings.static_shadow_lod {
         render::shadow_lod::install(&mut app, policy, terrain_omission, cull_receivers);
     }
+    let mut compact_paths = render::shadow_lod::products::Paths {
+        authored: sources.iter().map(|source| source.path().to_owned()).collect(),
+        prewarmed: sources
+            .iter()
+            .rev()
+            .filter_map(|source| match source {
+                Source::Packed(path) => Some(path.clone()),
+                Source::Loose(_) => None,
+            })
+            .chain(hlod_editor_base.iter().cloned())
+            .collect(),
+        private_root: hlod_cache.clone(),
+    };
+    if sources.is_empty() {
+        let default_pack = PathBuf::from("local-data/portal-lab");
+        compact_paths.authored.push(default_pack.clone());
+        compact_paths.prewarmed.push(default_pack);
+    }
+    compact_paths.authored.extend(
+        user_dir.iter().chain(&hlod_editor_base).chain(&hlod_recipe_root).cloned(),
+    );
+    render::shadow_lod::products::install(&mut app, compact_paths);
     let shadow_atlas_export = shadow_atlas_export
         .map(|request| {
             let index = app.world().resource::<SceneIndex>().0.clone();
