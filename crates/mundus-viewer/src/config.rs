@@ -69,7 +69,7 @@ pub struct Overrides {
     #[serde(deserialize_with = "specified")]
     atmosphere_diffuse_filter: Option<AtmosphereDiffuseFilter>,
     #[serde(deserialize_with = "object")]
-    pub texture: BudgetOverrides,
+    pub texture: ReadOverrides,
     #[serde(deserialize_with = "specified")]
     pub texture_read_ahead: Option<bool>,
     #[serde(deserialize_with = "optional_object")]
@@ -98,7 +98,7 @@ pub struct Overrides {
     #[serde(deserialize_with = "specified")]
     placement_page_jobs: Option<usize>,
     #[serde(deserialize_with = "object")]
-    pub mesh: BudgetOverrides,
+    pub mesh: ReadOverrides,
     #[serde(deserialize_with = "object")]
     pub skin: SkinOverrides,
     #[serde(deserialize_with = "object")]
@@ -139,6 +139,27 @@ pub struct Overrides {
     pub load_delay_ms: Option<u64>,
     #[serde(deserialize_with = "object")]
     pub profiling: ProfilingOverrides,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReadOverrides {
+    #[serde(deserialize_with = "specified")]
+    pub read_bytes: Option<u64>,
+}
+
+impl ReadOverrides {
+    fn resolve(self, file: Self) -> Budgets {
+        // Managed streams take their GPU allowance from their shared account.
+        let defaults = Budgets::default();
+        Budgets {
+            read_bytes: self
+                .read_bytes
+                .or(file.read_bytes)
+                .unwrap_or(defaults.read_bytes),
+            ..defaults
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -2479,8 +2500,8 @@ mod tests {
                 "static_mesh_batch_cell_meters": 256,
                 "mesh_retained_detail_bytes": 2097152,
                 "texture_read_ahead": false,
-                "texture": {"gpu_bytes": 10, "read_bytes": 11},
-                "mesh": {"gpu_bytes": 20, "read_bytes": 21},
+                "texture": {"read_bytes": 11},
+                "mesh": {"read_bytes": 21},
                 "terrain": {"gpu_bytes": 30},
                 "terrain_overview": {"gpu_bytes": 12345, "read_bytes": 123},
                 "window": {"resolution": [800, 450], "present_mode": "auto_no_vsync"},
@@ -2490,8 +2511,8 @@ mod tests {
         .unwrap();
         let config = [OsString::from("--config"), path.into_os_string()];
         let cli = [
-            "--texture-gpu-bytes",
-            "0",
+            "--texture-read-bytes",
+            "12",
             "--mesh-read-bytes",
             "22",
             "--terrain-read-bytes",
@@ -2513,18 +2534,14 @@ mod tests {
         assert_eq!(file_only.resolution.physical_size().to_array(), [800, 450]);
         assert_eq!(file_only.resolution.scale_factor_override(), Some(1.0));
         assert_eq!(file_only.load_delay, Duration::from_millis(45));
+        assert_eq!(file_only.texture.read_bytes, 11);
+        assert_eq!(file_only.mesh.read_bytes, 21);
         assert_eq!(file_only.terrain.read_bytes, 16 << 20);
 
         for args in [[&config[..], &cli[..]], [&cli[..], &config[..]]] {
             let settings = resolve_args(args.into_iter().flatten().cloned());
-            assert_eq!(
-                (settings.texture.gpu_bytes, settings.texture.read_bytes),
-                (0, 11)
-            );
-            assert_eq!(
-                (settings.mesh.gpu_bytes, settings.mesh.read_bytes),
-                (20, 22)
-            );
+            assert_eq!(settings.texture.read_bytes, 12);
+            assert_eq!(settings.mesh.read_bytes, 22);
             assert_eq!(
                 (settings.terrain.gpu_bytes, settings.terrain.read_bytes),
                 (30, 32)
@@ -2541,6 +2558,18 @@ mod tests {
             assert_eq!(settings.present_mode, PresentMode::AutoNoVsync);
             assert_eq!(settings.load_delay, Duration::ZERO);
             assert!(!settings.tracy);
+        }
+    }
+
+    #[test]
+    fn managed_streams_reject_local_gpu_budget_keys() {
+        for owner in ["mesh", "texture"] {
+            let obsolete = format!(r#"{{"{owner}": {{"gpu_bytes": 64}}}}"#);
+            let error = serde_json::from_str::<Overrides>(&obsolete).err().unwrap();
+            assert!(
+                error.to_string().contains("unknown field `gpu_bytes`"),
+                "{error}"
+            );
         }
     }
 
@@ -2628,6 +2657,23 @@ mod tests {
             resolve_args([OsString::from("--config"), path.into_os_string()].into_iter());
         assert_eq!(settings.present_mode, PresentMode::AutoVsync);
         assert!(!settings.tracy);
+    }
+
+    #[test]
+    fn shipped_streaming_profiles_use_current_config_fields() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for profile in [
+            "config/viewer.json",
+            "config/viewer-coastal-continental.json",
+            "config/viewer-coastal-highlands.json",
+            "config/viewer-exterior-stress.json",
+            "docs/goals/lighting/gi/coastal-hdr.json",
+        ] {
+            let contents = fs::read(root.join(profile)).unwrap();
+            if let Err(error) = serde_json::from_slice::<Overrides>(&contents) {
+                panic!("{profile}: {error}");
+            }
+        }
     }
 
     #[cfg(feature = "tracy")]

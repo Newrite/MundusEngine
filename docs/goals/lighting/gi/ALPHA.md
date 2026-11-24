@@ -26,7 +26,11 @@ Preserve the actual camera, sun, pack indexes, mesh LOD, pose, mask, generation,
 | Same-image overwrite, fallback texture, rebind and new generation | Withdrawal precedes use of stale alpha; only a fresh validated source/view can restore coverage |
 | Dense overlapping crowns and fast page churn | Trace/AS costs, peak resource use, first valid receiver latency and dropped samples reported independently |
 
-## Paged Wall fixture and native runner
+## Archived Paged Wall native runner
+
+Use a release viewer built from `4d1b55bd08243c936636fb5e69a7e70486122ba3`
+for this recipe. The coarse-tail control requires that viewer's separate
+texture budget. Current viewers share admission across streamed resources.
 
 The fixture preserves Wall's camera, receiver and control pixels, sunlight, and probe lattice, with all space and placement coordinates moved +248 m in Z. The two deferred receiver panels and their sun blocker remain in page `[0, 0]`. Page `[0, 1]` contains the selected single-sided direct LOD0 card and a green opaque wall behind it. The card's rightmost screen-edge strip supplies ordinary mip demand while the centre and control pixels remain on their original panels. Both pages keep their normal draw readiness lease. The streamer checks the full base inventory against the page payload. Only pages containing the selected base participate in its mask-material proof, so unrelated receiver batching preserves the optical control.
 

@@ -5,6 +5,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Viewer).Path
+$usage = & $exe --help
+if ($LASTEXITCODE -ne 0 -or ($usage -join "`n") -notmatch '--texture-gpu-bytes(?:[\s,]|$)') {
+    throw 'Use the archived viewer from revision 4d1b55bd for the coarse-tail control.'
+}
 $fixture = (Resolve-Path -LiteralPath $Inputs).Path
 $reduce = Join-Path $PSScriptRoot 'compare_alpha.py'
 if (Test-Path -LiteralPath $OutputDirectory) { throw 'Use a fresh native output directory.' }

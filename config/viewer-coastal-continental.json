@@ -32,11 +32,9 @@
     "6": [0.79, 0.82, 0.85]
   },
   "texture": {
-    "gpu_bytes": 201326592,
     "read_bytes": 50331648
   },
   "mesh": {
-    "gpu_bytes": 134217728,
     "read_bytes": 33554432
   },
   "static_mesh_batch_gpu_bytes": 100663296,

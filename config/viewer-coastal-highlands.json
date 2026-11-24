@@ -11,11 +11,9 @@
     "4": [0.52, 0.48, 0.36]
   },
   "texture": {
-    "gpu_bytes": 67108864,
     "read_bytes": 16777216
   },
   "mesh": {
-    "gpu_bytes": 67108864,
     "read_bytes": 16777216
   },
   "static_mesh_batch_gpu_bytes": 33554432,
