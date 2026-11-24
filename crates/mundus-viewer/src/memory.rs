@@ -9,7 +9,11 @@ pub(crate) mod staging;
 
 use bevy::{
     prelude::*,
-    render::renderer::{RenderAdapter, RenderDevice},
+    render::{
+        ExtractSchedule, MainWorld, RenderApp, mesh::allocator::MeshAllocator,
+        renderer::{RenderAdapter, RenderDevice},
+        slab_allocator::SlabMemoryUsage,
+    },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 pub(crate) use ledger::{Account, Consumer, Lease};
@@ -105,6 +109,13 @@ pub(crate) struct Memory {
     sample: Option<Sample>,
     sample_committed: SampleBasis,
     pool: Pool,
+    slab_probe: Option<MeshSlabProbe>,
+}
+
+struct MeshSlabProbe {
+    pressure_route: bool,
+    /// Captured on the first render extraction after dispatching the native sample.
+    snapshot: Option<SlabMemoryUsage>,
 }
 
 impl Memory {
@@ -114,6 +125,7 @@ impl Memory {
             sample: None,
             sample_committed: SampleBasis::default(),
             pool: Pool::new(cap(settings, settings.fallback_streaming_bytes.get())),
+            slab_probe: None,
         };
         memory.apply_limits();
         memory
@@ -149,6 +161,29 @@ pub(crate) fn install(app: &mut App, settings: Settings) -> (Account, Account) {
     );
     app.insert_resource(memory);
     accounts
+}
+
+pub(crate) fn install_mesh_slab_probe(app: &mut App) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let pressure_route = app.world().contains_resource::<pressure_route::PressureRoute>();
+    #[cfg(target_arch = "wasm32")]
+    let pressure_route = false;
+    if pressure_route || bevy::log::tracing::enabled!(bevy::log::Level::TRACE) {
+        app.world_mut().resource_mut::<Memory>().slab_probe = Some(MeshSlabProbe {
+            pressure_route,
+            snapshot: None,
+        });
+        app.sub_app_mut(RenderApp)
+            .add_systems(ExtractSchedule, observe_mesh_slabs);
+    }
+}
+
+fn observe_mesh_slabs(mut world: ResMut<MainWorld>, allocator: Res<MeshAllocator>) {
+    if let Some(probe) = &mut world.resource_mut::<Memory>().slab_probe {
+        probe
+            .snapshot
+            .get_or_insert_with(|| allocator.memory_usage());
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -243,16 +278,23 @@ pub(crate) fn update(
         let previous = memory.pool.limit();
         memory.apply_limits();
         let limit = memory.pool.limit();
-        if first || previous.saturating_sub(limit) > 64 << 20 {
+        let mesh_slabs = memory.slab_probe.as_ref().and_then(|probe| probe.snapshot);
+        let pressure_route = memory
+            .slab_probe
+            .as_ref()
+            .is_some_and(|probe| probe.pressure_route);
+        if first || pressure_route || previous.saturating_sub(limit) > 64 << 20 {
             info!(
                 ?sample,
                 limit,
                 reserved = memory.pool.reserved(),
                 host = ?memory.pool.host_snapshot(),
+                snapshot = ?memory.snapshot(),
+                ?mesh_slabs,
                 "streaming memory budget"
             );
         } else {
-            trace!(?sample, snapshot = ?memory.snapshot(), host = ?memory.pool.host_snapshot(), "memory sample");
+            trace!(?sample, snapshot = ?memory.snapshot(), host = ?memory.pool.host_snapshot(), ?mesh_slabs, "memory sample");
         }
     }
     let now = Instant::now();
@@ -263,6 +305,9 @@ pub(crate) fn update(
             .is_none_or(|start| now.duration_since(start) >= interval)
     {
         let adapter = adapter.clone();
+        if let Some(probe) = &mut memory.slab_probe {
+            probe.snapshot = None;
+        }
         sampler.start_basis = memory.pool.native_sample_basis();
         sampler.job = Some(IoTaskPool::get().spawn(async move { sample(&adapter) }));
         sampler.last_started = Some(now);
