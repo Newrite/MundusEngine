@@ -58,6 +58,7 @@ pub(super) struct NodeModels {
 
 pub(in crate::forest_view) struct Model {
     pub(in crate::forest_view) representative: Entity,
+    pub(in crate::forest_view) eye: Entity,
     allocation: Arc<ModelAllocation>,
 }
 
@@ -159,6 +160,7 @@ impl ModelAllocation {
             .id();
         Model {
             representative,
+            eye,
             allocation: self.clone(),
         }
     }

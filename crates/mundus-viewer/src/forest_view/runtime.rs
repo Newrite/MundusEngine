@@ -1,0 +1,350 @@
+//! Compose current forest model and stock-range proofs into one eye's whole cut.
+
+mod source;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    sync::{Arc, Weak},
+};
+
+use bevy::{
+    pbr::{StaticMeshInstanceBuffers, StaticMeshPrimaryPacket},
+    prelude::*,
+};
+use mundus_world::{PlacementPages, hlod::HlodNode};
+
+use crate::{
+    forest_spatial::ForestTierScope,
+    forest_tier_startup::CurrentForestTiers,
+    stream::{Stream, forest_source::ForestSourceDraw},
+};
+
+use super::{
+    frontier::{ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope},
+    upper::models::Model,
+};
+pub(super) use source::{CompletedProof, SourceProgress};
+use source::{SourceProofs, SourceRoster, SourceShape};
+
+pub(super) fn install(app: &mut App) {
+    app.init_resource::<ForestRuntime>();
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Address {
+    eye: Entity,
+    root: HlodNode,
+}
+
+impl From<ForestFrontierScope> for Address {
+    fn from(scope: ForestFrontierScope) -> Self {
+        Self {
+            eye: scope.eye,
+            root: scope.root,
+        }
+    }
+}
+
+/// The consumer nominates only currently prepared material/model owners.
+/// Source still requires a whole current roster and the renderer overlap proof.
+pub(super) enum PreparedMember {
+    Source,
+    Proxy(Box<[Arc<Model>]>),
+}
+
+#[derive(Resource, Default)]
+pub(super) struct ForestRuntime {
+    source: SourceProofs,
+    active: BTreeMap<Address, Arc<PreparedCut>>,
+    pending: BTreeMap<Address, (ForestFrontierScope, NonZeroU64)>,
+}
+
+impl ForestRuntime {
+    pub(super) fn applied(&self, scope: ForestFrontierScope) -> Option<&Arc<PreparedCut>> {
+        self.active
+            .get(&scope.into())
+            .filter(|cut| cut.scope() == scope)
+    }
+
+    /// Stage only an incoming complete CPU/runtime frontier. On pending work
+    /// the previous applied cut remains intact in its own independently pinned
+    /// slot. The caller can advance a union of demand one proof at a time.
+    pub(super) fn prepare_sources<'a>(
+        &mut self,
+        incoming: impl IntoIterator<Item = &'a ForestFrontier<PreparedMember>>,
+        tiers: &CurrentForestTiers<'_>,
+        stream: &Stream,
+    ) -> SourceProgress {
+        let mut requested = BTreeSet::new();
+        for frontier in incoming {
+            if !same_tiers(frontier.scope(), tiers) {
+                return SourceProgress::MixedOrUnavailable;
+            }
+            let Some(shape) = SourceShape::current(frontier, tiers) else {
+                return SourceProgress::MixedOrUnavailable;
+            };
+            requested.extend(shape.requests().iter().copied());
+        }
+        self.source.advance(&requested, tiers, stream)
+    }
+
+    pub(super) fn compose(
+        &self,
+        incoming: Arc<ForestFrontier<PreparedMember>>,
+        tiers: &CurrentForestTiers<'_>,
+        stream: &Stream,
+    ) -> Option<PreparedCut> {
+        if !same_tiers(incoming.scope(), tiers) {
+            return None;
+        }
+        let shape = SourceShape::current(&incoming, tiers)?;
+        let roster = self.source.roster(&shape, stream, tiers.request)?;
+        PreparedCut::compose(incoming, tiers, roster)
+    }
+
+    pub(super) fn admit_source(&mut self, completed: CompletedProof, stream: &mut Stream) -> bool {
+        self.source.publish(completed, stream)
+    }
+
+    pub(super) fn nominate(&mut self, candidate: &PendingCut) {
+        let scope = candidate.cut.scope();
+        self.pending
+            .insert(scope.into(), (scope, candidate.generation));
+    }
+
+    /// Record the render-world acknowledgement of this exact pending cut.
+    /// Readiness alone never becomes applied hysteresis history.
+    pub(super) fn apply(&mut self, submitted: SubmittedCut, stream: &Stream) -> bool {
+        let candidate = submitted.cut;
+        let scope = candidate.scope();
+        let address = scope.into();
+        if self.pending.get(&address) != Some(&(scope, submitted.generation))
+            || !candidate.current(stream)
+        {
+            return false;
+        }
+        self.pending.remove(&address);
+        self.active.insert(address, candidate);
+        true
+    }
+
+    pub(super) fn retire(&mut self, scope: ForestFrontierScope) {
+        let address = scope.into();
+        if self
+            .pending
+            .get(&address)
+            .is_some_and(|(pending, _)| *pending == scope)
+        {
+            self.pending.remove(&address);
+        }
+        if self
+            .active
+            .get(&address)
+            .is_some_and(|active| active.scope() == scope)
+        {
+            self.active.remove(&address);
+        }
+    }
+}
+
+fn same_tiers(scope: ForestFrontierScope, tiers: &CurrentForestTiers<'_>) -> bool {
+    scope.tier
+        == ForestTierScope {
+            room: tiers.room,
+            authority: tiers.authority,
+            request: tiers.request,
+            geometry_manifest: tiers.geometry_manifest,
+        }
+}
+
+pub(super) struct PreparedCut {
+    frontier: Arc<ForestFrontier<PreparedMember>>,
+    source: Weak<PlacementPages>,
+    roster: SourceRoster,
+    aliases: Box<[Arc<Model>]>,
+    cost: [PhaseCost; 2],
+}
+
+pub(super) struct PendingCut {
+    cut: Arc<PreparedCut>,
+    generation: NonZeroU64,
+    pub(super) packet: StaticMeshPrimaryPacket,
+}
+
+pub(super) struct SubmittedCut {
+    cut: Arc<PreparedCut>,
+    generation: NonZeroU64,
+    pub(super) phase_cost: [PhaseCost; 2],
+}
+
+impl PendingCut {
+    pub(super) fn cut(&self) -> &Arc<PreparedCut> {
+        &self.cut
+    }
+
+    pub(super) fn observe(
+        &self,
+        render_eye: Entity,
+        rows: &StaticMeshInstanceBuffers,
+    ) -> Option<SubmittedCut> {
+        let phase_cost = self.cut.submitted(&self.packet, render_eye, rows)?;
+        Some(SubmittedCut {
+            cut: self.cut.clone(),
+            generation: self.generation,
+            phase_cost,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct PhaseCost {
+    pub(super) commands: u32,
+    pub(super) instances: u64,
+    pub(super) indices: u64,
+}
+
+impl PhaseCost {
+    fn add(&mut self, alias: &Model) -> Option<()> {
+        self.commands = self.commands.checked_add(1)?;
+        self.instances = self.instances.checked_add(u64::from(alias.rows))?;
+        self.indices = self
+            .indices
+            .checked_add(u64::from(alias.rows) * u64::from(alias.indices_per_instance))?;
+        Some(())
+    }
+}
+
+impl PreparedCut {
+    fn compose(
+        frontier: Arc<ForestFrontier<PreparedMember>>,
+        tiers: &CurrentForestTiers<'_>,
+        roster: SourceRoster,
+    ) -> Option<Self> {
+        let mut aliases = Vec::new();
+        let mut entities = BTreeSet::new();
+        let mut cost = [PhaseCost::default(); 2];
+        let mut total_rows = 0u64;
+        for entry in frontier.entries() {
+            let ForestFrontierEntry::Drawable(member) = entry else {
+                continue;
+            };
+            if member.scope != frontier.scope() {
+                return None;
+            }
+            match (member.member.kind, &*member.token) {
+                (ForestFrontierKind::Source, PreparedMember::Source) => {}
+                (ForestFrontierKind::Proxy, PreparedMember::Proxy(models)) => {
+                    let mut rows = 0u64;
+                    for model in models {
+                        if model.node != member.member.node
+                            || model.eye != frontier.scope().eye
+                            || !entities.insert(model.representative)
+                            || roster.stock.binary_search(&model.representative).is_ok()
+                        {
+                            return None;
+                        }
+                        let phase = model.deferred_phase().checked_sub(2)?;
+                        cost.get_mut(phase)?.add(model)?;
+                        rows = rows.checked_add(u64::from(model.rows))?;
+                        aliases.push(model.clone());
+                    }
+                    if rows == 0 || source::member_rows(tiers, member.member.node)? != rows {
+                        return None;
+                    }
+                    total_rows = total_rows.checked_add(rows)?;
+                }
+                _ => return None,
+            }
+        }
+        (total_rows == roster.covered_rows).then(|| Self {
+            frontier,
+            source: Arc::downgrade(tiers.source),
+            roster,
+            aliases: aliases.into_boxed_slice(),
+            cost,
+        })
+    }
+
+    pub(super) fn scope(&self) -> ForestFrontierScope {
+        self.frontier.scope()
+    }
+
+    pub(super) fn frontier(&self) -> &ForestFrontier<PreparedMember> {
+        &self.frontier
+    }
+
+    pub(super) fn stock(&self) -> &[Entity] {
+        &self.roster.stock
+    }
+
+    pub(super) fn residual(&self) -> &[Entity] {
+        &self.roster.residual
+    }
+
+    pub(super) fn aliases(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.aliases.iter().map(|model| model.representative)
+    }
+
+    pub(super) fn current(&self, stream: &Stream) -> bool {
+        let Some(source) = self.source.upgrade() else {
+            return false;
+        };
+        let scope = self.scope().tier;
+        let space = &source.space().id;
+        stream.mounted_placement_authority(space) == Some(scope.authority)
+            && stream
+                .placement_page_source(space)
+                .is_some_and(|(room, mounted)| room == scope.room && Arc::ptr_eq(mounted, &source))
+            && self.roster.current(stream, scope.request)
+    }
+
+    /// Source-only selections return no replacement packet. The stable owner
+    /// restores its complete original roster through the renderer's stock path.
+    pub(super) fn packet(self: &Arc<Self>, generation: NonZeroU64) -> Option<PendingCut> {
+        let packet = StaticMeshPrimaryPacket::with_tier_aliases(
+            generation,
+            self.roster.covered.iter().copied().map(Into::into),
+            std::iter::empty(),
+            self.aliases().map(Into::into),
+        )?;
+        Some(PendingCut {
+            cut: self.clone(),
+            generation,
+            packet,
+        })
+    }
+
+    /// Transition audit only. The accepted path keeps its page tokens and
+    /// takes no fresh walk over the root's original draw roster.
+    pub(super) fn source_inputs(&self, stream: &Stream) -> Option<Vec<ForestSourceDraw>> {
+        self.roster.source_inputs(stream, self.scope().tier.request)
+    }
+
+    fn submitted(
+        &self,
+        packet: &StaticMeshPrimaryPacket,
+        render_eye: Entity,
+        rows: &StaticMeshInstanceBuffers,
+    ) -> Option<[PhaseCost; 2]> {
+        let source = rows.primary_source_receipt(render_eye, packet)?;
+        if source.draws != [0; 6] || self.aliases.is_empty() {
+            return None;
+        }
+        let mut observed = [PhaseCost::default(); 2];
+        for model in &self.aliases {
+            let proof = rows.partition_receipt(model.representative.into(), render_eye)?;
+            let phase = model.deferred_phase();
+            let expected = u64::from(model.rows) * u64::from(model.indices_per_instance);
+            if proof.draws.iter().sum::<u32>() != 1
+                || proof.draws[phase] != 1
+                || proof.masks[phase] != 16
+                || proof.index_references[phase] != expected
+            {
+                return None;
+            }
+            observed[phase - 2].add(model)?;
+        }
+        (observed == self.cost).then_some(observed)
+    }
+}
