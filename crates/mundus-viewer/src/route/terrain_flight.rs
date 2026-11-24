@@ -426,7 +426,7 @@ impl FlightObservation {
     pub(crate) fn counts_for_pressure(self) -> bool {
         match self.segment {
             FlightSegment::Flight { .. } => self.motion == "accepted" && self.distance_meters > 0.0,
-            FlightSegment::Standing { .. } => true,
+            FlightSegment::Standing { .. } => matches!(self.motion, "accepted" | "stationary"),
             FlightSegment::Startup => false,
         }
     }
@@ -486,11 +486,17 @@ struct MotionSample {
     proposed: Pose,
     coverage: Coverage,
     room_ready: bool,
+    turn_ready: bool,
+    placement_ready: bool,
     delta: Duration,
     speed: f32,
 }
 
 impl MotionSample {
+    fn allowed(&self) -> bool {
+        self.room_ready && self.coverage.ready() && self.turn_ready && self.placement_ready
+    }
+
     fn outcome(&self, phase: Phase, actual: Pose) -> &'static str {
         if matches!(phase, Phase::Startup) {
             "startup"
@@ -498,9 +504,10 @@ impl MotionSample {
             "accepted"
         } else if self.before == self.proposed && actual == self.before {
             "stationary"
-        } else if actual.translation == self.before.translation
-            && actual.rotation == self.proposed.rotation
-            && self.proposed.translation != self.before.translation
+        } else if actual == self.before
+            || (actual.translation == self.before.translation
+                && actual.rotation == self.proposed.rotation
+                && self.proposed.translation != self.before.translation)
         {
             "held"
         } else {
@@ -643,7 +650,7 @@ impl TerrainFlightRoute {
              before_x,before_y,before_z,before_qx,before_qy,before_qz,before_qw,\
              proposed_x,proposed_y,proposed_z,proposed_qx,proposed_qy,proposed_qz,proposed_qw,\
              actual_x,actual_y,actual_z,actual_qx,actual_qy,actual_qz,actual_qw,\
-             proposed_required,proposed_confirmed,required,confirmed,coarse,fine,reserved_bytes,gpu_budget,terrain_update_ms"
+             proposed_required,proposed_confirmed,required,confirmed,coarse,fine,reserved_bytes,gpu_budget,terrain_update_ms,turn_ready_before,placement_ready_before"
         )?;
         let mut events = BufWriter::new(File::create(directory.join("flight_events.csv"))?);
         writeln!(events, "elapsed_ms,event,leg,direction,x,y,z,width,height")?;
@@ -958,12 +965,14 @@ impl TerrainFlightRoute {
         }
         writeln!(
             self.trace,
-            ",{},{},{},{},{coarse},{fine},{reserved},{budget},{:.6}",
+            ",{},{},{},{},{coarse},{fine},{reserved},{budget},{:.6},{},{}",
             sample.coverage.required,
             sample.coverage.confirmed,
             coverage.required,
             coverage.confirmed,
             ms(terrain.update_duration()),
+            sample.turn_ready,
+            sample.placement_ready,
         )?;
         self.recorded_rows += 1;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1177,12 +1186,12 @@ impl TerrainFlightRoute {
                 if !room_ready || !coverage.ready() {
                     return Err("rendered camera lost its confirmed terrain coverage".into());
                 }
-                let allowed = sample.room_ready && sample.coverage.ready();
+                let allowed = sample.allowed();
                 match outcome {
                     "accepted" if allowed => self.last_progress = Instant::now(),
                     "held" if !allowed => {}
                     "stationary" => {}
-                    _ => return Err(format!("terrain motion guard disagreed with coverage ({outcome}, allowed={allowed})").into()),
+                    _ => return Err(format!("flight motion guard disagreed with coverage ({outcome}, allowed={allowed})").into()),
                 }
                 if !captured && x == self.path.midpoint() {
                     self.request_capture(commands, camera.translation, None)?;
@@ -1300,6 +1309,8 @@ pub(crate) fn drive(
         proposed,
         coverage: Coverage::default(),
         room_ready: false,
+        turn_ready: false,
+        placement_ready: false,
         delta: time.delta(),
         speed,
     });
@@ -1316,6 +1327,15 @@ pub(crate) fn sample_guard(
     };
     sample.coverage = Coverage::at(&terrain, &pilot.space, sample.proposed.translation.into());
     sample.room_ready = stream.ready(&pilot.space);
+    sample.turn_ready = sample.before.rotation == sample.proposed.rotation
+        || stream.placements_cover_pose(
+            &pilot.space,
+            Pose {
+                rotation: sample.proposed.rotation,
+                ..sample.before
+            },
+        );
+    sample.placement_ready = stream.placements_cover_pose(&pilot.space, sample.proposed);
 }
 
 #[expect(
@@ -1376,6 +1396,48 @@ mod tests {
     use mundus_world::{Bounds, SpawnPoint};
 
     use super::*;
+
+    #[test]
+    fn a_pending_placement_turn_holds_the_full_pose_with_terrain_ready() {
+        let before = Pose::IDENTITY;
+        let proposed = Pose {
+            translation: [6.0, 0.0, 0.0],
+            rotation: Quat::from_rotation_y(1.0).to_array(),
+        };
+        let mut sample = MotionSample {
+            before,
+            proposed,
+            coverage: Coverage {
+                required: 9,
+                confirmed: 9,
+            },
+            room_ready: true,
+            turn_ready: false,
+            placement_ready: false,
+            delta: Duration::from_millis(16),
+            speed: 150.0,
+        };
+        let phase = Phase::Flying {
+            leg: Leg(2),
+            captured: false,
+        };
+        assert!(!sample.allowed());
+        assert_eq!(sample.outcome(phase, before), "held");
+        sample.turn_ready = true;
+        assert_eq!(
+            sample.outcome(
+                phase,
+                Pose {
+                    rotation: proposed.rotation,
+                    ..before
+                },
+            ),
+            "held",
+        );
+        sample.placement_ready = true;
+        assert!(sample.allowed());
+        assert_eq!(sample.outcome(phase, proposed), "accepted");
+    }
 
     fn corpus() -> (Space, TerrainLayout) {
         let space = Space {
