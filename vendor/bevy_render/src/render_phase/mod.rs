@@ -1361,6 +1361,25 @@ where
         result.map(|_| (removed, verified && seed.peek().is_none()))
     }
 
+    /// Checks whether this exact source has a prepared direct item. For a
+    /// complete contiguous bin, membership establishes a valid instance slot
+    /// without computing the source's ordinal in the bin.
+    pub fn has_prepared_direct_unbatchable(
+        &self,
+        batch: BPI::BatchSetKey,
+        bin: BPI::BinKey,
+        main: MainEntity,
+    ) -> bool {
+        let Some(group) = self.unbatchable_meshes.get(&(batch, bin)) else { return false; };
+        let UnbatchableBinnedEntityIndexSet::Sparse {
+            instance_range,
+            first_indirect_parameters_index: None,
+        } = &group.buffer_indices else { return false; };
+        instance_range.end.checked_sub(instance_range.start).is_some_and(|len|
+            u32::try_from(group.entities.len()) == Ok(len) && len != 0)
+            && group.entities.contains_key(&main)
+    }
+
     /// Resolve a prepared unbatchable item in its stock direct bin. Sparse direct bins
     /// assign consecutive GPU outputs in entity iteration order.
     pub fn prepared_direct_unbatchable(

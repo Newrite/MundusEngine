@@ -132,6 +132,10 @@ pub(in crate::render::mesh) fn extract_primary(
                 overlap: selection.is_some_and(|s| s.same_selection(&packet.0.overlap)),
             })
         });
+    if current.is_none() && buffers.primary.current.is_none() && buffers.primary.changed.is_empty()
+    {
+        return;
+    }
     let frame = &mut buffers.primary;
     frame.changed.clear();
     let same = current
@@ -203,13 +207,9 @@ fn prepared_direct<P: BinnedPhaseItem>(
     bin: P::BinKey,
     id: MainEntity,
 ) -> Option<()> {
-    let render = *phase
-        .unbatchable_meshes
-        .get(&(batch.clone(), bin.clone()))?
-        .entities
-        .get(&id)?;
-    phase.prepared_direct_unbatchable(batch, bin, id, render)?;
-    Some(())
+    phase
+        .has_prepared_direct_unbatchable(batch, bin, id)
+        .then_some(())
 }
 
 impl StaticMeshPacketPhases<'_, '_> {
