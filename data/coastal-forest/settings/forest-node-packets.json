@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "world": "coastal-highlands",
+  "space": "coastal-highlands",
+  "profile": "coastal-forest-startup",
+  "bases": [
+    "alpine-snag-crown", "alpine-snag-trunk",
+    "coast-spruce-crown", "coast-spruce-trunk",
+    "highland-fir-crown", "highland-fir-trunk",
+    "silver-birch-crown", "silver-birch-trunk",
+    "valley-oak-crown", "valley-oak-trunk",
+    "woody-alder-crown", "woody-alder-trunk"
+  ],
+  "mesh_lod": 2,
+  "startup_parents": [],
+  "limits": {
+    "metadata_bytes": 65536,
+    "product_bytes": 262144,
+    "staged_product_bytes": 1048576,
+    "write_bytes": 2097152,
+    "source_payload_bytes": 1048576,
+    "working_bytes": 2097152,
+    "max_rows_per_node": 4096,
+    "jobs_per_window": 1
+  }
+}

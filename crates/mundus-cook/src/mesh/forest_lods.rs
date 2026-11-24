@@ -62,7 +62,11 @@ pub(crate) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
     cook(&source, recipe_key, &destination)
 }
 
-fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Box<dyn Error>> {
+pub(crate) fn cook(
+    source: &Vfs,
+    recipe_key: &str,
+    destination: &Path,
+) -> Result<(), Box<dyn Error>> {
     if !source.is_packed_snapshot() {
         return Err("forest LOD cook requires immutable packed donors".into());
     }

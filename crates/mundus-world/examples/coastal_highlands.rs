@@ -25,6 +25,24 @@ const LOD_CATEGORIES: &[u8] =
     include_bytes!("../../../data/coastal-lod-categories/lod-categories/coastal-highlands.json");
 const PACKED_PLACEMENT_STARTUP: &[u8] =
     include_bytes!("../../../data/coastal-packed-placements/settings/packed-placements.json");
+const FOREST_SETTINGS: [(&str, &[u8]); 4] = [
+    (
+        "settings/forest-node-packets.json",
+        include_bytes!("../../../data/coastal-forest/settings/forest-node-packets.json"),
+    ),
+    (
+        "settings/forest-tiers.json",
+        include_bytes!("../../../data/coastal-forest/settings/forest-tiers.json"),
+    ),
+    (
+        "settings/forest-spatial-bands.json",
+        include_bytes!("../../../data/coastal-forest-tiers/settings/forest-spatial-bands.json"),
+    ),
+    (
+        "settings/forest-far-lods.json",
+        include_bytes!("../../../data/coastal-forest-lods/settings/forest-far-lods.json"),
+    ),
+];
 const ASSET_PREFIX: &str = "assets/coastal-highlands";
 const WIDTH: f32 = 10_240.0;
 const DEPTH: f32 = 10_240.0;
@@ -1243,6 +1261,9 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
     LodCategories::from_bytes(&index, LOD_CATEGORIES)?;
     write_lod_categories(stage.path())?;
     record_file(stage.path(), PackedPlacementStartup::KEY)?.write_all(PACKED_PLACEMENT_STARTUP)?;
+    for (key, bytes) in FOREST_SETTINGS {
+        record_file(stage.path(), key)?.write_all(bytes)?;
+    }
     write_record(stage.path(), SCENE, &scene)?;
     write_record(
         stage.path(),

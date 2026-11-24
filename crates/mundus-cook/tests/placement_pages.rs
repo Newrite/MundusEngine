@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use mundus_cook::hlod::{forest_packets, forest_tiers};
 use mundus_cook::source_provenance::{self, AuthoringProvenance};
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::placement_overrides::{self, PlacementOverride};
@@ -209,6 +210,53 @@ fn placement_pages_are_opt_in_for_both_mounts() {
             )
             .is_ok()
     );
+}
+
+#[test]
+fn forest_world_cook_retains_the_published_pack_when_geometry_fails() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    stage_fixture(&Vfs::new(vec![Mount::loose(&fixture()).unwrap()]), &source);
+    let pack = scratch.path().join("pack");
+    cook(&source, &pack, &["--placement-pages"], None);
+    let published = pack.join("active.idx");
+    let catalog = fs::read(&published).unwrap();
+    let records: [(&str, &[u8]); 4] = [
+        (
+            forest_packets::POLICY_KEY,
+            include_bytes!("../../../data/coastal-forest/settings/forest-node-packets.json"),
+        ),
+        (
+            forest_tiers::POLICY_KEY,
+            include_bytes!("../../../data/coastal-forest/settings/forest-tiers.json"),
+        ),
+        (
+            "settings/forest-spatial-bands.json",
+            include_bytes!("../../../data/coastal-forest-tiers/settings/forest-spatial-bands.json"),
+        ),
+        (
+            "settings/forest-far-lods.json",
+            include_bytes!("../../../data/coastal-forest-lods/settings/forest-far-lods.json"),
+        ),
+    ];
+    fs::create_dir_all(source.join("settings")).unwrap();
+    for (key, bytes) in records {
+        fs::write(source.join(key), bytes).unwrap();
+    }
+
+    let result = Command::new(env!("CARGO_BIN_EXE_mundus-cook"))
+        .arg("--placement-pages")
+        .arg(&source)
+        .arg(&pack)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("forest LOD recipe requires the exact cooked world"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&published).unwrap(), catalog);
 }
 
 #[test]
