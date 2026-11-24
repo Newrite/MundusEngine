@@ -187,10 +187,10 @@ impl SourceInputs<'_> {
     fn writer_source(&self) -> Option<WriterSource<'_>> {
         if let Some(upload) = &self.live {
             let scene = upload.wanted.as_ref()?;
-            let arena = upload
-                .resident
-                .as_ref()
-                .filter(|arena| Arc::ptr_eq(arena.source.placements(), &scene.placements));
+            let arena = upload.resident.as_ref().filter(|arena| {
+                arena.selected.is_none()
+                    && Arc::ptr_eq(arena.source.placements(), &scene.placements)
+            });
             return Some(WriterSource {
                 placements: &scene.placements,
                 room: scene.room,

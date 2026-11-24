@@ -6,8 +6,8 @@ use super::{
 };
 use mundus_vfs::{RangeRead, Vfs};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, MeshGeometry, MipTail, PlacementPageId, PlacementPages, Pose,
-    TextureLayout, WORLD_INDEX_KEY, WorldError, WorldIndex,
+    BaseAlpha, BaseGeometry, MeshGeometry, MipTail, Placement, PlacementPage, PlacementPageId,
+    PlacementPages, Pose, TextureLayout, WORLD_INDEX_KEY, WorldError, WorldIndex,
 };
 use std::{collections::BTreeMap, io, mem::size_of, ops::Range, sync::Arc};
 
@@ -47,11 +47,58 @@ pub enum PayloadError {
     StalePage,
 }
 
+/// An ordered subset of one validated placement page. Keep authored ordinals separate
+/// from raster instance offsets so excluded members cannot resolve through this packet.
+pub(super) struct SelectedPage {
+    pub id: PlacementPageId,
+    pub mesh: usize,
+    pub level: usize,
+    pub index_count: u32,
+    pub members: Box<[(usize, Pose)]>,
+    pub bounds: WorldBounds,
+}
+
+impl SelectedPage {
+    fn collect(
+        &self,
+        records: &[Placement],
+        slots: &mut [u32],
+        items: &mut Vec<(CasterKey, Pose, usize)>,
+        caster_key: impl Fn(&str) -> Option<CasterKey>,
+    ) -> Result<(), PayloadError> {
+        let key = CasterKey {
+            geometry: CasterGeometry::Mesh(self.mesh),
+            alpha: CasterAlpha::Opaque,
+        };
+        for &(ordinal, pose) in &self.members {
+            let record = records
+                .get(ordinal)
+                .ok_or(PayloadError::InvalidDescriptor)?;
+            let slot = slots
+                .get_mut(ordinal)
+                .ok_or(PayloadError::InvalidDescriptor)?;
+            if *slot != u32::MAX
+                || record.marker.is_some()
+                || record.pose != pose
+                || caster_key(&record.base) != Some(key)
+            {
+                return Err(PayloadError::InvalidDescriptor);
+            }
+            // Reserve this ordinal. Packing assigns the actual raster slot in stock instance order.
+            *slot = 0;
+            items.push((key, pose, ordinal));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub struct ShadowPageSource {
+    selected: Option<Arc<SelectedPage>>,
     vfs: Vfs,
     world: Arc<WorldIndex>,
     pages: Arc<PlacementPages>,
-    bases: BTreeMap<String, Option<CasterKey>>,
+    bases: Arc<BTreeMap<String, Option<CasterKey>>>,
     identity: Arc<()>,
     packed_digest: [u8; 32],
 }
@@ -128,13 +175,45 @@ impl ShadowPageSource {
             );
         }
         Ok(Self {
+            selected: None,
             vfs,
             world,
             pages,
-            bases,
+            bases: Arc::new(bases),
             identity: Arc::new(()),
             packed_digest,
         })
+    }
+
+    pub(super) fn select(&self, page: Arc<SelectedPage>) -> Result<Self, PayloadError> {
+        if self.selected.is_some()
+            || self.placement_count(page.id).is_none()
+            || page.members.is_empty()
+        {
+            return Err(PayloadError::InvalidDescriptor);
+        }
+        Ok(Self {
+            selected: Some(page),
+            identity: Arc::new(()),
+            ..self.clone()
+        })
+    }
+
+    pub(super) fn selection(&self) -> Option<&Arc<SelectedPage>> {
+        self.selected.as_ref()
+    }
+
+    pub(super) fn descriptors(&self) -> &[PlacementPage] {
+        let pages = self.pages.pages();
+        match &self.selected {
+            None => pages,
+            Some(selected) => {
+                let slot = pages
+                    .binary_search_by_key(&selected.id, |page| page.id)
+                    .expect("validated immutable page selection");
+                &pages[slot..=slot]
+            }
+        }
     }
 
     pub fn world(&self) -> &WorldIndex {
@@ -159,6 +238,10 @@ impl ShadowPageSource {
         &self.pages
     }
 
+    pub(super) fn identity(&self) -> &Arc<()> {
+        &self.identity
+    }
+
     pub(super) fn owns(&self, payloads: &ShadowPagePayloads) -> bool {
         Arc::ptr_eq(&self.identity, &payloads.identity)
     }
@@ -170,8 +253,14 @@ impl ShadowPageSource {
         link_limit: u64,
         payload_limit: u64,
     ) -> Result<ShadowPagePayloads, PayloadError> {
-        let mut coverage = TilePages::with_grid(self.pages.pages().len(), link_limit, grid, apron);
-        for page in self.pages.pages() {
+        let mut coverage = TilePages::with_grid(self.descriptors().len(), link_limit, grid, apron);
+        for page in self.descriptors() {
+            if let Some(selected) = &self.selected {
+                coverage
+                    .set_bounded_page(page.id, selected.bounds, false)
+                    .map_err(PayloadError::Catalog)?;
+                continue;
+            }
             let bounds = WorldBounds::new(
                 page.bounds.min.map(f64::from),
                 page.bounds.max.map(f64::from),
@@ -223,28 +312,39 @@ impl ShadowPageSource {
         }
         let capacity =
             u64::try_from(descriptor.placement_count).map_err(|_| PayloadError::ResidentLimit)?;
-        let upper = capacity
-            .checked_mul(size_of::<Pose>() as u64 + size_of::<CasterGroup>() as u64 + 4)
+        let member_capacity = self
+            .selected
+            .as_ref()
+            .map_or(capacity, |s| s.members.len() as u64);
+        let upper = member_capacity
+            .checked_mul(size_of::<Pose>() as u64 + size_of::<CasterGroup>() as u64)
+            .and_then(|bytes| bytes.checked_add(capacity.checked_mul(4)?))
             .ok_or(PayloadError::ResidentLimit)?;
         if upper > packet_limit {
             return Err(PayloadError::ResidentLimit);
         }
         let records = self.pages.read_page(id).map_err(PayloadError::World)?;
-        let mut items = Vec::with_capacity(records.len());
+        let mut items = Vec::with_capacity(member_capacity as usize);
         let mut slots = vec![u32::MAX; records.len()].into_boxed_slice();
         let mut unresolved = 0;
-        for (ordinal, record) in records.into_iter().enumerate() {
-            let key = self
-                .bases
-                .get(&record.base)
-                .ok_or(PayloadError::InvalidDescriptor)?;
-            if let Some(key) = key.filter(|_| record.marker.is_none()) {
-                items.push((key, record.pose, ordinal));
-            } else {
-                unresolved += 1;
+        if let Some(selected) = &self.selected {
+            selected.collect(&records, &mut slots, &mut items, |base| {
+                self.caster_key(base)
+            })?;
+        } else {
+            for (ordinal, record) in records.into_iter().enumerate() {
+                let key = self
+                    .bases
+                    .get(&record.base)
+                    .ok_or(PayloadError::InvalidDescriptor)?;
+                if let Some(key) = key.filter(|_| record.marker.is_none()) {
+                    items.push((key, record.pose, ordinal));
+                } else {
+                    unresolved += 1;
+                }
             }
+            items.sort_by_key(|(key, _, _)| *key);
         }
-        items.sort_by_key(|(key, _, _)| *key);
         let groups: Vec<_> = items
             .chunk_by(|a, b| a.0 == b.0)
             .scan(0, |offset, chunk| {
@@ -525,5 +625,80 @@ impl ShadowPagePayloads {
         if let Some(old) = self.resident.remove(&id) {
             self.bytes -= old.bytes;
         }
+    }
+}
+
+#[cfg(test)]
+mod selected_tests {
+    use super::*;
+
+    #[test]
+    fn opaque_selection_preserves_instance_order_and_rejects_mismatched_members() {
+        let rows = [1., 2., 3.].map(|x| Placement {
+            id: x.to_string(),
+            pose: Pose {
+                translation: [x, 0., 0.],
+                ..Pose::IDENTITY
+            },
+            base: String::from("oak"),
+            marker: None,
+            origin: None,
+        });
+        let selection = |members| SelectedPage {
+            id: PlacementPageId {
+                cell: [0, 0],
+                shard: 0,
+            },
+            mesh: 5,
+            level: 2,
+            index_count: 12,
+            members,
+            bounds: WorldBounds::new([0.; 3], [4.; 3]).unwrap(),
+        };
+        let valid = [(2, rows[2].pose), (0, rows[0].pose)];
+        let key = CasterKey {
+            geometry: CasterGeometry::Mesh(5),
+            alpha: CasterAlpha::Opaque,
+        };
+        let collect = |members: &[(usize, Pose)], key, rows: &[Placement]| {
+            let mut slots = [u32::MAX; 3];
+            let mut items = vec![];
+            selection(members.into()).collect(rows, &mut slots, &mut items, |_| Some(key))?;
+            Ok::<_, PayloadError>((items, slots))
+        };
+        let (items, slots) = collect(&valid, key, &rows).unwrap();
+        assert_eq!(items.iter().map(|i| i.2).collect::<Vec<_>>(), [2, 0]);
+        assert_eq!(slots[1], u32::MAX);
+        assert!(collect(&[valid[0], valid[0]], key, &rows).is_err());
+        assert!(collect(&[(1, rows[0].pose)], key, &rows).is_err());
+        assert!(collect(&[(3, rows[0].pose)], key, &rows).is_err());
+        assert!(
+            collect(
+                &valid,
+                CasterKey {
+                    geometry: CasterGeometry::Mesh(4),
+                    ..key
+                },
+                &rows
+            )
+            .is_err()
+        );
+        assert!(
+            collect(
+                &valid,
+                CasterKey {
+                    alpha: CasterAlpha::Mask {
+                        cutoff: 0,
+                        texture: None
+                    },
+                    ..key
+                },
+                &rows
+            )
+            .is_err()
+        );
+        let mut marked = rows;
+        marked[0].marker = Some(mundus_world::PlacementMarker::Inspectable);
+        assert!(collect(&valid, key, &marked).is_err());
     }
 }

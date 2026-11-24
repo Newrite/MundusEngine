@@ -19,6 +19,7 @@ mod tile_pages;
 mod tile_payload;
 mod tile_pipeline;
 mod tile_producer;
+mod tile_selected;
 #[allow(dead_code, reason = "the complete live overlay owns receiver-table activation")]
 mod tile_receiver;
 pub(crate) mod tile_restore;

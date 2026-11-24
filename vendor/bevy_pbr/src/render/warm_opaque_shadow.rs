@@ -109,6 +109,11 @@ impl WarmOpaqueShadowDraw {
         })
     }
 
+    /// The packed placement owner must name the same ordered model rows.
+    pub fn matches_pose_owner(&self, poses: &Weak<[Affine3A]>) -> bool {
+        self.poses.ptr_eq(poses)
+    }
+
     /// Physical geometry, bindings and ranges from the original stock observation.
     pub fn observed_draw(&self) -> &OpaqueShadowDraw {
         &self.draw

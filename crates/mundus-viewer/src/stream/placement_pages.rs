@@ -229,6 +229,10 @@ pub(crate) struct CookedShadowPages<'a> {
 }
 
 impl<'a> CookedShadowPages<'a> {
+    pub(crate) fn placements(&self) -> &Arc<PlacementPages> {
+        &self.pages.source
+    }
+
     pub fn revision(&self) -> u64 {
         self.pages.shadow_revision.load(Ordering::Acquire)
     }

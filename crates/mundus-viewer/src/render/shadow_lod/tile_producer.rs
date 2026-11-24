@@ -1,7 +1,6 @@
 //! Render warmed cooked caster ranges into an independently owned depth array.
 
 use super::{
-    tile_arena::MeshVariant,
     tile_atlas::{AtlasLayout, LightDepthRange, ResidentTile, StageUnavailable, TileStage},
     tile_atlas_gpu::{EncodedTile, StaticTileAtlas, TileCapture},
     tile_coverage::{ReceiverFootprint, TileCoord, WorldBounds},
@@ -10,6 +9,7 @@ use super::{
     tile_payload::{CasterAlpha, CasterGeometry},
     tile_pipeline::{compact_pipeline, depth_pipeline},
     tile_receiver::ReceiverTable,
+    tile_selected::SelectedOpaqueWriter,
     tile_timing::{TileCosts, TileTiming},
     tile_upload::CasterArena,
 };
@@ -30,6 +30,7 @@ use std::{
 use wgpu::util::DeviceExt;
 
 pub(super) struct PackedTileProducer {
+    selected: Option<(Arc<SelectedOpaqueWriter>, Arc<()>)>,
     atlas: StaticTileAtlas,
     depth: wgpu::RenderPipeline,
     compact: wgpu::ComputePipeline,
@@ -107,6 +108,20 @@ impl PackedTileProducer {
         {
             return None;
         }
+        if !arena.source.owns(&arena.payloads) {
+            return None;
+        }
+        match (&arena.selected, arena.source.selection()) {
+            (None, None) => (),
+            (Some(writer), Some(page))
+                if Arc::ptr_eq(writer.page(), page)
+                    && writer.assets_current()
+                    && export_layers.is_none() =>
+            {
+                ()
+            }
+            _ => return None,
+        }
         let grid = arena.payloads.coverage().grid()?.clone();
         let remaining: VecDeque<_> = arena
             .payloads
@@ -143,7 +158,7 @@ impl PackedTileProducer {
         for &id in arena.pages.keys() {
             let (request, packet) = arena.payloads.request_draws(id)?;
             if packet.groups.iter().any(|group| !materials.contains_key(&group.key.alpha)
-                || !matches!(group.key.geometry, CasterGeometry::Mesh(slot) if arena.mesh(MeshVariant::full_detail(slot)).is_some()))
+                || !matches!(group.key.geometry, CasterGeometry::Mesh(slot) if arena.raster_mesh(slot).is_some()))
             {
                 return None;
             }
@@ -166,6 +181,10 @@ impl PackedTileProducer {
         info!(tiles = remaining.len(), atlas_bytes = layout.bytes(), staging_limit, resident_layers = layers,
             allocation = ?atlas.texture_id(), "cooked sun private atlas created");
         Some(Self {
+            selected: arena
+                .selected
+                .clone()
+                .map(|writer| (writer, arena.source.identity().clone())),
             atlas,
             depth,
             compact,
@@ -197,7 +216,7 @@ impl PackedTileProducer {
     }
 
     pub(super) fn atlas_for_export(&self) -> Option<Result<&StaticTileAtlas, &'static str>> {
-        (self.reported || self.export_ready.is_some()).then(|| {
+        (self.selected.is_none() && (self.reported || self.export_ready.is_some())).then(|| {
             if self.denied != 0 {
                 Err("the native producer did not publish every requested tile")
             } else {
@@ -210,6 +229,9 @@ impl PackedTileProducer {
         &self,
         arena: &CasterArena,
     ) -> Result<Option<ResidentTile>, &'static str> {
+        if self.selected.is_some() || arena.selected.is_some() {
+            return Err("selected writer atlas cannot export whole-source depth");
+        }
         let Some(&tile) = self.export_ready.as_ref().and_then(|ready| ready.front()) else {
             return if self.reported {
                 Err("the native producer drained before all authored coordinates were written")
@@ -246,6 +268,9 @@ impl PackedTileProducer {
         submission: u64,
         table_byte_limit: usize,
     ) -> Option<(bevy::render::render_resource::TextureView, ReceiverTable)> {
+        if self.selected.is_some() || arena.selected.is_some() {
+            return None;
+        }
         let (depth, table) = self.atlas.receiver(
             footprint,
             3,
@@ -271,6 +296,18 @@ impl PackedTileProducer {
         frame: u64,
         capture: Option<TileCapture>,
     ) {
+        match (&self.selected, &arena.selected) {
+            (None, None) => (),
+            (Some((expected, source)), Some(actual))
+                if Arc::ptr_eq(expected, actual)
+                    && Arc::ptr_eq(source, arena.source.identity())
+                    && arena.source.owns(&arena.payloads)
+                    && actual.assets_current() =>
+            {
+                ()
+            }
+            _ => return,
+        }
         let catalog = arena.payloads.coverage();
         let frame_budget = Duration::from_micros(u64::from(self.policy.update_budget_us.get()));
         let denied = &mut self.denied;
@@ -613,7 +650,7 @@ impl PackedTileProducer {
                 let CasterGeometry::Mesh(slot) = key.geometry else {
                     return None;
                 };
-                Some(arena.mesh(MeshVariant::full_detail(slot))?.index_count)
+                Some(arena.raster_mesh(slot)?.index_count)
             },
         )
     }
@@ -762,7 +799,7 @@ impl PackedTileProducer {
                 let CasterGeometry::Mesh(slot) = draw.key.geometry else {
                     return false;
                 };
-                let Some(mesh) = arena.mesh(MeshVariant::full_detail(slot)) else {
+                let Some(mesh) = arena.raster_mesh(slot) else {
                     return false;
                 };
                 pass.set_bind_group(1, &self.materials[&draw.key.alpha], &[]);

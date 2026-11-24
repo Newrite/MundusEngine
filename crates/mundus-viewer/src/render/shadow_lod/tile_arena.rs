@@ -6,6 +6,7 @@ use super::{
     tile_payload::{
         CasterAlpha, CasterGeometry, PayloadError, ShadowPagePayloads, ShadowPageSource,
     },
+    tile_selected::SelectedOpaqueWriter,
 };
 use mundus_world::{MeshGeometry, MipTail, PlacementPageId, PlacementPages, TextureLayout};
 use std::{
@@ -94,6 +95,7 @@ impl AlphaMipDigests {
 }
 
 pub struct CasterArenaUpload {
+    pub(super) selected: Option<Arc<SelectedOpaqueWriter>>,
     pub source: ShadowPageSource,
     pub payloads: ShadowPagePayloads,
     pub pages: BTreeMap<PlacementPageId, PageUpload>,
@@ -128,8 +130,43 @@ pub fn build_caster_upload(
     variants: &[MeshVariantRequest],
     cancel: &AtomicBool,
 ) -> Result<CasterArenaUpload, ArenaError> {
-    let source = ShadowPageSource::from_pages(placements.clone())?;
-    let mut payloads = source.catalog(grid, apron, limits.tile_links, limits.packet_bytes)?;
+    let source = ShadowPageSource::from_pages(placements)?;
+    build_upload(source, None, grid, apron, limits, variants, cancel)
+}
+
+/// Builds the same packed raster inputs under one retained physical writer address.
+pub(super) fn build_selected_caster_upload(
+    source: &ShadowPageSource,
+    writer: Arc<SelectedOpaqueWriter>,
+    grid: Arc<TileGrid>,
+    apron: u32,
+    limits: ArenaLimits,
+    cancel: &AtomicBool,
+) -> Result<CasterArenaUpload, ArenaError> {
+    if !Arc::ptr_eq(source.placements(), writer.placements()) || !writer.assets_current() {
+        return Err(ArenaError::UnavailableCaster);
+    }
+    let source = source.select(writer.page().clone())?;
+    build_upload(source, Some(writer), grid, apron, limits, &[], cancel)
+}
+
+fn build_upload(
+    source: ShadowPageSource,
+    selected: Option<Arc<SelectedOpaqueWriter>>,
+    grid: Arc<TileGrid>,
+    apron: u32,
+    limits: ArenaLimits,
+    variants: &[MeshVariantRequest],
+    cancel: &AtomicBool,
+) -> Result<CasterArenaUpload, ArenaError> {
+    let mut packet_limit = limits.packet_bytes;
+    if let Some(writer) = &selected {
+        charge(
+            &mut packet_limit,
+            writer.bytes().ok_or(ArenaError::Capacity)?,
+        )?;
+    }
+    let mut payloads = source.catalog(grid, apron, limits.tile_links, packet_limit)?;
     let variants = variants
         .iter()
         .filter_map(|request| {
@@ -150,13 +187,13 @@ pub fn build_caster_upload(
     let mut alpha_receipt_slots = BTreeSet::new();
     let mut body = limits.body_bytes;
     let mut pose_count = 0_u32;
-    for descriptor in placements.pages() {
+    for descriptor in source.descriptors() {
         if cancel.load(Ordering::Acquire) {
             return Err(ArenaError::Cancelled);
         }
         let id = descriptor.id;
         let request = payloads.request(id).ok_or(ArenaError::UnavailableCaster)?;
-        let packet = source.prepare(request, limits.body_bytes, limits.packet_bytes)?;
+        let packet = source.prepare(request, limits.body_bytes, packet_limit)?;
         if packet.unresolved != 0 {
             return Err(ArenaError::UnavailableCaster);
         }
@@ -215,16 +252,32 @@ pub fn build_caster_upload(
             return Err(ArenaError::Cancelled);
         }
         let asset = &source.world().meshes[slot];
-        let level = asset.lods.first().ok_or(ArenaError::UnavailableCaster)?;
+        let variant = raster_variant(&source, slot).ok_or(ArenaError::UnavailableCaster)?;
+        let level = asset
+            .lods
+            .get(variant.level)
+            .ok_or(ArenaError::UnavailableCaster)?;
         let vertex_bytes = u64::from(level.vertices) * 20;
         let index_bytes = u64::from(level.indices) * 4;
         charge(&mut body, vertex_bytes + index_bytes)?;
         let read_limit = asset.byte_len().ok_or(ArenaError::UnavailableCaster)?;
-        let cooked = source.read_mesh(slot, read_limit)?;
-        meshes.insert(MeshVariant::full_detail(slot), pack_mesh(cooked));
+        let read_limit = if selected.is_some() {
+            read_limit.min(limits.body_bytes)
+        } else {
+            read_limit
+        };
+        let cooked = source.read_mesh_level(slot, variant.level, read_limit)?;
+        let mesh = pack_mesh(cooked);
+        if source
+            .selection()
+            .is_some_and(|s| s.index_count != mesh.index_count)
+        {
+            return Err(ArenaError::UnavailableCaster);
+        }
+        meshes.insert(variant, mesh);
     }
     let packet_available = limits.packet_bytes.saturating_sub(payloads.bytes());
-    let mut packet_remaining = packet_available;
+    let mut packet_remaining = packet_limit.saturating_sub(payloads.bytes());
     let mut alpha = BTreeMap::new();
     for slot in alpha_slots {
         if cancel.load(Ordering::Acquire) {
@@ -310,6 +363,7 @@ pub fn build_caster_upload(
         meshes.insert(key, mesh);
     }
     Ok(CasterArenaUpload {
+        selected,
         source,
         payloads,
         pages,
@@ -319,6 +373,18 @@ pub fn build_caster_upload(
         body_bytes: limits.body_bytes - body,
         provenance_bytes: packet_available - packet_remaining,
     })
+}
+
+pub(super) fn raster_variant(source: &ShadowPageSource, slot: usize) -> Option<MeshVariant> {
+    match source.selection() {
+        Some(selected) if selected.mesh == slot => Some(MeshVariant {
+            slot,
+            level: selected.level,
+            paired_indices: false,
+        }),
+        Some(_) => None,
+        None => Some(MeshVariant::full_detail(slot)),
+    }
 }
 
 pub(super) fn pack_mesh(cooked: MeshGeometry) -> MeshUpload {
