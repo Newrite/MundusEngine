@@ -106,8 +106,8 @@ impl Plugin for PortalRenderer {
             ExtractSchedule,
             (
                 stream::gpu_readiness.after(bevy::pbr::extract_skins),
-                crate::texture::observe_gpu,
-                crate::geometry::observe_gpu,
+                crate::texture::observe_gpu.after(bevy::render::render_asset::AssetExtractionSystems),
+                crate::geometry::observe_gpu.after(bevy::render::render_asset::AssetExtractionSystems),
                 crate::terrain::observe_gpu,
             ),
         );

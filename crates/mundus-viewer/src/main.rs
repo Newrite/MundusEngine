@@ -896,6 +896,12 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     });
     let mut app = App::new();
     let (texture_memory, mesh_memory) = memory::install(&mut app, settings.memory);
+    #[cfg(not(target_arch = "wasm32"))]
+    memory::install_pressure_route(
+        &mut app,
+        author.is_some(),
+        output.is_some() || capture_spawn.is_some() || lighting_profile_evidence.is_some(),
+    )?;
     #[cfg(feature = "dlaa")]
     let plugins = if settings.dlaa {
         app.insert_resource(dlaa::project_id());

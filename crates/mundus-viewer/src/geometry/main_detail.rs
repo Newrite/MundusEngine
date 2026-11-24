@@ -791,7 +791,7 @@ mod tests {
         stream.release_retained_bytes(stream.retained_bytes);
         assert!(stream.main_detail_lod(0).unwrap().ready.is_none());
         assert_eq!(stream.reserved(), reserved);
-        assert_eq!(stream.retired.last().map(|&(_, mesh)| mesh), Some(id));
+        assert_eq!(stream.retired.last().map(|&(_, mesh, _)| mesh), Some(id));
     }
 
     #[test]

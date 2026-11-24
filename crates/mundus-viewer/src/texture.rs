@@ -901,8 +901,14 @@ impl TextureStream {
     fn schedule(&mut self) {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.schedule").entered();
+        if let Some(account) = &self.memory {
+            account.set_coverage_need(None);
+        }
         let speculative = self.upload.is_some();
         if self.read.is_some() || (speculative && !self.read_ahead) || self.device_dimension == 0 {
+            return;
+        }
+        if !speculative && self.schedule_minimum_coverage() {
             return;
         }
         if !speculative && self.schedule_pressure_replacement() {
@@ -1050,7 +1056,12 @@ impl TextureStream {
             }
             let selected = selected.expect("admissible tier");
             let memory = if let Some(account) = &self.memory {
-                let Some(lease) = account.reserve(selected.payload) else {
+                let lease = if current.is_none() && demand.main.is_some() {
+                    account.reserve_coverage(selected.payload)
+                } else {
+                    account.reserve(selected.payload)
+                };
+                let Some(lease) = lease else {
                     return;
                 };
                 Some(lease)
@@ -1060,6 +1071,27 @@ impl TextureStream {
             self.start_read(slot, desired, selected, memory, None);
             break;
         }
+    }
+
+    fn schedule_minimum_coverage(&mut self) -> bool {
+        let Some(account) = &self.memory else { return false };
+        if account.allows_growth() && account.coverage_free() >= 2 * TERMINAL_BYTES {
+            return false;
+        }
+        let coverage = self.demands.iter()
+            .filter(|(slot, demand)| demand.main.is_some() && !self.resident.contains_key(slot))
+            .filter_map(|(&slot, demand)| {
+                let layout = self.metadata[slot].layout;
+                let minimum = admissions(layout, layout.mip_count() - 1,
+                    self.budgets.read_bytes, self.device_dimension).next()?;
+                (minimum.payload <= account.budget()).then_some((slot, *demand, minimum))
+            })
+            .max_by_key(|(slot, demand, _)| (demand.pixels, std::cmp::Reverse(*slot)));
+        let Some((slot, demand, minimum)) = coverage else { return false };
+        account.set_coverage_need(Some(minimum.payload));
+        let Some(lease) = account.reserve_coverage(minimum.payload) else { return false };
+        self.start_read(slot, demand.requested().expect("active primary demand"), minimum, Some(lease), None);
+        true
     }
 
     fn start_read(

@@ -467,7 +467,7 @@ impl MeshStream {
                 .job
                 .iter()
                 .map(|j| j.allocation)
-                .chain(self.retired.iter().map(|(r, _)| *r))
+                .chain(self.retired.iter().map(|(r, ..)| *r))
                 .filter(|r| r.owner == Owner::Shadow)
                 .map(|r| r.bytes)
                 .sum::<u64>()
@@ -918,7 +918,7 @@ mod tests {
         s.demand.get_mut(&0).unwrap().main = Some(3);
         s.reconcile();
         assert_eq!(s.shadow_reserved(), bytes);
-        assert!(s.retired.iter().all(|(_, id)| *id != middle));
+        assert!(s.retired.iter().all(|(_, id, _)| *id != middle));
         assert!(!s.spatial_lods(0).handles().contains(&Some(middle)));
         s.shadow.set_target(0, Some(1), true);
         s.demand.get_mut(&0).unwrap().main = Some(0);

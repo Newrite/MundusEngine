@@ -200,13 +200,14 @@ pub struct MeshStream {
     cooked_bounds: Option<HashMap<AssetId<Mesh>, shadow::CookedMeshBounds>>,
     // The asset ID addresses the real render allocation. Dropping strong
     // main-world handles triggers Unused, which Bevy needs to free the slices.
-    retired: Vec<(Reservation, AssetId<Mesh>)>,
+    retired: Vec<(Reservation, AssetId<Mesh>, bool)>,
     job: Option<Job>,
     held: BTreeMap<usize, usize>,
     failed_detail: BTreeMap<usize, usize>,
     budgets: Budgets,
     memory: Option<crate::memory::Account>,
     memory_leases: HashMap<u64, crate::memory::Lease>,
+    memory_coverage: Option<Tier>,
     schedule_budget: Duration,
     ready_deferred: bool,
     max_buffer_size: Option<u64>,
@@ -269,6 +270,7 @@ impl MeshStream {
             budgets,
             memory: None,
             memory_leases: HashMap::new(),
+            memory_coverage: None,
             schedule_budget: Duration::from_micros(DEFAULT_MESH_SCHEDULE_BUDGET_US.get()),
             ready_deferred: false,
             max_buffer_size: None,
@@ -377,7 +379,7 @@ impl MeshStream {
                 && self.active(*slot).is_none()
                 && !self.retained.contains_key(slot)
                 && !self.shadow.loaded.contains_key(slot)
-                && !self.retired.iter().any(|(r, _)| r.tier.slot == *slot)
+                && !self.retired.iter().any(|(r, ..)| r.tier.slot == *slot)
                 && !self
                     .job
                     .as_ref()
@@ -786,7 +788,7 @@ impl MeshStream {
                     .flat_map(|forest| forest.loaded.values())
                     .map(|l| l.allocation.bytes),
             )
-            .chain(self.retired.iter().map(|(r, _)| r.bytes))
+            .chain(self.retired.iter().map(|(r, ..)| r.bytes))
             .chain(self.job.iter().map(|j| j.allocation.bytes))
             .sum()
     }
@@ -898,7 +900,7 @@ impl MeshStream {
         let id = loaded.mesh.id();
         self.shadow.paired_indices.remove(&id);
         self.revoke_cooked_bounds(id);
-        self.retired.push((r, id));
+        self.retired.push((r, id, false));
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
 
@@ -1086,10 +1088,18 @@ impl MeshStream {
     }
 
     fn schedule_with_budget(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
+        if let Some(tier) = self.memory_coverage
+            && (!self.demand.get(&tier.slot).is_some_and(|d| d.main.is_some())
+                || self.active(tier.slot).is_some())
+        {
+            self.set_memory_coverage(None);
+        }
         if self.max_buffer_size.is_none() || self.job.is_some() || !self.retired.is_empty() {
             return;
         }
-        let free = self.free_gpu_bytes();
+        self.set_memory_coverage(None);
+        let mut growth_free = self.free_gpu_bytes();
+        let coverage_free = self.memory.as_ref().map_or(growth_free, crate::memory::Account::coverage_free);
         let mut order: Vec<_> = self
             .demand
             .iter()
@@ -1101,9 +1111,27 @@ impl MeshStream {
             // Transfers preserve the physical reservation but can change which
             // detail handles are reclaimable for the next candidate.
             let shadow_bytes = self.shadow.loaded_bytes;
-            let reclaimable = free + self.retained_bytes + shadow_bytes;
             let current = self.active(slot).map(|l| l.allocation.tier);
             let coarse = self.coarse(slot);
+            let cold_main = current.is_none() && d.main.is_some();
+            let free = if cold_main { coverage_free } else { growth_free };
+            let reclaimable = free + self.retained_bytes + shadow_bytes;
+            if cold_main && let Some(account) = &self.memory {
+                let tier = Tier { slot, level: coarse };
+                let (_, bytes, read) = self.range_size(tier);
+                if bytes > free && bytes <= account.budget()
+                    && read <= self.budgets.read_bytes && self.device_fits(tier)
+                    && self.failed_detail.get(&slot) != Some(&coarse)
+                {
+                    if self.memory_coverage.is_none() {
+                        self.set_memory_coverage(Some((tier, bytes)));
+                        growth_free = self.free_gpu_bytes();
+                    }
+                    self.hold(tier);
+                    waiting_for_coarse = true;
+                    continue;
+                }
+            }
             // Cold coverage may start a real read alongside deferred handle
             // swaps. Keep their confirmed targets safe from pressure eviction.
             if self.ready_deferred {
@@ -1258,7 +1286,14 @@ impl MeshStream {
                 return;
             }
         }
-        self.schedule_shadow(free);
+        self.schedule_shadow(growth_free);
+    }
+
+    fn set_memory_coverage(&mut self, need: Option<(Tier, u64)>) {
+        if let Some(account) = &self.memory {
+            account.set_coverage_need(need.map(|(_, bytes)| bytes));
+        }
+        self.memory_coverage = need.map(|(tier, _)| tier);
     }
 
     fn transfer_ready(
@@ -1305,9 +1340,16 @@ impl MeshStream {
     fn start(&mut self, tier: Tier, wanted: usize, owner: shadow::Owner) {
         let (range, bytes, bound) = self.range_size(tier);
         if let Some(account) = &self.memory {
-            let Some(lease) = account.reserve(bytes) else {
+            let cold_main = owner == shadow::Owner::Visible
+                && self.active(tier.slot).is_none()
+                && self.demand.get(&tier.slot).is_some_and(|d| d.main.is_some());
+            let lease = if cold_main { account.reserve_coverage(bytes) } else { account.reserve(bytes) };
+            let Some(lease) = lease else {
                 return;
             };
+            if cold_main {
+                self.memory_coverage = None;
+            }
             self.memory_leases.insert(self.generation + 1, lease);
         }
         let vfs = self.vfs.clone();
@@ -1649,6 +1691,7 @@ pub fn observe_gpu(
     allocator: Res<MeshAllocator>,
     device: Res<RenderDevice>,
     queue: Res<bevy::render::renderer::RenderQueue>,
+    extracted: Res<bevy::render::render_asset::ExtractedAssets<RenderMesh>>,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.ack.geometry").entered();
@@ -1716,8 +1759,14 @@ pub fn observe_gpu(
     }
     let mut released = Vec::new();
     for i in (0..stream.retired.len()).rev() {
-        let (r, id) = stream.retired[i];
-        if meshes.get(id).is_none()
+        let (r, id, unused_extracted) = stream.retired[i];
+        if !unused_extracted && extracted.removed.contains(&id) {
+            stream.retired[i].2 = true;
+        }
+        // A temporarily absent modified mesh can still have deferred preparation.
+        // The first Unused extract precedes the render schedule that cancels it.
+        if (stream.memory.is_none() || unused_extracted)
+            && meshes.get(id).is_none()
             && allocator.mesh_vertex_slice(&id).is_none()
             && allocator.mesh_index_slice(&id).is_none()
         {
