@@ -213,7 +213,9 @@ impl CompactShadowGeometry {
         }
         let material = prepared.get(material)?;
         let layout = match material.properties.alpha_mode {
-            AlphaMode::Opaque if item.batch_set_key.material_bind_group_index.is_none() => {
+            AlphaMode::Opaque if opaque_material_binding(
+                item.batch_set_key.material_bind_group_index, material.binding.group.0,
+            ) => {
                 CompactShadowLayout::Position
             }
             AlphaMode::Mask(_)
@@ -354,6 +356,13 @@ pub(crate) fn cleanup(
     owner.budget.fence_retired(&queue);
 }
 
+// StandardMaterial registers a prepass fragment shader even when the compiled
+// opaque depth pipeline omits its fragment stage. Its stock tuple can therefore
+// still bind the material. Keep that binding and reject a stale material slot.
+fn opaque_material_binding(queued: Option<u32>, current: u32) -> bool {
+    queued.is_none_or(|group| group == current)
+}
+
 fn variant_descriptor(
     stock: &RenderPipelineDescriptor,
     layout: CompactShadowLayout,
@@ -449,6 +458,13 @@ fn valid_attributes(attrs: &[VertexAttribute], layout: CompactShadowLayout) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_depth_accepts_its_current_stock_material_binding() {
+        assert!(opaque_material_binding(None, 7));
+        assert!(opaque_material_binding(Some(7), 7));
+        assert!(!opaque_material_binding(Some(8), 7));
+    }
 
     #[test]
     fn exact_tier_layout_uses_original_triangles_and_one_aligned_buffer() {
