@@ -9,14 +9,15 @@ pub mod codec;
 
 use serde::{Deserialize, Serialize};
 
+use super::super::HlodGroupCell;
 use super::{
     DonorCoverage, DonorRead, DonorReadGrant, DonorRecipe, DonorResolver, DonorSelection,
     HlodReadBudget, ResolvedDonor, UncoveredReason,
 };
 use crate::{
-    BaseObject, Bounds, GrassPatch, Placement, PlacementPageId, PlacementPages, Pose,
-    TerrainLayout, TerrainLod, TerrainPage, TerrainTile, TerrainVertex, TextureAsset, WorldError,
-    invalid, resource_io,
+    BaseObject, Bounds, GrassPatch, Placement, PlacementPage, PlacementPageId, PlacementPages,
+    Pose, TerrainLayout, TerrainLod, TerrainPage, TerrainTile, TerrainVertex, TextureAsset,
+    WorldError, invalid, resource_io, validate_id,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +61,7 @@ pub enum GeometryBuild {
 
 pub struct GeometryProduct {
     scope: Bounds,
+    group: Option<HlodGroupCell>,
     pages: Vec<InstancePage>,
     donors: Vec<DonorGeometry>,
     terrain: Vec<TerrainGeometry>,
@@ -72,6 +74,10 @@ pub struct GeometryProduct {
 impl GeometryProduct {
     pub fn scope(&self) -> Bounds {
         self.scope
+    }
+
+    pub fn group(&self) -> Option<HlodGroupCell> {
+        self.group
     }
 
     pub fn pages(&self) -> &[InstancePage] {
@@ -184,11 +190,110 @@ impl Budget {
     }
 }
 
+/// Authored bases participating in an exact placement group representation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "BTreeSet<String>")]
+pub struct GroupPlacementBases(BTreeSet<String>);
+
+impl GroupPlacementBases {
+    pub fn contains(&self, base: &str) -> bool {
+        self.0.contains(base)
+    }
+}
+
+impl TryFrom<BTreeSet<String>> for GroupPlacementBases {
+    type Error = WorldError;
+
+    fn try_from(bases: BTreeSet<String>) -> Result<Self, Self::Error> {
+        if bases.is_empty() {
+            return Err(invalid("HLOD placement group requires authored base IDs"));
+        }
+        for base in &bases {
+            validate_id(base)?;
+        }
+        Ok(Self(bases))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PlacementSource<'a> {
+    Overlapping,
+    Group(HlodGroupCell, &'a GroupPlacementBases),
+}
+
+impl PlacementSource<'_> {
+    fn group(self) -> Option<HlodGroupCell> {
+        match self {
+            Self::Overlapping => None,
+            Self::Group(cell, _) => Some(cell),
+        }
+    }
+
+    fn includes(self, base: &str) -> bool {
+        match self {
+            Self::Overlapping => true,
+            Self::Group(_, bases) => bases.contains(base),
+        }
+    }
+
+    fn owners(self, pages: &PlacementPages, scope: Bounds) -> impl Iterator<Item = &PlacementPage> {
+        let (overlapping, owned_cells) = match self {
+            Self::Overlapping => (Some(pages.overlapping(scope)), [None; 4]),
+            Self::Group(HlodGroupCell::Cell(cell), _) => (None, [Some(cell), None, None, None]),
+            Self::Group(HlodGroupCell::Parent([x, z]), _) => (
+                None,
+                // A parent clipped to a finite f32 space is well within this range.
+                [
+                    [2 * x, 2 * z],
+                    [2 * x, 2 * z + 1],
+                    [2 * x + 1, 2 * z],
+                    [2 * x + 1, 2 * z + 1],
+                ]
+                .map(Some),
+            ),
+        };
+        let page_index = pages.pages();
+        let owned = owned_cells.into_iter().flatten().flat_map(move |cell| {
+            let start = page_index.partition_point(|page| page.id.cell < cell);
+            page_index[start..]
+                .iter()
+                .take_while(move |page| page.id.cell == cell)
+        });
+        overlapping
+            .into_iter()
+            .flatten()
+            .chain(owned)
+            .filter(move |page| page.bases.iter().any(|base| self.includes(base)))
+    }
+}
+
 /// Assemble current cooked sources. Page owners are kept whole so a cross-cell
 /// instance cannot be lost when an owner batch is eventually replaced.
 pub fn build(
     pages: &PlacementPages,
     scope: Bounds,
+    recipe: DonorRecipe<'_>,
+    select: impl FnMut(&str) -> Option<(usize, u32)>,
+    terrain_policy: Option<TerrainPolicy<'_>>,
+    partial: PartialCoverage,
+    grant: DonorReadGrant,
+) -> Result<GeometryBuild, WorldError> {
+    build_from(
+        pages,
+        scope,
+        PlacementSource::Overlapping,
+        recipe,
+        select,
+        terrain_policy,
+        partial,
+        grant,
+    )
+}
+
+fn build_from(
+    pages: &PlacementPages,
+    scope: Bounds,
+    source: PlacementSource<'_>,
     recipe: DonorRecipe<'_>,
     mut select: impl FnMut(&str) -> Option<(usize, u32)>,
     terrain_policy: Option<TerrainPolicy<'_>>,
@@ -219,8 +324,8 @@ pub fn build(
         buffers: grant.max_buffer_bytes.min(isize::MAX as u64),
         reads: GeometryReads::default(),
     };
-    let owners = pages
-        .overlapping(scope)
+    let owners = source
+        .owners(pages, scope)
         .map(|page| {
             let entries = (page.bases.len() as u64)
                 .checked_mul(size_of::<&str>() as u64)
@@ -233,6 +338,7 @@ pub fn build(
     let all_bases = owners
         .iter()
         .flat_map(|page| page.bases.iter().map(String::as_str))
+        .filter(|base| source.includes(base))
         .collect::<BTreeSet<_>>();
     let mut gaps = Vec::new();
     let resolver = DonorResolver::new(vfs, world);
@@ -252,7 +358,7 @@ pub fn build(
             Err(reason) => gaps.push(CoverageGap::UnsupportedBase(base.into(), reason)),
         }
     }
-    if pages.terrain_layout().is_some() && terrain_policy.is_none() {
+    if source.group().is_none() && pages.terrain_layout().is_some() && terrain_policy.is_none() {
         gaps.push(CoverageGap::TerrainPolicyMissing);
     }
     if partial == PartialCoverage::Reject && !gaps.is_empty() {
@@ -289,6 +395,9 @@ pub fn build(
         budget.admit(bytes, buffers)?;
         let mut batches: BTreeMap<usize, Vec<DonorInstance>> = BTreeMap::new();
         for placement in pages.read_page(owner.id)? {
+            if !source.includes(&placement.base) {
+                continue;
+            }
             if !seen.insert(placement.id.clone()) {
                 return Err(invalid(format!(
                     "duplicate compact donor placement {}",
@@ -336,6 +445,7 @@ pub fn build(
     }
     Ok(GeometryBuild::Product(GeometryProduct {
         scope,
+        group: source.group(),
         pages: instance_pages,
         donors,
         terrain,

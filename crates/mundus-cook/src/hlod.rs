@@ -8,13 +8,15 @@ use std::sync::Arc;
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::hlod::donors::geometry::codec::{self, ReferencePlan};
 use mundus_world::hlod::donors::geometry::{
-    GeometryProduct, GeometryReads, TerrainAppearance, TerrainDetail, TerrainPolicy,
+    GeometryProduct, GeometryReads, GroupPlacementBases, TerrainAppearance, TerrainDetail,
+    TerrainPolicy,
 };
 use mundus_world::hlod::donors::{
     DonorCoverage, DonorReadGrant, DonorRecipe, DonorResolver, DonorSelection,
 };
 use mundus_world::hlod::service::{
-    HlodBuild, HlodProduct, HlodProductService, HlodProductTarget, HlodPublicationGrant, HlodPublished,
+    HlodBuild, HlodProduct, HlodProductInputs, HlodProductService, HlodProductTarget,
+    HlodPublicationGrant, HlodPublished,
 };
 use mundus_world::hlod::{
     HlodGroupCell, HlodPageProgress, HlodPlacementIndex, HlodReadBudget, HlodRequest, HlodScope,
@@ -40,6 +42,8 @@ pub struct HlodCookRecipe {
     profile: String,
     scope: Scope,
     quality: Quality,
+    /// Select authored base IDs and their exact home cells for a placement-only product.
+    placement_bases: Option<GroupPlacementBases>,
     terrain: Option<Terrain>,
     limits: Limits,
 }
@@ -268,6 +272,9 @@ impl HlodCookRecipe {
         let recipe: Self =
             serde_json::from_slice(&bytes).map_err(|source| json("HLOD cook recipe", source))?;
         recipe.placement_scope()?;
+        if recipe.placement_bases.is_some() && recipe.terrain.is_some() {
+            return Err(invalid("HLOD placement groups cannot include terrain"));
+        }
         if let Some(terrain) = &recipe.terrain
             && (!terrain.grass_halo_meters.is_finite()
                 || terrain.grass_halo_meters < 0.0
@@ -293,11 +300,14 @@ impl HlodCookRecipe {
     }
 
     pub fn target(&self) -> Result<HlodProductTarget, WorldError> {
-        Ok(HlodProductTarget {
-            world: self.world.clone(),
-            space: self.space.clone(),
-            profile: self.profile.clone(),
-            recipe: keyed(
+        let recipe = if let Some(bases) = &self.placement_bases {
+            // Each group checks the quality settings actually consumed by its donor roster.
+            keyed(
+                "mundus-cook:hlod-placement-group-reference:v1",
+                &(codec::FORMAT_VERSION, self.version, self.scope.tier, bases),
+            )?
+        } else {
+            keyed(
                 "mundus-cook:hlod-compact-reference:v1",
                 &(
                     codec::FORMAT_VERSION,
@@ -306,7 +316,13 @@ impl HlodCookRecipe {
                     &self.quality,
                     &self.terrain,
                 ),
-            )?,
+            )?
+        };
+        Ok(HlodProductTarget {
+            world: self.world.clone(),
+            space: self.space.clone(),
+            profile: self.profile.clone(),
+            recipe,
         })
     }
 
@@ -391,7 +407,10 @@ pub fn reopen(
     }
     let terrain = recipe.terrain.as_ref().map(Terrain::policy).transpose()?;
     let plan = reference_plan(pages, recipe, terrain, product.cell)?;
-    if plan.fingerprint() != product.donors {
+    if plan.fingerprint() != product.donors
+        || recipe.placement_bases.is_some()
+            && plan.group_placement_fingerprint()? != Some(product.placements)
+    {
         return Err(invalid(
             "HLOD product dependencies changed since publication",
         ));
@@ -566,6 +585,15 @@ pub fn prepare_pages(
         previous,
         recipe.limits.active_cell_input_bytes.get(),
         |base, budget| {
+            if recipe
+                .placement_bases
+                .as_ref()
+                .is_some_and(|bases| !bases.contains(base))
+            {
+                // The source index still validates unselected placements. Their
+                // donor assets are outside the placement-group build closure.
+                return Ok([0; 32]);
+            }
             let Selection {
                 mesh_lod,
                 texture_first_mip,
@@ -621,19 +649,33 @@ pub fn prepare_pages(
         Vec::new()
     };
     let reference = |cell| reference_plan(pages, recipe, terrain, cell);
-    let mut publication = store.prepare_with_coverage(plan, coverage, |id, _| {
-        if recipe.scope.tier.includes(id.cell) {
-            Ok(Some(reference(id.cell)?.fingerprint()))
-        } else {
-            Ok(None)
+    let mut publication = store.prepare_with_inputs(plan, coverage, |id, placements| {
+        if !recipe.scope.tier.includes(id.cell) {
+            return Ok(None);
         }
+        let plan = reference(id.cell)?;
+        let placements = if recipe.placement_bases.is_some() {
+            let Some(placements) = plan.group_placement_fingerprint()? else {
+                return Ok(None);
+            };
+            placements
+        } else {
+            placements
+        };
+        Ok(Some(HlodProductInputs {
+            placements,
+            donors: plan.fingerprint(),
+        }))
     })?;
 
     let mut build_reads = GeometryReads::default();
     while publication.pending() != 0 {
         publication.advance(recipe.limits.jobs_per_window.get(), |job, writer| {
             let plan = reference(job.id.cell)?;
-            if plan.fingerprint() != job.donors {
+            if plan.fingerprint() != job.donors
+                || recipe.placement_bases.is_some()
+                    && plan.group_placement_fingerprint()? != Some(job.placements)
+            {
                 return Err(invalid("HLOD donor dependencies changed before building"));
             }
             let product = plan.build(DonorReadGrant {
@@ -659,26 +701,25 @@ fn reference_plan<'a>(
     terrain: Option<TerrainPolicy<'a>>,
     cell: HlodGroupCell,
 ) -> Result<ReferencePlan<'a>, WorldError> {
-    let bounds = cell.bounds(pages.space().bounds).ok_or_else(|| {
-        invalid(format!(
-            "HLOD group {cell:?} has no bounds inside its space"
-        ))
-    })?;
-    codec::plan(
-        pages,
-        bounds,
-        recipe.donors(),
-        |base| {
-            let Selection {
-                mesh_lod,
-                texture_first_mip,
-            } = recipe.quality.select(base);
-            Some((mesh_lod, texture_first_mip))
-        },
-        terrain,
-        &mut HlodReadBudget::new(0),
-    )?
-    .ok_or_else(|| {
+    let select = |base: &str| {
+        let Selection {
+            mesh_lod,
+            texture_first_mip,
+        } = recipe.quality.select(base);
+        Some((mesh_lod, texture_first_mip))
+    };
+    let mut budget = HlodReadBudget::new(0);
+    let plan = if let Some(bases) = &recipe.placement_bases {
+        codec::plan_group(pages, cell, bases, recipe.donors(), select, &mut budget)?
+    } else {
+        let bounds = cell.bounds(pages.space().bounds).ok_or_else(|| {
+            invalid(format!(
+                "HLOD group {cell:?} has no bounds inside its space"
+            ))
+        })?;
+        codec::plan(pages, bounds, recipe.donors(), select, terrain, &mut budget)?
+    };
+    plan.ok_or_else(|| {
         invalid(format!(
             "incomplete CompactGeometry donor closure for {cell:?}"
         ))
@@ -800,6 +841,15 @@ mod tests {
             read(&record).unwrap().target().unwrap(),
             baseline.target().unwrap()
         );
+        record["placement_bases"] = json!(["spruce"]);
+        assert!(read(&record).is_err());
+        record["terrain"] = serde_json::Value::Null;
+        let group_target = read(&record).unwrap().target().unwrap();
+        assert_ne!(group_target, baseline.target().unwrap());
+        record["quality"]["base_overrides"]["boulder"]["mesh_lod"] = json!(2);
+        assert_eq!(read(&record).unwrap().target().unwrap(), group_target);
+        record["placement_bases"] = json!([]);
+        assert!(read(&record).is_err());
         record["version"] = json!(0);
         assert!(matches!(
             read(&record),

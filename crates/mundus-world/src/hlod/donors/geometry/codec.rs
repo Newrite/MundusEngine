@@ -1,11 +1,11 @@
-//! Persistent authored references and instance membership for compact planar geometry.
+//! Persistent authored references and instance membership for compact geometry.
 
 use std::io::{self, Write};
 
 use super::*;
 use crate::hlod::donors::{ResolvedDonors, recipe_fingerprint};
 use crate::placement_pages::placement_cell;
-use crate::{Record, decode, validate_id};
+use crate::{Record, decode};
 
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -54,6 +54,13 @@ struct TerrainBody {
     body: Fingerprint,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    cell: HlodGroupCell,
+    bases: GroupPlacementBases,
+}
+
 fn terrain_tag(address: TerrainAddress) -> (u8, [u32; 2]) {
     match address {
         TerrainAddress::Page(coord, TerrainLod::Coarse) => (0, coord),
@@ -68,6 +75,8 @@ struct Inputs {
     world: String,
     space: String,
     requested: Bounds,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<Group>,
     footprint: Bounds,
     recipe: [u8; 32],
     owners: Vec<Owner>,
@@ -120,6 +129,52 @@ pub fn plan<'a>(
     pages: &'a PlacementPages,
     scope: Bounds,
     recipe: DonorRecipe<'a>,
+    select: impl FnMut(&str) -> Option<(usize, u32)>,
+    terrain_policy: Option<TerrainPolicy<'a>>,
+    budget: &mut HlodReadBudget,
+) -> Result<Option<ReferencePlan<'a>>, WorldError> {
+    plan_from(
+        pages,
+        scope,
+        PlacementSource::Overlapping,
+        recipe,
+        select,
+        terrain_policy,
+        budget,
+    )
+}
+
+/// Reference all selected placements belonging to this group. Placement poses
+/// determine membership, including for meshes that extend outside the group.
+pub fn plan_group<'a>(
+    pages: &'a PlacementPages,
+    cell: HlodGroupCell,
+    bases: &GroupPlacementBases,
+    recipe: DonorRecipe<'a>,
+    select: impl FnMut(&str) -> Option<(usize, u32)>,
+    budget: &mut HlodReadBudget,
+) -> Result<Option<ReferencePlan<'a>>, WorldError> {
+    let scope = cell.bounds(pages.space().bounds).ok_or_else(|| {
+        invalid(format!(
+            "HLOD group {cell:?} has no bounds inside its space"
+        ))
+    })?;
+    plan_from(
+        pages,
+        scope,
+        PlacementSource::Group(cell, bases),
+        recipe,
+        select,
+        None,
+        budget,
+    )
+}
+
+fn plan_from<'a>(
+    pages: &'a PlacementPages,
+    scope: Bounds,
+    source: PlacementSource<'_>,
+    recipe: DonorRecipe<'a>,
     mut select: impl FnMut(&str) -> Option<(usize, u32)>,
     terrain_policy: Option<TerrainPolicy<'a>>,
     budget: &mut HlodReadBudget,
@@ -141,19 +196,24 @@ pub fn plan<'a>(
             "invalid compact donor reference plan source or scope",
         ));
     }
-    if pages.terrain_layout().is_some() && terrain_policy.is_none() {
+    if source.group().is_none() && pages.terrain_layout().is_some() && terrain_policy.is_none() {
         return Ok(None);
     }
     let mut footprint = scope;
     let mut owners = Vec::new();
     let mut bases = BTreeSet::new();
-    for page in pages.overlapping(scope) {
+    for page in source.owners(pages, scope) {
         let body = budget.page_fingerprint(pages, page.id)?;
         for axis in [0, 2] {
             footprint.min[axis] = footprint.min[axis].min(page.bounds.min[axis]);
             footprint.max[axis] = footprint.max[axis].max(page.bounds.max[axis]);
         }
-        bases.extend(page.bases.iter().map(String::as_str));
+        bases.extend(
+            page.bases
+                .iter()
+                .map(String::as_str)
+                .filter(|base| source.includes(base)),
+        );
         owners.push(Owner {
             id: page.id,
             bounds: page.bounds,
@@ -240,6 +300,13 @@ pub fn plan<'a>(
         world: world.id.clone(),
         space: pages.space().id.clone(),
         requested: scope,
+        group: match source {
+            PlacementSource::Overlapping => None,
+            PlacementSource::Group(cell, bases) => Some(Group {
+                cell,
+                bases: bases.clone(),
+            }),
+        },
         footprint,
         recipe: recipe_fingerprint("mundus-world:compact-donor-recipe:v1", &recipe)?,
         owners,
@@ -268,10 +335,33 @@ impl ReferencePlan<'_> {
         self.fingerprint
     }
 
+    /// Placement input proof for an owned-group product. Empty groups have no
+    /// product to publish. Mixed pages are authenticated as whole source shards.
+    pub fn group_placement_fingerprint(&self) -> Result<Option<[u8; 32]>, WorldError> {
+        if self.inputs.owners.is_empty() || self.inputs.group.is_none() {
+            return Ok(None);
+        }
+        recipe_fingerprint(
+            "mundus-world:hlod-group-placement-inputs:v1",
+            &(&self.inputs.group, &self.inputs.owners),
+        )
+        .map(Some)
+    }
+
+    fn placement_source(&self) -> PlacementSource<'_> {
+        self.inputs
+            .group
+            .as_ref()
+            .map_or(PlacementSource::Overlapping, |group| {
+                PlacementSource::Group(group.cell, &group.bases)
+            })
+    }
+
     pub fn build(&self, grant: DonorReadGrant) -> Result<GeometryProduct, WorldError> {
-        match super::build(
+        match build_from(
             self.pages,
             self.inputs.requested,
+            self.placement_source(),
             self.recipe,
             |base| self.selections.get(base).copied(),
             self.terrain_policy,
@@ -297,6 +387,7 @@ impl ReferencePlan<'_> {
     ) -> Result<(), WorldError> {
         if !product.gaps.is_empty()
             || product.scope != self.inputs.requested
+            || product.group != self.placement_source().group()
             || product.reference_inputs != Some(self.fingerprint)
             || product.pages.len() != self.inputs.owners.len()
             || product.donors.len() != self.inputs.donors.len()
@@ -438,6 +529,7 @@ impl ReferencePlan<'_> {
         }
         Ok(GeometryProduct {
             scope: self.inputs.requested,
+            group: self.placement_source().group(),
             pages,
             donors,
             terrain,
@@ -476,6 +568,7 @@ impl ReferencePlan<'_> {
             ));
         }
         let mut seen = BTreeSet::new();
+        let source = self.placement_source();
         for (batches, owner) in pages.zip(&self.inputs.owners) {
             let mut count = 0usize;
             let mut prev = None;
@@ -520,8 +613,17 @@ impl ReferencePlan<'_> {
                     })?;
                 }
             }
-            if count != owner.placements
-                || !bases.into_iter().eq(owner.bases.iter().map(String::as_str))
+            let selected = owner
+                .bases
+                .iter()
+                .map(String::as_str)
+                .filter(|base| source.includes(base));
+            let whole_page = owner.bases.iter().all(|base| source.includes(base));
+            // Mixed shards supply a whole-body fingerprint and a base list.
+            // Their filtered roster is authenticated by the committed reference body.
+            if count > owner.placements
+                || (whole_page && count != owner.placements)
+                || !bases.into_iter().eq(selected)
             {
                 return Err(invalid(
                     "compact donor reference roster does not cover its placement owner",

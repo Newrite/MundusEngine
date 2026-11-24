@@ -24,7 +24,7 @@ pub(super) const GRANT: DonorReadGrant = DonorReadGrant {
     max_buffer_bytes: 2_000_000,
 };
 
-fn place(id: &str, x: f32) -> Placement {
+pub(super) fn place(id: &str, x: f32) -> Placement {
     Placement {
         id: id.into(),
         base: "tree".into(),
@@ -42,6 +42,16 @@ pub(super) fn fixture() -> (tempfile::TempDir, PlacementPages) {
 }
 
 pub(super) fn fixture_with_neighbor_pose(x: f32) -> (tempfile::TempDir, PlacementPages) {
+    fixture_with_placements(vec![
+        place("crosses", x),
+        place("owner-mate", -20.0),
+        place("inside", 10.0),
+    ])
+}
+
+pub(super) fn fixture_with_placements(
+    placements: Vec<Placement>,
+) -> (tempfile::TempDir, PlacementPages) {
     let temp = tempfile::tempdir().unwrap();
     let loose = temp.path().join("loose");
     let pack = temp.path().join("pack");
@@ -52,6 +62,10 @@ pub(super) fn fixture_with_neighbor_pose(x: f32) -> (tempfile::TempDir, Placemen
         min: [-300.0; 3],
         max: [300.0; 3],
     };
+    world.base_objects.push(BaseObject {
+        id: "unselected".into(),
+        ..world.base_objects[0].clone()
+    });
     let terrain = Terrain {
         origin: [-32.0, 0.0],
         spacing: 1.0,
@@ -73,11 +87,7 @@ pub(super) fn fixture_with_neighbor_pose(x: f32) -> (tempfile::TempDir, Placemen
     let scene = SpaceScene {
         version: WORLD_FORMAT_VERSION,
         space: "coast".into(),
-        placements: vec![
-            place("crosses", x),
-            place("owner-mate", -20.0),
-            place("inside", 10.0),
-        ],
+        placements,
         terrain: None,
         terrain_pages: Some(layout),
         sun: None,

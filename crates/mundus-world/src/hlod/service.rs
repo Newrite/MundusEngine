@@ -102,6 +102,12 @@ pub struct HlodProductJob {
     pub byte_grant: u64,
 }
 
+/// Dependencies of the representation actually published for a group.
+pub struct HlodProductInputs {
+    pub placements: [u8; 32],
+    pub donors: [u8; 32],
+}
+
 /// Disk identity only. Each consumer validates bytes and holds its own residency receipt.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -303,6 +309,19 @@ impl HlodProductService {
         coverage: impl IntoIterator<Item = HlodGroupCell>,
         mut donors: impl FnMut(&HlodGroupId, [u8; 32]) -> Result<Option<[u8; 32]>, WorldError>,
     ) -> Result<HlodBuild, WorldError> {
+        self.prepare_with_inputs(plan, coverage, |id, placements| {
+            Ok(donors(id, placements)?.map(|donors| HlodProductInputs { placements, donors }))
+        })
+    }
+
+    /// Use the representation's exact placement proof when it consumes a subset
+    /// of the validated source group. A missing proof withdraws the group.
+    pub fn prepare_with_inputs(
+        &self,
+        plan: HlodPlan,
+        coverage: impl IntoIterator<Item = HlodGroupCell>,
+        mut inputs: impl FnMut(&HlodGroupId, [u8; 32]) -> Result<Option<HlodProductInputs>, WorldError>,
+    ) -> Result<HlodBuild, WorldError> {
         if plan.index.world != self.target.world || plan.index.space != self.target.space {
             return Err(invalid("HLOD build targets a different world or space"));
         }
@@ -324,7 +343,7 @@ impl HlodProductService {
                 space: self.target.space.clone(),
                 cell,
             };
-            let Some(donors) = donors(&id, placements)? else {
+            let Some(HlodProductInputs { placements, donors }) = inputs(&id, placements)? else {
                 continue;
             };
             if let Some(prior) = self.prior.as_ref().filter(|old| old.target == self.target)
