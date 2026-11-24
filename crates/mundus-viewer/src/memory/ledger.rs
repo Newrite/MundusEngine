@@ -46,6 +46,18 @@ struct Observations {
     backing: Option<Backing>,
     test_mesh_growth_limit: Option<u64>,
     test_mesh_growth_denial: Option<u64>,
+    mesh_coverage_growth: Option<u64>,
+}
+
+impl Observations {
+    fn mesh_coverage_growth(&self) -> u64 {
+        self.mesh_coverage_growth
+            .filter(|&bytes| {
+                self.test_mesh_growth_limit
+                    .is_none_or(|limit| bytes <= limit)
+            })
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Default)]
@@ -132,6 +144,48 @@ impl Backing {
             .max(unified)
             .max(observed)
             .saturating_sub(u128::from(self.texture_retiring))
+    }
+
+    /// Returns the additional texture bytes to reclaim, or None when freeing
+    /// every direct texture still could not satisfy the pending coverage.
+    fn coverage_shortage(&self, growth: u64, host: u64, released: u128) -> Option<u128> {
+        if growth == 0 {
+            return Some(0);
+        }
+        let uncredited = self.uncredited_host(host, released);
+        if growth <= self.free(host, uncredited, false) {
+            return Some(0);
+        }
+        let growth = u128::from(growth);
+        let native = self.budget.available_growth(uncredited, false);
+        let overage = self.budget.overage(uncredited, false);
+        let missing = |free: Option<u64>, deficit| {
+            free.map_or(0, |free| {
+                growth
+                    .saturating_add(deficit)
+                    .saturating_sub(u128::from(free))
+            })
+        };
+        let native_shortage = missing(native.local, overage.local)
+            .max(missing(native.unified, overage.unified))
+            .saturating_sub(self.texture_released - self.texture_release_at_sample);
+
+        // The explicit fallback sees released bytes directly. A submitted
+        // resize copy also has a known future release.
+        let fallback_demand = growth + self.accounted() - u128::from(self.mesh_copying);
+        let fallback_local = if native.local.is_none() {
+            fallback_demand.saturating_sub(u128::from(self.fallback_local))
+        } else {
+            0
+        };
+        let fallback_shared = self.fallback_unified.map_or(0, |cap| {
+            (fallback_demand + u128::from(host)).saturating_sub(u128::from(cap))
+        });
+        let shortage = native_shortage
+            .max(fallback_local)
+            .max(fallback_shared)
+            .saturating_sub(u128::from(self.texture_retiring));
+        (shortage <= u128::from(self.texture_live - self.texture_retiring)).then_some(shortage)
     }
 
     fn reserve(
@@ -377,6 +431,10 @@ impl Pool {
 
     pub(super) fn test_mesh_growth_denial(&self) -> Option<u64> {
         self.0.observations.lock().unwrap().test_mesh_growth_denial
+    }
+
+    pub(super) fn set_mesh_coverage_growth(&self, need: Option<u64>) {
+        self.0.observations.lock().unwrap().mesh_coverage_growth = need;
     }
 
     pub(super) fn reserve_mesh_growth(&self, bytes: u64, coverage: bool) -> Option<MeshGrowth> {
@@ -633,6 +691,7 @@ impl Account {
                 .coverage_claim(&coverage)
                 .map_or_else(CoverageNeed::default, |(_, need)| need),
             &coverage,
+            true,
         )
     }
 
@@ -641,10 +700,16 @@ impl Account {
         self.available(
             self.coverage_protection(self.pool.coverage_claim(&coverage)),
             &coverage,
+            false,
         )
     }
 
-    fn available(&self, protected: CoverageNeed, observation: &Observations) -> u64 {
+    fn available(
+        &self,
+        protected: CoverageNeed,
+        observation: &Observations,
+        ordinary: bool,
+    ) -> u64 {
         let state = &self.pool.0;
         // Physical host pressure consumes GPU headroom only when the two
         // domains share RAM. Admission still checks the independent host cap.
@@ -661,10 +726,36 @@ impl Account {
             .min(unified)
             .saturating_sub(protected.gpu)
             .saturating_sub(self.pool.reserved());
+        let mesh_growth = if ordinary {
+            self.protected_mesh_growth(observation, host, protected.physical)
+        } else {
+            0
+        };
         logical.min(
             self.physical_free(observation, host, false)
-                .saturating_sub(protected.physical),
+                .saturating_sub(protected.physical)
+                .saturating_sub(mesh_growth),
         )
+    }
+
+    fn protected_mesh_growth(&self, observation: &Observations, host: u64, prior: u64) -> u64 {
+        let growth = observation.mesh_coverage_growth();
+        if growth != 0
+            && matches!(self.consumer, Consumer::Texture)
+            && observation.backing.as_ref().is_some_and(|backing| {
+                backing
+                    .coverage_shortage(
+                        growth.saturating_add(prior),
+                        host,
+                        observation.host_committed_released,
+                    )
+                    .is_some()
+            })
+        {
+            growth
+        } else {
+            0
+        }
     }
 
     fn physical_free(&self, observation: &Observations, host: u64, transition: bool) -> u64 {
@@ -834,8 +925,20 @@ impl Account {
             });
         let backing = if matches!(self.consumer, Consumer::Texture) {
             observation.backing.as_ref().map_or(0, |backing| {
+                let prior = claim
+                    .filter(|&(owner, _)| owner == Consumer::Texture as usize)
+                    .map_or_else(CoverageNeed::default, |(_, need)| need);
+                let host = state.host_reserved.load(Relaxed).saturating_add(prior.host);
+                let released = observation.host_committed_released;
+                let pending = prior
+                    .physical
+                    .saturating_add(observation.mesh_coverage_growth());
+                let projected = backing
+                    .coverage_shortage(pending, host, released)
+                    .or_else(|| backing.coverage_shortage(prior.physical, host, released));
                 backing
                     .shortage(state.live_host_retained())
+                    .max(projected.unwrap_or_default())
                     .saturating_sub(u128::from(state.replacement_source.load(Relaxed)))
             })
         } else {
@@ -855,7 +958,7 @@ impl Account {
             .checked_sub(state.host_reserved.load(Relaxed));
         state.replacement_source.load(Relaxed) == 0
             && host.is_some_and(|free| protected.host <= free)
-            && self.available(protected, &coverage) > 0
+            && self.available(protected, &coverage, true) > 0
             && self.pressure_for(claim, &coverage) == 0
     }
 
@@ -970,12 +1073,23 @@ impl Account {
         }
         let mut physical = TextureBacking::None;
         let released = coverage.host_committed_released;
+        let mesh_growth = if matches!(admission, Admission::Ordinary) {
+            // Judge the coverage request on its own, before this optional
+            // texture consumes more staging capacity.
+            self.protected_mesh_growth(
+                &coverage,
+                host_with_coverage - host_peak,
+                protected.physical,
+            )
+        } else {
+            0
+        };
         if let Some(backing) = &mut coverage.backing {
             let transition = replacement_source != 0;
             if matches!(self.consumer, Consumer::Texture) && bytes > 0 {
                 physical = TextureBacking::Pending(backing.reserve(
                     bytes,
-                    protected.physical,
+                    protected.physical.saturating_add(mesh_growth),
                     host_with_coverage,
                     released,
                     transition,
@@ -1692,5 +1806,87 @@ mod tests {
         assert_eq!(pool.test_mesh_growth_denial(), None);
         assert_ne!(pool.physical_revision(), revision);
         assert!(pool.reserve_mesh_growth(40, false).is_some());
+    }
+
+    fn resident_texture(texture: &Account, bytes: u64) -> Lease {
+        let mut lease = texture.reserve(bytes).unwrap();
+        assert!(lease.confirm_upload(0, 0).is_none());
+        lease
+    }
+
+    #[test]
+    fn full_fallback_reclaims_texture_backing_for_actual_mesh_coverage() {
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        physical_sample(&pool, None, None);
+        pool.observe_mesh_backing(60, 0, 60);
+        let texture = pool.account(Consumer::Texture);
+        let mesh = pool.account(Consumer::Mesh);
+        let mut optional = resident_texture(&texture, 16);
+        let _resident = resident_texture(&texture, 24);
+
+        assert!(pool.reserve_mesh_growth(16, false).is_none());
+        assert_eq!(texture.pressure(), 0);
+        pool.set_test_mesh_growth_limit(Some(0));
+        pool.set_mesh_coverage_growth(Some(16));
+        assert_eq!(texture.pressure(), 0);
+        pool.set_test_mesh_growth_limit(None);
+        assert_eq!((texture.pressure(), mesh.pressure()), (16, 0));
+
+        optional.retire();
+        assert_eq!(texture.pressure(), 0);
+        assert!(pool.reserve_mesh_growth(16, true).is_none());
+        drop(optional); // The queue really releases the backing here.
+        assert_eq!(texture.free(), 0);
+        assert_eq!(texture.coverage_free(), 16);
+        assert!(texture.reserve(1).is_none());
+        pool.reserve_mesh_growth(16, true).unwrap().commit();
+        pool.observe_mesh_backing(76, 0, 76);
+        pool.set_mesh_coverage_growth(None);
+        assert_eq!(texture.pressure(), 0);
+    }
+
+    #[test]
+    fn full_fallback_reclaims_texture_backing_for_essential_texture_coverage() {
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        physical_sample(&pool, None, None);
+        pool.observe_mesh_backing(60, 0, 60);
+        let texture = pool.account(Consumer::Texture);
+        let mut optional = resident_texture(&texture, 16);
+        let _resident = resident_texture(&texture, 24);
+
+        texture.set_coverage_need(Some(16));
+        assert_eq!(texture.pressure(), 16);
+        optional.retire();
+        assert_eq!(texture.pressure(), 0);
+        assert!(texture.reserve_coverage(16).is_none());
+        drop(optional);
+        assert!(texture.reserve_coverage(16).is_some());
+        assert_eq!(texture.pressure(), 0);
+    }
+
+    #[test]
+    fn native_projection_adds_signed_deficit_and_counts_retirements_once() {
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        let texture = pool.account(Consumer::Texture);
+        let mut first = resident_texture(&texture, 16);
+        let mut next = resident_texture(&texture, 8);
+        let _resident = resident_texture(&texture, 16);
+        physical_sample(&pool, Some(-8), None);
+        pool.set_mesh_coverage_growth(Some(16));
+
+        assert_eq!(texture.pressure(), 24);
+        first.retire();
+        assert_eq!(texture.pressure(), 8);
+        drop(first);
+        assert_eq!(texture.pressure(), 8);
+        next.retire();
+        assert_eq!(texture.pressure(), 0);
+        drop(next);
+        assert!(pool.reserve_mesh_growth(16, true).is_none());
+        physical_sample(&pool, Some(16), None);
+        assert!(pool.reserve_mesh_growth(16, true).is_some());
     }
 }

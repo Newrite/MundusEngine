@@ -163,6 +163,10 @@ pub(crate) fn install_mesh_budget(app: &mut App) {
 }
 
 impl ManagedMeshUploadBudget for Pool {
+    fn set_coverage_growth_need(&self, need: Option<u64>) {
+        self.set_mesh_coverage_growth(need);
+    }
+
     fn revision(&self) -> u64 {
         self.physical_revision()
     }
@@ -241,7 +245,10 @@ pub(crate) fn install_pressure_route(
             {
                 memory.pool.set_test_mesh_growth_limit(None);
                 mesh_growth_boot_probe = false;
-                info!(additional_buffer_bytes, "memory mesh growth boot probe opened");
+                info!(
+                    additional_buffer_bytes,
+                    "memory mesh growth boot probe opened"
+                );
             }
             let ready = stream.ready(&pilot.space)
                 && memory.sample.is_some()
