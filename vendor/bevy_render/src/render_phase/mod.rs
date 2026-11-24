@@ -1711,14 +1711,28 @@ where
 
     /// The queued batch and pipeline identity for an entity in this view.
     pub fn queued_batch(&self, entity: MainEntity) -> Option<&BPI::BatchSetKey> {
-        Some(
-            &self
-                .cached_entity_bin_keys
-                .get(&entity)?
-                .cached_bin_key
-                .as_ref()?
-                .batch_set_key,
-        )
+        Some(&self.queued_bin(entity)?.batch_set_key)
+    }
+
+    /// Tests whether this entity is queued as a mesh in the given batch and bin.
+    pub fn has_queued_mesh(
+        &self,
+        entity: MainEntity,
+        batch: &BPI::BatchSetKey,
+        bin: &BPI::BinKey,
+    ) -> bool {
+        self.queued_bin(entity).is_some_and(|queued| {
+            queued.phase_type != BinnedRenderPhaseType::NonMesh
+                && &queued.batch_set_key == batch
+                && &queued.bin_key == bin
+        })
+    }
+
+    fn queued_bin(&self, entity: MainEntity) -> Option<&CachedBinKey<BPI>> {
+        self.cached_entity_bin_keys
+            .get(&entity)?
+            .cached_bin_key
+            .as_ref()
     }
 
     /// Removes a single entity from its bin.
