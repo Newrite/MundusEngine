@@ -13,6 +13,7 @@ use super::{
 use crate::{
     Pilot,
     config::{CookedShadowReceiver, CookedShadowUpload},
+    memory::{Account, BackingKind, Consumer, Lease, Memory},
     stream::Stream,
 };
 use bevy::{
