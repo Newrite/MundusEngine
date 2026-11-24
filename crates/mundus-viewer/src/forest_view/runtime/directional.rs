@@ -483,8 +483,11 @@ fn capture(
         .into_iter()
         .map(|draw| {
             let (render, rows, pose, visible, mesh, material) = stock.get(draw.entity).ok()?;
+            let poses = draw.poses?;
             if !visible.get()
                 || pose.affine() != Affine3A::IDENTITY
+                || !poses.ptr_eq(&rows.pose_lifetime())
+                || bindings.geometry.shadow_mesh_bytes_tainted(draw.mesh_slot?)
                 || mesh.id() != draw.mesh?
                 || material.id() != draw.material
             {
@@ -498,7 +501,7 @@ fn capture(
                     material: draw.material,
                     members: draw.instances,
                 },
-                poses: Some(rows.pose_lifetime()),
+                poses: Some(poses),
             })
         })
         .collect::<Option<Box<[_]>>>()?;

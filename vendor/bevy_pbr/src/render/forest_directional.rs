@@ -143,6 +143,9 @@ impl ForestDirectionalCuts {
         if world
             .get_resource::<crate::ShadowMaskBypass>()
             .is_some_and(|bypass| bypass.view == Some(stamp.retained))
+            || world
+                .get_resource::<StaticMeshShadowLods>()
+                .is_some_and(|lods| lods.has_receiver_refinement(view, stamp.frame))
         {
             return None;
         }

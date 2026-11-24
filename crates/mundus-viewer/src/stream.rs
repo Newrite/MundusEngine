@@ -309,17 +309,29 @@ struct StaticDraws {
     // The grouped entities occupy a contiguous slice of the room's physical draws.
     start: usize,
     counts: Vec<u32>,
+    poses: Vec<Weak<[bevy::math::Affine3A]>>,
+    mesh_slots: Vec<Option<usize>>,
     lods: Vec<Option<SpatialDraw>>,
-    planar_poses: Vec<draw_lod::PlanarPoses>,
+    planar_scales: Vec<f64>,
     reserved_bytes: u64,
 }
 
 impl StaticDraws {
+    fn poses(&self, draw: usize) -> Option<&Weak<[bevy::math::Affine3A]>> {
+        self.poses.get(draw.checked_sub(self.start)?)
+    }
+    fn mesh_slot(&self, draw: usize) -> Option<usize> {
+        *self.mesh_slots.get(draw.checked_sub(self.start)?)?
+    }
     fn lod(&self, draw: usize) -> Option<&SpatialDraw> {
         self.lods.get(draw.checked_sub(self.start)?)?.as_ref()
     }
     fn lod_mut(&mut self, draw: usize) -> Option<&mut SpatialDraw> {
         self.lods.get_mut(draw.checked_sub(self.start)?)?.as_mut()
+    }
+    fn lod_and_poses_mut(&mut self, draw: usize) -> Option<(&mut SpatialDraw, &Weak<[bevy::math::Affine3A]>)> {
+        let index = draw.checked_sub(self.start)?;
+        Some((self.lods.get_mut(index)?.as_mut()?, self.poses.get(index)?))
     }
 }
 
@@ -900,18 +912,21 @@ impl Stream {
                     let Some(spatial) = draws.static_draws.lod(draw) else {
                         continue;
                     };
-                    let Some(poses) = draws
+                    let Some(&max_scale) = draws
                         .static_draws
-                        .planar_poses
+                        .planar_scales
                         .get(draw - draws.static_draws.start)
                     else {
+                        continue;
+                    };
+                    let Some(poses) = draws.static_draws.poses(draw) else {
                         continue;
                     };
                     let Some(scale) = view.planar_pixels_per_meter(spatial.bounds) else {
                         continue;
                     };
                     if let Some((from, to, target)) =
-                        geometry.planar_lod_choice(slot, leases, source, scale * poses.max_scale)
+                        geometry.planar_lod_choice(slot, leases, source, scale * max_scale)
                     {
                         choices.insert(
                             entity,
@@ -920,7 +935,7 @@ impl Stream {
                             target,
                             from,
                             to,
-                            poses.identity.clone(),
+                            poses.clone(),
                         );
                     }
                 }
@@ -1817,9 +1832,9 @@ fn bind_draw_geometry(
                         visits.shared_binding_draws += 1;
                         visits.shadow_shared_binding_draws += usize::from(shadows);
                     }
-                    let lod = room
+                    let (lod, poses) = room
                         .static_draws
-                        .lod_mut(draw)
+                        .lod_and_poses_mut(draw)
                         .expect("published spatial batch");
                     if primary && main_space && trace_visits {
                         if residual.is_some() {
@@ -1897,7 +1912,7 @@ fn bind_draw_geometry(
                                         chosen_id,
                                         target,
                                         *material,
-                                        lod.poses.clone(),
+                                        poses.clone(),
                                     ));
                             }
                         } else if lod.main_detail.is_some() {
@@ -2971,11 +2986,9 @@ fn spawn_placements(
         let subject = prepared.index.subject(batch.first);
         let mat = shared.material(base.color, base.alpha, subject.texture, deferred, materials);
         let material = mat.id();
-        let spatial_poses = spatial_lod.then(|| batch.instances.pose_lifetime());
+        let poses = batch.instances.pose_lifetime();
         if planar_lods && spatial_lod {
-            static_draws
-                .planar_poses
-                .push(draw_lod::PlanarPoses::new(&batch.instances));
+            static_draws.planar_scales.push(batch.instances.max_scale());
         }
         if let Some(proofs) = &mut packed_shadow_proofs {
             if let batches::BatchGeometry::Mesh(slot) = batch.geometry {
@@ -2985,7 +2998,7 @@ fn spawn_placements(
                         alpha: base.alpha,
                         texture: subject.texture,
                         pose: bevy::math::Affine3A::IDENTITY,
-                        instances: Some(batch.instances.pose_lifetime()),
+                        instances: Some(poses.clone()),
                         members: batch.count,
                         group_bounds: Some(batch.bounds),
                     }) {
@@ -3039,6 +3052,11 @@ fn spawn_placements(
         }
         assets.push((entity, mesh, material));
         static_draws.counts.push(batch.count);
+        static_draws.poses.push(poses);
+        static_draws.mesh_slots.push(match batch.geometry {
+            batches::BatchGeometry::Mesh(slot) => Some(slot),
+            batches::BatchGeometry::Primitive(_) => None,
+        });
         if spatial_lod {
             static_draws.lods.push(
                 matches!(batch.geometry, batches::BatchGeometry::Mesh(_)).then(|| {
@@ -3046,7 +3064,6 @@ fn spawn_placements(
                         batch.bounds,
                         batch.max_member_widths,
                         batch.count,
-                        spatial_poses.expect("spatial draw pose identity"),
                     )
                 }),
             );
