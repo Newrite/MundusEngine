@@ -1006,7 +1006,7 @@ pub(crate) fn remove_point_and_spot_light_view_entities(
     mut commands: Commands,
 ) {
     if let Ok(entities) = query.get(remove.entity) {
-        for e in entities.0.iter().copied() {
+        for e in entities.views.iter().copied() {
             if let Ok(mut v) = commands.get_entity(e) {
                 v.despawn();
             }
@@ -1020,7 +1020,38 @@ pub(crate) fn remove_point_and_spot_light_view_entities(
 /// This component is placed on the light, because these types of shadow maps
 /// aren't associated with views.
 #[derive(Component, Default, Deref, DerefMut)]
-pub struct PointAndSpotLightViewEntities(Vec<Entity>);
+pub struct PointAndSpotLightViewEntities {
+    #[deref]
+    views: Vec<Entity>,
+    target: Option<LocalShadowTarget>,
+}
+
+/// The first face of a point cube, or the slice for a spot, in the physical stock array.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LocalShadowTarget {
+    texture: TextureId,
+    first_layer: u32,
+}
+
+impl PointAndSpotLightViewEntities {
+    fn matches(&self, target: LocalShadowTarget, view_count: usize) -> bool {
+        self.target == Some(target) && self.views.len() == view_count
+    }
+
+    fn bind(&mut self, target: LocalShadowTarget, view_count: usize, commands: &mut Commands) {
+        if self.views.len() != view_count {
+            self.clear(commands);
+            self.views
+                .extend((0..view_count).map(|_| commands.spawn_empty().id()));
+        }
+        self.target = Some(target);
+    }
+
+    fn clear(&mut self, commands: &mut Commands) {
+        self.target = None;
+        despawn_entities(commands, mem::take(&mut self.views));
+    }
+}
 
 #[derive(Component)]
 pub struct ShadowView {
@@ -1075,6 +1106,16 @@ pub enum LightEntity {
     Spot {
         light_entity: Entity,
     },
+}
+
+/// Empty bindings still need a complete cube or array layer to satisfy the PBR layout.
+fn stock_shadow_extent(size: u32, maps: usize, layers_per_map: u32) -> Extent3d {
+    let edge = if maps == 0 { 1 } else { size };
+    Extent3d {
+        width: edge,
+        height: edge,
+        depth_or_array_layers: maps.max(1) as u32 * layers_per_map,
+    }
 }
 
 pub fn prepare_lights(
@@ -1276,12 +1317,6 @@ pub fn prepare_lights(
         .filter(|(_, _, light, _)| light.shadow_maps_enabled)
         .count()
         .min(max_texture_array_layers / MAX_CASCADES_PER_LIGHT);
-
-    let spot_light_count = point_lights
-        .iter()
-        .filter(|(_, _, light, _, _, _)| light.spot_light_angles.is_some())
-        .count()
-        .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
 
     let spot_light_volumetric_enabled_count = point_lights
         .iter()
@@ -1507,11 +1542,11 @@ pub fn prepare_lights(
     let point_light_depth_texture = texture_cache.get(
         &render_device,
         TextureDescriptor {
-            size: Extent3d {
-                width: point_light_shadow_map.size as u32,
-                height: point_light_shadow_map.size as u32,
-                depth_or_array_layers: point_light_shadow_maps_count.max(1) as u32 * 6,
-            },
+            size: stock_shadow_extent(
+                point_light_shadow_map.size as u32,
+                point_light_shadow_maps_count,
+                6,
+            ),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -1555,15 +1590,12 @@ pub fn prepare_lights(
     let directional_light_depth_texture = texture_cache.get(
         &render_device,
         TextureDescriptor {
-            size: Extent3d {
-                width: (directional_light_shadow_map.size as u32)
+            size: stock_shadow_extent(
+                (directional_light_shadow_map.size as u32)
                     .min(render_device.limits().max_texture_dimension_2d),
-                height: (directional_light_shadow_map.size as u32)
-                    .min(render_device.limits().max_texture_dimension_2d),
-                depth_or_array_layers: (num_directional_cascades_enabled
-                    + spot_light_shadow_maps_count)
-                    .max(1) as u32,
-            },
+                num_directional_cascades_enabled + spot_light_shadow_maps_count,
+                1,
+            ),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -1605,10 +1637,10 @@ pub fn prepare_lights(
     let mut live_views = EntityHashSet::with_capacity(views_count);
 
     // TODO: this should select lights based on relevance to the view instead of the first ones that show up in a query
-    for light_entity in point_light_entities
+    for (light_index, light_entity) in point_light_entities
         .iter()
-        // Lights are sorted, shadow enabled lights are first
-        .take(point_light_count.min(max_texture_cubes))
+        .take(point_light_count)
+        .enumerate()
     {
         let (
             _,
@@ -1619,44 +1651,29 @@ pub fn prepare_lights(
             (point_light_frusta, _),
         ) = point_lights.get_mut(*light_entity).unwrap();
 
-        if !light.shadow_maps_enabled {
-            despawn_entities(
-                &mut commands,
-                mem::take(&mut point_and_spot_light_view_entities.0),
-            );
+        if light_index >= point_light_shadow_maps_count || !light.shadow_maps_enabled {
+            // A light displaced by the device layer limit can still own last frame's root views.
+            point_and_spot_light_view_entities.clear(&mut commands);
             continue;
         }
 
-        if point_and_spot_light_view_entities.0.is_empty() {
-            // For each face of a cube we spawn a light entity
-            let light_view_entities: Vec<_> = (0..6).map(|_| commands.spawn_empty().id()).collect();
-
+        let target = LocalShadowTarget {
+            texture: point_light_depth_texture.texture.id(),
+            first_layer: (light_index * 6) as u32,
+        };
+        let rebind = !point_and_spot_light_view_entities.matches(target, 6);
+        if rebind {
+            point_and_spot_light_view_entities.bind(target, 6, &mut commands);
+        }
+        if rebind || changed_point_lights.get(*light_entity).is_ok() {
             create_point_shadow_maps(
                 &mut commands,
                 &mut point_light_depth_attachments,
-                &global_clusterable_object_meta,
+                (light_index, target.first_layer),
                 (
                     &cube_face_rotations,
                     point_light_frusta,
-                    &light_view_entities,
-                ),
-                &point_light_depth_texture,
-                (light_entity, light_main_entity, light, light_render_layers),
-                point_light_shadow_map.size as u32,
-                gpu_preprocessing_support.max_supported_mode,
-            );
-
-            point_and_spot_light_view_entities.0 = light_view_entities;
-        } else if changed_point_lights.get(*light_entity).is_ok() {
-            // Update the point shadow maps with the changes.
-            create_point_shadow_maps(
-                &mut commands,
-                &mut point_light_depth_attachments,
-                &global_clusterable_object_meta,
-                (
-                    &cube_face_rotations,
-                    point_light_frusta,
-                    &point_and_spot_light_view_entities.0,
+                    &point_and_spot_light_view_entities.views,
                 ),
                 &point_light_depth_texture,
                 (light_entity, light_main_entity, light, light_render_layers),
@@ -1682,7 +1699,6 @@ pub fn prepare_lights(
     for (light_index, light_entity) in point_light_entities
         .iter()
         .skip(point_light_count)
-        .take(spot_light_count)
         .enumerate()
     {
         let (
@@ -1694,11 +1710,8 @@ pub fn prepare_lights(
             (_, spot_light_frustum),
         ) = point_lights.get_mut(*light_entity).unwrap();
 
-        if !light.shadow_maps_enabled {
-            despawn_entities(
-                &mut commands,
-                mem::take(&mut point_and_spot_light_view_entities.0),
-            );
+        if light_index >= spot_light_shadow_maps_count || !light.shadow_maps_enabled {
+            point_and_spot_light_view_entities.clear(&mut commands);
             continue;
         }
 
@@ -1706,15 +1719,23 @@ pub fn prepare_lights(
         // so the retained view entity must not include the camera.
         let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
 
-        let previous_view = point_and_spot_light_view_entities.0.first().copied();
+        let slice = LocalShadowTarget {
+            texture: directional_light_depth_texture.texture.id(),
+            first_layer: (num_directional_cascades_enabled + light_index) as u32,
+        };
+        let rebind = !point_and_spot_light_view_entities.matches(slice, 1);
+        if rebind {
+            point_and_spot_light_view_entities.bind(slice, 1, &mut commands);
+        }
+        let view_light_entity = point_and_spot_light_view_entities.views[0];
+        let existing_target = existing_spot_targets.get(view_light_entity).ok();
         let mut new_target = None;
         if let Some(fade) = &light.spot_shadow_fade {
-            let texture = directional_light_depth_texture.texture.id();
-            let layer = (num_directional_cascades_enabled + light_index) as u32;
+            let texture = slice.texture;
+            let layer = slice.first_layer;
             let light = light_main_entity.id();
-            let previous_target = previous_view
-                .and_then(|view| existing_spot_targets.get(view).ok())
-                .filter(|target| target.matches(texture, layer, light, fade));
+            let previous_target =
+                existing_target.filter(|target| target.matches(texture, layer, light, fade));
             let target = previous_target.unwrap_or_else(|| {
                 new_target.insert(SpotShadowTarget::new(texture, layer, light, fade))
             });
@@ -1732,21 +1753,17 @@ pub fn prepare_lights(
                         | PointLightFlags::VOLUMETRIC).bits();
                 }
             }
+        } else if existing_target.is_some() {
+            commands
+                .entity(view_light_entity)
+                .remove::<SpotShadowTarget>();
         }
 
-        if previous_view.is_none()
-            || new_target.is_some()
-            || changed_point_lights.get(*light_entity).is_ok()
-        {
-            let view_light_entity = previous_view.unwrap_or_else(|| {
-                let view = commands.spawn_empty().id();
-                point_and_spot_light_view_entities.0.push(view);
-                view
-            });
+        if rebind || new_target.is_some() || changed_point_lights.get(*light_entity).is_ok() {
             create_spot_shadow_map(
                 &mut commands,
                 &mut directional_light_depth_attachments,
-                (num_directional_cascades_enabled, light_index),
+                (slice.first_layer, light_index),
                 &directional_light_depth_texture,
                 view_light_entity,
                 (light_entity, light_main_entity, light, light_render_layers),
@@ -2218,7 +2235,7 @@ pub fn prepare_lights(
 fn create_point_shadow_maps(
     commands: &mut Commands,
     point_light_depth_attachments: &mut HashMap<u32, DepthStencilViewAttachment>,
-    global_clusterable_object_meta: &ResMut<GlobalClusterableObjectMeta>,
+    (light_index, first_layer): (usize, u32),
     (cube_face_rotations, point_light_frusta, light_view_entities): (
         &Vec<Transform>,
         Option<&CubemapFrusta>,
@@ -2234,10 +2251,6 @@ fn create_point_shadow_maps(
     point_light_shadow_map_size: u32,
     gpu_preprocessing_support_max_supported_mode: GpuPreprocessingMode,
 ) {
-    let light_index = *global_clusterable_object_meta
-        .entity_to_index
-        .get(light_entity)
-        .unwrap();
     // ignore scale because we don't want to effectively scale light radius and range
     // by applying those as a view transform to shadow map rendering of objects
     // and ignore rotation because we want the shadow map projections to align with the axes
@@ -2255,7 +2268,7 @@ fn create_point_shadow_maps(
         .zip(light_view_entities.iter().copied())
         .enumerate()
     {
-        let base_array_layer = (light_index * 6 + face_index) as u32;
+        let base_array_layer = first_layer + face_index as u32;
 
         let depth_attachment = point_light_depth_attachments
             .entry(base_array_layer)
@@ -2337,7 +2350,7 @@ fn create_point_shadow_maps(
 fn create_spot_shadow_map(
     commands: &mut Commands,
     directional_light_depth_attachments: &mut HashMap<u32, DepthStencilViewAttachment>,
-    (num_directional_cascades_enabled, light_index): (usize, usize),
+    (base_array_layer, light_index): (u32, usize),
     directional_light_depth_texture: &CachedTexture,
     view_light_entity: Entity,
     (light_entity, light_main_entity, light, light_render_layers): (
@@ -2356,8 +2369,6 @@ fn create_spot_shadow_map(
     let angle = light.spot_light_angles.expect("lights should be sorted so that \
                 [point_light_count..point_light_count + spot_light_shadow_maps_count] are spot lights").1;
     let spot_projection = spot_light_clip_from_view(angle, light.shadow_map_near_z);
-
-    let base_array_layer = (num_directional_cascades_enabled + light_index) as u32;
 
     let depth_attachment = directional_light_depth_attachments
         .entry(base_array_layer)
@@ -3758,5 +3769,67 @@ pub fn extract_shadow_lod_origin(
             render_shadow_lod_origin.0 = global_transform.translation();
         }
         None => render_shadow_lod_origin.0 = Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod stock_shadow_tests {
+    use super::*;
+
+    #[test]
+    fn first_and_last_shadow_users_switch_binding_extents() {
+        for (layers_per_map, size) in [(6, 1024), (1, 2048)] {
+            let extents =
+                [0, 1, 3, 1, 0].map(|maps| stock_shadow_extent(size, maps, layers_per_map));
+            let expected = [
+                (1, layers_per_map),
+                (size, layers_per_map),
+                (size, 3 * layers_per_map),
+                (size, layers_per_map),
+                (1, layers_per_map),
+            ];
+            for (extent, (edge, layers)) in extents.into_iter().zip(expected) {
+                assert_eq!(
+                    (extent.width, extent.height, extent.depth_or_array_layers),
+                    (edge, edge, layers)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retained_local_views_follow_physical_slice_and_backing() {
+        for faces in [1, 6] {
+            let mut world = World::new();
+            let mut owner = PointAndSpotLightViewEntities::default();
+            let original = LocalShadowTarget {
+                texture: TextureId::new(),
+                first_layer: 0,
+            };
+            assert!(!owner.matches(original, faces));
+            owner.bind(original, faces, &mut world.commands());
+            world.flush();
+            let views = owner.views.clone();
+            assert!(owner.matches(original, faces));
+
+            let moved = LocalShadowTarget {
+                first_layer: faces as u32,
+                ..original
+            };
+            let replacement = LocalShadowTarget {
+                texture: TextureId::new(),
+                ..moved
+            };
+            for target in [moved, replacement] {
+                assert!(!owner.matches(target, faces));
+                owner.bind(target, faces, &mut world.commands());
+                assert!(owner.matches(target, faces));
+                assert_eq!(owner.views, views);
+            }
+            owner.clear(&mut world.commands());
+            world.flush();
+            assert!(!owner.matches(replacement, faces));
+            assert!(views.iter().all(|view| world.get_entity(*view).is_err()));
+        }
     }
 }
