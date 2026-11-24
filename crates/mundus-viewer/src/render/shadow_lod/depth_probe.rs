@@ -1,4 +1,5 @@
 //! One-shot native proof of the actual owned cascade layer on the capture frame.
+mod cohort_partition;
 mod standing;
 mod terrain_omission;
 pub(crate) mod witnesses;
@@ -110,6 +111,9 @@ pub(super) fn install(app: &mut App) {
         };
     if let Some(png) = still {
         standing::install(app, png);
+        if scope == Scope::MainC3 {
+            cohort_partition::install(app);
+        }
     }
     let render = app.sub_app_mut(RenderApp);
     render
@@ -323,6 +327,51 @@ fn sample(
         return;
     }
     *issued = true;
+    let matrix = light_view
+        .clip_from_world
+        .unwrap_or_else(|| {
+            light_view.clip_from_view * light_view.world_from_view.to_matrix().inverse()
+        })
+        .to_cols_array();
+    info!(
+        "{tag}_depth_probe_issue frame={frame} owner={owner:?} sun={sun:?} view={entity:?} pass={} size={width}x{height} clip_from_world={matrix:?}",
+        shadow.pass_name
+    );
+    let timing = timer
+        .0
+        .as_ref()
+        .filter(|(target, _)| *target == entity)
+        .map(|(_, queries)| (queries, queue.get_timestamp_period()));
+    read_depth(
+        &mut ctx,
+        depth,
+        [width, height],
+        &output_path.path,
+        tag,
+        frame,
+        manifest,
+        timing,
+    );
+    if let Some(partition) = world.get_resource::<cohort_partition::Partition>()
+        && let Err(reason) = partition.capture(world, &mut ctx, entity, frame, &output_path.path)
+    {
+        error!(frame, reason, "C3 cohort partition capture failed");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_depth(
+    ctx: &mut RenderContext,
+    depth: &wgpu::TextureView,
+    [width, height]: [u32; 2],
+    path: &std::path::Path,
+    tag: &'static str,
+    frame: u64,
+    manifest: Option<serde_json::Value>,
+    timing: Option<(&wgpu::QuerySet, f32)>,
+) {
+    let size = u64::from(width) * u64::from(height) * 4;
+    let device = ctx.render_device().wgpu_device();
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("C3 depth readback"),
         source: wgpu::ShaderSource::Wgsl(STORE.into()),
@@ -359,31 +408,26 @@ fn sample(
             },
         ],
     });
-    let timing = timer
-        .0
-        .as_ref()
-        .filter(|(target, _)| *target == entity)
-        .map(|(_, queries)| {
-            let small = |usage| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("C3 timestamps"),
-                    size: 16,
-                    usage,
-                    mapped_at_creation: false,
-                })
-            };
-            (
-                queries,
-                small(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
-                small(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
-            )
-        });
+    let timing = timing.map(|(queries, period)| {
+        let small = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("C3 timestamps"),
+                size: 16,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        (
+            (queries, period),
+            small(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+            small(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
+        )
+    });
     let encoder = ctx.command_encoder();
-    if let Some((queries, resolved, times)) = timing {
+    if let Some(((queries, period), resolved, times)) = timing {
         encoder.resolve_query_set(queries, 0..2, &resolved, 0);
         encoder.copy_buffer_to_buffer(&resolved, 0, &times, 0, 16);
         let mapped = times.clone();
-        let period = queue.get_timestamp_period();
         encoder.map_buffer_on_submit(&times, wgpu::MapMode::Read, .., move |result| {
             if let Err(error) = result { error!("{tag}_gpu_ns map failed {error}"); return; }
             let Ok(bytes) = mapped.slice(..).get_mapped_range() else {error!("{tag}_gpu_ns invalid range");return;};
@@ -407,17 +451,7 @@ fn sample(
     }
     encoder.copy_buffer_to_buffer(&out, 0, &staging, 0, size);
     let mapped = staging.clone();
-    let path = output_path.path.clone();
-    let matrix = light_view
-        .clip_from_world
-        .unwrap_or_else(|| {
-            light_view.clip_from_view * light_view.world_from_view.to_matrix().inverse()
-        })
-        .to_cols_array();
-    info!(
-        "{tag}_depth_probe_issue frame={frame} owner={owner:?} sun={sun:?} view={entity:?} pass={} size={width}x{height} clip_from_world={matrix:?}",
-        shadow.pass_name
-    );
+    let path = path.to_owned();
     encoder.map_buffer_on_submit(&staging, wgpu::MapMode::Read, .., move |result| {
         if let Err(error) = result {
             error!("{tag}_depth_probe map failed {error}");

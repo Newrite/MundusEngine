@@ -152,6 +152,7 @@ fn extract_standing(
     globals: Extract<Query<&GlobalTransform>>,
     mut snapshot: ResMut<super::witnesses::Snapshot>,
     mut masks: Option<ResMut<masks::Capture>>,
+    mut partition: Option<ResMut<super::cohort_partition::Partition>>,
     mut consumed: Local<Option<u64>>,
 ) {
     let Some(route) = main.get_resource::<TerrainFlightRoute>() else {
@@ -175,6 +176,9 @@ fn extract_standing(
         groups.iter(),
         |entity| globals.get(entity).ok().copied(),
     );
+    if let Some(partition) = partition.as_deref_mut() {
+        snapshot.extract_partition(partition, &main, row);
+    }
     if let Some(masks) = masks.as_deref_mut()
         && let Some(owner) = c.camera_sun
     {

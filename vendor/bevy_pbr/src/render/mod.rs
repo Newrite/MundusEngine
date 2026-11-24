@@ -17,7 +17,7 @@ pub(crate) mod skin;
 
 pub use directional_shadow_source::{
     linked_planar_shadow_camera,
-    offer_static_shadow_depth, offer_static_shadow_depths, static_shadow_depth_queued,
+    offer_static_shadow_depth, offer_static_shadow_depths, queued_static_shadow_depth, static_shadow_depth_queued,
     validate_static_shadow_c3_pair, withdraw_static_shadow_depth, CoveredShadowCasters,
     StaticShadowDepthGeneration, StaticShadowSeed, StaticShadowViewOffer,
 };

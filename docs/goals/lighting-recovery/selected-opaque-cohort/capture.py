@@ -37,7 +37,11 @@ def main():
     parser.add_argument("--run-pin", type=Path, help="execute using the verified release binary.json")
     parser.add_argument("--quiet", action="store_true", help="omit standing depth/roster probes")
     parser.add_argument("--revoke-after", type=int, default=64, help="admitted current-tier frames")
+    parser.add_argument("--cohort-partition", action="store_true",
+                        help="capture current stock cohort/residual or the queue-committed seed on the held primary C3")
     args = parser.parse_args()
+    if args.cohort_partition and (args.quiet or args.arm not in ("stock", "replace")):
+        parser.error("--cohort-partition requires an optical stock or replace arm")
     root = args.recovery.resolve()
     out = args.output.resolve()
     record = read(Path(__file__).with_name("west-oak.json"))
@@ -84,6 +88,10 @@ def main():
     out.mkdir(parents=True)
     if args.arm == "stock-partition":
         (out / "depth").mkdir()
+    if args.cohort_partition:
+        record_path = out / "cohort-record.json"
+        save(record_path, record)
+        environment["MUNDUS_C3_COHORT_PARTITION"] = str(record_path)
     save(out / "config.json", config)
     save(out / "launch.json", dict(arm=args.arm, args=argv, environment=environment, binary=pin))
     if pin:

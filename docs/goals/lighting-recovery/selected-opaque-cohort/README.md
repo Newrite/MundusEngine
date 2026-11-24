@@ -59,3 +59,23 @@ cargo test -p mundus-viewer only_selected_view_admission_advances_forced_stock_r
 ```
 
 The retained page lease indexes source members once. Per-frame admission validates each nominated writer and its current primary view, material, owner and selected geometry. A failed member withdraws the whole primary seed. The immutable source/coverage identity prevents republishing an atlas containing an excluded writer.
+
+## Current stock and seed depth decomposition
+
+The optical stock arm records the normal A layer and replays its prepared phase twice into a scratch D32 attachment. The first replay includes just the 28 authenticated opaque stock draws. The second includes every other prepared item. The replacement arm records the normal B layer and replays its already queue-committed resolve into a cleared scratch attachment, using its actual pipeline, bind group, tile count and exact covered entities. Each private pass uses the primary camera encoder and carries a named hardware timestamp.
+
+Use a release pin built from this diagnostic or its exact integration. Run both arms serially from this worktree with fresh output directories.
+
+```powershell
+$proof = "docs/goals/lighting-recovery/selected-opaque-cohort"
+$recovery = "F:/MundusEngine/artifacts/lighting/recovery"
+$split = "$recovery/selected-oak-cohort/current-composed-partition"
+$pin = "path/to/current-diagnostic/binary.json"
+python "$proof/capture.py" $recovery stock "$split/A" --cohort-partition --run-pin $pin
+python "$proof/capture.py" $recovery replace "$split/B" --cohort-partition --run-pin $pin
+python "$proof/current_partition.py" $recovery $split
+```
+
+The switch sets `MUNDUS_C3_COHORT_PARTITION` to the capture's copy of `west-oak.json`. It requires the existing `MUNDUS_C3_DEPTH_PROBE` and `MUNDUS_C3_VALLEY_STILL_PNG` held-primary capture. Omitting `--run-pin` writes the configuration and launch receipt without starting the viewer.
+
+The reducer joins the frame, physical primary view, submission, clip matrix, authored pose digests, resolved geometry and direct command counts. It requires exact reconstruction of A as the per-texel reverse-Z maximum of cohort and residual, at least one strictly exclusive cohort texel, and exact reconstruction of B from seed and residual. It reports the five depths at the four mismatched coordinates observed on `09eb7372` and counts new differences outside them. The independent strict A/B optical result remains an explicit field. These replays add GPU work and are unsuitable for timing comparisons.
