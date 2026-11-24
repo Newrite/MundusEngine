@@ -196,6 +196,46 @@ fn authored_singleton_scope_uses_deferred_only_for_covered_rigid_members() {
 }
 
 #[test]
+fn authored_leaf_scope_keeps_ordinary_singletons_on_the_configured_render_path() {
+    for deferred in [false, true] {
+        let mut fixture = Fixture::new();
+        {
+            let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+            stream.static_mesh_batch_deferred = deferred;
+            stream.configure_forest_leaf_batches(&fixture.source, fixture.bases.clone());
+        }
+        fixture.publish();
+        let placements = &fixture.stream().resident[&fixture.source.space().id]
+            .pages
+            .as_ref()
+            .unwrap()
+            .resident[&fixture.page]
+            .draws;
+        let materials = fixture.app.world().resource::<Assets<StandardMaterial>>();
+        for (id, enrolled) in [("covered-west", true), ("uncovered", false)] {
+            let row = placements
+                .mesh_placements
+                .iter()
+                .find(|row| row.record.id == id)
+                .unwrap();
+            assert_eq!(draw_instances(placements, row.draw), 1);
+            let expected = if enrolled && deferred {
+                OpaqueRendererMethod::Deferred
+            } else {
+                OpaqueRendererMethod::Auto
+            };
+            assert_eq!(
+                materials
+                    .get(placements.assets[row.draw].2)
+                    .unwrap()
+                    .opaque_render_method,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn parent_uses_whole_batches_and_singletons_and_retains_only_uncovered_primary_rows() {
     let mut fixture = Fixture::new();
     let packet = fixture.packet(&fixture.bases);

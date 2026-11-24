@@ -1734,6 +1734,14 @@ impl Stream {
         page: PlacementPageId,
         source: &Weak<PlacementPages>,
     ) -> Option<Arc<GroupPlacementBases>> {
+        if !self.static_mesh_batch_deferred {
+            return None;
+        }
+        if let Some(scope) = &self.forest_leaf_batches
+            && scope.source.ptr_eq(source)
+        {
+            return Some(scope.bases.clone());
+        }
         let scope = self.forest_deferred_singletons.as_ref()?;
         (scope.space == space && scope.parent.xz() == page.cell && scope.source.ptr_eq(source))
             .then(|| scope.bases.clone())
