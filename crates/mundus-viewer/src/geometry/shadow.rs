@@ -1257,4 +1257,32 @@ mod tests {
         assert_eq!(allocation.owner, Owner::Shadow);
         assert_eq!(stream.active(0).unwrap().allocation.tier.level, 0);
     }
+
+    #[test]
+    fn shadow_prefetch_can_use_a_slot_before_covered_color_refinement() {
+        IoTaskPool::get_or_init(TaskPool::default);
+        let mut stream = super::super::tests::stream();
+        let mut meshes = Assets::default();
+        let asset = stream.index.meshes[0].clone();
+        Arc::make_mut(&mut stream.index).meshes = vec![asset; 96];
+        for slot in 0..stream.index.meshes.len() {
+            stream.demand.insert(
+                slot,
+                Demand {
+                    main: Some(0),
+                    ..default()
+                },
+            );
+            stream.confirm_test_lod(&mut meshes, slot, 2);
+        }
+        stream.confirm_test_lod(&mut meshes, 0, 0);
+        stream.shadow.admit = true;
+        stream.shadow.set_target(0, Some(1), true);
+
+        stream.schedule();
+
+        let shadow = &stream.jobs[&Tier { slot: 0, level: 1 }];
+        assert_eq!(shadow.allocation.owner, Owner::Shadow);
+        assert!(stream.jobs.values().any(|job| job.allocation.owner == Owner::Visible));
+    }
 }

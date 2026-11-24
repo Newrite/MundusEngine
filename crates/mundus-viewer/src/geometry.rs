@@ -1045,8 +1045,19 @@ impl MeshStream {
             0
         };
         let mut waiting_for_coarse = false;
+        let mut attempted_shadow_prefetch = false;
         let mut free = self.free_gpu_bytes();
         for ((_, _, slot), d, current) in order.into_iter().skip(managed_coverage) {
+            // All cold requests are ordered before covered detail. Give a
+            // current shadow caster a chance before color refinements fill
+            // the remaining ordinary preparation slots.
+            if current.is_some() && !attempted_shadow_prefetch {
+                attempted_shadow_prefetch = true;
+                if !waiting_for_coarse && !self.ready_deferred {
+                    self.schedule_shadow_with_budget(free, budget);
+                    free = self.free_gpu_bytes();
+                }
+            }
             if self.has_pending_visible_slot(slot) {
                 continue;
             }
@@ -1269,7 +1280,7 @@ impl MeshStream {
                 return;
             }
         }
-        if !self.ready_deferred {
+        if !attempted_shadow_prefetch && !waiting_for_coarse && !self.ready_deferred {
             self.schedule_shadow_with_budget(free, budget);
         }
     }
