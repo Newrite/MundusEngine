@@ -24,6 +24,7 @@ pub struct StaticMeshInstanceRange {
 }
 
 impl StaticMeshInstanceRange {
+    pub(super) fn storage_owner(&self) -> Entity { self.owner }
     /// Relative indices within the owner's poses, independent of page packing.
     pub fn new(
         owner: Entity,
@@ -119,6 +120,11 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    pub(super) fn partition_rows(&self) -> Option<[Range<u32>; 4]> {
+        let parent = self.ready.as_ref()?;
+        let relative = &self.partition.as_ref()?.source.children;
+        Some(core::array::from_fn(|i| parent.start + relative[i].start .. parent.start + relative[i].end))
+    }
     pub(super) fn is_partition(&self) -> bool { self.partition.is_some() }
 
     pub(super) fn admitted(&self) -> bool {

@@ -359,6 +359,17 @@ pub struct PrepareNextFrameAssets<A: ErasedRenderAsset> {
     assets: Vec<(AssetId<A::SourceAsset>, A::SourceAsset)>,
 }
 
+impl<A: ErasedRenderAsset> PrepareNextFrameAssets<A> {
+    /// Returns true only when this installed asset pipeline has no prepared
+    /// retries or device-recovery extractions outstanding. New main-world
+    /// source events must be checked separately before extraction.
+    pub fn is_quiescent(world: &bevy_ecs::world::World) -> bool {
+        world.get_resource::<Self>().is_some_and(|pending| pending.assets.is_empty())
+            && world.get_resource::<ErasedRenderAssetsToReExtract<A>>()
+                .is_none_or(|pending| pending.ids.is_empty())
+    }
+}
+
 impl<A: ErasedRenderAsset> Default for PrepareNextFrameAssets<A> {
     fn default() -> Self {
         Self {

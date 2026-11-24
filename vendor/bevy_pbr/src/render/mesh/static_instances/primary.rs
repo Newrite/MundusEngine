@@ -1,8 +1,7 @@
 use super::*;
 use crate::{
-    MainPassAlphaMaskDrawFunction, MainPassOpaqueDrawFunction, MaterialPropertiesExt,
-    PrepassOpaqueDepthOnlyDrawFunction, SpecializedMaterialPipelineCache,
-    SpecializedPrepassMaterialPipelineCache,
+    MainPassAlphaMaskDrawFunction, MainPassOpaqueDrawFunction, PrepassOpaqueDepthOnlyDrawFunction,
+    SpecializedMaterialPipelineCache, SpecializedPrepassMaterialPipelineCache,
 };
 use bevy_camera::{Camera, visibility::CpuVisibilitySelection};
 use bevy_core_pipeline::{
@@ -21,6 +20,12 @@ use bevy_render::sync_world::RenderEntity;
 use bevy_render::view::RenderVisibleEntities;
 use bevy_render::view::{NoIndirectDrawing, RenderVisibleEntitiesClass, RetainedViewEntity};
 use core::num::NonZeroU64;
+mod lease;
+mod source_watch;
+pub use lease::{
+    StaticMeshPrimaryIntent, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
+    install_static_mesh_primary_steady,
+};
 
 /// Immutable membership for one authored footprint in one primary direct eye.
 /// Original sources are individually binned in this eye, including singleton meshes.
@@ -32,6 +37,11 @@ struct Membership {
     generation: NonZeroU64,
     sources: MainEntityHashSet,
     overlap: CpuVisibilitySelection,
+    proxy_only: CpuVisibilitySelection,
+    recovery: bevy_camera::visibility::CpuVisibilityRecovery,
+    // A proposal hint only. The cross-world guard authenticates current inputs.
+    offer_hint: core::sync::atomic::AtomicBool,
+    withdrawn: core::sync::atomic::AtomicBool,
     aliases: Box<[MainEntity]>,
     tier_aliases: Option<TierAliases>,
 }
@@ -96,11 +106,20 @@ impl StaticMeshPrimaryPacket {
         {
             return None;
         }
+        let proxy_only = CpuVisibilitySelection::new(aliases.iter().map(|e| e.id()));
+        let overlap =
+            CpuVisibilitySelection::new(members.iter().chain(aliases.iter()).map(|e| e.id()));
+        let recovery = bevy_camera::visibility::CpuVisibilityRecovery::new(
+            proxy_only.clone(),
+            overlap.clone(),
+        )?;
         Some(Self(Arc::new(Membership {
             generation,
-            overlap: CpuVisibilitySelection::new(
-                members.iter().chain(aliases.iter()).map(|e| e.id()),
-            ),
+            overlap,
+            proxy_only,
+            recovery,
+            offer_hint: Default::default(),
+            withdrawn: Default::default(),
             sources: members,
             aliases: aliases.into_boxed_slice(),
             tier_aliases,
@@ -124,6 +143,15 @@ impl StaticMeshPrimaryPacket {
 
     pub fn generation(&self) -> NonZeroU64 {
         self.0.generation
+    }
+
+    /// Revoke early visibility for this immutable authoring snapshot before
+    /// an in-place record, transform or source-membership edit. A replacement
+    /// snapshot receives its own packet. Already extracted frames keep their
+    /// original snapshot through submission.
+    pub fn withdraw_steady(&self) {
+        self.0.withdrawn.store(true, Ordering::Release);
+        self.0.offer_hint.store(false, Ordering::Release);
     }
 }
 
@@ -169,6 +197,7 @@ pub(super) struct PrimaryFrame {
     current: Option<Current>,
     changed: HashMap<RetainedViewEntity, MainEntityHashSet>,
     selected: Option<StaticMeshRangeFrontier>,
+    leased_last: bool,
     draws: [core::sync::atomic::AtomicU32; 6],
     instances: [AtomicU64; 6],
     indices: [AtomicU64; 6],
@@ -188,6 +217,7 @@ pub(in crate::render::mesh) fn extract_primary(
         >,
     >,
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
+    steady: Option<Res<StaticMeshPrimarySteady>>,
 ) {
     let mut cameras = cameras
         .iter()
@@ -260,6 +290,21 @@ pub(in crate::render::mesh) fn extract_primary(
             );
         }
     }
+    let leased = current.as_ref().is_some_and(|c| {
+        steady
+            .as_ref()
+            .is_some_and(|s| s.is_exclusive(c.eye, &c.packet))
+    });
+    if leased != frame.leased_last
+        && let Some(c) = &current
+    {
+        frame
+            .changed
+            .entry(c.view)
+            .or_default()
+            .extend(c.packet.0.aliases.iter().copied());
+    }
+    frame.leased_last = leased;
     frame.current = current;
     frame.selected = None;
     for i in 0..6 {
@@ -709,6 +754,12 @@ impl StaticMeshInstanceBuffers {
         };
         if Some(current.eye) != eye || stock_planar_lods::static_color_phase::<P>().is_none() {
             return false;
+        }
+        if self.primary.leased_last {
+            // The leased phase item uses its own verified draw callback. A
+            // stale ordinary stock item cannot double-emit this footprint.
+            return current.packet.0.sources.contains(&id)
+                || current.packet.0.aliases.binary_search(&id).is_ok();
         }
         let Some(frontier) = self.primary.selected else {
             return current.packet.0.aliases.binary_search(&id).is_ok();

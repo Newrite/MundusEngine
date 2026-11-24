@@ -92,6 +92,70 @@ impl CpuVisibilityRecovery {
             .ok()
             .flatten()
     }
+
+    /// When the selection itself was replaced after the scheduled check,
+    /// rebuild this eye from its current camera and candidate policy. This
+    /// exceptional path visits the eye's complete CPU candidate population.
+    pub fn restore_current(world: &mut World, eye: Entity) -> bool {
+        world
+            .run_system_cached_with(recheck_current, eye)
+            .unwrap_or(false)
+    }
+}
+
+fn recheck_current(
+    In(eye): In<Entity>,
+    mut views: Query<(
+        &super::Camera,
+        &super::Frustum,
+        Option<&super::RenderLayers>,
+        Has<super::NoCpuCulling>,
+        Option<&CpuVisibilitySelection>,
+        &mut super::VisibleEntities,
+    )>,
+    mut candidates: Query<
+        (
+            super::CpuVisibilityItem,
+            Has<ManagedVisibilityCandidate>,
+            Has<ListedVisibilityCandidate>,
+        ),
+        Without<super::NoCpuCulling>,
+    >,
+    ranges: Option<Res<super::VisibleEntityRanges>>,
+) -> bool {
+    let Ok((camera, frustum, layers, no_cpu_culling, selection, mut visible)) = views.get_mut(eye)
+    else {
+        return false;
+    };
+    if !camera.is_active {
+        return false;
+    }
+    let view = super::CpuCandidateView {
+        eye,
+        frustum,
+        mask: layers.unwrap_or_default(),
+        no_cpu_culling,
+        ranges: ranges.as_deref(),
+    };
+    visible.clear_all();
+    for (item, managed, listed) in &mut candidates {
+        let accepted = if let Some(selected) = selection {
+            if managed {
+                selected.candidates().binary_search(&item.0).is_ok()
+            } else {
+                !listed
+            }
+        } else {
+            !listed
+        };
+        if accepted {
+            view.check(&mut visible.entities, item);
+        }
+    }
+    for class in visible.entities.values_mut() {
+        class.sort_unstable();
+    }
+    true
 }
 
 fn restore_cpu_candidates(
@@ -216,6 +280,25 @@ mod tests {
                 .get(TypeId::of::<DrawClass>()),
             expected
         );
+    }
+
+    #[test]
+    fn replaced_selection_can_be_rechecked_for_one_eye_before_extraction() {
+        let mut world = World::new();
+        let main = camera(&mut world);
+        let other = camera(&mut world);
+        let source = candidate(&mut world, ManagedVisibilityCandidate);
+        let alias = candidate(&mut world, ListedVisibilityCandidate);
+        let ordinary = candidate(&mut world, ());
+        world
+            .entity_mut(main)
+            .insert(CpuVisibilitySelection::new([alias]));
+        assert!(CpuVisibilityRecovery::restore_current(&mut world, main));
+        visible(&world, main, vec![alias, ordinary]);
+        world.entity_mut(main).remove::<CpuVisibilitySelection>();
+        assert!(CpuVisibilityRecovery::restore_current(&mut world, main));
+        visible(&world, main, vec![source, ordinary]);
+        visible(&world, other, vec![]);
     }
 
     fn schedule() -> Schedule {
