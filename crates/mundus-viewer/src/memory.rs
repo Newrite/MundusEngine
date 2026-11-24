@@ -5,15 +5,15 @@ mod ledger;
 mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 mod pressure_route;
+pub(crate) mod staging;
 
 use bevy::{
     prelude::*,
     render::renderer::{RenderAdapter, RenderDevice},
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
-use ledger::Pool;
-use ledger::PoolSnapshot;
 pub(crate) use ledger::{Account, Consumer, Lease};
+use ledger::{NativeSampleBasis, Pool, PoolSnapshot};
 use serde::Deserialize;
 use std::{
     num::NonZeroU64,
@@ -24,6 +24,7 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
     pub fallback_streaming_bytes: NonZeroU64,
+    pub fallback_host_bytes: NonZeroU64,
     pub streaming_limit_bytes: Option<NonZeroU64>,
     pub gpu_headroom_bytes: u64,
     pub host_headroom_bytes: u64,
@@ -34,6 +35,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             fallback_streaming_bytes: NonZeroU64::new(512 << 20).unwrap(),
+            fallback_host_bytes: NonZeroU64::new(512 << 20).unwrap(),
             streaming_limit_bytes: None,
             gpu_headroom_bytes: 128 << 20,
             host_headroom_bytes: 512 << 20,
@@ -55,11 +57,51 @@ struct Sample {
     unified: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct SampleBasis {
+    gpu: u64,
+    host: u64,
+}
+
+impl SampleBasis {
+    fn surviving(start: NativeSampleBasis, current: NativeSampleBasis) -> Self {
+        let remaining = |start: u64, current: u64, released_at_start: u128, released_now: u128| {
+            // Only credit reservations present throughout the observation.
+            // New work can restore the same total after older backing is freed.
+            let released = released_now.saturating_sub(released_at_start);
+            let surviving = u128::from(start).saturating_sub(released) as u64;
+            surviving.min(current)
+        };
+        Self {
+            gpu: remaining(
+                start.gpu_committed,
+                current.gpu_committed,
+                start.gpu_released,
+                current.gpu_released,
+            ),
+            host: remaining(
+                start.host_committed,
+                current.host_committed,
+                start.host_released,
+                current.host_released,
+            ),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StreamingLimits {
+    gpu: u64,
+    gpu_transition: u64,
+    host: u64,
+    unified: Option<(u64, u64)>,
+}
+
 #[derive(Resource)]
 pub(crate) struct Memory {
     settings: Settings,
     sample: Option<Sample>,
-    sample_committed: u64,
+    sample_committed: SampleBasis,
     pool: Pool,
 }
 
@@ -68,7 +110,7 @@ impl Memory {
         let memory = Self {
             settings,
             sample: None,
-            sample_committed: 0,
+            sample_committed: SampleBasis::default(),
             pool: Pool::new(cap(settings, settings.fallback_streaming_bytes.get())),
         };
         memory.apply_limits();
@@ -76,14 +118,13 @@ impl Memory {
     }
 
     fn apply_limits(&self) {
-        let (target, hard_limit) = self.sample.map_or_else(
-            || {
-                let fallback = self.settings.fallback_streaming_bytes.get();
-                (cap(self.settings, fallback), fallback)
-            },
-            |sample| streaming_limits(sample, self.settings, self.sample_committed),
+        let limits = streaming_limits(self.sample, self.settings, self.sample_committed);
+        self.pool.set_memory_limits(
+            limits.gpu,
+            limits.gpu_transition,
+            limits.host,
+            limits.unified,
         );
-        self.pool.set_limits(target, hard_limit);
     }
 
     fn snapshot(&self) -> PoolSnapshot {
@@ -94,7 +135,7 @@ impl Memory {
 #[derive(Default)]
 pub(crate) struct Sampler {
     job: Option<Task<Sample>>,
-    committed: u64,
+    start_basis: NativeSampleBasis,
     last_started: Option<Instant>,
 }
 
@@ -184,7 +225,8 @@ pub(crate) fn update(
         sampler.job = None;
         let first = memory.sample.is_none();
         memory.sample = Some(sample);
-        memory.sample_committed = sampler.committed.min(memory.pool.committed());
+        memory.sample_committed =
+            SampleBasis::surviving(sampler.start_basis, memory.pool.native_sample_basis());
         let previous = memory.pool.limit();
         memory.apply_limits();
         let limit = memory.pool.limit();
@@ -193,10 +235,11 @@ pub(crate) fn update(
                 ?sample,
                 limit,
                 reserved = memory.pool.reserved(),
+                host = ?memory.pool.host_snapshot(),
                 "streaming memory budget"
             );
         } else {
-            trace!(?sample, snapshot = ?memory.snapshot(), "memory sample");
+            trace!(?sample, snapshot = ?memory.snapshot(), host = ?memory.pool.host_snapshot(), "memory sample");
         }
     }
     let now = Instant::now();
@@ -207,45 +250,63 @@ pub(crate) fn update(
             .is_none_or(|start| now.duration_since(start) >= interval)
     {
         let adapter = adapter.clone();
-        sampler.committed = memory.pool.committed();
+        sampler.start_basis = memory.pool.native_sample_basis();
         sampler.job = Some(IoTaskPool::get().spawn(async move { sample(&adapter) }));
         sampler.last_started = Some(now);
     }
 }
 
-fn streaming_limits(sample: Sample, settings: Settings, committed: u64) -> (u64, u64) {
-    let bytes = |budget: u64, usage: u64, headroom: u64| {
-        let target = budget.saturating_sub(headroom);
-        if target >= usage {
-            committed.saturating_add(target - usage)
-        } else {
-            committed.saturating_sub(usage - target)
-        }
+fn streaming_limits(
+    sample: Option<Sample>,
+    settings: Settings,
+    basis: SampleBasis,
+) -> StreamingLimits {
+    let gpu_fallback = settings.fallback_streaming_bytes.get();
+    let host_fallback = settings.fallback_host_bytes.get();
+    let gpu_remaining = |headroom: u64| {
+        sample
+            .and_then(|sample| sample.local)
+            .map_or(gpu_fallback, |segment| {
+                let target = segment.budget.saturating_sub(headroom);
+                if target >= segment.usage {
+                    basis.gpu.saturating_add(target - segment.usage)
+                } else {
+                    basis.gpu.saturating_sub(segment.usage - target)
+                }
+            })
     };
-    let available = |gpu_headroom: u64, host_headroom: u64| {
-        let native = sample
-            .local
-            .map_or(settings.fallback_streaming_bytes.get(), |segment| {
-                bytes(segment.budget, segment.usage, gpu_headroom)
-            });
-        if let Some(available) = sample.host_available.filter(|_| sample.unified) {
-            native.min(
-                committed
-                    .saturating_add(available)
-                    .saturating_sub(host_headroom),
-            )
-        } else {
-            native
-        }
+    let host_available = sample.and_then(|sample| sample.host_available);
+    let host = host_available.map_or(host_fallback, |available| {
+        available
+            .saturating_add(basis.host)
+            .saturating_sub(settings.host_headroom_bytes)
+    });
+    // For a unified adapter the worker's host data, queue staging and GPU
+    // allocations all consume the same physical RAM. Use one additional bound
+    // covering both domains, with only observed committed bytes added back.
+    let unified = match sample {
+        Some(sample) if !sample.unified => None,
+        Some(_) => Some(
+            host_available.map_or((host_fallback, host_fallback), |available| {
+                let shared = available
+                    .saturating_add(basis.host)
+                    .saturating_add(basis.gpu);
+                (
+                    shared.saturating_sub(settings.host_headroom_bytes),
+                    shared.saturating_sub(settings.host_headroom_bytes.div_ceil(2)),
+                )
+            }),
+        ),
+        // Until the adapter has reported, keep the same conservative combined
+        // limit rather than assuming a second independent memory pool.
+        None => Some((host_fallback, host_fallback)),
     };
-    let target = available(settings.gpu_headroom_bytes, settings.host_headroom_bytes);
-    // The overlap for a net-saving replacement may consume part of the normal
-    // safety margin. Keep separate headroom even during that transition.
-    let hard_limit = available(
-        settings.gpu_headroom_bytes.div_ceil(2),
-        settings.host_headroom_bytes.div_ceil(2),
-    );
-    (cap(settings, target), hard_limit)
+    StreamingLimits {
+        gpu: cap(settings, gpu_remaining(settings.gpu_headroom_bytes)),
+        gpu_transition: gpu_remaining(settings.gpu_headroom_bytes.div_ceil(2)),
+        host,
+        unified,
+    }
 }
 
 fn cap(settings: Settings, bytes: u64) -> u64 {
@@ -257,6 +318,23 @@ fn cap(settings: Settings, bytes: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_totals_do_not_credit_allocations_replaced_during_a_sample() {
+        let before = NativeSampleBasis {
+            gpu_committed: 80,
+            host_committed: 30,
+            gpu_released: 0,
+            host_released: 0,
+        };
+        let after = NativeSampleBasis {
+            gpu_released: 80,
+            host_released: 10,
+            ..before
+        };
+        let credited = SampleBasis::surviving(before, after);
+        assert_eq!((credited.gpu, credited.host), (0, 20));
+    }
 
     #[test]
     fn native_budget_includes_the_other_render_allocations_without_charging_twice() {
@@ -272,11 +350,16 @@ mod tests {
             host_available: None,
             unified: false,
         };
-        assert_eq!(streaming_limits(sample, settings, 60), (100, 110));
+        let basis = SampleBasis { gpu: 60, host: 0 };
+        let gpu = |sample| {
+            let limits = streaming_limits(Some(sample), settings, basis);
+            (limits.gpu, limits.gpu_transition)
+        };
+        assert_eq!(gpu(sample), (100, 110));
         sample.local.as_mut().unwrap().budget = 130;
-        assert_eq!(streaming_limits(sample, settings, 60), (30, 40));
+        assert_eq!(gpu(sample), (30, 40));
         sample.local.as_mut().unwrap().budget = 10;
-        assert_eq!(streaming_limits(sample, settings, 60), (0, 0));
+        assert_eq!(gpu(sample), (0, 0));
     }
 
     #[test]
@@ -291,14 +374,21 @@ mod tests {
             host_available: Some(80),
             unified: true,
         };
-        assert_eq!(streaming_limits(sample, settings, 35), (65, 90));
+        let basis = SampleBasis { gpu: 35, host: 5 };
+        let limits = streaming_limits(Some(sample), settings, basis);
+        assert_eq!(limits.host, 35);
+        assert_eq!(limits.unified, Some((70, 95)));
         sample.unified = false;
-        assert_eq!(streaming_limits(sample, settings, 35), (200, 200));
+        let limits = streaming_limits(Some(sample), settings, basis);
+        assert_eq!(limits.host, 35);
+        assert_eq!(limits.unified, None);
+        assert_eq!(limits.gpu, 200);
         let capped = Settings {
             streaming_limit_bytes: NonZeroU64::new(40),
             ..settings
         };
-        assert_eq!(streaming_limits(sample, capped, 35), (40, 200));
+        let limits = streaming_limits(Some(sample), capped, basis);
+        assert_eq!((limits.gpu, limits.gpu_transition), (40, 200));
     }
 }
 
