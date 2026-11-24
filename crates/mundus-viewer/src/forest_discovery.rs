@@ -10,6 +10,8 @@ use mundus_world::hlod::selection::{
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{Bounds, PlacementPageId, PlacementPages, WorldError};
 
+pub(crate) mod dispatch;
+
 pub(crate) struct ForestDiscovery {
     fingerprint: ResourceFingerprint,
     authority: [u8; 32],
