@@ -83,6 +83,10 @@ impl DemandInputs {
 }
 
 impl PlacementDemand {
+    pub(super) fn is_main_space(&self, space: &str) -> bool {
+        self.previous.main.is_some() && self.previous.main_space == space
+    }
+
     pub(super) fn draw_pixels(
         &self,
         space: &str,

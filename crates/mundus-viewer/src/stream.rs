@@ -15,7 +15,7 @@ use crate::{
         DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US, DEFAULT_STATIC_MESH_BATCH_CELL_METERS, ExteriorView,
     },
     editor::Editor,
-    geometry::MeshStream,
+    geometry::{MainDetailLod, MeshStream},
     portal,
     render::Surface,
     transform,
@@ -412,6 +412,8 @@ struct MeshGroup {
     spatial_count: usize,
     view_revision: Option<(u64, bool)>,
     available_meshes: [Option<AssetId<Mesh>>; 3],
+    main_detail: Option<MainDetailLod>,
+    main_detail_savings: u64,
     // Placements using the shared handle. Each spatial batch owns its member list.
     members: Vec<usize>,
     bound: Option<AssetId<Mesh>>,
@@ -1362,6 +1364,7 @@ impl Stream {
         if let Some(trace) = &mut self.draw_lod_trace {
             trace.release(geometry.frame())?;
         }
+        geometry.begin_main_detail_demand();
         for (name, room) in &mut self.resident {
             bind_draw_geometry(
                 name,
@@ -1593,6 +1596,7 @@ fn bind_draw_geometry(
     let shadows = preparation.shadows();
     let view = (projected.revision, shadows);
     let project = projected.draw_pixels(name, shadows);
+    let main_space = projected.is_main_space(name);
     for (&slot, group) in &mut room.mesh_groups {
         let Some((tier, mesh)) = geometry.selected(slot) else {
             continue;
@@ -1603,9 +1607,14 @@ fn bind_draw_geometry(
             let available = choices.handles();
             let detail = available[1].is_some();
             let view_changed = detail && group.view_revision != Some(view);
-            if view_changed || available != group.available_meshes {
+            let main_detail = main_space.then(|| geometry.main_detail_lod(slot)).flatten();
+            if view_changed
+                || available != group.available_meshes
+                || main_detail != group.main_detail
+            {
                 #[cfg(feature = "tracy")]
                 let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
+                let mut savings = 0u64;
                 for &draw in &group.draws[..group.spatial_count] {
                     let lod = room
                         .static_draws
@@ -1616,6 +1625,34 @@ fn bind_draw_geometry(
                     }
                     let (chosen, chosen_id) = choices.choose(lod.pixels).expect("confirmed group");
                     let (entity, current, material) = &mut room.assets[draw];
+                    let target = main_detail.and_then(|middle| {
+                        let benefit = geometry.main_detail_savings(
+                            middle,
+                            &choices,
+                            chosen,
+                            lod.pixels,
+                            lod.members.len(),
+                        );
+                        savings = savings.saturating_add(benefit);
+                        middle.ready.filter(|_| benefit > 0)
+                    });
+                    if let Some(target) = target {
+                        if lod.main_detail != Some(target) || *current != Some(chosen_id) {
+                            commands
+                                .entity(*entity)
+                                .insert(bevy::pbr::MainViewMeshLod::new(
+                                    chosen_id,
+                                    target,
+                                    *material,
+                                    lod.poses.clone(),
+                                ));
+                        }
+                    } else if lod.main_detail.is_some() {
+                        commands
+                            .entity(*entity)
+                            .remove::<bevy::pbr::MainViewMeshLod>();
+                    }
+                    lod.main_detail = target;
                     if *current == Some(chosen_id) {
                         continue;
                     }
@@ -1646,6 +1683,11 @@ fn bind_draw_geometry(
                 }
                 group.view_revision = detail.then_some(view);
                 group.available_meshes = available;
+                group.main_detail = main_detail;
+                group.main_detail_savings = savings;
+            }
+            if let Some(middle) = main_detail {
+                geometry.request_main_detail(middle.tier, group.main_detail_savings);
             }
         }
         if group.bound == Some(id) {
@@ -2651,6 +2693,7 @@ fn spawn_placements(
         let subject = prepared.index.subject(batch.first);
         let mat = shared.material(base.color, base.alpha, subject.texture, deferred, materials);
         let material = mat.id();
+        let spatial_poses = spatial_lod.then(|| batch.instances.pose_lifetime());
         if planar_lods && spatial_lod {
             static_draws
                 .planar_poses
@@ -2720,8 +2763,14 @@ fn spawn_placements(
         static_draws.counts.push(batch.count);
         if spatial_lod {
             static_draws.lods.push(
-                matches!(batch.geometry, batches::BatchGeometry::Mesh(_))
-                    .then(|| SpatialDraw::new(batch.bounds, batch.max_member_widths, batch.count)),
+                matches!(batch.geometry, batches::BatchGeometry::Mesh(_)).then(|| {
+                    SpatialDraw::new(
+                        batch.bounds,
+                        batch.max_member_widths,
+                        batch.count,
+                        spatial_poses.expect("spatial draw pose identity"),
+                    )
+                }),
             );
         }
     }

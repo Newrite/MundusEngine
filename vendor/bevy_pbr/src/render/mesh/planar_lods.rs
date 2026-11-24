@@ -12,6 +12,61 @@ pub(crate) struct PlanarChoice {
     poses: Weak<[Affine3A]>,
 }
 
+/// A ready authored mesh alternative for the direct main-eye static draw.
+#[derive(Component, Clone, bevy_render::extract_component::ExtractComponent)]
+pub struct MainViewMeshLod(pub(super) PlanarChoice);
+
+impl MainViewMeshLod {
+    pub fn new(
+        source: AssetId<Mesh>,
+        target: AssetId<Mesh>,
+        material: AssetId<crate::StandardMaterial>,
+        poses: Weak<[Affine3A]>,
+    ) -> Self {
+        Self(PlanarChoice {
+            source,
+            target,
+            levels: (0, 0),
+            material,
+            poses,
+        })
+    }
+}
+
+/// Mark only the game's main color view, never a shadow or secondary eye.
+#[derive(Component, Clone, Copy, bevy_render::extract_component::ExtractComponent)]
+pub struct MainViewMeshLodCamera;
+
+pub fn install_main_view_mesh_lods(app: &mut bevy_app::App) {
+    use bevy_render::{
+        ExtractSchedule, RenderApp, extract_component::ExtractComponentPlugin,
+        sync_component::SyncComponentPlugin,
+    };
+    app.add_plugins((
+        SyncComponentPlugin::<MainViewMeshLod>::default(),
+        ExtractComponentPlugin::<MainViewMeshLodCamera>::default(),
+    ));
+    app.sub_app_mut(RenderApp)
+        .add_systems(ExtractSchedule, extract_changed_main_lods);
+}
+
+fn extract_changed_main_lods(
+    mut commands: Commands,
+    choices: Extract<
+        Query<
+            (bevy_render::sync_world::RenderEntity, &MainViewMeshLod),
+            Or<(
+                Changed<MainViewMeshLod>,
+                Changed<bevy_render::sync_world::RenderEntity>,
+            )>,
+        >,
+    >,
+) {
+    for (entity, choice) in &choices {
+        commands.entity(entity).insert(choice.clone());
+    }
+}
+
 /// Current cook-authorized alternatives for a single reflected eye. These weak
 /// identities do not admit or retain a mesh allocation.
 #[derive(Default, Resource)]
@@ -104,12 +159,21 @@ impl PlanarChoice {
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
     ) -> Option<u32> {
+        self.compatible_target(meshes, allocator)
+            .map(|(_, count)| count)
+    }
+
+    pub(super) fn compatible_target<'a>(
+        &self,
+        meshes: &'a RenderAssets<RenderMesh>,
+        allocator: &'a MeshAllocator,
+    ) -> Option<(ShadowDrawGeometry<'a>, u32)> {
         let source = ShadowDrawGeometry::get(self.source, meshes, allocator)?;
         let target = ShadowDrawGeometry::get(self.target, meshes, allocator)?;
         let source_count = indexed_count(&source)?;
         let target_count = indexed_count(&target)?;
         shadow_lods::compatible_static_mesh(source.mesh, target.mesh, source_count, target_count)
-            .then_some(source_count)
+            .then_some((target, source_count))
     }
 }
 

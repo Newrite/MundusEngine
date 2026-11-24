@@ -45,12 +45,14 @@ impl CookedMeshBounds {
 pub(super) enum Owner {
     Visible,
     Shadow,
+    MainDetail,
 }
 impl Owner {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Visible => "visible",
             Self::Shadow => "shadow",
+            Self::MainDetail => "main_detail",
         }
     }
 }
@@ -509,8 +511,24 @@ impl MeshStream {
             self.transfer_ready(slot, Self::promote_shadow, budget);
         }
         for slot in retire {
-            self.retire_shadow(slot);
+            let r = self.shadow.loaded[&slot].loaded.allocation;
+            if r.authored_bytes_current && self.wants_main_detail(r.tier, r.bytes) {
+                self.transfer_ready(slot, Self::retain_shadow_for_main_detail, budget);
+            } else {
+                self.retire_shadow(slot);
+            }
         }
+    }
+
+    fn retain_shadow_for_main_detail(&mut self, slot: usize) {
+        let loaded = self
+            .shadow
+            .loaded
+            .remove(&slot)
+            .expect("shadow allocation")
+            .loaded;
+        self.shadow.loaded_bytes -= loaded.allocation.bytes;
+        self.publish_main_detail(loaded, "shadow_share_main_detail");
     }
 
     fn retire_shadow(&mut self, slot: usize) -> u64 {

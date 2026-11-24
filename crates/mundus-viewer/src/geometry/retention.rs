@@ -99,7 +99,8 @@ impl MeshStream {
     }
 
     pub(super) fn reuse_detail(&mut self, slot: usize) {
-        let next = self.take_retained(slot);
+        let mut next = self.take_retained(slot);
+        next.allocation.owner = super::shadow::Owner::Visible;
         self.publish_confirmed(next, Some("reuse"));
         self.held.remove(&slot);
     }
@@ -110,12 +111,20 @@ impl MeshStream {
         let changes: Vec<_> = self
             .retained
             .iter()
-            .filter_map(|(&slot, entry)| match self.demand.get(&slot) {
-                Some(d) if d.spatial && d.level() == entry.loaded.allocation.tier.level => {
-                    Some((slot, true))
+            .filter_map(|(&slot, entry)| {
+                let allocation = entry.loaded.allocation;
+                if allocation.owner == super::shadow::Owner::MainDetail
+                    && !allocation.authored_bytes_current
+                {
+                    return Some((slot, false));
                 }
-                Some(d) if d.spatial => None,
-                _ => Some((slot, false)),
+                match self.demand.get(&slot) {
+                    Some(d) if d.spatial && d.level() == allocation.tier.level => {
+                        Some((slot, true))
+                    }
+                    Some(d) if d.spatial => None,
+                    _ => Some((slot, false)),
+                }
             })
             .collect();
         for (slot, reuse) in changes {
@@ -125,7 +134,13 @@ impl MeshStream {
                     self.transfer_ready(slot, Self::reuse_detail, budget);
                 } else {
                     let old = self.take_retained(slot);
-                    self.demote_or_retire(old, "retire_retained");
+                    if old.allocation.owner != super::shadow::Owner::MainDetail
+                        || old.allocation.authored_bytes_current
+                    {
+                        self.demote_or_retire(old, "retire_retained");
+                    } else {
+                        self.retire(old, "retire_retained");
+                    }
                 }
             }
         }

@@ -250,6 +250,7 @@ fn setup(
     }
     let mut main_eye = commands.spawn((
         MainEye,
+        bevy::pbr::MainViewMeshLodCamera,
         main_camera,
         DepthPrepass,
         Camera {

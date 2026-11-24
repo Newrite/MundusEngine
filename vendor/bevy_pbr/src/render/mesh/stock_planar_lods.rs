@@ -99,18 +99,22 @@ impl StockPlanarLods {
         if self.owner?.0 != entity {
             return None;
         }
-        let phase = [
-            TypeId::of::<Opaque3dPrepass>(),
-            TypeId::of::<AlphaMask3dPrepass>(),
-            TypeId::of::<Opaque3dDeferred>(),
-            TypeId::of::<AlphaMask3dDeferred>(),
-            TypeId::of::<Opaque3d>(),
-            TypeId::of::<AlphaMask3d>(),
-        ]
-        .iter()
-        .position(|id| *id == TypeId::of::<P>())?;
+        let phase = static_color_phase::<P>()?;
         Some(Phase { stock: self, phase })
     }
+}
+
+pub(super) fn static_color_phase<P: PhaseItem>() -> Option<usize> {
+    [
+        TypeId::of::<Opaque3dPrepass>(),
+        TypeId::of::<AlphaMask3dPrepass>(),
+        TypeId::of::<Opaque3dDeferred>(),
+        TypeId::of::<AlphaMask3dDeferred>(),
+        TypeId::of::<Opaque3d>(),
+        TypeId::of::<AlphaMask3d>(),
+    ]
+    .iter()
+    .position(|id| *id == TypeId::of::<P>())
 }
 
 #[derive(Clone, Copy)]

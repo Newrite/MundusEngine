@@ -5,6 +5,7 @@ mod masked_shadow;
 mod planar_lods;
 mod stock_planar_lods;
 pub use planar_lods::PlanarMeshLods;
+pub use planar_lods::{MainViewMeshLod, MainViewMeshLodCamera, install_main_view_mesh_lods};
 pub use stock_planar_lods::{StockPlanarLods, install_stock_planar_lods};
 pub use masked_shadow::PreparedMaskedShadowDraw;
 pub(crate) use masked_shadow::supported_raster as supported_shadow_raster;
@@ -4931,21 +4932,41 @@ type MeshGeometryParams = (
 
 impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
     type Param = (MeshGeometryParams, Option<SRes<StockPlanarLods>>);
-    type ViewQuery = (Entity, Has<PreprocessBindGroups>);
-    type ItemQuery = ();
+    type ViewQuery = (
+        Entity,
+        Has<PreprocessBindGroups>,
+        Has<MainViewMeshLodCamera>,
+        Has<NoIndirectDrawing>,
+    );
+    type ItemQuery = Option<Read<MainViewMeshLod>>;
     #[inline]
     fn render<'w>(
         item: &P,
-        (view, preprocess): ROQueryItem<Self::ViewQuery>,
-        _item_query: Option<()>,
+        (view, preprocess, main_eye, direct): ROQueryItem<Self::ViewQuery>,
+        item_query: Option<Option<&'w MainViewMeshLod>>,
         (params, stock): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let phase = stock.as_deref().and_then(|stock| stock.phase::<P>(view));
         let choice = phase.and_then(|phase| phase.choice(item.main_entity()));
+        let main_choice = item_query.flatten().filter(|lod| {
+            main_eye
+                && direct
+                && stock_planar_lods::static_color_phase::<P>().is_some()
+                && lod.0.current(item.main_entity(), lod.0.source, &params.7)
+        });
         Self::render_geometry(
-            item, preprocess, params, pass,
+            item,
+            preprocess,
+            params,
+            pass,
             |source, meshes, allocator, _| {
+                if let Some(lod) = main_choice.filter(|lod| lod.0.source == source) {
+                    return lod
+                        .0
+                        .compatible_target(meshes, allocator)
+                        .map(|(geometry, _)| geometry);
+                }
                 let choice = choice.filter(|choice| choice.source == source)?;
                 ShadowDrawGeometry::get(choice.target, meshes, allocator)
             },

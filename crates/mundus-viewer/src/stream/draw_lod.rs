@@ -34,10 +34,17 @@ pub(super) struct SpatialDraw {
     pub diameter: f64,
     pub pixels: u32,
     pub members: Vec<usize>,
+    pub poses: std::sync::Weak<[bevy::math::Affine3A]>,
+    pub main_detail: Option<AssetId<Mesh>>,
 }
 
 impl SpatialDraw {
-    pub fn new(bounds: Aabb, widths: Vec3, count: u32) -> Self {
+    pub fn new(
+        bounds: Aabb,
+        widths: Vec3,
+        count: u32,
+        poses: std::sync::Weak<[bevy::math::Affine3A]>,
+    ) -> Self {
         let center = Vec3::from(bounds.center);
         let half = Vec3::from(bounds.half_extents);
         Self {
@@ -49,6 +56,8 @@ impl SpatialDraw {
             diameter: widths.as_dvec3().length(),
             pixels: 0,
             members: Vec::with_capacity(count as usize),
+            poses,
+            main_detail: None,
         }
     }
 }

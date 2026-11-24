@@ -877,7 +877,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             output.map(|dir| (dir, settings.mesh_attachments)),
         )?
         .with_schedule_budget(settings.mesh_schedule_budget_us)
-        .with_retained_detail_budget(settings.mesh_retained_detail_bytes),
+        .with_retained_detail_budget(settings.mesh_retained_detail_bytes)
+        .with_main_spatial_middle_lod(settings.main_spatial_middle_lod),
     )
     .insert_resource(
         terrain::TerrainStream::new(
@@ -936,6 +937,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         )
             .chain(),
     );
+    if settings.main_spatial_middle_lod {
+        bevy::pbr::install_main_view_mesh_lods(&mut app);
+    }
     render::scene_probe::install(&mut app, &vfs)?;
     if let Some(placements) = placements {
         placements.install(&mut app)?;

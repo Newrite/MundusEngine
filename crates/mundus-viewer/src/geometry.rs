@@ -1,5 +1,7 @@
+mod main_detail;
 pub(crate) mod paired_cards;
 mod retention;
+pub(crate) use main_detail::MainDetailLod;
 pub(crate) mod shadow;
 #[cfg(test)]
 mod tests;
@@ -209,6 +211,7 @@ pub struct MeshStream {
     retained: BTreeMap<usize, RetainedDetail>,
     retained_bytes: u64,
     retained_budget: u64,
+    main_detail: main_detail::MainDetail,
     shadow: shadow::Prefetch,
     // Populated only by fresh, validated mesh decodes when the mirror requests authored LODs.
     pub(crate) planar_sources: Option<std::collections::HashSet<AssetId<Mesh>>>,
@@ -269,6 +272,7 @@ impl MeshStream {
             retained: default(),
             retained_bytes: 0,
             retained_budget: 0,
+            main_detail: default(),
             shadow: default(),
             planar_sources: None,
             cooked_bounds: None,
@@ -366,10 +370,10 @@ impl MeshStream {
         // Exact per-placement view demand controls the finest active LOD. A
         // conservative batch bound may refine up to it. Finer standby detail
         // remains warm until the slot's demand promotes it.
-        let retained =
-            self.retained.get(&slot).map(|r| &r.loaded).filter(|l| {
-                active.is_some_and(|a| l.allocation.tier.level > a.allocation.tier.level)
-            });
+        let retained = self.retained.get(&slot).map(|r| &r.loaded).filter(|l| {
+            l.allocation.owner != shadow::Owner::MainDetail
+                && active.is_some_and(|a| l.allocation.tier.level > a.allocation.tier.level)
+        });
         let mut levels = [
             self.live.get(&coarse),
             active.filter(|l| l.allocation.tier != coarse),
@@ -393,14 +397,18 @@ impl MeshStream {
         let slot = *self.slots.get(id)?;
         (self.demand.contains_key(&slot) && self.index.meshes[slot].skin.is_none()).then(|| {
             let [a, b, c] = self.spatial_lods(slot).levels;
-            let extra = self.shadow.confirmed(slot).map(|l| {
-                let tier = l.allocation.tier;
-                (
-                    tier,
-                    l.mesh.id(),
-                    self.index.meshes[slot].lods[tier.level].error,
-                )
-            });
+            let extra = self
+                .shadow
+                .confirmed(slot)
+                .or_else(|| self.main_detail_for_shadow(slot))
+                .map(|l| {
+                    let tier = l.allocation.tier;
+                    (
+                        tier,
+                        l.mesh.id(),
+                        self.index.meshes[slot].lods[tier.level].error,
+                    )
+                });
             let mut levels = [a, b, c, extra];
             if extra.is_some() {
                 levels
@@ -430,7 +438,13 @@ impl MeshStream {
                 self.shadow
                     .loaded
                     .values()
-                    .filter(|allocation| !allocation.idle)
+                    .filter(|entry| {
+                        let tier = entry.loaded.allocation.tier;
+                        !entry.idle
+                            || self
+                                .main_detail_lod(tier.slot)
+                                .is_some_and(|lod| lod.tier == tier)
+                    })
                     .map(|allocation| &allocation.loaded),
             )
             .filter_map(|loaded| {
@@ -452,7 +466,12 @@ impl MeshStream {
                 },
             )
             .map(|(_, loaded)| loaded)
-            .chain(self.retained.get(&slot).map(|detail| &detail.loaded))
+            .chain(
+                self.retained
+                    .get(&slot)
+                    .map(|detail| &detail.loaded)
+                    .filter(|loaded| loaded.allocation.owner != shadow::Owner::MainDetail),
+            )
             .chain(self.shadow.loaded.get(&slot).map(|shadow| &shadow.loaded))
             .any(|loaded| !loaded.allocation.authored_bytes_current)
     }
@@ -652,6 +671,7 @@ impl MeshStream {
         for (slot, level) in changes {
             self.held.remove(&slot);
             self.failed_detail.remove(&slot);
+            self.main_detail.failed.remove(&slot);
             self.note("demand", Tier { slot, level }, None, None, 0, None);
         }
         self.check_main_budget()
@@ -744,37 +764,22 @@ impl MeshStream {
         meshes: &mut Assets<Mesh>,
         inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
     ) -> io::Result<()> {
-        if let Some(job) = self.job.as_mut()
-            && job.allocation.owner == shadow::Owner::Shadow
-            && self
-                .demand
-                .get(&job.allocation.tier.slot)
-                .is_some_and(|d| d.level() == job.allocation.tier.level)
-        {
-            let tier = job.allocation.tier;
-            job.allocation.owner = shadow::Owner::Visible;
-            job.wanted = tier.level;
-            job.stale = false;
-            let id = match &job.stage {
-                Stage::Reading(_) => None,
-                Stage::Uploading { mesh, .. } => Some(mesh.id()),
-            };
-            // Keep this operation charged while recording its ownership transfer.
-            let r = job.allocation;
-            self.note("shadow_promote", tier, Some(r), id, 0, None);
-        }
+        self.retarget_optional_read();
         let Some(mut job) = self.job.take() else {
             return Ok(());
         };
         let r = job.allocation;
         let tier = r.tier;
         // Coarse is required by every consumer, independently of its detail request.
-        job.stale |= if r.owner == shadow::Owner::Shadow {
-            self.shadow.wanted.get(&tier.slot) != Some(&tier.level)
-        } else {
-            self.demand
+        job.stale |= match r.owner {
+            shadow::Owner::Shadow => self.shadow.wanted.get(&tier.slot) != Some(&tier.level),
+            shadow::Owner::MainDetail => {
+                !r.authored_bytes_current || !self.wants_main_detail(tier, r.bytes)
+            }
+            shadow::Owner::Visible => self
+                .demand
                 .get(&tier.slot)
-                .is_none_or(|d| tier.level != self.coarse(tier.slot) && d.level() != job.wanted)
+                .is_none_or(|d| tier.level != self.coarse(tier.slot) && d.level() != job.wanted),
         };
         match &mut job.stage {
             Stage::Reading(task) => {
@@ -785,7 +790,19 @@ impl MeshStream {
                     }
                     let decoded = match result {
                         Ok(mesh) => mesh,
-                        Err(error) if r.origin == shadow::Owner::Shadow => {
+                        Err(error) if r.owner == shadow::Owner::MainDetail => {
+                            warn!(
+                                "optional main LOD {} of {} unavailable: {error}",
+                                tier.level, self.index.meshes[tier.slot].id
+                            );
+                            self.fail_main_detail(tier);
+                            self.note("main_detail_error", tier, Some(r), None, payload, None);
+                            return Ok(());
+                        }
+                        Err(error)
+                            if r.origin == shadow::Owner::Shadow
+                                || r.owner == shadow::Owner::Shadow =>
+                        {
                             warn!(
                                 "optional shadow LOD {} of {} unavailable: {error}",
                                 tier.level, self.index.meshes[tier.slot].id
@@ -840,10 +857,12 @@ impl MeshStream {
                     self.retire(next, "discard_gpu");
                     return Ok(());
                 }
-                if r.owner == shadow::Owner::Shadow {
-                    self.publish_shadow(next, "shadow_publish");
-                } else {
-                    self.publish_confirmed(next, None);
+                match r.owner {
+                    shadow::Owner::Shadow => self.publish_shadow(next, "shadow_publish"),
+                    shadow::Owner::MainDetail => {
+                        self.publish_main_detail(next, "main_detail_publish")
+                    }
+                    shadow::Owner::Visible => self.publish_confirmed(next, None),
                 }
                 return Ok(());
             }
@@ -1278,6 +1297,7 @@ pub fn update(
         error!("mesh draw LOD trace: {err}");
         exit.write(AppExit::error());
     }
+    geometry.schedule_main_detail(&mut budget);
     if let Some(err) = geometry.trace_error.take() {
         error!("mesh trace: {err}");
         exit.write(AppExit::error());
@@ -1337,6 +1357,10 @@ pub fn observe_gpu(
                 || vertices.range.end - vertices.range.start < lod.vertices
                 || indices.range.end - indices.range.start < lod.indices
             {
+                if r.owner == shadow::Owner::MainDetail || r.origin == shadow::Owner::MainDetail {
+                    stream.reject_main_detail_upload();
+                    return;
+                }
                 if r.origin == shadow::Owner::Shadow {
                     stream.reject_shadow_upload();
                     return;
