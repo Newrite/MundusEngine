@@ -26,13 +26,14 @@ use bevy_math::Affine3A;
 use bevy_render::dedicated_memory::{DedicatedGpuBudget, DedicatedGpuReservation};
 use bevy_render::erased_render_asset::ErasedRenderAssets;
 use bevy_render::material_bind_groups::MaterialBindGroupSlot;
+use bevy_render::sync_world::RenderEntity;
 use std::sync::{Mutex, OnceLock, Weak, atomic::AtomicU64};
 
 /// Immutable transforms in the entity's local coordinates for a direct, storage-backed draw.
 ///
 /// Supply a local-space AABB enclosing every transformed mesh. Use with an opaque
 /// or alpha-masked standard material and a rigid mesh without skinning, morph targets,
-/// lightmaps or per-instance visibility ranges. Each participating view must use direct drawing.
+/// lightmaps or per-instance visibility ranges. Local shadow views can mix these draws with ordinary GPU batches.
 #[derive(Component)]
 #[require(NoAutoAabb, NoAutomaticBatching)]
 pub struct StaticMeshInstances {
@@ -52,6 +53,10 @@ fn scale_bound(transform: &Affine3A) -> f64 {
         .fold(0.0, f64::max)
         .sqrt()
         * (1.0 + 8.0 * f64::EPSILON)
+}
+
+fn world_scale(root: &Affine3A, local: f64) -> f64 {
+    if *root == Affine3A::IDENTITY { local } else { scale_bound(root) * local }
 }
 
 /// Largest current world-space amplification for a source mesh across all its extracted static groups.
@@ -93,12 +98,7 @@ impl StaticShadowCasterScales {
         let Some(source) = source else {
             return 0.;
         };
-        let local = models.max_scale();
-        let bound = if *root == Affine3A::IDENTITY {
-            local
-        } else {
-            scale_bound(root) * local
-        };
+        let bound = world_scale(root, models.max_scale());
         *self
             .0
             .entry(source)
@@ -399,7 +399,18 @@ enum UploadReason {
     BindingKey,
 }
 
+/// Current prepared static rows and conservative bounds for local shadow LOD selection.
+pub struct LocalShadowGroup {
+    pub source: crate::OpaqueShadowSource,
+    pub aabb: Aabb,
+    pub world_from_local: Affine3A,
+    pub max_scale: f64,
+    pub generation: Arc<()>,
+}
+
 struct Group {
+    aabb: Option<Aabb>,
+    local_policy_scale: OnceLock<f64>,
     // Allocate a witness only for observers of these exact prepared rows.
     depth_generation: OnceLock<Arc<()>>,
     shadow_scale: f64,
@@ -434,6 +445,7 @@ impl Group {
     fn update_source(&mut self, source: Source, poses: &Arc<[Affine3A]>) {
         let pose_changed = self.source.model != source.model || !Arc::ptr_eq(&self.poses, poses);
         if pose_changed {
+            self.local_policy_scale.take();
             self.resident_rows = None;
         }
         if self.source.mesh != source.mesh {
@@ -518,6 +530,7 @@ fn release_page(
 #[derive(Resource, Default)]
 pub struct StaticMeshInstanceBuffers {
     groups: MainEntityHashMap<Group>,
+    local_role_changes: MainEntityHashMap<Entity>,
     pages: HashMap<PageKey, Page>,
     ranges: MainEntityHashMap<Option<ranges::Candidate>>,
     retired: ranges::RetiredPages,
@@ -650,6 +663,39 @@ impl StaticMeshInstanceBuffers {
         ))
     }
 
+    /// Prepared metadata for this representative. The first local demand computes a
+    /// missing scale once; all faces reuse it until the transforms change.
+    pub fn local_shadow_group(&self, main: MainEntity) -> Option<LocalShadowGroup> {
+        let group = self.groups.get(&main)?;
+        let source = Self::prepared_depth_source(group)?;
+        let aabb = group.aabb?;
+        let max_scale = if group.shadow_scale > 0. {
+            group.shadow_scale
+        } else {
+            *group.local_policy_scale.get_or_init(|| {
+                let local = group.poses.iter().map(scale_bound).fold(0., f64::max);
+                world_scale(&group.source.model.transform, local)
+            })
+        };
+        (max_scale.is_finite() && max_scale > 0.).then_some(())?;
+        Some(LocalShadowGroup {
+            source,
+            aabb,
+            world_from_local: group.source.model.transform,
+            max_scale,
+            generation: self.depth_generation(main)?,
+        })
+    }
+
+    pub(crate) fn local_role_changes(&self) -> &MainEntityHashMap<Entity> {
+        &self.local_role_changes
+    }
+
+    pub(crate) fn local_group_source(&self, main: MainEntity) -> Option<(AssetId<Mesh>, AssetId<StandardMaterial>)> {
+        let group = self.groups.get(&main)?;
+        group.source.mesh.zip(group.source.material)
+    }
+
     /// Whether a queued entity belongs to the static model path, including pending groups.
     pub fn contains_group(&self, entity: MainEntity) -> bool {
         self.groups.contains_key(&entity) || self.ranges.contains_key(&entity)
@@ -732,10 +778,12 @@ pub(super) fn extract(
     mut scales: Option<ResMut<StaticShadowCasterScales>>,
     queue: Res<RenderQueue>,
     mut removed: Extract<RemovedComponents<StaticMeshInstances>>,
+    synced: Extract<Query<RenderEntity>>,
     query: Extract<
         Query<(
             Entity,
             &StaticMeshInstances,
+            Option<&Aabb>,
             Option<&Mesh3d>,
             Option<&MeshMaterial3d<StandardMaterial>>,
             Option<&GlobalTransform>,
@@ -750,12 +798,20 @@ pub(super) fn extract(
         pages,
         bytes,
         retired,
+        local_role_changes,
         ..
     } = &mut *buffers;
     retired.collect(bytes);
+    local_role_changes.clear();
+    let mut role_changed = |main: MainEntity| {
+        if let Ok(render) = synced.get(main.id()) {
+            local_role_changes.insert(main, render);
+        }
+    };
     for entity in removed.read() {
         let entity = MainEntity::from(entity);
         if let Some(group) = groups.remove(&entity) {
+            role_changed(entity);
             if let Some(scales) = scales.as_deref_mut() {
                 scales.remove(group.source.mesh, group.shadow_scale);
             }
@@ -764,7 +820,7 @@ pub(super) fn extract(
             retired.enqueue(release_page(pages, page, entity, bytes), &queue);
         }
     }
-    for (entity, instances, mesh, material, transform, no_shadow, transmitted, tag) in &query {
+    for (entity, instances, aabb, mesh, material, transform, no_shadow, transmitted, tag) in &query {
         let entity = MainEntity::from(entity);
         let page = instances
             .page
@@ -790,6 +846,10 @@ pub(super) fn extract(
         match groups.entry(entity) {
             Entry::Occupied(mut entry) => {
                 let group = entry.get_mut();
+                group.aabb = aabb.copied();
+                if group.source.mesh != source.mesh || group.source.material != source.material {
+                    role_changed(entity);
+                }
                 if group.page != page || group.range != range {
                     group.resident_rows = None;
                     group.invalidate(UploadReason::PageRange);
@@ -810,8 +870,11 @@ pub(super) fn extract(
                 group.update_source(source, &instances.poses);
             }
             Entry::Vacant(entry) => {
+                role_changed(entity);
                 retain_page(pages, page, instances);
                 entry.insert(Group {
+                    aabb: aabb.copied(),
+                    local_policy_scale: OnceLock::new(),
                     depth_generation: OnceLock::new(),
                     shadow_scale: scales.as_deref_mut().map_or(0., |s| {
                         s.insert(source.mesh, &source.model.transform, instances)
@@ -1191,6 +1254,8 @@ mod tests {
         buffers.groups.insert(
             entity,
             Group {
+                aabb: None,
+                local_policy_scale: OnceLock::new(),
                 depth_generation: OnceLock::new(),
                 shadow_scale: 0.,
                 poses: instances.poses.clone(),
@@ -1290,6 +1355,8 @@ mod tests {
             metadata_buffer: BufferId::new(),
         };
         let mut group = Group {
+            aabb: None,
+            local_policy_scale: OnceLock::new(),
             depth_generation: OnceLock::new(),
             shadow_scale: 0.,
             poses: poses.clone(),

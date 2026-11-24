@@ -2,6 +2,7 @@ mod directional_shadow_source;
 mod fog;
 mod gpu_preprocess;
 mod light;
+mod local_shadow_groups;
 pub(crate) mod mesh;
 mod mesh_bindings;
 mod mesh_view_bindings;
@@ -26,6 +27,7 @@ pub use directional_shadow_source::{
 pub use fog::*;
 pub use gpu_preprocess::*;
 pub use light::*;
+pub use local_shadow_groups::*;
 pub use mesh::*;
 pub use mesh_bindings::MeshLayouts;
 pub use mesh_view_bindings::*;

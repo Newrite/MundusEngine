@@ -25,6 +25,7 @@ pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use shadow_lods::compatible_static_layout;
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
+    LocalShadowGroup,
     StaticMeshPromotionStatus, RequestStaticMeshPrimary,
     StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
     StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
@@ -4897,9 +4898,9 @@ pub struct DrawMesh;
 
 /// Shadow-only geometry override. The source material and model bind groups
 /// have already been bound by the prepass command tuple.
-pub struct DrawShadowMesh;
+pub struct DrawShadowMesh<const LOCAL_GROUP: bool = false>;
 
-impl RenderCommand<Shadow> for DrawShadowMesh {
+impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GROUP> {
     type Param = (
         MeshGeometryParams,
         Option<SRes<StaticMeshShadowLods>>,
@@ -4908,6 +4909,8 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
         SRes<bevy_render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>>,
         Option<SRes<crate::ForestShadowPacket>>,
         Option<SRes<CompactShadowGeometry>>,
+        Option<SRes<crate::LocalShadowGroupDrawProbe>>,
+        SRes<FrameCount>,
     );
     type ViewQuery = (Entity, Has<PreprocessBindGroups>, Has<NoIndirectDrawing>);
     type ItemQuery = ();
@@ -4916,7 +4919,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
         item: &Shadow,
         (view, preprocess, direct): ROQueryItem<Self::ViewQuery>,
         _: Option<()>,
-        (params, lods, materials, cards, prepared, packet, compact): SystemParamItem<'w, '_, Self::Param>,
+        (params, lods, materials, cards, prepared, packet, compact, probe, frame): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         if let Some(packet) = packet
@@ -4924,8 +4927,18 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
         {
             return RenderCommandResult::Success;
         }
+        // NonMesh phase items have a dummy 0..1 span. Only current model-owned
+        // rows can authorize this command, including during a material or owner change.
+        if LOCAL_GROUP && !params.7.depth_source(item.main_entity()).is_some_and(|source| {
+            item.bin_key.asset_id == source.mesh.untyped()
+                && params.1.mesh_asset_id(item.main_entity()) == Some(source.mesh)
+                && materials.mesh_material(item.main_entity()) == Some(source.material.untyped())
+                && matches!(item.extra_index(), PhaseItemExtraIndex::None)
+        }) {
+            return RenderCommandResult::Skip;
+        }
         let compact = compact
-            .filter(|_| direct && matches!(item.extra_index(),
+            .filter(|_| (direct || LOCAL_GROUP) && matches!(item.extra_index(),
                 PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_)))
             .map(|owner| owner.into_inner());
         let cards = cards.map(|cards| cards.into_inner());
@@ -4933,12 +4946,13 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
             item,
             None,
             preprocess,
-            compact.is_some(),
+            direct && compact.is_some(),
+            LOCAL_GROUP,
             params,
             pass,
             |source, static_group, meshes, allocator, pipelines| {
                 let alternate = if static_group {
-                    Self::geometry_override(
+                    DrawShadowMesh::geometry_override(
                         item, view, source, lods.as_deref(), cards,
                         &materials, &prepared, meshes, allocator, pipelines,
                     )
@@ -4959,7 +4973,13 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
                 );
                 Some(geometry)
             },
-            |_, _, _| {},
+            |mesh, elements, instances| {
+                if LOCAL_GROUP && let Some(probe) = probe.as_deref() {
+                    probe.record(crate::LocalShadowGroupDraw {
+                        frame: frame.0, view, group: item.main_entity(), mesh, elements, instances,
+                    });
+                }
+            },
         )
     }
 }
@@ -5059,6 +5079,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
             direct.then_some(view),
             preprocess,
             singleton_choice.is_some(),
+            false,
             params,
             pass,
             |source, static_range, meshes, allocator, _| {
@@ -5102,6 +5123,7 @@ impl DrawMesh {
         range_eye: Option<Entity>,
         has_preprocess_bind_group: bool,
         ordinary_lod: bool,
+        require_static_rows: bool,
         (
             meshes,
             mesh_instances,
@@ -5120,7 +5142,7 @@ impl DrawMesh {
             &'w MeshAllocator,
             &'w PipelineCache,
         ) -> Option<ShadowDrawGeometry<'w>>,
-        submitted_static: impl FnOnce(AssetId<Mesh>, u32, u32),
+        mut submitted_static: impl FnMut(AssetId<Mesh>, u32, u32),
     ) -> RenderCommandResult {
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if
@@ -5129,6 +5151,7 @@ impl DrawMesh {
             && (!has_preprocess_bind_group
                 || !preprocess_pipelines
                     .pipelines_are_loaded(&pipeline_cache, &preprocessing_support))
+            && !require_static_rows
             && !static_instances.admitted_deferred_alias::<P>(range_eye, item.main_entity())
         {
             return RenderCommandResult::Skip;
@@ -5145,6 +5168,7 @@ impl DrawMesh {
         let static_instances = static_instances.into_inner();
         let static_range = match static_instances.draw_in_view(item, Some(mesh_asset_id), range_eye)
         {
+            static_instances::Draw::Ordinary if require_static_rows => return RenderCommandResult::Skip,
             static_instances::Draw::Ordinary => None,
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
             static_instances::Draw::Ready(_, range) => Some(range),
@@ -5177,6 +5201,7 @@ impl DrawMesh {
                 if !geometry.draw_ready_indexed(pass, span, |_| {}) {
                     return false;
                 }
+                if require_static_rows { submitted_static(geometry.id, count, instances); }
                 static_instances.record_partition_draw::<P>(item.main_entity(), bit, instances, count);
                 true
             };
@@ -5318,7 +5343,11 @@ impl DrawMesh {
 
             RenderMeshBufferInfo::NonIndexed => match item.extra_index() {
                 PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
+                    let elements = vertices.end - vertices.start;
                     pass.draw(vertices, batch_range.clone());
+                    if require_static_rows {
+                        submitted_static(geometry.id, elements, batch_range.end - batch_range.start);
+                    }
                 }
                 PhaseItemExtraIndex::IndirectParametersIndex {
                     range: indirect_parameters_range,

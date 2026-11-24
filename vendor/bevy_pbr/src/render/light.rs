@@ -2846,7 +2846,9 @@ pub fn queue_shadows(
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     render_material_instances: Res<RenderMaterialInstances>,
     mut shadow_render_phases: ResMut<ViewBinnedRenderPhases<Shadow>>,
-    gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
+    (gpu_preprocessing_support, groups, group_commands): (
+        Res<GpuPreprocessingSupport>, Res<StaticMeshInstanceBuffers>, Res<LocalShadowGroupCommands>,
+    ),
     mesh_allocator: Res<MeshAllocator>,
     view_light_entities: Query<(Entity, &LightEntity, &ExtractedView, &RenderLayers)>,
     shadow_map_visible_entities_query: Query<&RenderShadowMapVisibleEntities>,
@@ -2930,6 +2932,18 @@ pub fn queue_shadows(
             shadow_phase.remove(main_entity);
         }
 
+        // A representative can gain or lose its own model rows while its mesh and
+        // visibility stay unchanged. Remove its previous kind before adding the new bin.
+        let local = matches!(light_entity, LightEntity::Point { .. } | LightEntity::Spot { .. });
+        if local && !shadow_phase.is_empty() {
+            for (&main, &render) in groups.local_role_changes() {
+                if shadow_phase.queued_batch(main).is_some() {
+                    shadow_phase.remove(main);
+                    restored.insert(main, render);
+                }
+            }
+        }
+
         let mut skipped = 0_u32;
         let pending = &mut view_pending_shadow_queues.current_frame;
         let mut queue = |render_entity, main_entity| {
@@ -2942,7 +2956,18 @@ pub fn queue_shadows(
                 view_specialized_material_pipeline_cache,
                 view_light_render_layers,
             ) {
-                StockShadowQueueResult::Ready(batch, bin, uniform, kind) => {
+                StockShadowQueueResult::Ready(mut batch, bin, uniform, mut kind) => {
+                    if local
+                        && let Some((mesh, material)) = groups.local_group_source(main_entity)
+                        && mesh.untyped() == bin.asset_id
+                        && render_material_instances.mesh_material(main_entity) == Some(material.untyped())
+                        && let Some(draw) = group_commands.direct(batch.draw_function)
+                    {
+                        // CPU visibility already tested the group's union bounds. Indirect
+                        // parameters would address only the representative's ordinary row.
+                        batch.draw_function = draw;
+                        kind = BinnedRenderPhaseType::NonMesh;
+                    }
                     shadow_phase.add(batch, bin, (render_entity, main_entity), uniform, kind);
                 }
                 StockShadowQueueResult::Pending => {
@@ -3557,7 +3582,19 @@ fn view_shadow_pass<const IS_LATE: bool>(
                         }
                     })
             } else {
-                shadow_phase.render(&mut render_pass, world, view_light_entity)
+                if IS_LATE
+                    && let Some(commands) = world.get_resource::<LocalShadowGroupCommands>()
+                    && matches!(world.get::<LightEntity>(view_light_entity),
+                        Some(LightEntity::Point { .. } | LightEntity::Spot { .. }))
+                {
+                    // GPU late occlusion has new indirect arguments. A CPU-visible static
+                    // group already wrote the full range during the early pass.
+                    shadow_phase.render_filtered(&mut render_pass, world, view_light_entity, |item, kind| {
+                        core::ops::ControlFlow::Continue(commands.renders_late(kind, item.draw_function()))
+                    }).map(|_| ())
+                } else {
+                    shadow_phase.render(&mut render_pass, world, view_light_entity)
+                }
             }
         }
     };
