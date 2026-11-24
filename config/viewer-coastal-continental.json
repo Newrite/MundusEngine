@@ -53,6 +53,21 @@
   "static_mesh_batch_gpu_bytes": 100663296,
   "static_mesh_batch_cell_meters": 128,
   "static_mesh_batch_spatial_lod": true,
+  "main_spatial_middle_lod": true,
+  "main_spatial_visual_projection": true,
+  "main_forest_distance_lod": {
+    "mesh_ids": [
+      "alpine-snag-crown", "alpine-snag-trunk",
+      "coast-spruce-crown", "coast-spruce-trunk",
+      "highland-fir-crown", "highland-fir-trunk",
+      "silver-birch-crown", "silver-birch-trunk",
+      "valley-oak-crown", "valley-oak-trunk",
+      "woody-alder-crown", "woody-alder-trunk"
+    ],
+    "lod1_distance_m": 100,
+    "lod2_distance_m": 250
+  },
+  "mesh_retained_detail_bytes": 2097152,
   "static_mesh_batch_deferred": true,
   "placement_page_apply_budget_us": 3000,
   "terrain_detail_radius_meters": 112.0,
