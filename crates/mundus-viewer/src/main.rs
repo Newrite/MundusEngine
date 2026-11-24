@@ -3,6 +3,7 @@ mod config;
 mod dlaa;
 mod editor;
 mod environment;
+mod forest_discovery;
 mod forest_spatial;
 mod forest_startup;
 mod forest_tier_startup;
