@@ -49,7 +49,7 @@ impl DedicatedGpuBudget {
             retired: self.retired.clone(),
             destroy: None,
             bytes,
-            confirmed: false,
+            state: ReservationState::Reserved,
         })
     }
 
@@ -85,17 +85,33 @@ pub struct DedicatedGpuReservation {
     retired: Retired,
     destroy: Option<Release>,
     bytes: u64,
-    confirmed: bool,
+    state: ReservationState,
+}
+
+enum ReservationState {
+    Reserved,
+    Allocating,
+    Confirmed,
 }
 
 impl DedicatedGpuReservation {
+    /// The coordinated group has started creating its backing descriptors.
+    ///
+    /// Dropping an unused permit returns it immediately. Once backing creation
+    /// begins, even a partially prepared group must retire at the queue fence.
+    pub fn begin_allocation(&mut self) {
+        if matches!(self.state, ReservationState::Reserved) {
+            self.state = ReservationState::Allocating;
+        }
+    }
+
     /// Mark descriptor creation complete.
     pub fn confirm(&mut self) {
-        if !self.confirmed
+        if !matches!(self.state, ReservationState::Confirmed)
             && let Some(lease) = &mut self.lease
         {
             lease.confirm();
-            self.confirmed = true;
+            self.state = ReservationState::Confirmed;
         }
     }
 
@@ -112,6 +128,9 @@ impl DedicatedGpuReservation {
 
 impl Drop for DedicatedGpuReservation {
     fn drop(&mut self) {
+        if matches!(self.state, ReservationState::Reserved) {
+            return;
+        }
         if let Some(mut lease) = self.lease.take() {
             lease.retire();
             self.retired
@@ -122,5 +141,55 @@ impl Drop for DedicatedGpuReservation {
                     destroy: self.destroy.take(),
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Charge(Arc<Mutex<Vec<&'static str>>>);
+
+    impl DedicatedGpuLease for Charge {
+        fn confirm(&mut self) {
+            self.0.lock().unwrap().push("confirm");
+        }
+
+        fn retire(&mut self) {
+            self.0.lock().unwrap().push("retire");
+        }
+    }
+
+    impl Drop for Charge {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("release");
+        }
+    }
+
+    #[test]
+    fn unallocated_reservation_can_cancel_but_partial_backing_must_retire() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let charged = events.clone();
+        let budget =
+            DedicatedGpuBudget::new(move |_| Some(Box::new(Charge(charged.clone()))), || 0);
+        drop(budget.reserve(128).unwrap());
+        assert_eq!(*events.lock().unwrap(), ["release"]);
+        assert!(budget.retired.lock().unwrap().is_empty());
+
+        let mut partial = budget.reserve(128).unwrap();
+        partial.begin_allocation();
+        drop(partial);
+        assert_eq!(*events.lock().unwrap(), ["release", "retire"]);
+        assert_eq!(budget.retired.lock().unwrap().len(), 1);
+
+        let mut created = budget.reserve(128).unwrap();
+        created.confirm();
+        created.confirm();
+        drop(created);
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["release", "retire", "confirm", "retire"]
+        );
+        assert_eq!(budget.retired.lock().unwrap().len(), 2);
     }
 }

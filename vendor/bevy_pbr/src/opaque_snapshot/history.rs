@@ -162,6 +162,9 @@ pub(super) fn prepare(
             pipeline
                 .temporal
                 .get_or_init(|| cache.queue_render_pipeline(pipeline.temporal_descriptor.clone()));
+            if let Some(allocation) = &mut allocation {
+                allocation.begin_allocation();
+            }
             let other = snapshot_texture(&device, size, "mundus.lighting/reflection/ssr_radiance");
             let uniform = device.create_buffer(&BufferDescriptor {
                 label: Some("mundus.lighting/reflection/ssr_history_uniform"),

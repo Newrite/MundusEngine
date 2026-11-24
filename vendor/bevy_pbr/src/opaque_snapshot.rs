@@ -459,6 +459,9 @@ fn prepare(
         } else {
             "mundus.lighting/reflection/ssr_radiance"
         };
+        if let Some(allocation) = &mut allocation {
+            allocation.begin_allocation();
+        }
         let texture = snapshot_texture(&device, size, label);
         let view = texture.create_view(&TextureViewDescriptor::default());
         if let Some(allocation) = &mut allocation {

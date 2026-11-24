@@ -171,10 +171,13 @@ impl GrassViewBuffers {
             + interactors
             + readback
             + ViewUniformData::min_size().get();
-        let reservation = match memory {
+        let mut reservation = match memory {
             Some(memory) => Some(memory.0.reserve(bytes)?),
             None => None,
         };
+        if let Some(reservation) = &mut reservation {
+            reservation.begin_allocation();
+        }
         let buffer = |label: &'static str, size: u64, usage: BufferUsages| {
             device.create_buffer(&BufferDescriptor {
                 label: Some(label),
