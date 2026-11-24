@@ -738,6 +738,31 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         let forest = forest.filter(|(policy, _)| !policy.startup_parents().is_empty());
         (placements.world.clone(), Some(placements), donor, forest, forest_tiers)
     };
+    if let Some(lod) = &mut settings.static_shadow_lod
+        && let Some(id) = &lod.category
+    {
+        let categories = mundus_world::LodCategories::read(&index, |key| vfs.read(key))?
+            .ok_or("static_shadow_lod requires mounted world LOD categories")?;
+        let category = categories
+            .category(id)
+            .ok_or_else(|| format!("unknown static shadow LOD category {id}"))?;
+        lod.mesh_ids = category
+            .mesh_slots()
+            .iter()
+            .map(|&slot| index.meshes[slot].id.clone())
+            .collect();
+        if lod
+            .paired_mask_indices
+            .iter()
+            .map(|c| &c.mesh_id)
+            .chain(&lod.paired_mask_c2_mesh_ids)
+            .chain(&lod.paired_mask_c3_mesh_ids)
+            .chain(&lod.paired_mask_mirror_c3_mesh_ids)
+            .any(|mesh| !lod.mesh_ids.contains(mesh))
+        {
+            return Err("paired shadow mesh is outside the mounted shadow category".into());
+        }
+    }
     if placements
         .as_ref()
         .and_then(|startup| startup.cut.as_ref())

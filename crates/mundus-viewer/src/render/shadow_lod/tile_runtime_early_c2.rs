@@ -45,8 +45,12 @@ pub(super) fn offer(
         }
         primary = Some(camera);
         let main_view = seed.view.view;
+        let proof = world.resource::<Early>();
+        let mirror =
+            mirror.filter(|(_, seed)| super::whole_geometry_current(world, proof, &seed.view));
         let mirror_view = mirror.as_ref().map(|(_, seed)| seed.view.view);
-        let main = selected.is_none().then_some((camera, seed));
+        let main = (selected.is_none() && super::whole_geometry_current(world, proof, &seed.view))
+            .then_some((camera, seed));
         for (camera, seed) in [main, mirror].into_iter().flatten() {
             views.push(StaticShadowViewOffer {
                 camera,
@@ -170,6 +174,9 @@ fn prepare(
                 .is_some_and(|layers| layers.intersection(&early.room_layers) == early.room_layers))
     {
         return Err("current mirror C2 layers do not contain the certified room");
+    }
+    if !super::whole_geometry_current(world, early, &shadow) {
+        return Err("C2 atlas differs from the current shadow geometry or fallback");
     }
     let current = C2View { camera, shadow };
     let Some(LightEntity::Directional { light_entity, .. }) =

@@ -182,6 +182,7 @@ pub(super) fn compatible_static_layout(original: &RenderMesh, alternate: &Render
 pub struct StaticMeshShadowLods {
     primary: ShadowLodView,
     primary_frame: Option<u32>,
+    used: Option<HashMap<AssetId<Mesh>, core::sync::atomic::AtomicBool>>,
     additional: Option<[ShadowLodView; 3]>,
 }
 
@@ -198,7 +199,10 @@ impl StaticMeshShadowLods {
 
     /// Discard last frame's eligibility, including when a camera or demand disappears.
     pub fn begin(&mut self, frame: u32, view: Option<Entity>) {
-        self.primary_frame = view.map(|_| frame);
+        self.primary_frame = Some(frame);
+        if let Some(used) = &mut self.used {
+            used.clear();
+        }
         self.primary.reset(view);
         if let Some(slots) = &mut self.additional {
             for slot in slots {
@@ -209,6 +213,41 @@ impl StaticMeshShadowLods {
 
     pub(crate) fn primary_current(&self, view: Entity, frame: u32) -> bool {
         self.primary_frame == Some(frame) && self.primary.entity == Some(view)
+    }
+
+    /// The early selector sealed this exact view in this frame, including a source fallback.
+    pub fn current_candidate(
+        &self,
+        view: Entity,
+        frame: u32,
+        source: AssetId<Mesh>,
+    ) -> Option<AssetId<Mesh>> {
+        if self.primary_frame != Some(frame) {
+            return None;
+        }
+        let slot = self.view(view)?;
+        Some(slot.targets.get(&source).copied().unwrap_or(source))
+    }
+
+    /// Enable a last-frame use receipt only for a resident target the policy may retain.
+    pub fn watch_resident_use(&mut self, target: AssetId<Mesh>) {
+        self.used.get_or_insert_default().entry(target).or_default();
+    }
+
+    pub fn resident_was_drawn(&self, target: AssetId<Mesh>) -> bool {
+        self.used
+            .as_ref()
+            .and_then(|used| used.get(&target))
+            .is_some_and(|drawn| drawn.load(core::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(super) fn mark_resident_draw(&self, view: Entity, target: AssetId<Mesh>) {
+        if let Some(used) = &self.used
+            && self.view(view).is_some()
+            && let Some(flag) = used.get(&target)
+        {
+            flag.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Register one of the three optional additional views for this frame.
@@ -260,6 +299,53 @@ impl StaticMeshShadowLods {
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
     ) -> bool {
+        self.insert_geometry(view, source, target, meshes, allocator, false)
+    }
+
+    /// Current full indexed vertex/index allocation for an authored rigid source or fallback.
+    pub fn resident_geometry_ready(
+        id: AssetId<Mesh>,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+    ) -> bool {
+        let Some(mesh) = meshes.get(id) else {
+            return false;
+        };
+        let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info else {
+            return false;
+        };
+        compatible_static_layout(mesh, mesh)
+            && mesh.vertex_count > 0
+            && count > 0
+            && allocator
+                .mesh_vertex_slice(&id)
+                .is_some_and(|s| s.range.len() >= mesh.vertex_count as usize)
+            && allocator
+                .mesh_index_slice(&id)
+                .is_some_and(|s| s.range.len() >= count as usize)
+    }
+
+    /// The owning shadow view selected an independently authored tier, which may be finer.
+    pub fn try_insert_resident(
+        &mut self,
+        view: Entity,
+        source: AssetId<Mesh>,
+        target: AssetId<Mesh>,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+    ) -> bool {
+        self.insert_geometry(view, source, target, meshes, allocator, true)
+    }
+
+    fn insert_geometry(
+        &mut self,
+        view: Entity,
+        source: AssetId<Mesh>,
+        target: AssetId<Mesh>,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+        independent: bool,
+    ) -> bool {
         let Some(slot) = (if self.primary.entity == Some(view) {
             Some(&mut self.primary)
         } else {
@@ -285,7 +371,17 @@ impl StaticMeshShadowLods {
         else {
             return false;
         };
-        if !compatible_static_mesh(original, alternate, *source_count, *count)
+        if independent {
+            if source == target || !compatible_static_layout(original, alternate) {
+                return false;
+            }
+            if ![source, target]
+                .into_iter()
+                .all(|id| Self::resident_geometry_ready(id, meshes, allocator))
+            {
+                return false;
+            }
+        } else if !compatible_static_mesh(original, alternate, *source_count, *count)
             || [source, target].into_iter().any(|id| {
                 allocator.mesh_vertex_slice(&id).is_none()
                     || allocator.mesh_index_slice(&id).is_none()

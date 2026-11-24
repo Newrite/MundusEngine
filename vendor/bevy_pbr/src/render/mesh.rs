@@ -13,7 +13,11 @@ pub use paired_cards::{PairedShadowCards, PairedShadowView};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
-    StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshUploadStats, StaticMeshPrimaryPacket, StaticMeshPacketPhases, StaticMeshSourceRecipes, StaticMeshSourceReceipt, StaticMeshPrimaryIntent, StaticMeshPrimaryWork, StaticMeshPrimarySteady, install_static_mesh_primary_steady, leased_deferred_mask_material,
+    StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
+    StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
+    StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshSourceReceipt, StaticMeshSourceRecipes,
+    StaticMeshUploadStats, StaticShadowCasterScales, install_static_mesh_primary_steady,
+    leased_deferred_mask_material,
 };
 
 use crate::contact_shadows::ContactShadows;
@@ -4885,7 +4889,11 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
                     pipelines,
                 )
             },
-            |_, _, _| {},
+            |mesh, _, _| {
+                if let Some(choices) = lods.as_deref() {
+                    choices.mark_resident_draw(view, mesh);
+                }
+            },
         )
     }
 }

@@ -31,6 +31,75 @@ pub struct StaticMeshInstances {
     page: Option<PageAssignment>,
 }
 
+// Maximum absolute row sum of M^T M bounds its largest eigenvalue, including shear.
+fn scale_bound(transform: &Affine3A) -> f64 {
+    if !transform.is_finite() {
+        return f64::INFINITY;
+    }
+    let m = transform.matrix3;
+    let axes = [m.x_axis, m.y_axis, m.z_axis].map(|a| a.as_dvec3());
+    axes.iter()
+        .map(|a| axes.iter().map(|b| a.dot(*b).abs()).sum::<f64>())
+        .fold(0.0, f64::max)
+        .sqrt()
+        * (1.0 + 8.0 * f64::EPSILON)
+}
+
+/// Largest current world-space amplification for a source mesh across all its extracted static groups.
+/// Collected only when a shadow policy requests it.
+#[derive(Resource, Default)]
+pub struct StaticShadowCasterScales(HashMap<AssetId<Mesh>, std::collections::BTreeMap<u64, usize>>);
+impl StaticShadowCasterScales {
+    pub fn get(&self, source: AssetId<Mesh>) -> Option<f64> {
+        self.0
+            .get(&source)?
+            .last_key_value()
+            .map(|(&bits, _)| f64::from_bits(bits))
+    }
+
+    fn remove(&mut self, source: Option<AssetId<Mesh>>, scale: f64) {
+        let Some(source) = source else {
+            return;
+        };
+        let Some(scales) = self.0.get_mut(&source) else {
+            return;
+        };
+        let key = scale.to_bits();
+        let count = scales.get_mut(&key).expect("registered caster scale");
+        *count -= 1;
+        if *count == 0 {
+            scales.remove(&key);
+        }
+        if scales.is_empty() {
+            self.0.remove(&source);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        source: Option<AssetId<Mesh>>,
+        root: &Affine3A,
+        models: &StaticMeshInstances,
+    ) -> f64 {
+        let Some(source) = source else {
+            return 0.;
+        };
+        let local = models.max_scale();
+        let bound = if *root == Affine3A::IDENTITY {
+            local
+        } else {
+            scale_bound(root) * local
+        };
+        *self
+            .0
+            .entry(source)
+            .or_default()
+            .entry(bound.to_bits())
+            .or_default() += 1;
+        bound
+    }
+}
+
 struct PagePlan {
     count: u32,
 }
@@ -58,6 +127,11 @@ impl StaticMeshInstances {
     /// Ordered local-space transforms represented by this draw.
     pub fn transforms(&self) -> &[Affine3A] {
         &self.poses
+    }
+
+    /// Upper bound on local distance amplification by any model in this group.
+    pub fn max_scale(&self) -> f64 {
+        self.poses.iter().map(scale_bound).fold(0.0, f64::max)
     }
 
     /// Weak identity for an ordered set of certified local-space poses.
@@ -184,6 +258,7 @@ enum UploadReason {
 struct Group {
     // Allocate a witness only for observers of these exact prepared rows.
     depth_generation: OnceLock<Arc<()>>,
+    shadow_scale: f64,
     poses: Arc<[Affine3A]>,
     source: Source,
     page: PageKey,
@@ -484,6 +559,7 @@ pub(super) fn local_vertex_stream(
 
 pub(super) fn extract(
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
+    mut scales: Option<ResMut<StaticShadowCasterScales>>,
     queue: Res<RenderQueue>,
     mut removed: Extract<RemovedComponents<StaticMeshInstances>>,
     query: Extract<
@@ -510,6 +586,9 @@ pub(super) fn extract(
     for entity in removed.read() {
         let entity = MainEntity::from(entity);
         if let Some(group) = groups.remove(&entity) {
+            if let Some(scales) = scales.as_deref_mut() {
+                scales.remove(group.source.mesh, group.shadow_scale);
+            }
             let page = group.page;
             drop(group);
             retired.enqueue(release_page(pages, page, entity, bytes), &queue);
@@ -549,12 +628,24 @@ pub(super) fn extract(
                     group.page = page;
                     group.range = range;
                 }
+                if let Some(scales) = scales.as_deref_mut()
+                    && (group.source.mesh != source.mesh
+                        || group.source.model.transform != source.model.transform
+                        || !Arc::ptr_eq(&group.poses, &instances.poses))
+                {
+                    scales.remove(group.source.mesh, group.shadow_scale);
+                    group.shadow_scale =
+                        scales.insert(source.mesh, &source.model.transform, instances);
+                }
                 group.update_source(source, &instances.poses);
             }
             Entry::Vacant(entry) => {
                 retain_page(pages, page, instances);
                 entry.insert(Group {
                     depth_generation: OnceLock::new(),
+                    shadow_scale: scales.as_deref_mut().map_or(0., |s| {
+                        s.insert(source.mesh, &source.model.transform, instances)
+                    }),
                     source,
                     poses: instances.poses.clone(),
                     page,
@@ -891,6 +982,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removing_largest_caster_restores_current_source_scale() {
+        let mesh = Some(AssetId::<Mesh>::default());
+        let models = StaticMeshInstances::new(vec![Affine3A::IDENTITY].into()).unwrap();
+        let mut scales = StaticShadowCasterScales::default();
+        let unit = scales.insert(mesh, &Affine3A::IDENTITY, &models);
+        let large = scales.insert(mesh, &Affine3A::from_scale(Vec3::splat(4.)), &models);
+        assert!(large >= 4. && large < 4.00001);
+        assert_eq!(scales.get(mesh.unwrap()), Some(large));
+        scales.remove(mesh, large);
+        assert_eq!(scales.get(mesh.unwrap()), Some(unit));
+        scales.remove(mesh, unit);
+        assert!(scales.get(mesh.unwrap()).is_none());
+    }
+
+    #[test]
     fn cooked_pose_receipt_requires_the_same_rows_and_parent_transform() {
         let instances = StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY; 3])).unwrap();
         let receipt = instances.pose_lifetime();
@@ -909,6 +1015,7 @@ mod tests {
             entity,
             Group {
                 depth_generation: OnceLock::new(),
+                shadow_scale: 0.,
                 poses: instances.poses.clone(),
                 source,
                 page: PageKey::Standalone(entity),
@@ -1007,6 +1114,7 @@ mod tests {
         };
         let mut group = Group {
             depth_generation: OnceLock::new(),
+            shadow_scale: 0.,
             poses: poses.clone(),
             source,
             page: PageKey::Room(1),

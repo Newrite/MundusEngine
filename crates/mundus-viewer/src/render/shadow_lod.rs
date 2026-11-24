@@ -41,7 +41,7 @@ use bevy::{
     pbr::{
         ExtractedDirectionalLight, LightEntity, PlanarBinding, PlanarShadowFootprints,
         PlanarWaterCapture, PlanarWaterReceiver, ShadowOverlayView, ShadowView,
-        StaticMeshShadowLods, ViewLightEntities, ViewShadowBindings,
+        StaticMeshShadowLods, StaticShadowCasterScales, ViewLightEntities, ViewShadowBindings,
     },
     prelude::*,
     render::{
@@ -69,7 +69,9 @@ use std::{any::TypeId, sync::Arc};
 struct Candidates {
     policy: StaticShadowLod,
     camera_sun: Option<(Entity, Entity)>,
+    room: Option<Entity>,
     assets: Vec<(usize, RigidShadowLevels)>,
+    resident: Vec<ResidentAsset>,
     capture_frame: Option<u64>,
     paired: Option<PairedIndices>,
     paired_c2: HashMap<AssetId<Mesh>, Arc<[u32]>>,
@@ -77,6 +79,12 @@ struct Candidates {
     paired_mirror_c3: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     paired_certificates: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     paired_gpu_bytes: u64,
+}
+
+#[derive(Default)]
+struct ResidentAsset {
+    slot: Option<usize>,
+    levels: Vec<(usize, AssetId<Mesh>, f32)>,
 }
 
 #[derive(Default)]
@@ -117,7 +125,7 @@ fn configure_lod_schedule(render: &mut SubApp, before_queue: bool) {
 pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: bool) {
     configure_lod_schedule(
         app.sub_app_mut(RenderApp),
-        policy.primary_c3_lod_before_queue,
+        policy.primary_c3_lod_before_queue || policy.independent_resident_lods,
     );
     if terrain_omission {
         depth_probe::install_terrain_omission(app);
@@ -133,7 +141,19 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
         }
     }
     crate::geometry::shadow::install(app, &policy);
-    if policy.far_cascade_lods {
+    if policy.independent_resident_lods {
+        if policy.retain_ready_tiers && policy.prefetch_gpu_bytes > 0 {
+            app.sub_app_mut(RenderApp)
+                .add_systems(ExtractSchedule, retain_used.before(extract));
+        }
+        app.sub_app_mut(RenderApp)
+            .init_resource::<StaticShadowCasterScales>()
+            .add_systems(Render, prepare_far.in_set(SelectPrimaryShadowLod));
+    } else {
+        app.sub_app_mut(RenderApp)
+            .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
+    }
+    if policy.far_cascade_lods && !policy.independent_resident_lods {
         app.sub_app_mut(RenderApp).add_systems(
             Render,
             prepare_far
@@ -160,8 +180,10 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
     app.sub_app_mut(RenderApp)
         .insert_resource(Candidates {
             assets: Vec::with_capacity(policy.mesh_ids.len()),
+            resident: Vec::new(),
             policy,
             camera_sun: None,
+            room: None,
             capture_frame: None,
             paired: None,
             paired_c2: HashMap::default(),
@@ -171,8 +193,27 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
             paired_gpu_bytes: 0,
         })
         .init_resource::<StaticMeshShadowLods>()
-        .add_systems(ExtractSchedule, extract)
-        .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
+        .add_systems(ExtractSchedule, extract);
+}
+
+fn retain_used(
+    mut main_world: ResMut<bevy::render::MainWorld>,
+    candidates: Res<Candidates>,
+    choices: Res<StaticMeshShadowLods>,
+) {
+    let owner = candidates.camera_sun.zip(candidates.room);
+    let draws = candidates.resident.iter().filter_map(|asset| {
+        let slot = asset.slot?;
+        let &(level, id, _) = asset
+            .levels
+            .iter()
+            .rev()
+            .find(|(_, id, _)| choices.resident_was_drawn(*id))?;
+        Some((slot, (level, id)))
+    });
+    main_world
+        .resource_mut::<MeshStream>()
+        .set_shadow_drawn_tiers(owner, draws);
 }
 
 fn extract(
@@ -204,6 +245,16 @@ fn extract(
     c.paired_certificates
         .extend(meshes.paired_index_certificates());
     c.paired_gpu_bytes = meshes.paired_gpu_bytes();
+    if c.policy.independent_resident_lods {
+        c.room = c
+            .camera_sun
+            .and_then(|(eye, _)| stream.ready_shadow_room(&pilot.space, eye));
+        c.resident
+            .resize_with(c.policy.mesh_ids.len(), ResidentAsset::default);
+        for (asset, id) in c.resident.iter_mut().zip(&c.policy.mesh_ids) {
+            asset.slot = meshes.resident_shadow_levels(id, &mut asset.levels);
+        }
+    }
     if c.camera_sun.is_some() {
         c.paired_c2.extend(meshes.paired_c2_shadow_indices());
         c.paired_c3.extend(meshes.paired_c3_shadow_indices());
@@ -449,6 +500,41 @@ fn select(
     }
 }
 
+// The target error is measured against the authored reference. A low sun magnifies
+// a vertical error on level receivers. The group scale also bounds nonuniform poses.
+fn choose_resident(
+    levels: &[(usize, AssetId<Mesh>, f32)],
+    source: AssetId<Mesh>,
+    texel: f32,
+    elevation: f32,
+    budget: f32,
+    scale: f64,
+    mut ready: impl FnMut(AssetId<Mesh>) -> bool,
+) -> Option<AssetId<Mesh>> {
+    if !texel.is_finite()
+        || texel <= 0.
+        || !elevation.is_finite()
+        || !scale.is_finite()
+        || scale <= 0.
+    {
+        return None;
+    }
+    let limit = f64::from(texel) * f64::from(elevation.clamp(0., 1.)) * f64::from(budget);
+    let fits = |error: f32| error.is_finite() && error >= 0. && f64::from(error) * scale <= limit;
+    // If every resident tier exceeds the requested tolerance, use the finest
+    // compatible resident tier through the same draw path.
+    let preferred = levels
+        .iter()
+        .filter(|(_, _, error)| fits(*error))
+        .chain(levels.iter().rev().filter(|(_, _, error)| !fits(*error)));
+    for &(_, target, _) in preferred {
+        if target == source || ready(target) {
+            return Some(target);
+        }
+    }
+    None
+}
+
 type DirectShadow = (
     With<ShadowView>,
     With<NoIndirectDrawing>,
@@ -469,7 +555,7 @@ fn prepare(
     let Some((main, sun)) = c.camera_sun else {
         return;
     };
-    if c.assets.is_empty() {
+    if c.assets.is_empty() && c.resident.is_empty() {
         return;
     }
     let Some((owner, _, assigned)) = cameras.iter().find(|(_, id, _)| id.id() == main) else {
@@ -498,7 +584,16 @@ fn prepare(
             continue;
         };
         choices.begin(frame.0, Some(entity));
-        select_view(&c, &mut choices, entity, texel, &meshes, &allocator);
+        select_view(
+            &c,
+            &mut choices,
+            entity,
+            texel,
+            1.,
+            None,
+            &meshes,
+            &allocator,
+        );
         break;
     }
 }
@@ -549,10 +644,15 @@ fn prepare_far(
 ) {
     world.resource_scope(|world, mut choices: Mut<StaticMeshShadowLods>| {
         let c = world.resource::<Candidates>();
+        let independent = c.policy.independent_resident_lods;
+        let frame = world.resource::<bevy::diagnostic::FrameCount>().0;
+        if independent {
+            choices.begin(frame, None);
+        }
         let Some((main, sun)) = c.camera_sun else {
             return;
         };
-        if c.assets.is_empty() {
+        if c.assets.is_empty() && c.resident.is_empty() {
             return;
         }
         let Some(main_view) = cameras
@@ -561,17 +661,68 @@ fn prepare_far(
         else {
             return;
         };
-        let mirror = linked_mirror_camera(world, main, main_view.0, mirrors);
+        let mirror = if independent {
+            mirrors
+                .single(world)
+                .ok()
+                .map(|(camera, _)| camera)
+                .filter(|mirror| bevy::pbr::linked_planar_camera(world, main_view.0, mirror.0))
+        } else {
+            linked_mirror_camera(world, main, main_view.0, mirrors)
+        };
         let meshes = world.resource::<RenderAssets<RenderMesh>>();
         let allocator = world.resource::<MeshAllocator>();
+        let select = |choices: &mut StaticMeshShadowLods, view, texel, primary| {
+            let Some(LightEntity::Directional {
+                light_entity,
+                cascade_index,
+            }) = world.get::<LightEntity>(view)
+            else {
+                return;
+            };
+            let Some(light) = world.get::<ExtractedDirectionalLight>(*light_entity) else {
+                return;
+            };
+            if independent
+                && (!light.shadow_maps_enabled
+                    || world.get::<OcclusionCulling>(view).is_some()
+                    || !ShadowOverlayView::current(world, view).is_some_and(|current| {
+                        current.frame == frame
+                            && current.retained.subview_index as usize == *cascade_index
+                    }))
+            {
+                return;
+            }
+            if primary {
+                choices.begin(frame, Some(view));
+            } else if !choices.add_view(view) {
+                return;
+            }
+            select_view(
+                c,
+                choices,
+                view,
+                texel,
+                (light.transform.rotation() * Vec3::NEG_Z).y.abs(),
+                world.get_resource::<StaticShadowCasterScales>(),
+                meshes,
+                allocator,
+            );
+        };
+        if independent {
+            let mut primary = far_cascades(world, main_view, sun, 3..=3);
+            if let Some((view, texel)) = primary.next()
+                && primary.next().is_none()
+            {
+                select(&mut choices, view, texel, true);
+            }
+        }
         for (camera, indices) in [(Some(main_view), 2..=2), (mirror, 2..=3)] {
             let Some(camera) = camera else {
                 continue;
             };
             for (view, texel) in far_cascades(world, camera, sun, indices) {
-                if choices.add_view(view) {
-                    select_view(c, &mut choices, view, texel, meshes, allocator);
-                }
+                select(&mut choices, view, texel, false);
             }
         }
     });
@@ -616,9 +767,48 @@ fn select_view(
     choices: &mut StaticMeshShadowLods,
     view: Entity,
     texel: f32,
+    elevation: f32,
+    scales: Option<&StaticShadowCasterScales>,
     meshes: &RenderAssets<RenderMesh>,
     allocator: &MeshAllocator,
 ) {
+    if c.policy.independent_resident_lods {
+        if let Some(scales) = scales {
+            for asset in &c.resident {
+                // A visual/source rebind may move groups between handles of the
+                // same authored family. Its physical scale bound stays the same.
+                let scale = asset
+                    .levels
+                    .iter()
+                    .filter_map(|(_, id, _)| scales.get(*id))
+                    .fold(0.0, f64::max);
+                for &(_, source, _) in &asset.levels {
+                    if scales.get(source).is_some()
+                        && StaticMeshShadowLods::resident_geometry_ready(source, meshes, allocator)
+                    {
+                        let chosen = choose_resident(
+                            &asset.levels,
+                            source,
+                            texel,
+                            elevation,
+                            c.policy.max_error_texels,
+                            scale,
+                            |target| {
+                                choices.try_insert_resident(view, source, target, meshes, allocator)
+                            },
+                        );
+                        if c.policy.retain_ready_tiers
+                            && c.policy.prefetch_gpu_bytes > 0
+                            && let Some(target) = chosen
+                        {
+                            choices.watch_resident_use(target);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     let capture_frame = c
         .capture_frame
         .filter(|_| choices.prepared_view() == Some(view));
@@ -803,6 +993,28 @@ mod tests {
             &PlanarWaterCapture(link),
             auxiliary
         ));
+    }
+
+    #[test]
+    fn independent_shadow_chooses_finer_at_low_sun_and_survives_a_missing_tier() {
+        let [coarse, mid, fine] = [1, 2, 3].map(|i| AssetId::Uuid {
+            uuid: bevy::asset::uuid::Uuid::from_u128(i),
+        });
+        let levels = [(2, coarse, 1.5), (1, mid, 0.4), (0, fine, 0.)];
+        let choose = |source, elevation, scale, missing| {
+            choose_resident(&levels, source, 4., elevation, 0.5, scale, |id| {
+                Some(id) != missing
+            })
+        };
+        for source in [fine, mid, coarse] {
+            assert_eq!(choose(source, 1., 1., None), Some(coarse));
+            assert_eq!(choose(source, 0.25, 1., None), Some(mid));
+            assert_eq!(choose(source, 0.087, 1., None), Some(fine));
+        }
+        assert_eq!(choose(coarse, 0.25, 2., None), Some(fine));
+        assert_eq!(choose(coarse, 0.087, 1., Some(fine)), Some(mid));
+        assert_eq!(choose(fine, 1., 1., Some(coarse)), Some(mid));
+        assert_eq!(choose(coarse, 1., f64::INFINITY, None), None);
     }
 
     #[test]

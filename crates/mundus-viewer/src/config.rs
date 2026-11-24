@@ -525,8 +525,15 @@ pub(crate) fn c3_terrain_omission_enabled(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticShadowLod {
+    /// Ordinary geometry domain resolved from the mounted world's authenticated categories.
+    pub category: Option<String>,
+    /// Explicit membership for frozen diagnostic configurations.
+    #[serde(default)]
     pub mesh_ids: Vec<String>,
     pub max_error_texels: f32,
+    /// Choose from current authored tiers using this shadow view's light-space texel and sun elevation.
+    #[serde(default)]
+    pub independent_resident_lods: bool,
     /// Select the primary C3 mesh candidates before view preparation and shadow queueing.
     #[serde(default)]
     pub primary_c3_lod_before_queue: bool,
@@ -1202,7 +1209,7 @@ impl Overrides {
                         && target.gpu_bytes.get() > raster.staging_bytes.get()
                 });
                 if !allowed
-                    || !lod.primary_c3_lod_before_queue
+                    || !(lod.primary_c3_lod_before_queue || lod.independent_resident_lods)
                     || target.mesh.is_empty()
                     || !target.valid_selection()
                 {
@@ -1290,14 +1297,15 @@ impl Overrides {
                 );
             }
             let mut ids = std::collections::HashSet::new();
-            if lod.mesh_ids.is_empty()
+            if lod.category.is_some() != lod.mesh_ids.is_empty()
+                || lod.category.as_ref().is_some_and(|id| id.trim().is_empty())
                 || lod
                     .mesh_ids
                     .iter()
                     .any(|id| id.trim().is_empty() || !ids.insert(id))
             {
                 return Err(
-                    "static_shadow_lod.mesh_ids requires distinct nonempty mesh IDs".into(),
+                    "static_shadow_lod requires one category or distinct nonempty explicit mesh IDs".into(),
                 );
             }
             if lod.paired_mask_pipeline_at_draw && lod.paired_mask_indices.is_none() {
@@ -1307,6 +1315,7 @@ impl Overrides {
                 );
             }
             if let Some(card) = &lod.paired_mask_indices
+                && lod.category.is_none()
                 && !ids.contains(&card.mesh_id)
             {
                 return Err(
@@ -1323,10 +1332,11 @@ impl Overrides {
                 ),
             ] {
                 paired_ids.clear();
-                if mesh_ids
-                    .iter()
-                    .any(|id| !ids.contains(id) || !paired_ids.insert(id))
-                {
+                if mesh_ids.iter().any(|id| {
+                    (lod.category.is_none() && !ids.contains(id))
+                        || id.trim().is_empty()
+                        || !paired_ids.insert(id)
+                }) {
                     return Err(format!(
                         "static_shadow_lod.{field} requires distinct IDs from mesh_ids"
                     )
@@ -1846,6 +1856,9 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(policy.mesh_ids, ["foliage"]);
+        assert!(parse(r#"{"static_shadow_lod":{"category":"forest-tree","max_error_texels":0.5,"independent_resident_lods":true}}"#)
+            .unwrap().unwrap().independent_resident_lods);
+        assert!(parse(r#"{"static_shadow_lod":{"category":"forest-tree","mesh_ids":["foliage"],"max_error_texels":0.5}}"#).is_err());
         assert_eq!(policy.max_error_texels, 0.5);
         assert!(!policy.primary_c3_lod_before_queue);
         assert!(!policy.far_cascade_lods);

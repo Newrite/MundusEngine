@@ -70,7 +70,40 @@ impl Authority {
 pub(super) struct Writers {
     pub(super) draws: BTreeMap<Entity, Writer>,
     materials: BTreeMap<AssetId<StandardMaterial>, MaterialWriters>,
+    pub(super) bound: Option<Box<BoundGeometry>>,
     pub(super) pages: BTreeMap<Entity, PlacementPageId>,
+}
+
+/// Shared by the four owning views. Changes follow the existing page/writer validation.
+#[derive(Default)]
+pub(super) struct BoundGeometry {
+    writers: BTreeMap<Entity, (usize, AssetId<Mesh>)>,
+    pub(super) sources: BTreeMap<(usize, AssetId<Mesh>), usize>,
+}
+
+impl BoundGeometry {
+    pub(super) fn len(&self) -> usize {
+        self.writers.len()
+    }
+
+    pub(super) fn update(&mut self, entity: Entity, slot: usize, source: AssetId<Mesh>) {
+        let key = (slot, source);
+        if self.writers.get(&entity) != Some(&key) {
+            self.remove(entity);
+            self.writers.insert(entity, key);
+            *self.sources.entry(key).or_default() += 1;
+        }
+    }
+
+    fn remove(&mut self, entity: Entity) {
+        if let Some(key) = self.writers.remove(&entity) {
+            let count = self.sources.get_mut(&key).expect("registered bound writer");
+            *count -= 1;
+            if *count == 0 {
+                self.sources.remove(&key);
+            }
+        }
+    }
 }
 
 struct MaterialWriters {
@@ -99,6 +132,9 @@ impl Writers {
     }
 
     pub(super) fn remove(&mut self, id: Entity) {
+        if let Some(bound) = &mut self.bound {
+            bound.remove(id);
+        }
         let Some(writer) = self.draws.remove(&id) else {
             return;
         };
@@ -399,9 +435,10 @@ pub(super) fn check(
     let mut pending_materials = BTreeSet::new();
     let mut pending_draws = BTreeSet::new();
     let mut render_changes = Vec::new();
+    let mut mesh_changes = Vec::new();
     let waiting_draws = std::mem::take(&mut early.waiting_draws);
     let mut stock_wait = None;
-    let check_entity = |id| {
+    let mut check_entity = |id| {
         use ProofFailure::{Changed, Pending};
         if let Some(&page) = early.writers.pages.get(&id)
             && retained_page(page, id)
@@ -438,6 +475,15 @@ pub(super) fn check(
             writer.validate(entity, &early.room_layers, mesh, |actual| {
                 authored_mesh(&geometry, writer.slot, actual)
             })?;
+            if let Some(bound) = &early.writers.bound {
+                let actual = entity
+                    .get::<Mesh3d>()
+                    .ok_or(Pending("writer mesh pending"))?
+                    .id();
+                if bound.writers.get(&id) != Some(&(writer.slot, actual)) {
+                    mesh_changes.push((id, writer.slot, actual));
+                }
+            }
             let render = phase_render_entity(entity);
             Ok((writer.render != render).then_some(render))
         })())
@@ -497,6 +543,11 @@ pub(super) fn check(
     early.waiting_materials = pending_materials;
     early.waiting_draws = pending_draws;
     early.stock_wait = stock_wait;
+    if let Some(bound) = &mut early.writers.bound {
+        for (id, slot, mesh) in mesh_changes {
+            bound.update(id, slot, mesh);
+        }
+    }
     for (id, render) in render_changes {
         early
             .writers
@@ -685,4 +736,24 @@ mod tests {
         authority.revoke("current page no longer resident");
         assert_eq!(authority.revoked, Some("moved"));
     }
+}
+
+#[test]
+fn bound_mesh_summary_tracks_shared_sources_rebind_and_release() {
+    let mut world = World::new();
+    let [a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+    let [first, second] = [1, 2].map(|i| AssetId::<Mesh>::Uuid {
+        uuid: bevy::asset::uuid::Uuid::from_u128(i),
+    });
+    let mut bound = BoundGeometry::default();
+    bound.update(a, 1, first);
+    bound.update(b, 1, first);
+    bound.update(a, 1, first);
+    assert_eq!(bound.sources[&(1, first)], 2);
+    bound.update(b, 1, second);
+    bound.remove(a);
+    assert_eq!(bound.sources.len(), 1);
+    assert_eq!(bound.sources[&(1, second)], 1);
+    bound.remove(b);
+    assert!(bound.sources.is_empty());
 }

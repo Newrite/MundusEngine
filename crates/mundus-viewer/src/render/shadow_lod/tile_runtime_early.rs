@@ -353,6 +353,7 @@ fn collect(
     textures: Extract<Option<Res<TextureStream>>>,
     certificate_budget: Extract<Res<PackedShadowProofBudget>>,
     sources: SourceInputs,
+    independent: Option<Res<bevy::pbr::StaticShadowCasterScales>>,
     mut early: ResMut<Early>,
 ) {
     early.membership_current = false;
@@ -389,6 +390,9 @@ fn collect(
         early.membership = Membership::default();
         early.writers = Writers::default();
         early.casters = Arc::default();
+    }
+    if independent.is_some() {
+        early.writers.bound.get_or_insert_with(Default::default);
     }
     if !entities
         .get(room)
@@ -427,8 +431,15 @@ fn collect(
 
     // The only full writer registry owns the published map. Budget for the
     // old immutable queue map during a real page/draw delta as well.
-    let per_group =
-        (3 * (size_of::<Writer>() + size_of::<MainEntity>() + 3 * size_of::<Entity>())) as u64;
+    let per_group = (3
+        * (size_of::<Writer>()
+            + size_of::<MainEntity>()
+            + 3 * size_of::<Entity>()
+            + if independent.is_some() {
+                2 * size_of::<(Entity, usize, AssetId<Mesh>)>()
+            } else {
+                0
+            })) as u64;
     let per_page = (3 * (size_of::<Page>() + size_of::<PlacementPageId>())) as u64;
     let limit = available.saturating_sub(per_page.saturating_mul(membership.pages.len() as u64))
         / per_group;
@@ -500,7 +511,7 @@ fn collect(
                 return;
             };
             let main = draw.entity;
-            let (writer, alpha, members) = match page.verify(
+            let (writer, alpha, members, actual) = match page.verify(
                 ordinal,
                 draw,
                 &geometry,
@@ -538,6 +549,9 @@ fn collect(
                 }
             };
             let render = writer.render;
+            if let Some(bound) = &mut writers.bound {
+                bound.update(main, writer.slot, actual);
+            }
             if !writers.admit(main, writer, alpha)
                 || Arc::make_mut(casters).insert(main.into(), render).is_some()
             {
@@ -589,7 +603,7 @@ impl Page {
         materials: &Assets<StandardMaterial>,
         current_image: impl FnOnce(usize) -> Option<AssetId<Image>>,
         image_may_be_pending: impl FnOnce(usize, AssetId<Image>) -> bool,
-    ) -> Result<(Writer, CasterAlpha, u32), ProofFailure> {
+    ) -> Result<(Writer, CasterAlpha, u32, AssetId<Mesh>), ProofFailure> {
         use ProofFailure::{Changed, Pending};
         let recipe = draw.writer;
         let alpha = match recipe.alpha {
@@ -630,8 +644,44 @@ impl Page {
         writer.validate(entity, layers, draw.mesh, |mesh| {
             authority::authored_mesh(geometry, recipe.slot, mesh)
         })?;
-        Ok((writer, alpha, recipe.members))
+        let actual = entity
+            .get::<Mesh3d>()
+            .ok_or(Pending("writer mesh pending"))?
+            .id();
+        Ok((writer, alpha, recipe.members, actual))
     }
+}
+
+// Whole-source atlases store the full authored geometry. Current membership
+// certifies neither a different tier nor a different fallback. Check distinct
+// bound sources, never the complete caster roster, separately for each view.
+fn whole_geometry_current(world: &World, early: &Early, view: &ShadowOverlayView) -> bool {
+    let Some(candidates) = world.get_resource::<super::super::Candidates>() else {
+        return true;
+    };
+    if !candidates.policy.independent_resident_lods {
+        return true;
+    }
+    let Some(bound) = &early.writers.bound else {
+        return false;
+    };
+    if bound.len() != early.casters.len() {
+        return false;
+    }
+    let choices = world.resource::<bevy::pbr::StaticMeshShadowLods>();
+    let meshes = world.resource();
+    let allocator = world.resource();
+    bound.sources.keys().all(|&(slot, source)| {
+        let Some(asset) = candidates.resident.iter().find(|a| a.slot == Some(slot)) else {
+            return true;
+        };
+        bevy::pbr::StaticMeshShadowLods::resident_geometry_ready(source, meshes, allocator)
+            && asset
+                .levels
+                .iter()
+                .any(|&(level, id, _)| level == 0 && id == source)
+            && choices.current_candidate(view.view, view.frame, source) == Some(source)
+    })
 }
 
 fn choose(world: &mut World) {
@@ -655,7 +705,10 @@ fn choose(world: &mut World) {
         }
     });
     let selected = selected_start.map(|started| selected::offer(world, started));
-    let result = if selected.is_some() || world.contains_resource::<C2Restore>() {
+    let result = if selected.is_some()
+        || world.contains_resource::<C2Restore>()
+        || world.contains_resource::<bevy::pbr::StaticShadowCasterScales>()
+    {
         c2::offer(world, outcome, selected)
     } else {
         match outcome {

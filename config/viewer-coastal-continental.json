@@ -12,18 +12,7 @@
     "c3_receiver_culling": true
   },
   "static_shadow_lod": {
-    "mesh_ids": [
-      "woody-alder-crown",
-      "silver-birch-crown",
-      "alpine-snag-crown",
-      "coast-spruce-crown",
-      "highland-fir-crown",
-      "valley-oak-crown",
-      "valley-oak-trunk",
-      "woody-alder-trunk",
-      "coast-spruce-trunk",
-      "silver-birch-trunk"
-    ],
+    "category": "forest-tree",
     "max_error_texels": 0.5,
     "prefetch_gpu_bytes": 131072,
     "retain_ready_tiers": true

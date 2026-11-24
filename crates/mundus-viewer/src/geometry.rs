@@ -380,6 +380,39 @@ impl MeshStream {
         }
     }
 
+    /// The shared authored allocations, including standby visual/shadow detail, in coarse-to-fine order.
+    pub(crate) fn resident_shadow_levels(
+        &self,
+        id: &str,
+        levels: &mut Vec<(usize, AssetId<Mesh>, f32)>,
+    ) -> Option<usize> {
+        levels.clear();
+        let slot = *self.slots.get(id)?;
+        let asset = &self.index.meshes[slot];
+        if asset.skin.is_none() && !self.shadow_mesh_bytes_tainted(slot) {
+            let live = self
+                .live
+                .range(
+                    Tier { slot, level: 0 }..=Tier {
+                        slot,
+                        level: usize::MAX,
+                    },
+                )
+                .map(|(_, loaded)| loaded);
+            for loaded in live
+                .chain(self.retained.get(&slot).map(|entry| &entry.loaded))
+                .chain(self.shadow.confirmed(slot))
+            {
+                let level = loaded.allocation.tier.level;
+                if loaded.allocation.authored_bytes_current {
+                    levels.push((level, loaded.mesh.id(), asset.lods[level].error));
+                }
+            }
+            levels.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        }
+        Some(slot)
+    }
+
     pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {
         let slot = *self.slots.get(id)?;
         (self.demand.contains_key(&slot) && self.index.meshes[slot].skin.is_none()).then(|| {
