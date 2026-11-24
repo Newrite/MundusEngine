@@ -3,6 +3,7 @@
 use super::{Candidates, StaticMeshShadowLods};
 use crate::config::NearReceiverShadowRefinement;
 use bevy::{
+    diagnostic::FrameCount,
     math::Affine3A,
     pbr::{ExtractedDirectionalLight, LightEntity, ShadowOverlayView, WarmOpaqueShadowDraw},
     platform::collections::HashSet,
@@ -28,6 +29,7 @@ pub(in crate::render) struct NearReceiverRefinement {
     pub(crate) view: Option<RetainedViewEntity>,
     pub(crate) clip: [u32; 16],
     pub(crate) size: u32,
+    // Authored main-world bias, before Bevy's directional-light extraction.
     pub(crate) bias: [u32; 2],
     pub(crate) texel: f32,
     pub(crate) elevation: f32,
@@ -51,12 +53,21 @@ impl NearReceiverRefinement {
         }
     }
 
-    fn matches(&self, view: &ShadowOverlayView) -> bool {
-        self.frame == view.frame
-            && self.view == Some(view.retained)
-            && self.clip == view.clip_from_world
-            && view.size == [self.size; 2]
-            && self.bias == [view.depth_bias, view.normal_bias]
+    fn mismatch(&self, view: &ShadowOverlayView) -> Option<&'static str> {
+        let [depth, normal] = self.bias;
+        // Bevy's extract_lights scales directional normal bias for the diagonal.
+        let normal = f32::from_bits(normal) * std::f32::consts::SQRT_2;
+        if self.view.is_none() {
+            Some("missing_receiver_footprint")
+        } else if self.frame != view.frame || self.view != Some(view.retained) {
+            Some("receiver_frame_or_view_mismatch")
+        } else if self.clip != view.clip_from_world || view.size != [self.size; 2] {
+            Some("receiver_layout_mismatch")
+        } else if [depth, normal.to_bits()] != [view.depth_bias, view.normal_bias] {
+            Some("receiver_bias_mismatch")
+        } else {
+            None
+        }
     }
 }
 
@@ -64,19 +75,43 @@ pub(super) fn prepare(world: &mut World) {
     // Leave the current broad map installed during proof construction.
     let choices = world.resource::<StaticMeshShadowLods>();
     let refinement = world.resource::<NearReceiverRefinement>();
-    let Some(view) = choices
-        .prepared_view()
-        .and_then(|eye| ShadowOverlayView::current(world, eye))
-        .filter(|view| refinement.matches(view))
-    else {
-        return;
+    let candidates = world.resource::<Candidates>();
+    let stock_view = choices.prepared_view();
+    let capture = candidates
+        .capture_frame
+        .map(|mesh_frame| (mesh_frame, world.resource::<FrameCount>().0));
+    let mut counts = AdmissionCounts {
+        nominated: refinement.casters.len(),
+        ..default()
     };
+    let report = |status: &str, counts: &AdmissionCounts| {
+        if let Some((frame, app_frame)) = capture {
+            info!(
+                frame,
+                nominated = counts.nominated,
+                admitted = counts.admitted,
+                added_index_references = counts.added_index_references,
+                app_frame,
+                view = ?stock_view,
+                status = %status,
+                fitting_groups = counts.fitting_groups,
+                proved_groups = counts.proved_groups,
+                "main C3 near receiver refinement"
+            );
+        }
+    };
+    let Some(view) = stock_view.and_then(|eye| ShadowOverlayView::current(world, eye)) else {
+        return report("missing_stock_view", &counts);
+    };
+    if let Some(reason) = refinement.mismatch(&view) {
+        return report(reason, &counts);
+    }
     let Some(LightEntity::Directional {
         light_entity,
         cascade_index: 3,
     }) = world.get::<LightEntity>(view.view)
     else {
-        return;
+        return report("wrong_cascade", &counts);
     };
     if !world
         .get::<ExtractedDirectionalLight>(*light_entity)
@@ -86,10 +121,8 @@ pub(super) fn prepare(world: &mut World) {
                 && light.soft_shadow_size.is_none()
         })
     {
-        return;
+        return report("unsupported_stock_light", &counts);
     }
-    let candidates = world.resource::<Candidates>();
-    let reported_frame = candidates.capture_frame;
     let mut proposals = Vec::new();
     for group in &refinement.casters {
         let Some(asset) = candidates
@@ -108,6 +141,7 @@ pub(super) fn prepare(world: &mut World) {
         if targets.is_empty() {
             continue;
         }
+        counts.fitting_groups += 1;
         let Some(proof) = WarmOpaqueShadowDraw::capture_entity(
             world,
             &view,
@@ -127,7 +161,7 @@ pub(super) fn prepare(world: &mut World) {
         }
         proposals.push((proof, targets));
     }
-    let nominated = refinement.casters.len();
+    counts.proved_groups = proposals.len();
     let mut group_allowance = refinement.policy.max_groups.get();
     let mut index_allowance = refinement.policy.max_added_index_references.get();
     let start = (group_allowance, index_allowance);
@@ -154,15 +188,18 @@ pub(super) fn prepare(world: &mut World) {
             }
         }
     });
-    if let Some(frame) = reported_frame {
-        info!(
-            frame,
-            nominated,
-            admitted = start.0 - group_allowance,
-            added_index_references = start.1 - index_allowance,
-            "main C3 near receiver refinement"
-        );
-    }
+    counts.admitted = start.0 - group_allowance;
+    counts.added_index_references = start.1 - index_allowance;
+    report("prepared", &counts);
+}
+
+#[derive(Default)]
+struct AdmissionCounts {
+    nominated: usize,
+    fitting_groups: usize,
+    proved_groups: usize,
+    admitted: u32,
+    added_index_references: u64,
 }
 
 fn fitting_refinements(
@@ -186,6 +223,46 @@ fn fitting_refinements(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_footprint_requires_bevys_extracted_directional_bias() {
+        let mut refinement = NearReceiverRefinement::new(NearReceiverShadowRefinement {
+            receiver_depth_m: [950., 1200.],
+            max_groups: std::num::NonZeroU32::MIN,
+            max_added_index_references: std::num::NonZeroU64::MIN,
+        });
+        let retained = RetainedViewEntity::new(
+            Entity::PLACEHOLDER.into(),
+            Some(Entity::PLACEHOLDER.into()),
+            3,
+        );
+        refinement.frame = 7;
+        refinement.view = Some(retained);
+        refinement.size = 2048;
+        refinement.bias = [0.02_f32.to_bits(), 1.8_f32.to_bits()];
+        let mut view = ShadowOverlayView {
+            view: Entity::PLACEHOLDER,
+            retained,
+            frame: 7,
+            stock_texture: bevy::render::render_resource::TextureId::new(),
+            layer: 3,
+            light_index: 0,
+            size: [2048; 2],
+            clip_from_world: [0; 16],
+            depth_bias: 0.02_f32.to_bits(),
+            normal_bias: 1.8_f32.to_bits(),
+        };
+        assert_eq!(refinement.mismatch(&view), Some("receiver_bias_mismatch"));
+        view.normal_bias = (1.8_f32 * std::f32::consts::SQRT_2).to_bits();
+        assert_eq!(refinement.mismatch(&view), None);
+        view.depth_bias = 0.03_f32.to_bits();
+        assert_eq!(refinement.mismatch(&view), Some("receiver_bias_mismatch"));
+        view.frame = 8;
+        assert_eq!(
+            refinement.mismatch(&view),
+            Some("receiver_frame_or_view_mismatch")
+        );
+    }
 
     #[test]
     fn an_unfit_ready_tier_does_not_replace_the_coarse_fallback() {
