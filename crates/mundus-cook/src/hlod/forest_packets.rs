@@ -267,7 +267,27 @@ impl ForestPacketPolicy {
         self.limits.editor_source
     }
 
-    fn publication_grant(&self) -> HlodPublicationGrant {
+    pub fn node_packet_recipe(&self) -> NodePacketRecipe<'_> {
+        NodePacketRecipe {
+            donor: DonorRecipe {
+                name: "forest-node-packet",
+                version: VERSION,
+                profile: &self.target.profile,
+                tier: self.mesh_lod,
+            },
+            bases: &self.bases,
+        }
+    }
+
+    pub fn node_packet_read_grant(&self) -> NodePacketReadGrant {
+        NodePacketReadGrant {
+            product_bytes: self.limits.product_bytes.get(),
+            max_rows: self.limits.max_rows_per_node.get(),
+            working_bytes: self.limits.working_bytes.get(),
+        }
+    }
+
+    pub fn publication_grant(&self) -> HlodPublicationGrant {
         HlodPublicationGrant {
             metadata_bytes: self.limits.metadata_bytes.get(),
             product_bytes: self.limits.product_bytes.get(),
@@ -357,15 +377,7 @@ pub fn reconcile_with_retention(
     let source = NodePacketSource {
         pages,
         resolver: &resolver,
-        recipe: NodePacketRecipe {
-            donor: DonorRecipe {
-                name: "forest-node-packet",
-                version: VERSION,
-                profile: &policy.target.profile,
-                tier: policy.mesh_lod,
-            },
-            bases: &policy.bases,
-        },
+        recipe: policy.node_packet_recipe(),
     };
     let open = || {
         HlodProductService::open_node_packets_if_current(
@@ -376,11 +388,7 @@ pub fn reconcile_with_retention(
         )
     };
     let select = |_: &str| Some(policy.mesh_lod as usize);
-    let read = NodePacketReadGrant {
-        product_bytes: policy.limits.product_bytes.get(),
-        max_rows: policy.limits.max_rows_per_node.get(),
-        working_bytes: policy.limits.working_bytes.get(),
-    };
+    let read = policy.node_packet_read_grant();
     let reopen = |store: &NodePacketStore| -> Result<ReopenedPackets, WorldError> {
         let mut result = ReopenedPackets::default();
         let ordered = parents

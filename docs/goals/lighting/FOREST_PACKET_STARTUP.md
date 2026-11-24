@@ -51,3 +51,17 @@ The test uses a provenance-backed Portal Lab baseline and a rigid placement. It 
 Pass the same explicit `--hlod-cache` to both modes. The canonical first cooked game pack and the canonical `--hlod-editor-base` choose the forest store namespace. When those paths match, both use the same private `forest-node-packets` store and can reuse packets with matching placement and donor receipts. A baseline at a different canonical path gets its own namespace. Compact editor products continue to use the editor cache root. The test seeds game packets, verifies a warm editor reopen, and verifies a warm game reopen after the editor undoes its move.
 
 The editor journal supports pose edits to existing placement IDs, including undo and redo. Packed game mods can add and remove placements through `PlacementOverride`. The editor currently has no add or delete authoring command. Reopen with a current cooked baseline after replacing an authored source file or editing terrain.
+
+## Bounded coarser tier cook
+
+`ForestTierPolicy` reads version 1 `settings/forest-tiers.json` and resolves its authored category and far geometry profile through the same packed world as the canonical LOD2 packets. `ForestTierWork` expands the requested nodes into a local dependency window, then waits for a verified slab for each required 256 m cell. A slab can prove an empty cell. Work proceeds from finer to coarser nodes under the authored job and row grants. The caller supplies the current placement-generation fence and publishes the completed window to the ordinary forest cache. A fresh snapshot verifies its receipts before the service returns the plans. Consumers can share the same plans and canonical pose data.
+
+The Coastal policy requests `[33,19]` at 256 m, `[16,9]` at 512 m and `[8,4]` at 1024 m. This closure contains sixteen canonical slabs, four 512 m tiers and one 1024 m tier. Fill missing canonical slabs in windows permitted by the existing lower-packet grants. The tier policy supplies separate metadata and publication grants for the same target and cache. Use the existing placement owner's exact old/new changed cells with `ForestTierPolicy::affected_tiers` and coalesce shared ancestors before scheduling their windows. [Coastal policy](../../../data/coastal-forest-tiers/settings/forest-tiers.json).
+
+The packed CPU integration case takes the existing Coastal inputs and the current far geometry pack. It checks cold publication, warm reuse, matching row totals and a cancelled request. [Far geometry pack](FOREST_FAR_GEOMETRY.md).
+
+```powershell
+$env:MUNDUS_COASTAL_INPUTS = 'F:/MundusEngine'
+$env:MUNDUS_FOREST_FAR_PACK = 'F:/MundusEngine/artifacts/lighting/recovery/coastal-forest-far-lods-native-v1/final-pack'
+cargo test --locked -p mundus-cook --lib coastal_tiers_cook_once_and_reopen_from_the_canonical_store -- --ignored --nocapture
+```
