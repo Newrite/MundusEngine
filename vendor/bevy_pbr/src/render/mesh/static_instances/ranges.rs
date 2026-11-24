@@ -45,6 +45,20 @@ impl StaticMeshInstanceRange {
             partition: None,
         })
     }
+
+    /// Borrow the same physical owner and partition for a different direct eye.
+    /// Publish the returned representative in that eye's own visibility/phase transaction.
+    pub fn for_eye(&self, eye: Entity) -> Self {
+        Self {
+            owner: self.owner,
+            eye,
+            mesh: self.mesh,
+            material: self.material,
+            poses: self.poses.clone(),
+            rows: self.rows.clone(),
+            partition: self.partition.clone(),
+        }
+    }
     /// Makes this representative eligible for a packet-wide parent/children choice.
     /// Child rows are relative to this representative. Empty child spans are explicit.
     pub fn with_children(mut self, children: [Range<u32>; 4]) -> Option<Self> {
@@ -505,5 +519,25 @@ mod tests {
         assert!(absolute_range(&(7..19), &(6..5)).is_none());
         assert!(absolute_range(&(7..19), &(8..13)).is_none());
         assert!(absolute_range(&(u32::MAX - 8..u32::MAX), &(4..10)).is_none());
+    }
+
+    #[test]
+    fn reflected_range_borrows_one_physical_owner_and_upload_witness() {
+        let mut world = World::new();
+        let owner = world.spawn_empty().id();
+        let main = world.spawn_empty().id();
+        let mirror = world.spawn_empty().id();
+        let storage = StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY; 8])).unwrap();
+        let source = StaticMeshInstanceRange::new(
+            owner, main, &storage, AssetId::default(), AssetId::default(), 0..8,
+        )
+        .and_then(|range| range.with_children([0..4, 4..4, 4..6, 6..8]))
+        .unwrap();
+        let reflected = source.for_eye(mirror);
+        assert_eq!((source.eye, reflected.eye), (main, mirror));
+        assert_eq!(source.owner, reflected.owner);
+        assert_eq!(source.rows, reflected.rows);
+        assert!(Weak::ptr_eq(&source.poses, &reflected.poses));
+        assert!(Arc::ptr_eq(source.partition.as_ref().unwrap(), reflected.partition.as_ref().unwrap()));
     }
 }

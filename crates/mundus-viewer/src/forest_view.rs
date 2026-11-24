@@ -1,5 +1,6 @@
 //! One normal player-eye forest frontier backed by the current packed placement source.
 
+mod reflection;
 mod upper;
 
 use std::{
@@ -202,10 +203,11 @@ struct Demand {
     parent_prefetch: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 struct ParentBinding {
     key: ForestMeshKey,
     indices: u32,
+    error_m: f32,
 }
 
 fn parent_bindings(packet: &NodePacket, geometry: &MeshStream) -> Option<Box<[ParentBinding]>> {
@@ -226,7 +228,11 @@ fn parent_bindings(packet: &NodePacket, geometry: &MeshStream) -> Option<Box<[Pa
         {
             return None;
         }
-        let selected = ParentBinding { key, indices };
+        let selected = ParentBinding {
+            key,
+            indices,
+            error_m: variant.level.source_error_m,
+        };
         let slot = &mut bindings[base.bucket as usize];
         if slot.is_some_and(|binding| binding != selected) {
             return None;
@@ -263,6 +269,7 @@ struct Node {
     parent_demanded: bool,
     model_poses: Option<Box<[Arc<[Affine3A]>]>>,
     demand: Demand,
+    reflection: reflection::View,
 }
 
 impl Node {
@@ -339,6 +346,7 @@ impl Node {
     }
 
     fn retire(&mut self, commands: &mut Commands) {
+        self.reflection.withdraw(commands);
         if let Some(installed) = self.installed.take() {
             installed.withdraw(self.eye, commands);
         }
@@ -486,12 +494,21 @@ pub(crate) fn install(app: &mut App, steady_deferred: bool) {
             warn!("forest primary deferred lease unavailable, using overlap");
         }
     }
+    let use_reflection = app.world().get_resource::<crate::config::ExteriorView>()
+        .and_then(|exterior| exterior.water)
+        .is_some_and(|water| water.planar_forest_hlod.is_some() && water.compact_planar.is_none());
     app.insert_resource(ForestView {
         node: None,
         serial: NonZeroU64::MIN,
         trace_frames: std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() == Ok("1"),
-    })
-    .add_systems(Update, update.after(crate::geometry::update));
+    });
+    let update = update.after(crate::geometry::update);
+    if use_reflection {
+        app.add_systems(Update, update.after(crate::render::water::PreparePlanarCamera));
+        reflection::install(app);
+    } else {
+        app.add_systems(Update, update);
+    }
     app.sub_app_mut(RenderApp)
         .init_resource::<RenderFrame>()
         .add_systems(ExtractSchedule, extract)
@@ -529,6 +546,7 @@ fn update(
     mut stream: ResMut<Stream>,
     index: Res<SceneIndex>,
     mut geometry: ResMut<MeshStream>,
+    mirror: Option<Res<crate::render::water::Mirror>>,
     textures: Res<TextureStream>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     device: Res<RenderDevice>,
@@ -587,6 +605,7 @@ fn update(
                         parent_demanded: false,
                         model_poses: None,
                         demand: Demand::default(),
+                        reflection: default(),
                     });
                     *serial = serial.checked_add(1).unwrap_or(NonZeroU64::MIN);
                 }
@@ -610,7 +629,16 @@ fn update(
                     return false;
                 };
                 state.demand = demand;
-                if demand.prefetch || demand.parent_prefetch {
+                state.reflection.update_request(
+                    mirror.as_deref().and_then(crate::render::water::Mirror::forest_capture),
+                    state.root,
+                    state.eye,
+                    &state.footprint,
+                    &state.bands,
+                    &state.packet,
+                    state.parent_bindings.as_deref(),
+                );
+                if demand.prefetch || demand.parent_prefetch || state.reflection.requested() {
                     state.update_partition(&stream, &input);
                 } else if applied == Coverage::Source {
                     state.retire(&mut commands);
@@ -630,7 +658,7 @@ fn update(
     let applied = Coverage::load(&state.applied);
     let keep_parent = state.parent_bindings.is_some()
         && !matches!(state.source, Partition::Blocked)
-        && (state.demand.parent_prefetch || applied == Coverage::Parent);
+        && (state.demand.parent_prefetch || applied == Coverage::Parent || state.reflection.wants_parent());
     state.request_parent(keep_parent, &mut geometry);
     if !keep_parent
         || state
@@ -647,8 +675,11 @@ fn update(
     {
         retire_set(&mut state.children, &mut commands);
     }
-    if state.partition().is_none() || (!state.demand.prefetch && !state.demand.parent_prefetch) {
+    if state.partition().is_none()
+        || (!state.demand.prefetch && !state.demand.parent_prefetch && !state.reflection.requested())
+    {
         state.sync_membership(&mut commands, *trace_frames);
+        state.reflection.sync(state.installed.as_ref(), &state.packet, state.root, &stream.layers(&pilot.space), &mut commands);
         return;
     }
     let layers = stream.layers(&pilot.space);
@@ -688,6 +719,7 @@ fn update(
         state.parent = Some(Arc::new(aliases));
     }
     state.sync_membership(&mut commands, *trace_frames);
+    state.reflection.sync(state.installed.as_ref(), &state.packet, state.root, &layers, &mut commands);
 }
 
 #[derive(Clone, Copy)]
@@ -788,6 +820,7 @@ struct AliasSet {
     aliases: Box<[Entity]>,
     storage: Box<[Entity]>,
     bindings: Box<[AliasBinding]>,
+    ranges: Box<[StaticMeshInstanceRange]>,
     model_bytes: u64,
     index_references: u64,
     authored_lod: usize,
@@ -888,6 +921,7 @@ fn install_aliases(
     }
     let mut storage_entities = Vec::with_capacity(bindings.len());
     let mut aliases = Vec::with_capacity(bindings.len());
+    let mut ranges = Vec::with_capacity(bindings.len());
     for ((bounds, instances, children, count), binding) in prepared.into_iter().zip(&bindings) {
         let storage = commands.spawn_empty().id();
         storage_entities.push(storage);
@@ -903,6 +937,7 @@ fn install_aliases(
             despawn_aliases(commands, &aliases, &storage_entities);
             return None;
         };
+        ranges.push(selection.for_eye(state.eye));
         commands.entity(storage).insert((
             ChildOf(state.root),
             Transform::IDENTITY,
@@ -933,6 +968,7 @@ fn install_aliases(
         aliases: aliases.into_boxed_slice(),
         storage: storage_entities.into_boxed_slice(),
         bindings: bindings.into_boxed_slice(),
+        ranges: ranges.into_boxed_slice(),
         model_bytes: bytes,
         index_references,
         authored_lod: if far.is_some() {
@@ -1007,6 +1043,31 @@ struct RenderTier {
     images: Vec<(AssetId<Image>, TextureId)>,
 }
 
+impl RenderTier {
+    fn refresh(
+        &mut self,
+        aliases: &AliasSet,
+        packet: &NodePacket,
+        geometry: &MeshStream,
+        textures: &TextureStream,
+        materials: &Assets<StandardMaterial>,
+    ) {
+        self.assets_ready = aliases.bindings.iter().zip(packet.buckets()).all(|(binding, bucket)| {
+            let Some(image) = binding.image(bucket, geometry, textures, materials) else {
+                return false;
+            };
+            self.images.extend(image);
+            true
+        });
+    }
+
+    fn ready(&self, images: &RenderAssets<GpuImage>) -> bool {
+        self.assets_ready && self.images.iter().all(|&(id, gpu)| {
+            images.get(id).is_some_and(|image| image.texture.id() == gpu)
+        })
+    }
+}
+
 struct RenderTargetPacket {
     installed: Arc<Installed>,
     packet: Arc<NodePacket>,
@@ -1075,20 +1136,7 @@ fn extract(
     }
     for (tier, aliases) in frame.tiers.iter_mut().zip(installed.tiers()) {
         let Some(aliases) = aliases else { continue };
-        let views = &mut tier.images;
-        tier.assets_ready =
-            aliases
-                .bindings
-                .iter()
-                .zip(node.packet.buckets())
-                .all(|(binding, bucket)| {
-                    let Some(image) = binding.image(bucket, &geometry, &textures, &materials)
-                    else {
-                        return false;
-                    };
-                    views.extend(image);
-                    true
-                });
+        tier.refresh(aliases, &node.packet, &geometry, &textures, &materials);
     }
     let previous = Coverage::load(&installed.applied);
     let restore = node.demand.coverage == Coverage::Source && previous != Coverage::Source;
