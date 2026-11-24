@@ -45,10 +45,12 @@ pub(super) enum GeometryGate {
     LayoutPending,
     ForeignBasis,
     Empty,
+    Outside,
     Grazing,
     Allocations { ready: usize, expected: usize },
     GpuPending,
     Ready,
+    GrazingReady,
 }
 
 impl Node {
@@ -56,6 +58,7 @@ impl Node {
         &self,
         basis: &CanonicalSlabs,
         frustum: &bevy::camera::primitives::Frustum,
+        allow_grazing: bool,
     ) -> GeometryGate {
         use GeometryGate::*;
         if !self.basis.same_basis(basis) {
@@ -68,8 +71,27 @@ impl Node {
             Vec3::from_array(bounds.min),
             Vec3::from_array(bounds.max),
         );
+        let mut grazing = false;
         if !frustum.contains_aabb_identity(&aabb) {
-            return Grazing;
+            if !frustum.intersects_obb_identity(&aabb) {
+                return Outside;
+            }
+            let mut visible = false;
+            for draw in self.layout.draws.values() {
+                let bounds = bevy::camera::primitives::Aabb::from_min_max(
+                    Vec3::from_array(draw.bounds.min),
+                    Vec3::from_array(draw.bounds.max),
+                );
+                let inside = frustum.contains_aabb_identity(&bounds);
+                grazing |= !inside;
+                visible = visible || inside || frustum.intersects_obb_identity(&bounds);
+            }
+            if !visible {
+                return Outside;
+            }
+            if grazing && !allow_grazing {
+                return Grazing;
+            }
         }
         if self.buffers.len() != self.layout.draws.len() {
             return Allocations {
@@ -80,7 +102,7 @@ impl Node {
         if !self.ready.load(Ordering::Acquire) {
             return GpuPending;
         }
-        Ready
+        if grazing { GrazingReady } else { Ready }
     }
 }
 
@@ -90,11 +112,12 @@ impl Models {
         node: HlodNode,
         basis: &CanonicalSlabs,
         frustum: &bevy::camera::primitives::Frustum,
+        allow_grazing: bool,
     ) -> GeometryGate {
         self.nodes
             .get(&node)
             .map_or(GeometryGate::LayoutPending, |node| {
-                node.gate(basis, frustum)
+                node.gate(basis, frustum, allow_grazing)
             })
     }
     pub(super) fn resolve_one(
@@ -204,11 +227,14 @@ impl Models {
         basis: &CanonicalSlabs,
         layers: &RenderLayers,
         frustum: &bevy::camera::primitives::Frustum,
+        allow_grazing: bool,
         commands: &mut Commands,
     ) -> Option<Box<[Arc<Model>]>> {
         let staged = self.nodes.get_mut(&node)?;
-        // A wider grazing cut remains ordinary pending its exact per-run range plan.
-        if staged.gate(basis, frustum) != GeometryGate::Ready {
+        if !matches!(
+            staged.gate(basis, frustum, allow_grazing),
+            GeometryGate::Ready | GeometryGate::GrazingReady
+        ) {
             return None;
         }
         Some(

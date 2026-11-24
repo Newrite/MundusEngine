@@ -15,7 +15,7 @@ use bevy::{
         primitives::{Aabb, Frustum},
         visibility::{
             CpuVisibilityScopes, CpuVisibilitySelection, ManagedVisibilityCandidate,
-            VisibilitySystems,
+            NoFrustumCulling, VisibilitySystems,
         },
     },
     core_pipeline::prepass::DeferredPrepass,
@@ -66,7 +66,7 @@ use super::{
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope, ForestRuntime,
     PendingCut, PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
-    mirror,
+    grazing, mirror,
     models::{GeometryGate, ModelProbe, Models},
     promotion::{ExtractedPreview, Preview},
 };
@@ -127,6 +127,7 @@ struct EyeOwner {
 struct EyeRoots {
     current: Option<EyeOwner>,
     optics: Option<mirror::Optics>,
+    raster: Option<grazing::CameraStamp>,
     roots: BTreeMap<HlodNode, Root>,
 }
 
@@ -140,6 +141,8 @@ struct CameraView<'w> {
     optics: Option<mirror::Optics>,
     position: Vec3,
     frustum: Frustum,
+    raster: Option<grazing::CameraStamp>,
+    stationary: bool,
     cut: Option<Mut<'w, StaticMeshPrimaryCut>>,
     selections: Option<Mut<'w, CpuVisibilityScopes>>,
 }
@@ -170,6 +173,7 @@ struct Root {
     preview: Option<Arc<Preview>>,
     geometry_gates: BTreeMap<HlodNode, GeometryGate>,
     declared_stock: BTreeSet<Entity>,
+    refused_grazing: Option<grazing::CameraStamp>,
 }
 
 struct Attachment {
@@ -178,6 +182,7 @@ struct Attachment {
     acknowledged: AtomicBool,
     report: Mutex<Option<SubmittedCut>>,
     stock_gate: Option<Mutex<Option<StockGate>>>,
+    grazing: Option<grazing::Proof>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -187,6 +192,9 @@ enum StockGate {
     StockBindingsPending,
     Recipes(Option<StaticMeshSourceRecipes>),
     StockPhasePending,
+    GrazingStockSample,
+    GrazingStockRejected,
+    GrazingViewChanged,
     AliasPhasePending,
     OfferPending,
     Offered,
@@ -242,6 +250,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
 fn update(
     mut input: MainInputs,
     mut mirrors: mirror::Cameras,
+    exterior: Option<Res<crate::config::ExteriorView>>,
     mut owner: ResMut<ForestRuntime>,
     mut driver: ResMut<Driver>,
     mut commands: Commands,
@@ -273,6 +282,8 @@ fn update(
                     optics: None,
                     position: pose.translation(),
                     frustum: *frustum,
+                    raster: grazing::CameraStamp::current(view, pose.to_matrix()),
+                    stationary: false,
                     cut,
                     selections,
                 })
@@ -287,6 +298,14 @@ fn update(
         optics: Some(view.optics),
         position: view.position,
         frustum: view.frustum,
+        raster: view.raster.filter(|_| {
+            exterior
+                .as_ref()
+                .and_then(|exterior| exterior.water)
+                .and_then(|water| water.planar_mesh_lods)
+                .is_none_or(|policy| !policy.enabled)
+        }),
+        stationary: false,
         cut: view.cut,
         selections: view.selections,
     });
@@ -303,6 +322,10 @@ fn update(
             *view = None;
         }
         eye.optics = view.as_ref().and_then(|view| view.optics);
+        if let Some(view) = view {
+            view.stationary = view.raster.is_some() && view.raster == eye.raster;
+        }
+        eye.raster = view.as_ref().and_then(|view| view.raster);
     }
     if driver.scope != scope {
         driver.canonical.clear();
@@ -534,6 +557,7 @@ impl EyeRoots {
                         preview: None,
                         geometry_gates: BTreeMap::new(),
                         declared_stock: BTreeSet::new(),
+                        refused_grazing: None,
                     })
                 }
             };
@@ -559,10 +583,10 @@ impl EyeRoots {
 
 fn model_current(
     model: &ModelAllocation,
-    frustum: &Frustum,
+    frustum: Option<&Frustum>,
     bindings: &ResidentBindings<'_>,
 ) -> bool {
-    model.inside(frustum)
+    frustum.is_none_or(|frustum| model.inside(frustum))
         && model
             .confirmed_image(bindings.geometry, bindings.textures, bindings.materials)
             .is_some()
@@ -580,13 +604,17 @@ fn refresh_eye(
         let Some(installed) = root.installed.as_ref() else {
             continue;
         };
-        if !installed.pending.cut().current(bindings.stream)
-            || !installed
-                .pending
-                .cut()
-                .models()
-                .iter()
-                .all(|model| model_current(model, &view.frustum, bindings))
+        let grazing = installed.grazing.as_ref();
+        let refused = grazing
+            .filter(|proof| proof.rejected())
+            .map(|proof| proof.view);
+        let clip_is_current = grazing.is_none_or(|proof| view.raster == Some(proof.view));
+        if refused.is_some()
+            || !clip_is_current
+            || !installed.pending.cut().current(bindings.stream)
+            || !installed.pending.cut().models().iter().all(|model| {
+                model_current(model, grazing.is_none().then_some(&view.frustum), bindings)
+            })
         {
             detach(
                 root,
@@ -595,6 +623,9 @@ fn refresh_eye(
                 owner,
                 commands,
             );
+            if refused.is_some() {
+                root.refused_grazing = refused;
+            }
             continue;
         }
         if owner.applied(installed.pending.cut().scope()).is_some()
@@ -627,7 +658,7 @@ fn refresh_eye(
                     .target
                     .models()
                     .iter()
-                    .all(|model| model_current(model, &view.frustum, bindings))
+                    .all(|model| model_current(model, Some(&view.frustum), bindings))
             {
                 preview.request(cut, root.key, frame);
             } else if let Some(preview) = root.preview.take() {
@@ -662,6 +693,10 @@ fn select_eye(
         let Some(basis) = &root.canonical else {
             continue;
         };
+        if root.refused_grazing != view.raster {
+            root.refused_grazing = None;
+        }
+        let allow_grazing = view.stationary && root.refused_grazing.is_none();
         let previous = root
             .preview
             .as_ref()
@@ -676,21 +711,21 @@ fn select_eye(
                 PreparedMember::Source => true,
                 PreparedMember::Proxy(models) => models
                     .iter()
-                    .all(|model| model_current(model, &view.frustum, bindings)),
+                    .all(|model| model_current(model, (!allow_grazing).then_some(&view.frustum), bindings)),
             },
             |scope, member| {
                 let token = match member.kind {
                     ForestFrontierKind::Source => PreparedMember::Source,
                     ForestFrontierKind::Proxy => {
                         if trace {
-                            let state = models.gate(member.node, basis, &view.frustum);
+                            let state = models.gate(member.node, basis, &view.frustum, allow_grazing);
                             if root.geometry_gates.insert(member.node, state) != Some(state) {
                                 info!(camera = ?view.camera, root = ?scope.root, node = ?member.node,
                                     ?state, "forest runtime model preparation gate");
                             }
                         }
                         PreparedMember::Proxy(models.ready_for(
-                            member.node, view.camera, basis, layers, &view.frustum, commands,
+                            member.node, view.camera, basis, layers, &view.frustum, allow_grazing, commands,
                         )?)
                     }
                 };
@@ -710,10 +745,12 @@ fn select_eye(
                 .filter(|item| {
                     view.optics.is_none()
                         || item.bounds.is_some_and(|b| {
-                            view.frustum.contains_aabb_identity(&Aabb::from_min_max(
+                            let bounds = Aabb::from_min_max(
                                 Vec3::from_array(b.min),
                                 Vec3::from_array(b.max),
-                            ))
+                            );
+                            view.frustum.contains_aabb_identity(&bounds)
+                                || (allow_grazing && view.frustum.intersects_obb_identity(&bounds))
                         })
                 })
                 .map(|item| (item.intent, item.node)),
@@ -730,7 +767,7 @@ fn select_eye(
                             .target
                             .models()
                             .iter()
-                            .all(|model| model_current(model, &view.frustum, bindings))
+                            .all(|model| model_current(model, Some(&view.frustum), bindings))
                 });
                 if !same_preview {
                     if let Some(preview) = root.preview.take() {
@@ -794,7 +831,24 @@ fn install_one(
         let Some(prepared) = owner.compose(incoming, tiers, basis, stream).map(Arc::new) else {
             continue;
         };
+        let grazing = if prepared
+            .models()
+            .iter()
+            .any(|model| !model.inside(&view.frustum))
+        {
+            let Some(raster) = view.raster.filter(|_| view.stationary) else {
+                continue;
+            };
+            Some(grazing::Proof::new(raster))
+        } else {
+            None
+        };
         if let Some(outgoing) = &root.installed {
+            // Promotion compares separately verified incumbent and stock-delta
+            // work. The stock-only witness is for initial acquisition.
+            if grazing.is_some() || outgoing.grazing.is_some() {
+                continue;
+            }
             let cut = view.cut.as_mut().unwrap();
             if let Some(submitted) = &root.submitted
                 && let Some(preview) = Preview::install(
@@ -833,7 +887,13 @@ fn install_one(
             commands.entity(source).insert(ManagedVisibilityCandidate);
         }
         for alias in prepared.aliases() {
-            commands.entity(alias).insert(Visibility::Visible);
+            let mut representative = commands.entity(alias);
+            representative.insert(Visibility::Visible);
+            if grazing.is_some() {
+                representative.insert(NoFrustumCulling);
+            } else {
+                representative.remove::<NoFrustumCulling>();
+            }
         }
         cut.request(root.key, Some(request));
         owner.nominate(&pending);
@@ -845,6 +905,7 @@ fn install_one(
             acknowledged: AtomicBool::new(false),
             report: Mutex::new(None),
             stock_gate: trace.then(Mutex::default),
+            grazing,
         }));
         return true;
     }
@@ -953,7 +1014,9 @@ fn detach(
         owner.retire(old.pending.cut().scope());
         for alias in old.pending.cut().aliases() {
             if let Ok(mut entity) = commands.get_entity(alias) {
-                entity.insert(Visibility::Hidden);
+                entity
+                    .insert(Visibility::Hidden)
+                    .remove::<NoFrustumCulling>();
             }
         }
     }
@@ -1116,6 +1179,7 @@ fn publish(
     phases: StaticMeshPacketPhases,
     deferred: DeferredReadiness,
     pipelines: Res<PipelineCache>,
+    views: Query<&ExtractedView>,
     mirrors: Query<(&PlanarWaterCapture, &ExtractedView)>,
     receivers: Query<(&PlanarWaterReceiver, &ExtractedView, &PlanarBinding)>,
     mut steady: ResMut<StaticMeshPrimarySteady>,
@@ -1137,6 +1201,13 @@ fn publish(
         let attachment = &target.attachment;
         let packet = &attachment.pending.packet;
         let eye = target.eye;
+        if let Some(grazing) = &attachment.grazing
+            && !views.get(eye).is_ok_and(|view| grazing.view.matches(view))
+        {
+            attachment.exclusive.store(false, Ordering::Release);
+            attachment.report_stock_gate(StockGate::GrazingViewChanged);
+            continue;
+        }
         let view_ready = deferred.geometry_view_ready(eye, target.camera);
         let ready = view_ready
             && (!target.reflected
@@ -1176,7 +1247,28 @@ fn publish(
             attachment.report_stock_gate(StockGate::Recipes(recipes));
             continue;
         }
-        if phases.source_ready(eye, packet, &rows, inputs()).is_none() {
+        if let Some(grazing) = &attachment.grazing {
+            let Some(stock) = phases.prepared_deferred_source_work(eye, packet, &rows, inputs())
+            else {
+                attachment.report_stock_gate(StockGate::StockPhasePending);
+                continue;
+            };
+            match grazing.check(
+                frame.application_frame,
+                stock,
+                attachment.pending.cut().color_cost(),
+            ) {
+                grazing::Decision::NeedStock => {
+                    attachment.report_stock_gate(StockGate::GrazingStockSample);
+                    continue;
+                }
+                grazing::Decision::KeepStock => {
+                    attachment.report_stock_gate(StockGate::GrazingStockRejected);
+                    continue;
+                }
+                grazing::Decision::Admit => {}
+            }
+        } else if phases.source_ready(eye, packet, &rows, inputs()).is_none() {
             attachment.report_stock_gate(StockGate::StockPhasePending);
             continue;
         }
@@ -1205,6 +1297,12 @@ fn observe(
     }
     for target in &frame.targets {
         let attached = &target.attachment;
+        if let Some(proof) = &attached.grazing {
+            proof.observe(
+                frame.application_frame,
+                rows.primary_source_receipt(target.eye, &attached.pending.packet),
+            );
+        }
         if frame.trace_frames {
             let packet = &attached.pending.packet;
             let scope = attached.pending.cut().scope();
@@ -1246,11 +1344,16 @@ fn observe(
                 .as_ref()
                 .filter(|_| target.reflected)
                 .map(|mirror| mirror.optics.link);
+            let grazing_stock = attached
+                .grazing
+                .as_ref()
+                .and_then(grazing::Proof::verified_stock);
             info!(app_frame = frame.application_frame, camera = target.camera.to_bits(),
                 eye = target.eye.to_bits(), reflected = target.reflected,
                 receiver = ?link.map(|link| link.eye.to_bits()), link_generation = ?link.map(|link| link.revision),
                 root = ?applied.scope().root, packet = attached.pending.packet.generation().get(),
                 phase_cost = ?proof.phase_cost, source_inputs = target.source.len(), ?owners,
+                ?grazing_stock,
                 "forest runtime scoped color submitted");
         }
         if !acknowledged {

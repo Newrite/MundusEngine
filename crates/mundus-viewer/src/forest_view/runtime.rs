@@ -2,6 +2,7 @@
 
 mod canonical;
 mod driver;
+mod grazing;
 mod mirror;
 mod models;
 mod projection;
@@ -290,6 +291,10 @@ impl PhaseCost {
 }
 
 impl PreparedCut {
+    pub(super) fn color_cost(&self) -> [PhaseCost; 2] {
+        self.cost
+    }
+
     fn compose(
         frontier: Arc<ForestFrontier<PreparedMember>>,
         tiers: &CurrentForestTiers<'_>,

@@ -15,6 +15,7 @@ use bevy::{
     window::PrimaryWindow,
 };
 
+use super::grazing::CameraStamp;
 use crate::render::{MainEye, water::Mirror};
 
 type CaptureCameras<'w, 's> = Query<
@@ -59,6 +60,7 @@ pub(super) struct View<'w> {
     pub(super) optics: Optics,
     pub(super) position: Vec3,
     pub(super) frustum: Frustum,
+    pub(super) raster: Option<CameraStamp>,
     pub(super) cut: Option<Mut<'w, StaticMeshPrimaryCut>>,
     pub(super) selections: Option<Mut<'w, CpuVisibilityScopes>>,
 }
@@ -111,9 +113,9 @@ impl Cameras<'_, '_> {
                 size: capture.size,
             },
             position: pose.translation(),
-            // Rebuild from the matching oblique projection. A full-AABB test
-            // in the shared model selector then rejects crossing proxy nodes.
+            // Rebuild from the matching oblique projection.
             frustum: capture.projection.compute_frustum(pose),
+            raster: CameraStamp::current(mirror, world_from_view),
             cut,
             selections,
         })

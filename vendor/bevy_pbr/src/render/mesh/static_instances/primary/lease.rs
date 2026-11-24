@@ -161,6 +161,9 @@ struct PhysicalInputs {
     target_size: UVec2,
     camera_recipe: [Option<Tick>; 7],
     clip_from_view: Mat4,
+    // A whole grazing color range uses hardware clip only. Reusing its
+    // measured stock cost requires the same physical camera and viewport.
+    forced_clip_camera: Option<(Mat4, UVec2)>,
     planar: Option<PlanarOptics>,
     scope: AssetScope,
     assets: [usize; 5],
@@ -231,6 +234,7 @@ impl PhysicalInputs {
             scope.image(request.link.mirror_target);
         }
 
+        let mut forced_clip = false;
         let representatives = aliases
             .iter()
             .map(|id| {
@@ -238,6 +242,7 @@ impl PhysicalInputs {
                     return None;
                 }
                 let alias = world.get_entity(id.id()).ok()?;
+                forced_clip |= alias.contains::<NoFrustumCulling>();
                 if !alias.contains::<ManagedVisibilityCandidate>()
                     || !alias.contains::<ListedVisibilityCandidate>()
                 {
@@ -283,6 +288,11 @@ impl PhysicalInputs {
                 tick::<RenderLayers>(&eye),
             ],
             clip_from_view: camera.clip_from_view(),
+            forced_clip_camera: if forced_clip {
+                Some((eye.get::<GlobalTransform>()?.to_matrix(), camera.physical_viewport_rect()?.min))
+            } else {
+                None
+            },
             planar: optics,
             assets: [
                 mesh,
@@ -1544,7 +1554,7 @@ impl StaticMeshPrimarySteady {
             return None;
         }
         let (visible, culled) =
-            phases.ready_for(current, rows, &proposal.delta_ids, bound.iter().copied())?;
+            phases.ready_for(current, rows, &proposal.delta_ids, bound.iter().copied(), None)?;
         let state = self.eyes.get(&address)?;
         let active = state.active.as_ref()?;
         if active

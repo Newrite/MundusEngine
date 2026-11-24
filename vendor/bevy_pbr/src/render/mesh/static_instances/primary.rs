@@ -346,7 +346,7 @@ impl StaticMeshPrimaryPacket {
 
 /// Scoped physical counters for stock indexed source commands in the current frame.
 /// The six positions are opaque/mask prepass, deferred, and forward respectively.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StaticMeshSourceReceipt {
     pub draws: [u32; 6],
     pub instances: [u64; 6],
@@ -703,6 +703,8 @@ pub(in crate::render::mesh) fn extract_primary(
 #[derive(SystemParam)]
 pub struct StaticMeshPacketPhases<'w, 's> {
     visible: Query<'w, 's, &'static RenderVisibleEntities, With<NoIndirectDrawing>>,
+    main_lod_views: Query<'w, 's, (), With<MainViewMeshLodCamera>>,
+    main_lods: Query<'w, 's, &'static MainViewMeshLod>,
     forward_specialized: Res<'w, SpecializedMaterialPipelineCache>,
     forward_opaque: Res<'w, ViewBinnedRenderPhases<Opaque3d>>,
     forward_mask: Res<'w, ViewBinnedRenderPhases<AlphaMask3d>>,
@@ -859,7 +861,27 @@ impl StaticMeshPacketPhases<'_, '_> {
         if !current.overlap || !Arc::ptr_eq(&current.packet.0, &packet.0) {
             return None;
         }
-        self.ready_for(current, rows, &packet.0.sources, sources)
+        self.ready_for(current, rows, &packet.0.sources, sources, None)
+    }
+
+    /// Physical indexed work of the prepared stock deferred footprint. The
+    /// caller must still observe that exact work in a stock submission.
+    pub fn prepared_deferred_source_work(
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        rows: &StaticMeshInstanceBuffers,
+        sources: impl IntoIterator<Item = (
+            MainEntity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>, u32,
+        )>,
+    ) -> Option<StaticMeshSourceReceipt> {
+        let current = rows.primary.eyes.get(&packet.address(eye))?;
+        if !current.overlap || !Arc::ptr_eq(&packet.0, &current.packet.0) {
+            return None;
+        }
+        let mut work = StaticMeshSourceReceipt::default();
+        self.ready_for(current, rows, &packet.0.sources, sources, Some(&mut work))?;
+        Some(work)
     }
 
     fn ready_for(
@@ -875,6 +897,7 @@ impl StaticMeshPacketPhases<'_, '_> {
                 u32,
             ),
         >,
+        mut deferred_work: Option<&mut StaticMeshSourceReceipt>,
     ) -> Option<(usize, usize)> {
         let eye = current.eye;
         let visible = self.visible.get(eye).ok()?.get::<Mesh3d>()?;
@@ -887,13 +910,12 @@ impl StaticMeshPacketPhases<'_, '_> {
             if instances == 0 || !expected.contains(&id) || !seen.insert(id) {
                 return None;
             }
-            if visible
+            let Ok(visible_index) = visible
                 .entities_cpu_culling
                 .binary_search_by_key(&id, |(_, main)| *main)
-                .is_err()
-            {
+            else {
                 continue;
-            }
+            };
             let mesh = mesh?;
             if self.mesh_instances.mesh_asset_id(id)? != mesh
                 || self.material_instances.mesh_material(id)? != material.untyped()
@@ -988,6 +1010,25 @@ impl StaticMeshPacketPhases<'_, '_> {
                     }
                     (false, false) => prepared_direct(self.depth_mask.get(&view)?, batch, bin, id)?,
                 }
+            }
+            if let Some(work) = deferred_work.as_deref_mut() {
+                if !deferred {
+                    return None;
+                }
+                let mut effective_indices = indices;
+                if self.main_lod_views.contains(eye)
+                    && let Ok(lod) = self.main_lods.get(visible.entities_cpu_culling[visible_index].0)
+                    && lod.0.current(id, mesh, rows)
+                    && let Some((geometry, _)) = lod.0.compatible_target(&self.meshes, &self.allocator)
+                    && let RenderMeshBufferInfo::Indexed { count, .. } = geometry.mesh.buffer_info
+                {
+                    effective_indices = count;
+                }
+                let phase = if opaque { 2 } else { 3 };
+                work.draws[phase] = work.draws[phase].checked_add(1)?;
+                work.instances[phase] = work.instances[phase].checked_add(u64::from(instances))?;
+                work.index_references[phase] = work.index_references[phase]
+                    .checked_add(u64::from(instances) * u64::from(effective_indices))?;
             }
             count += 1;
         }
