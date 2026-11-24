@@ -6,7 +6,7 @@
 //! material slot or metadata index rewrites the rows. Changing only the
 //! metadata buffer needs a new bind group.
 mod ranges;
-pub use ranges::StaticMeshInstanceRange;
+pub use ranges::{StaticMeshInstanceRange, StaticMeshRangeFrontier, StaticMeshRangeReceipt};
 pub(super) use ranges::{extract_ranges, prepare_ranges};
 
 use super::*;
@@ -291,6 +291,7 @@ pub struct StaticMeshInstanceBuffers {
     pages: HashMap<PageKey, Page>,
     ranges: MainEntityHashMap<Option<ranges::Candidate>>,
     retired: ranges::RetiredPages,
+    partition_writes: MainEntityHashMap<Arc<ranges::Partition>>,
     bytes: u64,
 }
 
@@ -433,7 +434,7 @@ impl StaticMeshInstanceBuffers {
     ) -> Draw<'_> {
         if let Some(candidate) = self.ranges.get(&item.main_entity()) {
             let Some(candidate) = candidate else { return Draw::Pending };
-            if eye == Some(candidate.eye)
+            if candidate.admitted() && eye == Some(candidate.eye)
                 && matches!(item.extra_index(), PhaseItemExtraIndex::None)
                 && stock_planar_lods::static_color_phase::<P>().is_some()
                 && candidate.source.mesh == mesh
@@ -672,6 +673,7 @@ impl UploadScratch {
             groups,
             pages,
             bytes,
+            partition_writes,
             ..
         } = buffers;
         pending.sort_unstable_by_key(|upload| (upload.page, upload.range.start));
@@ -719,6 +721,10 @@ impl UploadScratch {
         for upload in pending.drain(..) {
             let group = groups.get_mut(&upload.entity).expect("queued static group");
             let member_bytes = upload.range.len() as u64 * stride;
+            if !partition_writes.is_empty() && let Some(owner) = partition_writes.get(&upload.entity) {
+                owner.writes.fetch_add(1, Ordering::Relaxed);
+                owner.written.fetch_add(member_bytes, Ordering::Relaxed);
+            }
             if let Some(measurement) = &mut measurement {
                 let reason = group
                     .prepared

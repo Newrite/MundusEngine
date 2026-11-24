@@ -20,6 +20,7 @@ pub struct StaticMeshInstanceRange {
     material: AssetId<StandardMaterial>,
     poses: Weak<[Affine3A]>,
     rows: Range<u32>,
+    partition: Option<Arc<Partition>>,
 }
 
 impl StaticMeshInstanceRange {
@@ -40,7 +41,28 @@ impl StaticMeshInstanceRange {
             material,
             poses: storage.pose_lifetime(),
             rows,
+            partition: None,
         })
+    }
+    /// Makes this representative eligible for a packet-wide parent/children choice.
+    /// Child rows are relative to this representative. Empty child spans are explicit.
+    pub fn with_children(mut self, children: [Range<u32>; 4]) -> Option<Self> {
+        let mut end = 0;
+        for range in &children {
+            if range.start != end || range.end < range.start {
+                return None;
+            }
+            end = range.end;
+        }
+        if end != self.rows.end - self.rows.start {
+            return None;
+        }
+        self.partition = Some(Arc::new(Partition {
+            children,
+            written: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+        }));
+        Some(self)
     }
 }
 
@@ -53,17 +75,155 @@ fn absolute_range(owner: &Range<u32>, rows: &Range<u32>) -> Option<Range<u32>> {
     (start < end && end <= owner.end).then_some(start..end)
 }
 
+/// One immutable choice for all passes of a direct camera's representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticMeshRangeFrontier {
+    Parent,
+    Children,
+}
+
+pub(super) struct Partition {
+    children: [Range<u32>; 4],
+    pub(super) written: AtomicU64,
+    pub(super) writes: AtomicU64,
+}
+
+struct FramePartition {
+    source: Arc<Partition>,
+    choice: Option<StaticMeshRangeFrontier>,
+    phase_draws: [core::sync::atomic::AtomicU32; 6],
+    phase_mask: [core::sync::atomic::AtomicU32; 6],
+    phase_indices: [AtomicU64; 6],
+}
+
+/// Each phase counts only emitted direct indexed commands. Bits 0-3 identify
+/// the actual child ranges; bit 4 identifies the parent.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticMeshRangeReceipt {
+    pub draws: [u32; 6],
+    pub masks: [u32; 6],
+    pub index_references: [u64; 6],
+    pub model_buffer: BufferId,
+    pub model_writes: u64,
+    pub model_bytes_written: u64,
+}
+
 pub(super) struct Candidate {
     pub(super) owner: MainEntity,
     pub(super) eye: Entity,
     pub(super) source: Source,
     rows: Range<u32>,
     pub(super) ready: Option<Range<u32>>,
+    submitted_color: AtomicBool,
+    partition: Option<FramePartition>,
+}
+
+impl Candidate {
+    pub(super) fn admitted(&self) -> bool {
+        self.partition.as_ref().is_none_or(|p| p.choice.is_some())
+    }
 }
 
 impl StaticMeshInstanceBuffers {
     pub(in crate::render::mesh) fn is_range(&self, entity: MainEntity) -> bool {
         self.ranges.contains_key(&entity)
+    }
+
+    pub(in crate::render::mesh) fn record_range_draw<P: PhaseItem>(&self, entity: MainEntity) {
+        if !self.ranges.is_empty()
+            && let Some(Some(candidate)) = self.ranges.get(&entity)
+            && matches!(stock_planar_lods::static_color_phase::<P>(), Some(2..=5))
+        {
+            candidate.submitted_color.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Authorize a single frontier after checking every expected representative
+    /// of this packet and eye. Extraction starts each frame withdrawn.
+    pub fn publish_range_frontier(
+        &mut self,
+        eye: Entity,
+        members: &[MainEntity],
+        frontier: StaticMeshRangeFrontier,
+    ) -> bool {
+        if members.is_empty()
+            || !members.iter().all(|entity| {
+                self.ranges
+                    .get(entity)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|c| c.eye == eye && c.partition.is_some() && c.ready.is_some())
+            })
+        {
+            return false;
+        }
+        for entity in members {
+            let candidate = self.ranges.get_mut(entity).unwrap().as_mut().unwrap();
+            candidate.partition.as_mut().unwrap().choice = Some(frontier);
+        }
+        true
+    }
+
+    pub(in crate::render::mesh) fn partition_draws(
+        &self,
+        entity: MainEntity,
+    ) -> Option<(StaticMeshRangeFrontier, &[Range<u32>; 4])> {
+        let partition = self.ranges.get(&entity)?.as_ref()?.partition.as_ref()?;
+        Some((partition.choice?, &partition.source.children))
+    }
+
+    pub(in crate::render::mesh) fn record_partition_draw<P: PhaseItem>(
+        &self,
+        entity: MainEntity,
+        bit: u32,
+        instances: u32,
+        indices: u32,
+    ) {
+        let Some(phase) = stock_planar_lods::static_color_phase::<P>() else {
+            return;
+        };
+        let partition = self.ranges[&entity]
+            .as_ref()
+            .unwrap()
+            .partition
+            .as_ref()
+            .unwrap();
+        partition.phase_draws[phase].fetch_add(1, Ordering::Relaxed);
+        partition.phase_mask[phase].fetch_or(1 << bit, Ordering::Relaxed);
+        partition.phase_indices[phase]
+            .fetch_add(u64::from(indices) * u64::from(instances), Ordering::Relaxed);
+        self.record_range_draw::<P>(entity);
+    }
+
+    pub fn partition_receipt(
+        &self,
+        entity: MainEntity,
+        eye: Entity,
+    ) -> Option<StaticMeshRangeReceipt> {
+        let candidate = self.ranges.get(&entity)?.as_ref()?;
+        let partition = candidate.partition.as_ref()?;
+        if candidate.eye != eye || partition.choice.is_none() {
+            return None;
+        }
+        let group = self.groups.get(&candidate.owner)?;
+        Some(StaticMeshRangeReceipt {
+            draws: core::array::from_fn(|i| partition.phase_draws[i].load(Ordering::Relaxed)),
+            masks: core::array::from_fn(|i| partition.phase_mask[i].load(Ordering::Relaxed)),
+            index_references: core::array::from_fn(|i| {
+                partition.phase_indices[i].load(Ordering::Relaxed)
+            }),
+            model_buffer: self.pages.get(&group.page)?.buffer.as_ref()?.id(),
+            model_writes: partition.source.writes.load(Ordering::Relaxed),
+            model_bytes_written: partition.source.written.load(Ordering::Relaxed),
+        })
+    }
+
+    /// A successful indexed forward or deferred draw in the current render frame.
+    pub fn submitted_color_range(&self, entity: MainEntity, eye: Entity) -> Option<Range<u32>> {
+        let candidate = self.ranges.get(&entity)?.as_ref()?;
+        if candidate.eye != eye || !candidate.submitted_color.load(Ordering::Relaxed) {
+            return None;
+        }
+        candidate.ready.clone()
     }
 
     /// Current physical model range for a representative and its render-world eye.
@@ -150,7 +310,15 @@ pub(in crate::render::mesh) fn extract_ranges(
     eyes: Extract<Query<(RenderEntity, &Camera), With<NoIndirectDrawing>>>,
 ) {
     buffers.ranges.clear();
+    buffers.partition_writes.clear();
     for (entity, selection) in &representatives {
+        if let Some(selected) = selection
+            && let Some(partition) = &selected.partition
+        {
+            buffers
+                .partition_writes
+                .insert(selected.owner.into(), partition.clone());
+        }
         let candidate = selection.and_then(|selection| {
             if *owners.get(selection.owner).ok()? != Visibility::Hidden {
                 return None;
@@ -200,6 +368,14 @@ pub(in crate::render::mesh) fn extract_ranges(
                 source,
                 rows: selection.rows.clone(),
                 ready: None,
+                submitted_color: AtomicBool::new(false),
+                partition: selection.partition.clone().map(|source| FramePartition {
+                    source,
+                    choice: None,
+                    phase_draws: Default::default(),
+                    phase_mask: Default::default(),
+                    phase_indices: Default::default(),
+                }),
             })
         });
         buffers.ranges.insert(entity.into(), candidate);
@@ -265,6 +441,26 @@ pub(in crate::render::mesh) fn prepare_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn children_exactly_cover_their_parent_including_empty_quadrants() {
+        let storage = StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY; 12])).unwrap();
+        let borrow = || {
+            StaticMeshInstanceRange::new(
+                Entity::PLACEHOLDER,
+                Entity::PLACEHOLDER,
+                &storage,
+                AssetId::default(),
+                AssetId::default(),
+                4..11,
+            )
+            .unwrap()
+        };
+        assert!(borrow().with_children([0..2, 2..2, 2..5, 5..7]).is_some());
+        assert!(borrow().with_children([0..2, 3..3, 3..5, 5..7]).is_none());
+        assert!(borrow().with_children([0..2, 1..3, 3..5, 5..7]).is_none());
+        assert!(borrow().with_children([0..2, 2..3, 3..5, 5..6]).is_none());
+    }
 
     #[test]
     fn ranges_use_the_group_offset_and_never_enter_adjacent_groups() {

@@ -13,7 +13,7 @@ pub use paired_cards::{PairedShadowCards, PairedShadowView};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
-    StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshUploadStats,
+    StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshUploadStats,
 };
 
 use crate::contact_shadows::ContactShadows;
@@ -5054,10 +5054,36 @@ impl DrawMesh {
         else {
             return RenderCommandResult::Skip;
         };
+        if let Some(parent) = &static_range
+            && let Some((frontier, children)) = static_instances.partition_draws(item.main_entity())
+        {
+            let RenderMeshBufferInfo::Indexed { count, .. } = geometry.mesh.buffer_info else {
+                return RenderCommandResult::Skip;
+            };
+            let mut draw = |bit, span: core::ops::Range<u32>| {
+                let instances = span.end - span.start;
+                if !geometry.draw_ready_indexed(pass, span, |_| {}) {
+                    return false;
+                }
+                static_instances.record_partition_draw::<P>(item.main_entity(), bit, instances, count);
+                true
+            };
+            let ok = match frontier {
+                StaticMeshRangeFrontier::Parent => draw(4, parent.clone()),
+                StaticMeshRangeFrontier::Children => children.iter().enumerate().filter(|(_, r)| !r.is_empty())
+                    .all(|(i, r)| draw(i as u32, parent.start + r.start..parent.start + r.end)),
+            };
+            return if ok {
+                RenderCommandResult::Success
+            } else {
+                RenderCommandResult::Skip
+            };
+        }
         if let Some(instances) = static_range.as_ref()
             && geometry.draw_ready_indexed(pass, instances.clone(), |_| {})
         {
             if let RenderMeshBufferInfo::Indexed { count, .. } = geometry.mesh.buffer_info {
+                static_instances.record_range_draw::<P>(item.main_entity());
                 if tracing::enabled!(target: "mundus_static_ranges", tracing::Level::DEBUG)
                     && static_instances.is_range(item.main_entity())
                 {
