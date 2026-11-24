@@ -17,7 +17,11 @@ use crate::{
 
 pub mod cache;
 pub mod donors;
+mod node;
+pub mod selection;
 pub mod service;
+
+pub use node::{HlodLevel, HlodNode};
 
 /// A 256 m placement cell or its 512 m parent. Both use signed world X/Z coordinates.
 #[derive(
