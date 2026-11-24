@@ -782,10 +782,11 @@ fn forest_node_packet_store_publishes_local_receipts_and_preserves_unchanged_row
     let west_packet = build(&baseline, west, request(1));
     let west_body = publish(&empty, &baseline, &west_packet, request(1)).unwrap();
     assert!(!west_body.reused_body);
-    assert_eq!(west_body.stats.entries.written_entries, 2);
+    assert_eq!(west_body.stats.entries.written_entries, 3);
     assert!(publish(&empty, &baseline, &west_packet, request(1)).is_err());
     let east_packet = build(&baseline, east, request(2));
-    publish(&empty, &baseline, &east_packet, request(2)).unwrap();
+    assert!(publish(&empty, &baseline, &east_packet, request(2)).is_err());
+    publish(&open(), &baseline, &east_packet, request(2)).unwrap();
     let warm = open();
     let west_reopened = reopen(&warm, &baseline, west, request(3)).unwrap();
     assert!(west_reopened.matches_request(request(3)));
@@ -851,7 +852,7 @@ fn forest_node_packet_store_publishes_local_receipts_and_preserves_unchanged_row
     assert!(reopen(&open(), &baseline, west, request(4)).is_some());
     let refreshed = publish(&warm, &edited, &current, request(4)).unwrap();
     assert!(refreshed.reused_body);
-    assert_eq!(refreshed.stats.entries.written_entries, 1);
+    assert_eq!(refreshed.stats.entries.written_entries, 2);
     assert_eq!(refreshed.identity, west_body.identity);
     assert_eq!(refreshed.body, west_body.body);
     assert!(publish(&warm, &edited, &current, request(4)).is_err());
@@ -880,6 +881,241 @@ fn forest_node_packet_store_publishes_local_receipts_and_preserves_unchanged_row
             .unwrap()
             .members()
             .is_empty()
+    );
+}
+
+#[test]
+fn forest_node_packet_batch_preserves_the_pack_until_every_parent_is_admitted() {
+    use super::donors::{DonorRecipe, DonorResolver};
+    use super::node_packet::codec::{self, NodePacketReadGrant, NodePacketSource};
+    use super::node_packet::{NodePacket, NodePacketGrant, NodePacketRecipe};
+    use super::service::{HlodProductService, HlodProductTarget, HlodPublicationGrant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("derived");
+    let world = world();
+    let target = HlodProductTarget {
+        world: world.id.clone(),
+        space: SPACE.into(),
+        profile: "forest-batch".into(),
+        recipe: [2; 32],
+    };
+    let grant = HlodPublicationGrant {
+        metadata_bytes: 16 << 10,
+        product_bytes: 16 << 10,
+        staged_product_bytes: 16 << 10,
+        write_bytes: 64 << 10,
+    };
+    let open =
+        |grant| HlodProductService::open_node_packets(&output, target.clone(), grant).unwrap();
+    let snapshot = |name, rows| {
+        let mut bodies = records(&world, scene(rows));
+        bodies.insert(MODEL.into(), model(0.25));
+        let vfs = Vfs::new(vec![pack(directory.path(), name, &bodies)]);
+        PlacementPages::read(&vfs, world.clone(), SPACE).unwrap()
+    };
+    let bases = forest_bases(&["tree"]);
+    let recipe = NodePacketRecipe {
+        donor: DonorRecipe {
+            name: "forest-batch",
+            version: 1,
+            profile: "test",
+            tier: 0,
+        },
+        bases: &bases,
+    };
+    let lod = |_: &str| Some(0);
+    let nodes = [0, 1, 2].map(|x| HlodNode::new(HlodLevel::Cell256, [x, 0]).unwrap());
+    let [west, east, control] = nodes;
+    let affected = [west, east];
+    let mut rows = vec![
+        forest_placement("moving-tree", "tree", [20.0, 20.0]),
+        forest_placement("west-tree", "tree", [96.0, 20.0]),
+        forest_placement("east-tree", "tree", [330.0, 20.0]),
+        forest_placement("control-tree", "tree", [600.0, 20.0]),
+    ];
+    let base = snapshot("base", rows.clone());
+    let (vfs, world) = base.source();
+    let base_resolver = DonorResolver::new(vfs, world);
+    let baseline = NodePacketSource {
+        pages: &base,
+        resolver: &base_resolver,
+        recipe,
+    };
+    rows[0].pose.translation[0] = 300.0;
+    let changed = snapshot("edited", rows);
+    let (vfs, world) = changed.source();
+    let changed_resolver = DonorResolver::new(vfs, world);
+    let edited = NodePacketSource {
+        pages: &changed,
+        resolver: &changed_resolver,
+        recipe,
+    };
+    let build = |source: NodePacketSource<'_>, parent, fence| {
+        NodePacket::build(
+            source.pages,
+            source.resolver,
+            parent,
+            fence,
+            source.recipe,
+            lod,
+            NodePacketGrant {
+                shard_reads: &mut HlodReadBudget::new(16 << 10),
+                max_rows: 8,
+            },
+        )
+    };
+    let read = NodePacketReadGrant {
+        product_bytes: 16 << 10,
+        max_rows: 8,
+        working_bytes: 32 << 10,
+    };
+    let baseline_store = open(grant);
+    let mut cold = baseline_store
+        .prepare_batch(baseline, request(1), nodes)
+        .unwrap();
+    assert_eq!(
+        cold.advance(1, lod, || true, |node| build(baseline, node, request(1)))
+            .unwrap(),
+        1
+    );
+    assert_eq!(cold.pending(), 2);
+    assert_eq!(
+        cold.advance(4, lod, || true, |node| build(baseline, node, request(1)))
+            .unwrap(),
+        2
+    );
+    let cold = cold
+        .finish()
+        .unwrap()
+        .publish_if_current(request(1), || true)
+        .unwrap();
+    assert_eq!(cold.stats.entries.written_entries, 7);
+    let control_body = cold.entries[2].body;
+    let control_receipt_key = "hlod/world/coast/forest-batch/node-packets/256/2/0/receipt.json";
+    let control_body_key = "hlod/world/coast/forest-batch/node-packets/256/2/0/packet.bin";
+    let derived = Vfs::new(vec![Mount::packed(&output).unwrap()]);
+    let control_receipt = derived
+        .resource_fingerprint(control_receipt_key, 0)
+        .unwrap()
+        .fingerprint;
+
+    let warm_store = open(grant);
+    let mut warm = warm_store
+        .prepare_batch(baseline, request(2), nodes)
+        .unwrap();
+    warm.advance(
+        3,
+        lod,
+        || true,
+        |node| {
+            Ok(warm_store
+                .reopen(baseline, node, request(2), read, lod)?
+                .unwrap())
+        },
+    )
+    .unwrap();
+    let warm = warm
+        .finish()
+        .unwrap()
+        .publish_if_current(request(2), || true)
+        .unwrap();
+    assert_eq!(warm.stats.catalog_bytes, 0);
+    assert_eq!(warm.stats.entries.written_bytes, 0);
+    assert!(warm.entries.iter().all(|entry| entry.reused_body));
+
+    let one_product = affected
+        .into_iter()
+        .map(|parent| {
+            let packet = build(edited, parent, request(3)).unwrap();
+            let mut bytes = Vec::new();
+            codec::write(&packet, &mut bytes, grant.product_bytes).unwrap();
+            bytes.len() as u64
+        })
+        .max()
+        .unwrap();
+    let denied_store = open(HlodPublicationGrant {
+        staged_product_bytes: one_product,
+        ..grant
+    });
+    let mut denied = denied_store
+        .prepare_batch(edited, request(3), affected)
+        .unwrap();
+    assert_eq!(
+        denied
+            .advance(1, lod, || true, |node| build(edited, node, request(3)))
+            .unwrap(),
+        1
+    );
+    assert!(
+        denied
+            .advance(1, lod, || true, |node| build(edited, node, request(3)))
+            .is_err()
+    );
+    assert!(denied.finish().is_err());
+    let intact = open(grant);
+    for node in affected {
+        assert!(
+            intact
+                .reopen(baseline, node, request(3), read, lod)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            intact
+                .reopen(edited, node, request(3), read, lod)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let prepare = || {
+        let mut batch = intact.prepare_batch(edited, request(3), affected).unwrap();
+        assert_eq!(
+            batch
+                .advance(2, lod, || true, |node| build(edited, node, request(3)))
+                .unwrap(),
+            2
+        );
+        batch.finish().unwrap()
+    };
+    assert!(prepare().publish_if_current(request(4), || true).is_err());
+    assert!(prepare().publish_if_current(request(3), || false).is_err());
+    let published = prepare().publish_if_current(request(3), || true).unwrap();
+    assert_eq!(published.stats.entries.written_entries, 5);
+    assert!(
+        published
+            .entries
+            .iter()
+            .map(|entry| entry.parent)
+            .eq(affected)
+    );
+    let latest = open(grant);
+    for (parent, count) in [(west, 1), (east, 2), (control, 1)] {
+        let packet = latest
+            .reopen(edited, parent, request(4), read, lod)
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.members().len(), count);
+        assert_eq!(
+            packet.members().iter().any(|row| row.id == "moving-tree"),
+            parent == east
+        );
+    }
+    let derived = Vfs::new(vec![Mount::packed(&output).unwrap()]);
+    assert_eq!(
+        derived
+            .resource_fingerprint(control_body_key, 0)
+            .unwrap()
+            .fingerprint,
+        control_body
+    );
+    assert_eq!(
+        derived
+            .resource_fingerprint(control_receipt_key, 0)
+            .unwrap()
+            .fingerprint,
+        control_receipt
     );
 }
 

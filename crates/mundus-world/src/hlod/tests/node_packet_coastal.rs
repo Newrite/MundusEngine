@@ -176,7 +176,7 @@ fn cooked_coastal_forest_node_packets() {
             )
             .unwrap();
         assert_eq!(published.body.len, packet_bytes);
-        assert_eq!(published.stats.entries.written_entries, 2);
+        assert_eq!(published.stats.entries.written_entries, 3);
         let reissued = request(sequence + 100);
         let reopened = open()
             .reopen(

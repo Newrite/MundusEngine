@@ -1,18 +1,22 @@
 //! Per-parent derived receipts and atomic packet publication.
 //!
-//! The receipt owns a CAS for this parent under the target's node-packet prefix. A
-//! node update still replaces the pack catalog, so a bulk cook should batch work or
-//! use bounded pack partitions.
+//! A target's publication marker fences every writer. A bounded batch updates
+//! all staged parent receipts and packets in one replacement of the pack catalog.
 
-use std::io::{self, BufWriter, Write};
+mod batch;
+
+pub use batch::{
+    NodePacketBatch, PreparedNodePacketBatch, PublishedNodePacketBatch, PublishedNodePacketEntry,
+};
+
+use std::io;
 use std::path::{Path, PathBuf};
 
-use mundus_vfs::{DeltaPublication, DeltaPublishStats, Mount, ResourceFingerprint, Vfs};
+use mundus_vfs::{DeltaPublishStats, Mount, ResourceFingerprint, Vfs};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Body, HlodProductService, HlodProductTarget, HlodPublicationGrant, ProductWriter, ensure_stage,
-    fingerprint, open_derived, publish_staged_delta, retained_body, stage_file,
+    Body, HlodProductService, HlodProductTarget, HlodPublicationGrant, fingerprint, open_derived,
 };
 use crate::hlod::node_packet::NodePacket;
 use crate::hlod::node_packet::codec::{
@@ -121,7 +125,7 @@ impl NodePacketStore {
     ) -> Result<Option<NodePacket>, WorldError> {
         self.require_source(source)?;
         let (marker, product) = self.keys(parent)?;
-        let Some((_, manifest)) = self.manifest(&marker, parent)? else {
+        let Some((_, manifest)) = self.manifest(&marker, parent, self.grant.metadata_bytes)? else {
             return Ok(None);
         };
         if manifest.target != self.target {
@@ -174,100 +178,19 @@ impl NodePacketStore {
         select_lod: impl FnMut(&str) -> Option<usize>,
         current: impl Fn() -> bool,
     ) -> Result<PublishedNodePacket, WorldError> {
-        self.require_source(source)?;
-        if !current() || !packet.matches_request(request) {
-            return Err(invalid("HLOD node publication request changed"));
-        }
-        if !packet.dependencies_are_current(
-            source.pages,
-            source.resolver,
-            source.recipe,
-            select_lod,
-        )? {
-            return Err(invalid(
-                "HLOD node packet source changed before publication",
-            ));
-        }
-        let parent = packet.parent();
-        let identity = codec::identity(packet);
-        let (marker, product) = self.keys(parent)?;
-        let prior = self.manifest(&marker, parent)?;
-        let previous = prior.as_ref().map(|(_, manifest)| manifest);
-        let mut stage = None;
-        let mut changed = Vec::new();
-        let mut retained = None;
-        if let Some(previous) = previous.filter(|prior| prior.identity == identity)
-            && retained_body(&self.derived, &product, previous.body)?
-        {
-            retained = Some(previous.body);
-        }
-        let body = match retained {
-            Some(body) => body,
-            None => {
-                let path = stage_file(ensure_stage(&mut stage)?, &product)?;
-                let limit = self
-                    .grant
-                    .product_bytes
-                    .min(self.grant.staged_product_bytes);
-                let mut writer = ProductWriter::new(path, limit);
-                let mut buffered = BufWriter::new(&mut writer);
-                codec::write(packet, &mut buffered, limit)?;
-                buffered
-                    .flush()
-                    .map_err(|error| resource_io(&product, error))?;
-                drop(buffered);
-                changed.push(product.as_str());
-                writer
-                    .complete()
-                    .map_err(|error| resource_io(&product, error))?
-            }
-        };
-        let manifest = NodeManifest {
-            version: NodeManifest::CURRENT_VERSION,
-            target: self.target.clone(),
-            parent: parent.xz(),
-            selection: codec::selection_identity(source, parent)?,
-            identity,
-            shards: packet
-                .shards()
-                .iter()
-                .map(|shard| Shard {
-                    id: shard.page.shard,
-                    body: shard.body.into(),
-                })
-                .collect(),
-            body,
-        };
-        if !changed.is_empty() || previous != Some(&manifest) {
-            let file = stage_file(ensure_stage(&mut stage)?, &marker)?;
-            let mut writer = ProductWriter::new(file, self.grant.metadata_bytes);
-            serde_json::to_writer(&mut writer, &manifest).map_err(|source| WorldError::Json {
-                record: NodeManifest::NAME,
-                source,
-            })?;
-            writer
-                .complete()
-                .map_err(|error| resource_io(&marker, error))?;
-            changed.push(marker.as_str());
-        }
-        let stats = publish_staged_delta(
-            stage.as_ref(),
-            &self.output,
-            DeltaPublication {
-                marker: &marker,
-                expected_marker: prior.map(|(body, _)| body.into()),
-                changed: &changed,
-                removed: &[],
-                max_written_bytes: self.grant.write_bytes,
-            },
-            Some(&current),
-        )?;
+        let mut batch = self.prepare_batch(source, request, [packet.parent()])?;
+        batch.stage_next(packet, select_lod, &current)?;
+        let mut published = batch.finish()?.publish_if_current(request, current)?;
+        let entry = published
+            .entries
+            .pop()
+            .expect("one requested parent committed");
         Ok(PublishedNodePacket {
             request,
-            identity,
-            body: body.into(),
-            reused_body: retained.is_some(),
-            stats,
+            identity: entry.identity,
+            body: entry.body,
+            reused_body: entry.reused_body,
+            stats: published.stats,
         })
     }
 
@@ -295,15 +218,12 @@ impl NodePacketStore {
         &self,
         key: &str,
         parent: HlodNode,
+        max_bytes: u64,
     ) -> Result<Option<(Body, NodeManifest)>, WorldError> {
-        let Some(body) = fingerprint(&self.derived, key)? else {
+        let Some((body, manifest)) = read_receipt::<NodeManifest>(&self.derived, key, max_bytes)?
+        else {
             return Ok(None);
         };
-        let bytes = read_body(&self.derived, key, body, self.grant.metadata_bytes)?;
-        if Body::of(&bytes) != body {
-            return Err(invalid("HLOD node packet receipt body digest mismatch"));
-        }
-        let manifest: NodeManifest = decode(&bytes)?;
         if !manifest.target.same_owner(&self.target)
             || manifest.parent != parent.xz()
             || manifest.body.len == 0
@@ -317,6 +237,21 @@ impl NodePacketStore {
         }
         Ok(Some((body, manifest)))
     }
+}
+
+fn read_receipt<R: Record>(
+    derived: &Vfs,
+    key: &str,
+    max_bytes: u64,
+) -> Result<Option<(Body, R)>, WorldError> {
+    let Some(body) = fingerprint(derived, key)? else {
+        return Ok(None);
+    };
+    let bytes = read_body(derived, key, body, max_bytes)?;
+    if Body::of(&bytes) != body {
+        return Err(invalid("HLOD node packet receipt body digest mismatch"));
+    }
+    Ok(Some((body, decode(&bytes)?)))
 }
 
 fn read_body(derived: &Vfs, key: &str, body: Body, max_bytes: u64) -> Result<Vec<u8>, WorldError> {
