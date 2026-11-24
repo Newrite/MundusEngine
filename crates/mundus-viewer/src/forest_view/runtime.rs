@@ -23,18 +23,12 @@ use bevy::{
     },
     prelude::*,
 };
-use mundus_world::{
-    PlacementPages,
-    hlod::{HlodNode, node_packet::NodePacket},
-};
+use mundus_world::{PlacementPages, hlod::HlodNode};
 
 use crate::{
     forest_spatial::ForestTierScope,
     forest_tier_startup::CurrentForestTiers,
-    stream::{
-        Stream,
-        forest_source::{ForestSourceDraw, ForestSourcePartition},
-    },
+    stream::{Stream, forest_source::ForestSourceDraw},
 };
 
 use super::{
@@ -393,10 +387,11 @@ impl PreparedCut {
             && self.roster.current(stream, scope.request)
     }
 
-    pub(crate) fn full_source_sections(
+    fn source_sections(
         &self,
-    ) -> impl Iterator<Item = (&Arc<NodePacket>, &Arc<ForestSourcePartition>)> {
-        self.roster.full_source_sections()
+    ) -> impl Iterator<Item = crate::stream::forest_projection::scoped::ScopedForestSection<'_>>
+    {
+        self.roster.source_sections()
     }
 
     /// Source-only selections return no replacement packet. The stable owner

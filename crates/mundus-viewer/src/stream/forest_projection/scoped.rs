@@ -29,7 +29,7 @@ pub(crate) struct ScopedForestView<'a> {
 }
 
 pub(crate) struct ScopedProjectionInputs<'a> {
-    pub stream: &'a Stream,
+    pub stream: &'a mut Stream,
     pub geometry: &'a MeshStream,
     pub textures: &'a TextureStream,
     pub materials: &'a Assets<StandardMaterial>,
@@ -44,20 +44,32 @@ pub(crate) struct ScopedForestGrant {
     pub standby: ForestStandbyGrant,
 }
 
-pub(crate) type ScopedForestSection<'a> = (&'a Arc<NodePacket>, &'a Arc<ForestSourcePartition>);
+pub(crate) type ScopedForestSection<'a> = (
+    &'a Arc<NodePacket>,
+    &'a Arc<ForestSourcePartition>,
+    ForestSourceCoverage,
+);
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct SectionAddress {
     room: Entity,
     source_eye: Entity,
     slab: HlodNode,
+    coverage: ForestSourceCoverage,
 }
 
 #[derive(Default)]
 pub(crate) struct ScopedForestProjectionCache {
     views: [Option<Arc<ScopedForestProjection>>; 2],
     attempted: BTreeMap<SectionAddress, ScopedStandbyAttempt>,
+    partial: BTreeMap<SectionAddress, PartialProjection>,
     requested: [BTreeSet<SectionAddress>; 2],
+}
+
+struct PartialProjection {
+    proof: Weak<ForestSourcePartition>,
+    partition: Option<Arc<ForestSourcePartition>>,
+    frame: u32,
 }
 
 enum ScopedStandbyAttempt {
@@ -140,13 +152,13 @@ impl ScopedForestProjectionCache {
     }
 
     /// Replace one view from its complete list of current submitted roots. A
-    /// missing, rejected, or conflicting root restores its original pages.
+    /// Missing, rejected, or conflicting coverage keeps its original pages.
     /// Roots later in the iterator use the remaining shared residency grant.
     pub(crate) fn replace_view<'a, Sections>(
         &mut self,
         view: ScopedForestView<'_>,
         cuts: impl IntoIterator<Item = (ScopedForestCut<'a>, Sections)>,
-        inputs: &ScopedProjectionInputs<'_>,
+        inputs: &mut ScopedProjectionInputs<'_>,
         grant: ScopedForestGrant,
     ) where
         Sections: IntoIterator<Item = ScopedForestSection<'a>>,
@@ -180,6 +192,9 @@ impl ScopedForestProjectionCache {
             .filter_map(|(cut, _)| (!seen.insert(cut.scope.root)).then_some(cut.scope.root))
             .collect();
         let mut roots = BTreeMap::new();
+        // A new partial section builds its residual page indices. The
+        // remaining sections keep their stock demand until their turn.
+        let mut prepare_partial = true;
         for (cut, sections) in candidates {
             let root = cut.scope.root;
             if duplicates.contains(&root) {
@@ -193,6 +208,7 @@ impl ScopedForestProjectionCache {
                 inputs,
                 grant.standby,
                 &mut reservation,
+                &mut prepare_partial,
             ) {
                 usage = reservation;
                 roots.insert(root, Arc::new(cut));
@@ -207,9 +223,10 @@ impl ScopedForestProjectionCache {
         view: &ScopedForestView<'_>,
         cut: ScopedForestCut<'_>,
         sections: impl IntoIterator<Item = ScopedForestSection<'a>>,
-        inputs: &ScopedProjectionInputs<'_>,
+        inputs: &mut ScopedProjectionInputs<'_>,
         grant: ForestStandbyGrant,
         reservation: &mut StandbyUsage,
+        prepare_partial: &mut bool,
     ) -> Option<ProjectedRoot> {
         let scope = cut.scope;
         if scope.eye != view.eye
@@ -224,13 +241,14 @@ impl ScopedForestProjectionCache {
             return None;
         }
         let mut retained = BTreeMap::new();
-        for (packet, partition) in sections {
+        let mut seen = BTreeSet::new();
+        for (packet, proof, coverage) in sections {
             let slab = packet.parent();
-            if partition.coverage != ForestSourceCoverage::Parent
+            if proof.coverage != ForestSourceCoverage::Parent
                 || packet.request() != scope.tier.request
                 || slab.level() != HlodLevel::Cell256
                 || slab.parent()?.parent()? != scope.root
-                || retained.contains_key(&slab)
+                || !seen.insert(slab)
             {
                 return None;
             }
@@ -238,11 +256,31 @@ impl ScopedForestProjectionCache {
                 room: view.room,
                 source_eye: view.source_eye,
                 slab,
+                coverage,
             };
             self.requested[view.pass.index()].insert(address);
-            let source = partition.current(inputs.stream, packet, view.room, view.space)?;
-            let attempt = self.section(address, packet, partition, source, inputs, grant)?;
-            reservation.add(attempt.reusable.as_ref()?, grant)?;
+            let partition = match coverage {
+                ForestSourceCoverage::Parent => Some(proof.clone()),
+                ForestSourceCoverage::Children(_) => {
+                    self.partial_projection(address, packet, proof, inputs, prepare_partial)
+                }
+            };
+            let Some(partition) = partition else { continue };
+            let Some(source) = partition.current(inputs.stream, packet, view.room, view.space)
+            else {
+                continue;
+            };
+            let Some(attempt) = self.section(address, packet, &partition, source, inputs, grant)
+            else {
+                continue;
+            };
+            // An unprojected section keeps all of its ordinary demand. The
+            // renderer still owns the complete cut under the same receipt.
+            let mut next = reservation.clone();
+            if next.add(attempt.reusable.as_ref()?, grant).is_none() {
+                continue;
+            }
+            *reservation = next;
             retained.insert(
                 slab,
                 ProjectedSection {
@@ -259,6 +297,45 @@ impl ScopedForestProjectionCache {
             space: view.space.to_owned(),
             sections: retained,
         })
+    }
+
+    fn partial_projection(
+        &mut self,
+        address: SectionAddress,
+        packet: &Arc<NodePacket>,
+        proof: &Arc<ForestSourcePartition>,
+        inputs: &mut ScopedProjectionInputs<'_>,
+        prepare_partial: &mut bool,
+    ) -> Option<Arc<ForestSourcePartition>> {
+        if let Some(previous) = self
+            .partial
+            .get(&address)
+            .filter(|state| state.proof.as_ptr() == Arc::as_ptr(proof))
+        {
+            if let Some(partition) = &previous.partition {
+                return Some(partition.clone());
+            }
+            // Give a transient shared byte grant time to recover without
+            // rebuilding the same rejected structure every frame.
+            if inputs.frame.wrapping_sub(previous.frame) < 60 {
+                return None;
+            }
+        }
+        if !std::mem::take(prepare_partial) {
+            return None;
+        }
+        // Free the old structural reservation before preparing a new proof.
+        self.partial.remove(&address);
+        let partition = proof.project_children(inputs.stream, packet, address.coverage);
+        self.partial.insert(
+            address,
+            PartialProjection {
+                proof: Arc::downgrade(proof),
+                partition: partition.clone(),
+                frame: inputs.frame,
+            },
+        );
+        partition
     }
 
     fn section(
@@ -315,7 +392,7 @@ impl ScopedForestProjectionCache {
             partition: partition.clone(),
             eye: address.source_eye,
             room: address.room,
-            coverage: ForestSourceCoverage::Parent,
+            coverage: address.coverage,
             bindings,
             assets,
             grant,
@@ -386,6 +463,8 @@ impl ScopedForestProjectionCache {
     }
 
     fn prune(&mut self) {
+        self.partial
+            .retain(|key, _| self.requested.iter().any(|scope| scope.contains(key)));
         self.attempted.retain(|key, attempt| match attempt {
             ScopedStandbyAttempt::Ready(attempt) => attempt.strong_count() != 0,
             ScopedStandbyAttempt::Rejected(_) => {

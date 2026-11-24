@@ -55,7 +55,7 @@ struct Selection<'w, 's> {
     eye: MainView<'w, 's>,
     startup: Res<'w, ForestTierStartup>,
     runtime: Res<'w, ForestRuntime>,
-    stream: Res<'w, Stream>,
+    stream: ResMut<'w, Stream>,
     pilot: Res<'w, Pilot>,
     surface: Res<'w, Surface>,
     index: Res<'w, SceneIndex>,
@@ -65,7 +65,7 @@ struct Selection<'w, 's> {
     frame: Res<'w, FrameCount>,
 }
 
-fn select_main(input: Selection, mut cache: ResMut<ForestProjectionCache>) {
+fn select_main(mut input: Selection, mut cache: ResMut<ForestProjectionCache>) {
     let pass = ForestProjectionPass::Main;
     let space = input.pilot.space.as_str();
     let current = (|| {
@@ -95,27 +95,38 @@ fn select_main(input: Selection, mut cache: ResMut<ForestProjectionCache>) {
         cache.scoped.clear_view(pass);
         return;
     };
-    let cuts = input.runtime.active_cuts().filter_map(|active| {
-        let cut = active.cut();
-        let scope = cut.scope();
-        if scope.eye != eye || scope.tier != tier {
-            return None;
-        }
-        // The renderer writes this receipt in Cleanup, after its opaque and
-        // masked commands really emitted. Pending and promoted cuts without
-        // their own completed primary submission retain original demand.
-        let completed_frame = active.completed_frame()?;
-        cut.current(&input.stream).then(|| {
-            (
-                ScopedForestCut {
-                    scope,
-                    packet: active.packet(),
-                    completed_frame,
-                },
-                cut.full_source_sections(),
-            )
+    let grant = ScopedForestGrant {
+        max_roots_per_view: input.startup.request_max_nodes(),
+        standby: ForestStandbyGrant {
+            max_source_draws: input.startup.source_draw_grant(),
+            max_retained_bytes: input.stream.static_mesh_batch_gpu_bytes,
+        },
+    };
+    let cuts: Vec<_> = input
+        .runtime
+        .active_cuts()
+        .filter_map(|active| {
+            let cut = active.cut();
+            let scope = cut.scope();
+            if scope.eye != eye || scope.tier != tier {
+                return None;
+            }
+            // The renderer writes this receipt in Cleanup, after its opaque and
+            // masked commands really emitted.
+            let completed_frame = active.completed_frame()?;
+            cut.current(&input.stream).then(|| {
+                (
+                    ScopedForestCut {
+                        scope,
+                        packet: active.packet(),
+                        completed_frame,
+                    },
+                    cut.source_sections(),
+                )
+            })
         })
-    });
+        .take(grant.max_roots_per_view)
+        .collect();
     cache.scoped.replace_view(
         ScopedForestView {
             pass,
@@ -125,21 +136,15 @@ fn select_main(input: Selection, mut cache: ResMut<ForestProjectionCache>) {
             space,
         },
         cuts,
-        &ScopedProjectionInputs {
-            stream: &input.stream,
+        &mut ScopedProjectionInputs {
+            stream: &mut input.stream,
             geometry: &input.geometry,
             textures: &input.textures,
             materials: &input.materials,
             slots: &input.index.2,
             frame: input.frame.0,
         },
-        ScopedForestGrant {
-            max_roots_per_view: input.startup.request_max_nodes(),
-            standby: ForestStandbyGrant {
-                max_source_draws: input.startup.source_draw_grant(),
-                max_retained_bytes: input.stream.static_mesh_batch_gpu_bytes,
-            },
-        },
+        grant,
     );
 }
 

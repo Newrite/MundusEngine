@@ -320,6 +320,114 @@ fn parent_uses_whole_batches_and_singletons_and_retains_only_uncovered_primary_r
 }
 
 #[test]
+fn partial_projection_reuses_canonical_whole_draws_and_keeps_sibling_placements() {
+    let mut fixture = Fixture::new();
+    fixture
+        .app
+        .world_mut()
+        .resource_mut::<Stream>()
+        .configure_forest_leaf_batches(&fixture.source, fixture.bases.clone());
+    fixture.publish();
+    let packet = fixture.packet(&fixture.bases);
+    let mut build = fixture
+        .begin(packet.clone(), ForestSourceCoverage::Parent, 4)
+        .unwrap()
+        .with_canonical_rows();
+    build.advance(fixture.stream(), REQUEST, 4).unwrap();
+    let whole = build
+        .finish(fixture.stream(), REQUEST)
+        .unwrap()
+        .partition
+        .unwrap();
+    let coverage = ForestSourceCoverage::Children([true, false, false, false]);
+    let available = fixture.stream().static_batch_bytes();
+    let projected = whole
+        .project_children(
+            &mut fixture.app.world_mut().resource_mut::<Stream>(),
+            &packet,
+            coverage,
+        )
+        .unwrap();
+    assert!(fixture.stream().static_batch_bytes() < available);
+    let original = &fixture.stream().resident[&fixture.source.space().id]
+        .pages
+        .as_ref()
+        .unwrap()
+        .resident[&fixture.page]
+        .draws;
+    let residual = projected
+        .residual(fixture.stream(), REQUEST, fixture.page)
+        .unwrap();
+    let ids: BTreeSet<_> = original
+        .mesh_placements
+        .iter()
+        .filter(|row| residual.ordinals.contains(&row.ordinal))
+        .map(|row| row.record.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from(["covered-direct", "covered-east", "uncovered"])
+    );
+    assert_eq!(residual.index.len(), 3);
+    assert_eq!(
+        projected
+            .replaced_draws(fixture.stream(), REQUEST)
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(original.index.len(), 4);
+    assert!(
+        projected
+            .page_at(fixture.page, Entity::PLACEHOLDER)
+            .is_none()
+    );
+    let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+    stream
+        .resident
+        .get_mut(&fixture.source.space().id)
+        .unwrap()
+        .pages
+        .as_mut()
+        .unwrap()
+        .resident
+        .get_mut(&fixture.page)
+        .unwrap()
+        .draws
+        .root = Entity::PLACEHOLDER;
+    assert!(projected.residual(&stream, REQUEST, fixture.page).is_none());
+    drop(projected);
+    assert_eq!(stream.static_batch_bytes(), available);
+}
+
+#[test]
+fn partial_projection_rejects_a_stock_draw_crossing_two_children() {
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let packet = fixture.packet(&fixture.bases);
+    let mut build = fixture
+        .begin(packet.clone(), ForestSourceCoverage::Parent, 4)
+        .unwrap()
+        .with_canonical_rows();
+    build.advance(fixture.stream(), REQUEST, 4).unwrap();
+    let whole = build
+        .finish(fixture.stream(), REQUEST)
+        .unwrap()
+        .partition
+        .unwrap();
+    let coverage = ForestSourceCoverage::Children([true, false, false, false]);
+    assert!(
+        whole
+            .project_children(
+                &mut fixture.app.world_mut().resource_mut::<Stream>(),
+                &packet,
+                coverage,
+            )
+            .is_none()
+    );
+}
+
+#[test]
 fn checked_primary_source_uses_only_residual_rows_and_exact_current_roots() {
     let mut fixture = Fixture::new();
     fixture.publish();

@@ -16,7 +16,7 @@ use super::{PageRoom, PlacementDraws, PlacementIndex, Stream};
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ForestSourceCoverage {
     Parent,
     /// True for each proxy-selected leaf, in HLOD child order.
@@ -123,6 +123,7 @@ pub(crate) enum ForestSourceStep {
     Ready,
 }
 
+#[derive(Clone)]
 struct ForestSourceOwner {
     room: Entity,
     room_revision: u64,
@@ -414,6 +415,7 @@ impl ForestSourcePartitionBuild {
             coverage: self.coverage,
             pages: self.pages.into_boxed_slice(),
             canonical_rows: self.retain_canonical_rows,
+            _projection_reservation: None,
         };
         if !plan.is_current(stream, current) {
             return Err("forest published pages changed during source partition".into());
@@ -615,6 +617,71 @@ fn partition_page(
     }
 }
 
+fn project_page(
+    draws: &PlacementDraws,
+    packet: &NodePacket,
+    whole: &PagePartition,
+    coverage: ForestSourceCoverage,
+) -> Option<Option<PagePartition>> {
+    let canonical = whole.canonical.as_deref()?;
+    if canonical.len() != whole.replaced.len() {
+        return None;
+    }
+    let mut buckets = vec![None; draws.assets.len()];
+    let mut replaced = Vec::new();
+    let mut covered_rows = 0u64;
+    for (&(draw, bucket), proof) in whole.replaced.iter().zip(canonical) {
+        if draw != proof.draw {
+            return None;
+        }
+        let children = &packet.buckets().get(bucket)?.children;
+        let covered: u64 = proof
+            .rows
+            .iter()
+            .flat_map(|run| {
+                children
+                    .iter()
+                    .enumerate()
+                    .filter(move |(index, _)| coverage.includes(*index))
+                    .map(move |(_, child)| {
+                        u64::from(
+                            run.end
+                                .min(child.rows.end)
+                                .saturating_sub(run.start.max(child.rows.start)),
+                        )
+                    })
+            })
+            .sum();
+        if covered == 0 {
+            continue;
+        }
+        if covered != u64::from(draw_instances(draws, draw)) {
+            return None;
+        }
+        *buckets.get_mut(draw)? = Some(bucket);
+        replaced.push(draw);
+        covered_rows = covered_rows.checked_add(covered)?;
+    }
+    if replaced.is_empty() {
+        return Some(None);
+    }
+    let mut selected = vec![false; draws.index.len()];
+    for row in &draws.mesh_placements {
+        if buckets.get(row.draw)?.is_some() {
+            *selected.get_mut(row.ordinal)? = true;
+        }
+    }
+    if selected.iter().filter(|&&is_selected| is_selected).count() as u64 != covered_rows {
+        return None;
+    }
+    let remaining = (0..buckets.len())
+        .filter(|&draw| buckets[draw].is_none())
+        .collect();
+    Some(Some(partition_page(
+        draws, selected, replaced, remaining, &buckets, None,
+    )))
+}
+
 struct ForestSourcePage {
     id: PlacementPageId,
     root: Entity,
@@ -674,9 +741,62 @@ pub(crate) struct ForestSourcePartition {
     pub coverage: ForestSourceCoverage,
     pages: Box<[ForestSourcePage]>,
     canonical_rows: bool,
+    _projection_reservation: Option<Arc<()>>,
 }
 
 impl ForestSourcePartition {
+    /// Derive a residual from an already authenticated whole-slab draw proof.
+    /// Only used for a changed cut. The original published pages and their
+    /// placements remain available to stock recovery and secondary views.
+    pub(super) fn project_children(
+        &self,
+        stream: &mut Stream,
+        packet: &Arc<NodePacket>,
+        coverage: ForestSourceCoverage,
+    ) -> Option<Arc<Self>> {
+        if !self.canonical_rows
+            || self.coverage != ForestSourceCoverage::Parent
+            || !matches!(coverage, ForestSourceCoverage::Children(_))
+            || self.packet.as_ptr() != Arc::as_ptr(packet)
+        {
+            return None;
+        }
+        let published = self.published(stream, packet.request())?;
+        let pages = self
+            .pages
+            .iter()
+            .map(|page| {
+                let draws = &published.resident.get(&page.id)?.draws;
+                let partition = match &page.partition {
+                    Some(proof) => project_page(draws, packet, proof, coverage)?,
+                    None => None,
+                };
+                Some(ForestSourcePage {
+                    id: page.id,
+                    root: page.root,
+                    partition,
+                })
+            })
+            .collect::<Option<Box<[_]>>>()?;
+        if pages.iter().all(|page| page.partition.is_none()) {
+            return None;
+        }
+        let mut projected = Self {
+            owner: self.owner.clone(),
+            packet: self.packet.clone(),
+            generation: Arc::new(()),
+            parent: self.parent,
+            identity: self.identity,
+            coverage,
+            pages,
+            canonical_rows: false,
+            _projection_reservation: None,
+        };
+        let bytes = u64::try_from(projected.retained_bytes()).ok()?;
+        projected._projection_reservation = Some(stream.reserve_forest_model_bytes(bytes)?);
+        Some(Arc::new(projected))
+    }
+
     /// Stable packed slots for precisely one complete canonical geometry bucket.
     /// The caller retains these only while this partition generation is current.
     pub(crate) fn shadow_bucket(
