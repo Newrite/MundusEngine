@@ -23,7 +23,7 @@ use bevy::{
     },
     prelude::*,
     render::{
-        ExtractSchedule, MainWorld, RenderApp,
+        ExtractSchedule, MainWorld, RenderApp, RenderStartup,
         render_asset::{AssetExtractionSystems, ExtractedAssets, RenderAssets},
         render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
         renderer::RenderQueue,
@@ -83,11 +83,26 @@ struct MirrorProducer {
     lease: Lease,
 }
 
+impl MirrorProducer {
+    fn retire(self) -> RetiredTarget {
+        let Self { target, mut lease, .. } = self;
+        lease.retire();
+        RetiredTarget {
+            id: target.id(),
+            unused_extracted: false,
+            lease,
+        }
+    }
+}
+
 struct RetiredTarget {
     id: AssetId<Image>,
     unused_extracted: bool,
     lease: Lease,
 }
+
+#[derive(Resource, Default)]
+struct PlanarTargetEpoch(u64);
 
 #[derive(Resource)]
 pub(crate) struct Mirror {
@@ -193,17 +208,12 @@ impl Mirror {
     }
 
     fn retire_target(&mut self, commands: &mut Commands, reason: &'static str) {
-        if let Some(MirrorProducer { camera, target, mut lease, .. }) = self.producer.take() {
-            trace!(target_id = ?target.id(), reason, "retire planar target");
-            if let Some(camera) = camera {
+        if let Some(producer) = self.producer.take() {
+            trace!(target_id = ?producer.target.id(), reason, "retire planar target");
+            if let Some(camera) = producer.camera {
                 commands.entity(camera).despawn();
             }
-            lease.retire();
-            self.retired_targets.push(RetiredTarget {
-                id: target.id(),
-                unused_extracted: false,
-                lease,
-            });
+            self.retired_targets.push(producer.retire());
         }
     }
 
@@ -281,7 +291,10 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
             return;
         }
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
-            render.add_systems(ExtractSchedule, observe_targets.after(AssetExtractionSystems));
+            render
+                .init_resource::<PlanarTargetEpoch>()
+                .add_systems(RenderStartup, advance_target_epoch)
+                .add_systems(ExtractSchedule, observe_targets.after(AssetExtractionSystems));
         }
         app.add_systems(
             Update,
@@ -651,12 +664,50 @@ fn update_capture(
     }
 }
 
+fn advance_target_epoch(mut epoch: ResMut<PlanarTargetEpoch>) {
+    epoch.0 = epoch.0.wrapping_add(1);
+}
+
+fn withdraw_recovered_targets(world: &mut World, extracted: &mut ExtractedAssets<GpuImage>) {
+    world.resource_scope(|world, mut mirror: Mut<Mirror>| {
+        if let Some(owner) = mirror.owner.take()
+            && let Ok(mut eye) = world.get_entity_mut(owner.eye)
+        {
+            eye.remove::<PlanarWaterReceiver>();
+        }
+        if let Some((_, _, depth)) = mirror.depth.take() {
+            depth.retire();
+        }
+        if let Some(producer) = mirror.producer.take() {
+            if let Some(camera) = producer.camera {
+                world.despawn(camera);
+            }
+            world.resource_mut::<Assets<Image>>().remove(producer.target.id());
+            trace!(target_id = ?producer.target.id(), reason = "device recovery", "retire planar target");
+            mirror.retired_targets.push(producer.retire());
+            mirror.budget_denied = true;
+        }
+        // Bevy may already have extracted the old descriptors. Finish
+        // their usual retirement; setup for the new device requires fresh admission.
+        for target in &mirror.retired_targets {
+            extracted.extracted.retain(|(id, _)| *id != target.id);
+            extracted.added.remove(&target.id);
+            extracted.modified.remove(&target.id);
+        }
+    });
+}
+
 fn observe_targets(
     mut world: ResMut<MainWorld>,
     images: Res<RenderAssets<GpuImage>>,
-    extracted: Res<ExtractedAssets<GpuImage>>,
+    mut extracted: ResMut<ExtractedAssets<GpuImage>>,
     queue: Res<RenderQueue>,
+    epoch: Res<PlanarTargetEpoch>,
+    mut seen_epoch: Local<Option<u64>>,
 ) {
+    if seen_epoch.replace(epoch.0).is_some_and(|previous| previous != epoch.0) {
+        withdraw_recovered_targets(&mut world, &mut extracted);
+    }
     let mut state = world.resource_mut::<Mirror>();
     if let Some(producer) = &mut state.producer
         && images.get(producer.target.id()).is_some()
@@ -694,6 +745,90 @@ fn exclude_water(
 mod tests {
     use super::*;
     use crate::texture::SubjectBounds;
+
+    #[test]
+    fn device_recovery_withdraws_owned_target_and_preserves_retirement_charge() {
+        let mut app = App::new();
+        crate::memory::install(
+            &mut app,
+            crate::memory::Settings {
+                streaming_limit_bytes: std::num::NonZeroU64::new(64),
+                ..default()
+            },
+        );
+        let account = app
+            .world()
+            .resource::<Memory>()
+            .account(Consumer::Reflection, BackingKind::Dedicated);
+        let world = app.world_mut();
+        world.init_resource::<Assets<Image>>();
+        let image = Image::new_uninit(
+            Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            TextureFormat::Rgba16Float,
+            RenderAssetUsages::default(),
+        );
+        let target = world.resource_mut::<Assets<Image>>().add(image.clone());
+        let unrelated = world.resource_mut::<Assets<Image>>().add(image.clone());
+        let id = target.id();
+        let camera = world.spawn_empty().id();
+        let eye = world.spawn_empty().id();
+        let owner = MirrorOwner {
+            room: (eye, 0, 0),
+            eye,
+            target: WaterEyeTarget::Window(eye),
+            crossing: 0,
+            plane: 0,
+        };
+        world
+            .entity_mut(eye)
+            .insert(PlanarWaterReceiver(PlanarWaterLink {
+                eye,
+                mirror: camera,
+                eye_target: owner.target,
+                mirror_target: id,
+                revision: 1,
+                plane_height: 0.0,
+            }));
+        let mut mirror = Mirror::new(account.clone(), false);
+        let mut lease = account.reserve(32).unwrap();
+        lease.confirm_upload(0, 0);
+        mirror.owner = Some(owner);
+        mirror.producer = Some(MirrorProducer {
+            camera: Some(camera),
+            target,
+            size: UVec2::splat(2),
+            lease,
+        });
+        world.insert_resource(mirror);
+
+        let mut extracted = ExtractedAssets::<GpuImage>::default();
+        extracted
+            .extracted
+            .extend([(id, image.clone()), (unrelated.id(), image)]);
+        extracted.added.extend([id, unrelated.id()]);
+        extracted.modified.insert(id);
+        withdraw_recovered_targets(world, &mut extracted);
+
+        assert!(world.get_entity(camera).is_err());
+        assert!(world.get::<PlanarWaterReceiver>(eye).is_none());
+        assert!(world.resource::<Assets<Image>>().get(id).is_none());
+        let mirror = world.resource::<Mirror>();
+        assert!(mirror.producer.is_none() && mirror.owner.is_none());
+        assert!(mirror.budget_denied);
+        assert_eq!(mirror.retired_targets.len(), 1);
+        assert_eq!(mirror.retired_targets[0].id, id);
+        assert!(!mirror.retired_targets[0].unused_extracted);
+        assert!(account.reserve(40).is_none());
+        assert_eq!(extracted.extracted.len(), 1);
+        assert_eq!(extracted.extracted[0].0, unrelated.id());
+        assert!(extracted.added.contains(&unrelated.id()));
+        assert!(!extracted.added.contains(&id) && !extracted.modified.contains(&id));
+    }
 
     #[test]
     fn sloped_receivers_keep_bounds_and_match_no_horizontal_capture() {
