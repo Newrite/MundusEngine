@@ -1043,6 +1043,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some((policy, lower, output)) = forest_tiers {
         forest_tier_startup::install(&mut app, &vfs, policy, lower, output)?;
         forest_discovery::dispatch::install(&mut app);
+        forest_view::runtime::install(&mut app);
     }
     if let Some(policy) = settings.local_spot_shadows {
         render::local_spot_shadows::install(&mut app, policy);
