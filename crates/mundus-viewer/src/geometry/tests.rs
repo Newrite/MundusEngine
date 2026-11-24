@@ -929,8 +929,9 @@ fn rejected_shadow_upload_keeps_its_host_peak_until_renderer_cleanup() {
         .host_peak_bytes()
         .unwrap();
     let headroom = account.host_headroom(0, false);
+    let charge = peak + read.bytes; // Startup uses a combined host/GPU fallback.
     assert!(stream.start(tier, tier.level, shadow::Owner::Shadow, read));
-    assert_eq!(account.host_headroom(0, false), headroom - peak);
+    assert_eq!(account.host_headroom(0, false), headroom - charge);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while matches!(&stream.job.as_ref().unwrap().stage, Stage::Reading(_)) {
@@ -939,10 +940,10 @@ fn rejected_shadow_upload_keeps_its_host_peak_until_renderer_cleanup() {
         std::thread::yield_now();
     }
     stream.reject_shadow_upload();
-    assert_eq!(account.host_headroom(0, false), headroom - peak);
+    assert_eq!(account.host_headroom(0, false), headroom - charge);
     let (allocation, ..) = stream.retired.pop().unwrap();
     let callback_lease = stream.memory_leases.remove(&allocation.generation).unwrap();
-    assert_eq!(account.host_headroom(0, false), headroom - peak);
+    assert_eq!(account.host_headroom(0, false), headroom - charge);
     drop(callback_lease);
     assert_eq!(account.host_headroom(0, false), headroom);
 }

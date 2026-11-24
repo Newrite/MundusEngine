@@ -330,11 +330,12 @@ fn host_staging_limits_the_selected_tail_until_the_upload_fence() {
     textures.schedule();
     let read = textures.read.as_ref().unwrap();
     assert_eq!((read.tier.slot, read.tier.mip), (0, 1));
-    // The 2x2 tail has 20 source bytes and three 256-byte upload rows.
-    assert_eq!(account.host_headroom(0, false), 1000 - 788);
+    // The 2x2 tail has 20 source bytes, 20 resident bytes, and three upload
+    // rows of 256 bytes. Startup's combined fallback counts both domains.
+    assert_eq!(account.host_headroom(0, false), 1000 - 788 - 20);
     await_read(&textures);
     textures.poll_jobs(&mut images).unwrap();
-    assert_eq!(account.host_headroom(0, false), 1000 - 788);
+    assert_eq!(account.host_headroom(0, false), 1000 - 788 - 20);
     let upload = textures.upload.as_mut().unwrap();
     upload.stage.confirmed = Some(TextureId::new());
     let upload_staging = upload
@@ -343,13 +344,13 @@ fn host_staging_limits_the_selected_tail_until_the_upload_fence() {
         .unwrap()
         .confirm_upload(0, 0)
         .unwrap();
-    assert_eq!(account.host_headroom(0, false), 1000 - 768);
+    assert_eq!(account.host_headroom(0, false), 1000 - 768 - 20);
     textures.poll_jobs(&mut images).unwrap();
 
     textures.schedule();
     assert!(textures.read.is_none()); // Even the terminal tail needs 260 bytes.
     drop(upload_staging);
-    assert_eq!(account.host_headroom(0, false), 1000);
+    assert_eq!(account.host_headroom(0, false), 1000 - 20);
     textures.schedule();
     let read = textures.read.as_ref().unwrap();
     assert_eq!((read.tier.slot, read.tier.mip), (1, 1));
