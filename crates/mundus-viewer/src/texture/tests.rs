@@ -151,6 +151,39 @@ fn await_read(stream: &TextureStream) {
 }
 
 #[test]
+fn forest_tail_demand_survives_stock_overlap_and_releases_on_handoff() {
+    let (_dir, mut textures) = scheduler(false, 192, &[1]);
+    let mut images = Assets::default();
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images).unwrap();
+    textures.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    textures.poll_jobs(&mut images).unwrap();
+    let current = textures.confirmed_tail(0);
+    let floors = BTreeMap::from([(0, 2)]); // A 4-pixel-wide texture's current mip 1.
+    let mut projected = PlacementDemand::default();
+    for source_pixels in [None, Some(1), None, Some(1)] {
+        projected.textures.clear();
+        if let Some(pixels) = source_pixels {
+            projected.textures.entry(0).or_default().main = Some(pixels);
+        }
+        textures.update_demand(&projected, Some(&floors));
+        textures.evict_unrequested(None, None);
+        textures.schedule();
+        assert_eq!(textures.demands[&0].requested(), Some(1));
+        assert_eq!(textures.confirmed_tail(0), current);
+        assert!(textures.settled());
+    }
+    projected.textures.entry(0).or_default().portal = Some(4);
+    textures.update_demand(&projected, Some(&floors));
+    assert_eq!(textures.demands[&0].requested(), Some(0));
+
+    projected.textures.entry(0).or_default().portal = None;
+    textures.update_demand(&projected, None);
+    assert_eq!(textures.demands[&0].requested(), Some(2));
+}
+
+#[test]
 fn dormant_alpha_edit_survives_confirmation_and_a_new_tail_restores_proof() {
     let (_dir, mut textures) = scheduler(false, 192, &[1]);
     let mut images = Assets::default();

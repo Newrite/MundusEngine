@@ -285,18 +285,13 @@ impl PlacementDemand {
             self.portal_volume = portal.and_then(|(_, view)| view.culling_volume());
         }
         if let Some(forest) = forest {
+            self.visits.main_sparse_projection_rebuilds += 1;
             for slot in forest.coarse_meshes() {
                 self.meshes
                     .entry(slot)
                     .or_default()
                     .add(DemandView::Main, 0);
             }
-            forest.project_textures(main, &mut self.visits, |slot, pixels| {
-                self.textures
-                    .entry(slot)
-                    .or_default()
-                    .add(DemandView::Main, pixels);
-            });
         }
         for (space, room) in &stream.resident {
             let is_main = space == main_space;
@@ -384,7 +379,8 @@ impl PlacementDemand {
         );
         self.visits.main_original_demand_subjects += earlier.main_original_demand_subjects;
         self.visits.main_residual_demand_subjects += earlier.main_residual_demand_subjects;
-        self.visits.main_proxy_texture_bounds += earlier.main_proxy_texture_bounds;
+        self.visits.main_retained_texture_slots = earlier.main_retained_texture_slots;
+        self.visits.main_sparse_projection_rebuilds += earlier.main_sparse_projection_rebuilds;
         self.visits.reflected_demand_subjects += earlier.reflected_demand_subjects;
         self.visits.portal_demand_subjects += earlier.portal_demand_subjects;
     }
@@ -440,6 +436,10 @@ pub(crate) fn update_placement_demand(
             .and_then(crate::render::water::Mirror::demand),
         forest.as_ref().and_then(|cache| cache.current.as_ref()),
     );
+    demand.visits.main_retained_texture_slots = forest
+        .as_deref()
+        .and_then(ForestProjectionCache::retained_texture_pixels)
+        .map_or(0, |floors| floors.len());
 }
 
 #[cfg(test)]

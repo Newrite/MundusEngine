@@ -11,7 +11,7 @@ use mundus_world::{BaseAlpha, PlacementPageId, TextureLayout};
 
 use crate::ModelSlots;
 use crate::geometry::MeshStream;
-use crate::texture::{SubjectBounds, TextureStream, TextureView};
+use crate::texture::TextureStream;
 
 use super::Stream;
 use super::forest_source::{
@@ -58,7 +58,6 @@ struct ForestSourceStandby {
     meshes: BTreeMap<(usize, usize), MeshStandby>,
     textures: BTreeMap<usize, TextureStandby>,
     materials: BTreeMap<AssetId<StandardMaterial>, MaterialStandby>,
-    proxy_textures: Vec<(usize, SubjectBounds)>,
     retained_bytes: u64,
 }
 
@@ -81,6 +80,16 @@ enum ForestProjectionCompletion {
 pub(crate) struct ForestProjectionCache {
     attempted: Option<StandbyAttempt>,
     pub(crate) current: Option<ForestResidualProjection>,
+    texture_scope: Option<ForestTextureScope>,
+}
+
+struct ForestTextureScope {
+    partition: Arc<ForestSourcePartition>,
+    eye: Entity,
+    room: Entity,
+    // Only already certified authored tails. This demand floor owns no image,
+    // and persists across temporary stock overlap within the same wanted cut.
+    pixels: BTreeMap<usize, u32>,
 }
 
 type TextureStamp = (AssetId<Image>, TextureId, u32);
@@ -103,6 +112,35 @@ struct StandbyAttempt {
 }
 
 impl ForestProjectionCache {
+    pub(crate) fn retain_texture_scope(
+        &mut self,
+        cut: &ForestMainCut<'_>,
+        partition: &Arc<ForestSourcePartition>,
+        stream: &Stream,
+    ) -> Option<()> {
+        if !partition.coverage.same_members(cut.coverage) {
+            return None;
+        }
+        partition.current(stream, cut.packet, cut.room, cut.space)?;
+        if !self.texture_scope.as_ref().is_some_and(|scope| {
+            Arc::ptr_eq(&scope.partition, partition)
+                && scope.eye == cut.eye
+                && scope.room == cut.room
+        }) {
+            self.texture_scope = Some(ForestTextureScope {
+                partition: partition.clone(),
+                eye: cut.eye,
+                room: cut.room,
+                pixels: BTreeMap::new(),
+            });
+        }
+        Some(())
+    }
+
+    pub(crate) fn retained_texture_pixels(&self) -> Option<&BTreeMap<usize, u32>> {
+        Some(&self.texture_scope.as_ref()?.pixels)
+    }
+
     /// Called by the active primary owner only after checking the current authored
     /// cut and its exact previously completed renderer packet.
     pub(crate) fn select(
@@ -189,6 +227,15 @@ impl ForestProjectionCache {
             attempt.reusable = None;
             return None;
         }
+        if let Some(scope) = &mut self.texture_scope {
+            for (&slot, tail) in &standby.textures {
+                scope
+                    .pixels
+                    .entry(slot)
+                    .and_modify(|pixels| *pixels = (*pixels).max(tail.pixels))
+                    .or_insert(tail.pixels);
+            }
+        }
         self.current = Some(ForestResidualProjection {
             partition: partition.clone(),
             standby: standby.clone(),
@@ -204,6 +251,7 @@ impl ForestProjectionCache {
     pub(crate) fn withdraw(&mut self) {
         self.current = None;
         self.attempted = None;
+        self.texture_scope = None;
     }
 
     pub(crate) fn revoke_current(&mut self) {
@@ -214,13 +262,14 @@ impl ForestProjectionCache {
     }
 }
 
-/// Visits of the actual selected iterators, including each proxy texture bound.
+/// Visits of the actual selected iterators and retained authored texture slots.
 /// The caller owns reporting and keeps secondary consumers in their own fields.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ForestProjectionVisits {
     pub main_original_demand_subjects: usize,
     pub main_residual_demand_subjects: usize,
-    pub main_proxy_texture_bounds: usize,
+    pub main_retained_texture_slots: usize,
+    pub main_sparse_projection_rebuilds: usize,
     pub main_original_binding_draws: usize,
     pub main_residual_binding_draws: usize,
     pub main_original_color_draws: usize,
@@ -249,7 +298,6 @@ impl ForestSourceStandby {
             meshes: BTreeMap::new(),
             textures: BTreeMap::new(),
             materials: BTreeMap::new(),
-            proxy_textures: Vec::new(),
             retained_bytes: 0,
         };
         for (index, draw) in source.replaced_draws(stream)?.enumerate() {
@@ -341,32 +389,6 @@ impl ForestSourceStandby {
                 _ => {}
             }
         }
-        for bucket in cut.packet.buckets() {
-            let Some((texture, _)) = &bucket.texture else {
-                continue;
-            };
-            let slot = *slots.textures.get(&texture.id)?;
-            let mut add = |bounds| {
-                out.proxy_textures.push((
-                    slot,
-                    SubjectBounds::authored_mesh(Transform::IDENTITY, bounds),
-                ));
-            };
-            match cut.coverage {
-                ForestSourceCoverage::Parent => {
-                    if let Some(bounds) = bucket.parent.bounds {
-                        add(bounds);
-                    }
-                }
-                ForestSourceCoverage::Children(selected) => {
-                    for (child, selected) in bucket.children.iter().zip(selected) {
-                        if selected && let Some(bounds) = child.bounds {
-                            add(bounds);
-                        }
-                    }
-                }
-            }
-        }
         Some(out)
     }
 
@@ -416,7 +438,6 @@ impl ForestResidualProjection {
                 meshes: BTreeMap::new(),
                 textures: BTreeMap::new(),
                 materials: BTreeMap::new(),
-                proxy_textures: Vec::new(),
                 retained_bytes: 0,
             }),
             placement_revision: stream.placement_revision,
@@ -465,24 +486,5 @@ impl ForestResidualProjection {
     /// Merge these slots into the existing main coarse-presence floor.
     pub(crate) fn coarse_meshes(&self) -> impl Iterator<Item = usize> + '_ {
         self.standby.meshes.keys().map(|&(slot, _)| slot)
-    }
-
-    /// The normal texture stream merges these floors with residual and secondary
-    /// pixels. The standby floor keeps the existing authored tail required by stock.
-    pub(crate) fn project_textures(
-        &self,
-        view: &TextureView,
-        visits: &mut ForestProjectionVisits,
-        mut demand: impl FnMut(usize, u32),
-    ) {
-        for (&slot, texture) in &self.standby.textures {
-            demand(slot, texture.pixels);
-        }
-        for (slot, bounds) in &self.standby.proxy_textures {
-            visits.main_proxy_texture_bounds += 1;
-            if let Some(pixels) = view.pixels(bounds) {
-                demand(*slot, pixels);
-            }
-        }
     }
 }

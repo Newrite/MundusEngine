@@ -57,11 +57,6 @@ fn select(
             return None;
         }
         let previous = Coverage::load(&installed.applied);
-        let (completed_frame, completed) = installed.packet.completed_frontier()?;
-        let age = frame.0.wrapping_sub(completed_frame);
-        if age == 0 || age >= (1_u32 << 31) {
-            return None;
-        }
         startup
             .with_current_main_packet(&stream, |input| {
                 if input.space != pilot.space || !Arc::ptr_eq(input.packet, &node.packet) {
@@ -76,21 +71,6 @@ fn select(
                         previous,
                     )?
                     .coverage;
-                if wanted != previous || wanted.frontier()? != completed {
-                    return None;
-                }
-                let aliases = installed.tiers()[installed.slot(wanted)?]?;
-                if aliases.bindings.len() != node.packet.buckets().len()
-                    || !aliases.bindings.iter().zip(node.packet.buckets()).all(
-                        |(binding, bucket)| {
-                            binding
-                                .image(bucket, &geometry, &textures, &materials)
-                                .is_some()
-                        },
-                    )
-                {
-                    return None;
-                }
                 let coverage = match wanted {
                     Coverage::Parent => ForestSourceCoverage::Parent,
                     Coverage::Children => ForestSourceCoverage::Children([true; 4]),
@@ -103,8 +83,41 @@ fn select(
                     packet: input.packet,
                     coverage,
                     renderer_packet: &installed.packet,
-                    renderer_frontier: completed,
+                    renderer_frontier: wanted.frontier()?,
                 };
+                // Texture floors belong to the wanted authored cut. Material or
+                // visibility recovery can temporarily restore stock projection
+                // without turning this same cut's shared tail demand off.
+                cache.retain_texture_scope(&cut, proof, &stream)?;
+                let Some((completed_frame, completed)) = installed.packet.completed_frontier()
+                else {
+                    return Some(());
+                };
+                let age = frame.0.wrapping_sub(completed_frame);
+                if age == 0
+                    || age >= (1_u32 << 31)
+                    || wanted != previous
+                    || cut.renderer_frontier != completed
+                {
+                    return Some(());
+                }
+                let Some(aliases) = installed
+                    .slot(wanted)
+                    .and_then(|slot| installed.tiers()[slot])
+                else {
+                    return Some(());
+                };
+                if aliases.bindings.len() != node.packet.buckets().len()
+                    || !aliases.bindings.iter().zip(node.packet.buckets()).all(
+                        |(binding, bucket)| {
+                            binding
+                                .image(bucket, &geometry, &textures, &materials)
+                                .is_some()
+                        },
+                    )
+                {
+                    return Some(());
+                }
                 let _ = cache.select(
                     &cut,
                     proof,
