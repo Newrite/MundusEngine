@@ -21,6 +21,18 @@
     "source_payload_bytes": 1048576,
     "working_bytes": 2097152,
     "max_rows_per_node": 4096,
-    "jobs_per_window": 1
+    "jobs_per_window": 1,
+    "editor_source": {
+      "world_bytes": 1048576,
+      "provenance_bytes": 1048576,
+      "raw_input_bytes": 134217728,
+      "asset_resources": 64,
+      "placement_source_bytes": 134217728,
+      "placement_metadata_bytes": 67108864,
+      "placement_staged_bytes": 201326592,
+      "placement_write_bytes": 201326592,
+      "placements": 1000000,
+      "move_records": 4096
+    }
   }
 }

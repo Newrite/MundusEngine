@@ -14,6 +14,8 @@ use serde_json::Value;
 use super::*;
 use crate::editor::{self, Editor};
 
+mod forest_upper;
+
 #[derive(Resource, Default)]
 struct Updates(usize);
 
