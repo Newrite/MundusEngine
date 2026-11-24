@@ -5,6 +5,7 @@ use super::{MainEye, ReflectedView, WaterBounds, visible_reflection};
 use crate::{
     Pilot,
     config::{CompactPlanarPolicy, ExteriorView},
+    memory::{self, BackingKind, Consumer, Memory},
     stream::Stream,
     terrain::{TerrainAppearance, TerrainStream},
 };
@@ -136,6 +137,10 @@ struct Policy(CompactPlanarPolicy);
 pub(super) fn install(app: &mut App, policy: CompactPlanarPolicy) {
     bevy::pbr::install_compact_planar(app);
     let cached = app.world_mut().remove_resource::<cache::CachedDonor>();
+    let account = app
+        .world()
+        .resource::<Memory>()
+        .account(Consumer::Reflection, BackingKind::Dedicated);
     app.insert_resource(Policy(policy))
         .add_plugins(ExtractComponentPlugin::<Request>::default())
         .add_systems(
@@ -150,7 +155,11 @@ pub(super) fn install(app: &mut App, policy: CompactPlanarPolicy) {
             render.init_resource::<CompactPlanarHeldReuse>();
         }
         if let Some(cached) = cached.filter(|donor| donor.policy == policy.donor_cache) {
-            uploader::install(render, Arc::new(cached));
+            uploader::install(
+                render,
+                Arc::new(cached),
+                memory::dedicated_render_budget(account),
+            );
         }
     }
 }

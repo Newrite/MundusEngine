@@ -14,7 +14,8 @@ use bevy::{
     },
     prelude::*,
     render::{
-        Render, RenderSystems,
+        Render, RenderStartup, RenderSystems,
+        dedicated_memory::{DedicatedGpuBudget, DedicatedGpuReservation},
         render_resource::*,
         renderer::{RenderDevice, RenderQueue},
         texture::GpuImage,
@@ -51,39 +52,39 @@ impl DonorSource {
     }
 }
 
-pub(super) fn install(render: &mut SubApp, cache: Arc<CachedDonor>) {
-    render.insert_resource(Runtime::new(cache)).add_systems(
-        Render,
-        (
-            prepare
-                .in_set(PublishCompactPlanarDonor)
-                .before(publish_ready),
-            after_submit
-                .after(RenderSystems::Render)
-                .before(RenderSystems::Cleanup),
-        ),
-    );
+pub(super) fn install(render: &mut SubApp, cache: Arc<CachedDonor>, memory: DedicatedGpuBudget) {
+    render
+        .insert_resource(Runtime::new(cache, memory))
+        .add_systems(RenderStartup, reset_device)
+        .add_systems(
+            Render,
+            (
+                prepare
+                    .in_set(PublishCompactPlanarDonor)
+                    .before(publish_ready),
+                after_submit
+                    .after(RenderSystems::Render)
+                    .before(RenderSystems::Cleanup),
+            ),
+        );
 }
 
 #[derive(Resource)]
 struct Runtime {
     cache: Arc<CachedDonor>,
+    memory: DedicatedGpuBudget,
     source: Option<DonorSource>,
     cook: Option<Task<Result<cook::Cooked, String>>>,
+    cooked: Option<cook::Cooked>,
     statics: Option<StaticDonor>,
     shade_task: Option<(DonorSun, Task<Result<Vec<u8>, String>>)>,
+    shaded: Option<(DonorSun, Vec<u8>)>,
     shade: Option<ShadeDonor>,
     failed_source: bool,
     failed_sun: Option<DonorSun>,
     uploads: VecDeque<Upload>,
     fence: Option<Fence>,
-    retire: Option<Retire>,
     receipts: UploadReceipts,
-}
-
-enum Retire {
-    Source,
-    Shade,
 }
 
 struct Fence {
@@ -109,28 +110,32 @@ struct StaticDonor {
     instances: Arc<Box<[cook::Instance]>>,
     gpu_bytes: u64,
     cpu_retained_bytes: u64,
+    allocation: DedicatedGpuReservation,
 }
 
 struct ShadeDonor {
     sun: DonorSun,
     geometry: Arc<CompactPlanarGeometry>,
     reported: bool,
+    allocation: DedicatedGpuReservation,
 }
 
 impl Runtime {
-    fn new(cache: Arc<CachedDonor>) -> Self {
+    fn new(cache: Arc<CachedDonor>, memory: DedicatedGpuBudget) -> Self {
         Self {
             cache,
+            memory,
             source: None,
             cook: None,
+            cooked: None,
             statics: None,
             shade_task: None,
+            shaded: None,
             shade: None,
             failed_source: false,
             failed_sun: None,
             uploads: VecDeque::new(),
             fence: None,
-            retire: None,
             receipts: UploadReceipts::default(),
         }
     }
@@ -142,7 +147,7 @@ impl Runtime {
         });
     }
 
-    fn reclaim(&mut self) -> bool {
+    fn uploads_complete(&mut self) -> bool {
         if self
             .fence
             .as_ref()
@@ -151,13 +156,44 @@ impl Runtime {
             return false;
         }
         self.fence = None;
-        if let Some(retire) = self.retire.take() {
-            self.shade = None;
-            if matches!(retire, Retire::Source) {
-                self.statics = None;
-                self.source = None;
-                self.receipts = UploadReceipts::default();
-            }
+        true
+    }
+
+    fn clear_shade(&mut self) {
+        self.shade = None;
+        self.shaded = None;
+    }
+
+    fn clear_source(&mut self) {
+        self.uploads.clear();
+        self.clear_shade();
+        self.statics = None;
+        self.source = None;
+        self.cooked = None;
+        self.receipts = UploadReceipts::default();
+    }
+
+    fn reclaim_pressure(&mut self) -> bool {
+        if self.memory.pressure() == 0 {
+            return false;
+        }
+        if let Some(shade) = self.shade.take() {
+            self.uploads.clear();
+            trace!(
+                bytes = shade.allocation.bytes(),
+                "retire compact donor shade under pressure"
+            );
+            drop(shade);
+        }
+        if self.memory.pressure() != 0
+            && let Some(statics) = self.statics.take()
+        {
+            trace!(
+                bytes = statics.allocation.bytes(),
+                "retire compact donor static storage under pressure"
+            );
+            drop(statics);
+            self.clear_source();
         }
         true
     }
@@ -176,12 +212,7 @@ impl Runtime {
             return;
         }
         self.shade_task = None;
-        self.uploads.clear();
-        if self.statics.is_some() {
-            self.retire = Some(Retire::Source);
-            self.fence_current_submit();
-            return;
-        }
+        self.clear_source();
         self.source = Some(source.clone());
         self.failed_source = false;
         self.failed_sun = None;
@@ -203,6 +234,13 @@ impl Runtime {
             source.placement_revision,
             source.terrain_revision,
         ) {
+            // A changed source in the same room invalidates this backing.
+            // Other rooms can still return to the same immutable cache.
+            if self.source.as_ref().is_some_and(|previous| {
+                previous.room == source.room || previous.pages == source.pages
+            }) {
+                self.clear_source();
+            }
             return None;
         }
         if self.source.as_ref() != Some(&source) {
@@ -215,20 +253,28 @@ impl Runtime {
         if let Some(task) = self.cook.as_mut() {
             let cooked = block_on(poll_once(task))?;
             self.cook = None;
-            match cooked.and_then(|cooked| self.allocate_static(device, sampler, cooked)) {
-                Ok(()) => {}
+            match cooked {
+                Ok(cooked) => self.cooked = Some(cooked),
                 Err(reason) => {
                     warn!(%reason, "compact donor source stayed unavailable");
                     self.failed_source = true;
+                    return None;
                 }
+            }
+        }
+        if let Some(cooked) = &self.cooked {
+            let allocation = self.memory.reserve(cooked.static_gpu_bytes)?;
+            let cooked = self.cooked.take().expect("ready compact donor");
+            if let Err(reason) = self.allocate_static(device, sampler, cooked, allocation) {
+                warn!(%reason, "compact donor source stayed unavailable");
+                self.failed_source = true;
             }
             return None;
         }
         let sun = request.sun;
         if self.shade.as_ref().is_some_and(|shade| shade.sun != sun) {
             self.uploads.clear();
-            self.retire = Some(Retire::Shade);
-            self.fence_current_submit();
+            self.clear_shade();
             return None;
         }
         if !self.uploads.is_empty() {
@@ -258,52 +304,66 @@ impl Runtime {
         }
         if let Some((prepared_sun, task)) = self.shade_task.as_mut() {
             let prepared_sun = *prepared_sun;
-            let bytes = block_on(poll_once(task))?;
+            let result = block_on(poll_once(task))?;
             self.shade_task = None;
             if prepared_sun == sun {
-                match bytes {
-                    Ok(bytes) => {
-                        let instances = buffer(
-                            device,
-                            "compact planar instances",
-                            bytes.len(),
-                            BufferUsages::VERTEX,
-                        );
-                        let geometry = Arc::new(CompactPlanarGeometry {
-                            vertices: statics.vertices.clone(),
-                            indices: statics.indices.clone(),
-                            instances: instances.clone(),
-                            draws: statics
-                                .draws
-                                .iter()
-                                .map(|draw| CompactPlanarDraw {
-                                    indices: draw.indices.clone(),
-                                    base_vertex: draw.base_vertex,
-                                    instances: draw.instances.clone(),
-                                    material: draw.texture.map_or(
-                                        CompactPlanarMaterial::Untextured,
-                                        |slot| CompactPlanarMaterial::Textured {
-                                            image: statics.materials[slot].clone(),
-                                            alpha_cutoff: draw.alpha,
-                                        },
-                                    ),
-                                })
-                                .collect(),
-                        });
-                        self.uploads.push_back(Upload::buffer(instances, bytes));
-                        self.shade = Some(ShadeDonor {
-                            sun,
-                            geometry,
-                            reported: false,
-                        });
-                    }
+                match result {
+                    Ok(bytes) => self.shaded = Some((sun, bytes)),
                     Err(reason) => {
                         warn!(%reason, "compact donor shade stayed unavailable");
                         self.failed_sun = Some(sun);
+                        return None;
                     }
                 }
-                return None;
             }
+        }
+        if self.shaded.as_ref().is_some_and(|(known, _)| *known != sun) {
+            self.shaded = None;
+        }
+        if let Some((_, bytes)) = &self.shaded {
+            let mut allocation = self.memory.reserve(bytes.len() as u64)?;
+            let (_, bytes) = self.shaded.take().expect("ready compact donor shade");
+            allocation.begin_allocation();
+            let instances = buffer(
+                device,
+                "compact planar instances",
+                bytes.len(),
+                BufferUsages::VERTEX,
+            );
+            let retired = instances.clone();
+            allocation.destroy_after_use(move || retired.destroy());
+            allocation.confirm();
+            let geometry = Arc::new(CompactPlanarGeometry {
+                vertices: statics.vertices.clone(),
+                indices: statics.indices.clone(),
+                instances: instances.clone(),
+                draws: statics
+                    .draws
+                    .iter()
+                    .map(|draw| CompactPlanarDraw {
+                        indices: draw.indices.clone(),
+                        base_vertex: draw.base_vertex,
+                        instances: draw.instances.clone(),
+                        material: draw
+                            .texture
+                            .map_or(CompactPlanarMaterial::Untextured, |slot| {
+                                CompactPlanarMaterial::Textured {
+                                    image: statics.materials[slot].clone(),
+                                    alpha_cutoff: draw.alpha,
+                                }
+                            }),
+                    })
+                    .collect(),
+            });
+            trace!(bytes = allocation.bytes(), "admit compact donor shade");
+            self.uploads.push_back(Upload::buffer(instances, bytes));
+            self.shade = Some(ShadeDonor {
+                sun,
+                geometry,
+                reported: false,
+                allocation,
+            });
+            return None;
         }
         let instances = statics.instances.clone();
         self.shade_task = Some((
@@ -345,6 +405,7 @@ impl Runtime {
         device: &RenderDevice,
         sampler: &DefaultImageSampler,
         cooked: cook::Cooked,
+        mut allocation: DedicatedGpuReservation,
     ) -> Result<(), String> {
         let started = Instant::now();
         let limits = device.limits();
@@ -353,7 +414,7 @@ impl Runtime {
             || [
                 cooked.vertices.len() as u64,
                 cooked.indices.len() as u64,
-                cooked.instances.len() as u64 * 64,
+                cooked.instances.len() as u64 * cook::INSTANCE_BYTES as u64,
             ]
             .iter()
             .any(|&size| size == 0 || size > limits.max_buffer_size)
@@ -366,6 +427,7 @@ impl Runtime {
         {
             return Err("compact donor target or row exceeds render device/upload limits".into());
         }
+        allocation.begin_allocation();
         let vertices = buffer(
             device,
             "compact planar vertices",
@@ -415,6 +477,30 @@ impl Runtime {
                 offset: 0,
             });
         }
+        // Bound geometry and materials in the eye can still hold handles
+        // after the uploader withdraws this source. Destroy the descriptors
+        // after the last submitted reader even if those handles still exist.
+        let buffers = [vertices.clone(), indices.clone()];
+        let textures: Vec<_> = materials
+            .iter()
+            .map(|image| image.texture.clone())
+            .collect();
+        allocation.destroy_after_use(move || {
+            for buffer in buffers {
+                buffer.destroy();
+            }
+            for texture in textures {
+                texture.destroy();
+            }
+        });
+        allocation.confirm();
+        trace!(
+            bytes = allocation.bytes(),
+            vertex_buffer = ?vertices.id(),
+            index_buffer = ?indices.id(),
+            albedo_textures = materials.len(),
+            "admit compact donor static storage"
+        );
         self.statics = Some(StaticDonor {
             vertices,
             indices,
@@ -423,6 +509,7 @@ impl Runtime {
             instances: Arc::new(cooked.instances),
             gpu_bytes: cooked.gpu_bytes,
             cpu_retained_bytes: cooked.cpu_retained_bytes,
+            allocation,
         });
         self.uploads = writes;
         info!(
@@ -435,6 +522,11 @@ impl Runtime {
     }
 }
 
+fn reset_device(mut runtime: ResMut<Runtime>) {
+    runtime.clear_source();
+    runtime.fence = None;
+}
+
 fn prepare(
     mut commands: Commands,
     frame: Res<FrameCount>,
@@ -444,7 +536,7 @@ fn prepare(
     sampler: Res<DefaultImageSampler>,
     mut runtime: ResMut<Runtime>,
 ) {
-    if !runtime.reclaim() {
+    if runtime.reclaim_pressure() || !runtime.uploads_complete() {
         return;
     }
     let Ok((eye, request)) = requests.single() else {
@@ -467,6 +559,7 @@ fn after_submit(mut runtime: ResMut<Runtime>, queue: Res<RenderQueue>) {
         let finished = fence.finished.clone();
         queue.on_submitted_work_done(move || finished.store(true, Ordering::Release));
     }
+    runtime.memory.fence_retired(&queue);
 }
 
 fn buffer(device: &RenderDevice, label: &'static str, len: usize, usages: BufferUsages) -> Buffer {

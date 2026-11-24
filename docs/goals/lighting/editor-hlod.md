@@ -30,6 +30,8 @@ Use `--hlod-recipe-root RECIPE_DIR` for a development recipe overlay. Keep the d
 
 The compact mode keeps the reflected footprint in the shared mesh and texture demand system. It renders the selected current product through the main view and uses the normal SSR and environment fallback while its donor is unavailable. The tested route covers one Coastal group. Wider reflection coverage and its lighting and update budgets remain under verification.
 
+The shared reflection budget covers the compact color and depth targets, optics and cutoff uniforms, donor geometry, albedo tails, and shaded instances. A temporarily inactive eye can reuse its same-sized targets. Under pressure the optional targets can yield before donor storage, and the viewer uses the existing water fallback until backing is admitted again. GPU charges remain live through the last submitted use. The authored recipe still limits target size, cooked product size, and upload work per frame.
+
 Set `reuse_held_image` to `true` in `settings/compact-planar.json` to keep a completed donor image while its unjittered view, exposure, source, light and render pipeline stay identical. The current water pass continues to sample the image. A change requires a new completed donor render before reuse. This option defaults to `false`.
 
 ## Placement-only group recipes

@@ -6,6 +6,8 @@ use mundus_world::{BaseAlpha, GrassPatchIndex, hlod::donors::geometry::GeometryP
 use super::super::{DonorSun, cache::CachedDonor};
 use super::DonorSource;
 
+pub(super) const INSTANCE_BYTES: usize = size_of::<[f32; 16]>();
+
 pub(super) struct Cooked {
     pub vertices: Vec<u8>,
     pub indices: Vec<u8>,
@@ -13,6 +15,7 @@ pub(super) struct Cooked {
     pub draws: Box<[Draw]>,
     pub instances: Box<[Instance]>,
     pub gpu_bytes: u64,
+    pub static_gpu_bytes: u64,
     pub cpu_retained_bytes: u64,
 }
 
@@ -89,7 +92,7 @@ fn sizes(product: &GeometryProduct) -> Result<Sizes, String> {
             .ok_or("compact draw count overflow")?;
     }
     let base = add(add(vertices, indices)?, textures)?;
-    let gpu = add(base, bytes(instances, 64)?)?;
+    let gpu = add(base, bytes(instances, INSTANCE_BYTES as u64)?)?;
     let draw_bytes = size_of::<Draw>() + size_of::<CompactPlanarDraw>();
     let retained = add(
         add(
@@ -265,14 +268,17 @@ fn pack(
         let part = cooked.part(samples, &tile.page.indices, None, None, normal)?;
         cooked.draw(&part, std::iter::once(Transform::IDENTITY))?;
     }
-    let gpu_bytes = cooked.vertices.len() as u64
+    let static_gpu_bytes = cooked.vertices.len() as u64
         + cooked.indices.len() as u64
-        + bytes(cooked.instances.len(), 64)?
         + cooked
             .textures
             .iter()
             .map(|t| t.rgba.len() as u64)
             .sum::<u64>();
+    let gpu_bytes = add(
+        static_gpu_bytes,
+        bytes(cooked.instances.len(), INSTANCE_BYTES as u64)?,
+    )?;
     let cpu_retained_bytes = add(
         add(
             bytes(cooked.instances.len(), size_of::<Instance>() as u64)?,
@@ -294,6 +300,7 @@ fn pack(
             draws: cooked.draws.into_boxed_slice(),
             instances: cooked.instances.into_boxed_slice(),
             gpu_bytes,
+            static_gpu_bytes,
             cpu_retained_bytes,
         },
         work_peak,
@@ -395,7 +402,7 @@ fn append(output: &mut Vec<u8>, floats: impl IntoIterator<Item = f32>) {
 /// a lighting update. No live direct shadowing or specular shading is estimated.
 pub(super) fn shade(instances: &[Instance], sun: DonorSun) -> Result<Vec<u8>, String> {
     let start = Instant::now();
-    let mut data = Vec::with_capacity(instances.len() * 64);
+    let mut data = Vec::with_capacity(instances.len() * INSTANCE_BYTES);
     for instance in instances {
         for row in 0..3 {
             append(&mut data, instance.world_from_local.row(row).to_array());

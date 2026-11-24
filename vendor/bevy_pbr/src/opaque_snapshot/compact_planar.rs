@@ -1,8 +1,8 @@
 //! An eye-owned planar donor recorded without a secondary camera or view phases.
 
 use super::{
-    OpaqueSnapshot, OpaqueSnapshotPass, SnapshotTexture, WaterEyeTarget, eye_target,
-    snapshot_texture,
+    OpaqueSnapshot, OpaqueSnapshotPass, ReflectionMemory, SnapshotTexture, WaterEyeTarget,
+    eye_target, snapshot_texture,
 };
 use bevy_app::App;
 use bevy_asset::{AssetServer, embedded_asset};
@@ -13,11 +13,13 @@ use bevy_core_pipeline::{
 };
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::*;
+use bevy_log::trace;
 use bevy_math::{Mat4, UVec2, Vec3, Vec4, Vec4Swizzles};
 use bevy_mesh::VertexBufferLayout;
 use bevy_render::{
-    Render, RenderApp, RenderSystems,
+    Render, RenderApp, RenderStartup, RenderSystems,
     camera::ExtractedCamera,
+    dedicated_memory::DedicatedGpuReservation,
     diagnostic::{RawGpuView, RecordDiagnostics},
     extract_component::{ExtractComponent, ExtractComponentPlugin},
     render_resource::{binding_types::*, *},
@@ -208,6 +210,15 @@ pub fn install_compact_planar(app: &mut App) {
                     .in_set(RenderSystems::PrepareBindGroups)
                     .after(bevy_render::material_bind_groups::prepare_material_bind_groups),
             )
+            .init_resource::<CompactState>()
+            .add_systems(RenderStartup, reset_targets)
+            .add_systems(
+                Render,
+                reclaim_targets
+                    .in_set(RenderSystems::PrepareBindGroups)
+                    .before(PublishCompactPlanarDonor),
+            )
+            .add_systems(Render, fence_targets.in_set(RenderSystems::Cleanup))
             .add_systems(
                 Render,
                 prepare
@@ -231,7 +242,6 @@ struct CompactPipeline {
     id: CachedRenderPipelineId,
     view: BindGroupLayoutDescriptor,
     material: BindGroupLayoutDescriptor,
-    white: Option<BindGroup>,
 }
 
 impl CompactPipeline {
@@ -303,31 +313,19 @@ impl CompactPipeline {
             }),
             ..Default::default()
         });
-        Self {
-            id,
-            view,
-            material,
-            white: None,
-        }
+        Self { id, view, material }
     }
 
     fn bind_material(
         device: &RenderDevice,
-        queue: &RenderQueue,
         layout: &BindGroupLayout,
         image: &GpuImage,
-        cutoff: Option<f32>,
+        cutoff: &UniformBuffer<f32>,
     ) -> Option<BindGroup> {
-        let mut uniform = UniformBuffer::from(cutoff.unwrap_or(-1.0));
-        uniform.write_buffer(device, queue);
         Some(device.create_bind_group(
             "compact planar material",
             layout,
-            &BindGroupEntries::sequential((
-                &image.texture_view,
-                &image.sampler,
-                uniform.binding()?,
-            )),
+            &BindGroupEntries::sequential((&image.texture_view, &image.sampler, cutoff.binding()?)),
         ))
     }
 }
@@ -343,6 +341,7 @@ pub struct CompactPlanarTarget {
     geometry: Option<BoundGeometry>,
     active: Option<ActiveDonor>,
     held: Option<HeldContent>,
+    allocation: Option<DedicatedGpuReservation>,
 }
 
 /// Enables exact reuse of an already submitted compact donor image.
@@ -429,6 +428,7 @@ impl HeldContent {
 struct BoundGeometry {
     geometry: Arc<CompactPlanarGeometry>,
     materials: Vec<BindGroup>,
+    _allocation: Option<DedicatedGpuReservation>,
 }
 
 struct ActiveDonor {
@@ -467,7 +467,6 @@ impl CompactPlanarTarget {
 
     fn park(&mut self) {
         self.active = None;
-        self.geometry = None;
         self.held = None;
     }
 }
@@ -476,14 +475,21 @@ fn target_extent(size: UVec2, grant: u64, max_dimension: u32) -> Option<Extent3d
     if size.min_element() == 0 || size.max_element() > max_dimension {
         return None;
     }
-    let bytes = u64::from(size.x)
-        .checked_mul(u64::from(size.y))?
-        .checked_mul(12)?;
-    (bytes <= grant).then_some(Extent3d {
+    (attachment_bytes(size)? <= grant).then_some(Extent3d {
         width: size.x,
         height: size.y,
         depth_or_array_layers: 1,
     })
+}
+
+fn attachment_bytes(size: UVec2) -> Option<u64> {
+    u64::from(size.x)
+        .checked_mul(u64::from(size.y))?
+        .checked_mul(12)
+}
+
+fn target_backing_bytes(size: UVec2) -> Option<u64> {
+    attachment_bytes(size)?.checked_add(ViewUniform::min_size().get())
 }
 
 fn geometry_ready(geometry: &CompactPlanarGeometry, device: &RenderDevice) -> bool {
@@ -599,6 +605,58 @@ impl TargetRetirements {
     }
 }
 
+#[derive(Resource, Default)]
+struct CompactState {
+    pipeline: Option<CompactPipeline>,
+    retiring: TargetRetirements,
+}
+
+fn reset_targets(
+    mut commands: Commands,
+    mut state: ResMut<CompactState>,
+    views: Query<Entity, With<CompactPlanarTarget>>,
+) {
+    *state = CompactState::default();
+    for eye in &views {
+        commands
+            .entity(eye)
+            .remove::<(CompactPlanarTarget, crate::MeshViewBindGroup)>();
+    }
+}
+
+fn reclaim_targets(
+    mut commands: Commands,
+    memory: Option<Res<ReflectionMemory>>,
+    mut views: Query<(Entity, &mut CompactPlanarTarget)>,
+) {
+    let Some(memory) = memory else { return };
+    if memory.0.pressure() == 0 {
+        return;
+    }
+    // Optional compact attachments yield before rebuilding cooked donor data.
+    for (entity, mut target) in &mut views {
+        target.park();
+        target.geometry = None;
+        if let Some(allocation) = target.allocation.take() {
+            trace!(texture = ?target.color_texture.id(), bytes = allocation.bytes(),
+                "retire compact planar target under pressure");
+            drop(allocation);
+            commands
+                .entity(entity)
+                .remove::<(CompactPlanarTarget, crate::MeshViewBindGroup)>();
+        }
+        if memory.0.pressure() == 0 {
+            break;
+        }
+    }
+}
+
+fn fence_targets(memory: Option<Res<ReflectionMemory>>, queue: Res<RenderQueue>) {
+    if let Some(memory) = memory {
+        memory.0.fence_retired(&queue);
+    }
+}
+
 fn prepare(
     mut commands: Commands,
     frame: Res<FrameCount>,
@@ -607,24 +665,30 @@ fn prepare(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     fallback: Res<FallbackImage>,
-    mut pipeline: Local<Option<CompactPipeline>>,
-    mut retiring: Local<TargetRetirements>,
+    mut state: ResMut<CompactState>,
     mut eyes: Query<CompactPlanarEye>,
-    previous: Query<Entity, With<CompactPlanarTarget>>,
+    mut parked: Query<(Entity, &mut CompactPlanarTarget), Without<CompactPlanarReceiver>>,
     requested: Query<Entity, With<CompactPlanarReceiver>>,
     packets: Query<Entity, With<PreparedCompactPlanarDonor>>,
     reuse_held: Option<Res<CompactPlanarHeldReuse>>,
+    memory: Option<Res<ReflectionMemory>>,
 ) {
+    let CompactState { pipeline, retiring } = &mut *state;
     retiring.release_completed();
     for entity in &requested {
         // The upcoming bind-group preparation must publish for this frame. If
         // its other dependencies are missing, water must not use the old group.
         commands.entity(entity).remove::<crate::MeshViewBindGroup>();
     }
-    for entity in &previous {
-        if !eyes.contains(entity) {
+    for (entity, mut target) in &mut parked {
+        if memory.is_none() {
             retiring.retire(entity, &mut commands, &queue);
+            continue;
         }
+        if target.active.is_some() {
+            commands.entity(entity).remove::<crate::MeshViewBindGroup>();
+        }
+        target.park();
     }
     // The frozen target owns selected handles after this system. Withholding a
     // packet on later frames leaves no old ready component on the render eye.
@@ -661,9 +725,13 @@ fn prepare(
             .as_ref()
             .is_some_and(|target| extent.is_none() || target.size != receiver.size)
         {
-            // Drop this pair in this frame and forbid a replacement until its
-            // prior queue readers complete. Same-size transient misses park it.
-            retiring.retire(entity, &mut commands, &queue);
+            // A managed replacement can use independent shared headroom
+            // while the withdrawn pair still carries its retirement charge.
+            if memory.is_some() {
+                commands.entity(entity).remove::<CompactPlanarTarget>();
+            } else {
+                retiring.retire(entity, &mut commands, &queue);
+            }
             continue;
         }
         let optics = current_eye_optics(
@@ -721,43 +789,29 @@ fn prepare(
             }
             continue;
         }
-        let material_layout = cache.get_bind_group_layout(&pipeline.material);
-        if pipeline.white.is_none() {
-            pipeline.white = CompactPipeline::bind_material(
-                &device,
-                &queue,
-                &material_layout,
-                &fallback.d2,
-                None,
-            );
-        }
-        let materials = prepared
-            .geometry
-            .draws
-            .iter()
-            .map(|draw| match &draw.material {
-                CompactPlanarMaterial::Untextured => pipeline.white.clone(),
-                CompactPlanarMaterial::Textured {
-                    image,
-                    alpha_cutoff,
-                } => CompactPipeline::bind_material(
-                    &device,
-                    &queue,
-                    &material_layout,
-                    image,
-                    *alpha_cutoff,
-                ),
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(materials) = materials else {
+        let mut allocation = if target.is_none() {
+            let Some(bytes) = target_backing_bytes(receiver.size) else {
+                continue;
+            };
+            let Some(allocation) = ReflectionMemory::reserve(memory.as_deref(), bytes) else {
+                continue;
+            };
+            allocation
+        } else {
+            None
+        };
+        let Some(geometry) = bind_geometry(
+            &device,
+            &queue,
+            &cache.get_bind_group_layout(&pipeline.material),
+            &fallback.d2,
+            &prepared.geometry,
+            memory.as_deref(),
+        ) else {
             if let Some(target) = &mut target {
                 target.park();
             }
             continue;
-        };
-        let geometry = BoundGeometry {
-            geometry: prepared.geometry.clone(),
-            materials,
         };
         if let Some(target) = &mut target {
             target.uniform.set(uniform);
@@ -767,31 +821,43 @@ fn prepare(
             target.active = Some(active);
             continue;
         }
+        if let Some(allocation) = &mut allocation {
+            allocation.begin_allocation();
+        }
         let color_texture =
             snapshot_texture(&device, extent, "compact planar HDR and linear depth");
         let color = color_texture.create_view(&Default::default());
-        let depth = device
-            .create_texture(&TextureDescriptor {
-                label: Some("compact planar reverse-Z depth"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Depth32Float,
-                usage: TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let depth_texture = device.create_texture(&TextureDescriptor {
+            label: Some("compact planar reverse-Z depth"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth = depth_texture.create_view(&Default::default());
         let mut uniform = UniformBuffer::from(uniform);
         uniform.write_buffer(&device, &queue);
-        let Some(binding) = uniform.binding() else {
-            continue;
-        };
+        let binding = uniform.binding().expect("uploaded compact optics uniform");
         let view_bind = device.create_bind_group(
             "compact planar optics",
             &cache.get_bind_group_layout(&pipeline.view),
             &BindGroupEntries::sequential((binding,)),
         );
+        if let Some(allocation) = &mut allocation {
+            let color = color_texture.clone();
+            let uniform = uniform.buffer().expect("bound compact optics").clone();
+            debug_assert_eq!(uniform.size(), ViewUniform::min_size().get());
+            allocation.destroy_after_use(move || {
+                color.destroy();
+                depth_texture.destroy();
+                uniform.destroy();
+            });
+            allocation.confirm();
+            trace!(texture = ?color_texture.id(), bytes = allocation.bytes(), "admit compact planar target");
+        }
         commands.entity(entity).insert(CompactPlanarTarget {
             size: receiver.size,
             color_texture,
@@ -802,8 +868,76 @@ fn prepare(
             geometry: Some(geometry),
             active: Some(active),
             held: held.map(HeldContent::new),
+            allocation,
         });
     }
+}
+
+fn bind_geometry(
+    device: &RenderDevice,
+    queue: &RenderQueue,
+    layout: &BindGroupLayout,
+    fallback: &GpuImage,
+    geometry: &Arc<CompactPlanarGeometry>,
+    memory: Option<&ReflectionMemory>,
+) -> Option<BoundGeometry> {
+    let input = |draw: &CompactPlanarDraw| match &draw.material {
+        CompactPlanarMaterial::Untextured => -1.0,
+        CompactPlanarMaterial::Textured { alpha_cutoff, .. } => alpha_cutoff.unwrap_or(-1.0),
+    };
+    // Each cutoff value is immutable for this geometry. Reuse one uniform
+    // across draw binds, including the terrain and opaque albedo fallback.
+    let mut cutoffs = BTreeMap::new();
+    for draw in &geometry.draws {
+        let cutoff = input(draw);
+        cutoffs
+            .entry(cutoff.to_bits())
+            .or_insert_with(|| UniformBuffer::from(cutoff));
+    }
+    let bytes = (cutoffs.len() as u64).checked_mul(f32::min_size().get())?;
+    let mut allocation = ReflectionMemory::reserve(memory, bytes)?;
+    if let Some(allocation) = &mut allocation {
+        allocation.begin_allocation();
+    }
+    for uniform in cutoffs.values_mut() {
+        uniform.write_buffer(device, queue);
+    }
+    if let Some(allocation) = &mut allocation {
+        let buffers: Vec<_> = cutoffs
+            .values()
+            .filter_map(|uniform| uniform.buffer().cloned())
+            .collect();
+        allocation.destroy_after_use(move || {
+            for buffer in buffers {
+                buffer.destroy();
+            }
+        });
+        allocation.confirm();
+    }
+    let mut white = None;
+    let materials = geometry
+        .draws
+        .iter()
+        .map(|draw| {
+            let cutoff = cutoffs.get(&input(draw).to_bits())?;
+            match &draw.material {
+                CompactPlanarMaterial::Untextured => {
+                    if white.is_none() {
+                        white = CompactPipeline::bind_material(device, layout, fallback, cutoff);
+                    }
+                    white.clone()
+                }
+                CompactPlanarMaterial::Textured { image, .. } => {
+                    CompactPipeline::bind_material(device, layout, image, cutoff)
+                }
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(BoundGeometry {
+        geometry: geometry.clone(),
+        materials,
+        _allocation: allocation,
+    })
 }
 
 fn record(
@@ -935,10 +1069,21 @@ mod tests {
     fn compact_targets_require_joint_color_and_depth_capacity() {
         let size = UVec2::new(128, 64);
         let bytes = 128 * 64 * 12;
+        assert_eq!(
+            target_backing_bytes(size),
+            Some(bytes + ViewUniform::min_size().get())
+        );
         assert!(target_extent(size, bytes, 128).is_some());
         assert!(target_extent(size, bytes - 1, 128).is_none());
         assert!(target_extent(size, bytes, 127).is_none());
         assert!(target_extent(UVec2::ZERO, bytes, 128).is_none());
+    }
+
+    #[test]
+    fn active_and_parked_target_queries_are_disjoint() {
+        let mut schedule = Schedule::default();
+        schedule.add_systems(prepare);
+        schedule.initialize(&mut World::new()).unwrap();
     }
 
     #[test]
