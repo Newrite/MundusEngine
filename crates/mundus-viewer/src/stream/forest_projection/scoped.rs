@@ -82,6 +82,7 @@ pub(crate) struct ScopedForestProjection {
 struct ProjectedRoot {
     scope: ForestFrontierScope,
     packet: StaticMeshPrimaryPacket,
+    completed_frame: u32,
     source_eye: Entity,
     space: String,
     sections: BTreeMap<HlodNode, ProjectedSection>,
@@ -253,6 +254,7 @@ impl ScopedForestProjectionCache {
         (!retained.is_empty()).then(|| ProjectedRoot {
             scope,
             packet: cut.packet.clone(),
+            completed_frame: cut.completed_frame,
             source_eye: view.source_eye,
             space: view.space.to_owned(),
             sections: retained,
@@ -425,6 +427,19 @@ impl ScopedForestProjection {
             .attempt
             .partition
             .page_at(id, root)
+    }
+
+    pub(in crate::stream) fn cpu_receipt(&self, id: PlacementPageId) -> Option<receipts::Applied> {
+        let slab = HlodNode::new(HlodLevel::Cell256, id.cell).ok()?;
+        let root = self.roots.get(&slab.parent()?.parent()?)?;
+        let section = root.sections.get(&slab)?;
+        Some(receipts::Applied::new(
+            root.scope.root,
+            root.scope.eye,
+            root.packet.generation().get(),
+            root.completed_frame,
+            section.attempt.partition.coverage,
+        ))
     }
 
     pub(crate) fn retained_texture_pixels(&self) -> &BTreeMap<usize, u32> {

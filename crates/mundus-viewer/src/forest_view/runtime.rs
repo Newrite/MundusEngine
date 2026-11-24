@@ -1,6 +1,7 @@
 //! Compose current forest model and stock-range proofs into one eye's whole cut.
 
 mod canonical;
+mod cpu_receipt;
 mod driver;
 mod grazing;
 mod mirror;
