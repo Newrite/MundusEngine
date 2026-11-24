@@ -60,6 +60,10 @@ pub(crate) struct CurrentForestPacket<'a> {
 }
 
 impl ForestStartup {
+    pub(crate) fn worker_pending(&self) -> bool {
+        self.worker.is_some()
+    }
+
     fn selected_source_is_current(&self, stream: &Stream) -> bool {
         stream
             .selected_placement_source(&self.space)
@@ -112,7 +116,7 @@ impl Drop for ForestStartup {
 pub(crate) fn install(
     app: &mut App,
     vfs: &Arc<Vfs>,
-    policy: ForestPacketPolicy,
+    policy: Arc<ForestPacketPolicy>,
     output: PathBuf,
 ) -> Result<(), String> {
     let space = policy.target().space.clone();

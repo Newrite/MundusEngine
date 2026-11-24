@@ -1,6 +1,7 @@
 //! Bounded forest tier cooking over current, authenticated 256 m pose slabs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
@@ -79,8 +80,21 @@ pub struct ForestTierPolicy {
 }
 
 impl ForestTierPolicy {
+    pub fn read_optional(vfs: &Vfs) -> Result<Option<Self>, WorldError> {
+        let len = match vfs.resource_len(POLICY_KEY) {
+            Ok(len) => len,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io(POLICY_KEY, error)),
+        };
+        Self::read_sized(vfs, POLICY_KEY, len).map(Some)
+    }
+
     pub fn read(vfs: &Vfs, key: &str) -> Result<Self, WorldError> {
         let len = vfs.resource_len(key).map_err(|error| io(key, error))?;
+        Self::read_sized(vfs, key, len)
+    }
+
+    fn read_sized(vfs: &Vfs, key: &str, len: u64) -> Result<Self, WorldError> {
         if len > POLICY_BYTES {
             return Err(WorldError::ReadGrant {
                 key: key.into(),
@@ -146,6 +160,10 @@ impl ForestTierPolicy {
             startup_nodes,
             limits: record.limits,
         })
+    }
+
+    pub fn scope(&self) -> (&str, &str) {
+        (&self.world, &self.space)
     }
 
     pub fn startup_nodes(&self) -> &[HlodNode] {

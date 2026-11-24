@@ -4,6 +4,15 @@ const COASTAL: &[u8] =
     include_bytes!("../../../../../data/coastal-forest-tiers/settings/forest-tiers.json");
 
 #[test]
+fn absent_tier_policy_leaves_the_canonical_startup_route_available() {
+    assert!(
+        ForestTierPolicy::read_optional(&Vfs::new(vec![]))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn coastal_policy_expands_the_exact_local_closure_in_dependency_order() {
     let policy = ForestTierPolicy::from_bytes(COASTAL).unwrap();
     assert_eq!(

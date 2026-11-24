@@ -4,6 +4,7 @@ mod dlaa;
 mod editor;
 mod environment;
 mod forest_startup;
+mod forest_tier_startup;
 mod forest_view;
 mod frame_budget;
 mod placement_startup;
@@ -635,7 +636,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             water.resolve_planar_mesh_lods(&vfs)?;
         }
     }
-    let (index, placements, donor, forest) = if let Some(editor) = &mut author {
+    let (index, placements, donor, forest, forest_tiers) = if let Some(editor) = &mut author {
         if let (Some(pack), Some(cache)) = (hlod_editor_base.as_deref(), hlod_cache.as_deref()) {
             let [Source::Loose(source)] = sources.as_slice() else {
                 return Err("--hlod-editor-base requires one loose authoring source".into());
@@ -669,7 +670,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             editor.enable_hlod_products(recipe, forest, output)?;
             editor.attach_hlod_base(pack, source, vfs.clone())?;
         }
-        (Arc::new(editor.world.index().clone()), None, None, None)
+        (Arc::new(editor.world.index().clone()), None, None, None, None)
     } else {
         let base = sources
             .first()
@@ -688,8 +689,18 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .map(|_| render::water::cache::read_recipe(&vfs, hlod_recipe_root.as_deref()))
             .transpose()?;
         let target = recipe.as_ref().map(|recipe| recipe.target()).transpose()?;
+        let forest_tiers = mundus_cook::hlod::forest_tiers::ForestTierPolicy::read_optional(&vfs)?
+            .filter(|policy| !policy.startup_nodes().is_empty());
         let forest = mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_optional(&vfs)?
-            .filter(|policy| !policy.startup_parents().is_empty());
+            .filter(|policy| forest_tiers.is_some() || !policy.startup_parents().is_empty())
+            .map(Arc::new);
+        if let Some(tiers) = &forest_tiers {
+            let lower = forest.as_ref().ok_or("forest tiers require the canonical forest packet policy")?;
+            let target = lower.target();
+            if tiers.scope() != (target.world.as_str(), target.space.as_str()) {
+                return Err("forest tier and canonical packet policies must select the same room".into());
+            }
+        }
         let forest_room = forest.as_ref().map(|policy| {
             let target = policy.target();
             (target.world.as_str(), target.space.as_str())
@@ -720,7 +731,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     .map(|output| (policy, output))
             })
             .transpose()?;
-        (placements.world.clone(), Some(placements), donor, forest)
+        let forest_tiers = forest_tiers
+            .zip(forest.as_ref())
+            .map(|(policy, (lower, output))| (policy, lower.clone(), output.clone()));
+        let forest = forest.filter(|(policy, _)| !policy.startup_parents().is_empty());
+        (placements.world.clone(), Some(placements), donor, forest, forest_tiers)
     };
     if placements
         .as_ref()
@@ -982,6 +997,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }
     if let Some((policy, output)) = forest {
         forest_startup::install(&mut app, &vfs, policy, output)?;
+    }
+    if let Some((policy, lower, output)) = forest_tiers {
+        forest_tier_startup::install(&mut app, &vfs, policy, lower, output)?;
     }
     if let Some(policy) = settings.local_spot_shadows {
         render::local_spot_shadows::install(&mut app, policy);

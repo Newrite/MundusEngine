@@ -65,3 +65,11 @@ $env:MUNDUS_COASTAL_INPUTS = 'F:/MundusEngine'
 $env:MUNDUS_FOREST_FAR_PACK = 'F:/MundusEngine/artifacts/lighting/recovery/coastal-forest-far-lods-native-v1/final-pack'
 cargo test --locked -p mundus-cook --lib coastal_tiers_cook_once_and_reopen_from_the_canonical_store -- --ignored --nocapture
 ```
+
+## Packed game tier startup
+
+Mount a pack made from `data/coastal-forest-tiers` with the Coastal category, recipe and verified far-geometry packs above. Keep the canonical `settings/forest-node-packets.json` policy and the packed placement startup record mounted. The canonical policy supplies the room, membership and cache target. Its `startup_parents` may be empty when starting only the tier worker. Omit the tier policy to use the canonical startup route alone.
+
+The game starts the tier job on a background worker after any canonical startup writer has finished. A warm slab opens from the same private `forest-node-packets` store. Each missing slab is reconciled in a separate canonical source-read window. After publishing and reading back the tier plans, the game offers the complete local closure when the exact selected placement source has mounted. The Coastal configuration charges 32 MiB for the sixteen retained slabs under the canonical decoder grants. The `forest CPU tiers ready` log records the slab and plan counts, source bytes, warm tiers and tier write bytes.
+
+The CPU handoff carries the original authored VFS and world identity, the mounted room tree, the current source authority and the verified geometry manifest fingerprint. The caller can match it to the shared mesh registry. This startup record schedules the named closure only. Other areas and the rendering passes continue through their current source paths until a consumer requests and applies a replacement frontier. The editor uses its existing canonical path and can call the same tier service for dirty nodes.
