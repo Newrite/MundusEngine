@@ -1,0 +1,26 @@
+# Native local shadow motion witness
+
+The fixture mounts one red point light and one blue spot light from an ordinary V2 local-light record. An authored wall receives both lights. A separate authored blocker for each light sits outside the eye frustum. The route adds one bounded moving mesh to the live room and uses the renderer's normal caster path for all three blockers.
+
+Each light starts stationary. The route rotates it, restores it, translates it through a midpoint, restores it again, and reduces its range at the original pose. Separate stages move the caster into each light's receiver ray with the lights held still. Point rotation is the negative control for its axis-aligned cubemap. Spot rotation changes the cone. The unaffected light's matrices, the held camera and exposure, and an unchanged lit wall patch during each caster move supply controls.
+
+Generate a fresh fixture and cook the packed game from that source. Use a current release viewer and Vulkan or DX12 for GPU timestamps. The example selects Vulkan. Run the game and editor separately.
+
+```powershell
+$fixture = 'F:/MundusEngine/local-data/local-shadow-motion'
+$viewer = 'F:/MundusEngine/target/release/mundus-viewer.exe'
+$cooker = 'F:/MundusEngine/target/release/mundus-cook.exe'
+python docs/goals/lighting/local_shadow_motion_fixture.py $fixture
+& $cooker --placement-pages "$fixture/authoring" "$fixture/pack"
+$env:WGPU_BACKEND = 'vulkan'
+$env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
+$options = @('--config', "$fixture/viewer.json", '--local-shadow-motion-fixture', "$fixture/motion.json")
+& $viewer --pack "$fixture/pack" --hlod-cache "$fixture/game-cache" @options --local-shadow-motion-route "$fixture/game" *> "$fixture/game.log"
+python docs/goals/lighting/validate_local_shadow_motion.py "$fixture/motion.json" "$fixture/game/local-shadow-motion.json" "$fixture/game.log" game
+& $viewer --loose "$fixture/authoring" --editor "$fixture/user" @options --local-shadow-motion-route "$fixture/editor" *> "$fixture/editor.log"
+python docs/goals/lighting/validate_local_shadow_motion.py "$fixture/motion.json" "$fixture/editor/local-shadow-motion.json" "$fixture/editor.log" editor
+```
+
+Use fresh route output and editor-layer directories. The route writes its observed light poses, caster location, matched receiver depth, queue submission, prepared phase membership and timestamp intervals into `local-shadow-motion.json`. The validator joins each viewport HDR pair by exact request and submitted frame. Each accepted sample needs all six stock point face intervals and the spot slice interval. The prepared rows identify caster membership and projecting matrices. The timestamps show that the corresponding passes reached the GPU. The optical readings establish the visible result on the wall.
+
+The fixed-camera fixture samples 20 holds, including a midpoint for each translation. Its scope is prepared caster membership, GPU pass completion and visible receiver response in this small room.

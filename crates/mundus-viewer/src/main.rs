@@ -8,6 +8,7 @@ mod forest_spatial;
 mod forest_startup;
 mod forest_tier_startup;
 mod forest_view;
+mod local_shadow_motion;
 mod frame_budget;
 mod placement_startup;
 mod geometry;
@@ -230,6 +231,8 @@ struct LaunchOptions {
     ray_sun_evidence: Option<PathBuf>,
     ray_sun_cost: bool,
     lighting_profile_evidence: Option<PathBuf>,
+    local_shadow_motion_evidence: Option<PathBuf>,
+    local_shadow_motion_fixture: Option<PathBuf>,
     lighting_profile_edit: bool,
     authored_sun_edit: bool,
     authoring_reopen: bool,
@@ -333,6 +336,12 @@ fn parse_args(
             }
             "--lighting-profile-route" => {
                 options.lighting_profile_evidence = Some(PathBuf::from(value))
+            }
+            "--local-shadow-motion-route" => {
+                options.local_shadow_motion_evidence = Some(PathBuf::from(value))
+            }
+            "--local-shadow-motion-fixture" => {
+                options.local_shadow_motion_fixture = Some(PathBuf::from(value))
             }
             "--ray-editor-route" => options.ray_editor_evidence = Some(PathBuf::from(value)),
             "--terrain-edit-route" => options.edit_evidence = Some(PathBuf::from(value)),
@@ -487,6 +496,7 @@ fn parse_args(
         &options.ray_editor_evidence,
         &options.ray_sun_evidence,
         &options.lighting_profile_evidence,
+        &options.local_shadow_motion_evidence,
     ]
     .into_iter()
     .filter(|route| route.is_some())
@@ -496,6 +506,9 @@ fn parse_args(
     }
     if routes > 1 {
         return Err("choose one route per viewer run".into());
+    }
+    if options.local_shadow_motion_evidence.is_some() != options.local_shadow_motion_fixture.is_some() {
+        return Err("local shadow motion requires --local-shadow-motion-route and --local-shadow-motion-fixture".into());
     }
     Ok(Some(options))
 }
@@ -529,6 +542,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         ray_sun_evidence,
         ray_sun_cost,
         lighting_profile_evidence,
+        local_shadow_motion_evidence,
+        local_shadow_motion_fixture,
         lighting_profile_edit,
         authored_sun_edit,
         authoring_reopen,
@@ -551,6 +566,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }) = parse_args(args)?
     else {
         println!("{USAGE}");
+        println!("Use --local-shadow-motion-route OUTPUT_DIR --local-shadow-motion-fixture PATH with the native local-light motion world.");
         println!(
             "The packed game reads placement startup policy from settings/packed-placements.json. --hlod-cache DIR overrides its private placement cache location."
         );
@@ -936,6 +952,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         (output.is_some() && flight_route.is_none())
             || capture_spawn.is_some()
             || lighting_profile_evidence.is_some()
+            || local_shadow_motion_evidence.is_some()
             || ray_sun_evidence.is_some(),
         flight_route.is_some(),
     )?;
@@ -987,6 +1004,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             && authoring_route.is_none()
             && ray_editor_evidence.is_none()
             && ray_sun_evidence.is_none()
+            && local_shadow_motion_evidence.is_none()
             && lighting_profile_evidence.is_none(),
         crossings: 0,
         blocked: 0,
@@ -1061,6 +1079,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 .run_if(not(resource_exists::<route::AuthoringResidencyRoute>))
                 .run_if(not(resource_exists::<route::TerrainFlightRoute>))
                 .run_if(not(resource_exists::<route::LargeTerrainEditRoute>))
+                .run_if(not(resource_exists::<local_shadow_motion::Route>))
                 .run_if(not(resource_exists::<spawn_capture::SpawnCapture>)),
             portal::advance,
             stream::stream_spaces,
@@ -1237,7 +1256,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 )
                     .chain(),
             );
-            if output.is_none() && capture_spawn.is_none() {
+            if output.is_none() && capture_spawn.is_none() && local_shadow_motion_evidence.is_none() {
                 render::viewport_depth::install(&mut app);
                 app.add_systems(
                     PostUpdate,
@@ -1254,6 +1273,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }
     if let Some(dir) = ray_sun_evidence {
         rtgi::sun_route::install(&mut app, dir, ray_sun_cost)?;
+    }
+    if let Some((dir, fixture)) = local_shadow_motion_evidence.zip(local_shadow_motion_fixture) {
+        local_shadow_motion::install(&mut app, dir, &fixture)?;
     }
     if let Some(dir) = ray_editor_evidence {
         rtgi::editor_route::install(&mut app, dir, user_dir.as_deref(), vfs.clone())?;
