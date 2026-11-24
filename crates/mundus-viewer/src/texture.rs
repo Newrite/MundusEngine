@@ -278,6 +278,13 @@ struct TailRead {
     digest: blake3::Hash,
 }
 
+type ReadJob = Job<Task<io::Result<TailRead>>>;
+
+// Bound CPU-side work and the render acknowledgement window independently.
+// Every in-flight tail still needs exact shared host and GPU reservations.
+const TEXTURE_READ_WINDOW: usize = 2;
+const TEXTURE_UPLOAD_WINDOW: usize = 3;
+
 struct Job<T> {
     memory: Option<crate::memory::Lease>,
     tier: Tier,
@@ -439,8 +446,8 @@ pub struct TextureStream {
     held_textures: HeldTextures,
     retired: Vec<Retired>,
     release_fences: Vec<ReleaseFence>,
-    read: Option<Job<Task<io::Result<TailRead>>>>,
-    upload: Option<Job<Upload>>,
+    reads: BTreeMap<usize, ReadJob>,
+    uploads: BTreeMap<usize, Job<Upload>>,
     pressure_scan: PressureScan,
     read_ahead: bool,
     budgets: Budgets,
@@ -497,8 +504,8 @@ impl TextureStream {
             held_textures: default(),
             retired: default(),
             release_fences: default(),
-            read: None,
-            upload: None,
+            reads: default(),
+            uploads: default(),
             pressure_scan: default(),
             read_ahead,
             budgets,
@@ -514,8 +521,8 @@ impl TextureStream {
     }
 
     pub fn settled(&self) -> bool {
-        self.read.is_none()
-            && self.upload.is_none()
+        self.reads.is_empty()
+            && self.uploads.is_empty()
             && self.retired.is_empty()
             && !self.pressure_scan.in_progress()
     }
@@ -552,10 +559,7 @@ impl TextureStream {
     pub(crate) fn active_images(&self, slot: usize) -> [Option<AssetId<Image>>; 2] {
         [
             self.resident.get(&slot).map(|a| a.image.id()),
-            self.upload
-                .as_ref()
-                .filter(|j| j.tier.slot == slot)
-                .map(|j| j.stage.image.id()),
+            self.uploads.get(&slot).map(|j| j.stage.image.id()),
         ]
     }
 
@@ -574,8 +578,10 @@ impl TextureStream {
         if let Some(standby) = self.standby.remove_image(id) {
             self.retire(standby, Retire::StandbyInvalid);
         }
-        if let Some(upload) = &mut self.upload
-            && upload.stage.image.id() == id
+        if let Some(upload) = self
+            .uploads
+            .values_mut()
+            .find(|job| job.stage.image.id() == id)
         {
             upload.stage.authored_bytes_current = false;
         }
@@ -619,8 +625,8 @@ impl TextureStream {
                 .release_fences
                 .iter()
                 .any(|fence| fence.pending() && fence.slots.contains(&slot))
-            && !self.read.as_ref().is_some_and(|j| j.tier.slot == slot)
-            && !self.upload.as_ref().is_some_and(|j| j.tier.slot == slot)
+            && !self.reads.contains_key(&slot)
+            && !self.uploads.contains_key(&slot)
     }
 
     /// Request retirement of already unbound representations of one authored texture.
@@ -685,8 +691,8 @@ impl TextureStream {
             .values()
             .map(|a| a.tier.bytes)
             .chain(self.retired.iter().map(|a| a.tier.bytes))
-            .chain(self.read.iter().map(|j| j.tier.bytes))
-            .chain(self.upload.iter().map(|j| j.tier.bytes))
+            .chain(self.reads.values().map(|j| j.tier.bytes))
+            .chain(self.uploads.values().map(|j| j.tier.bytes))
             .chain(
                 self.release_fences
                     .iter()
@@ -1088,7 +1094,7 @@ impl TextureStream {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.poll").entered();
         let under_pressure = self.memory.as_ref().is_some_and(|a| a.pressure() > 0);
-        if let Some(upload) = &mut self.upload {
+        for upload in self.uploads.values_mut() {
             upload.update_staleness(
                 &self.demands,
                 &self.resident,
@@ -1097,7 +1103,7 @@ impl TextureStream {
             );
             upload.stale |= upload.replacement.is_some() && !upload.stage.authored_bytes_current;
         }
-        if let Some(read) = &mut self.read {
+        for read in self.reads.values_mut() {
             read.update_staleness(
                 &self.demands,
                 &self.resident,
@@ -1105,8 +1111,12 @@ impl TextureStream {
                 under_pressure,
             );
         }
-        if let Some(gpu) = self.upload.as_ref().and_then(|j| j.stage.confirmed) {
-            let job = self.upload.take().expect("confirmed upload");
+        while let Some((slot, gpu)) = self
+            .uploads
+            .iter()
+            .find_map(|(&slot, job)| job.stage.confirmed.map(|gpu| (slot, gpu)))
+        {
+            let job = self.uploads.remove(&slot).expect("confirmed upload");
             let Tier { slot, mip, .. } = job.tier;
             let next = Allocation {
                 memory: job.memory,
@@ -1150,18 +1160,55 @@ impl TextureStream {
             }
         }
 
-        let Some(read) = &mut self.read else {
-            return Ok(());
+        self.poll_reads(images)
+    }
+
+    fn poll_reads(&mut self, images: &mut Assets<Image>) -> io::Result<()> {
+        let mut slots = std::array::from_fn::<_, TEXTURE_READ_WINDOW, _>({
+            let mut pending = self.reads.keys().copied();
+            move |_| pending.next()
+        });
+        slots.sort_unstable_by_key(|slot| {
+            slot.and_then(|slot| {
+                self.demands
+                    .get(&slot)
+                    .map(|&d| Self::work_priority(slot, d))
+            })
+        });
+        let upload_window = if self.read_ahead {
+            TEXTURE_UPLOAD_WINDOW
+        } else {
+            1
         };
-        // While the upload is busy, the Task owns its completed payload and its
-        // slot keeps the original read and GPU reservations. A stale read can drain.
-        if self.upload.is_some() && !read.stale {
-            return Ok(());
+        let required_read = self.reads.iter().any(|(&slot, job)| {
+            !job.stale && self.demands.get(&slot).is_some_and(|d| d.main.is_some())
+        });
+        let mut staged = false;
+        for slot in slots.into_iter().flatten() {
+            let read = self.reads.get_mut(&slot).expect("pending read");
+            let main = self.demands.get(&slot).is_some_and(|d| d.main.is_some());
+            let may_stage = !staged
+                && self.uploads.len() < upload_window
+                && (main || !required_read || self.uploads.len() + 1 < upload_window);
+            // A completed task keeps its lease while waiting for staging. Stale
+            // work can drain independently and never consumes an upload slot.
+            if (read.stale || may_stage)
+                && let Some(result) = block_on(poll_once(&mut read.stage))
+            {
+                staged |= !read.stale;
+                self.finish_read(slot, result, images)?;
+            }
         }
-        let Some(result) = block_on(poll_once(&mut read.stage)) else {
-            return Ok(());
-        };
-        let job = self.read.take().expect("completed read");
+        Ok(())
+    }
+
+    fn finish_read(
+        &mut self,
+        slot: usize,
+        result: io::Result<TailRead>,
+        images: &mut Assets<Image>,
+    ) -> io::Result<()> {
+        let job = self.reads.remove(&slot).expect("completed read");
         let Tier { slot, mip, .. } = job.tier;
         if job.stale {
             match result {
@@ -1185,21 +1232,40 @@ impl TextureStream {
         let TailRead { read, digest } = result?;
         let tail = self.metadata[slot].layout.tail(mip).expect("scheduled mip");
         let image = images.add(tail::image_from_tail(&tail, read.bytes));
-        self.upload = Some(Job {
-            memory: job.memory,
-            tier: job.tier,
-            requested: job.requested,
-            replacement: job.replacement,
-            stale: false,
-            stage: Upload {
-                image,
-                confirmed: None,
-                digest,
-                authored_bytes_current: true,
+        let previous = self.uploads.insert(
+            slot,
+            Job {
+                memory: job.memory,
+                tier: job.tier,
+                requested: job.requested,
+                replacement: job.replacement,
+                stale: false,
+                stage: Upload {
+                    image,
+                    confirmed: None,
+                    digest,
+                    authored_bytes_current: true,
+                },
             },
-        });
+        );
+        debug_assert!(previous.is_none());
         self.note("read", slot, Some(mip), read.payload_bytes_read, None);
         Ok(())
+    }
+
+    fn work_priority(slot: usize, demand: Demand) -> (bool, std::cmp::Reverse<u32>, usize) {
+        (
+            demand.main.is_none(),
+            std::cmp::Reverse(demand.pixels),
+            slot,
+        )
+    }
+
+    fn pending_for_slot(&self, slot: usize) -> Option<(u32, bool)> {
+        self.reads
+            .get(&slot)
+            .map(|job| (job.tier.mip, job.stale))
+            .or_else(|| self.uploads.get(&slot).map(|job| (job.tier.mip, job.stale)))
     }
 
     fn schedule(&mut self) {
@@ -1208,11 +1274,16 @@ impl TextureStream {
         if let Some(account) = &self.memory {
             account.set_staged_coverage_need(None);
         }
-        let speculative = self.upload.is_some();
-        if self.read.is_some() || (speculative && !self.read_ahead) || self.device_dimension == 0 {
+        let speculative = !self.reads.is_empty() || !self.uploads.is_empty();
+        if self.reads.len() == TEXTURE_READ_WINDOW
+            || (speculative && !self.read_ahead)
+            || self.device_dimension == 0
+            || self.reads.values().any(|j| j.replacement.is_some())
+            || self.uploads.values().any(|j| j.replacement.is_some())
+        {
             return;
         }
-        if !speculative && self.schedule_minimum_coverage() {
+        if self.schedule_minimum_coverage() {
             return;
         }
         if !speculative && self.schedule_pressure_replacement() {
@@ -1246,18 +1317,28 @@ impl TextureStream {
             self.resident.values().map(|a| a.tier.bytes).sum::<u64>() + self.standby.bytes;
         // Either the current image or its pending replacement may survive (the
         // latter can still go stale). Preserve terminal headroom in both cases.
-        let pending_growth = self.upload.as_ref().map_or(0, |j| {
-            j.tier
-                .bytes
-                .saturating_sub(self.resident.get(&j.tier.slot).map_or(0, |a| a.tier.bytes))
-        });
+        let pending_tiers = self
+            .reads
+            .values()
+            .map(|j| &j.tier)
+            .chain(self.uploads.values().map(|j| &j.tier));
+        let pending_growth: u64 = pending_tiers
+            .clone()
+            .map(|tier| {
+                tier.bytes
+                    .saturating_sub(self.resident.get(&tier.slot).map_or(0, |a| a.tier.bytes))
+            })
+            .sum();
+        let pending_can_downgrade = pending_tiers.clone().any(|tier| !tier.terminal);
         let can_downgrade = self.resident.values().filter(|a| !a.tier.terminal).count();
         let mut order: Vec<_> = self.demands.iter().map(|(&slot, &d)| (slot, d)).collect();
         // Visible main before portal; within each class, largest screen extent first.
-        order.sort_unstable_by_key(|(slot, d)| {
-            (d.main.is_none(), std::cmp::Reverse(d.pixels), *slot)
-        });
+        order.sort_unstable_by_key(|&(slot, d)| Self::work_priority(slot, d));
+        let mut main_pending = false;
         for (slot, demand) in order {
+            if main_pending && demand.main.is_none() {
+                break;
+            }
             let desired = demand.requested().expect("active demand");
             let previous = self.resident.get(&slot);
             let current = previous.map(|a| a.tier.mip);
@@ -1272,11 +1353,14 @@ impl TextureStream {
                 }
                 continue;
             }
-            if let Some(upload) = self.upload.as_ref().filter(|j| j.tier.slot == slot) {
-                if upload.stale || upload.tier.mip != desired {
-                    // This higher-priority demand is still uncovered and its slot
-                    // cannot admit another request until the upload drains.
-                    return;
+            if let Some((mip, stale)) = self.pending_for_slot(slot) {
+                // Let independent main requests progress, while a changing or
+                // limited main tail still blocks lower-priority portal work.
+                if stale || mip != desired {
+                    if demand.main.is_none() {
+                        break;
+                    }
+                    main_pending = true;
                 }
                 continue;
             }
@@ -1284,7 +1368,6 @@ impl TextureStream {
             // The old image and pending retirements occupy the transient budget.
             // After the swap, this slot owns only the new allocation.
             let old_bytes = previous.map_or(0, |a| a.tier.bytes);
-            let pending_can_downgrade = self.upload.as_ref().is_some_and(|j| !j.tier.terminal);
             let active_can_downgrade =
                 can_downgrade - usize::from(previous.is_some_and(|a| !a.tier.terminal));
             let steady_free = self
@@ -1410,7 +1493,11 @@ impl TextureStream {
         let coverage = self
             .demands
             .iter()
-            .filter(|(slot, demand)| demand.main.is_some() && !self.resident.contains_key(slot))
+            .filter(|(slot, demand)| {
+                demand.main.is_some()
+                    && !self.resident.contains_key(slot)
+                    && self.pending_for_slot(**slot).is_none()
+            })
             .filter_map(|(&slot, demand)| {
                 Some((slot, *demand, self.minimum_coverage_admission(slot)?))
             })
@@ -1497,19 +1584,23 @@ impl TextureStream {
         if replacement.is_none() {
             self.blocked.remove(&slot);
         }
-        self.read = Some(Job {
-            memory,
-            tier: Tier {
-                slot,
-                mip,
-                bytes,
-                terminal,
+        debug_assert!(self.pending_for_slot(slot).is_none());
+        self.reads.insert(
+            slot,
+            Job {
+                memory,
+                tier: Tier {
+                    slot,
+                    mip,
+                    bytes,
+                    terminal,
+                },
+                requested,
+                replacement,
+                stale: false,
+                stage: task,
             },
-            requested,
-            replacement,
-            stale: false,
-            stage: task,
-        });
+        );
         let event = if replacement.is_some() {
             "request_pressure_downgrade"
         } else if requested == mip {
@@ -1699,24 +1790,24 @@ pub fn observe_gpu(
         textures.row_pitch = row_pitch;
         textures.pressure_scan = PressureScan::default();
     }
-    let uploaded = textures.upload.as_ref().and_then(|job| {
-        if job.stage.confirmed.is_some() {
-            return None;
+    let mut confirmed = [None; TEXTURE_UPLOAD_WINDOW];
+    for (observed, job) in confirmed.iter_mut().zip(textures.uploads.values()) {
+        if job.stage.confirmed.is_none()
+            && let Some(gpu) = images.get(job.stage.image.id())
+            && let Some(tail) = textures.metadata[job.tier.slot].layout.tail(job.tier.mip)
+        {
+            *observed = Some((
+                job.tier.slot,
+                job.tier.mip,
+                gpu.texture.id(),
+                tail::matches_tail(gpu, &tail),
+            ));
         }
-        let gpu = images.get(job.stage.image.id())?;
-        let tail = textures.metadata[job.tier.slot].layout.tail(job.tier.mip)?;
-        let texture = &gpu.texture;
-        Some((
-            job.tier.slot,
-            job.tier.mip,
-            texture.id(),
-            tail::matches_tail(gpu, &tail),
-        ))
-    });
-    let mut completed_upload = None;
+    }
+    let mut completed_uploads = Vec::new();
     let mut invalid_descriptor = false;
-    if let Some((slot, mip, id, valid)) = uploaded {
-        let upload = textures.upload.as_mut().expect("observed upload");
+    for (slot, mip, id, valid) in confirmed.into_iter().flatten() {
+        let upload = textures.uploads.get_mut(&slot).expect("observed upload");
         if !valid && upload.replacement.is_none() {
             invalid_descriptor = true;
         } else if !valid {
@@ -1728,7 +1819,7 @@ pub fn observe_gpu(
         upload.stage.confirmed = Some(id);
         if let Some(lease) = &mut upload.memory {
             // Render-only images have no retained CPU sidecar.
-            completed_upload = lease.confirm_upload(0, 0);
+            completed_uploads.extend(lease.confirm_upload(0, 0));
         }
         let event = if valid { "gpu_ready" } else { "gpu_invalid" };
         textures.note(event, slot, Some(mip), 0, Some(id));
@@ -1764,9 +1855,9 @@ pub fn observe_gpu(
         }
         done
     });
-    if completed_upload.is_some() || acknowledged.is_some() {
+    if !completed_uploads.is_empty() || acknowledged.is_some() {
         queue.on_submitted_work_done(move || {
-            drop((completed_upload, released));
+            drop((completed_uploads, released));
             if let Some(done) = acknowledged {
                 done.store(true, Ordering::Release);
             }
