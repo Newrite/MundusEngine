@@ -17,7 +17,7 @@ use bevy::{
     material::OpaqueRendererMethod,
     math::Affine3A,
     pbr::{
-        ForestDirectionalModel, OpaqueShadowSource, PrepareStaticMeshInstances,
+        ForestDirectionalAlpha, ForestDirectionalModel, OpaqueShadowSource, PrepareStaticMeshInstances,
         StaticMeshCanonicalRows, StaticMeshInstanceBuffers,
         StaticMeshInstanceRange, StaticMeshInstances,
     },
@@ -93,16 +93,26 @@ impl ModelAllocation {
         self.storage
     }
 
-    pub(in crate::forest_view) fn opaque_material(&self) -> Option<AssetId<StandardMaterial>> {
-        self.recipe.alpha.is_opaque().then(|| self.material.id())
+    pub(in crate::forest_view) fn directional_material(&self) -> Option<AssetId<StandardMaterial>> {
+        match self.recipe.alpha {
+            BaseAlpha::Opaque {} | BaseAlpha::Mask { .. } => Some(self.material.id()),
+            BaseAlpha::Blend { .. } => None,
+        }
     }
 
     pub(in crate::forest_view) fn directional_model(
         &self,
         storage: &StaticMeshInstances,
+        image: ModelImage,
     ) -> Option<ForestDirectionalModel> {
         let canonical = self.range.canonical_rows()?.clone();
-        (self.recipe.alpha.is_opaque() && canonical.row_count() == self.rows).then(|| {
+        let alpha = match (self.recipe.alpha, image) {
+            (BaseAlpha::Opaque {}, _) => ForestDirectionalAlpha::Opaque,
+            (BaseAlpha::Mask { cutoff }, ModelImage::Texture(image, texture)) =>
+                ForestDirectionalAlpha::Mask { image, texture, cutoff_bits: cutoff.to_bits() },
+            _ => return None,
+        };
+        (canonical.row_count() == self.rows).then(|| {
             ForestDirectionalModel {
                 storage: self.storage.into(),
                 source: OpaqueShadowSource {
@@ -112,6 +122,7 @@ impl ModelAllocation {
                 },
                 poses: storage.pose_lifetime(),
                 canonical,
+                alpha,
             }
         })
     }

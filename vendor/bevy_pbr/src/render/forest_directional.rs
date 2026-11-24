@@ -4,14 +4,17 @@
 use super::*;
 use crate::render::light::{StockShadowQueue, StockShadowQueueResult};
 use crate::{
-    SpecializedShadowMaterialPipelineCache, StaticMeshCanonicalRows, StaticMeshStockRoster,
+    PreparedMaskedShadowDraw, SpecializedShadowMaterialPipelineCache, StaticMeshCanonicalRows,
+    StaticMeshStockRoster,
 };
 use bevy_camera::visibility::RenderLayers;
+use bevy_image::Image;
 use bevy_mesh::Mesh3d;
 use bevy_render::{
     render_phase::BinnedRenderPhaseType,
     render_resource::{Buffer, RenderPipeline},
     sync_world::MainEntityHashSet,
+    texture::GpuImage,
     view::RenderShadowMapVisibleEntities,
 };
 use std::sync::{
@@ -25,6 +28,18 @@ pub struct ForestDirectionalModel {
     pub source: OpaqueShadowSource,
     pub poses: Weak<[Affine3A]>,
     pub canonical: StaticMeshCanonicalRows,
+    pub alpha: ForestDirectionalAlpha,
+}
+
+/// Shadow coverage uses the standard stock alpha program and current image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForestDirectionalAlpha {
+    Opaque,
+    Mask {
+        image: AssetId<Image>,
+        texture: TextureId,
+        cutoff_bits: u32,
+    },
 }
 
 /// The caller authenticates live placement, source bindings, and model recipe.
@@ -51,7 +66,15 @@ impl ForestDirectionalGroup {
         roster: &StaticMeshStockRoster,
         models: Box<[ForestDirectionalModel]>,
     ) -> Option<Self> {
-        if models.is_empty() || sources.len() <= models.len() {
+        let first = models.first()?;
+        if sources.len() <= models.len()
+            || models
+                .iter()
+                .any(|m| m.source.material != first.source.material || m.alpha != first.alpha)
+            || sources
+                .iter()
+                .any(|source| source.source.material != first.source.material)
+        {
             return None;
         }
         let ids: MainEntityHashSet = sources.iter().map(|member| member.main).collect();
@@ -74,15 +97,24 @@ pub struct ForestDirectionalReceipt(AtomicU64);
 
 impl ForestDirectionalReceipt {
     pub fn frame(&self) -> Option<u32> {
-        self.0
-            .load(Ordering::Acquire)
-            .checked_sub(1)?
-            .try_into()
-            .ok()
+        self.stamped_frame(1)
+    }
+
+    pub fn refusal_frame(&self) -> Option<u32> {
+        self.stamped_frame(2)
+    }
+
+    fn stamped_frame(&self, state: u64) -> Option<u32> {
+        let stamp = self.0.load(Ordering::Acquire);
+        (stamp & 3 == state).then(|| (stamp >> 2) as u32)
     }
 
     fn record(&self, frame: u32) {
-        self.0.store(u64::from(frame) + 1, Ordering::Release);
+        self.0.store((u64::from(frame) << 2) | 1, Ordering::Release);
+    }
+
+    pub fn refuse(&self, frame: u32) {
+        self.0.store((u64::from(frame) << 2) | 2, Ordering::Release);
     }
 }
 
@@ -158,6 +190,7 @@ impl ForestDirectionalCuts {
             receipts: Vec::new(),
             stock_indices: 0,
             proxy_indices: 0,
+            masked_groups: 0,
             checks: 0,
             prepare_us: 0,
         };
@@ -169,79 +202,74 @@ impl ForestDirectionalCuts {
                 continue;
             }
             prepared.checks += group.sources.len();
-            if group
-                .sources
-                .iter()
-                .any(|member| prepared.covered.contains_key(&member.main))
-            {
-                continue;
-            }
-            let originals = group
-                .sources
-                .iter()
-                .map(|member| {
-                    let poses = member.poses.as_ref()?;
-                    if !visible.entity_pair_is_visible(member.render, member.main)
-                        || stock.source(member.main, poses)? != member.source
-                    {
-                        return None;
-                    }
-                    let StockShadowQueueResult::Ready(
-                        batch,
-                        bin,
-                        _,
-                        BinnedRenderPhaseType::UnbatchableMesh,
-                    ) = queue.classify(member.main, specialized, layers)
-                    else {
-                        return None;
-                    };
-                    if !phase.has_prepared_direct_unbatchable_pair(
-                        batch.clone(),
-                        bin.clone(),
-                        member.main,
-                        member.render,
-                    ) {
-                        return None;
-                    }
-                    // The resolved static model buffer owns its actual instance
-                    // range. This inspection does not use the sparse-bin ordinal.
-                    let item = Shadow {
-                        batch_set_key: batch,
-                        bin_key: bin,
-                        representative_entity: (member.render, member.main),
-                        batch_range: 0..1,
-                        extra_index: PhaseItemExtraIndex::None,
-                    };
-                    let physical = stock.opaque(&item, member.source)?;
-                    Some((item, physical))
-                })
-                .collect::<Option<Vec<_>>>();
-            let Some(originals) = originals else {
-                continue;
-            };
-            let stock_indices = originals.iter().try_fold(0u64, |total, (_, draw)| {
-                total.checked_add(
-                    (draw.indices.len() as u64).checked_mul(draw.instances.len() as u64)?,
-                )
-            });
-            let draws = group
-                .models
-                .iter()
-                .map(|model| PreparedDraw::new(&stock, &prepared.replay, model, &originals))
-                .collect::<Option<Vec<_>>>();
-            let (Some(stock_indices), Some(draws)) = (stock_indices, draws) else {
-                continue;
-            };
-            let Some(proxy_indices) = draws.iter().try_fold(0u64, |total, draw| {
-                total.checked_add(
-                    (draw.indices.len() as u64).checked_mul(draw.instances.len() as u64)?,
-                )
-            }) else {
+            let candidate = (|| {
+                if group
+                    .sources
+                    .iter()
+                    .any(|member| prepared.covered.contains_key(&member.main))
+                {
+                    return None;
+                }
+                let originals = group
+                    .sources
+                    .iter()
+                    .map(|member| {
+                        let poses = member.poses.as_ref()?;
+                        if !visible.entity_pair_is_visible(member.render, member.main)
+                            || stock.source(member.main, poses)? != member.source
+                        {
+                            return None;
+                        }
+                        let StockShadowQueueResult::Ready(
+                            batch,
+                            bin,
+                            _,
+                            BinnedRenderPhaseType::UnbatchableMesh,
+                        ) = queue.classify(member.main, specialized, layers)
+                        else {
+                            return None;
+                        };
+                        if !phase.has_prepared_direct_unbatchable_pair(
+                            batch.clone(),
+                            bin.clone(),
+                            member.main,
+                            member.render,
+                        ) {
+                            return None;
+                        }
+                        // The resolved static model buffer owns its actual instance
+                        // range. This inspection does not use the sparse-bin ordinal.
+                        let item = Shadow {
+                            batch_set_key: batch,
+                            bin_key: bin,
+                            representative_entity: (member.render, member.main),
+                            batch_range: 0..1,
+                            extra_index: PhaseItemExtraIndex::None,
+                        };
+                        Original::resolve(world, &prepared.stamp, &stock, item, member.source)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let stock_indices = originals
+                    .iter()
+                    .try_fold(0u64, |total, draw| total.checked_add(draw.index_references))?;
+                let draws = group
+                    .models
+                    .iter()
+                    .map(|model| {
+                        PreparedDraw::new(world, &stock, &prepared.replay, model, &originals)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let proxy_indices = draws.iter().try_fold(0u64, |total, draw| {
+                    total.checked_add(
+                        (draw.indices.len() as u64).checked_mul(draw.instances.len() as u64)?,
+                    )
+                })?;
+                (proxy_indices < stock_indices).then_some((stock_indices, proxy_indices, draws))
+            })();
+            let Some((stock_indices, proxy_indices, draws)) = candidate else {
+                offer.receipt.refuse(prepared.stamp.frame);
                 continue;
             };
-            if proxy_indices >= stock_indices {
-                continue;
-            }
             prepared.stock_indices = prepared.stock_indices.checked_add(stock_indices)?;
             prepared.proxy_indices = prepared.proxy_indices.checked_add(proxy_indices)?;
             prepared.draws.extend(draws);
@@ -249,6 +277,10 @@ impl ForestDirectionalCuts {
                 .covered
                 .extend(group.sources.iter().map(|m| (m.main, m.render)));
             prepared.receipts.push(&offer.receipt);
+            prepared.masked_groups += usize::from(matches!(
+                group.models[0].alpha,
+                ForestDirectionalAlpha::Mask { .. },
+            ));
         }
         prepared.prepare_us = started.elapsed().as_micros() as u64;
         tracing::debug!(frame = prepared.stamp.frame, ?prepared.stamp.retained,
@@ -267,6 +299,7 @@ pub(in crate::render) struct PreparedForestDirectional<'w> {
     receipts: Vec<&'w ForestDirectionalReceipt>,
     stock_indices: u64,
     proxy_indices: u64,
+    masked_groups: usize,
     checks: usize,
     prepare_us: u64,
 }
@@ -304,10 +337,67 @@ impl PreparedForestDirectional<'_> {
             checked_stock_draws = self.checks, omitted_stock_draws = omitted,
             physical_proxy_draws = self.draws.len(),
             omitted_stock_indices = self.stock_indices, proxy_indices = self.proxy_indices,
+            masked_groups = self.masked_groups,
             prepare_us = self.prepare_us, encode_us = started.elapsed().as_micros() as u64,
             "current directional forest physical cut"
         );
         result.map(|_| ())
+    }
+}
+
+struct Original {
+    item: Shadow,
+    material: AssetId<StandardMaterial>,
+    effective_mesh: AssetId<Mesh>,
+    index_references: u64,
+    mask: Option<PreparedMaskedShadowDraw>,
+}
+
+impl Original {
+    fn resolve(
+        world: &World,
+        view: &ShadowOverlayView,
+        stock: &ShadowDepthSeedDraws<'_>,
+        item: Shadow,
+        source: OpaqueShadowSource,
+    ) -> Option<Self> {
+        let material = stock
+            .opaque
+            .prepared_materials?
+            .get(source.material.untyped())?;
+        let (effective_mesh, indices, mask) = match material.properties.alpha_mode {
+            AlphaMode::Opaque => {
+                let draw = stock.opaque(&item, source)?;
+                (draw.effective_mesh, draw.indices.len(), None)
+            }
+            AlphaMode::Mask(_) => {
+                let draw = PreparedMaskedShadowDraw::resolved(
+                    world,
+                    view,
+                    &item,
+                    PreparedBinnedItemKind::Unbatchable,
+                )?;
+                if draw.mesh != source.mesh
+                    || draw.material != source.material
+                    || draw.instances.len() != source.members as usize
+                {
+                    return None;
+                }
+                (draw.effective_mesh, draw.indices.len(), Some(draw))
+            }
+            _ => return None,
+        };
+        if !indices.is_multiple_of(3) {
+            return None;
+        }
+        let index_references = (indices as u64).checked_mul(u64::from(source.members))?;
+        Some(Self {
+            item,
+            material: source.material,
+            effective_mesh,
+            index_references,
+            mask,
+        })
     }
 }
 
@@ -326,10 +416,11 @@ struct PreparedDraw<'w> {
 
 impl<'w> PreparedDraw<'w> {
     fn new(
+        world: &'w World,
         stock: &ShadowDepthSeedDraws<'w>,
         replay: &RigidShadowReplay<'w>,
         target: &ForestDirectionalModel,
-        originals: &[(Shadow, OpaqueShadowDraw)],
+        originals: &[Original],
     ) -> Option<Self> {
         let (model, instances) =
             stock
@@ -344,11 +435,37 @@ impl<'w> PreparedDraw<'w> {
         let material_instances = stock.opaque.materials?;
         let prepared = stock.opaque.prepared_materials?;
         let target_material = prepared.get(target.source.material.untyped())?;
-        if !target_material.properties.shadows_enabled
-            || target_material.properties.alpha_mode != AlphaMode::Opaque
-        {
+        if !target_material.properties.shadows_enabled {
             return None;
         }
+        let alpha = match target.alpha {
+            ForestDirectionalAlpha::Opaque
+                if target_material.properties.alpha_mode == AlphaMode::Opaque =>
+            {
+                None
+            }
+            ForestDirectionalAlpha::Mask {
+                image,
+                texture,
+                cutoff_bits,
+            } => {
+                let mask = target_material.standard_shadow_mask()?;
+                if mask.image != image || mask.cutoff_bits != cutoff_bits {
+                    return None;
+                }
+                let gpu = world.get_resource::<RenderAssets<GpuImage>>()?.get(image)?;
+                let (view, sampler) =
+                    target_material.standard_base_color_binding(replay.material_allocators)?;
+                if gpu.texture.id() != texture
+                    || gpu.texture_view.id() != view
+                    || gpu.sampler.id() != sampler
+                {
+                    return None;
+                }
+                Some((image, view, sampler, cutoff_bits))
+            }
+            _ => return None,
+        };
         let mesh = target.source.mesh;
         let geometry = ShadowDrawGeometry::get(mesh, meshes, allocator)?;
         let (render_mesh, vertex, index) = geometry.stock_indexed()?;
@@ -360,23 +477,35 @@ impl<'w> PreparedDraw<'w> {
             return None;
         };
         let indices = index.range.start..index.range.start.checked_add(count)?;
-        if count == 0 || indices.end > index.range.end {
+        if count == 0 || !count.is_multiple_of(3) || indices.end > index.range.end {
             return None;
         }
-        for (item, source) in originals {
-            if source.material != target.source.material
-                || !crate::render::mesh::compatible_static_layout(
-                    meshes.get(source.effective_mesh)?,
-                    render_mesh,
-                )
-                || !uses_cooked_positions(
-                    pipelines.get_render_pipeline_descriptor(source.cached_pipeline),
-                    &render_mesh.layout.0,
-                )
-            {
+        if originals.iter().any(|source| {
+            source.material != target.source.material
+                || source.mask.as_ref().map(|mask| {
+                    (
+                        mask.image,
+                        mask.texture_view,
+                        mask.sampler,
+                        mask.cutoff_bits,
+                    )
+                }) != alpha
+        }) {
+            return None;
+        }
+        for source in originals {
+            let item = &source.item;
+            let pipeline = item.batch_set_key.pipeline;
+            if !crate::render::mesh::compatible_static_layout(
+                meshes.get(source.effective_mesh)?,
+                render_mesh,
+            ) || !uses_cooked_positions(
+                pipelines.get_render_pipeline_descriptor(pipeline),
+                &render_mesh.layout.0,
+            ) {
                 continue;
             }
-            let material = if source.command == stock.opaque.stock.depth_only {
+            let material = if item.draw_function() == stock.opaque.stock.depth_only {
                 replay.empty_group
             } else {
                 if stock.models.bound_material_slot(target.storage)
@@ -384,17 +513,25 @@ impl<'w> PreparedDraw<'w> {
                 {
                     continue;
                 }
-                material_instances.bind_group(
+                let material = material_instances.bind_group(
                     item.main_entity(),
                     prepared,
                     replay.material_allocators,
-                )?
+                )?;
+                if source
+                    .mask
+                    .as_ref()
+                    .is_some_and(|mask| material.id() != mask.material_binding)
+                {
+                    continue;
+                }
+                material
             };
             let vertex_offset = u64::from(vertex.range.start)
                 .checked_mul(render_mesh.layout.0.layout().array_stride)?;
             return Some(Self {
-                pipeline_id: source.cached_pipeline,
-                pipeline: pipelines.get_render_pipeline(source.cached_pipeline)?,
+                pipeline_id: pipeline,
+                pipeline: pipelines.get_render_pipeline(pipeline)?,
                 model,
                 material,
                 vertex: vertex.buffer,

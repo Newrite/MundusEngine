@@ -295,7 +295,7 @@ impl Models {
             return None;
         }
         let models: Box<[_]> = staged.buffers.values()
-            .filter(|model| model.opaque_material().is_some())
+            .filter(|model| model.directional_material().is_some())
             .cloned().collect();
         (!models.is_empty()).then_some(models)
     }
