@@ -17,7 +17,8 @@ use bevy::{
     material::OpaqueRendererMethod,
     math::Affine3A,
     pbr::{
-        PrepareStaticMeshInstances, StaticMeshCanonicalRows, StaticMeshInstanceBuffers,
+        ForestDirectionalModel, OpaqueShadowSource, PrepareStaticMeshInstances,
+        StaticMeshCanonicalRows, StaticMeshInstanceBuffers,
         StaticMeshInstanceRange, StaticMeshInstances,
     },
     prelude::*,
@@ -88,6 +89,33 @@ impl Deref for Model {
 }
 
 impl ModelAllocation {
+    pub(in crate::forest_view) fn storage(&self) -> Entity {
+        self.storage
+    }
+
+    pub(in crate::forest_view) fn opaque_material(&self) -> Option<AssetId<StandardMaterial>> {
+        self.recipe.alpha.is_opaque().then(|| self.material.id())
+    }
+
+    pub(in crate::forest_view) fn directional_model(
+        &self,
+        storage: &StaticMeshInstances,
+    ) -> Option<ForestDirectionalModel> {
+        let canonical = self.range.canonical_rows()?.clone();
+        (self.recipe.alpha.is_opaque() && canonical.row_count() == self.rows).then(|| {
+            ForestDirectionalModel {
+                storage: self.storage.into(),
+                source: OpaqueShadowSource {
+                    mesh: self.mesh.id(),
+                    material: self.material.id(),
+                    members: self.rows,
+                },
+                poses: storage.pose_lifetime(),
+                canonical,
+            }
+        })
+    }
+
     pub(in crate::forest_view) fn deferred_phase(&self) -> usize {
         if self.recipe.alpha.is_opaque() { 2 } else { 3 }
     }

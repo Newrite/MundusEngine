@@ -1,6 +1,7 @@
 //! Compose current forest model and stock-range proofs into one eye's whole cut.
 
 mod canonical;
+mod directional;
 mod driver;
 mod grazing;
 mod mirror;
@@ -128,10 +129,11 @@ impl ForestRuntime {
     pub(super) fn prepare_sources<'a>(
         &mut self,
         incoming: impl IntoIterator<Item = &'a ForestFrontier<PreparedMember>>,
+        directional: impl IntoIterator<Item = HlodNode>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
     ) -> SourceProgress {
-        let mut requested = BTreeSet::new();
+        let mut preferred = BTreeSet::new();
         for frontier in incoming {
             if !same_tiers(frontier.scope(), tiers) {
                 continue;
@@ -139,14 +141,16 @@ impl ForestRuntime {
             let Some(shape) = SourceShape::current(frontier, tiers) else {
                 continue;
             };
-            requested.extend(shape.requests());
+            preferred.extend(shape.requests());
         }
+        let mut requested = preferred.clone();
+        requested.extend(directional);
         if !requested.is_empty() {
             for cut in self.active.values() {
                 self.source.share(&cut.cut.roster);
             }
         }
-        self.source.advance(&requested, tiers, stream)
+        self.source.advance(&requested, &preferred, tiers, stream)
     }
 
     pub(super) fn compose(

@@ -55,6 +55,12 @@ pub use warm_opaque_shadow::WarmOpaqueShadowDraw;
 #[path = "forest_shadow_packet.rs"]
 mod forest_shadow_packet;
 pub use forest_shadow_packet::{ForestShadowHeld, ForestShadowMember, ForestShadowPacket, ForestShadowRestore, ForestShadowRoster, ForestShadowStandby, ForestShadowWork};
+#[path = "forest_directional.rs"]
+mod forest_directional;
+pub use forest_directional::{
+    ForestDirectionalCuts, ForestDirectionalGroup, ForestDirectionalModel, ForestDirectionalOffer,
+    ForestDirectionalReceipt,
+};
 
 /// The layer actually addressed by Bevy's directional shadow binding.
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]

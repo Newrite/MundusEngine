@@ -250,6 +250,13 @@ impl ForestFrontierFootprints {
         self.nodes.get(&node).copied().unwrap_or(Footprint::Unknown)
     }
 
+    pub(super) fn bounds(&self, node: HlodNode) -> Option<Bounds> {
+        match self.footprint(node) {
+            Footprint::Occupied(bounds) => Some(bounds),
+            _ => None,
+        }
+    }
+
     /// Choose a whole replacement against current complete renderer receipts.
     /// The caller pins the last applied cut and checks drawable tokens against
     /// actual residency. An old cut remains legal while another CPU window is
@@ -262,7 +269,7 @@ impl ForestFrontierFootprints {
         current: impl FnMut(&ForestFrontierReady<T>) -> bool,
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
-        self.select_inner(eye_position, bands, previous, current, prepare, false)
+        self.select_inner(self.scope, eye_position, bands, previous, current, prepare, false, |_| true)
     }
 
     /// Useful ready subtrees can acquire scoped replacement while unknown or
@@ -275,24 +282,42 @@ impl ForestFrontierFootprints {
         current: impl FnMut(&ForestFrontierReady<T>) -> bool,
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
-        self.select_inner(eye_position, bands, previous, current, prepare, true)
+        self.select_inner(self.scope, eye_position, bands, previous, current, prepare, true, |_| true)
+    }
+
+    /// Use the same authenticated footprints for another physical eye and its
+    /// caster domain. Out-of-domain branches remain in the renderer's ordinary path.
+    pub(super) fn select_directional<T>(
+        &self,
+        eye: Entity,
+        eye_position: [f32; 3],
+        bands: HlodDistanceBands,
+        previous: Option<&ForestFrontier<T>>,
+        current: impl FnMut(&ForestFrontierReady<T>) -> bool,
+        prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
+        visible: impl FnMut(Bounds) -> bool,
+    ) -> Result<ForestFrontierSelection<T>, WorldError> {
+        let scope = ForestFrontierScope { eye, ..self.scope };
+        self.select_inner(scope, eye_position, bands, previous, current, prepare, true, visible)
     }
 
     fn select_inner<T>(
         &self,
+        scope: ForestFrontierScope,
         eye_position: [f32; 3],
         bands: HlodDistanceBands,
         previous: Option<&ForestFrontier<T>>,
         mut current: impl FnMut(&ForestFrontierReady<T>) -> bool,
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
         allow_ordinary: bool,
+        visible: impl FnMut(Bounds) -> bool,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
         if !eye_position.into_iter().all(f32::is_finite) {
             return Err(WorldError::Invalid(
                 "invalid forest frontier eye position".into(),
             ));
         }
-        let previous = previous.filter(|prior| prior.scope == self.scope);
+        let previous = previous.filter(|prior| prior.scope == scope);
         let previous_draws = previous
             .into_iter()
             .flat_map(|prior| prior.entries.iter())
@@ -304,16 +329,18 @@ impl ForestFrontierFootprints {
         let retain = previous.is_some() && previous_draws.values().all(|draw| current(draw));
         let mut solver = Solver {
             footprints: self,
+            scope,
             eye_position,
             bands,
             has_outgoing: retain,
             allow_ordinary,
             previous_draws,
             prepare,
+            visible,
             entries: Vec::new(),
             demand: BTreeMap::new(),
         };
-        let result = solver.cover(self.scope.root)?;
+        let result = solver.cover(scope.root)?;
         let decision = if retain
             && (!result.preferred
                 || previous.is_some_and(|prior| same_members(&prior.entries, &solver.entries)))
@@ -321,7 +348,7 @@ impl ForestFrontierFootprints {
             ForestFrontierDecision::Retain
         } else if result.complete {
             ForestFrontierDecision::Apply(ForestFrontier {
-                scope: self.scope,
+                scope,
                 entries: solver.entries.into_boxed_slice(),
             })
         } else {
@@ -376,14 +403,16 @@ fn contains(ancestor: HlodNode, mut node: HlodNode) -> bool {
     ancestor == node
 }
 
-struct Solver<'a, T, F> {
+struct Solver<'a, T, F, V> {
     footprints: &'a ForestFrontierFootprints,
+    scope: ForestFrontierScope,
     eye_position: [f32; 3],
     bands: HlodDistanceBands,
     has_outgoing: bool,
     allow_ordinary: bool,
     previous_draws: BTreeMap<ForestFrontierMember, &'a ForestFrontierReady<T>>,
     prepare: F,
+    visible: V,
     entries: Vec<ForestFrontierEntry<T>>,
     demand: BTreeMap<(HlodNode, ForestPreparation), ForestFrontierDemand>,
 }
@@ -405,9 +434,10 @@ impl Coverage {
     };
 }
 
-impl<T, F> Solver<'_, T, F>
+impl<T, F, V> Solver<'_, T, F, V>
 where
     F: FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
+    V: FnMut(Bounds) -> bool,
 {
     fn cover(&mut self, node: HlodNode) -> Result<Coverage, WorldError> {
         use ForestPreparationIntent::{Current, Prefetch};
@@ -427,7 +457,8 @@ where
                 self.find_slabs(node, Current);
                 return Ok(self.ordinary(node));
             }
-            Footprint::Occupied(bounds) => bounds,
+            Footprint::Occupied(bounds) if (self.visible)(bounds) => bounds,
+            Footprint::Occupied(_) => return Ok(self.ordinary(node)),
         };
         let (proxy, adjacent) = self.policy(node, bounds)?;
         if proxy {
@@ -490,7 +521,7 @@ where
             ForestPreparationIntent::Current,
             Some(bounds),
         );
-        let scope = self.footprints.scope;
+        let scope = self.scope;
         let member = ForestFrontierMember { node, kind };
         if self.has_outgoing
             && let Some(previous) = self.previous_draws.get(&member)
@@ -531,7 +562,7 @@ where
         } else {
             HlodCoverage::Source
         };
-        let request = self.footprints.scope.tier.request;
+        let request = self.scope.tier.request;
         // Ask the existing band policy for its geometric prefetch window.
         // Complete here models availability for that advisory result only.
         let adjacent = self
@@ -552,7 +583,7 @@ where
         };
         for child in children {
             match self.footprints.footprint(child) {
-                Footprint::Occupied(bounds) => {
+                Footprint::Occupied(bounds) if (self.visible)(bounds) => {
                     if self.policy(child, bounds)?.0 {
                         self.demand(child, ForestPreparation::Proxy, Prefetch, Some(bounds));
                     } else {
@@ -560,7 +591,7 @@ where
                     }
                 }
                 Footprint::Unknown => self.find_slabs(child, Prefetch),
-                Footprint::Empty => {}
+                Footprint::Empty | Footprint::Occupied(_) => {}
             }
         }
         Ok(())

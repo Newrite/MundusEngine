@@ -9,7 +9,10 @@
   "exterior_shadows": {
     "cascade_count": 4,
     "first_cascade_far_meters": 40.0,
-    "c3_receiver_culling": true
+    "c3_receiver_culling": true,
+    "forest_hlod": {
+      "max_source_draws": 512
+    }
   },
   "static_shadow_lod": {
     "category": "forest-tree",

@@ -439,6 +439,14 @@ pub struct ExteriorShadows {
     pub first_cascade_far_meters: f32,
     pub c3_receiver_culling: bool,
     pub hardware_2x2_main_eye: bool,
+    pub(crate) forest_hlod: Option<DirectionalForestHlod>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DirectionalForestHlod {
+    /// Maximum original stock draws checked in each physical cascade per frame.
+    pub(crate) max_source_draws: NonZeroU32,
 }
 
 impl Default for ExteriorShadows {
@@ -448,6 +456,7 @@ impl Default for ExteriorShadows {
             first_cascade_far_meters: 40.0,
             c3_receiver_culling: false,
             hardware_2x2_main_eye: false,
+            forest_hlod: None,
         }
     }
 }
