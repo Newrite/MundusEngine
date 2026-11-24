@@ -10,6 +10,7 @@ use mundus_world::hlod::node_packet::NodePacket;
 use mundus_world::{BaseAlpha, PlacementPageId, TextureLayout};
 
 use crate::ModelSlots;
+use crate::forest_view::SparseMirrorWitness;
 use crate::geometry::MeshStream;
 use crate::texture::TextureStream;
 
@@ -41,7 +42,6 @@ pub(crate) struct ForestViewCut<'a> {
     pub space: &'a str,
     pub packet: &'a Arc<NodePacket>,
     pub coverage: ForestSourceCoverage,
-    pub renderer_packet: &'a StaticMeshPrimaryPacket,
     pub renderer_frontier: StaticMeshRangeFrontier,
 }
 
@@ -88,8 +88,9 @@ pub(crate) struct ForestResidualProjection {
 }
 
 #[derive(Clone)]
-enum ForestProjectionCompletion {
+pub(crate) enum ForestProjectionCompletion {
     Renderer(StaticMeshPrimaryPacket, StaticMeshRangeFrontier),
+    Reflected(SparseMirrorWitness),
     #[cfg(test)]
     Test,
 }
@@ -200,6 +201,7 @@ impl ForestProjectionCache {
         materials: &Assets<StandardMaterial>,
         slots: &ModelSlots,
         grant: ForestStandbyGrant,
+        completion: ForestProjectionCompletion,
     ) -> Option<()> {
         if !partition.coverage.same_members(cut.coverage) {
             return None;
@@ -293,10 +295,7 @@ impl ForestProjectionCache {
             standby: standby.clone(),
             coverage: cut.coverage,
             placement_revision: stream.placement_revision,
-            completion: ForestProjectionCompletion::Renderer(
-                cut.renderer_packet.clone(),
-                cut.renderer_frontier,
-            ),
+            completion,
         });
         Some(())
     }
@@ -516,6 +515,7 @@ impl ForestResidualProjection {
                 ForestProjectionCompletion::Renderer(packet, frontier) => packet
                     .completed_frontier()
                     .is_some_and(|(_, completed)| completed == *frontier),
+                ForestProjectionCompletion::Reflected(proof) => proof.is_current(),
                 #[cfg(test)]
                 ForestProjectionCompletion::Test => true,
             }

@@ -29,23 +29,6 @@ struct SparseSubmission {
 }
 
 impl SparseSubmission {
-    fn from_completed(
-        extracted_frame: u32,
-        request: Request,
-        frontier: StaticMeshRangeFrontier,
-        completed: Option<(u32, StaticMeshRangeFrontier)>,
-    ) -> Result<Self, &'static str> {
-        // The vendor uses the PostUpdate intent frame. Last increments it once
-        // before extraction, so compare in the intent's space.
-        if completed != Some((extracted_frame.wrapping_sub(1), frontier)) {
-            return Err("current physical mirror completion missing or wrong epoch");
-        }
-        Ok(Self {
-            extracted_frame,
-            request,
-        })
-    }
-
     fn reaches_update(extracted_frame: u32, update_frame: u32) -> bool {
         // Last increments FrameCount before Extract. A synchronous predecessor
         // therefore has this Update's label. While that predecessor is in
@@ -61,6 +44,58 @@ impl SparseSubmission {
             return Err("submitted mirror recipe changed");
         }
         Ok(self.extracted_frame)
+    }
+}
+
+struct SparseMirrorAuthority(Mutex<Option<Result<SparseSubmission, &'static str>>>);
+
+impl SparseMirrorAuthority {
+    fn new() -> Self {
+        Self(Mutex::new(Some(Err(
+            "waiting for a physical mirror submission",
+        ))))
+    }
+
+    fn publish(&self, next: Result<SparseSubmission, &'static str>) {
+        if let Ok(mut receipt) = self.0.lock()
+            && let Some(current) = receipt.as_mut()
+        {
+            *current = next;
+        }
+    }
+
+    fn read(&self) -> Result<SparseSubmission, &'static str> {
+        (*self
+            .0
+            .lock()
+            .map_err(|_| "mirror submission lock poisoned")?)
+        .ok_or("mirror submission withdrawn")?
+    }
+
+    fn withdraw(&self) {
+        if let Ok(mut receipt) = self.0.lock() {
+            *receipt = None;
+        }
+    }
+}
+
+/// Evidence of this packet's actual mirrored opaque/mask pass and receiver.
+/// A later real submission may refresh the same recipe but cannot change it.
+#[derive(Clone)]
+pub(crate) struct SparseMirrorWitness {
+    authority: Arc<SparseMirrorAuthority>,
+    observed: SparseSubmission,
+}
+
+impl SparseMirrorWitness {
+    pub(crate) fn frame(&self) -> u32 {
+        self.observed.extracted_frame
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.authority
+            .read()
+            .is_ok_and(|current| current.request == self.observed.request)
     }
 }
 
@@ -102,7 +137,7 @@ struct MirrorPacket {
     packet: StaticMeshPrimaryPacket,
     aliases: [Box<[Entity]>; 2],
     applied: AtomicU8,
-    sparse_submission: Mutex<Result<SparseSubmission, &'static str>>,
+    sparse_submission: Arc<SparseMirrorAuthority>,
 }
 
 impl View {
@@ -119,7 +154,7 @@ impl View {
             &RenderTarget,
         ),
         receiver: (&Camera, &PlanarWaterReceiver, &RenderTarget),
-    ) -> Result<(ForestViewCut<'a>, Result<u32, &'static str>), &'static str> {
+    ) -> Result<(ForestViewCut<'a>, Result<SparseMirrorWitness, &'static str>), &'static str> {
         let request = self.request.ok_or("missing prior mirror request")?;
         let installed = self.installed.as_ref().ok_or("missing mirror packet")?;
         let (camera, transform, marker, target) = camera;
@@ -152,12 +187,13 @@ impl View {
             .wanted
             .frontier()
             .ok_or("mirror wants ordinary source")?;
-        let submission = installed
-            .sparse_submission
-            .lock()
-            .map_err(|_| "mirror submission lock poisoned")
-            .and_then(|receipt| *receipt)
-            .and_then(|receipt| receipt.matches(frame, request));
+        let submission = installed.sparse_submission.read().and_then(|receipt| {
+            receipt.matches(frame, request)?;
+            Ok(SparseMirrorWitness {
+                authority: installed.sparse_submission.clone(),
+                observed: receipt,
+            })
+        });
         Ok((
             ForestViewCut {
                 source_eye: node.eye,
@@ -165,7 +201,6 @@ impl View {
                 space: input,
                 packet: &node.packet,
                 coverage,
-                renderer_packet: &installed.packet,
                 renderer_frontier: frontier,
             },
             submission,
@@ -283,6 +318,7 @@ impl View {
             )>();
         }
         old.packet.withdraw_steady();
+        old.sparse_submission.withdraw();
         for aliases in &old.aliases {
             despawn_aliases(commands, aliases, &[]);
         }
@@ -379,7 +415,7 @@ impl View {
             packet,
             aliases,
             applied: AtomicU8::new(Coverage::Source as u8),
-            sparse_submission: Mutex::new(Err("waiting for a physical mirror submission")),
+            sparse_submission: Arc::new(SparseMirrorAuthority::new()),
         }));
     }
 }
@@ -429,10 +465,12 @@ pub(super) fn install(app: &mut App, steady: bool) {
                 .after(bevy::asset::AssetEventSystems)
                 .in_set(RequestStaticMeshPrimary),
         );
-        app.sub_app_mut(RenderApp).add_systems(
-            Render,
-            record_sparse_submission.in_set(RenderSystems::PostCleanup),
-        );
+        if std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() == Ok("1") {
+            app.sub_app_mut(RenderApp).add_systems(
+                Render,
+                trace_vendor_sparse_completion.in_set(RenderSystems::PostCleanup),
+            );
+        }
     }
     app.sub_app_mut(RenderApp)
         .init_resource::<Frame>()
@@ -451,39 +489,26 @@ pub(super) fn install(app: &mut App, steady: bool) {
         );
 }
 
-fn record_sparse_submission(frame: Res<Frame>) {
-    let Some(installed) = &frame.last else {
+fn trace_vendor_sparse_completion(frame: Res<Frame>, mut printed: Local<bool>) {
+    if *printed {
+        return;
+    }
+    let Some(target) = frame.target.as_ref().filter(|target| target.trace) else {
         return;
     };
-    let receipt = (|| {
-        let target = frame
-            .target
-            .as_ref()
-            .ok_or("no current mirror extraction")?;
-        if !Arc::ptr_eq(installed, &target.packet) || !frame.planar_confirmed {
-            return Err("current physical mirror binding unconfirmed");
-        }
-        let request = target.request;
-        let frontier = request
-            .wanted
-            .frontier()
-            .ok_or("mirror wants ordinary source")?;
-        if frame.applied != request.wanted {
-            return Err("physical mirror submitted another frontier");
-        }
-        // The vendor receipt is written during Cleanup under the PostUpdate
-        // intent frame. Publish the camera recipe with its physical Extract
-        // frame only after that exact same submission has been validated.
-        SparseSubmission::from_completed(
-            target.application_frame,
-            request,
-            frontier,
-            installed.packet.completed_frontier(),
-        )
-    })();
-    if let Ok(mut current) = installed.sparse_submission.lock() {
-        *current = receipt;
+    let Ok(observed) = target.packet.sparse_submission.read() else {
+        return;
+    };
+    if observed.extracted_frame != target.application_frame {
+        return;
     }
+    let vendor_completed = target.packet.packet.completed_frontier();
+    info!(
+        app_frame = target.application_frame,
+        ?vendor_completed,
+        "forest reflected physical and advisory completion"
+    );
+    *printed = true;
 }
 
 #[expect(
@@ -835,6 +860,8 @@ fn observe(
         if let Some(last) = &frame.last {
             last.applied
                 .store(Coverage::Source as u8, Ordering::Release);
+            last.sparse_submission
+                .publish(Err("no current mirror extraction"));
         }
         return;
     };
@@ -845,6 +872,25 @@ fn observe(
     let leased = steady.as_deref().filter(|s| s.is_exclusive(eye, packet));
     let submitted =
         leased.is_none_or(|s| frame.planar_confirmed && s.submitted_current(eye, packet, &rows));
+    let source = rows.primary_source_receipt(eye, packet);
+    // The renderer validates the exact eye, packet, active frontier,
+    // physical draw counters and current stock receiver before this point.
+    // Publish under the same Extract frame as the physical receipt.
+    let sparse_submission = if !frame.planar_confirmed {
+        Err("current physical mirror binding unconfirmed")
+    } else if leased.is_none() || !submitted {
+        Err("current exclusive mirror submission incomplete")
+    } else if applied != target.request.wanted {
+        Err("physical mirror submitted another frontier")
+    } else if !source.is_some_and(|receipt| receipt.draws == [0; 6]) {
+        Err("current exclusive mirror source bounds unproved")
+    } else {
+        Ok(SparseSubmission {
+            extracted_frame: target.application_frame,
+            request: target.request,
+        })
+    };
+    target.packet.sparse_submission.publish(sparse_submission);
     if submitted {
         target
             .packet
@@ -901,7 +947,6 @@ fn observe(
             }
         }
     }
-    let source = rows.primary_source_receipt(eye, packet);
     info!(app_frame = target.application_frame,
         camera = target.request.link.mirror.to_bits(), eye = target.request.link.eye.to_bits(),
         generation = target.request.link.revision, packet = target.packet.packet.generation().get(),
@@ -936,27 +981,23 @@ mod tests {
             size: UVec2::new(640, 360),
             wanted: Coverage::Parent,
         };
-        let parent = StaticMeshRangeFrontier::Parent;
-        let stamp = SparseSubmission::from_completed(196, request, parent, Some((195, parent)))
-            .ok()
-            .unwrap();
+        let stamp = SparseSubmission {
+            extracted_frame: 196,
+            request,
+        };
+        let authority = Arc::new(SparseMirrorAuthority::new());
+        let witness = SparseMirrorWitness {
+            authority: authority.clone(),
+            observed: stamp,
+        };
+        assert!(!witness.is_current());
+        authority.publish(Ok(stamp));
+        assert!(witness.is_current());
         assert_eq!(stamp.matches(196, request), Ok(196));
         assert_eq!(stamp.matches(197, request), Ok(196));
         assert_eq!(
             stamp.matches(198, request),
             Err("stale physical mirror submission")
-        );
-        assert!(
-            SparseSubmission::from_completed(196, request, parent, Some((196, parent))).is_err()
-        );
-        assert!(
-            SparseSubmission::from_completed(
-                196,
-                request,
-                parent,
-                Some((195, StaticMeshRangeFrontier::Children)),
-            )
-            .is_err()
         );
         for changed in [
             Request {
@@ -983,11 +1024,26 @@ mod tests {
                 ..request
             },
         ] {
+            authority.publish(Ok(SparseSubmission {
+                request: changed,
+                ..stamp
+            }));
+            assert!(!witness.is_current());
             assert_eq!(
                 stamp.matches(197, changed),
                 Err("submitted mirror recipe changed")
             );
         }
+        authority.publish(Ok(SparseSubmission {
+            extracted_frame: 197,
+            ..stamp
+        }));
+        assert!(witness.is_current());
+        authority.publish(Err("physical binding no longer current"));
+        assert!(!witness.is_current());
+        authority.withdraw();
+        authority.publish(Ok(stamp));
+        assert!(!witness.is_current());
         assert!(SparseSubmission::reaches_update(u32::MAX, 0));
         assert!(!SparseSubmission::reaches_update(0, u32::MAX));
     }

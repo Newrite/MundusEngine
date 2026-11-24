@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::stream::forest_projection::{
-    ForestProjectionCache, ForestProjectionPass, ForestStandbyGrant, ForestViewCut,
+    ForestProjectionCache, ForestProjectionCompletion, ForestProjectionPass, ForestStandbyGrant,
+    ForestViewCut,
 };
 use crate::{render::water, stream::PlacementDemand};
 use bevy::{
@@ -101,7 +102,6 @@ fn select_main(
                     space: input.space,
                     packet: input.packet,
                     coverage,
-                    renderer_packet: &installed.packet,
                     renderer_frontier: wanted.frontier()?,
                 };
                 // Texture floors belong to the wanted authored cut. Material or
@@ -150,6 +150,7 @@ fn select_main(
                         max_source_draws: input.max_rows,
                         max_retained_bytes: stream.static_mesh_batch_gpu_bytes,
                     },
+                    ForestProjectionCompletion::Renderer(installed.packet.clone(), completed),
                 );
                 Some(())
             })
@@ -228,7 +229,8 @@ fn select_reflected(
                     .retain_texture_scope(pass, &cut, proof, &stream)
                     .ok_or("current forest source coverage unavailable")?;
                 keep_scope = true;
-                let submitted_frame = submission?;
+                let witness = submission?;
+                let submitted_frame = witness.frame();
                 if !node.reflection.tier_is_ready(
                     cut.renderer_frontier,
                     &node.packet,
@@ -252,6 +254,7 @@ fn select_reflected(
                             max_source_draws: input.max_rows,
                             max_retained_bytes: stream.static_mesh_batch_gpu_bytes,
                         },
+                        ForestProjectionCompletion::Reflected(witness),
                     )
                     .ok_or("exact source standby unavailable")?;
                 Ok(submitted_frame)

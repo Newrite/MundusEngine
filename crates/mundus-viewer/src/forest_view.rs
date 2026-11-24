@@ -2,6 +2,7 @@
 
 pub(crate) mod frontier;
 mod reflection;
+pub(crate) use reflection::SparseMirrorWitness;
 pub(crate) mod runtime;
 mod sparse;
 mod upper;
