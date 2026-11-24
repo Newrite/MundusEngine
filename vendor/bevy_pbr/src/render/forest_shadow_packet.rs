@@ -218,11 +218,24 @@ impl ForestShadowPacket {
                 return None;
             }
             if i == 0 {
-                *gate = ("prepared unbatchable depth-only carrier", Some(member.main));
-                if !matches!(kind, BinnedRenderPhaseType::UnbatchableMesh)
-                    || batch.draw_function != stock.opaque.stock.depth_only
-                {
+                *gate = ("unbatchable stock carrier", Some(member.main));
+                if !matches!(kind, BinnedRenderPhaseType::UnbatchableMesh) {
                     return None;
+                }
+                // StandardMaterial registers a prepass fragment shader. Its opaque
+                // pipeline can be fragmentless while its stock tuple still binds
+                // the material at group 3. The packet replaces only model group 2.
+                if batch.draw_function == stock.opaque.stock.material {
+                    *gate = (
+                        "matching carrier and packet material rows",
+                        Some(member.main),
+                    );
+                    if member.source.material != target.material
+                        || models.bound_material_slot(storage) != Some(material.binding.slot)
+                        || models.bound_material_slot(member.main) != Some(material.binding.slot)
+                    {
+                        return None;
+                    }
                 }
                 let cached = batch.pipeline;
                 let item = Shadow {
@@ -232,7 +245,25 @@ impl ForestShadowPacket {
                     batch_range: 0..1,
                     extra_index: PhaseItemExtraIndex::None,
                 };
-                stock.opaque(&item, member.source)?;
+                if let Err(reason) = stock.opaque.resolve_with_depth_pipeline(
+                    &item,
+                    member.source,
+                    true,
+                    Some(stock.prepass),
+                ) {
+                    use OpaqueShadowMismatch::*;
+                    let label = match reason {
+                        QueueItem => "stock carrier queue item",
+                        ShadowLod => "stock carrier effective LOD",
+                        Preprocessing => "stock carrier preprocessing",
+                        ModelRange => "stock carrier model range",
+                        Material => "stock carrier material bind group",
+                        MeshBuffers => "stock carrier effective indexed geometry",
+                        Pipeline => "stock carrier rigid depth pipeline",
+                    };
+                    *gate = (label, Some(member.main));
+                    return None;
+                }
                 carrier = Some((member.main, cached));
             }
         }
