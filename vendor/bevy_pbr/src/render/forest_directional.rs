@@ -126,11 +126,31 @@ impl ForestDirectionalReceipt {
     fn set(&self, frame: u32, state: u64) {
         let _ = self
             .0
-            .fetch_update(Ordering::Release, Ordering::Relaxed, |previous| {
+            .try_update(Ordering::Release, Ordering::Relaxed, |previous| {
                 let elapsed = frame.wrapping_sub((previous >> 2) as u32);
                 (previous == 0 || elapsed <= i32::MAX as u32)
                     .then_some((u64::from(frame) << 2) | state)
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ForestDirectionalReceipt;
+
+    #[test]
+    fn late_completion_cannot_reactivate_a_refused_cut() {
+        let receipt = ForestDirectionalReceipt::default();
+        receipt.record(u32::MAX);
+        assert_eq!(receipt.frame(), Some(u32::MAX));
+
+        receipt.refuse(0);
+        receipt.record(u32::MAX);
+        assert_eq!(receipt.refusal_frame(), Some(0));
+        assert_eq!(receipt.frame(), None);
+
+        receipt.record(1);
+        assert_eq!(receipt.frame(), Some(1));
     }
 }
 

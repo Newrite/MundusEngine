@@ -660,7 +660,6 @@ mod tests {
             main_pixels: 0,
             main_forest_lod: 0,
             members: Vec::new(),
-            poses: Arc::downgrade(&Arc::<[bevy::math::Affine3A]>::from([])),
             main_detail: None,
         };
         let pixels = demand.main_draw_pixels(&draw);
