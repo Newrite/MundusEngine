@@ -14,7 +14,6 @@ use bevy::{
 use mundus_world::Bounds;
 use std::{
     collections::{BTreeSet, VecDeque},
-    ops::Bound::{Excluded, Unbounded},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -82,7 +81,6 @@ pub(super) struct Prefetch {
     pub(super) paired_indices: HashMap<AssetId<Mesh>, PairedIndexSource>,
     // Only confirmed, charged CPU payloads. Generation order visits older sources first.
     pub(super) paired_host_leases: BTreeMap<u64, (AssetId<Mesh>, crate::memory::Lease)>,
-    paired_host_cursor: Option<u64>,
     retiring_paired_host: VecDeque<(Arc<[u32]>, crate::memory::Lease)>,
     pub(super) budget: u64,
     error_texels: f32,
@@ -182,14 +180,23 @@ impl MeshStream {
         let Some(source) = self.shadow.paired_indices.remove(&id) else {
             return;
         };
-        let Some((_, mut lease)) = self
+        let Some((_, lease)) = self
             .shadow
             .paired_host_leases
             .remove(&source.certificate.generation)
         else {
             return;
         };
-        let mut indices = source.indices.expect("paired host lease owns a payload");
+        let indices = source.indices.expect("paired host lease owns a payload");
+        self.retire_paired_host_payload(indices, lease);
+    }
+
+    fn retire_paired_host_payload(
+        &mut self,
+        mut indices: Arc<[u32]>,
+        mut lease: crate::memory::Lease,
+    ) {
+        // Exclusive Arc access also rules out a Weak owner retaining the allocation.
         if Arc::get_mut(&mut indices).is_some() {
             drop(indices);
             drop(lease);
@@ -221,32 +228,21 @@ impl MeshStream {
                 .as_ref()
                 .is_none_or(|account| account.host_reclaim_pressure() == 0)
         {
-            self.shadow.paired_host_cursor = None;
             return;
         }
         let _ = budget.run(|| {
-            let leases = &mut self.shadow.paired_host_leases;
-            let (generation, id) = self
-                .shadow
-                .paired_host_cursor
-                .and_then(|cursor| leases.range((Excluded(cursor), Unbounded)).next())
-                .or_else(|| leases.first_key_value())
-                .map(|(&generation, &(id, _))| (generation, id))?;
-            self.shadow.paired_host_cursor = Some(generation);
+            let (_, (id, lease)) = self.shadow.paired_host_leases.pop_first()?;
             let source = self
                 .shadow
                 .paired_indices
                 .get_mut(&id)
                 .expect("charged paired source");
+            // Stop creating upload borrows while the current render owner drains.
             let indices = source
                 .indices
-                .as_mut()
+                .take()
                 .expect("paired host lease owns a payload");
-            // Exclusive Arc access also rules out a Weak owner retaining the allocation.
-            if Arc::get_mut(indices).is_some() {
-                drop(source.indices.take());
-                drop(leases.remove(&generation));
-            }
+            self.retire_paired_host_payload(indices, lease);
             Some(())
         });
     }
@@ -850,6 +846,9 @@ mod tests {
         assert_eq!(mesh.host_reclaim_pressure(), 4);
         reclaim(&mut stream);
         assert_eq!(mesh.host_headroom(0, false), host);
+        assert!(stream.shadow.paired_indices[&id].indices.is_none());
+        assert_eq!(mesh.host_reclaim_pressure(), 0);
+        assert_eq!(stream.shadow.retiring_paired_host.len(), 1);
         drop(render);
         reclaim(&mut stream);
         assert_eq!(mesh.host_headroom(0, false), host);
@@ -857,7 +856,7 @@ mod tests {
         reclaim(&mut stream);
         assert_eq!(mesh.host_headroom(0, false), host + 12);
         assert_eq!(mesh.host_reclaim_pressure(), 0);
-        assert!(stream.shadow.paired_indices[&id].indices.is_none());
+        assert!(stream.shadow.retiring_paired_host.is_empty());
         assert_eq!(stream.shadow.paired_indices[&id].certificate, certificate);
         assert_eq!(stream.paired_shadow_source(), Some(id));
         assert!(stream.memory_leases.contains_key(&generation));
