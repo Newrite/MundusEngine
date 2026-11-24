@@ -190,11 +190,13 @@ pub struct MeshStream {
     demand: BTreeMap<usize, Demand>,
     // One pinned coarse plus at most one selected detail per demanded asset.
     live: BTreeMap<Tier, Loaded>,
-    // Optional previous detail. It is unavailable to direct draws and yields
-    // to active allocations. Retirement waits for render acknowledgement.
+    // The view policy exposes at most one optional detail per slot. Its
+    // historical cap keeps the same spatial, planar and shadow candidate
+    // sets. Other eligible exact tiers can stay dormant in the shared budget.
     retained: BTreeMap<usize, RetainedDetail>,
     retained_bytes: u64,
     retained_budget: u64,
+    standby: retention::DormantMeshes,
     main_detail: main_detail::MainDetail,
     shadow: shadow::Prefetch,
     forest: Option<forest::ForestMeshes>,
@@ -266,6 +268,7 @@ impl MeshStream {
             retained: default(),
             retained_bytes: 0,
             retained_budget: 0,
+            standby: default(),
             main_detail: default(),
             shadow: default(),
             forest: None,
@@ -383,16 +386,36 @@ impl MeshStream {
             .get(id)
             .is_some_and(|s| self.held.contains_key(s))
     }
-    pub fn released(&self, id: &str) -> bool {
+    pub(crate) fn demand_withdrawn(&self, id: &str) -> bool {
         self.slots.get(id).is_some_and(|slot| {
             !self.demand.contains_key(slot)
                 && self.active(*slot).is_none()
                 && !self.retained.contains_key(slot)
                 && !self.shadow.loaded.contains_key(slot)
-                && !self.retired.iter().any(|(r, ..)| r.tier.slot == *slot)
                 && !self.has_pending_slot(*slot)
         })
     }
+
+    pub(crate) fn standby_handle(&self, id: &str, level: usize) -> Option<AssetId<Mesh>> {
+        self.standby.handle(Tier {
+            slot: *self.slots.get(id)?,
+            level,
+        })
+    }
+
+    pub(crate) fn retirement_pending(&self, id: AssetId<Mesh>) -> bool {
+        self.retired.iter().any(|(_, retired, _)| *retired == id)
+    }
+
+    #[cfg(test)]
+    fn released(&self, id: &str) -> bool {
+        self.demand_withdrawn(id)
+            && self.slots.get(id).is_some_and(|slot| {
+                !self.standby.contains_slot(*slot)
+                    && !self.retired.iter().any(|(r, ..)| r.tier.slot == *slot)
+            })
+    }
+
     fn active(&self, slot: usize) -> Option<&Loaded> {
         self.live
             .range(
@@ -599,7 +622,7 @@ impl MeshStream {
     }
 
     fn taint_authored_mesh(&mut self, id: AssetId<Mesh>) {
-        let mut changed = false;
+        let mut changed = self.invalidate_standby_mesh(id);
         if let Some(job) = self
             .jobs
             .values_mut()
@@ -791,6 +814,7 @@ impl MeshStream {
             .values()
             .map(|l| l.allocation.bytes)
             .chain(std::iter::once(self.retained_bytes))
+            .chain(std::iter::once(self.standby.bytes))
             .chain(std::iter::once(self.shadow.loaded_bytes))
             .chain(
                 self.forest
@@ -872,6 +896,7 @@ impl MeshStream {
             self.held.remove(&slot);
             self.failed_detail.remove(&slot);
             self.main_detail.failed.remove(&slot);
+            self.refresh_standby_demand(slot);
             self.note("demand", Tier { slot, level }, None, None, 0, None);
         }
         self.check_main_budget()
@@ -946,7 +971,7 @@ impl MeshStream {
             let gone = !self.demand.contains_key(&tier.slot);
             if gone {
                 let loaded = self.live.remove(&tier).expect("selected allocation");
-                self.retire(loaded, "evict");
+                self.preserve_standby(loaded, "evict");
             } else {
                 self.displace_detail(tier);
                 self.note_current(tier.slot, "downgrade");
@@ -979,7 +1004,13 @@ impl MeshStream {
         }
         // Retiring allocations remain charged through the renderer fence. New
         // work can use independent headroom while those allocations drain.
-        if self.max_buffer_size.is_none() || !self.can_start_mesh(ManagedMeshPriority::Coverage) {
+        if self.max_buffer_size.is_none() {
+            return;
+        }
+        // Confirmed warm transfers use the same frame budget as other handoffs,
+        // independently of read and upload positions.
+        self.restore_standby(budget);
+        if !self.can_start_mesh(ManagedMeshPriority::Coverage) {
             return;
         }
         self.clear_memory_coverage();
@@ -1026,12 +1057,22 @@ impl MeshStream {
             } else {
                 growth_free
             };
-            let reclaimable = free + self.retained_bytes + shadow_bytes;
+            let reclaimable = free
+                .saturating_add(self.retained_bytes)
+                .saturating_add(self.standby.bytes)
+                .saturating_add(shadow_bytes);
+            let wanted = if current.is_some() { d.level() } else { coarse };
+            let exact = Tier {
+                slot,
+                level: wanted,
+            };
+            if self.standby.contains(exact) {
+                // The warmed tier was deferred, or its pinned coarse was
+                // restored earlier this update. Never duplicate its backing.
+                continue;
+            }
             if cold_main && self.memory.is_some() {
-                let tier = Tier {
-                    slot,
-                    level: coarse,
-                };
+                let tier = exact;
                 if self.jobs.contains_key(&tier) {
                     continue;
                 }
@@ -1070,7 +1111,6 @@ impl MeshStream {
                     continue;
                 }
             }
-            let wanted = if current.is_some() { d.level() } else { coarse };
             if self.failed_detail.get(&slot) == Some(&wanted) {
                 continue;
             }
@@ -1099,7 +1139,8 @@ impl MeshStream {
                         || (range.bytes <= reclaimable
                             && range.read_bound <= self.budgets.read_bytes
                             && self.device_fits(tier)
-                            && !self.live.contains_key(&tier)))
+                            && !self.live.contains_key(&tier)
+                            && !self.standby.contains(tier)))
                     .then_some((tier, range))
                 });
             if current.is_none() && best.is_none() {
@@ -1124,6 +1165,9 @@ impl MeshStream {
                             level: coarse,
                         });
                         continue;
+                    }
+                    if self.reclaim_standby(bytes.saturating_sub(free)) {
+                        return;
                     }
                     if self.release_forest_bytes(bytes.saturating_sub(free)) {
                         return;
@@ -1165,6 +1209,12 @@ impl MeshStream {
                             && self.device_fits(Tier { slot, level }))
                         .then_some(range.bytes)
                     });
+                    if let Some(bytes) = after_release
+                        && bytes > free
+                        && self.reclaim_standby(bytes - free)
+                    {
+                        return;
+                    }
                     if shadow_bytes > 0
                         && let Some(bytes) = after_release
                         && bytes > free
@@ -1216,6 +1266,9 @@ impl MeshStream {
                         continue;
                     }
                     self.held.remove(&slot);
+                    if self.reclaim_standby(range.bytes - free) {
+                        return;
+                    }
                     if shadow_bytes > 0 {
                         self.release_shadow_bytes(range.bytes - free);
                     } else {
@@ -1237,7 +1290,7 @@ impl MeshStream {
             }
         }
         if !self.ready_deferred && self.memory_coverage.is_none() {
-            self.schedule_shadow(growth_free);
+            self.schedule_shadow_with_budget(growth_free, budget);
         }
     }
 
@@ -1278,6 +1331,7 @@ impl MeshStream {
         let old = self.live.remove(&detail).expect("selected detail");
         self.retire(old, "retire");
         self.note_current(detail.slot, "downgrade");
+        self.refresh_standby_demand(detail.slot);
     }
 
     fn reclaim_memory(&mut self, texture_standby: bool) {
@@ -1286,6 +1340,9 @@ impl MeshStream {
             .as_ref()
             .map_or(0, crate::memory::Account::pressure);
         if bytes == 0 || !self.retired.is_empty() {
+            return;
+        }
+        if self.reclaim_standby(bytes) {
             return;
         }
         self.release_retained_bytes(bytes);
@@ -1634,6 +1691,9 @@ pub fn observe_gpu(
         error!("mesh streaming: {error}");
         world.write_message(AppExit::error());
         return;
+    }
+    if device.is_changed() {
+        stream.invalidate_standby_device();
     }
     stream.reclaim_native_retained(
         texture_standby,

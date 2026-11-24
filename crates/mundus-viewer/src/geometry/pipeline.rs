@@ -697,7 +697,10 @@ impl MeshStream {
         } else {
             ManagedMeshPriority::Ordinary
         };
-        if !self.can_start_mesh(admission_priority) || self.jobs.contains_key(&tier) {
+        if !self.can_start_mesh(admission_priority)
+            || self.jobs.contains_key(&tier)
+            || self.standby.contains(tier)
+        {
             return false;
         }
         let host_retained_bytes = if let Some(account) = &self.memory {

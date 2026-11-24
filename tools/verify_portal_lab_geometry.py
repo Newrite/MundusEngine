@@ -81,16 +81,35 @@ def verify(rows, ranges, loose, limited):
         require(not loose or actual == logical, f"{mesh}: loose range reads amplified payload")
 
     live = {}
+    private_ready = None
+    private_standby = False
+    private_reused = None
+    private_revisit = False
+    private_released = False
     for row in rows:
         event, handle = row["event"], row["mesh_handle"]
         allocation = (row["mesh"], row["lod"], ranges[row["mesh"]][int(row["lod"])][2])
         if event == "gpu_ready":
             require(handle and handle not in live, "duplicate or missing GPU mesh handle")
             live[handle] = allocation
+            if row["mesh"] == COURTYARD_MESH and private_ready is None:
+                private_ready = (handle, row["generation"])
         if event == "attach":
             require(live.get(handle) == allocation, "placement references an unavailable GPU mesh")
+            if row["mesh"] == COURTYARD_MESH and private_ready is not None:
+                private_revisit |= ((handle, row["generation"]) == private_reused and not private_released
+                                    or private_released and handle != private_ready[0])
         if event == "gpu_release":
             require(live.pop(handle, None) == allocation, "GPU release has no live mesh allocation")
+            private_released |= (handle, row["generation"]) == private_ready
+        if row["mesh"] == COURTYARD_MESH and (handle, row["generation"]) == private_ready:
+            if event == "standby":
+                require(live.get(handle) == allocation, "standby mesh lacks live GPU storage")
+                private_standby = True
+            elif event == "reuse_standby":
+                require(private_standby and live.get(handle) == allocation and not private_released,
+                        "courtyard-only mesh reused without matching live standby")
+                private_reused = private_ready
         require(sum(item[2] for item in live.values()) <= int(row["gpu_reserved_bytes"]),
                 "live GPU mesh allocations exceed reservation")
 
@@ -116,11 +135,8 @@ def verify(rows, ranges, loose, limited):
         require(events("upgrade", SHARED_MESH) and events("downgrade", SHARED_MESH),
                 "mesh detail never made both visual transitions")
 
-    private = events("gpu_ready", COURTYARD_MESH)
-    released = {row["mesh_handle"] for row in events("gpu_release", COURTYARD_MESH)}
-    require(len(private) >= 2 and private[0]["mesh_handle"] in released and
-            private[0]["mesh_handle"] != private[-1]["mesh_handle"],
-            "courtyard-only mesh did not release and reload a distinct GPU handle")
+    require(private_revisit,
+            "courtyard-only mesh lacks a warm rebind or a fresh rebind after GPU retirement")
     placement_poses(rows)
 
     return (len(reads), sum(int(row["logical_bytes"]) for row in reads),

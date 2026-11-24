@@ -389,10 +389,18 @@ impl MeshProof {
         {
             return Err("courtyard eviction left a former placement entity alive".into());
         }
-        if !geometry.runtime()?.released(OBELISK.base) {
+        let runtime = geometry.runtime()?;
+        if !runtime.demand_withdrawn(OBELISK.base) {
             return Ok(false);
         }
-        self.write("released", geometry.binding(rooms, OBSERVATORY)?, 0)?;
+        let obelisk = initial.bindings[2];
+        let event = match runtime.standby_handle(OBELISK.base, obelisk.lod) {
+            Some(mesh) if mesh == obelisk.mesh => "detached_warm",
+            Some(_) => return Err("withdrawn obelisk changed its exact standby mesh ID".into()),
+            None if runtime.retirement_pending(obelisk.mesh) => return Ok(false),
+            None => "released",
+        };
+        self.write(event, geometry.binding(rooms, OBSERVATORY)?, 0)?;
         Ok(true)
     }
 
@@ -407,12 +415,18 @@ impl MeshProof {
                 .iter()
                 .zip(initial.bindings)
                 .any(|(after, before)| !after.same_record(before) || after.entity == before.entity)
-            || bindings[2].mesh == initial.bindings[2].mesh
         {
-            return Err(
-                "courtyard reload changed a record or reused an evicted render entity or mesh"
-                    .into(),
-            );
+            return Err("courtyard reload changed a record or reused a despawned entity".into());
+        }
+        let (before, after) = (initial.bindings[2], bindings[2]);
+        if after.mesh != before.mesh {
+            let runtime = geometry.runtime()?;
+            if runtime.standby_handle(OBELISK.base, before.lod) == Some(before.mesh) {
+                return Err("courtyard reload bypassed the valid exact standby mesh".into());
+            }
+            if runtime.retirement_pending(before.mesh) {
+                return Ok(false);
+            }
         }
         let Some(count) = geometry.static_instances(bindings[0])? else {
             return Ok(false);

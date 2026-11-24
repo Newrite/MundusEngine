@@ -236,6 +236,7 @@ impl MeshStream {
                 .shadow
                 .paired_indices
                 .get_mut(&id)
+                .or_else(|| self.standby.paired_source_mut(id))
                 .expect("charged paired source");
             // Stop creating upload borrows while the current render owner drains.
             let indices = source
@@ -295,7 +296,8 @@ impl MeshStream {
         slot: usize,
     ) -> Option<(usize, CookedMeshBounds)> {
         let (vfs, index) = pages.source();
-        if !Arc::ptr_eq(index, &self.index)
+        if self.standby.contains_mesh(id)
+            || !Arc::ptr_eq(index, &self.index)
             || !self.vfs.is_packed_snapshot()
             || !vfs.is_packed_snapshot()
         {
@@ -551,7 +553,7 @@ impl MeshStream {
                 .sum::<u64>()
     }
 
-    pub(super) fn demote_or_retire(&mut self, loaded: Loaded, event: &str) {
+    pub(super) fn demote_or_preserve(&mut self, loaded: Loaded, event: &str) {
         let tier = loaded.allocation.tier;
         if self.shadow.wanted.get(&tier.slot) == Some(&tier.level)
             && !self.shadow.loaded.contains_key(&tier.slot)
@@ -560,7 +562,7 @@ impl MeshStream {
             self.mark_full_detail_change(tier);
             self.publish_shadow(loaded, "shadow_demote");
         } else {
-            self.retire(loaded, event);
+            self.preserve_standby(loaded, event);
         }
     }
 
@@ -581,13 +583,7 @@ impl MeshStream {
     }
 
     pub(super) fn promote_shadow(&mut self, slot: usize) {
-        let mut next = self
-            .shadow
-            .loaded
-            .remove(&slot)
-            .expect("shadow allocation")
-            .loaded;
-        self.shadow.loaded_bytes -= next.allocation.bytes;
+        let mut next = self.take_shadow(slot);
         next.allocation.owner = Owner::Visible;
         // The ownership event is written after insertion so total reservation
         // includes this same physical buffer throughout the exchange.
@@ -619,31 +615,31 @@ impl MeshStream {
             if r.authored_bytes_current && self.wants_main_detail(r.tier, r.bytes) {
                 self.transfer_ready(slot, Self::retain_shadow_for_main_detail, budget);
             } else {
-                self.retire_shadow(slot);
+                let loaded = self.take_shadow(slot);
+                self.preserve_standby(loaded, "shadow_retire");
             }
         }
     }
 
     fn retain_shadow_for_main_detail(&mut self, slot: usize) {
-        let loaded = self
-            .shadow
-            .loaded
-            .remove(&slot)
-            .expect("shadow allocation")
-            .loaded;
-        self.shadow.loaded_bytes -= loaded.allocation.bytes;
+        let loaded = self.take_shadow(slot);
         self.publish_main_detail(loaded, "shadow_share_main_detail");
     }
 
-    fn retire_shadow(&mut self, slot: usize) -> u64 {
+    fn take_shadow(&mut self, slot: usize) -> Loaded {
         let loaded = self
             .shadow
             .loaded
             .remove(&slot)
             .expect("confirmed shadow allocation")
             .loaded;
+        self.shadow.loaded_bytes -= loaded.allocation.bytes;
+        loaded
+    }
+
+    fn retire_shadow(&mut self, slot: usize) -> u64 {
+        let loaded = self.take_shadow(slot);
         let bytes = loaded.allocation.bytes;
-        self.shadow.loaded_bytes -= bytes;
         self.retire(loaded, "shadow_retire");
         bytes
     }
@@ -679,9 +675,12 @@ impl MeshStream {
         }
     }
 
-    pub(super) fn schedule_shadow(&mut self, free: u64) {
-        if !self.can_start_mesh(super::ManagedMeshPriority::Ordinary)
-            || !self.shadow.admit
+    pub(super) fn schedule_shadow_with_budget(
+        &mut self,
+        free: u64,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
+    ) {
+        if !self.shadow.admit
             || self.shadow.wanted.is_empty()
             || self.demand.iter().any(|(&slot, d)| {
                 self.active(slot)
@@ -690,7 +689,9 @@ impl MeshStream {
         {
             return;
         }
-        let room = free.min(self.shadow.budget.saturating_sub(self.shadow_reserved()));
+        let shadow_room = self.shadow.budget.saturating_sub(self.shadow_reserved());
+        let room = free.min(shadow_room);
+        let can_start = self.can_start_mesh(super::ManagedMeshPriority::Ordinary);
         let mut idle_bytes = None;
         for (&slot, &level) in &self.shadow.wanted {
             let tier = Tier { slot, level };
@@ -707,7 +708,16 @@ impl MeshStream {
             }
             let range = self.mesh_range(tier);
             let bytes = range.bytes;
-            if range.read_bound > self.budgets.read_bytes || !self.device_fits(tier) {
+            if bytes <= shadow_room && self.standby.contains(tier) {
+                let done = budget.run(|| {
+                    let loaded = self.take_standby(tier)?;
+                    self.publish_shadow(loaded, "shadow_reuse_standby");
+                    Some(())
+                });
+                self.ready_deferred |= done.is_none();
+                return;
+            }
+            if !can_start || range.read_bound > self.budgets.read_bytes || !self.device_fits(tier) {
                 continue;
             }
             if let Some(account) = &self.memory

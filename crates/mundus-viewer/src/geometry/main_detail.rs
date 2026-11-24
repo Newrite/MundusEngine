@@ -471,10 +471,11 @@ impl MeshStream {
         &mut self,
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
     ) {
-        if self.ready_deferred || !self.can_start_mesh(super::ManagedMeshPriority::Ordinary) {
+        if self.ready_deferred {
             return;
         }
         let free = self.free_gpu_bytes();
+        let can_start = self.can_start_mesh(super::ManagedMeshPriority::Ordinary);
         let next = self
             .main_detail
             .wanted
@@ -492,16 +493,23 @@ impl MeshStream {
                     return None;
                 }
                 let range = self.mesh_range(tier);
-                (range.bytes <= free
-                    && range.read_bound <= self.budgets.read_bytes
-                    && self.device_fits(tier)
+                ((self.standby.contains(tier)
+                    || (can_start
+                        && range.bytes <= free
+                        && range.read_bound <= self.budgets.read_bytes
+                        && self.device_fits(tier)))
                     && self.wants_main_detail(tier, range.bytes))
                 .then_some((tier, savings, range))
             })
             .max_by_key(|&(tier, savings, _)| (savings, std::cmp::Reverse(tier.slot)));
         if let Some((tier, _, range)) = next {
-            let admitted =
-                budget.run(|| Some(self.start(tier, tier.level, Owner::MainDetail, range)));
+            let admitted = budget.run(|| {
+                if let Some(loaded) = self.take_standby(tier) {
+                    self.publish_main_detail(loaded, "main_detail_reuse_standby");
+                    return Some(true);
+                }
+                Some(self.start(tier, tier.level, Owner::MainDetail, range))
+            });
             self.ready_deferred |= admitted.is_none();
         }
     }
