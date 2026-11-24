@@ -1,11 +1,12 @@
-//! Physical C2 working set from the exact current primary stock footprint.
+//! Physical C2 working set from independently verified current stock views.
 
 use super::{
     C2Restore, DepthWrite, EncodedTile, IoResult, Owner, Plan, ReceiverFootprint, Restore,
     StaticTileAtlas, Status, TileCoord, TilePages, encode_native, next_restore_job, packed,
 };
 use bevy::{
-    pbr::{ShadowOverlayView, ViewLightEntities, ViewShadowBindings},
+    diagnostic::FrameCount,
+    pbr::{ShadowOverlayView, ViewLightEntities, ViewShadowBindings, linked_planar_shadow_camera},
     prelude::*,
     render::{
         camera::ExtractedCamera,
@@ -25,9 +26,30 @@ use std::{
 pub(in super::super) struct C2AtlasDemand;
 
 #[derive(Clone, Copy)]
-pub(super) struct View {
-    pub(super) frame: u32,
-    projection: Projection,
+pub(in super::super) enum C2Eye {
+    Primary,
+    Mirror,
+}
+
+impl C2Eye {
+    pub(in super::super) fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Eq, PartialEq)]
+pub(in super::super) struct View {
+    pub(in super::super) camera: Entity,
+    pub(in super::super) shadow: ShadowOverlayView,
+}
+
+impl View {
+    fn projection(&self) -> Projection {
+        Projection {
+            clip: self.shadow.clip_from_world,
+            size: self.shadow.size,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -36,23 +58,42 @@ struct Projection {
     size: [u32; 2],
 }
 
-pub(super) fn collect_primary_view(world: &mut World) {
+pub(super) fn collect_views(world: &mut World) {
     let source = world
         .get_resource::<C2Restore>()
         .map_or_else(|| world.resource::<Restore>(), |c2| &c2.0);
-    let view = source
-        .owner
-        .as_ref()
-        .cloned()
-        .and_then(|owner| primary_view(world, &owner));
+    let mirror_enabled = source.c2_mirror_table_bytes.is_some();
+    let views = source.owner.clone().map_or([None, None], |owner| {
+        let Some(camera) = primary_camera(world, &owner) else {
+            return [None, None];
+        };
+        let primary = stock_view(world, camera, owner.sun);
+        let mirror = if mirror_enabled {
+            linked_planar_shadow_camera(world, camera)
+                .and_then(|camera| stock_view(world, camera, owner.sun))
+        } else {
+            None
+        };
+        [primary, mirror]
+    });
+    let frame = world.resource::<FrameCount>().0;
     if let Some(mut c2) = world.get_resource_mut::<C2Restore>() {
-        c2.0.c2_view = view;
+        let restore = &mut c2.0;
+        // Publish an exact cut immediately when its requested layers were
+        // already fenced. Only the later atlas owner reads, polls and writes.
+        if let Some(limit) = restore.c2_mirror_table_bytes
+            && let super::Phase::C2(working) = &mut restore.phase
+            && let Err(error) = working.select_views(&views, Some(limit), frame)
+        {
+            restore.fail(error.to_string());
+        }
+        restore.c2_views = views;
     } else {
-        world.resource_mut::<Restore>().c2_view = view;
+        world.resource_mut::<Restore>().c2_views = views;
     }
 }
 
-fn primary_view(world: &mut World, owner: &Owner) -> Option<View> {
+fn primary_camera(world: &mut World, owner: &Owner) -> Option<Entity> {
     let mut views = world.query_filtered::<(Entity, &ExtractedView), With<ExtractedCamera>>();
     let mut primary = views.iter(world).filter(|(_, view)| {
         let retained = view.retained_view_entity;
@@ -60,38 +101,39 @@ fn primary_view(world: &mut World, owner: &Owner) -> Option<View> {
             && retained.auxiliary_entity.is_none()
             && retained.subview_index == 0
     });
-    let (eye, _) = primary.next()?;
-    if primary.next().is_some() {
+    let (camera, _) = primary.next()?;
+    primary.next().is_none().then_some(camera)
+}
+
+fn stock_view(world: &World, camera: Entity, sun: Entity) -> Option<View> {
+    let retained = world.get::<ExtractedView>(camera)?.retained_view_entity;
+    if retained.auxiliary_entity.is_some() || retained.subview_index != 0 {
         return None;
     }
-    let bindings = world.get::<ViewShadowBindings>(eye)?;
+    let bindings = world.get::<ViewShadowBindings>(camera)?;
     let expected = bindings.directional_light_depth_texture.id();
-    let lights = world.get::<ViewLightEntities>(eye)?;
+    let lights = world.get::<ViewLightEntities>(camera)?;
     let mut eligible = lights
         .lights
         .iter()
         .filter_map(|&view| ShadowOverlayView::current(world, view))
         .filter(|view| {
             view.retained.subview_index == 2
-                && view.retained.main_entity.id() == owner.sun
-                && view.retained.auxiliary_entity.map(|eye| eye.id()) == Some(owner.eye)
+                && view.retained.main_entity.id() == sun
+                && view.retained.auxiliary_entity == Some(retained.main_entity)
                 && view.stock_texture == expected
         });
-    let view = eligible.next()?;
-    eligible.next().is_none().then_some(View {
-        frame: view.frame,
-        projection: Projection {
-            clip: view.clip_from_world,
-            size: view.size,
-        },
-    })
+    let shadow = eligible.next()?;
+    eligible.next().is_none().then_some(View { camera, shadow })
 }
 
 pub(super) struct WorkingSet {
     pub(super) plan: Plan,
     pub(super) atlas: StaticTileAtlas,
     write: DepthWrite,
-    projection: Option<Projection>,
+    projections: [Option<Projection>; 2],
+    per_view: [Option<BTreeSet<TileCoord>>; 2],
+    view_ready: [bool; 2],
     wanted: Option<BTreeSet<TileCoord>>,
     // Completion belongs to this atlas and source. The stamp ranks only
     // off-demand victims and never grants receiver access.
@@ -103,6 +145,7 @@ pub(super) struct WorkingSet {
     pending: BTreeMap<TileCoord, Write>,
     last_issue: Option<u32>,
     rejected: Option<&'static str>,
+    mirror_rejected: Option<&'static str>,
     reported_read_limit: bool,
     read_budget: BodyReadBudget,
     body_reads: u64,
@@ -224,7 +267,9 @@ impl WorkingSet {
             plan,
             atlas,
             write,
-            projection: None,
+            projections: [None, None],
+            per_view: [None, None],
+            view_ready: [false; 2],
             wanted: None,
             resident: BTreeMap::new(),
             retiring: None,
@@ -234,6 +279,7 @@ impl WorkingSet {
             pending: BTreeMap::new(),
             last_issue: None,
             rejected: None,
+            mirror_rejected: None,
             reported_read_limit: false,
             read_budget,
             body_reads: 0,
@@ -244,8 +290,10 @@ impl WorkingSet {
         })
     }
 
-    pub(super) fn current_revision(&self, view: View) -> Option<NonZeroU64> {
-        (self.ready && self.projection == Some(view.projection)).then_some(self.revision)
+    pub(super) fn current_revision(&self, eye: C2Eye, view: &View) -> Option<NonZeroU64> {
+        let index = eye.index();
+        (self.view_ready[index] && self.projections[index] == Some(view.projection()))
+            .then_some(self.revision)
     }
 
     pub(super) fn required_layers(&self) -> usize {
@@ -264,14 +312,12 @@ impl WorkingSet {
         &mut self,
         ctx: &mut RenderContext,
         derived: &Vfs,
-        view: Option<View>,
+        views: &[Option<View>; 2],
+        mirror_table_byte_limit: Option<usize>,
         app_frame: u32,
         capture: bool,
     ) -> Status<bool> {
-        let projection = view
-            .filter(|view| view.frame == app_frame)
-            .map(|view| view.projection);
-        self.select(projection, app_frame)?;
+        self.select_views(views, mirror_table_byte_limit, app_frame)?;
         self.poll_fences(app_frame)?;
         if let Some(body) = self.body.take() {
             self.body = Some(body.poll()?);
@@ -280,11 +326,18 @@ impl WorkingSet {
         if !self.ready && self.body.is_none() {
             self.start_read(derived, app_frame);
         }
-        let now_ready = self.ready
-            || self
-                .wanted
-                .as_ref()
-                .is_some_and(|wanted| wanted.iter().all(|tile| self.resident.contains_key(tile)));
+        for (request, ready) in self.per_view.iter().zip(&mut self.view_ready) {
+            if !*ready {
+                *ready = footprint_ready(request.as_ref(), &self.resident);
+            }
+        }
+
+        let now_ready = self.wanted.is_some()
+            && self
+                .per_view
+                .iter()
+                .zip(self.view_ready)
+                .all(|(request, ready)| request.is_none() || ready);
         let published = now_ready && !self.ready;
         self.ready = now_ready;
         if published {
@@ -302,27 +355,32 @@ impl WorkingSet {
         Ok(published)
     }
 
-    fn select(&mut self, projection: Option<Projection>, app_frame: u32) -> Status<()> {
-        if self.projection == projection {
+    fn select_views(
+        &mut self,
+        views: &[Option<View>; 2],
+        mirror_table_byte_limit: Option<usize>,
+        app_frame: u32,
+    ) -> Status<()> {
+        let projections = views.each_ref().map(|view| {
+            view.as_ref()
+                .filter(|view| view.shadow.frame == app_frame)
+                .map(View::projection)
+        });
+        self.select(projections, mirror_table_byte_limit, app_frame)
+    }
+
+    fn select(
+        &mut self,
+        projections: [Option<Projection>; 2],
+        mirror_table_byte_limit: Option<usize>,
+        app_frame: u32,
+    ) -> Status<()> {
+        if self.projections == projections {
             return Ok(());
         }
-        self.projection = projection;
-        let selection = projection
-            .ok_or("no current primary stock C2 view")
-            .and_then(|projection| {
-                let clip = Mat4::from_cols_array(&projection.clip.map(f32::from_bits));
-                let (footprint, _) = self
-                    .plan
-                    .grid
-                    .stock_layer_footprint(clip, projection.size, self.plan.bounds)
-                    .ok_or("current C2 projection does not fit the packed grid")?;
-                occupied(
-                    &footprint,
-                    &self.plan.coverage,
-                    self.plan.layout.layers() as usize,
-                )
-                .ok_or("current C2 occupied footprint exceeds resident layer capacity")
-            });
+        self.projections = projections;
+        let cap = self.plan.layout.layers() as usize;
+        let selection = self.select_view(projections[0], None);
         let rejected = selection.as_ref().err().copied();
         if self.rejected != rejected {
             if let Some(reason) = rejected {
@@ -333,7 +391,48 @@ impl WorkingSet {
             }
             self.rejected = rejected;
         }
-        let wanted = selection.ok();
+        let primary = selection.ok();
+        let mirror = mirror_table_byte_limit.and_then(|limit| {
+            let result = self
+                .select_view(projections[1], Some(limit))
+                .and_then(|layers| {
+                    let primary = primary
+                        .as_ref()
+                        .ok_or("current primary C2 footprint cannot reserve its layers")?;
+                    if layers.is_empty() {
+                        return Err("current mirror C2 source is empty");
+                    }
+                    if !mirror_fits(primary, &layers, cap) {
+                        return Err(
+                            "current primary and mirror C2 layers exceed resident capacity",
+                        );
+                    }
+                    Ok(layers)
+                });
+            let rejected = result.as_ref().err().copied();
+            if self.mirror_rejected != rejected {
+                if let Some(reason) = rejected {
+                    info!(
+                        app_frame,
+                        reason, "C2 mirror packed working set retained stock"
+                    );
+                }
+                self.mirror_rejected = rejected;
+            }
+            result.ok()
+        });
+        let requested = [primary, mirror];
+        for (index, (old, next)) in self.per_view.iter().zip(&requested).enumerate() {
+            if old != next {
+                self.view_ready[index] = footprint_ready(next.as_ref(), &self.resident);
+            }
+        }
+        let wanted = if requested[1].is_none() {
+            requested[0].clone()
+        } else {
+            Some(requested.iter().flatten().flatten().copied().collect())
+        };
+        self.per_view = requested;
         if self.wanted == wanted {
             return Ok(());
         }
@@ -359,6 +458,31 @@ impl WorkingSet {
             "C2 packed shadow working set demand");
         self.wanted = wanted;
         Ok(())
+    }
+
+    fn select_view(
+        &self,
+        projection: Option<Projection>,
+        table_byte_limit: Option<usize>,
+    ) -> Result<BTreeSet<TileCoord>, &'static str> {
+        let projection = projection.ok_or("no current stock C2 view")?;
+        let clip = Mat4::from_cols_array(&projection.clip.map(f32::from_bits));
+        let (footprint, _) = self
+            .plan
+            .grid
+            .stock_layer_footprint(clip, projection.size, self.plan.bounds)
+            .ok_or("current C2 projection does not fit the packed grid")?;
+        if let Some(limit) = table_byte_limit
+            && super::ReceiverTable::byte_len(&footprint).is_none_or(|bytes| bytes > limit)
+        {
+            return Err("current mirror C2 lookup exceeds its resolve buffer");
+        }
+        occupied(
+            &footprint,
+            &self.plan.coverage,
+            self.plan.layout.layers() as usize,
+        )
+        .ok_or("current C2 occupied footprint exceeds resident layer capacity")
     }
 
     fn poll_fences(&mut self, app_frame: u32) -> Status<()> {
@@ -409,7 +533,10 @@ impl WorkingSet {
             return Ok(());
         };
         // The GPU limit must not hold the only CPU buffer across a cut.
-        if !self.needs_tile(*tile) {
+        let earlier_primary = self.per_view[0].as_ref().is_some_and(|wanted| {
+            !wanted.contains(tile) && wanted.iter().any(|&primary| self.needs_tile(primary))
+        });
+        if !self.needs_tile(*tile) || earlier_primary {
             self.body = None;
             self.discarded_bodies += 1;
             return Ok(());
@@ -498,8 +625,9 @@ impl WorkingSet {
 
     fn start_read(&mut self, derived: &Vfs, app_frame: u32) {
         let Some(tile) = self
-            .wanted
+            .per_view
             .iter()
+            .flatten()
             .flatten()
             .copied()
             .find(|&tile| self.needs_tile(tile))
@@ -536,6 +664,17 @@ impl WorkingSet {
         });
         self.body = Some(Body::Reading(tile, task));
     }
+}
+
+fn footprint_ready(
+    tiles: Option<&BTreeSet<TileCoord>>,
+    resident: &BTreeMap<TileCoord, NonZeroU64>,
+) -> bool {
+    tiles.is_some_and(|tiles| tiles.iter().all(|tile| resident.contains_key(tile)))
+}
+
+fn mirror_fits(primary: &BTreeSet<TileCoord>, mirror: &BTreeSet<TileCoord>, cap: usize) -> bool {
+    primary.union(mirror).count() <= cap
 }
 
 fn take_completion(
@@ -829,4 +968,25 @@ mod tests {
         assert!(!old.charge(1, start + Duration::from_secs(20)));
         assert_eq!(old.remaining(), 0);
     }
+}
+#[test]
+fn mirror_union_keeps_the_primary_footprint_and_its_independent_readiness() {
+    let tile = |x| TileCoord { x, y: 0 };
+    let primary = (0..216).map(tile).collect::<BTreeSet<_>>();
+    let mirror = (2..250).map(tile).collect::<BTreeSet<_>>();
+    let mirror_over_cap = (2..257).map(tile).collect::<BTreeSet<_>>();
+    assert!(mirror_fits(&primary, &mirror, 256));
+    assert!(!mirror_fits(&primary, &mirror_over_cap, 256));
+
+    let mut fenced = primary
+        .iter()
+        .map(|&tile| (tile, NonZeroU64::MIN))
+        .collect::<BTreeMap<_, _>>();
+    assert!(footprint_ready(Some(&primary), &fenced));
+    assert!(!footprint_ready(Some(&mirror), &fenced));
+    fenced.extend(mirror.iter().map(|&tile| (tile, NonZeroU64::MIN)));
+    assert_eq!(fenced.len(), 250);
+    assert!(footprint_ready(Some(&mirror), &fenced));
+    assert!(footprint_ready(Some(&primary), &fenced));
+    assert!(!footprint_ready(None, &fenced));
 }

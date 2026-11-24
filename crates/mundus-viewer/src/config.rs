@@ -634,13 +634,16 @@ pub struct CookedShadowRestore {
     pub c2_read_window_ms: Option<NonZeroU32>,
 }
 
-/// A simultaneously owned primary C2 atlas with its own packed grid and cap.
+/// One simultaneously owned C2 atlas with its own packed grid and cap.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CookedShadowC2Restore {
     pub source: CookedShadowRestore,
     pub texel_meters: f64,
     pub atlas_bytes: NonZeroU32,
+    /// Allow the reciprocal planar camera to request and read the same C2 atlas.
+    #[serde(default)]
+    pub linked_mirror: bool,
 }
 
 impl CookedShadowC2Restore {
@@ -670,7 +673,7 @@ impl CookedShadowC2Restore {
             .checked_add(self.source.staging_bytes.get())?;
         let c3_bytes = u64::from(upload.gpu_bytes.get())
             .checked_sub(c2_bytes)?
-            .checked_sub(resolve_bytes)?;
+            .checked_sub((1 + u64::from(self.linked_mirror)) * resolve_bytes)?;
         let c3_required = u64::from(raster.atlas_bytes.get())
             .checked_add(c3.staging_bytes.get())?
             .checked_add(2 * resolve_bytes)?;

@@ -153,6 +153,17 @@ pub(super) fn linked_planar_camera(world: &World, primary: Entity, mirror: Entit
         && target(mirror) == Some(crate::WaterEyeTarget::Image(link.mirror_target))
 }
 
+/// Resolve the unique current reflected camera of this actual primary view.
+pub fn linked_planar_shadow_camera(world: &mut World, primary: Entity) -> Option<Entity> {
+    let link = world.get::<PlanarWaterReceiver>(primary)?.0;
+    let mut cameras = world.query::<(Entity, &PlanarWaterCapture)>();
+    let mut matches = cameras
+        .iter(world)
+        .filter_map(|(camera, capture)| (capture.0 == link).then_some(camera));
+    let mirror = matches.next()?;
+    (matches.next().is_none() && linked_planar_camera(world, primary, mirror)).then_some(mirror)
+}
+
 /// Offer the complete C2 and C3 sources for a primary camera and its linked
 /// planar camera in one call before QueueMeshes. Each physical view owns its
 /// own generation. A missing, rejected or conflicting view queues stock.

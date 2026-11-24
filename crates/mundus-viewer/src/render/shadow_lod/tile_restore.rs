@@ -54,7 +54,7 @@ use wgpu::util::DeviceExt;
 #[path = "tile_restore_c2.rs"]
 mod c2;
 #[allow(unused_imports, reason = "early C2 consumer integrates separately")]
-pub(super) use c2::C2AtlasDemand;
+pub(super) use c2::{C2AtlasDemand, C2Eye, View as C2View};
 
 type Status<T> = Result<T, Box<dyn Error>>;
 type IoResult<T> = Result<T, String>;
@@ -133,10 +133,15 @@ pub(crate) fn install(
         let (c3_upload, c2_upload) = c2
             .partition(&config, upload)
             .ok_or("invalid budget partition for simultaneous C2 and C3 restores")?;
-        (
-            c3_upload,
-            Some(Restore::new(c2.source, c2_upload, input, index)?),
-        )
+        let mut restore = Restore::new(c2.source, c2_upload, input, index)?;
+        if c2.linked_mirror {
+            let receiver = upload
+                .raster
+                .and_then(|raster| raster.receiver)
+                .ok_or("linked mirror C2 requires the composed receiver")?;
+            restore.c2_mirror_table_bytes = Some(receiver.table_bytes.get() as usize);
+        }
+        (c3_upload, Some(restore))
     } else {
         (upload, None)
     };
@@ -167,7 +172,7 @@ pub(crate) fn install(
     if working_set {
         render.add_systems(
             Render,
-            c2::collect_primary_view
+            c2::collect_views
                 .in_set(RenderSystems::PrepareViews)
                 .in_set(C2AtlasDemand),
         );
@@ -223,7 +228,8 @@ pub(super) struct Restore {
     world: String,
     space: String,
     owner: Option<Owner>,
-    c2_view: Option<c2::View>,
+    c2_views: [Option<C2View>; 2],
+    c2_mirror_table_bytes: Option<usize>,
     pin: Option<SunPin>,
     phase: Phase,
     outcome: Outcome,
@@ -362,15 +368,18 @@ impl Restore {
     #[allow(dead_code, reason = "early C2 consumer integrates separately")]
     pub(super) fn ready_c2(
         &self,
-        eye: Entity,
-        sun: Entity,
+        recipient: (C2Eye, &C2View),
         light: &ExtractedDirectionalLight,
-        frame: u32,
     ) -> Option<RestoredAtlas<'_>> {
+        let (role, current) = recipient;
+        let eye = self.owner.as_ref()?.eye;
+        let sun = current.shadow.retained.main_entity.id();
         if !self.matches_current_sun(eye, sun, light) {
             return None;
         }
-        let view = self.c2_view.filter(|view| view.frame == frame)?;
+        let view = self.c2_views[role.index()]
+            .as_ref()
+            .filter(|view| *view == current)?;
         let Phase::C2(working) = &self.phase else {
             return None;
         };
@@ -380,7 +389,7 @@ impl Restore {
                 eye,
                 sun,
                 texture: proof.texture,
-                revision: Some(working.current_revision(view)?),
+                revision: Some(working.current_revision(role, view)?),
             },
             source: &proof.caster.source,
             identity: &working.plan.identity,
@@ -433,11 +442,11 @@ impl Restore {
         key: RestoredAtlasKey,
         light: &ExtractedDirectionalLight,
         footprint: &ReceiverFootprint<'_>,
-        frame: u32,
+        recipient: (C2Eye, &C2View),
         submission: u64,
         table_byte_limit: usize,
     ) -> Option<(TextureView, ReceiverTable)> {
-        let current = self.ready_c2(key.eye, key.sun, light, frame)?;
+        let current = self.ready_c2(recipient, light)?;
         if current.key != key {
             return None;
         }
@@ -453,6 +462,10 @@ impl Restore {
             table_byte_limit,
         )?;
         Some((depth.clone(), table))
+    }
+
+    pub(super) fn c2_mirror_enabled(&self) -> bool {
+        self.c2_mirror_table_bytes.is_some()
     }
 
     /// Acknowledge only after the matching queue submission has occurred.
@@ -590,7 +603,8 @@ impl Restore {
             world: index.id.clone(),
             space: index.spawn.space.clone(),
             owner: None,
-            c2_view: None,
+            c2_views: [None, None],
+            c2_mirror_table_bytes: None,
             pin: None,
             phase: Phase::Waiting,
             outcome: Outcome::default(),
@@ -682,7 +696,14 @@ impl Restore {
                 }
             }
             Phase::C2(mut working) => {
-                if working.step(ctx, &self.derived, self.c2_view, app_frame, capture)? {
+                if working.step(
+                    ctx,
+                    &self.derived,
+                    &self.c2_views,
+                    self.c2_mirror_table_bytes,
+                    app_frame,
+                    capture,
+                )? {
                     self.outcome.complete(Ok(()));
                 }
                 Phase::C2(working)
@@ -1288,13 +1309,13 @@ mod tests {
     };
 
     #[test]
-    fn simultaneous_atlases_charge_both_sources_and_three_resolves() {
+    fn simultaneous_atlases_charge_resolves_for_each_admitted_view() {
         let mut c3: CookedShadowRestore = serde_json::from_value(serde_json::json!({
             "pack": "c3", "catalog_bytes": 512, "read_bytes": 8192, "staging_bytes": 1000,
             "mode": "fenced"
         }))
         .unwrap();
-        let c2: CookedShadowC2Restore = serde_json::from_value(serde_json::json!({
+        let mut c2: CookedShadowC2Restore = serde_json::from_value(serde_json::json!({
             "source": {
                 "pack": "c2", "catalog_bytes": 512, "read_bytes": 8192, "staging_bytes": 1000,
                 "mode": "fenced", "c2_resident_layers": 3
@@ -1321,6 +1342,18 @@ mod tests {
         assert_eq!(first.gpu_bytes.get(), 5608);
         assert_eq!(second.gpu_bytes.get(), 7000);
         assert!(second.raster.unwrap().receiver.is_none());
+        assert!(!c2.linked_mirror);
+        c2.linked_mirror = true;
+        assert!(c2.partition(&c3, upload).is_none());
+        let expanded_budget = CookedShadowUpload {
+            gpu_bytes: std::num::NonZeroU32::new(13216).unwrap(),
+            ..upload
+        };
+        let (first, second) = c2.partition(&c3, expanded_budget).unwrap();
+        assert_eq!(first.gpu_bytes.get(), 5608);
+        assert_eq!(second.gpu_bytes.get(), 7000);
+        assert_eq!(second.raster.unwrap().atlas_bytes.get(), 6000);
+        c2.linked_mirror = false;
         c3.staging_bytes = std::num::NonZeroU64::new(1001).unwrap();
         assert!(c2.partition(&c3, upload).is_none());
     }

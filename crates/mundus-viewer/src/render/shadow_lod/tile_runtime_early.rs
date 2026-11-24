@@ -71,7 +71,7 @@ pub(super) fn install(
             policy,
             pipeline: None,
             resolve: [None, None],
-            c2_resolve: None,
+            c2_resolve: [None, None],
             source: None,
             room_layers: RenderLayers::none(),
             membership: Membership::default(),
@@ -88,7 +88,7 @@ pub(super) fn install(
             restored_submission: 0,
             restored_reader: None,
             c2_reader: None,
-            c2_last_result: None,
+            c2_last_result: [None, None],
         })
         .add_systems(RenderStartup, prepare_pipeline)
         .add_systems(
@@ -140,7 +140,7 @@ struct Early {
     policy: CookedShadowReceiver,
     pipeline: Option<RenderPipeline>,
     resolve: [Option<Resolve>; 2],
-    c2_resolve: Option<Resolve>,
+    c2_resolve: [Option<Resolve>; 2],
     source: Option<(SourceGeneration, Entity)>,
     room_layers: RenderLayers,
     membership: Membership,
@@ -157,7 +157,7 @@ struct Early {
     restored_submission: u64,
     restored_reader: Option<(RestoredAtlasKey, u64)>,
     c2_reader: Option<(RestoredAtlasKey, u64)>,
-    c2_last_result: Option<Result<(), &'static str>>,
+    c2_last_result: [Option<Result<(), &'static str>>; 2],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1151,7 +1151,10 @@ fn prepare_pipeline(
     early.pipeline = Some(pipeline.into());
     let measure = companion.is_some();
     early.resolve = std::array::from_fn(|_| Some(Resolve::new(&device, bytes, measure)));
-    if companion.is_some() {
-        early.c2_resolve = Some(Resolve::new(&device, bytes, measure));
+    if let Some(companion) = companion {
+        early.c2_resolve[0] = Some(Resolve::new(&device, bytes, measure));
+        if companion.0.c2_mirror_enabled() {
+            early.c2_resolve[1] = Some(Resolve::new(&device, bytes, measure));
+        }
     }
 }
