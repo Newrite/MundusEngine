@@ -1263,7 +1263,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     };
     let alpha_mask_proof = render::alpha_mask_proof::install(
         &mut app,
-        output,
+        output.or_else(|| capture_spawn.as_deref().and_then(Path::parent)),
         settings.gpu_frame_timing || settings.gpu_pass_rows,
     )?;
     let captured = capture_spawn.map(|path| {
