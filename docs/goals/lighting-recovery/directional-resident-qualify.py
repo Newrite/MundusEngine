@@ -132,18 +132,23 @@ def capture(root):
         "RTX 4070", "backend: Vulkan", "mode=DLAA render=3440x1440 output=3440x1440",
         "terrain flight completed",
     )) and not re.search(r"\bERROR\b|panicked at", log), "native optical hold did not complete")
-    frame, width, height, clip = one(re.findall(
-        r"c3_depth_probe_issue frame=(\d+).*?size=(\d+)x(\d+) clip_from_world=(\[.*?\])", log,
+    mesh_frame, shadow_view, width, height, clip = one(re.findall(
+        r"c3_depth_probe_issue frame=(\d+).*?view=([^ ]+).*?size=(\d+)x(\d+) clip_from_world=(\[.*?\])", log,
     ), "stock C3 D32 request")
-    frame, width, height, clip = int(frame), int(width), int(height), json.loads(clip)
-    require(re.search(rf"c3_depth_probe_saved frame={frame}\b", log), "stock C3 D32 was not saved")
+    frame, app_frame = one(
+        ((int(row), int(app)) for row, mesh, app in re.findall(
+            r"c3_still_extract flight_row=(\d+) mesh_frame=(\d+) app_frame=(\d+)", log,
+        ) if mesh == mesh_frame), "standing capture linked to its D32 request",
+    )
+    width, height, clip = int(width), int(height), json.loads(clip)
+    require(re.search(rf"c3_depth_probe_saved frame={mesh_frame}\b", log), "stock C3 D32 was not saved")
     route = root / "route"
     flight = list(rows(route / "flight.csv"))
     hold = {row["event"]: int(row["flight_row"]) for row in rows(route / "standing_events.csv")}
     require(hold["hold_started"] <= frame < hold["hold_finished"]
             and flight[frame - 1]["guard"] == "stationary", "D32 frame missed the stationary hold")
     pose = [flight[frame - 1]["actual_" + key] for key in ("x", "y", "z", "qx", "qy", "qz", "qw")]
-    handles, bound = bound_geometry(route, frame)
+    handles, bound = bound_geometry(route, int(mesh_frame))
     direct_batches, roster = caster_roster(root / "settled.casters.json", frame, handles)
     views, epoch = native_views(route, frame)
     counts = {scope: {field: int(row[field]) for field in COUNTS} for scope, row in views.items()}
@@ -159,15 +164,25 @@ def capture(root):
     light = [clip[2], clip[6], clip[10]]
     require(math.hypot(*light) > 0, "degenerate directional light depth row")
     elevation = math.degrees(math.asin(light[1] / math.hypot(*light)))
-    receipts = [tuple(map(int, match)) for match in re.findall(
+    receipts = re.findall(
         r"main C3 near receiver refinement frame=(\d+) nominated=(\d+) admitted=(\d+) "
-        r"added_index_references=(\d+)", log,
-    )]
-    receipt = one((r[1:] for r in receipts if r[0] == frame), "current refinement receipt") if receipts else None
+        r"added_index_references=(\d+) app_frame=(\d+) view=(Some\([^)]+\)|None) "
+        r"status=(\w+) fitting_groups=(\d+) proved_groups=(\d+)", log,
+    )
+    receipt = None
+    if receipts:
+        _, nominated, admitted, indices, receipt_app, view, status, fitting, proved = one(
+            (r for r in receipts if r[0] == mesh_frame), "current refinement receipt",
+        )
+        require(int(receipt_app) == app_frame and view == f"Some({shadow_view})",
+                "refinement receipt missed the physical app frame or shadow view")
+        receipt = dict(status=status, nominated=int(nominated), fitting=int(fitting),
+                       proved=int(proved), admitted=int(admitted), added_index_references=int(indices))
     summary = dict(
         pin=[binary["source"], binary["tree"], binary["viewer"]["sha256"], binary["dll"]["sha256"]],
         category=[launch["category_index_sha256"], launch["category_payload_sha256"]],
-        frame=frame, pose=pose, clip=clip, sun_elevation_degrees=elevation, epoch=epoch,
+        flight_row=frame, mesh_frame=int(mesh_frame), app_frame=app_frame, shadow_view=shadow_view,
+        pose=pose, clip=clip, sun_elevation_degrees=elevation, epoch=epoch,
         counts=counts, refinement=receipt, bound_groups=sum(bound.values()),
         split_far_m=[float(views[scope]["far_bound"]) for scope in ("main_c2", "main_c3")],
     )
@@ -262,9 +277,13 @@ def compare(data, mode, report):
     before, after = (summary["counts"]["main_c3"] for summary in (aa, bb))
     require(all(before[field] == after[field] for field in ROSTER_COUNTS),
             "main C3 unchanged source, masks or draw roster did not match")
-    nominated, admitted, charged = bb["refinement"]
-    require(0 < admitted <= nominated <= policy["max_groups"] and
-            0 < charged <= policy["max_added_index_references"], "no positive bounded admissions in this hold")
+    receipt = bb["refinement"]
+    require(receipt["status"] == "prepared", f"receiver proof refused: {receipt['status']}")
+    admitted, charged = receipt["admitted"], receipt["added_index_references"]
+    require(0 <= admitted <= receipt["proved"] <= receipt["fitting"] <= receipt["nominated"]
+            <= policy["max_groups"] and 0 <= charged <= policy["max_added_index_references"],
+            "receiver receipt violates the authored caps or admission stages")
+    require(admitted > 0 and charged > 0, "receiver proof prepared but admitted no positive bounded work")
     require(len(changed) == admitted and 3 * (after["indexed_triangles"] - before["indexed_triangles"]) == charged,
             "physical caster count or added index references disagree with the admission receipt")
     for key in changed:
