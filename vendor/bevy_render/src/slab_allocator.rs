@@ -733,7 +733,10 @@ where
                         vacant_entry.insert(slab_to_reallocate);
                     }
                 }
-                SlabGrowthResult::CantGrow => continue,
+                SlabGrowthResult::CantGrow => {
+                    slab.allocator.free(allocation);
+                    continue;
+                }
             }
 
             data_allocation = Some(SlabItemAllocation {
@@ -1095,14 +1098,19 @@ where
         data_slot_count: u32,
         padding: u32,
     ) -> GeneralSlab<I> {
-        let initial_slab_slot_capacity = (settings.min_slab_size.div_ceil(layout.slot_size())
-            as u32)
-            .max(offset_allocator::ext::min_allocator_size(data_slot_count));
-        let max_slab_slot_capacity = (settings.max_slab_size.div_ceil(layout.slot_size()) as u32)
-            .max(offset_allocator::ext::min_allocator_size(data_slot_count));
+        let slot_size = layout.slot_size();
+        let max_slots = u32::try_from(settings.max_slab_size / slot_size).unwrap_or(u32::MAX);
+        // The offset allocator rounds its lookup bins. Its virtual range may
+        // need extra slots even when the first allocation fits the byte limit.
+        let min_allocator_slots = offset_allocator::ext::min_allocator_size(data_slot_count);
+        let initial_slab_slot_capacity = settings
+            .min_slab_size
+            .div_ceil(slot_size)
+            .max(u64::from(min_allocator_slots))
+            .min(u64::from(max_slots)) as u32;
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            allocator: Allocator::new(max_slots.max(min_allocator_slots)),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
@@ -1141,21 +1149,22 @@ where
             return SlabGrowthResult::NoGrowthNeeded;
         }
 
-        // Try to grow in increments of `SlabAllocatorSettings::growth_factor`
-        // until we're big enough.
-        while self.current_slot_capacity < new_size_in_slots {
-            let new_slab_slot_capacity =
-                ((self.current_slot_capacity as f64 * settings.growth_factor).ceil() as u32)
-                    .min((settings.max_slab_size / self.element_layout.slot_size()) as u32);
-            if new_slab_slot_capacity == self.current_slot_capacity {
-                // The slab is full.
+        let max_slots = u32::try_from(settings.max_slab_size / self.element_layout.slot_size())
+            .unwrap_or(u32::MAX);
+        if new_size_in_slots > max_slots {
+            return SlabGrowthResult::CantGrow;
+        }
+        let mut capacity = initial_slot_capacity;
+        while capacity < new_size_in_slots {
+            let next =
+                ((f64::from(capacity) * settings.growth_factor).ceil() as u32).min(max_slots);
+            if next <= capacity {
                 return SlabGrowthResult::CantGrow;
             }
-
-            self.current_slot_capacity = new_slab_slot_capacity;
+            capacity = next;
         }
 
-        // Tell our caller what we did.
+        self.current_slot_capacity = capacity;
         SlabGrowthResult::NeededGrowth(SlabToReallocate {
             old_slot_capacity: initial_slot_capacity,
         })
@@ -1225,6 +1234,67 @@ mod tests {
             large_threshold: 4096,
             growth_factor: 1.5,
         }
+    }
+
+    #[test]
+    fn rejected_growth_preserves_offsets_and_scheduled_capacity() {
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let mut growth = HashMap::default();
+        let mut settings = SlabAllocatorSettings {
+            min_slab_size: 12,
+            max_slab_size: 61,
+            ..test_settings()
+        };
+        allocator.allocate(&0, 12, TestLayout, &mut growth, &settings);
+        let first = allocator.key_to_slab[&0];
+        growth.clear();
+
+        // The existing offset allocator has room for twelve more slots. The
+        // new byte limit allows only eight of them to be physically backed.
+        settings.max_slab_size = 45;
+        for key in 1..=4 {
+            allocator.allocate(&key, 36, TestLayout, &mut growth, &settings);
+            assert_ne!(allocator.key_to_slab[&key], first);
+            let Slab::General(slab) = &allocator.slabs[&first] else {
+                unreachable!()
+            };
+            assert_eq!(slab.current_slot_capacity, 3);
+            assert_eq!(slab.allocator.storage_report().total_free_space, 12);
+            assert!(!growth.contains_key(&first));
+            let mut free = allocator.stage_deallocation();
+            free.free(&key);
+            free.commit();
+            growth.clear();
+        }
+
+        allocator.allocate(&5, 32, TestLayout, &mut growth, &settings);
+        assert_eq!(allocator.key_to_slab[&5], first);
+        let Slab::General(slab) = &allocator.slabs[&first] else {
+            unreachable!()
+        };
+        assert_eq!(slab.pending_allocations[&5].allocation.offset, 3);
+        assert_eq!(slab.current_slot_capacity, 11);
+        assert_eq!(growth[&first].old_slot_capacity, 3);
+    }
+
+    #[test]
+    fn offset_bin_rounding_does_not_enlarge_the_backing_buffer() {
+        let settings = SlabAllocatorSettings {
+            min_slab_size: 4,
+            max_slab_size: 133,
+            ..test_settings()
+        };
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let mut growth = HashMap::default();
+        allocator.allocate(&0, 132, TestLayout, &mut growth, &settings);
+        let first = allocator.key_to_slab[&0];
+        let Slab::General(slab) = &allocator.slabs[&first] else {
+            unreachable!()
+        };
+        assert_eq!(slab.current_slot_capacity, 33);
+        assert_eq!(slab.pending_allocations[&0].slot_count, 33);
+        allocator.allocate(&1, 4, TestLayout, &mut growth, &settings);
+        assert_ne!(allocator.key_to_slab[&1], first);
     }
 
     /// Allocates `byte_len` bytes under each of `keys` and marks the results
