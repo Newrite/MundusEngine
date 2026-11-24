@@ -23,7 +23,7 @@ pub(crate) use terrain_flight::FlightSegment;
 pub(crate) use terrain_flight::{FlightEnd, FlightObservation, FlightProgress};
 pub(crate) use terrain_flight::{
     FlightPitch, FlightProfile, FlightWestHold, RECEIVER_FIXTURE_ENV, TerrainFlightRoute,
-    drive as drive_terrain_flight, record as record_terrain_flight,
+    drive as drive_terrain_flight, drive_sun as drive_flight_sun, record as record_terrain_flight,
     sample_guard as sample_flight_guard,
 };
 

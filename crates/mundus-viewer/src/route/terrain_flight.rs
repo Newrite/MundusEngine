@@ -25,6 +25,9 @@ use mundus_world::{Pose, Space, SpaceScene, TerrainLayout, WorldIndex, WorldRepr
 
 use crate::{Pilot, portal::Motion, pose, render::MainEye, stream::Stream, terrain::TerrainStream};
 
+mod sun;
+pub(crate) use sun::drive_sun;
+
 const DEFAULT_LAPS: NonZeroU16 = NonZeroU16::new(2).unwrap();
 const DEFAULT_SPEED: f32 = 8.0;
 const RETURN_SPEED_MULTIPLIER: f32 = 1.25;
@@ -569,6 +572,7 @@ pub(crate) struct TerrainFlightRoute {
     trace: BufWriter<File>,
     events: BufWriter<File>,
     standing_events: Option<BufWriter<File>>,
+    sun_motion: Option<sun::FlightSunMotion>,
     standing_hold: Duration,
     standing_depth_after: Duration,
     receiver_fixture: Option<ReceiverFixture>,
@@ -725,6 +729,7 @@ impl TerrainFlightRoute {
             trace,
             events,
             standing_events,
+            sun_motion: None,
             standing_hold,
             standing_depth_after,
             receiver_fixture,
@@ -974,6 +979,7 @@ impl TerrainFlightRoute {
     ) -> io::Result<()> {
         self.trace.flush()?;
         self.events.flush()?;
+        self.flush_sun()?;
         terrain.flush()?;
         meshes.flush()?;
         textures.flush()
@@ -1407,6 +1413,7 @@ pub(crate) fn record(
     pilot: Res<Pilot>,
     camera: Single<&Transform, With<MainEye>>,
     stream: Res<Stream>,
+    suns: Query<&Transform, With<DirectionalLight>>,
     mut terrain: ResMut<TerrainStream>,
     mut meshes: ResMut<crate::geometry::MeshStream>,
     mut textures: ResMut<crate::texture::TextureStream>,
@@ -1424,15 +1431,25 @@ pub(crate) fn record(
     #[cfg(target_arch = "wasm32")]
     let startup_timeout = STALL_TIMEOUT;
     let result = if route.space == pilot.space {
-        route.update(
-            &mut commands,
-            **camera,
-            stream.ready(&pilot.space),
-            &terrain,
-            meshes.settled() && textures.settled(),
-            probe.as_deref_mut(),
-            startup_timeout,
-        )
+        route
+            .update(
+                &mut commands,
+                **camera,
+                stream.ready(&pilot.space),
+                &terrain,
+                meshes.settled() && textures.settled(),
+                probe.as_deref_mut(),
+                startup_timeout,
+            )
+            .and_then(|complete| {
+                if route.sun_motion.is_some() {
+                    let sun = stream
+                        .room_sun(&pilot.space)
+                        .and_then(|light| suns.get(light).ok());
+                    route.record_sun(&stream, sun)?;
+                }
+                Ok(complete)
+            })
     } else {
         Err("terrain flight unexpectedly changed space".into())
     };

@@ -10,6 +10,8 @@ use crate::environment;
 use crate::texture::SubjectBounds;
 mod demand;
 pub(crate) mod local_lights;
+mod sun;
+pub(crate) use sun::apply_sun_edits;
 use crate::{
     ModelSlots, Pilot, SceneIndex,
     config::{
@@ -288,7 +290,7 @@ struct Resident {
     coverage_ready: bool,
     terrain_display: TerrainDisplay,
     sun: Option<Entity>,
-    pending_sun: Option<Sun>,
+    sun_updates: sun::SunUpdates,
     sun_revision: u64,
     managed_spots: Option<Arc<[Entity]>>,
     terrain_revision: u64,
@@ -738,7 +740,7 @@ impl Stream {
         let room = self.resident.get(space)?;
         (self.aperture_ready
             && room.ready_view()?.camera == eye
-            && room.pending_sun.is_none()
+            && !room.sun_updates.pending_authored()
             && !self.terrain_changes.contains_key(space))
         .then_some((room.root, room.mounted_skin.as_ref()?))
     }
@@ -765,8 +767,8 @@ impl Stream {
     pub(crate) fn resident_sun(&self, space: &str) -> Option<ResidentSun> {
         let room = self.resident.get(space)?;
         let light = room.sun?;
-        (room.pending_sun.is_none() && room.revision == room.requested_revision).then_some(
-            ResidentSun {
+        (!room.sun_updates.pending_authored() && room.revision == room.requested_revision)
+            .then_some(ResidentSun {
                 root: room.root,
                 light,
                 placement_revision: room.revision,
@@ -901,7 +903,7 @@ impl Stream {
 
     pub(crate) fn sun_changed(&mut self, space: &str, sun: Sun) {
         if let Some(room) = self.resident.get_mut(space) {
-            room.pending_sun = Some(sun);
+            room.sun_updates.request_authored(sun);
         }
     }
 
@@ -1006,7 +1008,7 @@ impl Stream {
         let room = self.resident.get(space)?;
         if !self.aperture_ready
             || self.terrain_changes.contains_key(space)
-            || room.pending_sun.is_some()
+            || room.sun_updates.pending_authored()
             || room.ready_view()?.camera != eye
             || (room.terrain.is_some() && !terrain.reflection_ready(space, room.root, position))
         {
@@ -1794,7 +1796,7 @@ impl Stream {
                 layer: 1,
                 revision: self.revision,
                 requested_revision: self.revision,
-                pending_sun: None,
+                sun_updates: default(),
                 sun_revision: 0,
                 managed_spots: None,
                 terrain_revision: 0,
@@ -2401,52 +2403,6 @@ fn drawable_eyes(
     })
 }
 
-/// Apply only the light state, leaving the resident root and draw leases current.
-pub(crate) fn apply_sun_edits(
-    mut stream: ResMut<Stream>,
-    mut lights: Query<(&mut Transform, &mut DirectionalLight)>,
-) {
-    let stream = &mut *stream;
-    for (space, room) in &mut stream.resident {
-        let Some(sun) = room.pending_sun else {
-            continue;
-        };
-        let Some(entity) = room.sun else {
-            continue;
-        };
-        let Ok((pose, light)) = lights.get_mut(entity) else {
-            continue;
-        };
-        if room
-            .pages
-            .as_ref()
-            .is_some_and(|pages| !pages.sun_prepared(sun.direction))
-        {
-            continue;
-        }
-        let started = Instant::now();
-        room.pending_sun = None;
-        if let Some(pages) = &mut room.pages
-            && let Some(current) = &mut pages.sun
-        {
-            current.direction = sun.direction;
-        }
-        pose.map_unchanged(|pose| &mut pose.rotation)
-            .set_if_neq(environment::sun_transform(&sun).rotation);
-        light
-            .map_unchanged(|light| &mut light.illuminance)
-            .set_if_neq(sun.illuminance);
-        stream.revision += 1;
-        room.sun_revision = stream.revision;
-        info!(
-            %space, ?entity, root = ?room.root, direction = ?sun.direction, illuminance = sun.illuminance,
-            sun_revision = room.sun_revision, placement_revision = room.revision,
-            apply_us = started.elapsed().as_micros(),
-            "authored sun applied"
-        );
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "Readiness inspects the actual mesh, material, skin, instance and light render resources"
@@ -2872,7 +2828,7 @@ pub fn stream_spaces(
                 sun,
                 all,
                 mirror_height,
-                proposed_sun: room.pending_sun.map(|next| next.direction),
+                proposed_sun: room.sun_updates.proposed_direction(),
                 shadow_map_size,
             },
         );
@@ -3124,7 +3080,7 @@ pub fn stream_spaces(
                             layer,
                             revision: load.revision,
                             requested_revision: load.revision,
-                            pending_sun: None,
+                            sun_updates: sun::SunUpdates::new(room.sun),
                             sun_revision: 0,
                             managed_spots: (!managed_spots.is_empty())
                                 .then(|| managed_spots.into()),
@@ -4363,7 +4319,7 @@ mod tests {
             layer,
             revision: 0,
             requested_revision: 0,
-            pending_sun: None,
+            sun_updates: default(),
             sun_revision: 0,
             managed_spots: None,
             terrain_revision: 0,

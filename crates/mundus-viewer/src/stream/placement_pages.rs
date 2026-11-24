@@ -548,6 +548,7 @@ struct PageDemand {
     settings: ViewSettings,
     required: Vec<usize>,
     approaching: Vec<usize>,
+    pending_sun: Vec<usize>,
     pending_lights: Vec<usize>,
     ranked: Vec<usize>,
 }
@@ -890,9 +891,13 @@ impl PageRoom {
         {
             return;
         }
+        let current = ViewSettings {
+            proposed_sun: None,
+            ..settings
+        };
         let select = |pose| {
             let mut indices = Vec::new();
-            let volume = coverage::Volume::new(pose, settings, &self.local_lights.active);
+            let volume = coverage::Volume::new(pose, current, &self.local_lights.active);
             self.index.visit(
                 &volume,
                 |index| self.source.descriptor(index).bounds,
@@ -905,10 +910,29 @@ impl PageRoom {
         };
         let required = select(pose);
         let approaching = attempted.map(select).unwrap_or_default();
+        let mut pending_sun = Vec::new();
+        if !settings.all
+            && settings
+                .sun
+                .zip(settings.proposed_sun)
+                .is_some_and(|((active, _), proposed)| active != proposed)
+        {
+            let volume = coverage::Volume::new(pose, settings, &[]);
+            self.index.visit(
+                &volume,
+                |index| self.source.descriptor(index).bounds,
+                |i| {
+                    if required.binary_search(&i).is_err() {
+                        pending_sun.push(i);
+                    }
+                    true
+                },
+            );
+        }
         let mut pending_lights = Vec::new();
         if !self.local_lights.pending.is_empty() {
-            let active = coverage::Volume::new(pose, settings, &[]);
-            let next = attempted.map(|pose| coverage::Volume::new(pose, settings, &[]));
+            let active = coverage::Volume::new(pose, current, &[]);
+            let next = attempted.map(|pose| coverage::Volume::new(pose, current, &[]));
             let pending: Vec<_> = self
                 .local_lights
                 .pending
@@ -925,7 +949,9 @@ impl PageRoom {
                 &pending,
                 |i| self.source.descriptor(i).bounds,
                 |i| {
-                    if required.binary_search(&i).is_err() && approaching.binary_search(&i).is_err()
+                    if required.binary_search(&i).is_err()
+                        && approaching.binary_search(&i).is_err()
+                        && pending_sun.binary_search(&i).is_err()
                     {
                         pending_lights.push(i);
                     }
@@ -956,6 +982,12 @@ impl PageRoom {
             ranked[first..].sort_by_cached_key(|&i| (distance(i, eye).to_bits(), i));
         }
         let first = ranked.len();
+        ranked.extend(
+            pending_sun
+                .iter()
+                .copied()
+                .filter(|i| approaching.binary_search(i).is_err()),
+        );
         ranked.extend(&pending_lights);
         ranked[first..].sort_by_cached_key(|&i| (distance(i, active_eye).to_bits(), i));
         if !self.logged_coverage {
@@ -974,6 +1006,7 @@ impl PageRoom {
             settings,
             required,
             approaching,
+            pending_sun,
             pending_lights,
             ranked,
         });
@@ -1001,6 +1034,7 @@ impl PageRoom {
             };
             if demand.required.binary_search(&index).is_ok()
                 || demand.approaching.binary_search(&index).is_ok()
+                || demand.pending_sun.binary_search(&index).is_ok()
                 || demand.pending_lights.binary_search(&index).is_ok()
             {
                 continue;
@@ -1038,7 +1072,9 @@ impl PageRoom {
         self.sun.is_none_or(|sun| sun.direction == direction)
             || self.demand.as_ref().is_some_and(|d| {
                 d.settings.sun.is_none()
-                    || (d.settings.proposed_sun == Some(direction) && self.ready())
+                    || (d.settings.proposed_sun == Some(direction)
+                        && self.ready()
+                        && d.pending_sun.iter().all(|&i| self.prepared(i)))
             })
     }
 
@@ -1049,14 +1085,26 @@ impl PageRoom {
         if self.has_pending_edits() {
             return false;
         }
-        if !self.local_lights_changed && d.pose == pose {
+        // Publication can change the active direction after this frame built
+        // its attempted cut. Consult the actual direction until the next cut.
+        let settings = ViewSettings {
+            sun: d
+                .settings
+                .sun
+                .zip(self.sun)
+                .map(|((_, distance), sun)| (sun.direction, distance)),
+            proposed_sun: None,
+            ..d.settings
+        };
+        let current = !self.local_lights_changed && d.settings.sun == settings.sun;
+        if current && d.pose == pose {
             return self.ready();
         }
-        if !self.local_lights_changed && d.attempted == Some(pose) {
+        if current && d.attempted == Some(pose) {
             return d.approaching.iter().all(|&i| self.prepared(i));
         }
         self.index.visit(
-            &coverage::Volume::new(pose, d.settings, &self.local_lights.active),
+            &coverage::Volume::new(pose, settings, &self.local_lights.active),
             |index| self.source.descriptor(index).bounds,
             |i| self.prepared(i),
         )
@@ -1932,6 +1980,186 @@ pub(super) fn publish_test_page(
 mod tests {
     use super::*;
     use bevy::tasks::TaskPool;
+
+    #[test]
+    fn runtime_sun_waits_for_its_own_casters_without_blocking_the_current_eye() {
+        use super::super::placement_page_tests::{cooked_viewer_placements, until};
+
+        let (_fixture, mut app, space) =
+            cooked_viewer_placements("basin-orb", None, |_, template| {
+                [100., 600., 1100.]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, x)| Placement {
+                        id: format!("sun-shadow-orb-{i}"),
+                        pose: Pose {
+                            translation: [x, 1., 3.],
+                            ..Pose::IDENTITY
+                        },
+                        ..template.clone()
+                    })
+                    .collect()
+            });
+        until(&mut app, |world| {
+            world
+                .resource::<Stream>()
+                .placement_page_source(&space)
+                .is_some()
+        });
+        let [left, center, right]: [_; 3] = app
+            .world()
+            .resource::<Stream>()
+            .placement_page_source(&space)
+            .unwrap()
+            .1
+            .pages()
+            .iter()
+            .map(|page| page.id)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        for id in [left, center] {
+            assert!(publish_test_page(app.world_mut(), &space, id, 0));
+        }
+        let authored = Sun {
+            direction: [1., 0., 0.],
+            color: [1.; 3],
+            illuminance: 263.,
+            shadows: true,
+            shadow_distance: 100.,
+        };
+        let light = app
+            .world_mut()
+            .spawn((
+                crate::environment::sun_transform(&authored),
+                DirectionalLight {
+                    illuminance: authored.illuminance,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let eye = Pose {
+            translation: [600., 1.7, 8.],
+            ..Pose::IDENTITY
+        };
+        let attempted = Pose {
+            translation: [602., 1.7, 8.],
+            ..eye
+        };
+        let current = {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            stream.mark_test_view_ready(&space);
+            let room = stream.resident.get_mut(&space).unwrap();
+            room.sun = Some(light);
+            room.sun_updates = super::super::sun::SunUpdates::new(Some(authored));
+            assert!(stream.request_sun_direction(&space, Dir3::NEG_X));
+            assert!(stream.request_sun_direction(&space, Dir3::Y));
+            assert!(stream.request_sun_direction(&space, Dir3::Z));
+            let room = stream.resident.get_mut(&space).unwrap();
+            let pages = room.pages.as_mut().unwrap();
+            pages.sun = Some(authored);
+            for page in pages.resident.values_mut() {
+                page.preparation = room.preparation;
+            }
+            pages.demand(
+                &space,
+                eye,
+                Some(attempted),
+                ViewSettings {
+                    aspect: 1.,
+                    far: 100.,
+                    mirror_height: None,
+                    sun: Some((authored.direction, authored.shadow_distance)),
+                    proposed_sun: room.sun_updates.proposed_direction(),
+                    shadow_map_size: 2048,
+                    all: false,
+                },
+            );
+            let demand = pages.demand.as_ref().unwrap();
+            assert_eq!(demand.required, [0, 1]);
+            assert_eq!(demand.pending_sun, [2]);
+            assert!(pages.ready() && pages.covered_pose(attempted));
+            stream.resident_sun(&space).unwrap()
+        };
+        app.world_mut()
+            .run_system_cached(super::super::apply_sun_edits)
+            .unwrap();
+        assert!(
+            app.world()
+                .get::<Transform>(light)
+                .unwrap()
+                .forward()
+                .dot(Vec3::X)
+                > 0.9999
+        );
+        assert!(publish_test_page(app.world_mut(), &space, right, 0));
+        app.world_mut()
+            .run_system_cached(super::super::apply_sun_edits)
+            .unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<Stream>()
+                .sun_motion_state(&space)
+                .unwrap()
+                .revision,
+            current.sun_revision
+        );
+        {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            let room = stream.resident.get_mut(&space).unwrap();
+            room.pages
+                .as_mut()
+                .unwrap()
+                .resident
+                .get_mut(&right)
+                .unwrap()
+                .preparation = room.preparation;
+        }
+        app.world_mut()
+            .run_system_cached(super::super::apply_sun_edits)
+            .unwrap();
+        let world = app.world();
+        let stream = world.resource::<Stream>();
+        let published = stream.resident_sun(&space).unwrap();
+        assert_eq!(
+            (
+                published.root,
+                published.light,
+                published.placement_revision
+            ),
+            (current.root, current.light, current.placement_revision)
+        );
+        assert!(published.sun_revision > current.sun_revision);
+        let state = stream.sun_motion_state(&space).unwrap();
+        assert_eq!(state.authored_direction, authored.direction);
+        assert_eq!(state.applied_direction, Dir3::NEG_X.to_array());
+        assert_eq!(state.proposed_direction, Some(Dir3::Z.to_array()));
+        assert!(
+            world
+                .get::<Transform>(light)
+                .unwrap()
+                .forward()
+                .dot(Vec3::NEG_X)
+                > 0.9999
+        );
+        assert_eq!(
+            world.get::<DirectionalLight>(light).unwrap().illuminance,
+            authored.illuminance
+        );
+
+        // The attempted cut still in the cache belonged to the old direction.
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        let pages = stream
+            .resident
+            .get_mut(&space)
+            .unwrap()
+            .pages
+            .as_mut()
+            .unwrap();
+        assert!(pages.covered_pose(attempted));
+        pages.resident.remove(&right);
+        assert!(!pages.covered_pose(attempted));
+    }
 
     #[test]
     fn moving_local_light_prepares_new_offscreen_pages_while_preserving_the_current_cut() {
