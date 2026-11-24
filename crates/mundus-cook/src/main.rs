@@ -1,20 +1,21 @@
 use std::cell::RefCell;
 use std::env;
 use std::error::Error;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use mundus_cook::mesh;
 use mundus_cook::source_provenance::{self, AuthoringProvenance};
-use mundus_vfs::{Mount, ResourceFingerprint, Vfs, publish, validate_key};
+use mundus_cook::staged_file;
+use mundus_vfs::{Mount, ResourceFingerprint, Vfs, publish};
 use mundus_world::{CookOptions, PackedPlacementStartup, USER_LAYER_KEY};
 
 mod cache;
 mod forest_world;
 mod hlod_command;
-mod mesh;
 mod sun_horizon;
 mod texture;
 use cache::ProductCache;
@@ -221,13 +222,4 @@ fn require_fresh_destination(destination: &Path) -> io::Result<()> {
             format!("destination already exists: {}", destination.display()),
         )),
     }
-}
-
-fn staged_file(directory: &Path, key: &str) -> io::Result<File> {
-    validate_key(key)?;
-    let path = directory.join(key);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    OpenOptions::new().write(true).create_new(true).open(path)
 }

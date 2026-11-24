@@ -62,7 +62,7 @@ pub(super) fn publish_world(
     let baseline = Mount::packed(&baseline)?;
     let source = Vfs::new(vec![baseline.clone()]);
     let forest = work.path().join("forest");
-    crate::mesh::forest_lods::cook(&source, RECIPE_KEY, &forest)?;
+    mundus_cook::mesh::forest_lods::cook(&source, RECIPE_KEY, &forest)?;
 
     let forest = Mount::packed(&forest)?;
     for key in Vfs::new(vec![forest.clone()]).keys()? {

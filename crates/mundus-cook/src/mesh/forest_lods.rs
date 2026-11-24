@@ -1,6 +1,9 @@
 //! Cook shared far forest mesh series from effective packed donors.
 
+mod reconcile;
 mod silhouette;
+
+pub use reconcile::{ForestGeometryRepair, reconcile};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -39,7 +42,7 @@ fn fingerprint(bytes: &[u8]) -> ForestGeometryFingerprint {
     .into()
 }
 
-pub(crate) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
+pub fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
     let [destination, recipe_key, inputs @ ..] = args else {
         return Err("usage: mundus-cook forest-lods <new-pack> <recipe-key> <source-pack> [overlay-pack ...]".into());
     };
@@ -50,7 +53,7 @@ pub(crate) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
         .to_str()
         .ok_or("forest LOD recipe key must be UTF-8")?;
     let destination =
-        mundus_cook::hlod::dedicated_output(destination, inputs.iter().map(PathBuf::as_path))?;
+        crate::hlod::dedicated_output(destination, inputs.iter().map(PathBuf::as_path))?;
     if destination.try_exists()? {
         return Err("forest LOD output pack already exists".into());
     }
@@ -62,11 +65,7 @@ pub(crate) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
     cook(&source, recipe_key, &destination)
 }
 
-pub(crate) fn cook(
-    source: &Vfs,
-    recipe_key: &str,
-    destination: &Path,
-) -> Result<(), Box<dyn Error>> {
+pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Box<dyn Error>> {
     if !source.is_packed_snapshot() {
         return Err("forest LOD cook requires immutable packed donors".into());
     }
@@ -119,7 +118,7 @@ pub(crate) fn cook(
             &recipe.limits,
             &mut remaining,
         )?;
-        crate::staged_file(&loose, &asset.mesh.key)?.write_all(&payload)?;
+        write_staged(&loose, &asset.mesh.key, &payload)?;
         println!(
             "{}: LOD2 {} triangles, derived {:?}",
             asset.base,
@@ -147,7 +146,7 @@ pub(crate) fn cook(
         "forest LOD manifest bytes",
     )?;
     let marker = format!("{namespace}/index.json");
-    crate::staged_file(&loose, &marker)?.write_all(&bytes)?;
+    write_staged(&loose, &marker, &bytes)?;
     let packed = stage.path().join("pack");
     let changed: Vec<_> = manifest
         .assets
@@ -172,6 +171,10 @@ pub(crate) fn cook(
         manifest.source_payload_bytes
     );
     Ok(())
+}
+
+fn write_staged(root: &Path, key: &str, bytes: &[u8]) -> io::Result<()> {
+    crate::staged_file(root, key)?.write_all(bytes)
 }
 
 fn bounded_record(source: &Vfs, key: &str, grant: u64) -> Result<Vec<u8>, Box<dyn Error>> {

@@ -106,6 +106,18 @@ pub struct ForestGeometryManifest {
     pub source_payload_bytes: u64,
 }
 
+impl ForestGeometryManifest {
+    pub fn decode(bytes: &[u8]) -> Result<Self, WorldError> {
+        const RECORD: &str = "forest geometry manifest";
+        let manifest: Self = serde_json::from_slice(bytes).map_err(|source| WorldError::Json {
+            record: RECORD,
+            source,
+        })?;
+        check_version(RECORD, manifest.version)?;
+        Ok(manifest)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForestGeometryAsset {
@@ -126,6 +138,51 @@ pub struct ForestGeometryAsset {
 }
 
 impl ForestGeometryAsset {
+    /// Verify one retained asset against its exact effective donor, current
+    /// selection, and winning packed derived mesh body before reusing it.
+    pub fn validate_current(
+        &self,
+        vfs: &Vfs,
+        recipe: &ForestGeometryRecipe,
+        selection: &ForestGeometrySelection,
+        donor: &ResolvedDonor<'_>,
+    ) -> Result<(), WorldError> {
+        self.validate_receipt(recipe, selection, donor)?;
+        if fingerprint(vfs, &self.mesh.key)? != self.mesh_body.resource() {
+            return Err(invalid(format!(
+                "stale or invalid forest geometry body {}",
+                self.mesh.key
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate newly produced metadata before publication. The producer must
+    /// still validate each encoded level and fingerprint the actual body.
+    pub fn validate_receipt(
+        &self,
+        recipe: &ForestGeometryRecipe,
+        selection: &ForestGeometrySelection,
+        donor: &ResolvedDonor<'_>,
+    ) -> Result<(), WorldError> {
+        if self.base != selection.base
+            || self.source_triangles > recipe.limits.max_triangles_per_asset.get()
+        {
+            return Err(invalid(format!(
+                "forest geometry donor {} exceeds or differs from its selection",
+                self.base
+            )));
+        }
+        let namespace = format!("forest-geometry/{}/{}", recipe.world, recipe.profile);
+        validate_asset(
+            self,
+            donor,
+            &namespace,
+            &recipe.profile,
+            selection.components,
+        )
+    }
+
     /// Reuse the packet's placements and existing material only when both name
     /// the same effective source. Bases sharing a bucket must all agree on the variant.
     pub fn matches_bucket(&self, bucket: &NodePacketBucket) -> bool {
@@ -245,14 +302,8 @@ impl ForestGeometry {
         }
         let recipe =
             ForestGeometryRecipe::decode(&read_record(&vfs, recipe_key, recipe_body.len)?)?;
-        const RECORD: &str = "forest geometry manifest";
         let bytes = read_record(&vfs, &key, manifest_body.len)?;
-        let mut manifest: ForestGeometryManifest =
-            serde_json::from_slice(&bytes).map_err(|source| WorldError::Json {
-                record: RECORD,
-                source,
-            })?;
-        check_version(RECORD, manifest.version)?;
+        let mut manifest = ForestGeometryManifest::decode(&bytes)?;
         if manifest.world != world.id
             || recipe.world != world.id
             || recipe.profile != profile
@@ -270,7 +321,7 @@ impl ForestGeometry {
         let mut selections: BTreeMap<_, _> = recipe
             .assets
             .iter()
-            .map(|selection| (selection.base.as_str(), selection.components))
+            .map(|selection| (selection.base.as_str(), selection))
             .collect();
         let resolver = DonorResolver::new(&vfs, &world);
         let coverage = resolver.resolve(
@@ -294,16 +345,10 @@ impl ForestGeometry {
                 grant_error(&key, manifest_body.len, recipe.limits.staged_bytes.get())
             })?;
         for (asset, donor) in manifest.assets.iter().zip(donors.inputs()) {
-            let components = selections.remove(asset.base.as_str()).ok_or_else(|| {
+            let selection = selections.remove(asset.base.as_str()).ok_or_else(|| {
                 invalid(format!("unexpected forest geometry base {}", asset.base))
             })?;
-            validate_asset(asset, donor, &namespace, profile, components, &vfs)?;
-            if asset.source_triangles > recipe.limits.max_triangles_per_asset.get() {
-                return Err(invalid(format!(
-                    "forest geometry donor {} exceeds its triangle grant",
-                    asset.base
-                )));
-            }
+            asset.validate_current(&vfs, &recipe, selection, donor)?;
             staged_remaining = staged_remaining
                 .checked_sub(asset.mesh_body.len)
                 .ok_or_else(|| {
@@ -454,7 +499,6 @@ fn validate_asset(
     namespace: &str,
     profile: &str,
     components: [NonZeroUsize; 3],
-    vfs: &Vfs,
 ) -> Result<(), WorldError> {
     let source = donor.mesh();
     let base = donor.base();
@@ -488,7 +532,6 @@ fn validate_asset(
         || mesh.bounds != asset.source_bounds
         || mesh.lods.len() != FAR_FOREST_LEVELS.len()
         || mesh.byte_len() != Some(asset.mesh_body.len)
-        || fingerprint(vfs, &mesh.key)? != asset.mesh_body.resource()
     {
         return Err(invalid(format!(
             "stale or invalid forest geometry body {}",
