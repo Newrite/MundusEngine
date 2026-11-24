@@ -76,7 +76,9 @@ fn extract_changed_main_lods(
 pub struct PlanarMeshLods {
     owner: Option<(crate::PlanarWaterLink, Mat4, Mat4, UVec2)>,
     pub(super) choices: MainEntityHashMap<PlanarChoice>,
-    cover: Option<StaticMeshPrimaryPacket>,
+    covers: HashMap<Option<StaticMeshCutScope>, StaticMeshPrimaryPacket>,
+    next_covers: HashMap<Option<StaticMeshCutScope>, StaticMeshPrimaryPacket>,
+    covered: MainEntityHashSet,
     standby: MainEntityHashMap<PlanarChoice>,
 }
 
@@ -84,7 +86,8 @@ impl PlanarMeshLods {
     /// Withdraw all nominations when the view or its physical target disappears.
     pub fn clear(&mut self) {
         self.owner = None;
-        self.cover = None;
+        self.covers.clear();
+        self.covered.clear();
         self.choices.clear();
         self.standby.clear();
     }
@@ -122,7 +125,7 @@ impl PlanarMeshLods {
     ) {
         if from != to && source != target {
             let id = entity.into();
-            let nominations = if self.cover.as_ref().is_some_and(|p| p.source_ids().contains(&id)) {
+            let nominations = if self.covered.contains(&id) {
                 &mut self.standby
             } else {
                 &mut self.choices
@@ -143,19 +146,40 @@ impl PlanarMeshLods {
     // Move only covered keys on a frontier change. Every normal Prepare iteration
     // then traverses just the residual set. A viewport/LOD rebuild still supplies
     // current standby nominations, which are restored before any stock fallback.
-    pub(super) fn set_cover(&mut self, next: Option<&StaticMeshPrimaryPacket>) -> usize {
-        if self.cover.as_ref().zip(next).is_some_and(|(old, new)| old.same_source(new))
-            || (self.cover.is_none() && next.is_none()) { return 0; }
-        let restored = self.standby.len();
-        self.choices.extend(self.standby.drain());
-        self.cover = next.cloned();
-        let Some(packet) = next else { return restored };
-        for id in packet.source_ids() {
-            if let Some(choice) = self.choices.remove(id) {
-                self.standby.insert(*id, choice);
+    pub(super) fn set_covers<'a>(
+        &mut self,
+        next: impl Iterator<Item = &'a StaticMeshPrimaryPacket>,
+    ) -> usize {
+        let covers = &mut self.covers;
+        let staged = &mut self.next_covers;
+        staged.extend(next.map(|p| (p.scope(), p.clone())));
+        let mut visits = 0;
+        covers.retain(|key, old| {
+            if staged.get(key).is_some_and(|p| p.same_source(old)) {
+                staged.remove(key);
+                return true;
             }
+            for id in old.source_ids() {
+                self.covered.remove(id);
+                if let Some(c) = self.standby.remove(id) {
+                    self.choices.insert(*id, c);
+                }
+                visits += 1;
+            }
+            false
+        });
+        for (&key, p) in staged.iter() {
+            for id in p.source_ids() {
+                self.covered.insert(*id);
+                if let Some(c) = self.choices.remove(id) {
+                    self.standby.insert(*id, c);
+                }
+                visits += 1;
+            }
+            covers.insert(key, p.clone());
         }
-        restored + packet.source_ids().len()
+        staged.clear();
+        visits
     }
 
     pub(super) fn held_count(&self) -> usize { self.standby.len() }
@@ -272,8 +296,8 @@ fn steady_mirror_prepares_residual_nominations_and_restores_the_current_target()
     };
     add(&mut lods, source, variant(1));
     add(&mut lods, other, variant(1));
-    assert_eq!(lods.set_cover(Some(&packet)), 1);
-    assert_eq!(lods.set_cover(Some(&packet)), 0);
+    assert_eq!(lods.set_covers(Some(&packet).into_iter()), 1);
+    assert_eq!(lods.set_covers(Some(&packet).into_iter()), 0);
     assert_eq!(lods.choices.len(), 1);
     assert!(lods.choices.contains_key(&MainEntity::from(other)));
     lods.begin(crate::PlanarWaterLink {
@@ -282,6 +306,6 @@ fn steady_mirror_prepares_residual_nominations_and_restores_the_current_target()
     }, Mat4::IDENTITY, Mat4::IDENTITY, UVec2::ONE);
     add(&mut lods, source, variant(2));
     assert_eq!(lods.held_count(), 1);
-    assert_eq!(lods.set_cover(None), 1);
+    assert_eq!(lods.set_covers(None.into_iter()), 1);
     assert_eq!(lods.choices[&MainEntity::from(source)].target, variant(2));
 }

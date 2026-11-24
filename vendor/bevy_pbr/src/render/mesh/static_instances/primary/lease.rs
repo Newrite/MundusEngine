@@ -39,6 +39,9 @@ struct PlanarRequest {
 }
 
 impl StaticMeshPrimaryIntent {
+    pub(super) fn matches_packet(&self, p: &StaticMeshPrimaryPacket) -> bool {
+        Arc::ptr_eq(&self.packet.0, &p.0)
+    }
     pub fn new(
         packet: &StaticMeshPrimaryPacket,
         frame: u32,
@@ -294,31 +297,70 @@ impl PhysicalInputs {
 
 #[derive(Resource, Default)]
 struct Trial {
-    eyes: EntityHashMap<(StaticMeshPrimaryIntent, bool)>,
+    eyes: HashMap<Address, (StaticMeshPrimaryIntent, bool)>,
+    scoped: HashMap<Address, StaticMeshPrimaryPacket>,
 }
 
 fn propose(
     frame: Res<FrameCount>,
     mut trial: ResMut<Trial>,
-    mut eyes: Query<(
-        Entity,
-        &Camera,
-        Has<NoIndirectDrawing>,
-        Option<&StaticMeshPrimaryPacket>,
-        Option<&StaticMeshPrimaryIntent>,
-        &mut CpuVisibilitySelection,
-    )>,
+    mut eyes: Query<
+        (
+            Entity,
+            &Camera,
+            Has<NoIndirectDrawing>,
+            Option<&StaticMeshPrimaryPacket>,
+            Option<&StaticMeshPrimaryIntent>,
+            Option<&mut CpuVisibilitySelection>,
+            Option<&StaticMeshPrimaryCut>,
+            Option<&mut CpuVisibilityScopes>,
+        ),
+        Or<(With<CpuVisibilitySelection>, With<CpuVisibilityScopes>)>,
+    >,
 ) {
     let previous = core::mem::take(&mut trial.eyes);
-    for (eye, camera, direct, packet, intent, mut selection) in &mut eyes {
-        if let Some((old, _)) = previous.get(&eye)
+    trial.scoped.clear();
+    for (eye, camera, direct, packet, intent, flat, cut, scopes) in &mut eyes {
+        if let Some(mut scopes) = scopes {
+            if let Some(cut) = cut {
+                for (&key, slot) in &cut.slots {
+                    trial.scoped.insert((eye, Some(key)), slot.packet.clone());
+                    let (desired, valid) = proposed_selection(
+                        eye,
+                        frame.0,
+                        camera.is_active && direct,
+                        &slot.packet,
+                        slot.intent.as_ref(),
+                    );
+                    if scopes.get(key).is_none_or(|s| !s.same_selection(desired)) {
+                        scopes.set(key, desired.clone());
+                    }
+                    if let Some(intent) = valid {
+                        trial.eyes.insert(
+                            (eye, Some(key)),
+                            (
+                                intent.clone(),
+                                slot.packet.steady_recovery(desired).is_some(),
+                            ),
+                        );
+                    }
+                    scopes.set_footprint(key, &slot.complete);
+                    scopes.set_residual(key, slot.residual.clone());
+                }
+                continue;
+            } else if scopes.has_footprints() {
+                scopes.clear();
+            }
+        }
+        let Some(mut selection) = flat else { continue };
+        if let Some((old, _)) = previous.get(&(eye, None))
             && old.packet.steady_recovery(&selection).is_some()
             && packet.is_none_or(|p| !p.same_source(&old.packet))
         {
             *selection =
-                packet.map_or_else(|| old.packet.0.overlap.clone(), |p| p.0.overlap.clone());
+                packet.map_or_else(|| old.packet.overlap_selection(), |p| p.overlap_selection());
         }
-        let Some(packet) = packet else {
+        let Some(packet) = packet.filter(|p| p.bind_scope(None)) else {
             continue;
         };
         if !selection.same_selection(&packet.0.overlap)
@@ -326,31 +368,111 @@ fn propose(
         {
             continue;
         }
-        let intent = intent.filter(|i| {
-            direct
-                && packet.0.authority.bind_eye(eye)
-                && camera.is_active
-                && !packet.0.authority.withdrawn.load(Ordering::Acquire)
-                && i.frame == frame.0
-                && Arc::ptr_eq(&i.packet.0, &packet.0)
-        });
-        let hint = StaticMeshRangeFrontier::from_hint(
-            packet.0.authority.offer_hint.load(Ordering::Acquire),
-        );
-        let desired = match (intent, hint) {
-            (Some(intent), Some(active)) => packet.steady_selection(active, intent.frontier),
-            _ => &packet.0.overlap,
-        };
+        let (desired, valid) =
+            proposed_selection(eye, frame.0, direct && camera.is_active, packet, intent);
         if !selection.same_selection(desired) {
-            *selection = desired.clone();
+            *selection = desired.clone()
         }
-        if let Some(intent) = intent {
+        if let Some(intent) = valid {
             trial.eyes.insert(
-                eye,
-                (intent.clone(), packet.steady_recovery(&selection).is_some()),
+                (eye, None),
+                (intent.clone(), packet.steady_recovery(desired).is_some()),
             );
         }
     }
+}
+
+fn proposed_selection<'p, 'i>(
+    eye: Entity,
+    frame: u32,
+    active: bool,
+    packet: &'p StaticMeshPrimaryPacket,
+    intent: Option<&'i StaticMeshPrimaryIntent>,
+) -> (
+    &'p CpuVisibilitySelection,
+    Option<&'i StaticMeshPrimaryIntent>,
+) {
+    let valid = intent.filter(|i| {
+        active
+            && packet.0.authority.bind_eye(eye)
+            && !packet.0.authority.withdrawn.load(Ordering::Acquire)
+            && i.frame == frame
+            && i.matches_packet(packet)
+    });
+    let hint =
+        StaticMeshRangeFrontier::from_hint(packet.0.authority.offer_hint.load(Ordering::Acquire));
+    (
+        match (valid, hint) {
+            (Some(i), Some(old)) => packet.steady_selection(old, i.frontier),
+            _ => &packet.0.overlap,
+        },
+        valid,
+    )
+}
+
+fn restore_overlap(
+    main: &mut World,
+    eye: Entity,
+    scope: Option<StaticMeshCutScope>,
+    packet: &StaticMeshPrimaryPacket,
+) {
+    if let Some(key) = scope {
+        let current = main
+            .get::<StaticMeshPrimaryCut>(eye)
+            .and_then(|c| c.slots.get(&key))
+            .map(|s| {
+                (
+                    s.packet.overlap_selection(),
+                    s.complete.clone(),
+                    s.residual.clone(),
+                )
+            });
+        if let Some(mut sections) = main.get_mut::<CpuVisibilityScopes>(eye) {
+            if let Some((overlap, complete, residual)) = current {
+                sections.set(key, overlap);
+                sections.set_footprint(key, &complete);
+                sections.set_residual(key, residual);
+            } else {
+                sections.remove(key);
+            }
+        }
+    } else if let Ok(mut e) = main.get_entity_mut(eye) {
+        e.insert(packet.overlap_selection());
+    }
+}
+
+fn repair_visibility(
+    main: &mut World,
+    eye: Entity,
+    scope: Option<StaticMeshCutScope>,
+    packet: &StaticMeshPrimaryPacket,
+    work: &mut StaticMeshPrimaryWork,
+) {
+    restore_overlap(main, eye, scope, packet);
+    if let Some(key) = scope {
+        let slot = main
+            .get::<StaticMeshPrimaryCut>(eye)
+            .and_then(|c| c.slots.get(&key));
+        let ids = CpuVisibilitySelection::new(packet.0.overlap.candidates().iter().copied().chain(
+            slot.into_iter().flat_map(|s| {
+                s.packet
+                    .0
+                    .overlap
+                    .candidates()
+                    .iter()
+                    .chain(s.complete.candidates())
+                    .copied()
+            }),
+        ));
+        if let Some(count) =
+            bevy_camera::visibility::CpuVisibilityRecovery::repair_members(main, eye, ids)
+        {
+            work.recovery_candidates += count;
+            return;
+        }
+    }
+    work.full_eye_recheck = true;
+    bevy_camera::visibility::CpuVisibilityRecovery::restore_current(main, eye);
 }
 
 #[cfg(test)]
@@ -437,7 +559,7 @@ fn completed(
         let Some(old) = rows
             .primary
             .eyes
-            .get(&offer.eye)
+            .get(&offer.packet.address(offer.eye))
             .and_then(|c| c.state.selected)
         else {
             return false;
@@ -472,18 +594,46 @@ fn completed(
 }
 
 fn guard(main: &mut World, render: &mut World) {
-    let trials = main.resource::<Trial>().eyes.clone();
+    let trial = main.resource::<Trial>();
+    let trials = trial.eyes.clone();
+    let cold_changed: Vec<_> = trial
+        .scoped
+        .iter()
+        .filter(|(key, packet)| {
+            if trials.contains_key(*key) {
+                return false;
+            }
+            !main
+                .get::<StaticMeshPrimaryCut>(key.0)
+                .and_then(|c| c.slots.get(&key.1?))
+                .is_some_and(|slot| Arc::ptr_eq(&slot.packet.0, &packet.0))
+        })
+        .map(|(&key, p)| (key, p.clone()))
+        .collect();
+    for ((eye, scope), old) in cold_changed {
+        repair_visibility(
+            main,
+            eye,
+            scope,
+            &old,
+            &mut StaticMeshPrimaryWork::default(),
+        );
+    }
     render.resource_scope(|render, mut leases: Mut<StaticMeshPrimarySteady>| {
-        leases.eyes.retain(|render_eye, state| {
+        let mut removed = Vec::new();
+        leases.eyes.retain(|&(render_eye, scope), state| {
             let keep = state.main_eye.is_some_and(|eye| {
-                trials.contains_key(&eye)
+                trials.contains_key(&(eye, scope))
                     && main
                         .get::<RenderEntity>(eye)
-                        .is_some_and(|mapped| mapped.id() == *render_eye)
+                        .is_some_and(|mapped| mapped.id() == render_eye)
             });
             if !keep {
+                if let Some(active) = &state.active {
+                    removed.push((render_eye, active.proof.clone()));
+                }
                 if let Some(eye) = state.main_eye {
-                    source_watch::current(main, eye, None);
+                    source_watch::current_at(main, (eye, scope), None);
                 }
                 if let Some(proof) = &state.offer {
                     proof
@@ -502,19 +652,41 @@ fn guard(main: &mut World, render: &mut World) {
             }
             keep
         });
-        for (eye, (intent, omitted)) in trials {
+        for (eye, proof) in removed {
+            leases.drop_routes(eye, &proof);
+        }
+        for ((eye, scope), (intent, omitted)) in trials {
             let Some(render_eye) = main.get::<RenderEntity>(eye).map(|e| e.id()) else {
                 if omitted {
-                    if let Ok(mut e) = main.get_entity_mut(eye) {
-                        e.insert(intent.packet.overlap_selection());
-                    }
-                    bevy_camera::visibility::CpuVisibilityRecovery::restore_current(main, eye);
+                    repair_visibility(
+                        main,
+                        eye,
+                        scope,
+                        &intent.packet,
+                        &mut StaticMeshPrimaryWork::default(),
+                    );
                 }
                 continue;
             };
-            let state = leases.eyes.entry(render_eye).or_default();
+            let state = leases.eyes.entry((render_eye, scope)).or_default();
+            let old = state.active.as_ref().map(|f| f.proof.clone());
             state.main_eye = Some(eye);
             guard_eye(main, render, eye, &intent, omitted, state);
+            let next = state.active.as_ref().map(|f| f.proof.clone());
+            if !old
+                .as_ref()
+                .zip(next.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                if let Some(old) = old {
+                    leases.drop_routes(render_eye, &old);
+                }
+                if let Some(next) = next {
+                    for b in &next.buckets {
+                        leases.routes.insert((render_eye, b.main), scope);
+                    }
+                }
+            }
         }
     });
 }
@@ -527,7 +699,8 @@ fn guard_eye(
     omitted: bool,
     state: &mut EyeLease,
 ) {
-    let (source_binding_checks, roster) = source_watch::current(main, eye, Some(&intent.packet));
+    let (source_binding_checks, roster) =
+        source_watch::current_at(main, intent.packet.address(eye), Some(&intent.packet));
     state.work = StaticMeshPrimaryWork {
         source_binding_checks,
         ..default()
@@ -538,18 +711,33 @@ fn guard_eye(
     let confirmed = state.confirmed.take();
     state.sample = None;
     let packet = &intent.packet;
-    let selection = main.get::<CpuVisibilitySelection>(eye);
+    let scope = packet.address(eye).1;
+    let (selection, current_packet, current_intent) = if let Some(key) = scope {
+        let slot = main
+            .get::<StaticMeshPrimaryCut>(eye)
+            .and_then(|c| c.slots.get(&key));
+        (
+            main.get::<CpuVisibilityScopes>(eye)
+                .and_then(|s| s.get(key)),
+            slot.map(|s| &s.packet),
+            slot.and_then(|s| s.intent.as_ref()),
+        )
+    } else {
+        (
+            main.get::<CpuVisibilitySelection>(eye),
+            main.get::<StaticMeshPrimaryPacket>(eye),
+            main.get::<StaticMeshPrimaryIntent>(eye),
+        )
+    };
     let recovery = selection.and_then(|s| packet.steady_recovery(s)).cloned();
     let overlap = selection.is_some_and(|s| s.same_selection(&packet.0.overlap));
-    let current = main
-        .get::<StaticMeshPrimaryPacket>(eye)
-        .is_some_and(|p| Arc::ptr_eq(&p.0, &packet.0))
+    let current = current_packet.is_some_and(|p| Arc::ptr_eq(&p.0, &packet.0))
         && (overlap || recovery.is_some())
-        && main.get::<StaticMeshPrimaryIntent>(eye).is_some_and(|i| {
+        && current_intent.is_some_and(|i| {
             i.frame == intent.frame
                 && i.frontier == intent.frontier
                 && i.planar == intent.planar
-                && Arc::ptr_eq(&i.packet.0, &packet.0)
+                && i.matches_packet(packet)
         });
     let mut inputs: [Option<Arc<PhysicalInputs>>; 2] = [None, None];
     if current && let Some((epoch, source)) = &roster {
@@ -613,19 +801,19 @@ fn guard_eye(
         if reason != "overlap warmup" {
             packet.0.authority.offer_hint.store(0, Ordering::Release);
         }
-        if let Some(recovery) = recovery {
-            if let Some(checked) = recovery.restore(main, eye) {
+        if !current && (omitted || scope.is_some()) {
+            repair_visibility(main, eye, scope, packet, &mut state.work);
+        } else if let Some(recovery) = recovery {
+            if let Some(checked) = match scope {
+                Some(key) => recovery.restore_scope(main, eye, key),
+                None => recovery.restore(main, eye),
+            } {
                 state.work.recovery_candidates = checked.requested;
             } else {
-                state.work.full_eye_recheck = true;
-                if let Ok(mut e) = main.get_entity_mut(eye) {
-                    e.insert(packet.0.overlap.clone());
-                }
-                bevy_camera::visibility::CpuVisibilityRecovery::restore_current(main, eye);
+                repair_visibility(main, eye, scope, packet, &mut state.work);
             }
         } else if omitted {
-            state.work.full_eye_recheck = true;
-            bevy_camera::visibility::CpuVisibilityRecovery::restore_current(main, eye);
+            repair_visibility(main, eye, scope, packet, &mut state.work);
         }
     } else {
         let old = old.unwrap();
@@ -1096,7 +1284,8 @@ impl FrameDraws {
 /// No extra GPU buffers, model uploads, render targets or passes are created.
 #[derive(Resource, Default)]
 pub struct StaticMeshPrimarySteady {
-    eyes: EntityHashMap<EyeLease>,
+    eyes: HashMap<Address, EyeLease>,
+    routes: HashMap<(Entity, MainEntity), Option<StaticMeshCutScope>>,
 }
 
 #[derive(Default)]
@@ -1127,30 +1316,45 @@ pub struct StaticMeshPrimaryWork {
 }
 
 impl StaticMeshPrimarySteady {
-    pub(in crate::render::mesh) fn planar_source_packet(
+    fn drop_routes(&mut self, eye: Entity, proof: &Published) {
+        for b in &proof.buckets {
+            let id = (eye, b.main);
+            if self.routes.get(&id) == Some(&proof.packet.scope()) {
+                self.routes.remove(&id);
+            }
+        }
+    }
+    pub(in crate::render::mesh) fn planar_source_packets(
         &self,
         eye: Entity,
         link: crate::PlanarWaterLink,
-    ) -> Option<&StaticMeshPrimaryPacket> {
-        let f = self.active(eye)?;
-        (f.proof.sample.planar.as_ref()?.request.link == link).then_some(&f.proof.packet)
+    ) -> impl Iterator<Item = &StaticMeshPrimaryPacket> + Clone {
+        self.eyes
+            .iter()
+            .filter(move |(k, _)| k.0 == eye)
+            .filter_map(move |(_, s)| {
+                let f = s.active.as_ref()?;
+                (f.proof.sample.planar.as_ref()?.request.link == link).then_some(&f.proof.packet)
+            })
     }
-
-    fn active(&self, eye: Entity) -> Option<&FrameDraws> {
-        self.eyes.get(&eye)?.active.as_ref()
+    fn active(&self, eye: Entity, id: MainEntity) -> Option<&FrameDraws> {
+        self.eyes
+            .get(&(eye, *self.routes.get(&(eye, id))?))?
+            .active
+            .as_ref()
     }
     pub fn frontier(
         &self,
         eye: Entity,
         packet: &StaticMeshPrimaryPacket,
     ) -> Option<StaticMeshRangeFrontier> {
-        self.eyes.get(&eye)?.frontier(eye, packet)
+        self.eyes.get(&packet.address(eye))?.frontier(eye, packet)
     }
     pub fn is_exclusive(&self, eye: Entity, packet: &StaticMeshPrimaryPacket) -> bool {
         self.frontier(eye, packet).is_some()
     }
     pub fn receipt(&self, eye: Entity, id: MainEntity) -> Option<StaticMeshRangeReceipt> {
-        self.active(eye)?.receipt(id)
+        self.active(eye, id)?.receipt(id)
     }
     pub fn submitted_current(
         &self,
@@ -1159,22 +1363,37 @@ impl StaticMeshPrimarySteady {
         rows: &StaticMeshInstanceBuffers,
     ) -> bool {
         self.eyes
-            .get(&eye)
+            .get(&packet.address(eye))
             .is_some_and(|s| s.submitted_current(eye, packet, rows))
     }
     pub fn reason(&self, eye: Entity) -> &'static str {
         self.eyes
-            .get(&eye)
+            .get(&(eye, None))
+            .map_or("source selected", |s| s.last_reason)
+    }
+    pub fn reason_for(&self, eye: Entity, packet: &StaticMeshPrimaryPacket) -> &'static str {
+        self.eyes
+            .get(&packet.address(eye))
             .map_or("source selected", |s| s.last_reason)
     }
     pub fn target_reason(&self, eye: Entity) -> &'static str {
         self.eyes
-            .get(&eye)
+            .get(&(eye, None))
+            .map_or("source selected", |s| s.target_reason)
+    }
+    pub fn target_reason_for(&self, eye: Entity, packet: &StaticMeshPrimaryPacket) -> &'static str {
+        self.eyes
+            .get(&packet.address(eye))
             .map_or("source selected", |s| s.target_reason)
     }
     pub fn work(&self, eye: Entity) -> StaticMeshPrimaryWork {
         self.eyes
-            .get(&eye)
+            .get(&(eye, None))
+            .map_or_else(Default::default, |s| s.work)
+    }
+    pub fn work_for(&self, eye: Entity, packet: &StaticMeshPrimaryPacket) -> StaticMeshPrimaryWork {
+        self.eyes
+            .get(&packet.address(eye))
             .map_or_else(Default::default, |s| s.work)
     }
 
@@ -1190,7 +1409,7 @@ impl StaticMeshPrimarySteady {
         if binding.producer != link {
             return false;
         }
-        let Some(s) = self.eyes.get_mut(&eye) else {
+        let Some(s) = self.eyes.get_mut(&packet.address(eye)) else {
             return false;
         };
         let Some((_, sampled, inputs, _)) = s.sample.as_ref() else {
@@ -1217,7 +1436,7 @@ impl StaticMeshPrimarySteady {
         phases: &StaticMeshPacketPhases,
     ) -> bool {
         self.eyes
-            .get_mut(&eye)
+            .get_mut(&packet.address(eye))
             .is_some_and(|s| s.stage_target(eye, packet, wanted, rows, phases))
     }
     pub fn stage(
@@ -1236,7 +1455,7 @@ impl StaticMeshPrimarySteady {
         >,
     ) -> bool {
         self.eyes
-            .get_mut(&eye)
+            .get_mut(&packet.address(eye))
             .is_some_and(|s| s.stage(eye, packet, rows, phases, sources))
     }
 }
@@ -1288,7 +1507,7 @@ impl EyeLease {
         let Some(input) = inputs[wanted.slot()].as_ref() else {
             return false;
         };
-        let Some(current) = rows.primary.eyes.get(&eye) else {
+        let Some(current) = rows.primary.eyes.get(&packet.address(eye)) else {
             return false;
         };
         self.target_reason = "incoming stock material, pipeline or model binding pending";
@@ -1355,7 +1574,7 @@ impl EyeLease {
         let Some((main, sampled, input, roster)) = self.sample.as_ref() else {
             return false;
         };
-        let Some(current) = rows.primary.eyes.get(&eye) else {
+        let Some(current) = rows.primary.eyes.get(&packet.address(eye)) else {
             return false;
         };
         if packet.0.authority.withdrawn.load(Ordering::Acquire)
@@ -1446,7 +1665,7 @@ impl<P: PhaseItem> RenderCommand<P> for SetLeasePipeline {
     ) -> RenderCommandResult {
         let Some((b, _)) = state
             .into_inner()
-            .active(eye)
+            .active(eye, item.main_entity())
             .and_then(|a| a.lookup(eye, item.main_entity()))
         else {
             return RenderCommandResult::Skip;
@@ -1468,7 +1687,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawLeaseRows {
         state: SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some(active) = state.into_inner().active(eye) else {
+        let Some(active) = state.into_inner().active(eye, item.main_entity()) else {
             return RenderCommandResult::Skip;
         };
         let Some((b, c)) = active.lookup(eye, item.main_entity()) else {
@@ -1567,7 +1786,7 @@ fn leased_deferred_material<P: PhaseItem + CachedRenderPipelinePhaseItem>(
 ) -> Option<AssetId<StandardMaterial>> {
     let f = world
         .get_resource::<StaticMeshPrimarySteady>()?
-        .active(eye)?;
+        .active(eye, item.main_entity())?;
     let id = world
         .get_resource::<DrawFunctions<P>>()?
         .read()
@@ -1676,7 +1895,14 @@ pub fn install_static_mesh_primary_steady(app: &mut App) -> bool {
                 .in_set(RenderSystems::QueueMeshes)
                 .after(crate::prepass::queue_prepass_material_meshes),
         );
-    app.init_resource::<Trial>()
+    app.init_resource::<bevy_camera::visibility::CpuVisibilityScopeStock>()
+        .add_systems(
+            PostUpdate,
+            bevy_camera::visibility::update_cpu_visibility_scope_stock
+                .after(propose)
+                .before(VisibilitySystems::CheckVisibility),
+        )
+        .init_resource::<Trial>()
         .init_resource::<SourceWatch>()
         .add_systems(
             PostUpdate,
@@ -1684,5 +1910,6 @@ pub fn install_static_mesh_primary_steady(app: &mut App) -> bool {
                 .after(RequestStaticMeshPrimary)
                 .before(VisibilitySystems::CheckVisibility),
         );
+    source_watch::install(app.world_mut());
     true
 }

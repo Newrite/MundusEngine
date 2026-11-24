@@ -44,13 +44,78 @@ impl SourceRoster {
 }
 
 #[derive(Default, Resource)]
-pub(super) struct SourceWatch(EntityHashMap<WatchSlot>);
+pub(super) struct SourceWatch(HashMap<Address, WatchSlot>);
+
+/// Shared lifecycle subscriptions. Every event targets only the retained
+/// scopes actually interested in that entity. No ECS entity per region.
+#[derive(Resource, Default)]
+struct SourceSubscriptions(EntityHashMap<Vec<Address>>);
+
+pub(super) fn install(world: &mut World) {
+    if world.contains_resource::<SourceSubscriptions>() {
+        return;
+    }
+    world.init_resource::<SourceSubscriptions>();
+    type Stock = (Mesh3d, MeshMaterial3d<StandardMaterial>);
+    world.add_observer(
+        |e: On<Insert<Stock>>, ids: Res<SourceSubscriptions>, w: Res<SourceWatch>| {
+            w.changed(&ids, e.entity, false, false)
+        },
+    );
+    world.add_observer(
+        |e: On<Remove<Stock>>, ids: Res<SourceSubscriptions>, w: Res<SourceWatch>| {
+            w.changed(&ids, e.entity, false, false)
+        },
+    );
+    world.add_observer(
+        |e: On<Insert<MainViewMeshLod>>, ids: Res<SourceSubscriptions>, w: Res<SourceWatch>| {
+            w.changed(&ids, e.entity, true, false)
+        },
+    );
+    world.add_observer(
+        |e: On<Remove<MainViewMeshLod>>, ids: Res<SourceSubscriptions>, w: Res<SourceWatch>| {
+            w.changed(&ids, e.entity, true, false)
+        },
+    );
+    world.add_observer(
+        |e: On<Insert<AuthoringComponents>>, ids: Res<SourceSubscriptions>, w: Res<SourceWatch>| {
+            w.changed(&ids, e.entity, false, true)
+        },
+    );
+    world.add_observer(
+        |e: On<Remove<AuthoringComponents>>, ids: Res<SourceSubscriptions>, w: Res<SourceWatch>| {
+            w.changed(&ids, e.entity, false, true)
+        },
+    );
+}
+impl SourceWatch {
+    fn changed(
+        &self,
+        sources: &SourceSubscriptions,
+        entity: Entity,
+        main_only: bool,
+        withdraw: bool,
+    ) {
+        let Some(scopes) = sources.0.get(&entity) else {
+            return;
+        };
+        for address in scopes {
+            if let Some(w) = self.0.get(address).and_then(|slot| slot.0.as_ref()) {
+                if withdraw {
+                    w.packet.withdraw_steady();
+                } else if !main_only || !w.planar {
+                    w.revision.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct WatchSlot(Option<Watched>, usize);
 struct Watched {
     planar: bool,
     packet: StaticMeshPrimaryPacket,
-    observers: [Entity; 4],
     parents: Vec<(
         Entity,
         Option<bevy_ecs::change_detection::Tick>,
@@ -61,21 +126,37 @@ struct Watched {
     source: Option<SourceBindings>,
 }
 
-pub(super) fn current(
+#[cfg(test)]
+fn current(
     world: &mut World,
     eye: Entity,
     packet: Option<&StaticMeshPrimaryPacket>,
 ) -> (usize, Option<(u64, SourceBindings)>) {
+    current_at(world, (eye, None), packet)
+}
+pub(super) fn current_at(
+    world: &mut World,
+    address: Address,
+    packet: Option<&StaticMeshPrimaryPacket>,
+) -> (usize, Option<(u64, SourceBindings)>) {
+    let eye = address.0;
     world.resource_scope(|world, mut watchers: Mut<SourceWatch>| {
-        let mut watch = watchers.0.remove(&eye).unwrap_or_default();
+        let mut watch = watchers.0.remove(&address).unwrap_or_default();
         watch.1 = 0;
         let planar = world.get::<crate::PlanarWaterCapture>(eye).is_some();
         let result = (|| {
             if watch.0.as_ref().is_some_and(|w| {
                 w.planar != planar || packet.is_none_or(|p| !p.same_source(&w.packet))
             }) {
-                for e in watch.0.take().unwrap().observers {
-                    let _ = world.despawn(e);
+                let old = watch.0.take().unwrap();
+                let mut subscriptions = world.resource_mut::<SourceSubscriptions>();
+                for id in old.packet.source_ids() {
+                    if let Some(owners) = subscriptions.0.get_mut(&id.id()) {
+                        owners.retain(|o| *o != address);
+                        if owners.is_empty() {
+                            subscriptions.0.remove(&id.id());
+                        }
+                    }
                 }
             }
             let packet = packet?;
@@ -90,49 +171,13 @@ pub(super) fn current(
             }
             let w = slot.get_or_insert_with(|| {
                 let revision = Arc::new(AtomicU64::new(1));
-                let on_insert = revision.clone();
-                let on_remove = revision.clone();
-                let ids = || packet.0.sources.iter().map(|e| e.id());
-                type Stock = (Mesh3d, MeshMaterial3d<StandardMaterial>);
-                type Main = (Mesh3d, MeshMaterial3d<StandardMaterial>, MainViewMeshLod);
-                let inserted = if planar {
-                    Observer::new(move |_: On<Insert<Stock>>| {
-                        on_insert.fetch_add(1, Ordering::Release);
-                    })
-                } else {
-                    Observer::new(move |_: On<Insert<Main>>| {
-                        on_insert.fetch_add(1, Ordering::Release);
-                    })
-                };
-                let removed = if planar {
-                    Observer::new(move |_: On<Remove<Stock>>| {
-                        on_remove.fetch_add(1, Ordering::Release);
-                    })
-                } else {
-                    Observer::new(move |_: On<Remove<Main>>| {
-                        on_remove.fetch_add(1, Ordering::Release);
-                    })
-                };
-                let inserted = world.spawn(inserted.with_entities(ids())).id();
-                let removed = world.spawn(removed.with_entities(ids())).id();
-                let on_author_insert = packet.clone();
-                let on_author_remove = packet.clone();
-                let ai = world
-                    .spawn(
-                        Observer::new(move |_: On<Insert<AuthoringComponents>>| {
-                            on_author_insert.withdraw_steady()
-                        })
-                        .with_entities(ids()),
-                    )
-                    .id();
-                let ar = world
-                    .spawn(
-                        Observer::new(move |_: On<Remove<AuthoringComponents>>| {
-                            on_author_remove.withdraw_steady()
-                        })
-                        .with_entities(ids()),
-                    )
-                    .id();
+                let ids = || packet.source_ids().iter().map(|id| id.id());
+                {
+                    let mut subscriptions = world.resource_mut::<SourceSubscriptions>();
+                    for id in ids() {
+                        subscriptions.0.entry(id).or_default().push(address);
+                    }
+                }
                 let roots: EntityHashSet = ids()
                     .filter_map(|id| world.get::<ChildOf>(id).map(ChildOf::parent))
                     .collect();
@@ -154,7 +199,6 @@ pub(super) fn current(
                 Watched {
                     planar,
                     packet: packet.clone(),
-                    observers: [inserted, removed, ai, ar],
                     parents,
                     revision,
                     checked: 0,
@@ -211,7 +255,7 @@ pub(super) fn current(
         })();
         let visits = watch.1;
         if packet.is_some() {
-            watchers.0.insert(eye, watch);
+            watchers.0.insert(address, watch);
         }
         (visits, result)
     })
@@ -224,6 +268,7 @@ mod tests {
     fn stable_roster_visits_no_source_and_component_removal_rechecks_ownership() {
         let mut world = World::new();
         world.init_resource::<SourceWatch>();
+        install(&mut world);
         let source = world
             .spawn((
                 ManagedVisibilityCandidate,
@@ -242,7 +287,7 @@ mod tests {
         let (same, retained) = current(&mut world, alias, Some(&p)).1.unwrap();
         assert_eq!(first, same);
         assert!(Arc::ptr_eq(&old, &retained));
-        assert_eq!(world.resource::<SourceWatch>().0[&alias].1, 0);
+        assert_eq!(world.resource::<SourceWatch>().0[&(alias, None)].1, 0);
         let other = world.spawn_empty().id();
         let q =
             StaticMeshPrimaryPacket::new(NonZeroU64::MIN, [source.into()], [other.into()]).unwrap();

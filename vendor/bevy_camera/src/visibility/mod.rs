@@ -857,6 +857,7 @@ pub fn check_visibility_cpu_culling(
         &Camera,
         Has<NoCpuCulling>,
         Option<&CpuVisibilitySelection>,
+        Option<&CpuVisibilityScopes>,
         Option<&mut CpuVisibilitySelectionStats>,
     )>,
     mut candidates: ParamSet<(
@@ -886,6 +887,7 @@ pub fn check_visibility_cpu_culling(
         camera,
         no_cpu_culling_camera,
         selection,
+        scopes,
         mut stats,
     ) in &mut view_query
     {
@@ -899,15 +901,22 @@ pub fn check_visibility_cpu_culling(
 
         let check = CpuCandidateView {eye: view, frustum, mask: maybe_view_mask.unwrap_or_default(), no_cpu_culling: no_cpu_culling_camera, ranges: visible_entity_ranges};
 
-        if let Some(selection) = selection {
+        let scopes = scopes.filter(|s| s.has_footprints());
+        if selection.is_some() || scopes.is_some() {
             candidates.p1().par_iter_mut().for_each_init(
                 || thread_queues.borrow_local_mut(),
                 |queue, item| check.check(queue, item),
             );
             let mut managed = candidates.p2();
             let mut queue = thread_queues.borrow_local_mut();
-            visits.requested = selection.candidates().len();
-            for &entity in selection.candidates() {
+            let sections = scopes.into_iter().flat_map(CpuVisibilityScopes::sections)
+                .chain(selection.filter(|_| scopes.is_none()));
+            let ids = sections.flat_map(CpuVisibilitySelection::candidates)
+                .chain(scopes.into_iter().flat_map(CpuVisibilityScopes::unclaimed));
+            for &entity in ids {
+                if stats.is_some() {
+                    visits.requested += 1;
+                }
                 if let Ok((item, listed_only)) = managed.get_mut(entity) {
                     if stats.is_some() {
                         if listed_only {

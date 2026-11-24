@@ -21,6 +21,10 @@ use bevy_render::view::RenderVisibleEntities;
 use bevy_render::view::{NoIndirectDrawing, RenderVisibleEntitiesClass, RetainedViewEntity};
 use core::num::NonZeroU64;
 mod asset_watch;
+mod cut;
+use bevy_camera::visibility::CpuVisibilityScopes;
+pub use cut::{StaticMeshCutScope, StaticMeshPrimaryCut};
+type Address = (Entity, Option<StaticMeshCutScope>);
 mod lease;
 mod source_watch;
 pub use lease::{
@@ -55,6 +59,7 @@ struct Membership {
 #[derive(Default)]
 struct SourceAuthority {
     eye: std::sync::OnceLock<Entity>,
+    scope: std::sync::OnceLock<Option<StaticMeshCutScope>>,
     extended: core::sync::atomic::AtomicBool,
     // These atomics only carry proposals and completed physical receipts.
     offer_hint: core::sync::atomic::AtomicU8,
@@ -355,13 +360,16 @@ struct EyeState {
 
 #[derive(Default)]
 pub(super) struct PrimaryFrame {
-    eyes: EntityHashMap<Current>,
+    eyes: HashMap<Address, Current>,
+    present: std::collections::HashSet<Address>,
+    members: EntityHashMap<MainEntityHashMap<Option<StaticMeshCutScope>>>,
     views: HashMap<RetainedViewEntity, Entity>,
     changed: HashMap<RetainedViewEntity, MainEntityHashSet>,
 }
 
 impl PrimaryFrame {
     fn begin(&mut self) {
+        self.present.clear();
         self.views.clear();
         self.changed.clear();
     }
@@ -369,8 +377,32 @@ impl PrimaryFrame {
     fn update(&mut self, current: Current) {
         let eye = current.eye;
         let view = current.view;
-        let old = self.eyes.insert(eye, current);
-        let new = &self.eyes[&eye];
+        let address = current.packet.address(eye);
+        self.present.insert(address);
+        let old = self.eyes.insert(address, current);
+        let new = &self.eyes[&address];
+        if old
+            .as_ref()
+            .is_none_or(|o| !Arc::ptr_eq(&o.packet.0, &new.packet.0))
+        {
+            let members = self.members.entry(eye).or_default();
+            if let Some(o) = &old {
+                for id in o.packet.0.overlap.candidates() {
+                    let id = MainEntity::from(*id);
+                    if members.get(&id) == Some(&address.1) {
+                        members.remove(&id);
+                    }
+                }
+            }
+            members.extend(
+                new.packet
+                    .0
+                    .overlap
+                    .candidates()
+                    .iter()
+                    .map(|&id| (id.into(), address.1)),
+            );
+        }
         self.views.insert(view, eye);
         if let Some(old) = &old
             && old.view != view
@@ -420,16 +452,31 @@ impl PrimaryFrame {
 
     fn finish(&mut self) {
         self.eyes.retain(|eye, old| {
-            let present = self.views.get(&old.view) == Some(eye);
+            let present = self.present.contains(eye);
             if !present {
+                if let Some(members) = self.members.get_mut(&eye.0) {
+                    for id in old.packet.0.overlap.candidates() {
+                        let id = MainEntity::from(*id);
+                        if members.get(&id) == Some(&eye.1) {
+                            members.remove(&id);
+                        }
+                    }
+                    if members.is_empty() {
+                        self.members.remove(&eye.0);
+                    }
+                }
                 Self::changed_members(self.changed.entry(old.view).or_default(), &old.packet, None);
             }
             present
         });
     }
 
-    fn for_view(&self, view: RetainedViewEntity) -> Option<&Current> {
-        self.eyes.get(self.views.get(&view)?)
+    fn for_member(&self, eye: Entity, id: MainEntity) -> Option<&Current> {
+        let scope = self.members.get(&eye)?.get(&id)?;
+        self.eyes.get(&(eye, *scope))
+    }
+    fn for_view(&self, view: RetainedViewEntity, id: MainEntity) -> Option<&Current> {
+        self.for_member(*self.views.get(&view)?, id)
     }
 }
 
@@ -440,10 +487,15 @@ pub(in crate::render::mesh) fn extract_primary(
                 Entity,
                 RenderEntity,
                 &Camera,
-                &StaticMeshPrimaryPacket,
+                Option<&StaticMeshPrimaryPacket>,
                 Option<&CpuVisibilitySelection>,
+                Option<&StaticMeshPrimaryCut>,
+                Option<&CpuVisibilityScopes>,
             ),
-            With<NoIndirectDrawing>,
+            (
+                With<NoIndirectDrawing>,
+                Or<(With<StaticMeshPrimaryPacket>, With<StaticMeshPrimaryCut>)>,
+            ),
         >,
     >,
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
@@ -454,20 +506,30 @@ pub(in crate::render::mesh) fn extract_primary(
     }
     let frame = &mut buffers.primary;
     frame.begin();
-    for (main, eye, camera, packet, selection) in cameras.iter() {
+    for (main, eye, camera, packet, selection, cut, scopes) in cameras.iter() {
         if !camera.is_active {
             continue;
         }
-        frame.update(Current {
-            eye,
-            view: RetainedViewEntity::new(main.into(), None, 0),
-            packet: packet.clone(),
-            overlap: selection.is_some_and(|s| s.same_selection(&packet.0.overlap)),
-            state: EyeState {
-                leased: steady.as_deref().and_then(|s| s.frontier(eye, packet)),
-                ..default()
-            },
-        });
+        let mut add = |packet: &StaticMeshPrimaryPacket,
+                       selection: Option<&CpuVisibilitySelection>| {
+            frame.update(Current {
+                eye,
+                view: RetainedViewEntity::new(main.into(), None, 0),
+                packet: packet.clone(),
+                overlap: selection.is_some_and(|s| s.same_selection(&packet.0.overlap)),
+                state: EyeState {
+                    leased: steady.as_deref().and_then(|s| s.frontier(eye, packet)),
+                    ..default()
+                },
+            })
+        };
+        if let (Some(cut), Some(scopes)) = (cut, scopes) {
+            for (&key, slot) in &cut.slots {
+                add(&slot.packet, scopes.get(key));
+            }
+        } else if let Some(packet) = packet.filter(|p| p.bind_scope(None)) {
+            add(packet, selection);
+        }
     }
     frame.finish();
 }
@@ -524,7 +586,7 @@ impl StaticMeshPacketPhases<'_, '_> {
             ),
         >,
     ) -> Option<StaticMeshSourceRecipes> {
-        let current = rows.primary.eyes.get(&eye)?;
+        let current = rows.primary.eyes.get(&packet.address(eye))?;
         if !current.overlap || !Arc::ptr_eq(&packet.0, &current.packet.0) {
             return None;
         }
@@ -614,7 +676,7 @@ impl StaticMeshPacketPhases<'_, '_> {
             ),
         >,
     ) -> Option<(usize, usize)> {
-        let current = rows.primary.eyes.get(&eye)?;
+        let current = rows.primary.eyes.get(&packet.address(eye))?;
         if !current.overlap || !Arc::ptr_eq(&current.packet.0, &packet.0) {
             return None;
         }
@@ -796,17 +858,16 @@ impl StaticMeshPacketPhases<'_, '_> {
 
 impl StaticMeshInstanceBuffers {
     pub(super) fn reserves_primary_ranges(&self, eye: Entity, ids: &[MainEntity]) -> bool {
-        self.primary.eyes.get(&eye).is_some_and(|s| {
-            s.eye == eye
-                && ids
-                    .iter()
-                    .any(|id| s.packet.0.aliases.binary_search(id).is_ok())
+        ids.iter().any(|id| {
+            self.primary
+                .for_member(eye, *id)
+                .is_some_and(|s| s.packet.0.aliases.binary_search(id).is_ok())
         })
     }
 
     pub(crate) fn primary_source(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
         self.primary
-            .for_view(view)
+            .for_view(view, id)
             .is_some_and(|s| s.packet.0.sources.contains(&id))
     }
 
@@ -815,7 +876,7 @@ impl StaticMeshInstanceBuffers {
     /// preprocessing output, including for other entities sharing its bin.
     pub(crate) fn primary_alias(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
         self.primary
-            .for_view(view)
+            .for_view(view, id)
             .is_some_and(|s| s.packet.0.aliases.binary_search(&id).is_ok())
     }
 
@@ -827,7 +888,7 @@ impl StaticMeshInstanceBuffers {
         let Some(eye) = eye else {
             return false;
         };
-        self.primary.eyes.get(&eye).is_some_and(|s| {
+        self.primary.for_member(eye, id).is_some_and(|s| {
             s.state
                 .selected
                 .and_then(|f| s.packet.frontier_aliases(f))
@@ -882,26 +943,39 @@ impl StaticMeshInstanceBuffers {
         frontier: StaticMeshRangeFrontier,
         phases: &StaticMeshPacketPhases,
     ) -> bool {
+        if packet.scope().is_some() && packet.0.authority.withdrawn.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(aliases) = packet.frontier_aliases(frontier) else {
             return false;
         };
-        if !self.primary.eyes.get(&eye).is_some_and(|s| {
-            s.state.selected.is_none()
-                && s.overlap
-                && Arc::ptr_eq(&s.packet.0, &packet.0)
-                && aliases.iter().all(|id| phases.prepared_alias(s, self, *id))
-        }) {
+        if !self
+            .primary
+            .eyes
+            .get(&packet.address(eye))
+            .is_some_and(|s| {
+                s.state.selected.is_none()
+                    && s.overlap
+                    && Arc::ptr_eq(&s.packet.0, &packet.0)
+                    && aliases.iter().all(|id| phases.prepared_alias(s, self, *id))
+            })
+        {
             return false;
         }
         if !self.set_range_frontier(eye, aliases, frontier) {
             return false;
         }
-        self.primary.eyes.get_mut(&eye).unwrap().state.selected = Some(frontier);
+        self.primary
+            .eyes
+            .get_mut(&packet.address(eye))
+            .unwrap()
+            .state
+            .selected = Some(frontier);
         true
     }
 
     pub(super) fn primary_blocks<P: PhaseItem>(&self, eye: Option<Entity>, id: MainEntity) -> bool {
-        let Some(current) = eye.and_then(|eye| self.primary.eyes.get(&eye)) else {
+        let Some(current) = eye.and_then(|eye| self.primary.for_member(eye, id)) else {
             return false;
         };
         if stock_planar_lods::static_color_phase::<P>().is_none() {
@@ -932,7 +1006,7 @@ impl StaticMeshInstanceBuffers {
         count: u32,
         instances: u32,
     ) {
-        let Some(current) = eye.and_then(|eye| self.primary.eyes.get(&eye)) else {
+        let Some(current) = eye.and_then(|eye| self.primary.for_member(eye, id)) else {
             return;
         };
         if !current.packet.0.sources.contains(&id) {
@@ -952,7 +1026,7 @@ impl StaticMeshInstanceBuffers {
         eye: Entity,
         packet: &StaticMeshPrimaryPacket,
     ) -> Option<StaticMeshSourceReceipt> {
-        let current = self.primary.eyes.get(&eye)?;
+        let current = self.primary.eyes.get(&packet.address(eye))?;
         Arc::ptr_eq(&current.packet.0, &packet.0).then(|| StaticMeshSourceReceipt {
             draws: core::array::from_fn(|i| current.state.draws[i].load(Ordering::Relaxed)),
             instances: core::array::from_fn(|i| current.state.instances[i].load(Ordering::Relaxed)),
@@ -1049,11 +1123,23 @@ mod tests {
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), children));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), parent));
-        buffers.primary.eyes.get_mut(&eye).unwrap().state.selected = Some(Children);
+        buffers
+            .primary
+            .eyes
+            .get_mut(&(eye, None))
+            .unwrap()
+            .state
+            .selected = Some(Children);
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), children));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), parent));
-        buffers.primary.eyes.get_mut(&eye).unwrap().state.selected = Some(Parent);
+        buffers
+            .primary
+            .eyes
+            .get_mut(&(eye, None))
+            .unwrap()
+            .state
+            .selected = Some(Parent);
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), children));
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), parent));
@@ -1106,8 +1192,12 @@ mod tests {
         rows.primary.update(current(main, &m));
         rows.primary.update(current(mirror, &r));
         rows.primary.finish();
-        rows.primary.eyes.get_mut(&main).unwrap().state.selected =
-            Some(StaticMeshRangeFrontier::Parent);
+        rows.primary
+            .eyes
+            .get_mut(&(main, None))
+            .unwrap()
+            .state
+            .selected = Some(StaticMeshRangeFrontier::Parent);
         assert!(rows.primary_blocks::<Opaque3d>(Some(main), source));
         assert!(!rows.primary_blocks::<Opaque3d>(Some(mirror), source));
         assert!(rows.primary_blocks::<Opaque3d>(Some(mirror), b.into()));
@@ -1169,8 +1259,13 @@ mod tests {
         });
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), alias));
-        buffers.primary.eyes.get_mut(&eye).unwrap().state.selected =
-            Some(StaticMeshRangeFrontier::Children);
+        buffers
+            .primary
+            .eyes
+            .get_mut(&(eye, None))
+            .unwrap()
+            .state
+            .selected = Some(StaticMeshRangeFrontier::Children);
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), alias));
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(other), source));

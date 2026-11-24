@@ -215,7 +215,9 @@ fn prepare(
         return;
     }
     stock.owner = Some((entity, capture.0));
-    stock.handoff_source_visits = choices.set_cover(steady.as_deref().and_then(|s| s.planar_source_packet(entity, capture.0)));
+    stock.handoff_source_visits = choices.set_covers(
+        steady.as_deref().into_iter().flat_map(|s| s.planar_source_packets(entity, capture.0)),
+    );
     stock.held_nominations = choices.held_count();
     let mut geometry = HashMap::<_, _>::default();
     let mut material = HashMap::<_, _>::default();

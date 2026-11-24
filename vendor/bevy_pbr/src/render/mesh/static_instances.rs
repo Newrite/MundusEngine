@@ -8,6 +8,7 @@
 mod primary;
 pub use primary::{
     RequestStaticMeshPrimary, StaticMeshPacketPhases, StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
+    StaticMeshCutScope, StaticMeshPrimaryCut,
     StaticMeshPrimarySteady, StaticMeshPrimaryWork, StaticMeshSourceReceipt, StaticMeshSourceRecipes,
     install_static_mesh_primary_steady, leased_deferred_mask_material, leased_deferred_opaque_material,
 };

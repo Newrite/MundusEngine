@@ -16,7 +16,8 @@ pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
     RequestStaticMeshPrimary,
     StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
-    StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
+    StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
+    StaticMeshCutScope, StaticMeshPrimaryCut, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
     StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshSourceReceipt, StaticMeshSourceRecipes,
     StaticMeshUploadStats, StaticShadowCasterScales, install_static_mesh_primary_steady,
     leased_deferred_mask_material, leased_deferred_opaque_material,

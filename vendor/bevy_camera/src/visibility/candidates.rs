@@ -1,11 +1,12 @@
 //! Per-camera CPU visibility candidates for renderer-owned static representations.
 
-use bevy_ecs::prelude::*;
-use std::sync::Arc;
+use bevy_ecs::{entity::EntityHashSet, lifecycle::HookContext, prelude::*, world::DeferredWorld};
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 /// A CPU candidate whose visibility in a camera with a selection is decided by
 /// that camera's retained list. Cameras without a selection still check this source.
 #[derive(Component, Default)]
+#[component(on_add = source_changed, on_remove = source_changed)]
 pub struct ManagedVisibilityCandidate;
 
 /// A representation checked only when included in a camera's selection. This
@@ -13,6 +14,7 @@ pub struct ManagedVisibilityCandidate;
 /// to express any independent shadow participation.
 #[derive(Component, Default)]
 #[require(ManagedVisibilityCandidate)]
+#[component(on_add = source_changed, on_remove = source_changed)]
 pub struct ListedVisibilityCandidate;
 
 /// Complete set of managed candidates for one camera. Replace the component
@@ -48,6 +50,161 @@ impl CpuVisibilitySelection {
     pub fn candidates(&self) -> &[Entity] {
         &self.candidates
     }
+}
+
+/// Disjoint retained sections of one camera's managed-candidate policy. The
+/// renderer owns the partition. Unmanaged ordinary entities keep stock culling.
+/// Install instead of a flat selection. Replacing a section leaves the other
+/// candidate allocations and their contents untouched.
+#[derive(Component, Default)]
+pub struct CpuVisibilityScopes {
+    footprints: BTreeMap<NonZeroU64, CpuVisibilitySelection>,
+    claimed: EntityHashSet,
+    changed: EntityHashSet,
+    unclaimed: EntityHashSet,
+    initialized: bool,
+    selected: BTreeMap<NonZeroU64, CpuVisibilitySelection>,
+    residual: BTreeMap<NonZeroU64, CpuVisibilitySelection>,
+}
+
+impl CpuVisibilityScopes {
+    pub fn has_footprints(&self) -> bool {
+        !self.footprints.is_empty()
+    }
+    /// Drop expired scope policy on camera owner withdrawal.
+    pub fn clear(&mut self) {
+        self.changed.extend(self.claimed.drain());
+        self.footprints.clear();
+        self.selected.clear();
+        self.residual.clear();
+    }
+    pub fn get(&self, key: NonZeroU64) -> Option<&CpuVisibilitySelection> {
+        self.selected.get(&key)
+    }
+    pub fn set(&mut self, key: NonZeroU64, value: CpuVisibilitySelection) {
+        self.selected.insert(key, value);
+    }
+    /// Declare all ordinary source IDs owned by this section, including its
+    /// ordinary residual. Each source can belong to only one section.
+    pub fn set_footprint(&mut self, key: NonZeroU64, complete: &CpuVisibilitySelection) {
+        if self
+            .footprints
+            .get(&key)
+            .is_some_and(|old| old.same_selection(complete))
+        {
+            return;
+        }
+        if let Some(old) = self.footprints.insert(key, complete.clone()) {
+            for &id in old.candidates() {
+                self.claimed.remove(&id);
+                self.changed.insert(id);
+            }
+        }
+        for &id in complete.candidates() {
+            self.claimed.insert(id);
+            self.changed.insert(id);
+        }
+    }
+    pub(super) fn unclaimed(&self) -> impl Iterator<Item = &Entity> {
+        self.unclaimed.iter()
+    }
+    /// The independently ordinary portion of a mixed authored footprint.
+    pub fn set_residual(&mut self, key: NonZeroU64, value: CpuVisibilitySelection) {
+        if value.candidates().is_empty() {
+            self.residual.remove(&key);
+        } else if self
+            .residual
+            .get(&key)
+            .is_none_or(|s| !s.same_selection(&value))
+        {
+            self.residual.insert(key, value);
+        }
+    }
+    pub(super) fn sections(&self) -> impl Iterator<Item = &CpuVisibilitySelection> {
+        self.selected.values().chain(self.residual.values())
+    }
+    /// Hand the section back to the ordinary managed remainder.
+    pub fn remove(&mut self, key: NonZeroU64) {
+        if let Some(old) = self.footprints.remove(&key) {
+            for &id in old.candidates() {
+                self.claimed.remove(&id);
+                self.changed.insert(id);
+            }
+        }
+        self.selected.remove(&key);
+        self.residual.remove(&key);
+    }
+}
+
+/// Installed by the opt-in scoped renderer. One bootstrap enumerates existing
+/// stock markers, then per-entity lifecycle notifications maintain the index.
+#[derive(Resource, Default)]
+pub struct CpuVisibilityScopeStock {
+    current: EntityHashSet,
+    dirty: EntityHashSet,
+    initialized: bool,
+}
+
+fn source_changed(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut stock) = world.get_resource_mut::<CpuVisibilityScopeStock>() {
+        if stock.initialized {
+            stock.dirty.insert(context.entity);
+        }
+    }
+}
+
+/// Apply membership deltas after the owners have published their selections
+/// and before scheduled CPU visibility. Only a new camera seeds from the
+/// whole managed population. A held, excluded original has no per-frame visit.
+pub fn update_cpu_visibility_scope_stock(
+    mut stock: ResMut<CpuVisibilityScopeStock>,
+    sources: Query<
+        Entity,
+        (
+            With<ManagedVisibilityCandidate>,
+            Without<ListedVisibilityCandidate>,
+        ),
+    >,
+    mut views: Query<&mut CpuVisibilityScopes>,
+) {
+    if !stock.initialized {
+        if views.is_empty() {
+            return;
+        }
+        stock.current.extend(sources.iter());
+        stock.initialized = true;
+    }
+    let stock = &mut *stock;
+    for &id in &stock.dirty {
+        if sources.contains(id) {
+            stock.current.insert(id);
+        } else {
+            stock.current.remove(&id);
+        }
+    }
+    for mut scope in &mut views {
+        let scope = &mut *scope;
+        if !scope.initialized {
+            scope.unclaimed.extend(
+                stock
+                    .current
+                    .iter()
+                    .filter(|id| !scope.claimed.contains(*id))
+                    .copied(),
+            );
+            scope.initialized = true;
+        } else {
+            for &id in scope.changed.iter().chain(stock.dirty.iter()) {
+                if stock.current.contains(&id) && !scope.claimed.contains(&id) {
+                    scope.unclaimed.insert(id);
+                } else {
+                    scope.unclaimed.remove(&id);
+                }
+            }
+        }
+        scope.changed.clear();
+    }
+    stock.dirty.clear();
 }
 
 /// A precomputed increase from a managed selection to its complete standby
@@ -88,7 +245,34 @@ impl CpuVisibilityRecovery {
     /// extraction, including when no other camera or light needed the source.
     pub fn restore(&self, world: &mut World, eye: Entity) -> Option<CpuVisibilitySelectionStats> {
         world
-            .run_system_cached_with(restore_cpu_candidates, (eye, self.clone()))
+            .run_system_cached_with(restore_cpu_candidates, (eye, None, self.clone()))
+            .ok()
+            .flatten()
+    }
+
+    /// Restore only one disjoint section, using the same stock culling checks.
+    pub fn restore_scope(
+        &self,
+        world: &mut World,
+        eye: Entity,
+        key: NonZeroU64,
+    ) -> Option<CpuVisibilitySelectionStats> {
+        world
+            .run_system_cached_with(restore_cpu_candidates, (eye, Some(key), self.clone()))
+            .ok()
+            .flatten()
+    }
+
+    /// Repair the explicitly affected physical IDs after a scoped membership
+    /// or marker changed following culling. Other footprints' entities are
+    /// never fetched. The caller supplies the union of old and new members.
+    pub fn repair_members(
+        world: &mut World,
+        eye: Entity,
+        affected: CpuVisibilitySelection,
+    ) -> Option<usize> {
+        world
+            .run_system_cached_with(recheck_members, (eye, affected))
             .ok()
             .flatten()
     }
@@ -111,6 +295,7 @@ fn recheck_current(
         Option<&super::RenderLayers>,
         Has<super::NoCpuCulling>,
         Option<&CpuVisibilitySelection>,
+        Option<&CpuVisibilityScopes>,
         &mut super::VisibleEntities,
     )>,
     mut candidates: Query<
@@ -123,7 +308,8 @@ fn recheck_current(
     >,
     ranges: Option<Res<super::VisibleEntityRanges>>,
 ) -> bool {
-    let Ok((camera, frustum, layers, no_cpu_culling, selection, mut visible)) = views.get_mut(eye)
+    let Ok((camera, frustum, layers, no_cpu_culling, selection, scopes, mut visible)) =
+        views.get_mut(eye)
     else {
         return false;
     };
@@ -139,15 +325,7 @@ fn recheck_current(
     };
     visible.clear_all();
     for (item, managed, listed) in &mut candidates {
-        let accepted = if let Some(selected) = selection {
-            if managed {
-                selected.candidates().binary_search(&item.0).is_ok()
-            } else {
-                !listed
-            }
-        } else {
-            !listed
-        };
+        let accepted = accepted_by_policy(item.0, managed, listed, selection, scopes);
         if accepted {
             view.check(&mut visible.entities, item);
         }
@@ -158,14 +336,90 @@ fn recheck_current(
     true
 }
 
-fn restore_cpu_candidates(
-    In((eye, recovery)): In<(Entity, CpuVisibilityRecovery)>,
+fn accepted_by_policy(
+    id: Entity,
+    managed: bool,
+    listed: bool,
+    selection: Option<&CpuVisibilitySelection>,
+    scopes: Option<&CpuVisibilityScopes>,
+) -> bool {
+    if let Some(scopes) = scopes.filter(|s| s.has_footprints()) {
+        !managed
+            || (!listed && !scopes.claimed.contains(&id))
+            || scopes
+                .sections()
+                .any(|s| s.candidates().binary_search(&id).is_ok())
+    } else if let Some(selected) = selection {
+        if managed {
+            selected.candidates().binary_search(&id).is_ok()
+        } else {
+            !listed
+        }
+    } else {
+        !listed
+    }
+}
+fn recheck_members(
+    In((eye, affected)): In<(Entity, CpuVisibilitySelection)>,
     mut views: Query<(
         &super::Camera,
         &super::Frustum,
         Option<&super::RenderLayers>,
         Has<super::NoCpuCulling>,
-        &mut CpuVisibilitySelection,
+        Option<&CpuVisibilitySelection>,
+        Option<&CpuVisibilityScopes>,
+        &mut super::VisibleEntities,
+    )>,
+    mut candidates: Query<
+        (
+            super::CpuVisibilityItem,
+            Has<ManagedVisibilityCandidate>,
+            Has<ListedVisibilityCandidate>,
+        ),
+        Without<super::NoCpuCulling>,
+    >,
+    ranges: Option<Res<super::VisibleEntityRanges>>,
+) -> Option<usize> {
+    let (camera, frustum, layers, no_cpu_culling, flat, scopes, mut visible) =
+        views.get_mut(eye).ok()?;
+    if !camera.is_active {
+        return None;
+    }
+    for class in visible.entities.values_mut() {
+        for id in affected.candidates() {
+            if let Ok(index) = class.binary_search(id) {
+                class.remove(index);
+            }
+        }
+    }
+    let view = super::CpuCandidateView {
+        eye,
+        frustum,
+        mask: layers.unwrap_or_default(),
+        no_cpu_culling,
+        ranges: ranges.as_deref(),
+    };
+    let mut additions = super::TypeIdHashMap::default();
+    for &id in affected.candidates() {
+        if let Ok((item, managed, listed)) = candidates.get_mut(id)
+            && accepted_by_policy(id, managed, listed, flat, scopes)
+        {
+            view.check(&mut additions, item);
+        }
+    }
+    insert_checked(&mut visible, additions);
+    Some(affected.candidates().len())
+}
+
+fn restore_cpu_candidates(
+    In((eye, key, recovery)): In<(Entity, Option<NonZeroU64>, CpuVisibilityRecovery)>,
+    mut views: Query<(
+        &super::Camera,
+        &super::Frustum,
+        Option<&super::RenderLayers>,
+        Has<super::NoCpuCulling>,
+        Option<&mut CpuVisibilitySelection>,
+        Option<&mut CpuVisibilityScopes>,
         &mut super::VisibleEntities,
     )>,
     mut candidates: Query<
@@ -177,8 +431,13 @@ fn restore_cpu_candidates(
     >,
     ranges: Option<Res<super::VisibleEntityRanges>>,
 ) -> Option<CpuVisibilitySelectionStats> {
-    let (camera, frustum, layers, no_cpu_culling, mut selection, mut visible) =
+    let (camera, frustum, layers, no_cpu_culling, mut flat, mut scopes, mut visible) =
         views.get_mut(eye).ok()?;
+    let selection = match key {
+        Some(key) => scopes.as_deref_mut()?.selected.get_mut(&key)?,
+        None if scopes.as_deref().is_none_or(|s| !s.has_footprints()) => flat.as_deref_mut()?,
+        None => return None,
+    };
     if !camera.is_active || !selection.same_selection(&recovery.selected) {
         return None;
     }
@@ -205,14 +464,25 @@ fn restore_cpu_candidates(
         }
         view.check(&mut additions, item);
     }
-    for (class, mut extra) in additions {
-        let entities = visible.get_mut(class);
-        entities.append(&mut extra);
-        entities.sort_unstable();
-        entities.dedup();
-    }
+    insert_checked(&mut visible, additions);
     *selection = recovery.standby;
     Some(counts)
+}
+
+// Scheduled visibility keeps each class sorted. Sparse recovery touches
+// only the affected keys without iterating siblings' original candidates.
+fn insert_checked(
+    visible: &mut super::VisibleEntities,
+    additions: super::TypeIdHashMap<Vec<Entity>>,
+) {
+    for (class, extra) in additions {
+        let entities = visible.get_mut(class);
+        for id in extra {
+            if let Err(index) = entities.binary_search(&id) {
+                entities.insert(index, id);
+            }
+        }
+    }
 }
 
 /// Optional per-camera evidence from the most recent CPU visibility check.
@@ -317,6 +587,75 @@ mod tests {
     }
 
     #[test]
+    fn scoped_recovery_visits_only_local_additions_and_keeps_external_stock() {
+        let mut world = World::new();
+        world.init_resource::<CpuVisibilityScopeStock>();
+        let eye = camera(&mut world);
+        let other = camera(&mut world);
+        let [sa, sb, near, external] =
+            std::array::from_fn(|_| candidate(&mut world, ManagedVisibilityCandidate));
+        let [a, b] = std::array::from_fn(|_| candidate(&mut world, ListedVisibilityCandidate));
+        let (one, two) = (NonZeroU64::MIN, NonZeroU64::new(2).unwrap());
+        let selected_a = CpuVisibilitySelection::new([a]);
+        let selected_b = CpuVisibilitySelection::new([b]);
+        let recovery =
+            CpuVisibilityRecovery::new(selected_a.clone(), CpuVisibilitySelection::new([a, sa]))
+                .unwrap();
+        let mut scopes = CpuVisibilityScopes::default();
+        scopes.set_footprint(one, &CpuVisibilitySelection::new([sa, near]));
+        scopes.set_footprint(two, &CpuVisibilitySelection::new([sb]));
+        scopes.set(one, selected_a);
+        scopes.set(two, selected_b.clone());
+        scopes.set_residual(one, CpuVisibilitySelection::new([near]));
+        world.entity_mut(eye).insert(scopes);
+        let mut schedule = schedule();
+        schedule
+            .add_systems(update_cpu_visibility_scope_stock.before(check_visibility_cpu_culling));
+        schedule.run(&mut world);
+        visible(&world, eye, vec![a, b, near, external]);
+        visible(&world, other, vec![sa, sb, near, external]);
+        assert_eq!(
+            world
+                .get::<CpuVisibilitySelectionStats>(eye)
+                .unwrap()
+                .source_visits,
+            2
+        );
+        let visits = recovery.restore_scope(&mut world, eye, one).unwrap();
+        assert_eq!((visits.requested, visits.source_visits), (1, 1));
+        visible(&world, eye, vec![a, sa, b, near, external]);
+        assert!(
+            world
+                .get::<CpuVisibilityScopes>(eye)
+                .unwrap()
+                .get(two)
+                .unwrap()
+                .same_selection(&selected_b)
+        );
+        // Membership removed after the cull: re-test just the departed source
+        // and alias without enumerating either the sibling or external stock.
+        world.entity_mut(sa).remove::<ManagedVisibilityCandidate>();
+        assert_eq!(
+            CpuVisibilityRecovery::repair_members(
+                &mut world,
+                eye,
+                CpuVisibilitySelection::new([sa, a])
+            ),
+            Some(2)
+        );
+        visible(&world, eye, vec![a, sa, b, near, external]);
+        let newcomer = candidate(&mut world, ManagedVisibilityCandidate);
+        world.entity_mut(external).insert(ListedVisibilityCandidate);
+        schedule.run(&mut world);
+        visible(&world, eye, vec![a, sa, b, near, newcomer]);
+        world
+            .entity_mut(external)
+            .remove::<ListedVisibilityCandidate>();
+        schedule.run(&mut world);
+        visible(&world, eye, vec![a, sa, b, near, newcomer, external]);
+    }
+
+    #[test]
     fn selected_camera_visits_only_retained_representatives_while_other_camera_keeps_sources() {
         let mut world = World::new();
         let primary = camera(&mut world);
@@ -392,7 +731,9 @@ mod tests {
         world.entity_mut(eye).insert(selected);
         schedule().run(&mut world);
         visible(&world, eye, vec![alias]);
-        world.entity_mut(source).remove::<ManagedVisibilityCandidate>();
+        world
+            .entity_mut(source)
+            .remove::<ManagedVisibilityCandidate>();
         assert!(recovery.restore(&mut world, eye).is_none());
         world.entity_mut(eye).insert(standby);
         assert!(CpuVisibilityRecovery::restore_current(&mut world, eye));
