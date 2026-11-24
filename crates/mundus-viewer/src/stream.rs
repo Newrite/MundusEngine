@@ -15,7 +15,7 @@ use crate::{
         DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US, DEFAULT_STATIC_MESH_BATCH_CELL_METERS, ExteriorView,
     },
     editor::Editor,
-    geometry::{MainDetailLod, MeshStream},
+    geometry::{MainDetailLod, MainVisualLods, MeshStream},
     portal,
     render::Surface,
     transform,
@@ -414,6 +414,8 @@ struct MeshGroup {
     available_meshes: [Option<AssetId<Mesh>>; 3],
     main_detail: Option<MainDetailLod>,
     main_detail_savings: u64,
+    main_visual: Option<MainVisualLods>,
+    main_view_revision: Option<u64>,
     // Placements using the shared handle. Each spatial batch owns its member list.
     members: Vec<usize>,
     bound: Option<AssetId<Mesh>>,
@@ -1608,9 +1610,16 @@ fn bind_draw_geometry(
             let detail = available[1].is_some();
             let view_changed = detail && group.view_revision != Some(view);
             let main_detail = main_space.then(|| geometry.main_detail_lod(slot)).flatten();
+            let main_visual = (main_space && detail)
+                .then(|| geometry.main_visual_lods(&choices))
+                .flatten();
+            let main_view_changed =
+                main_visual.is_some() && group.main_view_revision != Some(projected.main_revision);
             if view_changed
                 || available != group.available_meshes
                 || main_detail != group.main_detail
+                || main_view_changed
+                || main_visual != group.main_visual
             {
                 #[cfg(feature = "tracy")]
                 let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
@@ -1620,22 +1629,38 @@ fn bind_draw_geometry(
                         .static_draws
                         .lod_mut(draw)
                         .expect("published spatial batch");
+                    if main_view_changed {
+                        lod.main_pixels = projected.main_draw_pixels(lod);
+                    }
                     if view_changed {
-                        lod.pixels = project(lod);
+                        lod.pixels = project(lod, main_visual.map(|_| lod.main_pixels));
                     }
                     let (chosen, chosen_id) = choices.choose(lod.pixels).expect("confirmed group");
                     let (entity, current, material) = &mut room.assets[draw];
-                    let target = main_detail.and_then(|middle| {
-                        let benefit = geometry.main_detail_savings(
-                            middle,
+                    let target = if let Some(visual) = main_visual {
+                        let (target, benefit) = geometry.main_visual_choice(
+                            visual,
                             &choices,
+                            main_detail,
                             chosen,
-                            lod.pixels,
+                            lod.main_pixels,
                             lod.members.len(),
                         );
                         savings = savings.saturating_add(benefit);
-                        middle.ready.filter(|_| benefit > 0)
-                    });
+                        target
+                    } else {
+                        main_detail.and_then(|middle| {
+                            let benefit = geometry.main_detail_savings(
+                                middle,
+                                &choices,
+                                chosen,
+                                lod.pixels,
+                                lod.members.len(),
+                            );
+                            savings = savings.saturating_add(benefit);
+                            middle.ready.filter(|_| benefit > 0)
+                        })
+                    };
                     if let Some(target) = target {
                         if lod.main_detail != Some(target) || *current != Some(chosen_id) {
                             commands
@@ -1685,6 +1710,8 @@ fn bind_draw_geometry(
                 group.available_meshes = available;
                 group.main_detail = main_detail;
                 group.main_detail_savings = savings;
+                group.main_visual = main_visual;
+                group.main_view_revision = main_visual.map(|_| projected.main_revision);
             }
             if let Some(middle) = main_detail {
                 geometry.request_main_detail(middle.tier, group.main_detail_savings);

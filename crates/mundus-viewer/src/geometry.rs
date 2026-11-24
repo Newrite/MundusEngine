@@ -1,7 +1,7 @@
 mod main_detail;
 pub(crate) mod paired_cards;
 mod retention;
-pub(crate) use main_detail::MainDetailLod;
+pub(crate) use main_detail::{MainDetailLod, MainVisualLods};
 pub(crate) mod shadow;
 #[cfg(test)]
 mod tests;

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Default)]
 pub(super) struct MainDetail {
     enabled: bool,
+    visual_projection: bool,
     wanted: HashMap<usize, (Tier, u64)>,
     pub(super) failed: BTreeMap<usize, usize>,
 }
@@ -16,10 +17,70 @@ pub(crate) struct MainDetailLod {
     pub(crate) ready: Option<AssetId<Mesh>>,
 }
 
+/// Authored readiness of each tier in the matching shared draw snapshot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MainVisualLods([bool; 3]);
+
 impl MeshStream {
     pub fn with_main_spatial_middle_lod(mut self, enabled: bool) -> Self {
         self.main_detail.enabled = enabled;
         self
+    }
+
+    pub fn with_main_spatial_visual_projection(mut self, enabled: bool) -> Self {
+        self.main_detail.visual_projection = enabled;
+        self
+    }
+
+    pub(crate) fn main_visual_lods(&self, spatial: &SpatialLods) -> Option<MainVisualLods> {
+        (self.main_detail.enabled && self.main_detail.visual_projection).then(|| {
+            MainVisualLods(spatial.levels.map(|entry| {
+                entry
+                    .and_then(|(tier, _, _)| self.confirmed(tier))
+                    .is_some_and(|loaded| loaded.allocation.authored_bytes_current)
+            }))
+        })
+    }
+
+    pub(crate) fn main_visual_choice(
+        &self,
+        visual: MainVisualLods,
+        spatial: &SpatialLods,
+        middle: Option<MainDetailLod>,
+        source: Tier,
+        pixels: u32,
+        instances: usize,
+    ) -> (Option<AssetId<Mesh>>, u64) {
+        let shared = spatial
+            .levels
+            .iter()
+            .zip(visual.0)
+            .filter_map(|(entry, authored)| {
+                entry.filter(|_| authored).map(|(tier, id, _)| (tier, id))
+            });
+        if pixels == 0 || !shared.clone().any(|(tier, _)| tier == source) {
+            return (None, 0);
+        }
+        let lods = &self.index.meshes[source.slot].lods;
+        let fits = |tier: usize| lods[tier].error * pixels as f32 <= spatial.diameter;
+        let optional = middle.and_then(|lod| Some((lod.tier, lod.ready?)));
+        let ready = shared
+            .chain(optional)
+            .filter(|&(tier, _)| {
+                tier.level > source.level
+                    && fits(tier.level)
+                    && lods[tier.level].indices < lods[source.level].indices
+            })
+            .max_by_key(|&(tier, _)| tier.level);
+        let savings = middle
+            .filter(|lod| {
+                !fits(self.coarse(source.slot))
+                    && ready.is_none_or(|(tier, _)| tier.level <= lod.tier.level)
+            })
+            .map_or(0, |lod| {
+                self.main_detail_savings(lod, spatial, source, pixels, instances)
+            });
+        (ready.map(|(_, id)| id), savings)
     }
 
     pub(crate) fn main_detail_lod(&self, slot: usize) -> Option<MainDetailLod> {
@@ -267,6 +328,50 @@ mod tests {
         let fine = stream.confirm_test_lod(&mut meshes, 0, 0);
         stream.budgets.gpu_bytes = stream.reserved() + bytes;
         (stream, meshes, tier, coarse, fine)
+    }
+
+    #[test]
+    fn main_visual_uses_coarse_when_it_fits_without_requesting_middle() {
+        let (stream, mut meshes, _, coarse, fine) = visible();
+        let mut stream = stream.with_main_spatial_visual_projection(true);
+        let spatial = stream.spatial_lods(0);
+        let visual = stream.main_visual_lods(&spatial).unwrap();
+        let (source, id) = spatial.choose(500).unwrap();
+        let middle = stream.main_detail_lod(0);
+        assert_eq!(id, fine);
+        assert_eq!(
+            stream.main_visual_choice(visual, &spatial, middle, source, 3, 17),
+            (Some(coarse), 0)
+        );
+        assert_eq!(
+            stream.main_visual_choice(visual, &spatial, middle, source, 50, 17),
+            (None, 102)
+        );
+        assert_eq!(
+            stream.main_visual_choice(visual, &spatial, middle, source, 500, 17),
+            (None, 0)
+        );
+        let ready_middle = meshes.add(Mesh::from(Cuboid::default()));
+        let middle = middle.map(|lod| MainDetailLod {
+            ready: Some(ready_middle.id()),
+            ..lod
+        });
+        assert_eq!(
+            stream.main_visual_choice(visual, &spatial, middle, source, 50, 17),
+            (Some(ready_middle.id()), 102)
+        );
+        assert_eq!(
+            stream.main_visual_choice(visual, &spatial, middle, source, 3, 17),
+            (Some(coarse), 0)
+        );
+        assert_eq!(stream.spatial_lods(0).choose(500).unwrap().1, fine);
+
+        stream.taint_authored_mesh(coarse);
+        let visual = stream.main_visual_lods(&spatial).unwrap();
+        assert_eq!(
+            stream.main_visual_choice(visual, &spatial, middle, source, 3, 17),
+            (Some(ready_middle.id()), 0)
+        );
     }
 
     #[test]

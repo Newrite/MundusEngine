@@ -80,6 +80,8 @@ pub struct Overrides {
     static_mesh_batch_spatial_lod: Option<bool>,
     #[serde(deserialize_with = "specified")]
     main_spatial_middle_lod: Option<bool>,
+    #[serde(deserialize_with = "specified")]
+    main_spatial_visual_projection: Option<bool>,
     static_mesh_batch_deferred: Option<bool>,
     #[serde(deserialize_with = "specified")]
     mesh_retained_detail_bytes: Option<u64>,
@@ -715,6 +717,7 @@ pub struct Settings {
     pub static_mesh_batch_cell_meters: NonZeroU32,
     pub static_mesh_batch_spatial_lod: bool,
     pub main_spatial_middle_lod: bool,
+    pub main_spatial_visual_projection: bool,
     pub static_mesh_batch_deferred: bool,
     pub mesh_retained_detail_bytes: u64,
     pub mesh_schedule_budget_us: NonZeroU64,
@@ -814,6 +817,7 @@ impl Overrides {
                 .unwrap_or(DEFAULT_STATIC_MESH_BATCH_CELL_METERS),
             static_mesh_batch_spatial_lod: file.static_mesh_batch_spatial_lod.unwrap_or(false),
             main_spatial_middle_lod: file.main_spatial_middle_lod.unwrap_or(false),
+            main_spatial_visual_projection: file.main_spatial_visual_projection.unwrap_or(false),
             static_mesh_batch_deferred: self
                 .static_mesh_batch_deferred
                 .or(file.static_mesh_batch_deferred)

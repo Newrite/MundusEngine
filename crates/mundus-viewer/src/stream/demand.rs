@@ -33,6 +33,7 @@ pub(crate) struct PlacementDemand {
     pub spatial_meshes: HashSet<usize>,
     previous: DemandInputs,
     pub(crate) revision: u64,
+    pub(super) main_revision: u64,
     main_volume: Option<crate::texture::CullingVolume>,
     mirror_volume: Option<crate::texture::CullingVolume>,
     portal_volume: Option<crate::texture::CullingVolume>,
@@ -91,7 +92,7 @@ impl PlacementDemand {
         &self,
         space: &str,
         shadows: bool,
-    ) -> impl Fn(&super::SpatialDraw) -> u32 + '_ {
+    ) -> impl Fn(&super::SpatialDraw, Option<u32>) -> u32 + '_ {
         let main = (self.previous.main.is_some() && self.previous.main_space == space)
             .then_some(self.main_volume.as_ref());
         let mirror = (self.previous.main_space == space && self.previous.mirror.is_some())
@@ -104,18 +105,33 @@ impl PlacementDemand {
                 .as_ref()
                 .is_some_and(|view| !view.prefetch))
         .then_some(self.portal_volume.as_ref());
-        move |draw| {
-            [main, portal, mirror]
+        move |draw, main_pixels| {
+            let project = |volume: Option<&crate::texture::CullingVolume>| {
+                volume.map_or(u32::MAX, |v| {
+                    v.draw_pixels(draw.bounds, draw.widths, draw.diameter, shadows)
+                })
+            };
+            let main = main.map(|volume| match (volume, main_pixels) {
+                (Some(volume), Some(visible)) if shadows => {
+                    volume.with_shadow_draw_floor(draw.bounds, draw.diameter, visible)
+                }
+                (_, Some(visible)) => visible,
+                (_, None) => project(volume),
+            });
+            [portal, mirror]
                 .into_iter()
                 .flatten()
-                .map(|volume| {
-                    volume.map_or(u32::MAX, |v| {
-                        v.draw_pixels(draw.bounds, draw.widths, draw.diameter, shadows)
-                    })
-                })
+                .map(project)
+                .chain(main)
                 .max()
                 .unwrap_or(0)
         }
+    }
+
+    pub(super) fn main_draw_pixels(&self, draw: &super::SpatialDraw) -> u32 {
+        self.main_volume.as_ref().map_or(u32::MAX, |volume| {
+            volume.color_draw_pixels(draw.bounds, draw.widths, draw.diameter)
+        })
     }
 
     pub(crate) fn evaluated_for(&self, stream: &Stream, space: &str) -> bool {
@@ -158,6 +174,8 @@ impl PlacementDemand {
         active: bool,
         mirror: Option<&TextureView>,
     ) -> bool {
+        let main_changed =
+            self.previous.main_space != main_space || self.previous.main.as_ref() != Some(main);
         if !self.previous.update(
             stream.placement_revision,
             main_space,
@@ -174,6 +192,7 @@ impl PlacementDemand {
         self.meshes.clear();
         self.spatial_meshes.clear();
         self.revision += 1;
+        self.main_revision += u64::from(main_changed);
         if stream.static_mesh_batch_spatial_lod {
             self.main_volume = main.culling_volume();
             self.mirror_volume = mirror.and_then(TextureView::culling_volume);
@@ -243,6 +262,40 @@ mod tests {
     use super::*;
     use crate::{portal::Candidate, stream::PlacementSubject, texture::SubjectBounds};
     use mundus_world::{Portal, PortalEndpoint, Pose, Primitive};
+
+    #[test]
+    fn secondary_projection_changes_combined_pixels_without_expiring_main_pixels() {
+        use std::{sync::Arc, time::Duration};
+        let mut stream = Stream::new(Arc::new(mundus_vfs::Vfs::new(vec![])), Duration::ZERO);
+        stream.static_mesh_batch_spatial_lod = true;
+        let main = TextureView::main(Transform::IDENTITY, UVec2::new(900, 600));
+        let close = TextureView::main(Transform::from_xyz(0.0, 0.0, -95.0), UVec2::new(900, 600));
+        let mut demand = PlacementDemand::default();
+        assert!(demand.collect(&stream, "room", &main, None, false, None));
+        let draw = super::super::SpatialDraw {
+            bounds: [Vec3::new(-1.0, -1.0, -101.0), Vec3::new(1.0, 1.0, -99.0)],
+            widths: Vec3::splat(2.0),
+            diameter: 12.0_f64.sqrt(),
+            pixels: 0,
+            main_pixels: 0,
+            members: Vec::new(),
+            poses: Arc::downgrade(&Arc::<[bevy::math::Affine3A]>::from([])),
+            main_detail: None,
+        };
+        let pixels = demand.main_draw_pixels(&draw);
+        assert!(pixels > 0);
+        assert_eq!(demand.draw_pixels("room", false)(&draw, None), pixels);
+        let main_revision = demand.main_revision;
+        let combined_revision = demand.revision;
+
+        assert!(demand.collect(&stream, "room", &main, None, false, Some(&close)));
+        assert_eq!(demand.main_revision, main_revision);
+        assert_ne!(demand.revision, combined_revision);
+        assert_eq!(demand.main_draw_pixels(&draw), pixels);
+        let combined = demand.draw_pixels("room", true);
+        assert!(combined(&draw, Some(pixels)) > pixels);
+        assert_eq!(combined(&draw, Some(pixels)), combined(&draw, None));
+    }
 
     #[test]
     fn repeated_and_optional_slots_match_independent_per_view_maxima() {

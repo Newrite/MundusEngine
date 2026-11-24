@@ -299,11 +299,29 @@ impl CullingVolume {
         diameter: f64,
         shadows: bool,
     ) -> u32 {
+        let visible = self.color_draw_pixels(bounds, widths, diameter);
+        if shadows {
+            self.with_shadow_draw_floor(bounds, diameter, visible)
+        } else {
+            visible
+        }
+    }
+
+    pub(crate) fn color_draw_pixels(&self, bounds: [Vec3; 2], widths: Vec3, diameter: f64) -> u32 {
         let (depth, mut visible) = self.pixel_bound(bounds, diameter, widths);
         if depth <= self.near && visible == self.window && self.outside_crop(bounds) {
             visible = 0;
         }
-        if !shadows || visible == self.window {
+        visible
+    }
+
+    pub(crate) fn with_shadow_draw_floor(
+        &self,
+        bounds: [Vec3; 2],
+        diameter: f64,
+        visible: u32,
+    ) -> u32 {
+        if visible == self.window {
             return visible;
         }
         let nearest = self.eye.clamp(bounds[0].as_dvec3(), bounds[1].as_dvec3());
