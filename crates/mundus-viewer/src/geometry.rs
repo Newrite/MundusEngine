@@ -232,6 +232,7 @@ pub struct MeshStream {
     // The asset ID addresses the real render allocation. Dropping strong
     // main-world handles triggers Unused, which Bevy needs to free the slices.
     retired: Vec<(Reservation, AssetId<Mesh>, bool)>,
+    native_mesh_reclaim: retention::NativeMeshReclaim,
     job: Option<Job>,
     held: BTreeMap<usize, usize>,
     failed_detail: BTreeMap<usize, usize>,
@@ -295,6 +296,7 @@ impl MeshStream {
             planar_sources: None,
             cooked_bounds: None,
             retired: default(),
+            native_mesh_reclaim: default(),
             job: None,
             held: default(),
             failed_detail: default(),
@@ -1978,6 +1980,9 @@ pub fn observe_gpu(
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.ack.geometry").entered();
+    let texture_standby = world
+        .get_resource::<crate::texture::TextureStream>()
+        .is_some_and(crate::texture::TextureStream::has_memory_standby);
     let mut stream = world.resource_mut::<MeshStream>();
     let limit = device.limits().max_buffer_size;
     if stream.max_buffer_size.replace(limit) != Some(limit)
@@ -2075,7 +2080,15 @@ pub fn observe_gpu(
             stream.note("gpu_ready", r.tier, Some(r), Some(id), 0, None);
         }
     }
+    stream.reclaim_native_retained(
+        texture_standby,
+        device.is_changed(),
+        &meshes,
+        &allocator,
+        &extracted,
+    );
     let mut released = Vec::new();
+    let mut native_finished = None;
     for i in (0..stream.retired.len()).rev() {
         let (r, id, unused_extracted) = stream.retired[i];
         if !unused_extracted && extracted.removed.contains(&id) {
@@ -2092,10 +2105,20 @@ pub fn observe_gpu(
             if let Some(lease) = stream.memory_leases.remove(&r.generation) {
                 released.push(lease);
             }
+            if let Some(finished) =
+                stream.observe_native_mesh_detachment(r.generation, id, &allocator)
+            {
+                native_finished = Some(finished);
+            }
             stream.note("gpu_release", r.tier, Some(r), Some(id), 0, None);
         }
     }
-    if !released.is_empty() {
-        queue.on_submitted_work_done(move || drop(released));
+    if !released.is_empty() || native_finished.is_some() {
+        queue.on_submitted_work_done(move || {
+            drop(released);
+            if let Some(finished) = native_finished {
+                finished.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
     }
 }
