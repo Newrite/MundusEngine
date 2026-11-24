@@ -4,6 +4,10 @@ use alloc::borrow::Cow;
 use bevy_derive::{Deref, DerefMut};
 use bevy_log::error;
 use bevy_platform::collections::{hash_map::Entry, HashMap, HashSet};
+use bevy_platform::sync::{
+    atomic::{AtomicU64, Ordering::Relaxed},
+    Arc,
+};
 use core::{
     cmp::Ordering,
     fmt::{self, Debug, Display, Formatter},
@@ -58,7 +62,7 @@ where
     I: SlabItem,
 {
     /// Holds all buffers and allocators.
-    pub slabs: HashMap<SlabId<I>, Slab<I>>,
+    slabs: HashMap<SlabId<I>, Slab<I>>,
 
     /// The next slab ID to assign.
     next_slab_id: SlabId<I>,
@@ -78,6 +82,62 @@ where
     /// Keys that were resident in a slab whose [`Buffer`] was replaced by growth since
     /// [`Self::clear_displaced_keys`] was last called.
     displaced_keys: Vec<I::Key>,
+
+    memory: SlabMemoryCounters,
+}
+
+/// Buffer ownership and allocation activity for one allocator instance.
+/// Buffer sizes are descriptor bytes. Driver heap allocations and external
+/// references to detached buffers are outside this observation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlabMemoryUsage {
+    /// Currently owned buffers. A pending slab may have no buffer yet.
+    pub buffer_count: usize,
+    /// Sum of currently owned buffer sizes, including dedicated buffers.
+    pub current_buffer_bytes: u64,
+    /// General-slab ranges reserved for upload, including slot padding.
+    pub pending_general_slot_bytes: u64,
+    /// General-slab ranges published by the allocator, including slot padding.
+    pub resident_general_slot_bytes: u64,
+    /// Currently owned dedicated buffers. Their size is known at creation.
+    pub dedicated_buffer_bytes: u64,
+    /// Total size of buffers this allocator created during its lifetime.
+    pub created_buffer_bytes: u128,
+    /// Total size of buffers detached by removal or replacement.
+    pub detached_buffer_bytes: u128,
+    /// Detached source buffers whose resize copy completion is still unobserved.
+    pub resize_source_bytes_in_flight: u64,
+}
+
+#[derive(Default)]
+struct SlabMemoryCounters {
+    buffer_count: usize,
+    pending_general_slot_bytes: u64,
+    resident_general_slot_bytes: u64,
+    dedicated_buffer_bytes: u64,
+    created_buffer_bytes: u128,
+    detached_buffer_bytes: u128,
+    resize_source_bytes_in_flight: Arc<AtomicU64>,
+}
+
+impl SlabMemoryCounters {
+    fn created(&mut self, bytes: u64) {
+        self.buffer_count += 1;
+        self.created_buffer_bytes += u128::from(bytes);
+    }
+
+    fn detached(&mut self, bytes: u64) {
+        self.buffer_count -= 1;
+        self.detached_buffer_bytes += u128::from(bytes);
+    }
+
+    fn resize_copy(&self, bytes: u64) -> impl FnOnce() + Send + 'static {
+        let in_flight = Arc::clone(&self.resize_source_bytes_in_flight);
+        in_flight.fetch_add(bytes, Relaxed);
+        move || {
+            in_flight.fetch_sub(bytes, Relaxed);
+        }
+    }
 }
 
 /// Describes the type of the data that a [`SlabAllocator`] will store.
@@ -601,6 +661,7 @@ where
             slab_layouts: HashMap::default(),
             extra_buffer_usages: BufferUsages::empty(),
             displaced_keys: Vec::new(),
+            memory: SlabMemoryCounters::default(),
         }
     }
 }
@@ -612,6 +673,11 @@ where
     /// Creates a new empty slab allocator.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// All slabs owned by this allocator, including slabs awaiting a buffer.
+    pub fn slabs(&self) -> &HashMap<SlabId<I>, Slab<I>> {
+        &self.slabs
     }
 
     /// The keys that were already resident in a slab and had the [`Buffer`] behind them replaced by
@@ -776,6 +842,8 @@ where
         // data loaded this frame may result in its final allocation location
         // changing.
         if let Some(Slab::General(general_slab)) = self.slabs.get_mut(&data_allocation.slab_id) {
+            self.memory.pending_general_slot_bytes +=
+                u64::from(data_slot_count) * general_slab.element_layout.slot_size();
             general_slab
                 .pending_allocations
                 .insert(key.clone(), data_allocation.slab_allocation);
@@ -828,14 +896,16 @@ where
 
         match *slab {
             Slab::General(ref mut general_slab) => {
-                let Some(slab_allocation) = general_slab
-                    .resident_allocations
-                    .remove(key)
-                    .or_else(|| general_slab.pending_allocations.remove(key))
-                else {
-                    return;
-                };
-
+                let (slab_allocation, charged) =
+                    if let Some(range) = general_slab.resident_allocations.remove(key) {
+                        (range, &mut self.memory.resident_general_slot_bytes)
+                    } else if let Some(range) = general_slab.pending_allocations.remove(key) {
+                        (range, &mut self.memory.pending_general_slot_bytes)
+                    } else {
+                        return;
+                    };
+                *charged -=
+                    u64::from(slab_allocation.slot_count) * general_slab.element_layout.slot_size();
                 general_slab.allocator.free(slab_allocation.allocation);
 
                 if general_slab.is_empty() {
@@ -892,9 +962,11 @@ where
             mapped_at_creation: false,
         });
 
+        self.memory.created(new_buffer.size());
         slab.buffer = Some(new_buffer.clone());
 
         let Some(old_buffer) = old_buffer else { return };
+        self.memory.detached(old_buffer.size());
 
         // In order to do buffer copies, we need a command encoder.
         let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
@@ -910,6 +982,7 @@ where
             slab_to_grow.old_slot_capacity as u64 * slab.element_layout.slot_size(),
         );
 
+        encoder.on_submitted_work_done(self.memory.resize_copy(old_buffer.size()));
         let command_buffer = encoder.finish();
         render_queue.submit([command_buffer]);
     }
@@ -969,13 +1042,23 @@ where
                 continue;
             }
 
-            self.slab_layouts.values_mut().for_each(|slab_ids| {
-                let idx = slab_ids.iter().position(|&slab_id| slab_id == empty_slab);
-                if let Some(idx) = idx {
-                    slab_ids.remove(idx);
+            let Some(slab) = self.slabs.remove(&empty_slab) else {
+                continue;
+            };
+            if let Some(buffer) = slab.buffer() {
+                self.memory.detached(buffer.size());
+                if matches!(&slab, Slab::LargeObject(_)) {
+                    self.memory.dedicated_buffer_bytes -= buffer.size();
                 }
-            });
-            self.slabs.remove(&empty_slab);
+            }
+            if let Slab::General(slab) = slab
+                && let Entry::Occupied(mut layouts) = self.slab_layouts.entry(slab.element_layout)
+            {
+                layouts.get_mut().retain(|id| *id != empty_slab);
+                if layouts.get().is_empty() {
+                    layouts.remove();
+                }
+            }
         }
     }
 
@@ -986,7 +1069,22 @@ where
 
     /// Get the total size of all allocated slabs
     pub fn slabs_size(&self) -> u64 {
-        self.slabs.iter().map(|slab| slab.1.buffer_size()).sum()
+        (self.memory.created_buffer_bytes - self.memory.detached_buffer_bytes) as u64
+    }
+
+    /// Reads the maintained counters without visiting slabs or their allocations.
+    pub fn memory_usage(&self) -> SlabMemoryUsage {
+        let memory = &self.memory;
+        SlabMemoryUsage {
+            buffer_count: memory.buffer_count,
+            current_buffer_bytes: self.slabs_size(),
+            pending_general_slot_bytes: memory.pending_general_slot_bytes,
+            resident_general_slot_bytes: memory.resident_general_slot_bytes,
+            dedicated_buffer_bytes: memory.dedicated_buffer_bytes,
+            created_buffer_bytes: memory.created_buffer_bytes,
+            detached_buffer_bytes: memory.detached_buffer_bytes,
+            resize_source_bytes_in_flight: memory.resize_source_bytes_in_flight.load(Relaxed),
+        }
     }
 
     /// Copies data into an allocated slab.
@@ -1013,10 +1111,10 @@ where
 
         match *slab {
             Slab::General(ref mut general_slab) => {
-                let (Some(buffer), Some(allocated_range)) = (
-                    &general_slab.buffer,
-                    general_slab.pending_allocations.remove(key),
-                ) else {
+                let Some(buffer) = &general_slab.buffer else {
+                    return;
+                };
+                let Some(allocated_range) = general_slab.pending_allocations.remove(key) else {
                     return;
                 };
 
@@ -1037,6 +1135,9 @@ where
                 }
 
                 // Mark the allocation as resident.
+                let bytes = u64::from(allocated_range.slot_count) * slot_size;
+                self.memory.pending_general_slot_bytes -= bytes;
+                self.memory.resident_general_slot_bytes += bytes;
                 general_slab
                     .resident_allocations
                     .insert(key.clone(), allocated_range);
@@ -1066,7 +1167,13 @@ where
                     fill_data(slice.slice(..len));
                 }
                 buffer.unmap();
-                large_object_slab.buffer = Some(buffer);
+                let bytes = buffer.size();
+                if let Some(old) = large_object_slab.buffer.replace(buffer) {
+                    self.memory.detached(old.size());
+                    self.memory.dedicated_buffer_bytes -= old.size();
+                }
+                self.memory.created(bytes);
+                self.memory.dedicated_buffer_bytes += bytes;
             }
         }
     }
@@ -1316,6 +1423,71 @@ mod tests {
         for key in keys {
             allocator.copy_element_data(&key, byte_len as usize, |_| {}, device, queue);
         }
+    }
+
+    #[test]
+    fn memory_usage_tracks_shared_ranges_growth_and_dedicated_buffers() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        allocate_round(&mut allocator, 0..2, 384, &device, &queue);
+        let initial = allocator.memory_usage();
+        assert_eq!(initial.current_buffer_bytes, 1024);
+        assert_eq!(initial.resident_general_slot_bytes, 768);
+        assert_eq!(initial.created_buffer_bytes, 1024);
+
+        let mut free = allocator.stage_deallocation();
+        free.free(&0);
+        free.commit();
+        let hole = allocator.memory_usage();
+        assert_eq!(hole.resident_general_slot_bytes, 384);
+        assert_eq!(hole.detached_buffer_bytes, 0);
+        allocate_round(&mut allocator, 2..3, 384, &device, &queue);
+        assert_eq!(allocator.memory_usage(), initial);
+
+        let mut stage = allocator.stage_allocation();
+        stage.allocate(&3, 512, TestLayout, &test_settings());
+        stage.allocate_large(&4, TestLayout);
+        stage.commit(&device, &queue);
+        let grown = allocator.memory_usage();
+        assert_eq!(grown.buffer_count, 1);
+        assert_eq!(grown.current_buffer_bytes, 1536);
+        assert_eq!(grown.created_buffer_bytes, 2560);
+        assert_eq!(grown.detached_buffer_bytes, 1024);
+        assert_eq!(grown.pending_general_slot_bytes, 512);
+        assert_eq!(grown.resident_general_slot_bytes, 768);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(allocator.memory_usage().resize_source_bytes_in_flight, 0);
+
+        allocator.copy_element_data(&4, 128, |_| {}, &device, &queue);
+        let with_dedicated = allocator.memory_usage();
+        assert_eq!(with_dedicated.buffer_count, 2);
+        assert_eq!(with_dedicated.current_buffer_bytes, 1664);
+        assert_eq!(with_dedicated.dedicated_buffer_bytes, 128);
+        let mut free = allocator.stage_deallocation();
+        for key in 1..=4 {
+            free.free(&key);
+        }
+        free.commit();
+        assert_eq!(
+            allocator.memory_usage(),
+            SlabMemoryUsage {
+                created_buffer_bytes: 2688,
+                detached_buffer_bytes: 2688,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn resize_source_bytes_follow_individual_copy_completions() {
+        let allocator = SlabAllocator::<TestItem>::new();
+        let first = allocator.memory.resize_copy(1024);
+        let second = allocator.memory.resize_copy(1536);
+        assert_eq!(allocator.memory_usage().resize_source_bytes_in_flight, 2560);
+        first();
+        assert_eq!(allocator.memory_usage().resize_source_bytes_in_flight, 1536);
+        second();
+        assert_eq!(allocator.memory_usage().resize_source_bytes_in_flight, 0);
     }
 
     /// Reallocating a key that's still live must free its previous allocation

@@ -412,7 +412,7 @@ impl MeshAllocator {
     /// Returns an iterator over all slabs that contain morph targets.
     #[cfg(feature = "morph")]
     pub fn morph_target_slabs(&self) -> impl Iterator<Item = MeshSlabId> {
-        self.slabs.iter().filter_map(|(slab_id, slab)| {
+        self.slabs().iter().filter_map(|(slab_id, slab)| {
             if matches!(slab.element_class(), ElementClass::MorphTarget) {
                 Some(*slab_id)
             } else {
@@ -422,7 +422,7 @@ impl MeshAllocator {
     }
 
     pub fn metadata_slabs(&self) -> impl Iterator<Item = MeshSlabId> {
-        self.slabs.iter().filter_map(|(slab_id, slab)| {
+        self.slabs().iter().filter_map(|(slab_id, slab)| {
             if matches!(slab.element_class(), ElementClass::Metadata) {
                 Some(*slab_id)
             } else {
