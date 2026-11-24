@@ -62,6 +62,10 @@ impl<T> ForestFrontier<T> {
     pub(crate) fn entries(&self) -> &[ForestFrontierEntry<T>] {
         &self.entries
     }
+
+    pub(crate) fn same_members(&self, other: &Self) -> bool {
+        self.scope == other.scope && same_members(&self.entries, &other.entries)
+    }
 }
 
 pub(crate) enum ForestFrontierDecision<T> {

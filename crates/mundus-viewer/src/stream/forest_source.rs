@@ -78,9 +78,16 @@ pub(crate) struct ForestSourceDraw {
 /// A complete physical stock draw and its exact selected rows in the canonical
 /// packet. The range order is the canonical row set, not the stock GPU order.
 pub(crate) struct ForestCanonicalSourceDraw<'a> {
+    pub address: ForestSourceDrawAddress,
     pub entity: Entity,
     pub material: AssetId<StandardMaterial>,
     pub rows: &'a [Range<u32>],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ForestSourceDrawAddress {
+    page: PlacementPageId,
+    draw: usize,
 }
 
 /// Work and physical roster measured before a view opts into replacement.
@@ -772,12 +779,16 @@ impl ForestSourcePartition {
                 .filter_map(|page| {
                     let subset = page.partition.as_ref()?.canonical.as_ref()?;
                     let draws = &published.resident.get(&page.id)?.draws;
-                    Some((draws, subset))
+                    Some((draws, subset, page.id))
                 })
-                .flat_map(|(draws, subset)| {
+                .flat_map(|(draws, subset, page)| {
                     subset.iter().map(move |covered| {
                         let (entity, _, material) = draws.assets[covered.draw];
                         ForestCanonicalSourceDraw {
+                            address: ForestSourceDrawAddress {
+                                page,
+                                draw: covered.draw,
+                            },
                             entity,
                             material,
                             rows: &covered.rows,
@@ -785,6 +796,39 @@ impl ForestSourcePartition {
                     })
                 }),
         )
+    }
+
+    /// Resolve one already proved original draw for an incremental transaction.
+    /// No placement rows or unrelated source bindings are walked.
+    pub(crate) fn canonical_binding(
+        &self,
+        stream: &Stream,
+        current: HlodRequest,
+        address: ForestSourceDrawAddress,
+    ) -> Option<ForestSourceDraw> {
+        if !self.canonical_rows {
+            return None;
+        }
+        let published = self.published(stream, current)?;
+        let slot = self
+            .pages
+            .binary_search_by_key(&address.page, |page| page.id)
+            .ok()?;
+        let partition = self.pages[slot].partition.as_ref()?;
+        let index = partition
+            .replaced
+            .binary_search_by_key(&address.draw, |&(draw, _)| draw)
+            .ok()?;
+        let (_, bucket) = partition.replaced[index];
+        let draws = &published.resident.get(&address.page)?.draws;
+        let &(entity, mesh, material) = draws.assets.get(address.draw)?;
+        Some(ForestSourceDraw {
+            entity,
+            mesh,
+            material,
+            bucket,
+            instances: draw_instances(draws, address.draw),
+        })
     }
 
     fn replaced_in<'a>(

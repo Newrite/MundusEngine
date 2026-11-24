@@ -3,6 +3,7 @@
 mod canonical;
 mod driver;
 mod models;
+mod promotion;
 mod source;
 
 use std::{
@@ -14,16 +15,22 @@ use std::{
 use bevy::{
     pbr::{
         StaticMeshInstanceBuffers, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
-        StaticMeshStockRoster, StaticMeshSubmittedCover,
+        StaticMeshRangeFrontier, StaticMeshStockRoster, StaticMeshSubmittedCover,
     },
     prelude::*,
 };
-use mundus_world::{PlacementPages, hlod::HlodNode};
+use mundus_world::{
+    PlacementPages,
+    hlod::{HlodNode, node_packet::NodePacket},
+};
 
 use crate::{
     forest_spatial::ForestTierScope,
     forest_tier_startup::CurrentForestTiers,
-    stream::{Stream, forest_source::ForestSourceDraw},
+    stream::{
+        Stream,
+        forest_source::{ForestSourceDraw, ForestSourcePartition},
+    },
 };
 
 use super::{
@@ -32,7 +39,7 @@ use super::{
 };
 use canonical::CanonicalSlabs;
 pub(super) use source::{CompletedProof, SourceProgress};
-use source::{SourceProofs, SourceRoster, SourceShape};
+use source::{SourceDelta, SourceProofs, SourceRoster, SourceShape};
 
 pub(crate) fn install(app: &mut App) {
     if app.world().contains_resource::<ForestRuntime>()
@@ -70,17 +77,41 @@ pub(super) enum PreparedMember {
 }
 
 #[derive(Resource, Default)]
-pub(super) struct ForestRuntime {
+pub(crate) struct ForestRuntime {
     source: SourceProofs,
-    active: BTreeMap<Address, Arc<PreparedCut>>,
+    active: BTreeMap<Address, ActiveForestCut>,
     pending: BTreeMap<Address, (ForestFrontierScope, NonZeroU64)>,
 }
 
+pub(crate) struct ActiveForestCut {
+    cut: Arc<PreparedCut>,
+    packet: StaticMeshPrimaryPacket,
+}
+
+impl ActiveForestCut {
+    pub(crate) fn cut(&self) -> &PreparedCut {
+        &self.cut
+    }
+
+    pub(crate) fn packet(&self) -> &StaticMeshPrimaryPacket {
+        &self.packet
+    }
+
+    pub(crate) fn completed_frame(&self) -> Option<u32> {
+        let (frame, tier) = self.packet.completed_frontier()?;
+        (tier == StaticMeshRangeFrontier::Parent).then_some(frame)
+    }
+}
+
 impl ForestRuntime {
+    pub(crate) fn active_cuts(&self) -> impl Iterator<Item = &ActiveForestCut> {
+        self.active.values()
+    }
     pub(super) fn applied(&self, scope: ForestFrontierScope) -> Option<&Arc<PreparedCut>> {
         self.active
             .get(&scope.into())
-            .filter(|cut| cut.scope() == scope)
+            .filter(|active| active.cut.scope() == scope)
+            .map(|active| &active.cut)
     }
 
     /// Stage only an incoming complete CPU/runtime frontier. On pending work
@@ -100,7 +131,12 @@ impl ForestRuntime {
             let Some(shape) = SourceShape::current(frontier, tiers) else {
                 continue;
             };
-            requested.extend(shape.requests().iter().copied());
+            requested.extend(shape.requests());
+        }
+        if !requested.is_empty() {
+            for cut in self.active.values() {
+                self.source.share(&cut.cut.roster);
+            }
         }
         self.source.advance(&requested, tiers, stream)
     }
@@ -116,8 +152,8 @@ impl ForestRuntime {
             return None;
         }
         let shape = SourceShape::current(&incoming, tiers)?;
-        let roster = self.source.roster(&shape, stream, tiers.request)?;
-        let stock_witness = roster.canonical_stock(basis, stream, tiers.request)?;
+        let roster = self.source.roster(&shape, basis, stream, tiers.request)?;
+        let stock_witness = roster.canonical_stock()?;
         PreparedCut::compose(incoming, tiers, roster, stock_witness)
     }
 
@@ -143,7 +179,13 @@ impl ForestRuntime {
             return false;
         }
         self.pending.remove(&address);
-        self.active.insert(address, candidate);
+        self.active.insert(
+            address,
+            ActiveForestCut {
+                cut: candidate,
+                packet: submitted.packet,
+            },
+        );
         true
     }
 
@@ -159,7 +201,7 @@ impl ForestRuntime {
         if self
             .active
             .get(&address)
-            .is_some_and(|active| active.scope() == scope)
+            .is_some_and(|active| active.cut.scope() == scope)
         {
             self.active.remove(&address);
         }
@@ -176,7 +218,7 @@ fn same_tiers(scope: ForestFrontierScope, tiers: &CurrentForestTiers<'_>) -> boo
         }
 }
 
-pub(super) struct PreparedCut {
+pub(crate) struct PreparedCut {
     frontier: Arc<ForestFrontier<PreparedMember>>,
     source: Weak<PlacementPages>,
     roster: SourceRoster,
@@ -193,6 +235,7 @@ pub(super) struct PendingCut {
 
 pub(super) struct SubmittedCut {
     cut: Arc<PreparedCut>,
+    packet: StaticMeshPrimaryPacket,
     generation: NonZeroU64,
     pub(super) phase_cost: [PhaseCost; 2],
     pub(super) canonical: StaticMeshSubmittedCover,
@@ -213,6 +256,7 @@ impl PendingCut {
         let canonical = steady.submitted_canonical_cover(render_eye, &self.packet, rows)?;
         Some(SubmittedCut {
             cut: self.cut.clone(),
+            packet: self.packet.clone(),
             generation: self.generation,
             phase_cost,
             canonical,
@@ -291,7 +335,7 @@ impl PreparedCut {
         })
     }
 
-    pub(super) fn scope(&self) -> ForestFrontierScope {
+    pub(crate) fn scope(&self) -> ForestFrontierScope {
         self.frontier.scope()
     }
 
@@ -307,6 +351,13 @@ impl PreparedCut {
         &self.roster.residual
     }
 
+    pub(super) fn delta(&self, outgoing: &Self) -> Option<SourceDelta> {
+        if self.scope() != outgoing.scope() {
+            return None;
+        }
+        self.roster.delta(&outgoing.roster)
+    }
+
     pub(super) fn aliases(&self) -> impl Iterator<Item = Entity> + '_ {
         self.aliases.iter().map(|model| model.representative)
     }
@@ -315,7 +366,7 @@ impl PreparedCut {
         &self.aliases
     }
 
-    pub(super) fn current(&self, stream: &Stream) -> bool {
+    pub(crate) fn current(&self, stream: &Stream) -> bool {
         let Some(source) = self.source.upgrade() else {
             return false;
         };
@@ -326,6 +377,12 @@ impl PreparedCut {
                 .placement_page_source(space)
                 .is_some_and(|(room, mounted)| room == scope.room && Arc::ptr_eq(mounted, &source))
             && self.roster.current(stream, scope.request)
+    }
+
+    pub(crate) fn full_source_sections(
+        &self,
+    ) -> impl Iterator<Item = (&Arc<NodePacket>, &Arc<ForestSourcePartition>)> {
+        self.roster.full_source_sections()
     }
 
     /// Source-only selections return no replacement packet. The stable owner

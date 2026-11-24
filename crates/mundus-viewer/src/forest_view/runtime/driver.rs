@@ -25,7 +25,7 @@ use bevy::{
         PrepareStaticMeshInstances, RequestStaticMeshPrimary, StaticMeshCutScope,
         StaticMeshInstanceBuffers, StaticMeshPacketPhases, StaticMeshPrimaryCut,
         StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
-        StaticMeshRangeFrontier,
+        StaticMeshRangeFrontier, StaticMeshSubmittedCover,
     },
     prelude::*,
     render::{
@@ -62,6 +62,7 @@ use super::{
     PendingCut, PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
     models::{ModelProbe, Models},
+    promotion::{ExtractedPreview, Preview},
 };
 
 type MainCutQuery<'w, 's> = Query<
@@ -113,6 +114,8 @@ struct Root {
     canonical: Option<Arc<CanonicalSlabs>>,
     incoming: Option<Arc<ForestFrontier<PreparedMember>>>,
     installed: Option<Arc<Attachment>>,
+    submitted: Option<StaticMeshSubmittedCover>,
+    preview: Option<Arc<Preview>>,
 }
 
 struct Attachment {
@@ -136,7 +139,7 @@ pub(super) fn install(app: &mut App) {
         .add_systems(
             Render,
             (
-                (probe_models, publish)
+                (probe_models, publish, prepare_previews)
                     .chain()
                     .after(PrepareStaticMeshInstances)
                     .in_set(RenderSystems::PrepareBindGroups),
@@ -259,10 +262,16 @@ fn update(
             owner.retire(installed.pending.cut().scope());
             owner.nominate(&installed.pending);
             installed.acknowledged.store(false, Ordering::Release);
+            root.submitted = None;
+            if let Some(preview) = root.preview.take() {
+                preview.withdraw(&mut cut, root.key, &mut commands);
+            }
         }
         if let Some(receipt) = installed.report.lock().unwrap().take() {
             let phase_cost = receipt.phase_cost;
+            let canonical = receipt.canonical.clone();
             if owner.apply(receipt, &input.stream) {
+                root.submitted = Some(canonical);
                 info!(?camera, root = ?installed.pending.cut().scope().root, ?phase_cost,
                     residual = installed.pending.cut().residual().len(),
                     "forest runtime whole cut physically applied");
@@ -293,7 +302,10 @@ fn update(
             for node in roots {
                 if !driver.roots.contains_key(&node) {
                     let Some(key) = next_serial(&mut driver.generation) else { return };
-                    driver.roots.insert(node, Root { key, footprint: None, canonical: None, incoming: None, installed: None });
+                    driver.roots.insert(node, Root {
+                        key, footprint: None, canonical: None, incoming: None,
+                        installed: None, submitted: None, preview: None,
+                    });
                 }
                 let root = driver.roots.get_mut(&node).unwrap();
                 root.resolve(camera, node, &tiers);
@@ -327,9 +339,19 @@ fn update(
                     let has_proxy = next.entries().iter().any(|entry| matches!(entry,
                         ForestFrontierEntry::Drawable(draw) if draw.member.kind == ForestFrontierKind::Proxy
                     ));
-                    if root.installed.is_none() {
-                        root.incoming = has_proxy.then(|| Arc::new(next));
-                    } else if !has_proxy && let Some(old) = &root.installed {
+                    if has_proxy {
+                        let same_preview = root.preview.as_ref().is_some_and(|preview| {
+                            preview.target.frontier().same_members(&next)
+                                && preview.target.current(&input.stream)
+                                && preview.target.models().iter().all(|model| is_model_current(model))
+                        });
+                        if !same_preview {
+                            if let Some(preview) = root.preview.take() {
+                                preview.withdraw(&mut cut, root.key, &mut commands);
+                            }
+                            root.incoming = Some(Arc::new(next));
+                        }
+                    } else if let Some(old) = &root.installed {
                         // Covered original allocations stay resident. If the
                         // current source cannot restore, keep this outgoing cut.
                         if old.pending.cut().source_inputs(&input.stream)
@@ -337,9 +359,14 @@ fn update(
                         {
                             detach(root, &mut cut, &mut selections, &mut owner, &mut commands);
                         }
+                    } else {
+                        root.incoming = None;
                     }
-                    // Changed replacement subsets require the vendor's
-                    // outgoing/next canonical-row transaction.
+                } else {
+                    root.incoming = None;
+                    if let Some(preview) = root.preview.take() {
+                        preview.withdraw(&mut cut, root.key, &mut commands);
+                    }
                 }
             }
             demand.sort_unstable();
@@ -352,10 +379,22 @@ fn update(
             if let SourceProgress::Prepared(proof) = owner.prepare_sources(requested, &tiers, &input.stream) {
                 completed = Some(proof);
             }
-            for root in driver.roots.values_mut().filter(|root| root.installed.is_none()) {
+            for root in driver.roots.values_mut() {
                         let Some(incoming) = root.incoming.clone() else { continue };
                         let Some(basis) = &root.canonical else { continue };
                         let Some(prepared) = owner.compose(incoming, &tiers, basis, &input.stream).map(Arc::new) else { continue };
+                        if let Some(outgoing) = &root.installed {
+                            if let Some(submitted) = &root.submitted
+                                && let Some(preview) = Preview::install(
+                                    &mut cut, root.key, outgoing.pending.cut(), submitted, prepared, &mut commands,
+                                )
+                            {
+                                root.preview = Some(Arc::new(preview));
+                                root.incoming = None;
+                                break;
+                            }
+                            continue;
+                        }
                         let Some(generation) = next_serial(&mut driver.generation) else { return };
                         let Some(pending) = prepared.packet(generation) else { continue };
                         if !cut.install_partial(root.key, CpuVisibilitySelection::new(prepared.stock().iter().copied()), pending.packet.clone()) {
@@ -393,6 +432,9 @@ fn update(
                     .iter()
                     .map(|model| model.node),
             );
+        }
+        if let Some(preview) = &root.preview {
+            keep.extend(preview.target.models().iter().map(|model| model.node));
         }
     }
     driver.models.retain(
@@ -471,6 +513,10 @@ fn detach(
     owner: &mut ForestRuntime,
     commands: &mut Commands,
 ) {
+    if let Some(preview) = root.preview.take() {
+        preview.withdraw(cut, root.key, commands);
+    }
+    root.submitted = None;
     if let Some(old) = root.installed.take() {
         cut.detach(root.key, selections);
         owner.retire(old.pending.cut().scope());
@@ -487,6 +533,7 @@ fn detach(
 struct Extracted {
     probes: Vec<ModelProbe>,
     targets: Vec<RenderTargetCut>,
+    previews: Vec<ExtractedPreview>,
 }
 
 struct RenderTargetCut {
@@ -508,6 +555,7 @@ fn extract(
 ) {
     frame.probes = driver.models.probes(&geometry, &textures, &materials);
     frame.targets.clear();
+    frame.previews.clear();
     let retired = std::mem::take(&mut *driver.retired.lock().unwrap());
     if !retired.is_empty() {
         queue.on_submitted_work_done(move || drop(retired));
@@ -516,6 +564,13 @@ fn extract(
         return;
     };
     let Ok(eye) = eyes.get(camera) else { return };
+    frame
+        .previews
+        .extend(driver.roots.values().filter_map(|root| {
+            root.preview
+                .as_ref()?
+                .extract(&stream, &geometry, &textures, &materials)
+        }));
     for attachment in driver
         .roots
         .values()
@@ -536,6 +591,20 @@ fn extract(
             attachment: attachment.clone(),
             source,
         });
+    }
+}
+
+fn prepare_previews(
+    mut frame: ResMut<Extracted>,
+    rows: Res<StaticMeshInstanceBuffers>,
+    phases: StaticMeshPacketPhases,
+    steady: Res<StaticMeshPrimarySteady>,
+    meshes: Res<RenderAssets<RenderMesh>>,
+    allocator: Res<MeshAllocator>,
+    images: Res<RenderAssets<GpuImage>>,
+) {
+    for preview in &mut frame.previews {
+        preview.prepare(&steady, &rows, &phases, &meshes, &allocator, &images);
     }
 }
 
@@ -600,6 +669,9 @@ fn observe(
     steady: Res<StaticMeshPrimarySteady>,
     rows: Res<StaticMeshInstanceBuffers>,
 ) {
+    for preview in &frame.previews {
+        preview.observe(&steady, &rows);
+    }
     for target in &frame.targets {
         let attached = &target.attachment;
         if !attached.acknowledged.load(Ordering::Acquire)
