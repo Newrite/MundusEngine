@@ -75,7 +75,15 @@ struct Backing {
     mesh_created_before_observation: u128,
     host_credit: u64,
     host_release_at_sample: u128,
-    native_deficit: u128,
+    native_deficit: BackingShortage,
+    applied_sample: Option<SampleTicket>,
+    projected_mesh_reclaim: u64,
+}
+
+#[derive(Default)]
+struct BackingShortage {
+    local: u128,
+    shared: u128,
 }
 
 impl Backing {
@@ -125,67 +133,97 @@ impl Backing {
                 )
     }
 
-    fn shortage(&self, retained_host: u64) -> u128 {
+    fn stable_shortage(&self, retained_host: u64) -> BackingShortage {
         let live = u128::from(self.texture_live)
             + u128::from(self.mesh_live)
             + self.mesh_created_before_observation;
-        let local = if self.budget.needs_local_fallback() {
-            live.saturating_sub(u128::from(self.fallback_local))
-        } else {
+        BackingShortage {
+            local: if self.budget.needs_local_fallback() {
+                live.saturating_sub(u128::from(self.fallback_local))
+            } else {
+                self.native_deficit
+                    .local
+                    .saturating_sub(self.released_textures())
+            },
+            shared: self.fallback_unified.map_or_else(
+                || {
+                    self.native_deficit
+                        .shared
+                        .saturating_sub(self.released_textures())
+                },
+                |limit| (live + u128::from(retained_host)).saturating_sub(u128::from(limit)),
+            ),
+        }
+    }
+
+    fn released_textures(&self) -> u128 {
+        self.texture_released - self.texture_release_at_sample
+    }
+
+    fn texture_reclaim(&self, shortage: BackingShortage, projected_mesh: u64) -> u128 {
+        let projected_mesh = if self.budget.needs_local_fallback() {
             0
+        } else {
+            u128::from(projected_mesh)
         };
-        let unified = self.fallback_unified.map_or(0, |limit| {
-            (live + u128::from(retained_host)).saturating_sub(u128::from(limit))
-        });
-        let observed = self
-            .native_deficit
-            .saturating_sub(self.texture_released - self.texture_release_at_sample);
-        local
-            .max(unified)
-            .max(observed)
+        shortage
+            .local
+            .saturating_sub(projected_mesh)
+            .max(shortage.shared)
             .saturating_sub(u128::from(self.texture_retiring))
     }
 
     /// Returns the additional texture bytes to reclaim, or None when freeing
     /// every direct texture still could not satisfy the pending coverage.
-    fn coverage_shortage(&self, growth: u64, host: u64, released: u128) -> Option<u128> {
+    fn coverage_shortage(
+        &self,
+        growth: u64,
+        host: u64,
+        released: u128,
+        projected_mesh: u64,
+    ) -> Option<u128> {
+        let shortage = self.texture_reclaim(
+            self.projected_shortage(growth, host, released),
+            projected_mesh,
+        );
+        (shortage <= u128::from(self.texture_live - self.texture_retiring)).then_some(shortage)
+    }
+
+    fn projected_shortage(&self, growth: u64, host: u64, released: u128) -> BackingShortage {
         if growth == 0 {
-            return Some(0);
+            return BackingShortage::default();
         }
         let uncredited = self.uncredited_host(host, released);
         if growth <= self.free(host, uncredited, false) {
-            return Some(0);
+            return BackingShortage::default();
         }
         let growth = u128::from(growth);
         let native = self.budget.available_growth(uncredited, false);
         let overage = self.budget.overage(uncredited, false);
-        let missing = |free: Option<u64>, deficit| {
-            free.map_or(0, |free| {
-                growth
-                    .saturating_add(deficit)
-                    .saturating_sub(u128::from(free))
-            })
+        let missing = |free: u64, deficit| {
+            growth
+                .saturating_add(deficit)
+                .saturating_sub(u128::from(free))
+                .saturating_sub(self.released_textures())
         };
-        let native_shortage = missing(native.local, overage.local)
-            .max(missing(native.unified, overage.unified))
-            .saturating_sub(self.texture_released - self.texture_release_at_sample);
 
         // The explicit fallback sees released bytes directly. A submitted
         // resize copy also has a known future release.
         let fallback_demand = growth + self.accounted() - u128::from(self.mesh_copying);
-        let fallback_local = if native.local.is_none() {
-            fallback_demand.saturating_sub(u128::from(self.fallback_local))
-        } else {
-            0
-        };
-        let fallback_shared = self.fallback_unified.map_or(0, |cap| {
-            (fallback_demand + u128::from(host)).saturating_sub(u128::from(cap))
-        });
-        let shortage = native_shortage
-            .max(fallback_local)
-            .max(fallback_shared)
-            .saturating_sub(u128::from(self.texture_retiring));
-        (shortage <= u128::from(self.texture_live - self.texture_retiring)).then_some(shortage)
+        BackingShortage {
+            local: native.local.map_or_else(
+                || fallback_demand.saturating_sub(u128::from(self.fallback_local)),
+                |free| missing(free, overage.local),
+            ),
+            shared: native.unified.map_or_else(
+                || {
+                    self.fallback_unified.map_or(0, |cap| {
+                        (fallback_demand + u128::from(host)).saturating_sub(u128::from(cap))
+                    })
+                },
+                |free| missing(free, overage.unified),
+            ),
+        }
     }
 
     fn reserve(
@@ -395,16 +433,21 @@ impl Pool {
             .as_mut()
             .expect("physical budget enabled");
         if backing.budget.apply_sample(ticket, limits) {
+            if backing.applied_sample != Some(ticket) {
+                backing.applied_sample = Some(ticket);
+                backing.projected_mesh_reclaim = 0;
+                backing.texture_release_at_sample = backing.texture_released;
+            }
             backing.host_credit = host_credit;
             backing.host_release_at_sample = released;
-            backing.texture_release_at_sample = backing.texture_released;
             backing.fallback_unified = fallback_unified;
-            backing.native_deficit = [limits.local, limits.unified]
-                .into_iter()
-                .flatten()
-                .map(|limit| limit.target.min(limit.hard).min(0).unsigned_abs())
-                .max()
-                .unwrap_or_default();
+            let deficit = |limit: super::physical::Headroom| {
+                limit.target.min(limit.hard).min(0).unsigned_abs()
+            };
+            backing.native_deficit = BackingShortage {
+                local: limits.local.map_or(0, deficit),
+                shared: limits.unified.map_or(0, deficit),
+            };
             state.physical_unified.store(
                 limits.unified.is_some() || fallback_unified.is_some(),
                 Relaxed,
@@ -748,6 +791,7 @@ impl Account {
                         growth.saturating_add(prior),
                         host,
                         observation.host_committed_released,
+                        0,
                     )
                     .is_some()
             })
@@ -901,6 +945,62 @@ impl Account {
         self.pressure_for(self.pool.coverage_claim(&coverage), &coverage)
     }
 
+    /// Native local deficit that one optional mesh allocation could relieve.
+    pub(crate) fn native_mesh_reclaim_pressure(&self) -> u64 {
+        let observation = self.pool.0.observations.lock().unwrap();
+        self.native_mesh_reclaim_pressure_locked(&observation)
+    }
+
+    /// Set aside one expected local relief for victim selection this epoch.
+    /// The renderer still needs to retire its allocation, and only a native
+    /// observation can reopen the physical admission budget.
+    pub(crate) fn try_project_mesh_reclaim(&self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let mut observation = self.pool.0.observations.lock().unwrap();
+        let relief = bytes.min(self.native_mesh_reclaim_pressure_locked(&observation));
+        if relief == 0 {
+            return false;
+        }
+        observation
+            .backing
+            .as_mut()
+            .expect("native local budget")
+            .projected_mesh_reclaim = relief;
+        true
+    }
+
+    fn native_mesh_reclaim_pressure_locked(&self, observation: &Observations) -> u64 {
+        let Some(backing) = &observation.backing else {
+            return 0;
+        };
+        if !matches!(self.consumer, Consumer::Mesh)
+            || backing.budget.needs_local_fallback()
+            || backing.projected_mesh_reclaim != 0
+        {
+            return 0;
+        }
+        let state = &self.pool.0;
+        let prior = texture_coverage_claim(self.pool.coverage_claim(observation));
+        let host = state.host_reserved.load(Relaxed).saturating_add(prior.host);
+        let pending = prior
+            .physical
+            .saturating_add(observation.mesh_coverage_growth());
+        let projected =
+            backing.projected_shortage(pending, host, observation.host_committed_released);
+        let remaining = backing
+            .native_deficit
+            .local
+            .saturating_sub(backing.released_textures())
+            .max(projected.local)
+            .saturating_sub(
+                u128::from(backing.texture_retiring)
+                    + u128::from(state.replacement_source.load(Relaxed)),
+            );
+        u64::try_from(remaining).unwrap_or(u64::MAX)
+    }
+
     fn pressure_for(
         &self,
         claim: Option<(usize, CoverageNeed)>,
@@ -925,19 +1025,23 @@ impl Account {
             });
         let backing = if matches!(self.consumer, Consumer::Texture) {
             observation.backing.as_ref().map_or(0, |backing| {
-                let prior = claim
-                    .filter(|&(owner, _)| owner == Consumer::Texture as usize)
-                    .map_or_else(CoverageNeed::default, |(_, need)| need);
+                let prior = texture_coverage_claim(claim);
                 let host = state.host_reserved.load(Relaxed).saturating_add(prior.host);
                 let released = observation.host_committed_released;
                 let pending = prior
                     .physical
                     .saturating_add(observation.mesh_coverage_growth());
+                let expected_mesh = backing.projected_mesh_reclaim;
                 let projected = backing
-                    .coverage_shortage(pending, host, released)
-                    .or_else(|| backing.coverage_shortage(prior.physical, host, released));
+                    .coverage_shortage(pending, host, released, expected_mesh)
+                    .or_else(|| {
+                        backing.coverage_shortage(prior.physical, host, released, expected_mesh)
+                    });
                 backing
-                    .shortage(state.live_host_retained())
+                    .texture_reclaim(
+                        backing.stable_shortage(state.live_host_retained()),
+                        expected_mesh,
+                    )
                     .max(projected.unwrap_or_default())
                     .saturating_sub(u128::from(state.replacement_source.load(Relaxed)))
             })
@@ -1130,6 +1234,12 @@ impl Account {
             },
         })
     }
+}
+
+fn texture_coverage_claim(claim: Option<(usize, CoverageNeed)>) -> CoverageNeed {
+    claim
+        .filter(|&(owner, _)| owner == Consumer::Texture as usize)
+        .map_or_else(CoverageNeed::default, |(_, need)| need)
 }
 
 impl Lease {
@@ -1888,5 +1998,77 @@ mod tests {
         assert!(pool.reserve_mesh_growth(16, true).is_none());
         physical_sample(&pool, Some(16), None);
         assert!(pool.reserve_mesh_growth(16, true).is_some());
+    }
+
+    #[test]
+    fn mesh_projection_limits_victim_selection_until_a_new_native_observation() {
+        use super::super::physical::Headroom;
+
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        pool.observe_mesh_backing(60, 0, 60);
+        let texture = pool.account(Consumer::Texture);
+        let mesh = pool.account(Consumer::Mesh);
+        let _optional = resident_texture(&texture, 40);
+        let (ticket, basis) = pool.start_physical_sample();
+        let mut limits = NativeLimits {
+            local: Some(Headroom { target: 0, hard: 0 }),
+            unified: None,
+        };
+        pool.apply_physical_sample(ticket, limits, basis, None);
+        pool.set_mesh_coverage_growth(Some(16));
+        assert_eq!(mesh.native_mesh_reclaim_pressure(), 16);
+        assert!(mesh.try_project_mesh_reclaim(10));
+        assert_eq!(texture.pressure(), 6);
+        assert_eq!(mesh.native_mesh_reclaim_pressure(), 0);
+        assert!(!mesh.try_project_mesh_reclaim(6));
+
+        pool.observe_mesh_backing(50, 0, 60);
+        assert!(pool.reserve_mesh_growth(1, true).is_none());
+        limits.local.as_mut().unwrap().hard = 1;
+        pool.apply_physical_sample(ticket, limits, basis, None);
+        assert_eq!(texture.pressure(), 6);
+        assert_eq!(mesh.native_mesh_reclaim_pressure(), 0);
+        physical_sample(&pool, Some(0), None);
+        assert_eq!(texture.pressure(), 16);
+        assert_eq!(mesh.native_mesh_reclaim_pressure(), 16);
+        assert!(pool.reserve_mesh_growth(1, true).is_none());
+    }
+
+    #[test]
+    fn mesh_projection_neither_offsets_host_pressure_nor_runs_without_native_local_data() {
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        let texture = pool.account(Consumer::Texture);
+        let mesh = pool.account(Consumer::Mesh);
+        let _optional = resident_texture(&texture, 40);
+
+        physical_sample(&pool, None, Some(-20));
+        assert_eq!(texture.pressure(), 20);
+        assert_eq!(mesh.native_mesh_reclaim_pressure(), 0);
+        assert!(!mesh.try_project_mesh_reclaim(20));
+        physical_sample(&pool, Some(-12), Some(-20));
+        assert_eq!(mesh.native_mesh_reclaim_pressure(), 12);
+        assert!(mesh.try_project_mesh_reclaim(20));
+        assert_eq!(texture.pressure(), 20);
+        assert!(!mesh.try_project_mesh_reclaim(1));
+    }
+
+    #[test]
+    fn mesh_reclaim_yields_to_scheduled_texture_retirement() {
+        let pool = Pool::new(1_000);
+        pool.enable_physical(100, 200);
+        let texture = pool.account(Consumer::Texture);
+        let mesh = pool.account(Consumer::Mesh);
+        let mut optional = resident_texture(&texture, 20);
+        physical_sample(&pool, Some(-4), None);
+        pool.set_mesh_coverage_growth(Some(16));
+        assert_eq!(mesh.native_mesh_reclaim_pressure(), 20);
+        optional.retire();
+        assert_eq!(mesh.native_mesh_reclaim_pressure(), 0);
+        assert!(!mesh.try_project_mesh_reclaim(4));
+        drop(optional);
+        assert_eq!(mesh.native_mesh_reclaim_pressure(), 0);
+        assert!(pool.reserve_mesh_growth(1, true).is_none());
     }
 }
