@@ -13,6 +13,7 @@ pub struct ShadowDrawGeometry<'a> {
     pub(super) vertex: MeshBufferSlice<'a>,
     pub(super) index: Option<MeshBufferSlice<'a>>,
     pub(super) paired: Option<paired_cards::CardDraw<'a>>,
+    pub(super) compact: Option<compact_shadow::CompactDraw<'a>>,
 }
 
 pub(crate) struct PreparedShadowGeometry<'a> {
@@ -33,6 +34,11 @@ impl<'a> ShadowDrawGeometry<'a> {
         instances: Range<u32>,
         bind: impl FnOnce(&mut TrackedRenderPass<'a>),
     ) -> bool {
+        if let Some(compact) = &self.compact {
+            bind(pass);
+            compact.draw(pass, instances);
+            return true;
+        }
         let (offset, vertices) = static_instances::local_vertex_stream(
             self.vertex.range.clone(),
             self.mesh.layout.0.layout().array_stride,
@@ -83,10 +89,14 @@ impl<'a> ShadowDrawGeometry<'a> {
             vertex,
             index,
             paired: None,
+            compact: None,
         })
     }
 
     pub(crate) fn prepared_indexed(&self) -> Option<PreparedShadowGeometry<'_>> {
+        if self.compact.is_some() {
+            return None;
+        }
         let (index_buffer, index_format, indices, paired_pipeline) =
             if let Some(cards) = &self.paired {
                 let (buffer, range, pipeline) = cards.indexed();
@@ -129,7 +139,7 @@ impl<'a> ShadowDrawGeometry<'a> {
     pub(crate) fn stock_indexed(
         &self,
     ) -> Option<(&RenderMesh, &MeshBufferSlice<'a>, &MeshBufferSlice<'a>)> {
-        if self.paired.is_some() {
+        if self.paired.is_some() || self.compact.is_some() {
             return None;
         }
         Some((self.mesh, &self.vertex, self.index.as_ref()?))

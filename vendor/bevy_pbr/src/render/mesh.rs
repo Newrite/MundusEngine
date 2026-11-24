@@ -1,6 +1,11 @@
 mod static_instances;
 mod shadow_lods;
 mod paired_cards;
+mod compact_shadow;
+pub use compact_shadow::{
+    CompactShadowCertificate, CompactShadowGeometry, CompactShadowKey, CompactShadowLayout,
+    CompactShadowStats,
+};
 mod masked_shadow;
 mod planar_lods;
 mod stock_planar_lods;
@@ -272,6 +277,7 @@ impl Plugin for MeshRenderPlugin {
                         no_gpu_preprocessing::clear_batched_cpu_instance_buffers::<MeshPipeline>
                             .in_set(RenderSystems::Cleanup)
                             .after(RenderSystems::Render),
+                        compact_shadow::cleanup.in_set(RenderSystems::Cleanup),
                         prepare_morph_descriptors.in_set(RenderSystems::PrepareMeshes),
                     ),
                 );
@@ -4901,15 +4907,16 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
         Option<SRes<PairedShadowCards>>,
         SRes<bevy_render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>>,
         Option<SRes<crate::ForestShadowPacket>>,
+        Option<SRes<CompactShadowGeometry>>,
     );
-    type ViewQuery = (Entity, Has<PreprocessBindGroups>);
+    type ViewQuery = (Entity, Has<PreprocessBindGroups>, Has<NoIndirectDrawing>);
     type ItemQuery = ();
 
     fn render<'w>(
         item: &Shadow,
-        (view, preprocess): ROQueryItem<Self::ViewQuery>,
+        (view, preprocess, direct): ROQueryItem<Self::ViewQuery>,
         _: Option<()>,
-        (params, lods, materials, cards, prepared, packet): SystemParamItem<'w, '_, Self::Param>,
+        (params, lods, materials, cards, prepared, packet, compact): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         if let Some(packet) = packet
@@ -4917,26 +4924,38 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
         {
             return RenderCommandResult::Success;
         }
+        let compact = compact
+            .filter(|_| direct && matches!(item.extra_index(),
+                PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_)))
+            .map(|owner| owner.into_inner());
         DrawMesh::render_geometry(
             item,
             None,
             preprocess,
-            false,
+            compact.is_some(),
             params,
             pass,
-            |source, _, meshes, allocator, pipelines| {
-                Self::geometry_override(
-                    item,
-                    view,
-                    source,
-                    lods.as_deref(),
-                    cards.map(|cards| cards.into_inner()),
-                    &materials,
-                    &prepared,
-                    meshes,
-                    allocator,
-                    pipelines,
-                )
+            |source, static_group, meshes, allocator, pipelines| {
+                let alternate = if static_group {
+                    Self::geometry_override(
+                        item, view, source, lods.as_deref(), cards.map(|cards| cards.into_inner()),
+                        &materials, &prepared, meshes, allocator, pipelines,
+                    )
+                } else {
+                    None
+                };
+                let Some(compact) = compact else { return alternate; };
+                if item.bin_key.asset_id != source.untyped()
+                    || alternate.as_ref().is_some_and(|geometry| geometry.paired.is_some())
+                {
+                    return alternate;
+                }
+                let mut geometry = alternate
+                    .or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
+                geometry.compact = compact.select(
+                    view, geometry.id, geometry.mesh, item, &materials, &prepared, pipelines,
+                );
+                Some(geometry)
             },
             |_, _, _| {},
         )
@@ -5190,6 +5209,10 @@ impl DrawMesh {
         }
         if static_instances.is_range(item.main_entity()) {
             return RenderCommandResult::Skip;
+        }
+        if let Some(compact) = &geometry.compact {
+            compact.draw(pass, item.batch_range().clone());
+            return RenderCommandResult::Success;
         }
         let vertex_buffer_slice = geometry.vertex;
         let (vertex_offset, vertices) = if static_range.is_some() {
