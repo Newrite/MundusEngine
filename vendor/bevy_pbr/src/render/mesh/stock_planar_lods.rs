@@ -16,6 +16,10 @@ use bevy_render::{
 
 type Levels = (usize, usize);
 
+/// Current standard-planar bindings are ready for direct color witnesses.
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PrepareStockPlanarLods;
+
 /// Use authored geometry in the ordinary linked planar passes. Optional
 /// receipts count actual recorded static indexed commands.
 pub fn install_stock_planar_lods(app: &mut App, apply: bool, receipts: bool) {
@@ -33,6 +37,7 @@ pub fn install_stock_planar_lods(app: &mut App, apply: bool, receipts: bool) {
                 .after(PrepareStaticMeshInstances)
                 .after(prepare_material_bind_groups)
                 .after(crate::opaque_snapshot::prepare_planar)
+                .in_set(PrepareStockPlanarLods)
                 .in_set(RenderSystems::PrepareBindGroups),
         );
     if receipts {

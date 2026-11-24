@@ -6,7 +6,9 @@ mod planar_lods;
 mod stock_planar_lods;
 pub use planar_lods::PlanarMeshLods;
 pub use planar_lods::{MainViewMeshLod, MainViewMeshLodCamera, install_main_view_mesh_lods};
-pub use stock_planar_lods::{StockPlanarLods, install_stock_planar_lods};
+pub use stock_planar_lods::{
+    PrepareStockPlanarLods, StockPlanarLods, install_stock_planar_lods,
+};
 pub use masked_shadow::PreparedMaskedShadowDraw;
 pub(crate) use masked_shadow::supported_raster as supported_shadow_raster;
 pub use paired_cards::{PairedShadowCards, PairedShadowView};
@@ -4996,14 +4998,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
             params,
             pass,
             |source, meshes, allocator, _| {
-                if let Some(lod) = main_choice.filter(|lod| lod.0.source == source) {
-                    return lod
-                        .0
-                        .compatible_target(meshes, allocator)
-                        .map(|(geometry, _)| geometry);
-                }
-                let choice = choice.filter(|choice| choice.source == source)?;
-                ShadowDrawGeometry::get(choice.target, meshes, allocator)
+                Self::color_geometry_override(source, main_choice, choice, meshes, allocator)
             },
             |mesh, count, instances| {
                 if let Some(phase) = phase {
@@ -5015,6 +5010,23 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
 }
 
 impl DrawMesh {
+    fn color_geometry_override<'w>(
+        source: AssetId<Mesh>,
+        main: Option<&MainViewMeshLod>,
+        planar: Option<&stock_planar_lods::Selection>,
+        meshes: &'w RenderAssets<RenderMesh>,
+        allocator: &'w MeshAllocator,
+    ) -> Option<ShadowDrawGeometry<'w>> {
+        if let Some(main) = main.filter(|main| main.0.source == source) {
+            return main
+                .0
+                .compatible_target(meshes, allocator)
+                .map(|(geometry, _)| geometry);
+        }
+        let planar = planar.filter(|planar| planar.source == source)?;
+        ShadowDrawGeometry::get(planar.target, meshes, allocator)
+    }
+
     #[inline]
     fn render_geometry<'w, P: PhaseItem>(
         item: &P,

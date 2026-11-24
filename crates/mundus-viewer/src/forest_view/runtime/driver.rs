@@ -23,10 +23,11 @@ use bevy::{
     ecs::system::SystemParam,
     pbr::{
         PlanarBinding, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
-        PrepareStaticMeshInstances, RequestStaticMeshPrimary, StaticMeshCutScope,
-        StaticMeshInstanceBuffers, StaticMeshPacketPhases, StaticMeshPrimaryCut,
-        StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
-        StaticMeshRangeFrontier, StaticMeshSourceRecipes, StaticMeshSubmittedCover,
+        PrepareStaticMeshInstances, PrepareStockPlanarLods, RequestStaticMeshPrimary,
+        StaticMeshCutScope, StaticMeshInstanceBuffers, StaticMeshPacketPhases,
+        StaticMeshPrimaryCut, StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
+        StaticMeshPrimarySteady, StaticMeshRangeFrontier, StaticMeshSourceRecipes,
+        StaticMeshSubmittedCover,
     },
     prelude::*,
     render::{
@@ -144,6 +145,7 @@ struct CameraView<'w> {
     frustum: Frustum,
     raster: Option<grazing::CameraStamp>,
     stationary: bool,
+    stock_floor_required: bool,
     cut: Option<Mut<'w, StaticMeshPrimaryCut>>,
     selections: Option<Mut<'w, CpuVisibilityScopes>>,
 }
@@ -239,7 +241,9 @@ pub(super) fn install(app: &mut App, trace: bool) {
             (
                 (
                     probe_models,
-                    publish.after(bevy::pbr::deferred::prepare_deferred_lighting_pipelines),
+                    publish
+                        .after(bevy::pbr::deferred::prepare_deferred_lighting_pipelines)
+                        .after(PrepareStockPlanarLods),
                     prepare_previews,
                 )
                     .chain()
@@ -289,6 +293,7 @@ fn update(
                     frustum: *frustum,
                     raster: grazing::CameraStamp::current(view, pose.to_matrix()),
                     stationary: false,
+                    stock_floor_required: false,
                     cut,
                     selections,
                 })
@@ -303,14 +308,13 @@ fn update(
         optics: Some(view.optics),
         position: view.position,
         frustum: view.frustum,
-        raster: view.raster.filter(|_| {
-            exterior
-                .as_ref()
-                .and_then(|exterior| exterior.water)
-                .and_then(|water| water.planar_mesh_lods)
-                .is_none_or(|policy| !policy.enabled)
-        }),
+        raster: view.raster,
         stationary: false,
+        stock_floor_required: exterior
+            .as_ref()
+            .and_then(|exterior| exterior.water)
+            .and_then(|water| water.planar_mesh_lods)
+            .is_some_and(|policy| policy.enabled),
         cut: view.cut,
         selections: view.selections,
     });
@@ -857,7 +861,11 @@ fn install_one(
             let Some(raster) = view.raster.filter(|_| view.stationary) else {
                 continue;
             };
-            Some(grazing::Proof::new(raster, view.frustum))
+            Some(grazing::Proof::new(
+                raster,
+                view.frustum,
+                view.stock_floor_required,
+            ))
         } else {
             None
         };
@@ -1377,14 +1385,16 @@ fn publish(
                             epoch,
                         );
                     }
-                    if let Some(support) = grazing.motion_support(frame.authored_stock_revision)
-                        && !steady.using_stock_motion_support(eye, packet, frontier, &support)
-                    {
-                        if epoch.is_none() {
-                            grazing.invalidate_motion();
+                    if let Some(support) = grazing.motion_support(frame.authored_stock_revision) {
+                        if !steady.using_stock_motion_support(eye, packet, frontier, &support) {
+                            if epoch.is_none() {
+                                grazing.invalidate_motion();
+                            }
+                            // Wait for the early guard to see the same proof.
+                            continue;
                         }
-                        // Wait for the renderer's main-world guard to see the
-                        // exact same support before publishing an offer.
+                    } else if !grazing.allow_stationary_without_floor() {
+                        attachment.report_stock_gate(StockGate::GrazingStockRejected);
                         continue;
                     }
                 }

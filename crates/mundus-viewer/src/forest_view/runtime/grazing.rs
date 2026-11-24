@@ -53,6 +53,7 @@ impl CameraStamp {
 
 pub(super) struct Proof {
     pub(super) view: CameraStamp,
+    stock_floor_required: bool,
     frustum: Frustum,
     probe: Mutex<Probe>,
     motion: Mutex<Motion>,
@@ -94,9 +95,10 @@ pub(super) enum Decision {
 }
 
 impl Proof {
-    pub(super) fn new(view: CameraStamp, frustum: Frustum) -> Self {
+    pub(super) fn new(view: CameraStamp, frustum: Frustum, stock_floor_required: bool) -> Self {
         Self {
             view,
+            stock_floor_required,
             frustum,
             probe: Mutex::default(),
             motion: Mutex::default(),
@@ -159,6 +161,18 @@ impl Proof {
             Probe::Observed { stock, .. } => Some(stock),
             _ => None,
         }
+    }
+
+    pub(super) fn allow_stationary_without_floor(&self) -> bool {
+        if !self.stock_floor_required {
+            return true;
+        }
+        // Hidden reflected nominations can choose a cheaper ordinary variant
+        // even at the same authored pose.
+        if let Ok(mut probe) = self.probe.lock() {
+            *probe = Probe::Rejected;
+        }
+        false
     }
 
     pub(super) fn rejected(&self) -> bool {
@@ -295,6 +309,10 @@ mod tests {
     use super::*;
 
     fn proof() -> Proof {
+        proof_with_floor(false)
+    }
+
+    fn proof_with_floor(stock_floor_required: bool) -> Proof {
         Proof::new(
             CameraStamp {
                 world: Mat4::IDENTITY,
@@ -302,6 +320,7 @@ mod tests {
                 viewport: UVec4::ONE,
             },
             Frustum::default(),
+            stock_floor_required,
         )
     }
 
@@ -355,6 +374,21 @@ mod tests {
             Decision::KeepStock
         ));
         assert!(gate.rejected());
+    }
+
+    #[test]
+    fn mirror_with_asset_lods_needs_the_floor_even_at_the_measured_pose() {
+        let gate = proof_with_floor(true);
+        let expected = stock();
+        assert!(matches!(
+            gate.check(4, expected, proxy()),
+            Decision::NeedStock
+        ));
+        gate.observe(4, Some(expected));
+        assert!(matches!(gate.check(5, expected, proxy()), Decision::Admit));
+        assert!(!gate.allow_stationary_without_floor());
+        assert!(gate.rejected());
+        assert!(proof().allow_stationary_without_floor());
     }
 
     #[test]
