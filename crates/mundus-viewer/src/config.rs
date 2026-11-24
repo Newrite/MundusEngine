@@ -534,11 +534,13 @@ pub struct StaticShadowLod {
     #[serde(default)]
     pub mesh_ids: Vec<String>,
     pub max_error_texels: f32,
-    /// Choose from current authored tiers using this shadow view's light-space texel and sun elevation.
+    /// Prepare separate ready maps for main and reflected directional cascades.
     #[serde(default)]
     pub independent_resident_lods: bool,
     /// Optional approximate 128/256 opaque forest packet in the primary C3 pass.
     pub forest_shadow_packet: Option<ForestShadowPacketPolicy>,
+    /// Optional finer opaque groups for a strictly interior main C3 receiver interval.
+    pub(crate) near_receiver_refinement: Option<NearReceiverShadowRefinement>,
     /// Select the primary C3 mesh candidates before view preparation and shadow queueing.
     #[serde(default)]
     pub primary_c3_lod_before_queue: bool,
@@ -568,6 +570,14 @@ pub struct StaticShadowLod {
     pub cooked_c2_restore: Option<CookedShadowC2Restore>,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NearReceiverShadowRefinement {
+    pub receiver_depth_m: [f32; 2],
+    pub max_groups: std::num::NonZeroU32,
+    pub max_added_index_references: std::num::NonZeroU64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MainForestDistanceLod {
@@ -591,6 +601,17 @@ pub struct ForestShadowPacketPolicy {
 }
 
 impl StaticShadowLod {
+    pub(crate) fn ordinary_receiver_refinement(&self) -> Option<NearReceiverShadowRefinement> {
+        self.near_receiver_refinement.filter(|_| {
+            self.independent_resident_lods
+                && self.cooked_upload.is_none()
+                && self.cooked_restore.is_none()
+                && self.cooked_c2_restore.is_none()
+                && self.selected_opaque_c3.is_none()
+                && !self.has_paired_mask()
+        })
+    }
+
     pub fn restore_upload(&self) -> Option<CookedShadowUpload> {
         let mut full = self.cooked_upload?;
         if let Some(selected) = &self.selected_opaque_c3 {
@@ -1322,6 +1343,12 @@ impl Overrides {
                 return Err(
                     "static_shadow_lod.max_error_texels must be finite and positive".into(),
                 );
+            }
+            if lod.near_receiver_refinement.is_some_and(|policy| {
+                let [near, far] = policy.receiver_depth_m;
+                !near.is_finite() || !far.is_finite() || near < 0. || far <= near
+            }) {
+                return Err("static_shadow_lod.near_receiver_refinement needs a finite increasing receiver_depth_m".into());
             }
             let mut ids = std::collections::HashSet::new();
             if lod.category.is_some() != lod.mesh_ids.is_empty()

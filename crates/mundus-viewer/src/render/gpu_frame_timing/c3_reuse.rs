@@ -48,6 +48,7 @@ struct Geometry {
     corners: [Vec3; 8],
     stock: Mat4,
     producer: Mat4,
+    stock_texel: f32,
     texel: f32,
     pixel_guard_m: f32,
     // Margins in NDC. The filter contributes only in XY.
@@ -99,6 +100,7 @@ impl Geometry {
             corners,
             stock,
             producer,
+            stock_texel,
             texel,
             pixel_guard_m,
             margin,
@@ -425,7 +427,15 @@ pub(crate) fn install_c3_receivers(app: &mut App, cull: bool) {
     render
         .init_resource::<Extracted>()
         .init_resource::<FootprintSample>()
-        .add_systems(ExtractSchedule, (extract, footprint::sample.after(extract)));
+        .add_systems(
+            ExtractSchedule,
+            (
+                extract,
+                footprint::sample
+                    .after(extract)
+                    .after(crate::render::shadow_lod::ExtractShadowCandidates),
+            ),
+        );
     if cull {
         footprint::install_culling(render);
     }

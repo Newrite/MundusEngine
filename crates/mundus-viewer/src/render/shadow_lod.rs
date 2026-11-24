@@ -1,5 +1,6 @@
 //! Optional rigid geometry selection for camera-owned far exterior sun cascades.
 pub(crate) mod depth_probe;
+pub(super) mod near_receiver;
 mod tile_arena;
 #[allow(dead_code, reason = "static receiver publication requires a certified overlay")]
 mod tile_atlas;
@@ -98,6 +99,9 @@ struct PairedBins {
 pub(super) struct PrepareShadowLods;
 
 #[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
+pub(super) struct ExtractShadowCandidates;
+
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
 struct SelectPrimaryShadowLod;
 
 fn configure_lod_schedule(render: &mut SubApp, before_queue: bool) {
@@ -122,7 +126,12 @@ fn configure_lod_schedule(render: &mut SubApp, before_queue: bool) {
     }
 }
 
-pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: bool) {
+pub(crate) fn install(
+    app: &mut App,
+    policy: StaticShadowLod,
+    terrain_omission: bool,
+    cull_receivers: bool,
+) {
     configure_lod_schedule(
         app.sub_app_mut(RenderApp),
         policy.primary_c3_lod_before_queue || policy.independent_resident_lods,
@@ -141,6 +150,16 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
         }
     }
     crate::geometry::shadow::install(app, &policy);
+    if let Some(refinement) = policy.ordinary_receiver_refinement().filter(|_| cull_receivers) {
+        app.sub_app_mut(RenderApp)
+            .insert_resource(near_receiver::NearReceiverRefinement::new(refinement))
+            .add_systems(
+                Render,
+                near_receiver::prepare
+                    .in_set(PrepareShadowLods)
+                    .after(SelectPrimaryShadowLod),
+            );
+    }
     if policy.independent_resident_lods {
         if policy.retain_ready_tiers && policy.prefetch_gpu_bytes > 0 {
             app.sub_app_mut(RenderApp)
@@ -192,7 +211,7 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
             paired_gpu_bytes: 0,
         })
         .init_resource::<StaticMeshShadowLods>()
-        .add_systems(ExtractSchedule, extract);
+        .add_systems(ExtractSchedule, extract.in_set(ExtractShadowCandidates));
 }
 
 fn retain_used(
@@ -221,6 +240,7 @@ fn extract(
     stream: Extract<Res<Stream>>,
     meshes: Extract<Res<MeshStream>>,
     capture: Extract<Option<Res<crate::spawn_capture::SpawnCapture>>>,
+    mut refinement: Option<ResMut<near_receiver::NearReceiverRefinement>>,
     mut candidates: ResMut<Candidates>,
 ) {
     let c = &mut *candidates;
@@ -244,9 +264,10 @@ fn extract(
     c.paired_certificates
         .extend(meshes.paired_index_certificates());
     c.paired_gpu_bytes = meshes.paired_gpu_bytes();
-    if c.policy.independent_resident_lods
+    if (c.policy.independent_resident_lods
         && c.policy.retain_ready_tiers
-        && c.policy.prefetch_gpu_bytes > 0
+        && c.policy.prefetch_gpu_bytes > 0)
+        || refinement.is_some()
     {
         c.room = c
             .camera_sun
@@ -256,6 +277,12 @@ fn extract(
         for (asset, id) in c.resident.iter_mut().zip(&c.policy.mesh_ids) {
             asset.slot = meshes.resident_shadow_levels(id, &mut asset.levels);
         }
+    }
+    if let Some(refinement) = &mut refinement {
+        refinement.ready_meshes.clear();
+        refinement.ready_meshes.extend(
+            c.resident.iter().flat_map(|asset| asset.levels.iter().map(|(_, mesh, _)| *mesh)),
+        );
     }
     if c.camera_sun.is_some() {
         c.paired_c2.extend(meshes.paired_c2_shadow_indices());

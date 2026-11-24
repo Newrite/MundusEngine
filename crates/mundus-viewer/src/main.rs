@@ -1080,7 +1080,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         output.is_some() || capture_spawn.is_some(),
     );
     if let Some(policy) = settings.static_shadow_lod {
-        render::shadow_lod::install(&mut app, policy, terrain_omission);
+        render::shadow_lod::install(&mut app, policy, terrain_omission, cull_receivers);
     }
     let restored_atlas = cooked_restore
         .map(|(config, upload, c2)| {
