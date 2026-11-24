@@ -1,6 +1,6 @@
 # Main C3 receiver refinement
 
-The broad directional maps use ready coarser substitutions for main and reflected cascades. The optional main C3 exception can restore detail on an individual opaque caster group whose world bounds can influence a narrow receiver interval. It uses the existing live receiver-culling traversal and qualifies the actual stock depth-only draw, mesh, material, and model rows for that view. The target must be a ready authored tier with a matching layout. A group outside the interval, a stale draw, or an unsuitable tier keeps the broad map.
+The broad directional maps use ready coarser substitutions for main and reflected cascades. The optional main C3 exception can restore detail on an individual opaque caster group whose world bounds can influence a narrow receiver interval. It uses the existing live receiver-culling traversal and qualifies the actual stock depth-only draw, mesh, material, and model rows for that view. The caster bounds must overlap the guarded receiver footprint in the light plane and reach its minimum biased reverse-Z depth. The target must be a ready authored tier with a matching layout. A group outside the interval, a stale draw, or an unsuitable tier keeps the broad map.
 
 Enable `exterior_shadows.c3_receiver_culling` and `static_shadow_lod.independent_resident_lods`, then add the optional record inside `static_shadow_lod`:
 

@@ -107,6 +107,29 @@ impl Slabs {
         Self { origin, planes }
     }
 
+    fn for_near_receivers(g: &Geometry) -> Option<Self> {
+        if g.stock.row(3) != Vec4::W {
+            return None;
+        }
+        let depth = g.stock.row(2).truncate().as_dvec3().try_normalize()?;
+        let mut footprint = Self::new(g);
+        // Stock C3 uses reverse Z. A box wholly below the receiver depth can
+        // never occlude this slice, even when it overlaps in the light plane.
+        let receiver_min = g
+            .corners
+            .iter()
+            .map(|corner| depth.dot(corner.as_dvec3() - footprint.origin))
+            .fold(f64::INFINITY, f64::min);
+        let bias =
+            f64::from(g.owner.normal_bias.abs()) * f64::from(g.texel) * std::f64::consts::SQRT_2
+                + f64::from(g.owner.depth_bias.abs())
+                + f64::from(g.pixel_guard_m);
+        footprint
+            .planes
+            .push((depth, receiver_min - bias, f64::INFINITY));
+        Some(footprint)
+    }
+
     pub(super) fn outside(&self, aabb: &Aabb) -> bool {
         let center = aabb.center.as_dvec3();
         let half = aabb.half_extents.as_dvec3();
@@ -223,6 +246,7 @@ pub(super) fn sample(
             let mut narrow = g.clone();
             narrow.corners =
                 interior_corners(g.corners, g.owner.split, refinement.policy.receiver_depth_m)?;
+            let footprint = Slabs::for_near_receivers(&narrow)?;
             refinement.frame = frame.0;
             refinement.view = Some(id);
             refinement.clip = g.stock.to_cols_array().map(f32::to_bits);
@@ -230,7 +254,7 @@ pub(super) fn sample(
             refinement.bias = [g.owner.depth_bias.to_bits(), g.owner.normal_bias.to_bits()];
             refinement.texel = g.stock_texel;
             refinement.elevation = (g.owner.rotation * Vec3::Z).y.abs();
-            Some((refinement, Slabs::new(&narrow)))
+            Some((refinement, footprint))
         });
     for &entity in &groups.entities {
         if let Ok((aabb, transform, binding)) = rigid.get(entity)
@@ -419,15 +443,19 @@ mod tests {
         };
         let broad = Slabs::new(&geometry);
         geometry.corners = interior_corners(points, geometry.owner.split, [3., 5.]).unwrap();
-        let near = Slabs::new(&geometry);
-        let caster = |x| Aabb {
-            center: Vec3::new(x, 0., 500.).into(),
+        let near = Slabs::for_near_receivers(&geometry).unwrap();
+        let caster = |x, z| Aabb {
+            center: Vec3::new(x, 0., z).into(),
             half_extents: Vec3::splat(0.2).into(),
         };
-        assert!(!broad.outside(&caster(10.)));
-        assert!(near.outside(&caster(10.)));
-        assert!(!near.outside(&caster(2.)));
+        assert!(!broad.outside(&caster(10., 500.)));
+        assert!(near.outside(&caster(10., 500.)));
+        assert!(!near.outside(&caster(2., 500.)));
+        assert!(near.outside(&caster(2., -50.)));
+        assert!(!near.outside(&caster(2., -5.2)));
+        assert!(!broad.outside(&caster(2., -50.)));
     }
+
     #[test]
     fn returning_caster_and_disabled_filter_reenter_the_existing_phase() {
         use bevy::render::view::RenderVisibleEntitiesClass;
