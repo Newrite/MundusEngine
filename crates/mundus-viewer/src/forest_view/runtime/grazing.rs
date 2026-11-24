@@ -76,12 +76,8 @@ enum Probe {
 
 #[derive(Default)]
 struct Motion {
-    sampled: Option<(
-        u32,
-        StaticMeshStockSupportEpoch,
-        Vec<StaticMeshStockWorkItem>,
-    )>,
-    attempted: Option<StaticMeshStockSupportEpoch>,
+    sampled: Option<(u32, MotionEpoch, Vec<StaticMeshStockWorkItem>)>,
+    attempted: Option<MotionEpoch>,
     support: Option<Arc<StaticMeshStockMotionSupport>>,
 }
 
