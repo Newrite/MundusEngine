@@ -627,11 +627,17 @@ impl MeshStream {
             if range.read_bound > self.budgets.read_bytes || !self.device_fits(tier) {
                 continue;
             }
-            if bytes <= room {
-                if self.start(tier, level, Owner::Shadow, range) {
-                    return;
-                }
+            if let Some(account) = &self.memory
+                && self
+                    .staging_cost(tier, &range, self.shadow.certifies_pair(tier))
+                    .and_then(|cost| cost.host_peak_bytes())
+                    .is_none_or(|peak| peak > account.host_headroom(bytes, false))
+            {
                 continue;
+            }
+            if bytes <= room {
+                self.start(tier, level, Owner::Shadow, range);
+                return;
             }
             if self.shadow.retain_ready
                 && bytes - room <= *idle_bytes.get_or_insert_with(|| self.idle_shadow_bytes())
