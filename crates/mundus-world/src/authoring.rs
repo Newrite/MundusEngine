@@ -329,6 +329,26 @@ pub struct EditorPlacementSource {
     pub scene: ResourceFingerprint,
     pub revision: u64,
     pub moves: Vec<Placement>,
+    move_origins: BTreeMap<String, [i128; 2]>,
+}
+
+impl EditorPlacementSource {
+    /// Include both sides of each net pose override in the canonical page grid.
+    pub fn move_cells<'a>(
+        &'a self,
+        includes_base: impl Fn(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = [i128; 2]> + 'a {
+        self.moves
+            .iter()
+            .filter(move |row| includes_base(&row.base))
+            .filter_map(|row| {
+                Some([
+                    *self.move_origins.get(&row.id)?,
+                    crate::placement_pages::placement_cell(row),
+                ])
+            })
+            .flatten()
+    }
 }
 
 impl LoadedAuthoringScene {
@@ -545,6 +565,7 @@ impl WorldEditor {
             return Ok(None);
         };
         let mut moves = Vec::new();
+        let mut move_origins = BTreeMap::new();
         if let Some(journal) = self.journals.get(space) {
             if journal
                 .samples
@@ -571,6 +592,7 @@ impl WorldEditor {
                         invalid("editor HLOD pose journal differs from the resident scene")
                     })?;
                 moves.push(row.clone());
+                move_origins.insert(id.clone(), crate::placement_pages::pose_cell(pose.original));
             }
         }
         Ok(Some(EditorPlacementSource {
@@ -581,6 +603,7 @@ impl WorldEditor {
             },
             revision: self.scene_revision(space),
             moves,
+            move_origins,
         }))
     }
 

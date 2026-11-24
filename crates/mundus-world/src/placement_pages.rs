@@ -556,7 +556,11 @@ fn inside(outer: Bounds, inner: Bounds) -> bool {
 }
 
 pub(crate) fn placement_cell(placement: &Placement) -> [i128; 2] {
-    let [x, _, z] = placement.pose.translation;
+    pose_cell(placement.pose)
+}
+
+pub(crate) fn pose_cell(pose: crate::Pose) -> [i128; 2] {
+    let [x, _, z] = pose.translation;
     // Dividing by 256 leaves enough headroom even at either finite f32 extreme.
     [x, z].map(|position| (f64::from(position) / CELL_METERS).floor() as i128)
 }

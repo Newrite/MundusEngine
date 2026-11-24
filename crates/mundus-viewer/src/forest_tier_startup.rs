@@ -1,22 +1,19 @@
 //! Selected-room CPU preparation of authored forest tiers on the shared packet store.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
-use mundus_cook::hlod::forest_packets::{self, ForestPacketPolicy};
-use mundus_cook::hlod::forest_tiers::{ForestTierPolicy, ForestTierProgress, ForestTierWork};
+use mundus_cook::hlod::forest_packets::ForestPacketPolicy;
+use mundus_cook::hlod::forest_tiers::ForestTierPolicy;
 use mundus_vfs::{ResourceFingerprint, Vfs};
-use mundus_world::hlod::donors::DonorResolver;
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
-use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
 use mundus_world::hlod::selection::HlodDistanceBands;
-use mundus_world::hlod::service::HlodProductService;
 use mundus_world::hlod::{HlodNode, HlodRequest};
 use mundus_world::{PlacementPages, WorldError, WorldIndex};
 
@@ -25,6 +22,7 @@ use crate::forest_startup::ForestStartup;
 use crate::geometry::MeshStream;
 use crate::stream::{self, Stream};
 
+pub(crate) mod cook;
 mod requests;
 use requests::Requests;
 pub(crate) use requests::{
@@ -349,57 +347,16 @@ fn prepare_tiers(
     shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     current: impl Fn() -> bool,
 ) -> Result<Option<ReadyTiers>, WorldError> {
-    if !current() {
-        return Ok(None);
-    }
-    let (assets, world) = pages.source();
-    let resolver = DonorResolver::new(assets, world);
-    let source = NodePacketSource {
-        pages,
-        resolver: &resolver,
-        recipe: job.lower.node_packet_recipe(),
-    };
-    let Some(mut work) =
-        ForestTierWork::start(&job.policy, source, roots.iter().copied(), request)?
+    let Some(cook::Prepared { report, slabs }) = (cook::Window {
+        policy: &job.policy,
+        lower: &job.lower,
+        output: &job.output,
+        roots,
+    })
+    .reconcile(pages, request, shared, &current, &current)?
     else {
         return Ok(None);
     };
-    let Some(slabs) = open_slabs(
-        source,
-        &job.lower,
-        work.required_slabs(),
-        &job.output,
-        request,
-        shared,
-        &current,
-    )?
-    else {
-        return Ok(None);
-    };
-
-    let open = || {
-        HlodProductService::open_node_packets_if_current(
-            &job.output,
-            job.lower.target().clone(),
-            job.policy.publication_grant(job.lower.publication_grant()),
-            &current,
-        )
-    };
-    let store = open()?;
-    loop {
-        match work.advance(&store, &slabs.by_node, &current)? {
-            ForestTierProgress::More => {}
-            ForestTierProgress::Ready => break,
-            ForestTierProgress::Cancelled => return Ok(None),
-            ForestTierProgress::WaitingForSlab(node) => {
-                return Err(invalid(format!(
-                    "current canonical forest slab {node:?} is missing"
-                )));
-            }
-        }
-    }
-    drop(store);
-    let report = work.publish(open, &current, &current)?;
     let spatial = job
         .bands
         .map(|bands| ForestSpatialIndex::new(bands, report.request, &report.plans, &slabs.by_node))
@@ -422,92 +379,6 @@ fn prepare_tiers(
             .as_ref()
             .map_or(0, |stats| stats.entries.written_bytes),
     }))
-}
-
-struct Slabs {
-    by_node: BTreeMap<HlodNode, Arc<NodeTierSlab>>,
-    working_bytes: u64,
-    cold_count: usize,
-    shared_count: usize,
-    source_placement_bytes: u64,
-}
-
-fn open_slabs(
-    source: NodePacketSource<'_>,
-    lower: &ForestPacketPolicy,
-    nodes: &[HlodNode],
-    output: &Path,
-    request: HlodRequest,
-    shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
-    current: impl Fn() -> bool,
-) -> Result<Option<Slabs>, WorldError> {
-    let read = lower.node_packet_read_grant();
-    let open = || {
-        HlodProductService::open_node_packets_if_current(
-            output,
-            lower.target().clone(),
-            lower.publication_grant(),
-            &current,
-        )
-    };
-    let select = |_: &str| Some(source.recipe.donor.tier as usize);
-    let working_bytes = read
-        .working_bytes
-        .checked_mul(nodes.len() as u64)
-        .ok_or_else(|| invalid("forest slab working-set accounting overflow"))?;
-    let mut slabs = Slabs {
-        by_node: BTreeMap::new(),
-        working_bytes,
-        cold_count: 0,
-        shared_count: 0,
-        source_placement_bytes: 0,
-    };
-    let mut store = open()?;
-    for &node in nodes {
-        if !current() {
-            return Ok(None);
-        }
-        if let Some(shared) = shared.get(&node)
-            && store.retained_tier_slab_is_current(source, shared, request)?
-        {
-            slabs.by_node.insert(node, shared.clone());
-            slabs.shared_count += 1;
-            continue;
-        }
-        let slab = match store.reopen_tier_slab(source, node, request, read, select)? {
-            Some(slab) => slab,
-            None => {
-                // Each miss has the original source-byte/write grants of one
-                // reconcile window, even when the requested tier spans many cells.
-                drop(store);
-                let report = forest_packets::reconcile(
-                    source.pages,
-                    lower,
-                    &[node],
-                    output,
-                    request,
-                    &current,
-                    &current,
-                )?;
-                slabs.cold_count += report.nodes.len() - report.hits;
-                slabs.source_placement_bytes = slabs
-                    .source_placement_bytes
-                    .checked_add(report.placement_payload_bytes)
-                    .ok_or_else(|| invalid("forest source-read accounting overflow"))?;
-                if !current() {
-                    return Ok(None);
-                }
-                store = open()?;
-                store
-                    .reopen_tier_slab(source, node, request, read, select)?
-                    .ok_or_else(|| {
-                        invalid(format!("current canonical forest slab {node:?} is missing"))
-                    })?
-            }
-        };
-        slabs.by_node.insert(node, Arc::new(slab));
-    }
-    Ok(Some(slabs))
 }
 
 fn invalid(message: impl Into<String>) -> WorldError {

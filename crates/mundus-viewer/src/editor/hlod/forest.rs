@@ -1,7 +1,6 @@
 //! Forest products on the editor's verified placement owner.
 
-use std::cmp::Ordering as Order;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,21 +9,33 @@ use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use mundus_cook::hlod::EditorSourceGrant;
 use mundus_cook::hlod::forest_packets::{self, ForestPacketPolicy, ForestPacketReport};
-use mundus_world::PlacementPages;
-use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
+use mundus_cook::hlod::forest_tiers::{ForestTierPolicy, ForestTierReport};
+use mundus_world::hlod::{HlodNode, HlodRequest};
+use mundus_world::{EditorPlacementSource, PlacementPage, PlacementPageId, PlacementPages};
 
 use super::source::Verified;
+use crate::forest_tier_startup::cook::Window;
 
 #[derive(Clone)]
 struct Cut {
     pages: Arc<PlacementPages>,
     authority: [u8; 32],
+    footprint: Arc<BTreeSet<[i128; 2]>>,
 }
 
 struct Worker {
     request: HlodRequest,
     cut: Cut,
-    task: Task<Result<ForestPacketReport, String>>,
+    task: Task<Result<Publication, String>>,
+}
+
+enum Publication {
+    Lower(ForestPacketReport),
+    Upper {
+        root: HlodNode,
+        report: ForestTierReport,
+        placement_bytes: u64,
+    },
 }
 
 pub(super) struct Rebuild {
@@ -32,6 +43,9 @@ pub(super) struct Rebuild {
     output: PathBuf,
     last_cut: Option<Cut>,
     pending: BTreeSet<HlodNode>,
+    pending_upper: BTreeSet<HlodNode>,
+    #[cfg(test)]
+    upper_report: Option<ForestTierReport>,
     issued: bool,
     worker: Option<Worker>,
     report: Option<ForestPacketReport>,
@@ -45,6 +59,9 @@ impl Rebuild {
             output,
             last_cut: None,
             pending: BTreeSet::new(),
+            pending_upper: BTreeSet::new(),
+            #[cfg(test)]
+            upper_report: None,
             issued: false,
             worker: None,
             report: None,
@@ -63,21 +80,42 @@ impl Rebuild {
     pub(super) fn invalidate(&mut self) {
         self.issued = false;
         self.report.take();
+        #[cfg(test)]
+        self.upper_report.take();
         self.status = "Forest packets are awaiting the current placement source".into();
     }
 
-    pub(super) fn accept_source(&mut self, pages: Arc<PlacementPages>, authority: [u8; 32]) {
-        if let Some(previous) = &self.last_cut {
-            for cell in changed_cells(&previous.pages, &pages) {
-                if (self.has_forest_base(&previous.pages, cell)
-                    || self.has_forest_base(&pages, cell))
-                    && let Ok(parent) = HlodNode::new(HlodLevel::Cell256, cell)
-                {
-                    self.pending.insert(parent);
-                }
+    pub(super) fn diff_input(&self) -> DiffInput {
+        DiffInput {
+            previous: self.last_cut.clone(),
+            policy: self.policy.clone(),
+        }
+    }
+
+    pub(super) fn accept_source(
+        &mut self,
+        pages: Arc<PlacementPages>,
+        authority: [u8; 32],
+        changes: Changes,
+        proof: &Verified,
+    ) {
+        for [lower, _, upper] in changes.paths {
+            if proof.forest_tiers.is_some() {
+                self.pending_upper.insert(upper);
+            } else {
+                self.pending.insert(lower);
             }
         }
-        self.last_cut = Some(Cut { pages, authority });
+        self.last_cut = Some(Cut {
+            pages,
+            authority,
+            footprint: changes.footprint,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn published_upper(&self) -> Option<&ForestTierReport> {
+        self.upper_report.as_ref()
     }
 
     #[cfg(test)]
@@ -110,10 +148,7 @@ impl Rebuild {
                     return false;
                 }
                 match result {
-                    Ok(report) if report.request == worker.request => {
-                        self.accept_publication(report, worker.cut.authority);
-                    }
-                    Ok(_) => {}
+                    Ok(publication) => self.accept_window(publication, worker.cut.authority),
                     Err(error) => {
                         self.status = format!("Forest packet update unavailable: {error}");
                     }
@@ -139,14 +174,22 @@ impl Rebuild {
         sequence: Arc<AtomicU64>,
     ) {
         self.issued = true;
-        let parents: BTreeSet<_> = self
-            .policy
-            .startup_parents()
-            .iter()
-            .copied()
-            .chain(self.pending.iter().copied())
-            .collect();
-        if parents.is_empty() {
+        let upper = proof
+            .forest_tiers
+            .as_ref()
+            .zip(self.pending_upper.first().copied())
+            .map(|(policy, root)| (policy.clone(), root));
+        let parents: BTreeSet<_> = if upper.is_none() {
+            self.policy
+                .startup_parents()
+                .iter()
+                .copied()
+                .chain(self.pending.iter().copied())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        if parents.is_empty() && upper.is_none() {
             self.status = "No forest packets requested".into();
             return;
         }
@@ -154,23 +197,82 @@ impl Rebuild {
         let policy = self.policy.clone();
         let output = self.output.clone();
         let pages = cut.pages.clone();
-        self.status = "Preparing current forest packets".into();
+        self.status = if upper.is_some() {
+            "Preparing current forest tiers".into()
+        } else {
+            "Preparing current forest packets".into()
+        };
         self.worker = Some(Worker {
             request,
             cut,
             task: AsyncComputeTaskPool::get().spawn(async move {
-                forest_packets::reconcile(
-                    &pages,
-                    &policy,
-                    &parents,
-                    &output,
-                    request,
-                    || sequence.load(Ordering::Acquire) == request.sequence,
-                    || proof.current(),
-                )
-                .map_err(|error| error.to_string())
+                let current = || sequence.load(Ordering::Acquire) == request.sequence;
+                let verify = || proof.current();
+                if let Some((tiers, root)) = upper {
+                    (Window {
+                        policy: &tiers,
+                        lower: &policy,
+                        output: &output,
+                        roots: &[root],
+                    })
+                    .reconcile(&pages, request, &BTreeMap::new(), current, verify)
+                    .map_err(|error| error.to_string())?
+                    .map(|prepared| {
+                        let (report, placement_bytes) = prepared.into_report();
+                        Publication::Upper {
+                            root,
+                            report,
+                            placement_bytes,
+                        }
+                    })
+                    .ok_or_else(|| "current forest tier window is unavailable".into())
+                } else {
+                    forest_packets::reconcile(
+                        &pages, &policy, &parents, &output, request, current, verify,
+                    )
+                    .map(Publication::Lower)
+                    .map_err(|error| error.to_string())
+                }
             }),
         });
+    }
+
+    fn accept_window(&mut self, publication: Publication, authority: [u8; 32]) {
+        let (root, report, placement_bytes) = match publication {
+            Publication::Lower(report) => return self.accept_publication(report, authority),
+            Publication::Upper {
+                root,
+                report,
+                placement_bytes,
+            } => (root, report, placement_bytes),
+        };
+        self.pending_upper.remove(&root);
+        let dirty = report.plans.len() - report.warm;
+        let remaining = self.pending_upper.len();
+        self.status = if remaining == 0 {
+            format!(
+                "Forest tiers current ({dirty} built, {} warm in the last window)",
+                report.warm
+            )
+        } else {
+            format!("Updating forest tiers ({remaining} windows remaining)")
+        };
+        self.issued = remaining == 0;
+        info!(
+            space = %self.policy.target().space,
+            authority = %blake3::Hash::from_bytes(authority).to_hex(),
+            request = ?report.request,
+            ?root,
+            dirty_tiers = dirty,
+            warm_tiers = report.warm,
+            placement_bytes,
+            remaining,
+            "editor forest CPU tier window ready"
+        );
+        #[cfg(test)]
+        {
+            self.upper_report = Some(report);
+        }
     }
 
     fn accept_publication(&mut self, report: ForestPacketReport, authority: [u8; 32]) {
@@ -205,57 +307,88 @@ impl Rebuild {
         );
         self.report = Some(report);
     }
+}
 
-    fn has_forest_base(&self, pages: &PlacementPages, cell: [i128; 2]) -> bool {
-        let rows = pages.pages();
-        let first = rows.partition_point(|page| page.id.cell < cell);
-        rows[first..]
-            .iter()
-            .take_while(|page| page.id.cell == cell)
-            .any(|page| {
-                page.bases
+pub(super) struct DiffInput {
+    previous: Option<Cut>,
+    policy: Arc<ForestPacketPolicy>,
+}
+
+pub(super) struct Footprint {
+    cells: BTreeSet<[i128; 2]>,
+    forest_cells: BTreeSet<[i128; 2]>,
+}
+
+pub(super) struct Changes {
+    footprint: Arc<BTreeSet<[i128; 2]>>,
+    paths: Vec<[HlodNode; 3]>,
+}
+
+impl DiffInput {
+    pub(super) fn footprint(&self, snapshot: &EditorPlacementSource) -> Footprint {
+        Footprint {
+            cells: snapshot.move_cells(|_| true).collect(),
+            forest_cells: if self.previous.is_none() {
+                snapshot
+                    .move_cells(|base| self.policy.includes_base(base))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            },
+        }
+    }
+
+    pub(super) fn changes(
+        self,
+        pages: &PlacementPages,
+        footprint: Footprint,
+        current: impl Fn() -> bool,
+    ) -> Result<Changes, String> {
+        let empty = BTreeSet::new();
+        let prior = self.previous.as_ref().map_or(&empty, |cut| &cut.footprint);
+        let mut paths = Vec::new();
+        for &cell in prior.union(&footprint.cells) {
+            if !current() {
+                return Err("editor forest source request was withdrawn".into());
+            }
+            let after = cell_pages(pages, cell);
+            let before = self
+                .previous
+                .as_ref()
+                .map(|cut| cell_pages(&cut.pages, cell));
+            if before.is_some_and(|before| {
+                before
                     .iter()
-                    .any(|base| self.policy.includes_base(base))
-            })
+                    .map(page_identity)
+                    .eq(after.iter().map(page_identity))
+            }) {
+                continue;
+            }
+            let forest = footprint.forest_cells.contains(&cell)
+                || before.unwrap_or_default().iter().chain(after).any(|page| {
+                    page.bases
+                        .iter()
+                        .any(|base| self.policy.includes_base(base))
+                });
+            if forest {
+                paths.push(
+                    ForestTierPolicy::affected_tiers(cell).map_err(|error| error.to_string())?,
+                );
+            }
+        }
+        Ok(Changes {
+            footprint: Arc::new(footprint.cells),
+            paths,
+        })
     }
 }
 
-fn changed_cells(before: &PlacementPages, after: &PlacementPages) -> BTreeSet<[i128; 2]> {
-    let mut changed = BTreeSet::new();
-    if before.index_fingerprint() == after.index_fingerprint() {
-        return changed;
-    }
-    let mut old = before.pages().iter().peekable();
-    let mut new = after.pages().iter().peekable();
-    loop {
-        match (old.peek(), new.peek()) {
-            (Some(a), Some(b)) => match a.id.cmp(&b.id) {
-                Order::Less => {
-                    changed.insert(a.id.cell);
-                    old.next();
-                }
-                Order::Greater => {
-                    changed.insert(b.id.cell);
-                    new.next();
-                }
-                Order::Equal => {
-                    if a.byte_len() != b.byte_len() || a.payload_digest() != b.payload_digest() {
-                        changed.insert(a.id.cell);
-                    }
-                    old.next();
-                    new.next();
-                }
-            },
-            (Some(_), None) => {
-                changed.extend(old.map(|page| page.id.cell));
-                break;
-            }
-            (None, Some(_)) => {
-                changed.extend(new.map(|page| page.id.cell));
-                break;
-            }
-            (None, None) => break,
-        }
-    }
-    changed
+fn cell_pages(pages: &PlacementPages, cell: [i128; 2]) -> &[PlacementPage] {
+    let rows = pages.pages();
+    &rows[rows.partition_point(|row| row.id.cell < cell)
+        ..rows.partition_point(|row| row.id.cell <= cell)]
+}
+
+fn page_identity(row: &PlacementPage) -> (PlacementPageId, u64, &str) {
+    (row.id, row.byte_len(), row.payload_digest())
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use bevy::log::info;
+use mundus_cook::hlod::forest_tiers::ForestTierPolicy;
 use mundus_cook::hlod::{self, EditorSourceGrant};
 use mundus_cook::source_provenance::AuthoringProvenance;
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
@@ -24,6 +25,7 @@ pub(super) struct Source {
     scene_key: String,
     scene_file: (PathBuf, FileStamp),
     grant: EditorSourceGrant,
+    forest: bool,
 }
 
 pub(super) struct Verified {
@@ -32,6 +34,7 @@ pub(super) struct Verified {
     world: ResourceFingerprint,
     scene: ResourceFingerprint,
     files: Vec<(PathBuf, FileStamp)>,
+    pub(super) forest_tiers: Option<Arc<ForestTierPolicy>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -67,6 +70,7 @@ impl Source {
         scene_key: &str,
         output: &Path,
         grant: EditorSourceGrant,
+        forest: bool,
     ) -> Result<Self, String> {
         hlod::dedicated_output(output, [pack]).map_err(|error| error.to_string())?;
         let root = root.canonicalize().map_err(|error| error.to_string())?;
@@ -84,6 +88,7 @@ impl Source {
             scene_key: scene_key.into(),
             scene_file: (scene_path, scene_file),
             grant,
+            forest,
         })
     }
 
@@ -180,12 +185,20 @@ impl Source {
             resident_scene_bytes = snapshot.scene.len,
             "editor verified ordinary cooked HLOD baseline"
         );
+        let forest_tiers = if self.forest {
+            ForestTierPolicy::read_optional(&pack)
+                .map_err(|error| error.to_string())?
+                .map(Arc::new)
+        } else {
+            None
+        };
         Ok(Verified {
             baseline,
             unmodified: pack,
             world: snapshot.world,
             scene: snapshot.scene,
             files,
+            forest_tiers,
         })
     }
 

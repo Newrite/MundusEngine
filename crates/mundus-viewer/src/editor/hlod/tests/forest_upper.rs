@@ -2,20 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use mundus_cook::hlod::forest_packets;
-use mundus_cook::hlod::forest_tiers::{
-    self, ForestTierPolicy, ForestTierProgress, ForestTierReport, ForestTierWork,
-};
+use mundus_cook::hlod::forest_tiers::{self, ForestTierPolicy, ForestTierReport};
 use mundus_cook::mesh::forest_lods;
-use mundus_world::hlod::donors::DonorResolver;
-use mundus_world::hlod::forest_geometry::FOREST_SOURCE_LOD;
-use mundus_world::hlod::node_packet::{NodeChildMembership, codec::NodePacketSource};
-use mundus_world::hlod::service::{HlodProductService, node_packet::NodePacketStore};
+use mundus_world::hlod::node_packet::NodeChildMembership;
 use mundus_world::{
     LodCategories, PackedPlacementStartup, Placement, Pose, SpaceScene, WORLD_FORMAT_VERSION,
-    WorldError, WorldRepresentation,
+    WorldRepresentation,
 };
 
 use super::*;
+use crate::forest_tier_startup::cook::Window;
 use crate::placement_startup::{ForestStartupInputs, Startup, forest_product_store};
 
 const RECIPE: &str = "settings/forest-far-lods.json";
@@ -63,7 +59,20 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
         source_generation: 1,
         sequence,
     };
-    let (cold, bytes) = reconcile_upper(pages, &tiers, &lower, root, &store, request(1), || true);
+    let window = || Window {
+        policy: &tiers,
+        lower: &lower,
+        output: &store,
+        roots: std::slice::from_ref(&root),
+    };
+    let open = |pages: &PlacementPages, sequence| {
+        window()
+            .reconcile(pages, request(sequence), &BTreeMap::new(), || true, || true)
+            .unwrap()
+            .unwrap()
+            .into_report()
+    };
+    let (cold, bytes) = open(pages, 1);
     assert!(bytes > 0);
     assert_eq!((cold.warm, cold.plans.len()), (0, 21));
     assert!(cold.publication.is_some());
@@ -95,72 +104,30 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
     wait_until(&mut app, |editor| {
         editor.hlod.as_ref().unwrap().status() == "No forest packets requested"
     });
-    let cook_editor = |app: &App| {
-        let editor = app.world().resource::<Editor>();
-        let rebuild = editor.hlod.as_ref().unwrap();
-        let request = rebuild.request();
-        let proof = rebuild.verified.as_ref().unwrap();
-        reconcile_upper(
-            rebuild.pages.as_ref().unwrap(),
-            &tiers,
-            &lower,
-            root,
-            &store,
-            request,
-            || rebuild.sequence.load(Ordering::Acquire) == request.sequence && proof.current(),
-        )
+    let initial = app
+        .world()
+        .resource::<Editor>()
+        .hlod
+        .as_ref()
+        .unwrap()
+        .request();
+    let move_to = |app: &mut App, x| {
+        let mut pose = Pose::IDENTITY;
+        pose.translation = [x, 0., 20.];
+        assert!(
+            app.world_mut()
+                .resource_mut::<Editor>()
+                .world
+                .set_placement_pose(scope.1, MOVED, pose)
+                .unwrap()
+        );
     };
-    let (initial, bytes) = cook_editor(&app);
-    assert_eq!(initial.warm, 21);
-    assert_eq!(bytes, 0);
-    assert!(initial.publication.is_none());
-
-    let (obsolete_pages, sequence, proof) = {
-        let owner = app.world().resource::<Editor>().hlod.as_ref().unwrap();
-        (
-            owner.pages.as_ref().unwrap().clone(),
-            owner.sequence.clone(),
-            owner.verified.as_ref().unwrap().clone(),
-        )
-    };
-    let (assets, world) = obsolete_pages.source();
-    let resolver = DonorResolver::new(assets, world);
-    let obsolete_current =
-        || sequence.load(Ordering::Acquire) == initial.request.sequence && proof.current();
-    let (obsolete, _) = prepare_upper(
-        NodePacketSource {
-            pages: &obsolete_pages,
-            resolver: &resolver,
-            recipe: lower.node_packet_recipe(),
-        },
-        &tiers,
-        &lower,
-        root,
-        &store,
-        initial.request,
-        &obsolete_current,
-    );
-
-    let mut pose = Pose::IDENTITY;
-    pose.translation = [514., 0., 20.];
-    let mut editor = app.world_mut().resource_mut::<Editor>();
-    assert!(
-        editor
-            .world
-            .set_placement_pose(scope.1, MOVED, pose)
-            .unwrap()
-    );
-    drop(editor);
+    move_to(&mut app, 514.);
     wait_until(&mut app, |editor| {
-        forest_publication(editor)
-            .is_some_and(|receipt| receipt.request.sequence > initial.request.sequence)
+        upper_publication(editor).is_some_and(|receipt| receipt.request.sequence > initial.sequence)
     });
-    let (moved, bytes) = cook_editor(&app);
+    let moved = upper_publication(app.world().resource::<Editor>()).unwrap();
     assert_eq!(moved.warm, 16);
-    assert_eq!(
-        bytes, 0,
-        "the editor already reconciled both canonical slabs"
-    );
     assert!(moved.publication.is_some());
     assert_eq!(moved.geometry.fingerprint(), cold.geometry.fingerprint());
     assert_eq!(
@@ -179,28 +146,14 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
         .collect();
     assert_eq!(changed, affected);
 
-    let catalog = fs::read(store.join("active.idx")).unwrap();
-    assert!(proof.current());
-    assert!(!obsolete_current());
-    assert!(
-        obsolete
-            .publish(
-                || unreachable!("withdrawn upper work must not open its store"),
-                || proof.current(),
-                obsolete_current
-            )
-            .is_err()
-    );
-    assert_eq!(fs::read(store.join("active.idx")).unwrap(), catalog);
-
+    let moved_request = moved.request;
     assert!(app.world_mut().resource_mut::<Editor>().world.undo());
     wait_until(&mut app, |editor| {
-        forest_publication(editor)
-            .is_some_and(|receipt| receipt.request.sequence > moved.request.sequence)
+        upper_publication(editor)
+            .is_some_and(|receipt| receipt.request.sequence > moved_request.sequence)
     });
-    let (restored, bytes) = cook_editor(&app);
+    let restored = upper_publication(app.world().resource::<Editor>()).unwrap();
     assert_eq!(restored.warm, 16);
-    assert_eq!(bytes, 0);
     assert!(restored.publication.is_some());
     for (&node, plan) in &restored.plans {
         assert_eq!(plan.membership(), cold.plans[&node].membership());
@@ -208,105 +161,70 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
     let catalog = fs::read(store.join("active.idx")).unwrap();
     let game = start();
     let (pages, _) = game.cut.as_ref().unwrap().room(scope.1).unwrap();
-    let (reopened, bytes) =
-        reconcile_upper(pages, &tiers, &lower, root, &store, request(2), || true);
+    let (reopened, bytes) = open(pages, 2);
     assert_eq!(reopened.warm, 21);
     assert_eq!(bytes, 0);
     assert!(reopened.publication.is_none());
     assert_eq!(fs::read(store.join("active.idx")).unwrap(), catalog);
-}
 
-fn reconcile_upper(
-    pages: &PlacementPages,
-    tiers: &ForestTierPolicy,
-    lower: &ForestPacketPolicy,
-    root: HlodNode,
-    output: &Path,
-    request: HlodRequest,
-    current: impl Fn() -> bool,
-) -> (ForestTierReport, u64) {
-    let (assets, world) = pages.source();
-    let resolver = DonorResolver::new(assets, world);
-    let source = NodePacketSource {
-        pages,
-        resolver: &resolver,
-        recipe: lower.node_packet_recipe(),
-    };
-    let (work, bytes) = prepare_upper(source, tiers, lower, root, output, request, &current);
-    (
-        work.publish(
-            || open_upper(output, tiers, lower, &current),
-            &current,
-            &current,
-        )
-        .unwrap(),
-        bytes,
-    )
-}
-
-fn prepare_upper<'source>(
-    source: NodePacketSource<'source>,
-    tiers: &ForestTierPolicy,
-    lower: &ForestPacketPolicy,
-    root: HlodNode,
-    output: &Path,
-    request: HlodRequest,
-    current: &impl Fn() -> bool,
-) -> (ForestTierWork<'source>, u64) {
-    let mut work = ForestTierWork::start(tiers, source, [root], request)
-        .unwrap()
-        .unwrap();
-    let mut bytes = 0;
-    let mut slabs = BTreeMap::new();
-    for &node in work.required_slabs() {
-        let canonical = forest_packets::reconcile(
-            source.pages,
-            lower,
-            &[node],
-            output,
-            request,
-            current,
-            current,
-        )
-        .unwrap();
-        bytes += canonical.placement_payload_bytes;
-    }
-    let store = open_upper(output, tiers, lower, current).unwrap();
-    for &node in work.required_slabs() {
-        let slab = store
-            .reopen_tier_slab(
-                source,
-                node,
-                request,
-                lower.node_packet_read_grant(),
-                |_| Some(FOREST_SOURCE_LOD),
-            )
-            .unwrap()
-            .unwrap();
-        slabs.insert(node, Arc::new(slab));
-    }
-    loop {
-        match work.advance(&store, &slabs, current).unwrap() {
-            ForestTierProgress::More => {}
-            ForestTierProgress::Ready => break,
-            other => panic!("unexpected upper forest status {other:?}"),
+    // Withdraw a real editor worker while a cold destination's canonical publication
+    // waits on the catalog. The replacement must still finish the pending root.
+    let gate = open_lock(&store.join("catalog.lock"));
+    gate.lock_shared().unwrap();
+    let publisher = open_lock(&store.join("publish.lock"));
+    let held_root = HlodNode::new(HlodLevel::Cell1024, [1, 0]).unwrap();
+    move_to(&mut app, 1050.);
+    wait_until(&mut app, |editor| {
+        assert!(upper_publication(editor).is_none());
+        match publisher.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => true,
+            Ok(()) => {
+                publisher.unlock().unwrap();
+                false
+            }
+            Err(error) => panic!("could not inspect forest publisher lock: {error}"),
         }
-    }
-    (work, bytes)
+    });
+    let withdrawn = app
+        .world()
+        .resource::<Editor>()
+        .hlod
+        .as_ref()
+        .unwrap()
+        .request();
+    move_to(&mut app, 514.);
+    wait_until(&mut app, |editor| {
+        let owner = editor.hlod.as_ref().unwrap();
+        assert!(upper_publication(editor).is_none());
+        owner.request().sequence > withdrawn.sequence && owner.pages.is_some()
+    });
+    assert_eq!(fs::read(store.join("active.idx")).unwrap(), catalog);
+    gate.unlock().unwrap();
+    wait_until(&mut app, |editor| {
+        upper_publication(editor).is_some_and(|receipt| {
+            receipt.request.sequence > withdrawn.sequence && receipt.plans.contains_key(&root)
+        })
+    });
+    let newest = upper_publication(app.world().resource::<Editor>()).unwrap();
+    assert!(
+        matches!(newest.plans[&new_path[0]].membership(), NodeChildMembership::Members { rows, .. } if rows.get() == 1)
+    );
+    wait_until(&mut app, |editor| {
+        upper_publication(editor).is_some_and(|receipt| {
+            receipt.request.sequence > withdrawn.sequence && receipt.plans.contains_key(&held_root)
+        })
+    });
+    assert_eq!(
+        upper_publication(app.world().resource::<Editor>())
+            .unwrap()
+            .plans[&held_root]
+            .membership(),
+        NodeChildMembership::Empty
+    );
 }
 
-fn open_upper(
-    output: &Path,
-    tiers: &ForestTierPolicy,
-    lower: &ForestPacketPolicy,
-    current: &impl Fn() -> bool,
-) -> Result<NodePacketStore, WorldError> {
-    HlodProductService::open_node_packets_if_current(
-        output,
-        lower.target().clone(),
-        tiers.publication_grant(lower.publication_grant()),
-        current,
-    )
+fn upper_publication(editor: &Editor) -> Option<&ForestTierReport> {
+    editor.hlod.as_ref()?.forest.as_ref()?.published_upper()
 }
 
 fn fixture(temp: &Path) -> (PathBuf, PathBuf) {
