@@ -422,6 +422,14 @@ impl PreparedCut {
         if source.draws != [0; 6] || self.aliases.is_empty() {
             return None;
         }
+        self.alias_receipt(render_eye, steady)
+    }
+
+    fn alias_receipt(
+        &self,
+        render_eye: Entity,
+        steady: &StaticMeshPrimarySteady,
+    ) -> Option<[PhaseCost; 2]> {
         let mut observed = [PhaseCost::default(); 2];
         for model in &self.aliases {
             let proof = steady.receipt(render_eye, model.representative.into())?;

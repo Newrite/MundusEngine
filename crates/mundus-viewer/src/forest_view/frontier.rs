@@ -69,6 +69,20 @@ impl<T> ForestFrontier<T> {
     pub(crate) fn same_members(&self, other: &Self) -> bool {
         self.scope == other.scope && same_members(&self.entries, &other.entries)
     }
+
+    pub(crate) fn same_proxies(&self, other: &Self) -> bool {
+        fn proxies<T>(cut: &ForestFrontier<T>) -> impl Iterator<Item = HlodNode> + '_ {
+            cut.entries.iter().filter_map(|entry| match entry {
+                ForestFrontierEntry::Drawable(draw)
+                    if draw.member.kind == ForestFrontierKind::Proxy =>
+                {
+                    Some(draw.member.node)
+                }
+                _ => None,
+            })
+        }
+        self.scope == other.scope && proxies(self).eq(proxies(other))
+    }
 }
 
 pub(crate) enum ForestFrontierDecision<T> {

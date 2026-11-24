@@ -1,11 +1,15 @@
 //! Prepare a wider forest cut while the incumbent and new stock still draw.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bevy::{
+    camera::visibility::{CpuVisibilitySelection, ManagedVisibilityCandidate},
     pbr::{
         StaticMeshCutScope, StaticMeshInstanceBuffers, StaticMeshPacketPhases,
         StaticMeshPrimaryCut, StaticMeshPrimarySteady, StaticMeshPromotionCandidate,
@@ -33,6 +37,8 @@ pub(super) struct Preview {
     candidate: StaticMeshPromotionCandidate,
     delta: SourceDelta,
     observed: AtomicBool,
+    emitting: AtomicBool,
+    promoted: AtomicBool,
 }
 
 impl Preview {
@@ -42,6 +48,7 @@ impl Preview {
         outgoing: &PreparedCut,
         submitted: &StaticMeshSubmittedCover,
         target: Arc<PreparedCut>,
+        declared_stock: &mut BTreeSet<Entity>,
         commands: &mut Commands,
     ) -> Option<Self> {
         let delta = target.delta(outgoing)?;
@@ -49,6 +56,21 @@ impl Preview {
             submitted,
             delta.witness(),
         )?);
+        let added: Vec<_> = target
+            .stock()
+            .iter()
+            .copied()
+            .filter(|entity| !declared_stock.contains(entity))
+            .collect();
+        if !added.is_empty() {
+            if !cut.extend_stock(key, CpuVisibilitySelection::new(added.iter().copied())) {
+                return None;
+            }
+            for &entity in &added {
+                commands.entity(entity).insert(ManagedVisibilityCandidate);
+            }
+            declared_stock.extend(added);
+        }
         let candidate =
             cut.preview_promotion(key, proposal, target.aliases().map(Into::into).collect())?;
         for alias in target.aliases() {
@@ -59,7 +81,22 @@ impl Preview {
             candidate,
             delta,
             observed: AtomicBool::new(false),
+            emitting: AtomicBool::new(false),
+            promoted: AtomicBool::new(false),
         })
+    }
+
+    pub(super) fn submitted_frame(&self) -> Option<u32> {
+        self.candidate.completed_promotion()
+    }
+
+    pub(super) fn request(
+        &self,
+        cut: &mut StaticMeshPrimaryCut,
+        key: StaticMeshCutScope,
+        frame: u32,
+    ) {
+        cut.request_promotion(key, frame, &self.candidate);
     }
 
     pub(super) fn withdraw(
@@ -86,9 +123,12 @@ impl Preview {
         if !self.target.current(stream) {
             return None;
         }
-        let inputs = self
-            .delta
-            .inputs(stream, self.target.scope().tier.request)?;
+        let inputs = if self.emitting.load(Ordering::Acquire) {
+            Vec::new()
+        } else {
+            self.delta
+                .inputs(stream, self.target.scope().tier.request)?
+        };
         let models = self
             .target
             .models()
@@ -119,26 +159,35 @@ pub(super) struct ExtractedPreview {
 impl ExtractedPreview {
     pub(super) fn prepare(
         &mut self,
-        steady: &StaticMeshPrimarySteady,
+        steady: &mut StaticMeshPrimarySteady,
         rows: &StaticMeshInstanceBuffers,
         phases: &StaticMeshPacketPhases,
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
         images: &RenderAssets<GpuImage>,
     ) {
+        let emitting = steady
+            .promotion_status(&self.target.candidate)
+            .is_some_and(|status| status.emitting);
+        self.target.emitting.store(emitting, Ordering::Release);
+        if emitting || self.inputs.is_empty() {
+            return;
+        }
         if self.models.iter().all(|(model, image)| {
             model
                 .prepared_binding(Some(*image), rows, meshes, allocator, images)
                 .is_some()
         }) {
-            self.prepared = steady.prepared_promotion(
-                &self.target.candidate,
-                rows,
-                phases,
+            let inputs = || {
                 self.inputs
                     .iter()
-                    .map(|draw| (draw.entity.into(), draw.mesh, draw.material, draw.instances)),
-            );
+                    .map(|draw| (draw.entity.into(), draw.mesh, draw.material, draw.instances))
+            };
+            self.prepared =
+                steady.prepared_promotion(&self.target.candidate, rows, phases, inputs());
+            if self.prepared.is_some() {
+                steady.stage_promotion(&self.target.candidate, rows, phases, inputs());
+            }
         }
     }
 
@@ -147,11 +196,27 @@ impl ExtractedPreview {
         steady: &StaticMeshPrimarySteady,
         rows: &StaticMeshInstanceBuffers,
     ) {
+        let candidate = &self.target.candidate;
+        let outgoing = candidate.proposal().outgoing();
+        if let Some(status) = steady.promotion_status(candidate)
+            && status.emitting
+        {
+            if let Some(phase_cost) = self.target.target.alias_receipt(outgoing.eye(), steady)
+                && rows
+                    .promotion_stock_receipt(outgoing.eye(), candidate)
+                    .is_some_and(|stock| stock.draws == [0; 6])
+                && !self.target.promoted.swap(true, Ordering::AcqRel)
+            {
+                info!(root = ?self.target.target.scope().root, eye = ?outgoing.eye(),
+                    app_frame = status.application_frame, ?phase_cost, ?status,
+                    "forest runtime promoted cut physically emitted");
+            }
+            return;
+        }
+        self.target.promoted.store(false, Ordering::Release);
         let Some(prepared) = &self.prepared else {
             return;
         };
-        let candidate = &self.target.candidate;
-        let outgoing = candidate.proposal().outgoing();
         if !steady.submitted_current(outgoing.eye(), outgoing.packet(), rows) {
             return;
         }

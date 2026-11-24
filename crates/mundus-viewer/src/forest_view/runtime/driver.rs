@@ -118,6 +118,7 @@ struct Root {
     submitted: Option<StaticMeshSubmittedCover>,
     preview: Option<Arc<Preview>>,
     geometry_gates: BTreeMap<HlodNode, GeometryGate>,
+    declared_stock: BTreeSet<Entity>,
 }
 
 struct Attachment {
@@ -316,6 +317,19 @@ fn update(
                 StaticMeshRangeFrontier::Parent,
             )),
         );
+        if let Some(preview) = root.preview.as_ref() {
+            if preview.target.current(&input.stream)
+                && preview
+                    .target
+                    .models()
+                    .iter()
+                    .all(|model| is_model_current(model))
+            {
+                preview.request(&mut cut, root.key, input.frame.0);
+            } else if let Some(preview) = root.preview.take() {
+                preview.withdraw(&mut cut, root.key, &mut commands);
+            }
+        }
     }
 
     let mut demand = Vec::new();
@@ -336,6 +350,7 @@ fn update(
                     driver.roots.insert(node, Root {
                         key, footprint: None, canonical: None, incoming: None,
                         installed: None, submitted: None, preview: None, geometry_gates: BTreeMap::new(),
+                        declared_stock: BTreeSet::new(),
                     });
                 }
                 let root = driver.roots.get_mut(&node).unwrap();
@@ -349,11 +364,14 @@ fn update(
             for root in driver.roots.values_mut() {
                 let Some((_, footprint)) = &root.footprint else { continue };
                 let Some(basis) = &root.canonical else { continue };
-                let previous = owner.applied(footprint.scope());
+                let previous = root.preview.as_ref()
+                    .filter(|preview| preview.submitted_frame().is_some())
+                    .map(|preview| preview.target.frontier())
+                    .or_else(|| owner.applied(footprint.scope()).map(|cut| cut.frontier()));
                 let choice = footprint.select_with_ordinary(
                     pose.translation().to_array(),
                     bands,
-                    previous.map(|cut| cut.frontier()),
+                    previous,
                     |ready| match &*ready.token {
                         PreparedMember::Source => true,
                         PreparedMember::Proxy(models) => models.iter().all(|model| is_model_current(model)),
@@ -386,7 +404,7 @@ fn update(
                     ));
                     if has_proxy {
                         let same_preview = root.preview.as_ref().is_some_and(|preview| {
-                            preview.target.frontier().same_members(&next)
+                            preview.target.frontier().same_proxies(&next)
                                 && preview.target.current(&input.stream)
                                 && preview.target.models().iter().all(|model| is_model_current(model))
                         });
@@ -394,7 +412,10 @@ fn update(
                             if let Some(preview) = root.preview.take() {
                                 preview.withdraw(&mut cut, root.key, &mut commands);
                             }
-                            root.incoming = Some(Arc::new(next));
+                            let incumbent = root.installed.as_ref().is_some_and(|old| {
+                                old.pending.cut().frontier().same_proxies(&next)
+                            });
+                            root.incoming = (!incumbent).then(|| Arc::new(next));
                         }
                     } else if let Some(old) = &root.installed {
                         // Covered original allocations stay resident. If the
@@ -409,8 +430,10 @@ fn update(
                     }
                 } else {
                     root.incoming = None;
-                    if let Some(preview) = root.preview.take() {
-                        preview.withdraw(&mut cut, root.key, &mut commands);
+                    if root.preview.as_ref().is_some_and(|preview| preview.submitted_frame().is_none()) {
+                        if let Some(preview) = root.preview.take() {
+                            preview.withdraw(&mut cut, root.key, &mut commands);
+                        }
                     }
                 }
             }
@@ -431,10 +454,12 @@ fn update(
                         if let Some(outgoing) = &root.installed {
                             if let Some(submitted) = &root.submitted
                                 && let Some(preview) = Preview::install(
-                                    &mut cut, root.key, outgoing.pending.cut(), submitted, prepared, &mut commands,
+                                    &mut cut, root.key, outgoing.pending.cut(), submitted, prepared,
+                                    &mut root.declared_stock, &mut commands,
                                 )
                             {
                                 root.preview = Some(Arc::new(preview));
+                                root.preview.as_ref().unwrap().request(&mut cut, root.key, input.frame.0);
                                 root.incoming = None;
                                 break;
                             }
@@ -453,6 +478,7 @@ fn update(
                         }
                         cut.request(root.key, Some(StaticMeshPrimaryIntent::new(&pending.packet, input.frame.0, StaticMeshRangeFrontier::Parent)));
                         owner.nominate(&pending);
+                        root.declared_stock = prepared.stock().iter().copied().collect();
                         root.incoming = None;
                         root.installed = Some(Arc::new(Attachment {
                             pending, exclusive: AtomicBool::new(false), acknowledged: AtomicBool::new(false),
@@ -592,6 +618,7 @@ fn detach(
     root.incoming = None;
     root.footprint = None;
     root.canonical = None;
+    root.declared_stock.clear();
 }
 
 #[derive(Resource, Default)]
@@ -668,13 +695,13 @@ fn prepare_previews(
     mut frame: ResMut<Extracted>,
     rows: Res<StaticMeshInstanceBuffers>,
     phases: StaticMeshPacketPhases,
-    steady: Res<StaticMeshPrimarySteady>,
+    mut steady: ResMut<StaticMeshPrimarySteady>,
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
     images: Res<RenderAssets<GpuImage>>,
 ) {
     for preview in &mut frame.previews {
-        preview.prepare(&steady, &rows, &phases, &meshes, &allocator, &images);
+        preview.prepare(&mut steady, &rows, &phases, &meshes, &allocator, &images);
     }
 }
 

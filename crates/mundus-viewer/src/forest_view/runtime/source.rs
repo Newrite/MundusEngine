@@ -545,7 +545,10 @@ impl SourceRoster {
     }
 
     pub(super) fn delta(&self, outgoing: &Self) -> Option<SourceDelta> {
-        if outgoing.stock != self.stock
+        if !outgoing
+            .stock
+            .iter()
+            .all(|draw| self.stock.binary_search(draw).is_ok())
             || outgoing.covered.len() >= self.covered.len()
             || !outgoing
                 .covered
