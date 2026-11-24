@@ -930,7 +930,8 @@ fn rejected_shadow_upload_keeps_its_host_peak_until_renderer_cleanup() {
         .host_peak_bytes()
         .unwrap();
     let headroom = account.host_headroom(0, false);
-    let charge = peak + read.bytes; // Startup uses a combined host/GPU fallback.
+    // Logical slots do not consume host headroom before the allocator grows.
+    let charge = peak;
     assert!(stream.start(tier, tier.level, shadow::Owner::Shadow, read));
     assert_eq!(account.host_headroom(0, false), headroom - charge);
 

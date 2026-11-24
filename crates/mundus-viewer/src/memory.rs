@@ -229,7 +229,7 @@ pub(crate) fn install_pressure_route(
             .resource::<Memory>()
             .pool
             .set_test_mesh_growth_limit(Some(0));
-        info!("memory mesh growth boot probe armed");
+        app.add_systems(Startup, || info!("memory mesh growth boot probe armed"));
     }
     let mode = if editor { "editor" } else { "game" };
     app.insert_resource(route).add_systems(
