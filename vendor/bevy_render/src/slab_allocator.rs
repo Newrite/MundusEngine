@@ -3,10 +3,10 @@
 use alloc::borrow::Cow;
 use bevy_derive::{Deref, DerefMut};
 use bevy_log::error;
-use bevy_platform::collections::{hash_map::Entry, HashMap, HashSet};
+use bevy_platform::collections::{HashMap, HashSet, hash_map::Entry};
 use bevy_platform::sync::{
-    atomic::{AtomicU64, Ordering::Relaxed},
     Arc,
+    atomic::{AtomicU64, Ordering::Relaxed},
 };
 use core::{
     cmp::Ordering,
@@ -138,6 +138,32 @@ impl SlabMemoryCounters {
             in_flight.fetch_sub(bytes, Relaxed);
         }
     }
+}
+
+/// One fresh key in an atomic allocation group.
+pub struct SlabRequest<I: SlabItem> {
+    /// A key that is unique in the group and absent from the allocator.
+    pub key: I::Key,
+    /// Layout used to find compatible slabs.
+    pub layout: I::Layout,
+    /// Exact unpadded payload length passed to the subsequent upload.
+    pub byte_len: u64,
+    /// Require a dedicated buffer even below the allocator's large-object threshold.
+    pub dedicated: bool,
+}
+
+/// An allocation group that could not be admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlabGroupError {
+    /// A requested key is already allocated or repeated within the group.
+    KeyInUse,
+    /// A layout, range, or total buffer size cannot be represented.
+    InvalidSize,
+    /// Growth was declined. All tentative ranges have been returned.
+    Deferred {
+        /// Additional buffer descriptor bytes the group would have committed.
+        additional_buffer_bytes: u64,
+    },
 }
 
 /// Describes the type of the data that a [`SlabAllocator`] will store.
@@ -409,6 +435,8 @@ where
 
     /// The layout of a single element (vertex or index).
     element_layout: I::Layout,
+    /// Requested payload length. Known at group admission or at legacy upload.
+    data_byte_len: Option<u64>,
 }
 
 /// The location of an allocation and the slab it's contained in.
@@ -514,6 +542,47 @@ where
         );
     }
 
+    /// Reserves all fresh keys together. Already backed ranges and ranges in a
+    /// descriptor already planned by this stage require no additional bytes.
+    /// A first resize costs the full replacement descriptor while its source
+    /// remains live. Extending the same planned resize costs only its increment.
+    ///
+    /// The callback runs once when positive additional bytes are required and
+    /// is skipped for a zero-cost group. On error, no keys or growth are
+    /// published. Callers must commit the stage and upload each accepted key.
+    pub fn try_allocate_group(
+        &mut self,
+        requests: &[SlabRequest<I>],
+        settings: &SlabAllocatorSettings,
+        admit_growth: impl FnOnce(u64) -> bool,
+    ) -> Result<(), SlabGroupError> {
+        let mut keys = HashSet::<&I::Key>::default();
+        let mut trial = SlabGroupTrial {
+            stage: self,
+            ranges: Vec::new(),
+            growth: HashMap::default(),
+            fresh: Vec::new(),
+            dedicated: Vec::new(),
+        };
+        for request in requests {
+            if trial.stage.allocator.key_to_slab.contains_key(&request.key)
+                || !keys.insert(&request.key)
+            {
+                return Err(SlabGroupError::KeyInUse);
+            }
+            trial.reserve(request, settings)?;
+        }
+
+        let bytes = trial.additional_buffer_bytes()?;
+        if bytes != 0 && !admit_growth(bytes) {
+            return Err(SlabGroupError::Deferred {
+                additional_buffer_bytes: bytes,
+            });
+        }
+        trial.publish(settings);
+        Ok(())
+    }
+
     /// Allocates an object into its own dedicated slab.
     ///
     /// As with [`Self::allocate`], a live allocation under the same key is freed
@@ -538,6 +607,215 @@ where
             }
             self.allocator
                 .reallocate_slab(render_device, render_queue, slab_id, slab_to_grow);
+        }
+    }
+}
+
+/// The first member of a new layout can be priced without constructing the
+/// offset allocator's node pool. Materialize only on acceptance or when a
+/// second compatible member needs to test this same tentative slab.
+struct FreshSlab<'r, I: SlabItem> {
+    first: &'r SlabRequest<I>,
+    slots: u32,
+    padding: u32,
+    initial_capacity: u32,
+    slab: Option<GeneralSlab<I>>,
+}
+
+impl<I: SlabItem> FreshSlab<'_, I> {
+    fn materialize(&mut self, settings: &SlabAllocatorSettings) -> &mut GeneralSlab<I> {
+        self.slab.get_or_insert_with(|| {
+            let (mut slab, range) = GeneralSlab::new(
+                settings,
+                self.first.layout.clone(),
+                self.slots,
+                self.padding,
+            );
+            slab.pending_allocations
+                .insert(self.first.key.clone(), range);
+            slab
+        })
+    }
+}
+
+/// Only offset handles and tentative capacities in preexisting slabs require
+/// undo. Maps, staged GPU copies, and ownership counters are untouched until
+/// admission. Drop also restores existing slabs if the callback unwinds.
+struct SlabGroupTrial<'s, 'a, 'r, I: SlabItem> {
+    stage: &'s mut AllocationStage<'a, I>,
+    ranges: Vec<(&'r I::Key, SlabId<I>, SlabAllocation)>,
+    growth: HashMap<SlabId<I>, SlabToReallocate>,
+    fresh: Vec<FreshSlab<'r, I>>,
+    dedicated: Vec<(&'r SlabRequest<I>, u64)>,
+}
+
+impl<I: SlabItem> Drop for SlabGroupTrial<'_, '_, '_, I> {
+    fn drop(&mut self) {
+        let slabs = &mut self.stage.allocator.slabs;
+        for (_, id, range) in self.ranges.drain(..).rev() {
+            let Some(Slab::General(slab)) = slabs.get_mut(&id) else {
+                unreachable!()
+            };
+            slab.allocator.free(range.allocation);
+        }
+        for (id, old) in self.growth.drain() {
+            let Some(Slab::General(slab)) = slabs.get_mut(&id) else {
+                unreachable!()
+            };
+            slab.current_slot_capacity = old.old_slot_capacity;
+        }
+    }
+}
+
+impl<'r, I: SlabItem> SlabGroupTrial<'_, '_, 'r, I> {
+    fn reserve(
+        &mut self,
+        request: &'r SlabRequest<I>,
+        settings: &SlabAllocatorSettings,
+    ) -> Result<(), SlabGroupError> {
+        let layout = &request.layout;
+        let slot_size = layout
+            .size()
+            .checked_mul(u64::from(layout.elements_per_slot()))
+            .filter(|&size| size != 0)
+            .ok_or(SlabGroupError::InvalidSize)?;
+        if request.byte_len == 0 {
+            return Err(SlabGroupError::InvalidSize);
+        }
+        let elements = u32::try_from(request.byte_len.div_ceil(layout.size()))
+            .map_err(|_| SlabGroupError::InvalidSize)?;
+        let slots = elements.div_ceil(layout.elements_per_slot());
+        let padding =
+            (u64::from(slots) * u64::from(layout.elements_per_slot()) - u64::from(elements)) as u32;
+        let occupied = u128::from(slots) * u128::from(slot_size);
+        if request.dedicated
+            || occupied >= u128::from(settings.large_threshold.min(settings.max_slab_size))
+        {
+            self.dedicated.push((
+                request,
+                dedicated_buffer_bytes(request.byte_len).ok_or(SlabGroupError::InvalidSize)?,
+            ));
+            return Ok(());
+        }
+
+        let allocator = &mut *self.stage.allocator;
+        let candidates = allocator
+            .slab_layouts
+            .get(layout)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        // Prefer existing buffers, then space already paid for in this stage,
+        // then positive growth. A candidate's virtual tail is never a free fit.
+        for placement in [Placement::Backed, Placement::Planned, Placement::Grow] {
+            for &id in candidates {
+                let Some(Slab::General(slab)) = allocator.slabs.get_mut(&id) else {
+                    unreachable!()
+                };
+                let old_slot_capacity = slab.current_slot_capacity;
+                if let Some(range) = slab.reserve_range(slots, padding, placement, settings) {
+                    if slab.current_slot_capacity != old_slot_capacity {
+                        self.growth
+                            .entry(id)
+                            .or_insert(SlabToReallocate { old_slot_capacity });
+                    }
+                    self.ranges.push((&request.key, id, range));
+                    return Ok(());
+                }
+            }
+            if matches!(placement, Placement::Backed) {
+                continue;
+            }
+            for proposal in &mut self.fresh {
+                if proposal.first.layout != *layout {
+                    continue;
+                }
+                let slab = proposal.materialize(settings);
+                if let Some(range) = slab.reserve_range(slots, padding, placement, settings) {
+                    slab.pending_allocations.insert(request.key.clone(), range);
+                    return Ok(());
+                }
+            }
+        }
+
+        let (initial_capacity, _) = initial_capacities(settings, slot_size, slots);
+        self.fresh.push(FreshSlab {
+            first: request,
+            slots,
+            padding,
+            initial_capacity,
+            slab: None,
+        });
+        Ok(())
+    }
+
+    fn additional_buffer_bytes(&self) -> Result<u64, SlabGroupError> {
+        let mut total = 0u128;
+        for (id, original) in &self.growth {
+            let Slab::General(slab) = &self.stage.allocator.slabs[id] else {
+                unreachable!()
+            };
+            let already_planned = if self.stage.slabs_to_reallocate.contains_key(id) {
+                original.old_slot_capacity
+            } else {
+                0
+            };
+            total += u128::from(slab.current_slot_capacity - already_planned)
+                * u128::from(slab.element_layout.slot_size());
+        }
+        for proposal in &self.fresh {
+            let capacity = proposal
+                .slab
+                .as_ref()
+                .map_or(proposal.initial_capacity, |s| s.current_slot_capacity);
+            total += u128::from(capacity) * u128::from(proposal.first.layout.slot_size());
+        }
+        total += self
+            .dedicated
+            .iter()
+            .map(|(_, bytes)| u128::from(*bytes))
+            .sum::<u128>();
+        u64::try_from(total).map_err(|_| SlabGroupError::InvalidSize)
+    }
+
+    fn publish(&mut self, settings: &SlabAllocatorSettings) {
+        let allocator = &mut *self.stage.allocator;
+        for (id, original) in self.growth.drain() {
+            self.stage.slabs_to_reallocate.entry(id).or_insert(original);
+        }
+        for (key, id, range) in self.ranges.drain(..) {
+            let Some(Slab::General(slab)) = allocator.slabs.get_mut(&id) else {
+                unreachable!()
+            };
+            allocator.memory.pending_general_slot_bytes +=
+                u64::from(range.slot_count) * slab.element_layout.slot_size();
+            slab.pending_allocations.insert(key.clone(), range);
+            allocator.record_allocation(key, id);
+        }
+        for mut proposal in self.fresh.drain(..) {
+            proposal.materialize(settings);
+            let slab = proposal.slab.take().unwrap();
+            let id = SlabAllocator::<I>::take_slab_id(&mut allocator.next_slab_id);
+            for (key, range) in &slab.pending_allocations {
+                allocator.record_allocation(key, id);
+                allocator.memory.pending_general_slot_bytes +=
+                    u64::from(range.slot_count) * slab.element_layout.slot_size();
+            }
+            allocator
+                .slab_layouts
+                .entry(slab.element_layout.clone())
+                .or_default()
+                .push(id);
+            allocator.slabs.insert(id, Slab::General(slab));
+            self.stage
+                .slabs_to_reallocate
+                .insert(id, SlabToReallocate::default());
+        }
+        for (request, _) in self.dedicated.drain(..) {
+            allocator.allocate_dedicated(
+                &request.key,
+                request.layout.clone(),
+                Some(request.byte_len),
+            );
         }
     }
 }
@@ -818,18 +1096,14 @@ where
 
         // If we still have no allocation, make a new slab.
         if data_allocation.is_none() {
-            let new_slab_id = self.next_slab_id;
-            self.next_slab_id.id =
-                NonMaxU32::new(self.next_slab_id.id.get() + 1).unwrap_or_default();
+            let new_slab_id = Self::take_slab_id(&mut self.next_slab_id);
 
-            let new_slab = GeneralSlab::new(
-                new_slab_id,
-                &mut data_allocation,
-                settings,
-                layout,
-                data_slot_count,
-                padding,
-            );
+            let (new_slab, slab_allocation) =
+                GeneralSlab::new(settings, layout, data_slot_count, padding);
+            data_allocation = Some(SlabItemAllocation {
+                slab_id: new_slab_id,
+                slab_allocation,
+            });
 
             self.slabs.insert(new_slab_id, Slab::General(new_slab));
             candidate_slabs.push(new_slab_id);
@@ -854,8 +1128,17 @@ where
 
     /// Allocates an object into its own dedicated slab.
     fn allocate_large(&mut self, key: &I::Key, layout: I::Layout) {
-        let new_slab_id = self.next_slab_id;
-        self.next_slab_id.id = NonMaxU32::new(self.next_slab_id.id.get() + 1).unwrap_or_default();
+        self.allocate_dedicated(key, layout, None);
+    }
+
+    fn take_slab_id(next: &mut SlabId<I>) -> SlabId<I> {
+        let id = *next;
+        next.id = NonMaxU32::new(id.id.get() + 1).unwrap_or_default();
+        id
+    }
+
+    fn allocate_dedicated(&mut self, key: &I::Key, layout: I::Layout, data_byte_len: Option<u64>) {
+        let new_slab_id = Self::take_slab_id(&mut self.next_slab_id);
 
         self.record_allocation(key, new_slab_id);
 
@@ -863,6 +1146,7 @@ where
             new_slab_id,
             Slab::LargeObject(LargeObjectSlab {
                 buffer: None,
+                data_byte_len,
                 element_layout: layout,
             }),
         );
@@ -1013,9 +1297,10 @@ where
                     buffer: general_slab.buffer.as_ref()?,
                     range: (slab_allocation.allocation.offset
                         * general_slab.element_layout.elements_per_slot())
-                        ..((slab_allocation.allocation.offset + slab_allocation.slot_count)
-                            * general_slab.element_layout.elements_per_slot())
-                            - slab_allocation.padding,
+                        ..((u64::from(
+                            slab_allocation.allocation.offset + slab_allocation.slot_count,
+                        ) * u64::from(general_slab.element_layout.elements_per_slot()))
+                            - u64::from(slab_allocation.padding)) as u32,
                     phantom: PhantomData,
                 })
             }
@@ -1024,7 +1309,9 @@ where
                 let buffer = large_object_slab.buffer.as_ref()?;
                 Some(SlabAllocationBufferSlice {
                     buffer,
-                    range: 0..((buffer.size() / large_object_slab.element_layout.size()) as u32),
+                    range: 0..((large_object_slab.data_byte_len?
+                        / large_object_slab.element_layout.size())
+                        as u32),
                     phantom: PhantomData,
                 })
             }
@@ -1144,7 +1431,21 @@ where
             }
 
             Slab::LargeObject(ref mut large_object_slab) => {
-                debug_assert!(large_object_slab.buffer.is_none());
+                if large_object_slab.buffer.is_some() {
+                    return;
+                }
+                let payload = len as u64;
+                if large_object_slab
+                    .data_byte_len
+                    .is_some_and(|expected| expected != payload)
+                {
+                    error!("Dedicated slab upload length differs from its reservation");
+                    return;
+                }
+                let Some(buffer_bytes) = dedicated_buffer_bytes(payload) else {
+                    error!("Dedicated slab upload size overflows its buffer descriptor");
+                    return;
+                };
 
                 // Create the buffer and its data in one go.
                 let buffer_usages = large_object_slab.element_layout.buffer_usages()
@@ -1157,7 +1458,7 @@ where
                         slab_id,
                         buffer_usages_to_str(buffer_usages)
                     )),
-                    size: len as u64,
+                    size: buffer_bytes,
                     usage: buffer_usages,
                     mapped_at_creation: true,
                 });
@@ -1168,15 +1469,38 @@ where
                 }
                 buffer.unmap();
                 let bytes = buffer.size();
-                if let Some(old) = large_object_slab.buffer.replace(buffer) {
-                    self.memory.detached(old.size());
-                    self.memory.dedicated_buffer_bytes -= old.size();
-                }
+                large_object_slab.buffer = Some(buffer);
+                large_object_slab.data_byte_len = Some(payload);
                 self.memory.created(bytes);
                 self.memory.dedicated_buffer_bytes += bytes;
             }
         }
     }
+}
+
+fn dedicated_buffer_bytes(payload: u64) -> Option<u64> {
+    payload.checked_next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+}
+
+fn initial_capacities(settings: &SlabAllocatorSettings, slot_size: u64, slots: u32) -> (u32, u32) {
+    let max_slots = u32::try_from(settings.max_slab_size / slot_size).unwrap_or(u32::MAX);
+    // Preserve the usual bin-rounded first allocation and descriptor size. At
+    // the limit of u32 the rounded bin may overflow; the bounded search also
+    // supports an exact unrounded range.
+    let min_allocator_slots = offset_allocator::ext::min_allocator_size(slots).max(slots);
+    let capacity = settings
+        .min_slab_size
+        .div_ceil(slot_size)
+        .max(u64::from(min_allocator_slots))
+        .min(u64::from(max_slots)) as u32;
+    (capacity, max_slots.max(min_allocator_slots))
+}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    Backed,
+    Planned,
+    Grow,
 }
 
 /// The results of [`GeneralSlab::grow_if_necessary`].
@@ -1198,26 +1522,16 @@ where
     /// Creates a new growable slab big enough to hold a single element of
     /// `data_slot_count` size with the given `layout`.
     fn new(
-        new_slab_id: SlabId<I>,
-        maybe_slab_item_allocation: &mut Option<SlabItemAllocation<I>>,
         settings: &SlabAllocatorSettings,
         layout: I::Layout,
         data_slot_count: u32,
         padding: u32,
-    ) -> GeneralSlab<I> {
+    ) -> (GeneralSlab<I>, SlabAllocation) {
         let slot_size = layout.slot_size();
-        let max_slots = u32::try_from(settings.max_slab_size / slot_size).unwrap_or(u32::MAX);
-        // The offset allocator rounds its lookup bins. Its virtual range may
-        // need extra slots even when the first allocation fits the byte limit.
-        let min_allocator_slots = offset_allocator::ext::min_allocator_size(data_slot_count);
-        let initial_slab_slot_capacity = settings
-            .min_slab_size
-            .div_ceil(slot_size)
-            .max(u64::from(min_allocator_slots))
-            .min(u64::from(max_slots)) as u32;
-
+        let (initial_slab_slot_capacity, virtual_slots) =
+            initial_capacities(settings, slot_size, data_slot_count);
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slots.max(min_allocator_slots)),
+            allocator: Allocator::new(virtual_slots),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
@@ -1225,19 +1539,65 @@ where
             current_slot_capacity: initial_slab_slot_capacity,
         };
 
-        // This should never fail.
-        if let Some(allocation) = new_slab.allocator.allocate(data_slot_count) {
-            *maybe_slab_item_allocation = Some(SlabItemAllocation {
-                slab_id: new_slab_id,
-                slab_allocation: SlabAllocation {
-                    slot_count: data_slot_count,
-                    allocation,
-                    padding,
-                },
-            });
-        }
+        let allocation = new_slab
+            .allocator
+            .allocate_within(data_slot_count, initial_slab_slot_capacity)
+            .expect("first item must fit in a fresh slab");
+        (
+            new_slab,
+            SlabAllocation {
+                allocation,
+                slot_count: data_slot_count,
+                padding,
+            },
+        )
+    }
 
-        new_slab
+    fn reserve_range(
+        &mut self,
+        slots: u32,
+        padding: u32,
+        placement: Placement,
+        settings: &SlabAllocatorSettings,
+    ) -> Option<SlabAllocation> {
+        // Public slice ranges are u32 element indices, including on layouts
+        // where a slot contains multiple elements.
+        let slot_size = self.element_layout.slot_size();
+        let representable = ((u64::from(u32::MAX) + u64::from(padding))
+            / u64::from(self.element_layout.elements_per_slot()))
+            as u32;
+        let backed = self
+            .buffer
+            .as_ref()
+            .map_or(0, |buffer| (buffer.size() / slot_size) as u32);
+        let limit = match placement {
+            Placement::Backed => backed,
+            Placement::Planned if self.current_slot_capacity <= backed => return None,
+            Placement::Planned => self.current_slot_capacity,
+            Placement::Grow => {
+                let max_slots =
+                    u32::try_from(settings.max_slab_size / slot_size).unwrap_or(u32::MAX);
+                if max_slots <= self.current_slot_capacity {
+                    return None;
+                }
+                max_slots
+            }
+        };
+        let allocation = self
+            .allocator
+            .allocate_within(slots, limit.min(representable))?;
+        if matches!(
+            self.grow_if_necessary(allocation.offset + slots, settings),
+            SlabGrowthResult::CantGrow
+        ) {
+            self.allocator.free(allocation);
+            return None;
+        }
+        Some(SlabAllocation {
+            allocation,
+            slot_count: slots,
+            padding,
+        })
     }
 
     /// Checks to see if the size of this slab is at least `new_size_in_slots`
@@ -1313,17 +1673,19 @@ mod tests {
         }
     }
 
-    /// A four-byte element, one element per slot.
-    #[derive(Clone, PartialEq, Eq, Hash)]
-    struct TestLayout;
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct TestLayout(u64, u32);
+
+    const VERTEX: TestLayout = TestLayout(4, 1);
+    const INDEX: TestLayout = TestLayout(2, 2);
 
     impl SlabItemLayout for TestLayout {
         fn size(&self) -> u64 {
-            4
+            self.0
         }
 
         fn elements_per_slot(&self) -> u32 {
-            1
+            self.1
         }
 
         fn buffer_usages(&self) -> BufferUsages {
@@ -1343,6 +1705,217 @@ mod tests {
         }
     }
 
+    fn request(key: u32, layout: TestLayout, byte_len: u64) -> SlabRequest<TestItem> {
+        SlabRequest {
+            key,
+            layout,
+            byte_len,
+            dedicated: false,
+        }
+    }
+
+    #[test]
+    fn declined_group_restores_every_class_and_existing_range() {
+        let (device, queue) = create_dummy_device();
+        let settings = SlabAllocatorSettings {
+            min_slab_size: 32,
+            max_slab_size: 128,
+            growth_factor: 2.,
+            ..test_settings()
+        };
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let mut initial = allocator.stage_allocation();
+        initial
+            .try_allocate_group(
+                &[request(0, VERTEX, 24), request(1, INDEX, 16)],
+                &settings,
+                |cost| cost == 64,
+            )
+            .unwrap();
+        initial.commit(&device, &queue);
+        let before = allocator.memory_usage();
+        let next_id = allocator.next_slab_id;
+        let vertex_slab = allocator.key_to_slab[&0];
+        let mut stage = allocator.stage_allocation();
+        let mut dedicated = request(6, INDEX, 6);
+        dedicated.dedicated = true;
+        let group = [
+            request(2, VERTEX, 8),
+            request(3, INDEX, 8),
+            request(4, VERTEX, 16),
+            request(5, TestLayout(8, 1), 8),
+            dedicated,
+        ];
+        for _ in 0..3 {
+            // Full 64-byte replacement + new 32-byte slab + dedicated 8.
+            assert_eq!(
+                stage.try_allocate_group(&group, &settings, |cost| {
+                    assert_eq!(cost, 104);
+                    false
+                }),
+                Err(SlabGroupError::Deferred {
+                    additional_buffer_bytes: 104
+                })
+            );
+            assert_eq!(stage.allocator.memory_usage(), before);
+            assert_eq!(stage.allocator.next_slab_id, next_id);
+            assert_eq!(stage.allocator.key_to_slab.len(), 2);
+            assert_eq!(stage.allocator.slab_layouts.len(), 2);
+            assert!(stage.slabs_to_reallocate.is_empty());
+        }
+        stage
+            .try_allocate_group(
+                &[request(2, VERTEX, 8), request(3, INDEX, 16)],
+                &settings,
+                |_| panic!("already backed"),
+            )
+            .unwrap();
+        let Slab::General(slab) = &stage.allocator.slabs[&vertex_slab] else {
+            unreachable!()
+        };
+        assert_eq!(slab.pending_allocations[&2].allocation.offset, 6);
+        stage.commit(&device, &queue);
+        assert_eq!(allocator.memory_usage().created_buffer_bytes, 64);
+    }
+
+    #[test]
+    fn granted_growth_charges_full_replacement_once_then_only_planned_increment() {
+        let (device, queue) = create_dummy_device();
+        let settings = SlabAllocatorSettings {
+            min_slab_size: 16,
+            max_slab_size: 256,
+            growth_factor: 2.,
+            ..test_settings()
+        };
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let mut stage = allocator.stage_allocation();
+        stage
+            .try_allocate_group(
+                &[request(0, VERTEX, 8), request(1, VERTEX, 8)],
+                &settings,
+                |cost| cost == 16,
+            )
+            .unwrap();
+        stage.commit(&device, &queue);
+
+        let mut stage = allocator.stage_allocation();
+        stage
+            .try_allocate_group(&[request(2, VERTEX, 8)], &settings, |cost| cost == 32)
+            .unwrap();
+        stage
+            .try_allocate_group(&[request(3, VERTEX, 8)], &settings, |_| {
+                panic!("already planned")
+            })
+            .unwrap();
+        assert_eq!(
+            stage.try_allocate_group(&[request(4, VERTEX, 4)], &settings, |_| false),
+            Err(SlabGroupError::Deferred {
+                additional_buffer_bytes: 32
+            })
+        );
+        stage
+            .try_allocate_group(&[request(4, VERTEX, 4)], &settings, |cost| cost == 32)
+            .unwrap();
+        assert_eq!(stage.allocator.memory_usage().current_buffer_bytes, 16);
+        let id = stage.allocator.key_to_slab[&0];
+        assert_eq!(stage.slabs_to_reallocate[&id].old_slot_capacity, 4);
+        stage.commit(&device, &queue);
+        let after = allocator.memory_usage();
+        assert_eq!(after.created_buffer_bytes, 16 + 64);
+        assert_eq!(after.detached_buffer_bytes, 16);
+        assert_eq!(after.current_buffer_bytes, 64);
+    }
+
+    #[test]
+    fn group_uses_another_compatible_backing_before_growing_first_candidate() {
+        let (device, queue) = create_dummy_device();
+        let mut settings = SlabAllocatorSettings {
+            min_slab_size: 16,
+            max_slab_size: 128,
+            growth_factor: 2.,
+            ..test_settings()
+        };
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let mut stage = allocator.stage_allocation();
+        stage.allocate(&0, 16, VERTEX, &settings);
+        settings.max_slab_size = 16;
+        stage.allocate(&1, 8, VERTEX, &settings);
+        stage.commit(&device, &queue);
+        assert_ne!(allocator.key_to_slab[&0], allocator.key_to_slab[&1]);
+        settings.max_slab_size = 128;
+        let mut stage = allocator.stage_allocation();
+        stage
+            .try_allocate_group(&[request(2, VERTEX, 8)], &settings, |_| {
+                panic!("backed fit in second slab")
+            })
+            .unwrap();
+        assert_eq!(
+            stage.allocator.key_to_slab[&2],
+            stage.allocator.key_to_slab[&1]
+        );
+        stage.commit(&device, &queue);
+        assert_eq!(allocator.memory_usage().created_buffer_bytes, 32);
+    }
+
+    #[test]
+    fn dedicated_group_prices_aligned_buffers_and_keeps_payload_ranges() {
+        let (device, queue) = create_dummy_device();
+        let settings = SlabAllocatorSettings {
+            large_threshold: 16,
+            ..test_settings()
+        };
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let mut stage = allocator.stage_allocation();
+        let mut forced = request(0, INDEX, 6);
+        forced.dedicated = true;
+        let group = [forced, request(1, INDEX, 18)];
+        stage
+            .try_allocate_group(&group, &settings, |bytes| bytes == 8 + 20)
+            .unwrap();
+        stage.commit(&device, &queue);
+        allocator.copy_element_data(&0, 10, |_| panic!("length mismatch"), &device, &queue);
+        assert_eq!(allocator.memory_usage().dedicated_buffer_bytes, 0);
+        for request in &group {
+            allocator.copy_element_data(
+                &request.key,
+                request.byte_len as usize,
+                |_| {},
+                &device,
+                &queue,
+            );
+            let slice = allocator
+                .slab_allocation_slice(&request.key, allocator.key_to_slab[&request.key])
+                .unwrap();
+            assert_eq!(slice.range.end, (request.byte_len / 2) as u32);
+        }
+        assert_eq!(allocator.memory_usage().dedicated_buffer_bytes, 28);
+    }
+
+    #[test]
+    fn invalid_group_and_duplicate_keys_publish_no_partial_state() {
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let mut stage = allocator.stage_allocation();
+        let settings = test_settings();
+        for (last, error) in [
+            (request(1, INDEX, 4), SlabGroupError::KeyInUse),
+            (request(2, TestLayout(0, 1), 4), SlabGroupError::InvalidSize),
+            (
+                request(2, TestLayout(u64::MAX, 2), 16),
+                SlabGroupError::InvalidSize,
+            ),
+            (request(2, VERTEX, u64::MAX), SlabGroupError::InvalidSize),
+        ] {
+            assert_eq!(
+                stage.try_allocate_group(&[request(1, VERTEX, 4), last], &settings, |_| panic!(
+                    "invalid group"
+                )),
+                Err(error)
+            );
+            assert!(stage.allocator.slabs.is_empty());
+            assert!(stage.allocator.key_to_slab.is_empty());
+        }
+    }
+
     #[test]
     fn rejected_growth_preserves_offsets_and_scheduled_capacity() {
         let mut allocator = SlabAllocator::<TestItem>::new();
@@ -1352,7 +1925,7 @@ mod tests {
             max_slab_size: 61,
             ..test_settings()
         };
-        allocator.allocate(&0, 12, TestLayout, &mut growth, &settings);
+        allocator.allocate(&0, 12, VERTEX, &mut growth, &settings);
         let first = allocator.key_to_slab[&0];
         growth.clear();
 
@@ -1360,7 +1933,7 @@ mod tests {
         // new byte limit allows only eight of them to be physically backed.
         settings.max_slab_size = 45;
         for key in 1..=4 {
-            allocator.allocate(&key, 36, TestLayout, &mut growth, &settings);
+            allocator.allocate(&key, 36, VERTEX, &mut growth, &settings);
             assert_ne!(allocator.key_to_slab[&key], first);
             let Slab::General(slab) = &allocator.slabs[&first] else {
                 unreachable!()
@@ -1374,7 +1947,7 @@ mod tests {
             growth.clear();
         }
 
-        allocator.allocate(&5, 32, TestLayout, &mut growth, &settings);
+        allocator.allocate(&5, 32, VERTEX, &mut growth, &settings);
         assert_eq!(allocator.key_to_slab[&5], first);
         let Slab::General(slab) = &allocator.slabs[&first] else {
             unreachable!()
@@ -1393,14 +1966,14 @@ mod tests {
         };
         let mut allocator = SlabAllocator::<TestItem>::new();
         let mut growth = HashMap::default();
-        allocator.allocate(&0, 132, TestLayout, &mut growth, &settings);
+        allocator.allocate(&0, 132, VERTEX, &mut growth, &settings);
         let first = allocator.key_to_slab[&0];
         let Slab::General(slab) = &allocator.slabs[&first] else {
             unreachable!()
         };
         assert_eq!(slab.current_slot_capacity, 33);
         assert_eq!(slab.pending_allocations[&0].slot_count, 33);
-        allocator.allocate(&1, 4, TestLayout, &mut growth, &settings);
+        allocator.allocate(&1, 4, VERTEX, &mut growth, &settings);
         assert_ne!(allocator.key_to_slab[&1], first);
     }
 
@@ -1416,7 +1989,7 @@ mod tests {
     ) {
         let mut stage = allocator.stage_allocation();
         for key in keys.clone() {
-            stage.allocate(&key, byte_len, TestLayout, &test_settings());
+            stage.allocate(&key, byte_len, VERTEX, &test_settings());
         }
         stage.commit(device, queue);
 
@@ -1445,8 +2018,8 @@ mod tests {
         assert_eq!(allocator.memory_usage(), initial);
 
         let mut stage = allocator.stage_allocation();
-        stage.allocate(&3, 512, TestLayout, &test_settings());
-        stage.allocate_large(&4, TestLayout);
+        stage.allocate(&3, 512, VERTEX, &test_settings());
+        stage.allocate_large(&4, VERTEX);
         stage.commit(&device, &queue);
         let grown = allocator.memory_usage();
         assert_eq!(grown.buffer_count, 1);
@@ -1552,7 +2125,7 @@ mod tests {
     ) {
         let mut stage = allocator.stage_allocation();
         for key in keys {
-            stage.allocate_large(&key, TestLayout);
+            stage.allocate_large(&key, VERTEX);
         }
         stage.commit(device, queue);
     }
