@@ -159,6 +159,7 @@ enum Stage {
 enum UploadState {
     Waiting,
     Ready,
+    /// The source is gone and the current device owns no allocation for it.
     Unallocated(UploadDiscard),
 }
 
@@ -166,6 +167,7 @@ enum UploadState {
 enum UploadDiscard {
     Canceled,
     Rejected,
+    DeviceLost,
 }
 
 struct Job {
@@ -1062,6 +1064,7 @@ impl MeshStream {
             Some(ManagedMeshUploadStatus::Allocated) => return true,
             Some(ManagedMeshUploadStatus::Canceled) => UploadDiscard::Canceled,
             Some(ManagedMeshUploadStatus::Rejected) => UploadDiscard::Rejected,
+            Some(ManagedMeshUploadStatus::DeviceLost) => UploadDiscard::DeviceLost,
             status @ (None | Some(ManagedMeshUploadStatus::Deferred { .. })) => {
                 if self.should_cancel_managed_upload(job, status) {
                     gate.cancel(id);
@@ -1196,8 +1199,8 @@ impl MeshStream {
                 state: UploadState::Unallocated(discard),
             } => {
                 let id = mesh.id();
-                // The allocator discarded its CPU payload without GPU writes.
-                // Unpublished sidecars are private to this job.
+                // The renderer has dropped its source and owns no slices on the
+                // current device. Unpublished sidecars are private to this job.
                 drop(meshes.remove(id));
                 if let Some(skin) = skin.take() {
                     drop(inverse_bindposes.remove(skin.inverse_bindposes.id()));
@@ -1218,7 +1221,12 @@ impl MeshStream {
                         io::Error::other("mesh allocator rejected upload"),
                     );
                 }
-                self.note("discard_upload", tier, Some(r), Some(id), 0, None);
+                let event = if *discard == UploadDiscard::DeviceLost {
+                    "upload_device_lost"
+                } else {
+                    "discard_upload"
+                };
+                self.note(event, tier, Some(r), Some(id), 0, None);
                 return Ok(());
             }
             Stage::Uploading {

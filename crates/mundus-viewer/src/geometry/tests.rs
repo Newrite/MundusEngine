@@ -952,7 +952,11 @@ fn rejected_shadow_upload_keeps_its_host_peak_until_renderer_cleanup() {
 #[test]
 fn unallocated_upload_releases_private_payload_without_retiring_the_incumbent() {
     IoTaskPool::get_or_init(TaskPool::default);
-    for reason in [UploadDiscard::Canceled, UploadDiscard::Rejected] {
+    for reason in [
+        UploadDiscard::Canceled,
+        UploadDiscard::Rejected,
+        UploadDiscard::DeviceLost,
+    ] {
         let (_, account) = crate::memory::install(&mut App::new(), Default::default());
         let mut stream = stream().with_memory(account.clone());
         let mut meshes = Assets::default();
