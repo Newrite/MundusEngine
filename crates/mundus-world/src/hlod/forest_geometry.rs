@@ -1,0 +1,558 @@
+//! Current packed asset variants shared by forest HLOD consumers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+
+use mundus_vfs::{ResourceFingerprint, Vfs};
+use serde::{Deserialize, Serialize};
+
+use super::donors::{DonorCoverage, DonorRecipe, DonorResolver, DonorSelection, ResolvedDonor};
+use super::node_packet::NodePacketBucket;
+use super::{HlodLevel, HlodReadBudget};
+use crate::{
+    BaseAlpha, Bounds, MeshAsset, TextureAsset, WorldError, WorldIndex, WorldRepresentation,
+    invalid, resource_io, validate_id,
+};
+
+pub const FOREST_GEOMETRY_VERSION: u32 = 1;
+pub const FOREST_SOURCE_LOD: usize = 2;
+pub const FOREST_RECIPE_BYTES: u64 = 1 << 20;
+pub const FAR_FOREST_LEVELS: [HlodLevel; 3] =
+    [HlodLevel::Cell256, HlodLevel::Cell512, HlodLevel::Cell1024];
+
+pub fn forest_donor_recipe(profile: &str) -> DonorRecipe<'_> {
+    DonorRecipe {
+        name: "forest-far-geometry",
+        version: FOREST_GEOMETRY_VERSION,
+        profile,
+        tier: FOREST_SOURCE_LOD as u32,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestGeometryRecipe {
+    pub version: u32,
+    pub world: String,
+    pub profile: String,
+    pub assets: Vec<ForestGeometrySelection>,
+    pub limits: ForestGeometryLimits,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestGeometrySelection {
+    pub base: String,
+    /// Nested whole component counts in order of increasing cell width.
+    pub components: [NonZeroUsize; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestGeometryLimits {
+    pub max_assets: NonZeroUsize,
+    pub max_components_per_asset: NonZeroUsize,
+    pub max_triangles_per_asset: NonZeroUsize,
+    pub source_bytes: NonZeroU64,
+    pub world_bytes: NonZeroU64,
+    pub analysis_bytes_per_asset: NonZeroU64,
+    pub staged_bytes: NonZeroU64,
+    pub write_bytes: NonZeroU64,
+}
+
+impl ForestGeometryRecipe {
+    pub fn decode(bytes: &[u8]) -> Result<Self, WorldError> {
+        const RECORD: &str = "forest geometry recipe";
+        let recipe: Self = serde_json::from_slice(bytes).map_err(|source| WorldError::Json {
+            record: RECORD,
+            source,
+        })?;
+        check_version(RECORD, recipe.version)?;
+        validate_id(&recipe.world)?;
+        validate_id(&recipe.profile)?;
+        if recipe.assets.is_empty() || recipe.assets.len() > recipe.limits.max_assets.get() {
+            return Err(invalid(
+                "forest geometry recipe exceeds its asset grant or is empty",
+            ));
+        }
+        let mut bases = BTreeSet::new();
+        for selection in &recipe.assets {
+            validate_id(&selection.base)?;
+            let [fine, mid, coarse] = selection.components;
+            if !bases.insert(&selection.base)
+                || fine.get() > recipe.limits.max_components_per_asset.get()
+                || !(fine > mid && mid > coarse)
+            {
+                return Err(invalid(format!(
+                    "invalid forest geometry selection for {}",
+                    selection.base
+                )));
+            }
+        }
+        Ok(recipe)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestGeometryManifest {
+    pub version: u32,
+    pub world: String,
+    pub profile: String,
+    pub recipe: ForestGeometryFingerprint,
+    pub assets: Vec<ForestGeometryAsset>,
+    pub source_payload_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestGeometryAsset {
+    pub base: String,
+    pub source_mesh: String,
+    pub source_lod: usize,
+    pub source_geometry: [u8; 32],
+    pub source_material: [u8; 32],
+    pub source_mesh_body: ForestGeometryFingerprint,
+    pub source_triangles: usize,
+    pub source_bounds: Bounds,
+    pub color: [f32; 3],
+    pub alpha: BaseAlpha,
+    pub texture: Option<ForestGeometryTexture>,
+    pub mesh: MeshAsset,
+    pub mesh_body: ForestGeometryFingerprint,
+    pub levels: [ForestGeometryLevel; 3],
+}
+
+impl ForestGeometryAsset {
+    /// Reuse the packet's placements and existing material only when both name
+    /// the same effective source. Bases sharing a bucket must all agree on the variant.
+    pub fn matches_bucket(&self, bucket: &NodePacketBucket) -> bool {
+        self.source_mesh == bucket.mesh.id
+            && self.source_lod == bucket.mesh_lod
+            && self.source_mesh_body.resource() == bucket.mesh_body
+            && self.source_bounds == bucket.mesh.bounds
+            && self.source_material == bucket.material_fingerprint
+            && self.color == bucket.color
+            && self.alpha == bucket.alpha
+            && self
+                .texture
+                .as_ref()
+                .map(|tex| (&tex.asset, tex.body.resource()))
+                == bucket.texture.as_ref().map(|(asset, body)| (asset, *body))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestGeometryTexture {
+    pub asset: TextureAsset,
+    pub body: ForestGeometryFingerprint,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestGeometryLevel {
+    pub cell_meters: u32,
+    pub authored_lod: usize,
+    pub variant_lod: usize,
+    pub components: usize,
+    pub triangles: usize,
+    /// Offline diagnostic bound relative to original ordinary LOD 0.
+    pub source_error_m: f32,
+    pub coverage: ForestGeometryCoverage,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestGeometryCoverage {
+    pub views: usize,
+    pub pixels_per_axis: usize,
+    pub worst_iou_with_source_lod2: f64,
+    pub mean_iou_with_source_lod2: f64,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestGeometryFingerprint {
+    pub len: u64,
+    pub digest: [u8; 32],
+}
+
+impl ForestGeometryFingerprint {
+    pub fn resource(self) -> ResourceFingerprint {
+        ResourceFingerprint {
+            len: self.len,
+            digest: self.digest,
+        }
+    }
+}
+
+impl From<ResourceFingerprint> for ForestGeometryFingerprint {
+    fn from(value: ResourceFingerprint) -> Self {
+        Self {
+            len: value.len,
+            digest: value.digest,
+        }
+    }
+}
+
+pub struct ForestGeometry {
+    vfs: Arc<Vfs>,
+    world: Arc<WorldIndex>,
+    manifest: ResourceFingerprint,
+    assets: Vec<ForestGeometryAsset>,
+}
+
+pub struct ForestGeometryVariant<'a> {
+    pub ordinal: usize,
+    pub asset: &'a ForestGeometryAsset,
+    pub level: &'a ForestGeometryLevel,
+}
+
+impl ForestGeometry {
+    /// Open the authored profile against the effective recipe and packed donors.
+    /// The grant covers both metadata records. Mesh and texture bodies are not read.
+    pub fn open(
+        vfs: Arc<Vfs>,
+        world: Arc<WorldIndex>,
+        profile: &str,
+        recipe_key: &str,
+        max_record_bytes: u64,
+    ) -> Result<Option<Self>, WorldError> {
+        validate_id(profile)?;
+        validate_id(&world.id)?;
+        let namespace = format!("forest-geometry/{}/{profile}", world.id);
+        let key = format!("{namespace}/index.json");
+        let manifest_body = match vfs.resource_fingerprint(&key, 0) {
+            Ok(read) => read.fingerprint,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(resource_io(&key, error)),
+        };
+        if !vfs.is_packed_snapshot() || world.representation != WorldRepresentation::Cooked {
+            return Err(invalid(
+                "forest geometry requires an immutable packed cooked world",
+            ));
+        }
+        let recipe_body = fingerprint(&vfs, recipe_key)?;
+        let remaining = max_record_bytes
+            .checked_sub(manifest_body.len)
+            .ok_or_else(|| grant_error(&key, manifest_body.len, max_record_bytes))?;
+        let recipe_grant = remaining.min(FOREST_RECIPE_BYTES);
+        if recipe_body.len > recipe_grant {
+            return Err(grant_error(recipe_key, recipe_body.len, recipe_grant));
+        }
+        let recipe =
+            ForestGeometryRecipe::decode(&read_record(&vfs, recipe_key, recipe_body.len)?)?;
+        const RECORD: &str = "forest geometry manifest";
+        let bytes = read_record(&vfs, &key, manifest_body.len)?;
+        let mut manifest: ForestGeometryManifest =
+            serde_json::from_slice(&bytes).map_err(|source| WorldError::Json {
+                record: RECORD,
+                source,
+            })?;
+        check_version(RECORD, manifest.version)?;
+        if manifest.world != world.id
+            || recipe.world != world.id
+            || recipe.profile != profile
+            || manifest.profile != profile
+            || manifest.recipe.resource() != recipe_body
+            || manifest.assets.len() != recipe.assets.len()
+            || manifest.source_payload_bytes > recipe.limits.source_bytes.get()
+        {
+            return Err(invalid(
+                "forest geometry manifest does not match the effective recipe",
+            ));
+        }
+
+        manifest.assets.sort_unstable_by(|a, b| a.base.cmp(&b.base));
+        let mut selections: BTreeMap<_, _> = recipe
+            .assets
+            .iter()
+            .map(|selection| (selection.base.as_str(), selection.components))
+            .collect();
+        let resolver = DonorResolver::new(&vfs, &world);
+        let coverage = resolver.resolve(
+            forest_donor_recipe(profile),
+            selections.keys().map(|base| DonorSelection {
+                base,
+                mesh_lod: FOREST_SOURCE_LOD,
+                texture_first_mip: 0,
+            }),
+            &mut HlodReadBudget::new(0),
+        )?;
+        let DonorCoverage::Resolved(donors) = coverage else {
+            return Err(invalid("forest geometry has unsupported effective donors"));
+        };
+        let mut staged_remaining = recipe
+            .limits
+            .staged_bytes
+            .get()
+            .checked_sub(manifest_body.len)
+            .ok_or_else(|| {
+                grant_error(&key, manifest_body.len, recipe.limits.staged_bytes.get())
+            })?;
+        for (asset, donor) in manifest.assets.iter().zip(donors.inputs()) {
+            let components = selections.remove(asset.base.as_str()).ok_or_else(|| {
+                invalid(format!("unexpected forest geometry base {}", asset.base))
+            })?;
+            validate_asset(asset, donor, &namespace, profile, components, &vfs)?;
+            if asset.source_triangles > recipe.limits.max_triangles_per_asset.get() {
+                return Err(invalid(format!(
+                    "forest geometry donor {} exceeds its triangle grant",
+                    asset.base
+                )));
+            }
+            staged_remaining = staged_remaining
+                .checked_sub(asset.mesh_body.len)
+                .ok_or_else(|| {
+                    grant_error(&asset.mesh.key, asset.mesh_body.len, staged_remaining)
+                })?;
+        }
+        Ok(Some(Self {
+            vfs,
+            world,
+            manifest: manifest_body,
+            assets: manifest.assets,
+        }))
+    }
+
+    pub fn matches_source(&self, vfs: &Arc<Vfs>, world: &Arc<WorldIndex>) -> bool {
+        Arc::ptr_eq(vfs, &self.vfs) && Arc::ptr_eq(world, &self.world)
+    }
+
+    pub fn assets(&self) -> &[ForestGeometryAsset] {
+        &self.assets
+    }
+
+    pub fn fingerprint(&self) -> ResourceFingerprint {
+        self.manifest
+    }
+
+    pub fn variant(&self, base: &str, level: HlodLevel) -> Option<ForestGeometryVariant<'_>> {
+        let tier = FAR_FOREST_LEVELS
+            .iter()
+            .position(|&candidate| candidate == level)?;
+        let ordinal = self
+            .assets
+            .binary_search_by(|asset| asset.base.as_str().cmp(base))
+            .ok()?;
+        let asset = &self.assets[ordinal];
+        Some(ForestGeometryVariant {
+            ordinal,
+            asset,
+            level: &asset.levels[tier],
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mundus_vfs::Mount;
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires the Coastal packs and the regenerated recipe and far-geometry overlays"]
+    fn forest_geometry_reopens_current_packed_variants() {
+        let root =
+            PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
+        let authored = PathBuf::from(
+            std::env::var_os("MUNDUS_FOREST_FAR_PACKS")
+                .expect("recipe-pack and far-pack directory"),
+        );
+        let mounts = [
+            root.join("target/cooked-placement-pages/coastal-pack"),
+            root.join("artifacts/rtgi-120/far-sun-runtime/spawn-pack"),
+            root.join("artifacts/rtgi-120/sun-horizon-wide/union-pack"),
+            authored.join("recipe-pack"),
+            authored.join("far-pack"),
+        ]
+        .map(|path| Mount::packed(&path).unwrap());
+        let vfs = Arc::new(Vfs::new(mounts.to_vec()));
+        let world =
+            Arc::new(WorldIndex::from_bytes(&vfs.read(crate::WORLD_INDEX_KEY).unwrap()).unwrap());
+        let key = "settings/forest-far-lods.json";
+        let profile = "forest-far";
+        let manifest = "forest-geometry/coastal-highlands/forest-far/index.json";
+        let grant = vfs.resource_len(key).unwrap() + vfs.resource_len(manifest).unwrap();
+        let open =
+            |vfs: Arc<Vfs>, grant| ForestGeometry::open(vfs, world.clone(), profile, key, grant);
+        assert!(matches!(
+            open(vfs.clone(), grant - 1),
+            Err(WorldError::ReadGrant { .. })
+        ));
+        let geometry = open(vfs.clone(), grant).unwrap().unwrap();
+        assert!(geometry.matches_source(&vfs, &world));
+        assert_eq!(geometry.assets().len(), 12);
+        assert!(
+            geometry
+                .variant("valley-oak-crown", HlodLevel::Cell128)
+                .is_none()
+        );
+        for (level, expected) in FAR_FOREST_LEVELS.into_iter().zip([252, 156, 84]) {
+            let crown = geometry.variant("valley-oak-crown", level).unwrap();
+            assert!(matches!(crown.asset.alpha, BaseAlpha::Mask { .. }));
+            assert_eq!(
+                crown.asset.mesh.lods[crown.level.variant_lod].indices,
+                expected
+            );
+            assert_eq!(crown.asset.mesh.bounds, crown.asset.source_bounds);
+            let trunk = geometry.variant("valley-oak-trunk", level).unwrap();
+            assert_eq!(trunk.asset.alpha, BaseAlpha::Opaque {});
+        }
+        assert!(
+            open(Arc::new(Vfs::new(mounts[..4].to_vec())), grant)
+                .unwrap()
+                .is_none()
+        );
+
+        let stale = |resource: &str, bytes: Vec<u8>| {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("inputs");
+            let path = input.join(resource);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            let output = dir.path().join("pack");
+            mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&input).unwrap()]), &output).unwrap();
+            let mut mounts = mounts.to_vec();
+            mounts.push(Mount::packed(&output).unwrap());
+            let result = open(Arc::new(Vfs::new(mounts)), grant);
+            drop(dir);
+            result
+        };
+        let derived = geometry
+            .variant("valley-oak-crown", HlodLevel::Cell256)
+            .unwrap()
+            .asset;
+        for replacement in [
+            &derived.mesh.key,
+            &derived.texture.as_ref().unwrap().asset.key,
+        ] {
+            let mut changed = vfs.read(replacement).unwrap();
+            changed[0] ^= 1;
+            assert!(matches!(
+                stale(replacement, changed),
+                Err(WorldError::Invalid(_))
+            ));
+        }
+        let changed = vfs.read(manifest).unwrap();
+        let mut text = String::from_utf8(changed).unwrap();
+        assert!(text.contains(r#""version": 1"#));
+        text = text.replacen(r#""version": 1"#, r#""version": 0"#, 1);
+        assert!(matches!(
+            stale(manifest, text.into_bytes()),
+            Err(WorldError::Version { .. })
+        ));
+    }
+}
+
+fn validate_asset(
+    asset: &ForestGeometryAsset,
+    donor: &ResolvedDonor<'_>,
+    namespace: &str,
+    profile: &str,
+    components: [NonZeroUsize; 3],
+    vfs: &Vfs,
+) -> Result<(), WorldError> {
+    let source = donor.mesh();
+    let base = donor.base();
+    let expected_texture = donor.texture().map(|tex| (tex.asset, tex.payload.resource));
+    let recorded_texture = asset
+        .texture
+        .as_ref()
+        .map(|tex| (&tex.asset, tex.body.resource()));
+    if asset.base != base.id
+        || asset.source_mesh != source.asset.id
+        || asset.source_lod != FOREST_SOURCE_LOD
+        || asset.source_geometry != donor.geometry_fingerprint()
+        || asset.source_material != donor.material_fingerprint()
+        || asset.source_mesh_body.resource() != source.payload.resource
+        || asset.source_triangles != (source.lod.indices / 3) as usize
+        || asset.source_bounds != source.asset.bounds
+        || asset.color != base.color
+        || asset.alpha != base.alpha
+        || recorded_texture != expected_texture
+    {
+        return Err(invalid(format!(
+            "stale forest geometry donor {}",
+            asset.base
+        )));
+    }
+    let mesh = &asset.mesh;
+    mesh.validate()?;
+    if mesh.id != format!("{profile}-{}-far", asset.base)
+        || mesh.key != format!("{namespace}/{}.mesh", asset.base)
+        || mesh.skin.is_some()
+        || mesh.bounds != asset.source_bounds
+        || mesh.lods.len() != FAR_FOREST_LEVELS.len()
+        || mesh.byte_len() != Some(asset.mesh_body.len)
+        || fingerprint(vfs, &mesh.key)? != asset.mesh_body.resource()
+    {
+        return Err(invalid(format!(
+            "stale or invalid forest geometry body {}",
+            mesh.key
+        )));
+    }
+    let mut previous_indices = source.lod.indices;
+    let mut previous_error = source.lod.error;
+    for (i, level) in asset.levels.iter().enumerate() {
+        let lod = mesh.lods[i];
+        let coverage = &level.coverage;
+        if level.cell_meters != FAR_FOREST_LEVELS[i].width_meters()
+            || level.authored_lod != FOREST_SOURCE_LOD + 1 + i
+            || level.variant_lod != i
+            || level.components != components[i].get()
+            || lod.indices >= previous_indices
+            || level.triangles != (lod.indices / 3) as usize
+            || !level.source_error_m.is_finite()
+            || level.source_error_m < previous_error
+            || coverage.views == 0
+            || coverage.pixels_per_axis == 0
+            || !(0.0 < coverage.worst_iou_with_source_lod2
+                && coverage.worst_iou_with_source_lod2 <= coverage.mean_iou_with_source_lod2
+                && coverage.mean_iou_with_source_lod2 <= 1.0)
+        {
+            return Err(invalid(format!(
+                "invalid forest geometry tier {i} for {}",
+                asset.base
+            )));
+        }
+        previous_indices = lod.indices;
+        previous_error = level.source_error_m;
+    }
+    Ok(())
+}
+
+fn fingerprint(vfs: &Vfs, key: &str) -> Result<ResourceFingerprint, WorldError> {
+    vfs.resource_fingerprint(key, 0)
+        .map(|read| read.fingerprint)
+        .map_err(|error| resource_io(key, error))
+}
+
+fn read_record(vfs: &Vfs, key: &str, len: u64) -> Result<Vec<u8>, WorldError> {
+    vfs.read_range_exact_measured(key, 0..len, len)
+        .map(|read| read.bytes)
+        .map_err(|error| resource_io(key, error))
+}
+
+fn check_version(record: &'static str, found: u32) -> Result<(), WorldError> {
+    if found == FOREST_GEOMETRY_VERSION {
+        Ok(())
+    } else {
+        Err(WorldError::Version {
+            record,
+            found,
+            expected: FOREST_GEOMETRY_VERSION,
+        })
+    }
+}
+
+fn grant_error(key: &str, required_bytes: u64, available_bytes: u64) -> WorldError {
+    WorldError::ReadGrant {
+        key: key.to_string(),
+        required_bytes,
+        available_bytes,
+    }
+}

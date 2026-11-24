@@ -5,134 +5,38 @@ mod silhouette;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::Write;
-use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use mundus_vfs::{DeltaPublication, Mount, ResourceFingerprint, Vfs};
 use mundus_world::hlod::HlodReadBudget;
-use mundus_world::hlod::donors::{
-    DonorCoverage, DonorRecipe, DonorResolver, DonorSelection, ResolvedDonor,
+use mundus_world::hlod::donors::{DonorCoverage, DonorResolver, DonorSelection, ResolvedDonor};
+use mundus_world::hlod::forest_geometry::{
+    FAR_FOREST_LEVELS, FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, FOREST_SOURCE_LOD,
+    ForestGeometryAsset, ForestGeometryFingerprint, ForestGeometryLevel, ForestGeometryLimits,
+    ForestGeometryManifest, ForestGeometryRecipe, ForestGeometrySelection, ForestGeometryTexture,
+    forest_donor_recipe,
 };
 use mundus_world::{
-    BaseAlpha, MeshAsset, MeshGeometry, MeshVertex, TextureAsset, WORLD_INDEX_KEY, WorldIndex,
+    BaseAlpha, MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex,
     WorldRepresentation,
 };
-use serde::{Deserialize, Serialize};
 
 use super::{compact, lod, write_geometry};
-use silhouette::{Alpha, Coverage};
-
-const VERSION: u32 = 1;
-const SOURCE_LOD: usize = 2;
-const RECIPE_BYTES: u64 = 1 << 20;
-const CELL_WIDTHS: [u32; 3] = [256, 512, 1024];
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Recipe {
-    version: u32,
-    world: String,
-    profile: String,
-    assets: Vec<Selection>,
-    limits: Limits,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Selection {
-    base: String,
-    /// Nested complete component counts at 256 m, 512 m and 1024 m.
-    components: [NonZeroUsize; 3],
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Limits {
-    max_assets: NonZeroUsize,
-    max_components_per_asset: NonZeroUsize,
-    max_triangles_per_asset: NonZeroUsize,
-    source_bytes: NonZeroU64,
-    world_bytes: NonZeroU64,
-    analysis_bytes_per_asset: NonZeroU64,
-    staged_bytes: NonZeroU64,
-    write_bytes: NonZeroU64,
-}
+use silhouette::Alpha;
 
 struct RemainingBytes {
     source: u64,
     staged: u64,
 }
 
-#[derive(Serialize)]
-struct Manifest<'a> {
-    version: u32,
-    world: &'a str,
-    profile: &'a str,
-    recipe: Fingerprint,
-    assets: Vec<FarAsset<'a>>,
-    source_payload_bytes: u64,
-}
-
-#[derive(Serialize)]
-struct FarAsset<'a> {
-    base: &'a str,
-    source_mesh: &'a str,
-    source_lod: usize,
-    source_geometry: [u8; 32],
-    source_material: [u8; 32],
-    source_mesh_body: Fingerprint,
-    source_triangles: usize,
-    source_bounds: mundus_world::Bounds,
-    color: [f32; 3],
-    alpha: BaseAlpha,
-    texture: Option<TextureReference<'a>>,
-    mesh: MeshAsset,
-    mesh_body: Fingerprint,
-    levels: Vec<Level>,
-}
-
-#[derive(Serialize)]
-struct TextureReference<'a> {
-    asset: &'a TextureAsset,
-    body: Fingerprint,
-}
-
-#[derive(Serialize)]
-struct Level {
-    cell_meters: u32,
-    authored_lod: usize,
-    variant_lod: usize,
-    components: usize,
-    triangles: usize,
-    /// Conservative geometric bound relative to the original ordinary LOD 0.
-    source_error_m: f32,
-    coverage: Coverage,
-}
-
-#[derive(Serialize)]
-struct Fingerprint {
-    len: u64,
-    digest: [u8; 32],
-}
-
-impl From<ResourceFingerprint> for Fingerprint {
-    fn from(body: ResourceFingerprint) -> Self {
-        Self {
-            len: body.len,
-            digest: body.digest,
-        }
+fn fingerprint(bytes: &[u8]) -> ForestGeometryFingerprint {
+    ResourceFingerprint {
+        len: bytes.len() as u64,
+        digest: *blake3::hash(bytes).as_bytes(),
     }
-}
-
-impl Fingerprint {
-    fn of(bytes: &[u8]) -> Self {
-        Self {
-            len: bytes.len() as u64,
-            digest: *blake3::hash(bytes).as_bytes(),
-        }
-    }
+    .into()
 }
 
 pub(crate) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
@@ -162,26 +66,13 @@ fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Box<dy
     if !source.is_packed_snapshot() {
         return Err("forest LOD cook requires immutable packed donors".into());
     }
-    let recipe_bytes = bounded_record(source, recipe_key, RECIPE_BYTES)?;
-    let recipe: Recipe = serde_json::from_slice(&recipe_bytes)?;
-    if recipe.version != VERSION {
-        return Err(format!(
-            "unsupported forest LOD recipe version {}, expected {VERSION}",
-            recipe.version
-        )
-        .into());
-    }
-    if recipe.assets.is_empty() || recipe.assets.len() > recipe.limits.max_assets.get() {
-        return Err("forest LOD recipe exceeds its asset grant or is empty".into());
-    }
+    let recipe_bytes = bounded_record(source, recipe_key, FOREST_RECIPE_BYTES)?;
+    let recipe = ForestGeometryRecipe::decode(&recipe_bytes)?;
     let selections: BTreeMap<_, _> = recipe
         .assets
         .iter()
         .map(|selection| (selection.base.as_str(), selection))
         .collect();
-    if selections.len() != recipe.assets.len() {
-        return Err("duplicate forest LOD base in recipe".into());
-    }
     let world_bytes = bounded_record(source, WORLD_INDEX_KEY, recipe.limits.world_bytes.get())?;
     let world = WorldIndex::from_bytes(&world_bytes)?;
     if world.id != recipe.world || world.representation != WorldRepresentation::Cooked {
@@ -189,15 +80,10 @@ fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Box<dy
     }
     let resolver = DonorResolver::new(source, &world);
     let donors = resolver.resolve(
-        DonorRecipe {
-            name: "forest-far-geometry",
-            version: VERSION,
-            profile: &recipe.profile,
-            tier: SOURCE_LOD as u32,
-        },
+        forest_donor_recipe(&recipe.profile),
         selections.keys().map(|&base| DonorSelection {
             base,
-            mesh_lod: SOURCE_LOD,
+            mesh_lod: FOREST_SOURCE_LOD,
             texture_first_mip: 0,
         }),
         &mut HlodReadBudget::new(0),
@@ -242,11 +128,11 @@ fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Box<dy
         );
         assets.push(asset);
     }
-    let manifest = Manifest {
-        version: VERSION,
-        world: &recipe.world,
-        profile: &recipe.profile,
-        recipe: Fingerprint::of(&recipe_bytes),
+    let manifest = ForestGeometryManifest {
+        version: FOREST_GEOMETRY_VERSION,
+        world: recipe.world.clone(),
+        profile: recipe.profile.clone(),
+        recipe: fingerprint(&recipe_bytes),
         assets,
         source_payload_bytes: recipe.limits.source_bytes.get() - remaining.source,
     };
@@ -316,15 +202,15 @@ fn charge(remaining: &mut u64, bytes: u64, why: &str) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-fn build_asset<'a>(
+fn build_asset(
     vfs: &Vfs,
-    donor: &ResolvedDonor<'a>,
-    selection: &Selection,
+    donor: &ResolvedDonor<'_>,
+    selection: &ForestGeometrySelection,
     namespace: &str,
     profile: &str,
-    limits: &Limits,
+    limits: &ForestGeometryLimits,
     remaining: &mut RemainingBytes,
-) -> Result<(FarAsset<'a>, Vec<u8>), Box<dyn Error>> {
+) -> Result<(ForestGeometryAsset, Vec<u8>), Box<dyn Error>> {
     let source = donor.mesh();
     let source_triangles = (source.lod.indices / 3) as usize;
     if source_triangles > limits.max_triangles_per_asset.get() {
@@ -338,7 +224,7 @@ fn build_asset<'a>(
         body.resource.len,
         &mut remaining.source,
     )?;
-    let detail = source.asset.decode_lod(SOURCE_LOD, &bytes)?;
+    let detail = source.asset.decode_lod(FOREST_SOURCE_LOD, &bytes)?;
     let mask = match (donor.base().alpha, donor.texture()) {
         (BaseAlpha::Mask { cutoff }, Some(texture)) => {
             let width = texture.asset.width as u64;
@@ -369,11 +255,8 @@ fn build_asset<'a>(
         _ => return Err("forest LOD mesh needs opaque or textured masked material".into()),
     };
     let components = components(&detail, mask.is_some())?;
-    let counts = selection.components.map(NonZeroUsize::get);
-    if components.len() > limits.max_components_per_asset.get()
-        || counts[0] >= components.len()
-        || !counts.windows(2).all(|pair| pair[0] > pair[1])
-    {
+    let counts = selection.components.map(|count| count.get());
+    if components.len() > limits.max_components_per_asset.get() || counts[0] >= components.len() {
         return Err(format!(
             "{} has invalid component coverage or exceeded its component grant",
             donor.base().id
@@ -398,12 +281,13 @@ fn build_asset<'a>(
         key: format!("{namespace}/{}.mesh", donor.base().id),
         bounds: source.asset.bounds,
         skin: None,
-        lods: Vec::with_capacity(CELL_WIDTHS.len()),
+        lods: Vec::with_capacity(FAR_FOREST_LEVELS.len()),
     };
-    let mut levels = Vec::new();
+    let mut levels = Vec::with_capacity(FAR_FOREST_LEVELS.len());
     let mut payload = Vec::new();
     let mut previous_bound: f32 = 0.0;
-    for (variant_lod, (cell_meters, count)) in CELL_WIDTHS.into_iter().zip(counts).enumerate() {
+    for (variant_lod, (cell_meters, count)) in FAR_FOREST_LEVELS.into_iter().zip(counts).enumerate()
+    {
         let indices = analysis.order[..count]
             .iter()
             .flat_map(|&index| components[index].iter().copied())
@@ -419,9 +303,9 @@ fn build_asset<'a>(
             .ok_or("invalid derived forest LOD geometry length")?;
         charge(&mut remaining.staged, level_bytes, &mesh.key)?;
         write_geometry(&mut payload, &geometry)?;
-        levels.push(Level {
-            cell_meters,
-            authored_lod: variant_lod + SOURCE_LOD + 1,
+        levels.push(ForestGeometryLevel {
+            cell_meters: cell_meters.width_meters(),
+            authored_lod: variant_lod + FOREST_SOURCE_LOD + 1,
             variant_lod,
             components: count,
             triangles: geometry.indices.len() / 3,
@@ -440,10 +324,10 @@ fn build_asset<'a>(
         mesh.decode_lod(level, &payload[range.start as usize..range.end as usize])?;
     }
     Ok((
-        FarAsset {
-            base: &donor.base().id,
-            source_mesh: &source.asset.id,
-            source_lod: SOURCE_LOD,
+        ForestGeometryAsset {
+            base: donor.base().id.clone(),
+            source_mesh: source.asset.id.clone(),
+            source_lod: FOREST_SOURCE_LOD,
             source_geometry: donor.geometry_fingerprint(),
             source_material: donor.material_fingerprint(),
             source_mesh_body: body.resource.into(),
@@ -451,13 +335,15 @@ fn build_asset<'a>(
             source_bounds: mesh.bounds,
             color: donor.base().color,
             alpha: donor.base().alpha,
-            texture: donor.texture().map(|texture| TextureReference {
-                asset: texture.asset,
+            texture: donor.texture().map(|texture| ForestGeometryTexture {
+                asset: texture.asset.clone(),
                 body: texture.payload.resource.into(),
             }),
             mesh,
-            mesh_body: Fingerprint::of(&payload),
-            levels,
+            mesh_body: fingerprint(&payload),
+            levels: levels
+                .try_into()
+                .map_err(|_| "invalid forest LOD tier count")?,
         },
         payload,
     ))

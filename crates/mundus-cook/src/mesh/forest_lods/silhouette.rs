@@ -5,7 +5,7 @@ use std::error::Error;
 use std::f64::consts::TAU;
 
 use mundus_world::MeshVertex;
-use serde::Serialize;
+use mundus_world::hlod::forest_geometry::ForestGeometryCoverage;
 
 const SIDE: usize = 48;
 const WORDS: usize = (SIDE * SIDE).div_ceil(u64::BITS as usize);
@@ -28,14 +28,6 @@ impl Alpha {
     }
 }
 
-#[derive(Serialize)]
-pub(super) struct Coverage {
-    views: usize,
-    pixels_per_axis: usize,
-    worst_iou_with_source_lod2: f64,
-    mean_iou_with_source_lod2: f64,
-}
-
 pub(super) struct Analysis {
     pub order: Vec<usize>,
     masks: Vec<Vec<u64>>,
@@ -43,7 +35,7 @@ pub(super) struct Analysis {
 }
 
 impl Analysis {
-    pub fn coverage(&self, count: usize) -> Result<Coverage, Box<dyn Error>> {
+    pub fn coverage(&self, count: usize) -> Result<ForestGeometryCoverage, Box<dyn Error>> {
         let mut selected = vec![0; self.source.len()];
         for &part in &self.order[..count] {
             union(&mut selected, &self.masks[part]);
@@ -65,7 +57,7 @@ impl Analysis {
             minimum = minimum.min(iou);
             sum += iou;
         }
-        Ok(Coverage {
+        Ok(ForestGeometryCoverage {
             views: VIEWS,
             pixels_per_axis: SIDE,
             worst_iou_with_source_lod2: minimum,
