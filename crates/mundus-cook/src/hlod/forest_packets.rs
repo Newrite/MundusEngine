@@ -437,6 +437,7 @@ mod tests {
     use super::*;
     use mundus_world::{CookOptions, WORLD_INDEX_KEY, WorldIndex};
     use std::fs;
+    use std::io::Write;
 
     fn policy_record() -> serde_json::Value {
         serde_json::json!({
@@ -531,20 +532,21 @@ mod tests {
                 scene["grass_patches"] = serde_json::json!([]);
                 Ok(serde_json::to_vec(&scene).unwrap())
             },
-            |key, bytes| {
-                use std::io::Write;
-                file(key)?.write_all(bytes)
-            },
+            |key, bytes| file(key)?.write_all(bytes),
             |key, len| {
                 source.copy_exact_to(key, len, &mut file(key)?)?;
                 Ok(())
             },
         )
         .unwrap();
-        fs::write(stage.join(POLICY_KEY), record.to_string()).unwrap();
-        fs::write(
-            stage.join(BANDS),
-            br#"{
+        file(POLICY_KEY)
+            .unwrap()
+            .write_all(record.to_string().as_bytes())
+            .unwrap();
+        file(BANDS)
+            .unwrap()
+            .write_all(
+                br#"{
             "version": 2,
             "cell_128": {"enter_meters": 100, "exit_meters": 80,
                          "prefetch_enter_meters": 90, "prefetch_exit_meters": 90},
@@ -555,8 +557,8 @@ mod tests {
             "cell_1024": {"enter_meters": 1000, "exit_meters": 900,
                           "prefetch_enter_meters": 950, "prefetch_exit_meters": 950}
         }"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
         let packed = root.path().join("packed");
         mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&stage).unwrap()]), &packed).unwrap();
         let vfs = Vfs::new(vec![Mount::packed(&packed).unwrap()]);
