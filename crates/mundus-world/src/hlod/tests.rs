@@ -15,6 +15,8 @@ use super::donors::geometry::GroupPlacementBases;
 use super::placement_contributions::{LeafPlacementContribution, PlacementShardContributions};
 use super::*;
 
+mod node_packet_coastal;
+
 const MODEL: &str = "assets/tree.mesh";
 const SPACE: &str = "coast";
 
