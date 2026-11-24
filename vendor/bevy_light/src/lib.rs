@@ -61,6 +61,8 @@ pub use directional_light::{
     update_directional_light_frusta, DirectionalLight, DirectionalLightShadowMap,
     DirectionalLightTexture, SunDisk,
 };
+pub mod directional_shadow_candidates;
+use directional_shadow_candidates::{DirectionalShadowScopeVisibility, DirectionalShadowView};
 mod rect_light;
 pub use rect_light::RectLight;
 /// Provides gizmo drawing for visualizing light positions.
@@ -343,6 +345,7 @@ pub fn check_dir_light_mesh_visibility(
     mut commands: Commands,
     mut directional_lights: Query<
         (
+            Entity,
             &DirectionalLight,
             &CascadesFrusta,
             &mut CascadesVisibleEntities,
@@ -371,11 +374,19 @@ pub fn check_dir_light_mesh_visibility(
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
     mut defer_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
     mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
+    mut scoped: DirectionalShadowScopeVisibility,
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
+    let scopes = scoped.begin();
 
-    for (directional_light, frusta, mut visible_entities, maybe_view_mask, light_view_visibility) in
-        &mut directional_lights
+    for (
+        light,
+        directional_light,
+        frusta,
+        mut visible_entities,
+        maybe_view_mask,
+        light_view_visibility,
+    ) in &mut directional_lights
     {
         let mut views_to_remove = Vec::new();
         for (view, cascade_view_entities) in &mut visible_entities.entities {
@@ -406,6 +417,20 @@ pub fn check_dir_light_mesh_visibility(
         let view_mask = maybe_view_mask.unwrap_or_default();
 
         for (view, view_frusta) in &frusta.frusta {
+            if scoped.check(
+                &scopes,
+                DirectionalShadowView {
+                    camera: *view,
+                    light,
+                },
+                view_mask,
+                view_frusta,
+                visible_entity_ranges,
+                visible_entities.entities.get_mut(view).unwrap(),
+                &defer_visible_entities_queue,
+            ) {
+                continue;
+            }
             // Resize any per-thread buffer left at a stale state from a prior frame.
             // Threads receiving no work this frame won't run the `init` closure from `par_iter`, and without this
             // their buffer might be indexed out-of-bounds during collection if the number of cascades has increased.

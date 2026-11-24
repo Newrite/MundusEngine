@@ -1,0 +1,686 @@
+//! Optional CPU shadow visibility scopes for directional-light cascades.
+
+use bevy_camera::{
+    primitives::{Aabb, CascadesFrusta, Frustum},
+    visibility::{
+        InheritedVisibility, NoCpuCulling, NoFrustumCulling, RenderLayers, VisibilityRange,
+        VisibleEntityRanges, VisibleMeshEntities,
+    },
+};
+use bevy_ecs::{
+    change_detection::{DetectChanges, Tick},
+    entity::{EntityHashMap, EntityHashSet},
+    prelude::*,
+    system::SystemParam,
+};
+use bevy_math::Affine3A;
+use bevy_mesh::Mesh3d;
+use bevy_transform::components::GlobalTransform;
+use bevy_utils::Parallel;
+use core::mem;
+use std::{collections::BTreeMap, sync::Arc};
+
+use crate::{DirectionalLight, NotShadowCaster};
+
+/// A stock directional shadow caster belonging to an aggregate scope entity.
+/// This relationship does not change its ordinary ECS hierarchy.
+#[derive(Component)]
+#[relationship(relationship_target = DirectionalShadowCandidates)]
+pub struct DirectionalShadowCandidateOf(pub Entity);
+
+/// Current stock casters of a scope, maintained by the ECS relationship.
+#[derive(Component)]
+#[relationship_target(relationship = DirectionalShadowCandidateOf)]
+pub struct DirectionalShadowCandidates(EntityHashSet);
+
+/// A physical camera and directional light pair.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DirectionalShadowView {
+    /// Main-world camera entity.
+    pub camera: Entity,
+    /// Main-world directional-light entity.
+    pub light: Entity,
+}
+
+/// Retained ordinary residuals for an exact scope membership revision.
+/// Obtain it from [`DirectionalShadowScopeReader::prepare`].
+#[derive(Clone)]
+pub struct DirectionalShadowScope {
+    root: Entity,
+    changed: Tick,
+    member_count: usize,
+    cascade_count: usize,
+    residuals: Arc<BTreeMap<usize, Arc<[Entity]>>>,
+}
+
+/// Authenticates residuals against the current ECS scope membership.
+#[derive(SystemParam)]
+pub struct DirectionalShadowScopeReader<'w, 's> {
+    scopes: Query<'w, 's, Ref<'static, DirectionalShadowCandidates>>,
+    lights: Query<'w, 's, &'static CascadesFrusta, With<DirectionalLight>>,
+}
+
+impl DirectionalShadowScopeReader<'_, '_> {
+    /// Prepare the ordinary residuals of authorized replacement cascades.
+    /// An empty list expressly replaces the entire scope for that cascade.
+    /// Missing cascades use the scope's stock originals. Input indices must be
+    /// unique and in range. Lists must be sorted and unique. Their total length
+    /// must fit `candidate_limit`.
+    pub fn prepare(
+        &self,
+        root: Entity,
+        cascade_count: usize,
+        mut candidate_limit: usize,
+        residuals: impl IntoIterator<Item = (usize, Arc<[Entity]>)>,
+    ) -> Option<DirectionalShadowScope> {
+        let members = self.scopes.get(root).ok()?;
+        let mut retained = BTreeMap::new();
+        for (cascade, ids) in residuals {
+            candidate_limit = candidate_limit.checked_sub(ids.len())?;
+            if cascade >= cascade_count
+                || !ids.windows(2).all(|pair| pair[0] < pair[1])
+                || !ids.iter().all(|id| members.0.contains(id))
+                || retained.insert(cascade, ids).is_some()
+            {
+                return None;
+            }
+        }
+        Some(DirectionalShadowScope {
+            root,
+            changed: members.last_changed(),
+            member_count: members.0.len(),
+            cascade_count,
+            residuals: Arc::new(retained),
+        })
+    }
+
+    /// Publish a prepared scope for the current physical view and its exact
+    /// cascade frusta. The caller owns replacement coverage and aggregate
+    /// bounds. When supplied, the bounds must enclose every bounded caster in
+    /// the scope. The most recent publication for the root and view wins.
+    pub fn publish(
+        &self,
+        selections: &mut DirectionalShadowCandidateScopes,
+        view: DirectionalShadowView,
+        scope: &DirectionalShadowScope,
+        bounds: Option<Aabb>,
+    ) -> bool {
+        let Ok(members) = self.scopes.get(scope.root) else {
+            return false;
+        };
+        let Some(frusta) = self
+            .lights
+            .get(view.light)
+            .ok()
+            .and_then(|light| light.frusta.get(&view.camera))
+        else {
+            return false;
+        };
+        if frusta.len() != scope.cascade_count || !scope.matches(&members) {
+            return false;
+        }
+        let bounds = bounds.filter(|bound| {
+            bound.center.is_finite()
+                && bound.half_extents.is_finite()
+                && bound.half_extents.min_element() >= 0.
+        });
+        selections.pending.entry(view).or_default().insert(
+            scope.root,
+            Publication {
+                scope: scope.clone(),
+                bounds,
+                frusta: frusta.clone(),
+            },
+        );
+        true
+    }
+}
+
+impl DirectionalShadowScope {
+    fn matches(&self, members: &Ref<DirectionalShadowCandidates>) -> bool {
+        members.last_changed() == self.changed && members.0.len() == self.member_count
+    }
+}
+
+struct Publication {
+    scope: DirectionalShadowScope,
+    bounds: Option<Aabb>,
+    frusta: Vec<Frustum>,
+}
+
+/// Per-pass opt-in directional shadow candidate publications and diagnostics.
+///
+/// Publish in `PostUpdate` after [`crate::SimulationLightSystems::UpdateLightFrusta`]
+/// and before [`crate::check_dir_light_mesh_visibility`]. The check consumes
+/// publications once. The owner publishes current replacement coverage and
+/// world-space aggregate bounds enclosing every bounded caster in the scope.
+/// Pass no bounds when that proof is unavailable. Ordinary camera, point, and
+/// spot-light visibility continue independently.
+#[derive(Resource, Default)]
+pub struct DirectionalShadowCandidateScopes {
+    pending: BTreeMap<DirectionalShadowView, EntityHashMap<Publication>>,
+    stats: BTreeMap<DirectionalShadowView, DirectionalShadowScopeStats>,
+}
+
+impl DirectionalShadowCandidateScopes {
+    /// Work recorded for the view in the most recent scoped check.
+    pub fn stats(&self, view: DirectionalShadowView) -> Option<&DirectionalShadowScopeStats> {
+        self.stats.get(&view)
+    }
+}
+
+/// CPU candidate work recorded per physical camera/light pair.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DirectionalShadowScopeStats {
+    /// Rows visited by the unmanaged and stock-exception query.
+    pub stock_visits: usize,
+    /// Aggregate-cascade tests before selecting lists.
+    pub aggregate_tests: usize,
+    /// Stock scope IDs visited once for all unresolved cascades.
+    pub original_visits: usize,
+    /// Residual IDs visited in the published cascade lists.
+    pub residual_visits: usize,
+    /// Entity frustum tests in the scoped check.
+    pub frustum_tests: usize,
+}
+
+type Caster<'w> = (
+    Entity,
+    &'w InheritedVisibility,
+    Option<&'w RenderLayers>,
+    Option<&'w Aabb>,
+    Option<&'w GlobalTransform>,
+    bool,
+    bool,
+    Option<&'w DirectionalShadowCandidateOf>,
+);
+
+type CasterData = (
+    Entity,
+    &'static InheritedVisibility,
+    Option<&'static RenderLayers>,
+    Option<&'static Aabb>,
+    Option<&'static GlobalTransform>,
+    Has<VisibilityRange>,
+    Has<NoFrustumCulling>,
+    Option<&'static DirectionalShadowCandidateOf>,
+);
+
+type CasterFilter = (
+    Without<NotShadowCaster>,
+    Without<DirectionalLight>,
+    Without<NoCpuCulling>,
+    With<Mesh3d>,
+);
+
+#[derive(Default)]
+struct Visible {
+    lists: Vec<Vec<Entity>>,
+    shared: Vec<Entity>,
+    stats: DirectionalShadowScopeStats,
+}
+
+#[derive(SystemParam)]
+pub struct DirectionalShadowScopeVisibility<'w, 's> {
+    selections: Option<ResMut<'w, DirectionalShadowCandidateScopes>>,
+    scopes: Query<'w, 's, (Entity, Ref<'static, DirectionalShadowCandidates>)>,
+    stock: Query<
+        'w,
+        's,
+        CasterData,
+        (
+            CasterFilter,
+            Or<(
+                Without<DirectionalShadowCandidateOf>,
+                With<NoFrustumCulling>,
+                Without<Aabb>,
+                Without<GlobalTransform>,
+            )>,
+        ),
+    >,
+    bounded: Query<
+        'w,
+        's,
+        CasterData,
+        (
+            CasterFilter,
+            With<DirectionalShadowCandidateOf>,
+            With<Aabb>,
+            With<GlobalTransform>,
+            Without<NoFrustumCulling>,
+        ),
+    >,
+    queues: Local<'s, Parallel<Visible>>,
+}
+
+pub(super) struct FrameScopes(BTreeMap<DirectionalShadowView, EntityHashMap<Publication>>);
+
+impl DirectionalShadowScopeVisibility<'_, '_> {
+    pub(super) fn begin(&mut self) -> FrameScopes {
+        let pending = self
+            .selections
+            .as_deref_mut()
+            .map_or_else(BTreeMap::new, |state| {
+                state.stats.clear();
+                mem::take(&mut state.pending)
+            });
+        FrameScopes(pending)
+    }
+
+    pub(super) fn check(
+        &mut self,
+        frame: &FrameScopes,
+        view: DirectionalShadowView,
+        mask: &RenderLayers,
+        frusta: &[Frustum],
+        ranges: Option<&VisibleEntityRanges>,
+        output: &mut [VisibleMeshEntities],
+        shared: &Parallel<Vec<Entity>>,
+    ) -> bool {
+        let Some(published) = frame.0.get(&view) else {
+            return false;
+        };
+        let current: EntityHashMap<_> = published
+            .iter()
+            .filter_map(|(&root, publication)| {
+                let (_, members) = self.scopes.get(root).ok()?;
+                (publication.scope.matches(&members)
+                    && publication.frusta.len() == frusta.len()
+                    && publication
+                        .frusta
+                        .iter()
+                        .zip(frusta)
+                        .all(|(a, b)| a.0 == b.0))
+                .then_some((root, publication))
+            })
+            .collect();
+        if current.is_empty() {
+            return false;
+        }
+        let world = View {
+            camera: view.camera,
+            mask,
+            frusta,
+            ranges,
+        };
+        let queues = &*self.queues;
+        self.stock.par_iter().for_each_init(
+            || {
+                let mut queue = queues.borrow_local_mut();
+                queue.lists.resize(frusta.len(), Vec::new());
+                queue
+            },
+            |queue, item| {
+                queue.stats.stock_visits += 1;
+                let entity = item.0;
+                let policy = item.7.and_then(|owner| current.get(&owner.0));
+                world.admit(
+                    item,
+                    (0..frusta.len()).filter(|cascade| {
+                        policy
+                            .and_then(|p| p.scope.residuals.get(cascade))
+                            .is_none_or(|ids| ids.binary_search(&entity).is_ok())
+                    }),
+                    queue,
+                );
+            },
+        );
+        {
+            let mut queue = self.queues.borrow_local_mut();
+            queue.lists.resize(frusta.len(), Vec::new());
+            let mut ordinary = Vec::new();
+            let mut residuals = Vec::new();
+            for (root, members) in &self.scopes {
+                ordinary.clear();
+                residuals.clear();
+                let policy = current.get(&root);
+                for (cascade, frustum) in frusta.iter().enumerate() {
+                    if let Some(bounds) = policy.and_then(|p| p.bounds.as_ref()) {
+                        queue.stats.aggregate_tests += 1;
+                        if !frustum.intersects_obb(bounds, &Affine3A::IDENTITY, false, true) {
+                            continue;
+                        }
+                    }
+                    if let Some(ids) = policy.and_then(|p| p.scope.residuals.get(&cascade)) {
+                        residuals.push((cascade, ids));
+                    } else {
+                        ordinary.push(cascade);
+                    }
+                }
+                if !ordinary.is_empty() {
+                    for &id in &members.0 {
+                        queue.stats.original_visits += 1;
+                        if let Ok(item) = self.bounded.get(id) {
+                            world.admit(item, ordinary.iter().copied(), &mut queue);
+                        }
+                    }
+                }
+                for &(cascade, ids) in &residuals {
+                    for &id in ids.iter() {
+                        queue.stats.residual_visits += 1;
+                        if let Ok(item) = self.bounded.get(id) {
+                            world.admit(item, [cascade], &mut queue);
+                        }
+                    }
+                }
+            }
+        }
+        for list in output.iter_mut() {
+            list.entities.clear();
+        }
+        let mut shared = shared.borrow_local_mut();
+        let mut stats = DirectionalShadowScopeStats::default();
+        for queue in self.queues.iter_mut() {
+            for (list, found) in output.iter_mut().zip(&mut queue.lists) {
+                list.entities.append(found);
+            }
+            shared.append(&mut queue.shared);
+            let recorded = mem::take(&mut queue.stats);
+            stats.stock_visits += recorded.stock_visits;
+            stats.aggregate_tests += recorded.aggregate_tests;
+            stats.original_visits += recorded.original_visits;
+            stats.residual_visits += recorded.residual_visits;
+            stats.frustum_tests += recorded.frustum_tests;
+        }
+        for list in output {
+            list.shrink();
+            list.entities.sort_unstable();
+        }
+        if let Some(state) = self.selections.as_deref_mut() {
+            state.stats.insert(view, stats);
+        }
+        true
+    }
+}
+
+struct View<'a> {
+    camera: Entity,
+    mask: &'a RenderLayers,
+    frusta: &'a [Frustum],
+    ranges: Option<&'a VisibleEntityRanges>,
+}
+
+impl View<'_> {
+    fn admit(
+        &self,
+        (entity, inherited, layers, aabb, transform, has_range, no_culling, _): Caster<'_>,
+        cascades: impl IntoIterator<Item = usize>,
+        output: &mut Visible,
+    ) {
+        if !inherited.get()
+            || !self.mask.intersects(layers.unwrap_or_default())
+            || (has_range
+                && self
+                    .ranges
+                    .is_some_and(|ranges| !ranges.entity_is_in_range_of_view(entity, self.camera)))
+        {
+            return;
+        }
+        let bounds = aabb
+            .zip(transform)
+            .filter(|_| !no_culling)
+            .map(|(aabb, transform)| (aabb, transform.affine()));
+        let mut any = false;
+        for cascade in cascades {
+            if let Some((aabb, transform)) = &bounds {
+                output.stats.frustum_tests += 1;
+                // A caster may lie before the directional shadow's near plane.
+                if !self.frusta[cascade].intersects_obb(aabb, transform, false, true) {
+                    continue;
+                }
+            }
+            output.lists[cascade].push(entity);
+            any = true;
+        }
+        if any {
+            output.shared.push(entity);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy_app::{App, PostUpdate, TaskPoolPlugin};
+    use bevy_camera::visibility::{CascadesVisibleEntities, ViewVisibility};
+    use bevy_ecs::system::SystemState;
+    use bevy_math::{Vec3, Vec3A, Vec4};
+    use bevy_shape::{HalfSpace, ViewFrustum};
+
+    use super::*;
+    use crate::check_dir_light_mesh_visibility;
+
+    fn frustum(center_x: f32) -> Frustum {
+        Frustum(ViewFrustum {
+            half_spaces: [
+                Vec4::new(1., 0., 0., 4. - center_x),
+                Vec4::new(-1., 0., 0., 4. + center_x),
+                Vec4::new(0., 1., 0., 4.),
+                Vec4::new(0., -1., 0., 4.),
+                Vec4::new(0., 0., -1., -5.),
+                Vec4::new(0., 0., 1., 100.),
+            ]
+            .map(HalfSpace::new),
+        })
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugins(TaskPoolPlugin::default())
+            .init_resource::<DirectionalShadowCandidateScopes>()
+            .add_systems(PostUpdate, check_dir_light_mesh_visibility);
+        app
+    }
+
+    fn light(app: &mut App, views: impl IntoIterator<Item = (Entity, Vec<Frustum>)>) -> Entity {
+        app.world_mut()
+            .spawn((
+                DirectionalLight {
+                    shadow_maps_enabled: true,
+                    ..Default::default()
+                },
+                CascadesFrusta {
+                    frusta: views.into_iter().collect(),
+                },
+                ViewVisibility::VISIBLE,
+            ))
+            .id()
+    }
+
+    fn caster(app: &mut App, root: Entity, x: f32) -> Entity {
+        app.world_mut()
+            .spawn((
+                Mesh3d::default(),
+                DirectionalShadowCandidateOf(root),
+                Aabb {
+                    center: Vec3A::ZERO,
+                    half_extents: Vec3A::splat(0.25),
+                },
+                GlobalTransform::from_translation(Vec3::new(x, 0., 0.)),
+                InheritedVisibility::VISIBLE,
+                ViewVisibility::HIDDEN,
+            ))
+            .id()
+    }
+
+    fn prepare(
+        app: &mut App,
+        root: Entity,
+        count: usize,
+        residuals: impl IntoIterator<Item = (usize, Arc<[Entity]>)>,
+    ) -> DirectionalShadowScope {
+        let mut state = SystemState::<DirectionalShadowScopeReader>::new(app.world_mut());
+        state
+            .get(app.world())
+            .unwrap()
+            .prepare(root, count, 16, residuals)
+            .unwrap()
+    }
+
+    fn publish(app: &mut App, view: DirectionalShadowView, scope: &DirectionalShadowScope) -> bool {
+        let mut state = SystemState::<(
+            DirectionalShadowScopeReader,
+            ResMut<DirectionalShadowCandidateScopes>,
+        )>::new(app.world_mut());
+        let (reader, mut selections) = state.get_mut(app.world_mut()).unwrap();
+        reader.publish(
+            &mut selections,
+            view,
+            scope,
+            Some(Aabb {
+                center: Vec3A::ZERO,
+                half_extents: Vec3A::splat(2.),
+            }),
+        )
+    }
+
+    fn visible(app: &App, view: DirectionalShadowView, cascade: usize, caster: Entity) -> bool {
+        app.world()
+            .get::<CascadesVisibleEntities>(view.light)
+            .unwrap()
+            .entities[&view.camera][cascade]
+            .entities
+            .contains(&caster)
+    }
+
+    #[test]
+    fn a_current_scope_only_replaces_its_published_cascade_and_preserves_shared_visibility() {
+        let mut app = app();
+        let camera = app.world_mut().spawn_empty().id();
+        let other_eye = app.world_mut().spawn_empty().id();
+        let root = app.world_mut().spawn_empty().id();
+        let other_root = app.world_mut().spawn_empty().id();
+        let sun = light(
+            &mut app,
+            [
+                (camera, vec![frustum(20.), frustum(0.), frustum(0.)]),
+                (other_eye, vec![frustum(0.)]),
+            ],
+        );
+        let other_sun = light(&mut app, [(camera, vec![frustum(0.)])]);
+        let first = caster(&mut app, root, -1.);
+        let residual = caster(&mut app, root, 1.);
+        let unrelated = caster(&mut app, other_root, 0.);
+        assert!(!frustum(0.).intersects_obb(
+            app.world().get::<Aabb>(first).unwrap(),
+            &app.world().get::<GlobalTransform>(first).unwrap().affine(),
+            true,
+            true
+        ));
+
+        let view = DirectionalShadowView { camera, light: sun };
+        let scope = prepare(&mut app, root, 3, [(2, Arc::from([residual]))]);
+        assert!(publish(&mut app, view, &scope));
+        app.update();
+
+        assert!(!visible(&app, view, 0, first));
+        assert!(visible(&app, view, 1, first));
+        assert!(!visible(&app, view, 2, first));
+        assert!(visible(&app, view, 2, residual));
+        assert!(visible(&app, view, 2, unrelated));
+        assert!(visible(
+            &app,
+            DirectionalShadowView {
+                camera: other_eye,
+                light: sun
+            },
+            0,
+            first
+        ));
+        assert!(visible(
+            &app,
+            DirectionalShadowView {
+                camera,
+                light: other_sun
+            },
+            0,
+            first
+        ));
+        assert!(app.world().get::<ViewVisibility>(first).unwrap().get());
+        let stats = app
+            .world()
+            .resource::<DirectionalShadowCandidateScopes>()
+            .stats(view)
+            .unwrap();
+        assert_eq!(
+            (
+                stats.aggregate_tests,
+                stats.original_visits,
+                stats.residual_visits
+            ),
+            (3, 3, 1)
+        );
+
+        app.update();
+        assert!(visible(&app, view, 2, first));
+        assert!(
+            app.world()
+                .resource::<DirectionalShadowCandidateScopes>()
+                .stats(view)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn outside_aggregate_avoids_original_visits_and_stale_membership_restores_stock() {
+        let mut app = app();
+        let camera = app.world_mut().spawn_empty().id();
+        let root = app.world_mut().spawn_empty().id();
+        let sun = light(&mut app, [(camera, vec![frustum(20.), frustum(0.)])]);
+        let first = caster(&mut app, root, -1.);
+        let exception = caster(&mut app, root, 1.);
+        app.world_mut()
+            .entity_mut(exception)
+            .insert(NoFrustumCulling);
+        let view = DirectionalShadowView { camera, light: sun };
+        let scope = prepare(&mut app, root, 2, [(1, Arc::from([]))]);
+        assert!(publish(&mut app, view, &scope));
+        app.update();
+
+        assert!(visible(&app, view, 0, exception));
+        assert!(!visible(&app, view, 1, exception));
+        assert!(!visible(&app, view, 1, first));
+        let stats = app
+            .world()
+            .resource::<DirectionalShadowCandidateScopes>()
+            .stats(view)
+            .unwrap();
+        assert_eq!(
+            (
+                stats.stock_visits,
+                stats.original_visits,
+                stats.residual_visits
+            ),
+            (1, 0, 0)
+        );
+
+        assert!(publish(&mut app, view, &scope));
+        let late = caster(&mut app, root, 0.);
+        app.update();
+        assert!(visible(&app, view, 1, first));
+        assert!(visible(&app, view, 1, late));
+        assert!(
+            app.world()
+                .resource::<DirectionalShadowCandidateScopes>()
+                .stats(view)
+                .is_none()
+        );
+
+        let scope = prepare(&mut app, root, 2, [(1, Arc::from([]))]);
+        assert!(publish(&mut app, view, &scope));
+        app.world_mut()
+            .get_mut::<CascadesFrusta>(sun)
+            .unwrap()
+            .frusta
+            .get_mut(&camera)
+            .unwrap()[0] = frustum(0.);
+        app.update();
+        assert!(visible(&app, view, 0, first));
+        assert!(visible(&app, view, 1, first));
+        assert!(
+            app.world()
+                .resource::<DirectionalShadowCandidateScopes>()
+                .stats(view)
+                .is_none()
+        );
+    }
+}
