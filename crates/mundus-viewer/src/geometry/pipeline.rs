@@ -53,10 +53,15 @@ pub(super) struct Job {
 // CPU sources and staged renderer work have separate windows. A renderer
 // acknowledgment cannot consume the slots needed to read the next group.
 // Shared leases still bound the byte cost of both windows together.
-const MAX_STAGE_JOBS: usize = 8;
+const MAX_STAGE_JOBS: usize = 64;
 
 fn stage_limit() -> usize {
-    IoTaskPool::try_get().map_or(2, |pool| (2 * pool.thread_num()).clamp(2, MAX_STAGE_JOBS))
+    let readers = IoTaskPool::try_get().map_or(1, |pool| pool.thread_num());
+    let decoders = AsyncComputeTaskPool::try_get().map_or(0, |pool| pool.thread_num());
+    // Reads release their workers while decode runs. Both pools can fill the
+    // next extraction together, so size the lookahead for both worker sets.
+    // The ceiling bounds handoff bookkeeping on machines with many cores.
+    (2 * (readers + decoders)).clamp(2, MAX_STAGE_JOBS)
 }
 
 fn stage_has_room(count: usize, priority: ManagedMeshPriority) -> bool {
@@ -933,6 +938,7 @@ mod tests {
     #[test]
     fn saturated_renderer_window_leaves_admission_for_cpu_preparation() {
         IoTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let mut stream = super::super::tests::stream();
         let mut meshes = Assets::default();
         let limit = stage_limit();
