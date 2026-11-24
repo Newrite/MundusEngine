@@ -85,6 +85,12 @@ struct Motion {
     support: Option<Arc<StaticMeshStockMotionSupport>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct MotionEpoch {
+    pub(super) render: StaticMeshStockSupportEpoch,
+    pub(super) authored_stock: u64,
+}
+
 pub(super) enum Decision {
     NeedStock,
     KeepStock,
@@ -165,8 +171,15 @@ impl Proof {
             .map_or(true, |probe| matches!(*probe, Probe::Rejected))
     }
 
-    pub(super) fn motion_support(&self) -> Option<Arc<StaticMeshStockMotionSupport>> {
-        self.motion.lock().ok()?.support.clone()
+    pub(super) fn motion_support(
+        &self,
+        authored_stock: u64,
+    ) -> Option<Arc<StaticMeshStockMotionSupport>> {
+        let motion = self.motion.lock().ok()?;
+        if motion.attempted?.authored_stock != authored_stock {
+            return None;
+        }
+        motion.support.clone()
     }
 
     pub(super) fn invalidate_motion(&self) {
@@ -181,7 +194,7 @@ impl Proof {
     pub(super) fn sample_motion(
         &self,
         frame: u32,
-        epoch: Option<StaticMeshStockSupportEpoch>,
+        epoch: Option<MotionEpoch>,
         work: Vec<StaticMeshStockWorkItem>,
     ) {
         if let Ok(mut motion) = self.motion.lock() {
@@ -193,9 +206,9 @@ impl Proof {
         &self,
         packet: &StaticMeshPrimaryPacket,
         work: &[StaticMeshStockWorkItem],
-        bounds: &BTreeMap<Entity, Aabb>,
+        bounds: &BTreeMap<Entity, (Aabb, u64)>,
         proxy: [PhaseCost; 2],
-        epoch: StaticMeshStockSupportEpoch,
+        epoch: MotionEpoch,
     ) {
         let observed = self.probe.lock().ok().and_then(|probe| match *probe {
             Probe::Observed { frame, .. } => Some(frame),
@@ -204,7 +217,7 @@ impl Proof {
         let Ok(mut motion) = self.motion.lock() else {
             return;
         };
-        if motion.support.is_some() || motion.attempted == Some(epoch) {
+        if motion.attempted == Some(epoch) {
             return;
         }
         // The actual stock submission and this frame's current preparation
@@ -223,7 +236,7 @@ impl Proof {
         let mut cells = BTreeMap::<[i64; 2], StaticMeshStockSupportBlock>::new();
         let width = HlodLevel::Cell128.width_meters() as f32;
         for draw in work {
-            let Some(&bound) = bounds.get(&draw.entity.id()) else {
+            let Some(&(bound, authored_floor)) = bounds.get(&draw.entity.id()) else {
                 continue;
             };
             let key = [bound.center.x, bound.center.z].map(|x| (x / width).floor() as i64);
@@ -239,7 +252,9 @@ impl Proof {
                 return;
             };
             cost.commands = cost.commands.saturating_add(1);
-            cost.indices = cost.indices.saturating_add(draw.indices);
+            cost.indices = cost
+                .indices
+                .saturating_add(draw.indices.min(authored_floor));
         }
         let candidate = StaticMeshStockMotionSupport::new(
             packet,
@@ -248,7 +263,7 @@ impl Proof {
                 commands: u64::from(cost.commands),
                 indices: cost.indices,
             }),
-            epoch,
+            epoch.render,
         );
         motion.support = candidate
             .filter(|support| support.proves(&self.frustum))

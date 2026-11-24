@@ -131,11 +131,8 @@ fn install_early_receiver(
 ) {
     app.insert_resource(crate::stream::PackedShadowProofBudget::new(u64::from(
         settings.packet_bytes.get(),
-    )))
-    .add_systems(
-        PostUpdate,
-        crate::geometry::track_authored_mesh_changes.after(bevy::asset::AssetEventSystems),
-    );
+    )));
+    crate::geometry::install_authored_mesh_tracking(app);
     early::install(app.sub_app_mut(RenderApp), settings, receiver, restored);
 }
 

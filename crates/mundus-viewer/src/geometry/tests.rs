@@ -79,6 +79,8 @@ fn forest_standby_resolves_fine_and_coarse_and_rejects_retired_meshes() {
     publish(&mut stream, &mut assets, 1);
     let fine = stream.handle("test", 1).unwrap();
     let coarse = stream.handle("test", 2).unwrap();
+    assert_eq!(stream.authored_stock_index_floors()[&fine], 6);
+    let stock_revision = stream.authored_stock_revision();
     for (level, id) in [(1, fine), (2, coarse)] {
         let (bound_level, handle, bytes) =
             stream.confirmed_forest_source_mesh(&packed, 0, id).unwrap();
@@ -102,6 +104,8 @@ fn forest_standby_resolves_fine_and_coarse_and_rejects_retired_meshes() {
     );
     assert_eq!(handle.id(), fine);
     stream.taint_authored_mesh(coarse);
+    assert_ne!(stream.authored_stock_revision(), stock_revision);
+    assert!(!stream.authored_stock_index_floors().contains_key(&coarse));
     assert!(
         stream
             .confirmed_forest_source_mesh(&packed, 0, coarse)

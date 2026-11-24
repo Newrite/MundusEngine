@@ -214,6 +214,7 @@ impl Attachment {
 }
 
 pub(super) fn install(app: &mut App, trace: bool) {
+    crate::geometry::install_authored_mesh_tracking(app);
     app.insert_resource(Driver {
         trace_frames: trace,
         ..default()
@@ -223,6 +224,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
         update
             .after(CameraUpdateSystems)
             .after(VisibilitySystems::UpdateFrusta)
+            .after(crate::geometry::track_authored_mesh_changes)
             .before(VisibilitySystems::VisibilityPropagate)
             .in_set(RequestStaticMeshPrimary),
     );
@@ -609,7 +611,7 @@ fn refresh_eye(
             .filter(|proof| proof.rejected())
             .map(|proof| proof.view);
         let motion = grazing
-            .and_then(grazing::Proof::motion_support)
+            .and_then(|proof| proof.motion_support(bindings.geometry.authored_stock_revision()))
             .filter(|support| {
                 grazing
                     .zip(view.raster)
@@ -1045,7 +1047,8 @@ struct Extracted {
     targets: Vec<RenderTargetCut>,
     previews: Vec<RenderPreview>,
     mirror: Option<RenderMirror>,
-    stock_support_bounds: BTreeMap<Entity, Aabb>,
+    stock_support_bounds: BTreeMap<Entity, (Aabb, u64)>,
+    authored_stock_revision: u64,
     application_frame: u32,
     trace_frames: bool,
 }
@@ -1095,6 +1098,8 @@ fn extract(
     frame.previews.clear();
     frame.mirror = None;
     frame.stock_support_bounds.clear();
+    frame.authored_stock_revision = geometry.authored_stock_revision();
+    let mut authored_floors = None;
     frame.application_frame = application_frame.0;
     frame.trace_frames = driver.trace_frames;
     let retired = std::mem::take(&mut *driver.retired.lock().unwrap());
@@ -1144,17 +1149,23 @@ fn extract(
             } else {
                 candidate.source_inputs(&stream).unwrap_or_default()
             };
-            if attachment
-                .grazing
-                .as_ref()
-                .is_some_and(|proof| proof.motion_support().is_none())
-            {
+            if attachment.grazing.as_ref().is_some_and(|proof| {
+                proof
+                    .motion_support(frame.authored_stock_revision)
+                    .is_none()
+            }) {
+                let floors =
+                    authored_floors.get_or_insert_with(|| geometry.authored_stock_index_floors());
                 for draw in &source {
                     if !frame.stock_support_bounds.contains_key(&draw.entity)
+                        && let Some(count) = draw.mesh.and_then(|mesh| floors.get(&mesh))
                         && let Ok((local, transform)) = stock_bounds.get(draw.entity)
                         && let Some(bounds) = grazing::source_world_bounds(local, transform)
                     {
-                        frame.stock_support_bounds.insert(draw.entity, bounds);
+                        frame.stock_support_bounds.insert(
+                            draw.entity,
+                            (bounds, u64::from(*count) * u64::from(draw.instances)),
+                        );
                     }
                 }
             }
@@ -1296,7 +1307,12 @@ fn publish(
                 continue;
             };
             let frontier = StaticMeshRangeFrontier::Parent;
-            let epoch = steady.stock_support_epoch(eye, packet, frontier);
+            let epoch = steady
+                .stock_support_epoch(eye, packet, frontier)
+                .map(|render| grazing::MotionEpoch {
+                    render,
+                    authored_stock: frame.authored_stock_revision,
+                });
             match grazing.check(
                 frame.application_frame,
                 stock,
@@ -1321,7 +1337,7 @@ fn publish(
                             epoch,
                         );
                     }
-                    if let Some(support) = grazing.motion_support()
+                    if let Some(support) = grazing.motion_support(frame.authored_stock_revision)
                         && !steady.using_stock_motion_support(eye, packet, frontier, &support)
                     {
                         if epoch.is_none() {
@@ -1416,7 +1432,7 @@ fn observe(
             let grazing_motion = attached
                 .grazing
                 .as_ref()
-                .and_then(grazing::Proof::motion_support)
+                .and_then(|proof| proof.motion_support(frame.authored_stock_revision))
                 .is_some();
             info!(app_frame = frame.application_frame, camera = target.camera.to_bits(),
                 eye = target.eye.to_bits(), reflected = target.reflected,
