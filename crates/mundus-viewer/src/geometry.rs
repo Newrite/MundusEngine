@@ -1,6 +1,7 @@
 pub(crate) mod forest;
 mod main_detail;
 pub(crate) mod paired_cards;
+mod pipeline;
 mod retention;
 mod visual_tier;
 pub(crate) use main_detail::{ForestDistanceBands, MainDetailLod, MainVisualLods};
@@ -44,10 +45,12 @@ use bevy::{
         render_resource::{IndexFormat, PrimitiveTopology},
         renderer::RenderDevice,
     },
-    tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use mundus_vfs::Vfs;
 use mundus_world::{MeshAsset, MeshGeometry, PreparedSkinRig, WorldIndex};
+use pipeline::{Job, Stage};
+#[cfg(test)]
+use pipeline::{UploadDiscard, UploadState};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Demand {
@@ -146,41 +149,10 @@ struct MeshRange {
     read_bound: u64,
 }
 
-enum Stage {
-    Reading(Task<(io::Result<DecodedMesh>, u64)>),
-    Uploading {
-        mesh: Handle<Mesh>,
-        skin: Option<PreparedSkin>,
-        state: UploadState,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UploadState {
-    Waiting,
-    Ready,
-    /// The source is gone and the current device owns no allocation for it.
-    Unallocated(UploadDiscard),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UploadDiscard {
-    Canceled,
-    Rejected,
-    DeviceLost,
-}
-
-struct Job {
-    allocation: Reservation,
-    admission_priority: ManagedMeshPriority,
-    wanted: usize,
-    stale: bool,
-    host_retained_bytes: u64,
-    stage: Stage,
-}
-
 struct MeshTrace {
     out: BufWriter<File>,
+    pipeline: BufWriter<File>,
+    started: Instant,
     attachments: MeshAttachments,
 }
 
@@ -233,7 +205,9 @@ pub struct MeshStream {
     // main-world handles triggers Unused, which Bevy needs to free the slices.
     retired: Vec<(Reservation, AssetId<Mesh>, bool)>,
     native_mesh_reclaim: retention::NativeMeshReclaim,
-    job: Option<Job>,
+    jobs: BTreeMap<Tier, Job>,
+    backing_recovery: Option<Tier>,
+    confirmed_requests: Vec<AssetId<Mesh>>,
     held: BTreeMap<usize, usize>,
     failed_detail: BTreeMap<usize, usize>,
     budgets: Budgets,
@@ -279,7 +253,9 @@ impl MeshStream {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("meshes.csv"))?);
             writeln!(out,"frame,event,mesh,generation,main_lod,portal_lod,lod,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,space,placement,base,material_handle,x,y,z,qx,qy,qz,qw,instances,allocation_origin,allocation_owner,shadow_reserved_bytes,shadow_budget")?;
-            Ok(MeshTrace { out, attachments })
+            let mut pipeline = BufWriter::new(File::create(dir.join("mesh-pipeline.csv"))?);
+            writeln!(pipeline, "frame,event,mesh,lod,generation,elapsed_us,workers,decoded,uploading,confirmed,coverage,queued_us,read_start_us,read_end_us,decode_start_us,decode_end_us")?;
+            Ok(MeshTrace { out, pipeline, started: Instant::now(), attachments })
         }).transpose()?;
         Ok(Self {
             vfs,
@@ -297,7 +273,9 @@ impl MeshStream {
             cooked_bounds: None,
             retired: default(),
             native_mesh_reclaim: default(),
-            job: None,
+            jobs: BTreeMap::new(),
+            backing_recovery: None,
+            confirmed_requests: Vec::new(),
             held: default(),
             failed_detail: default(),
             budgets,
@@ -318,7 +296,7 @@ impl MeshStream {
     }
 
     pub fn settled(&self) -> bool {
-        self.job.is_none() && self.retired.is_empty() && !self.ready_deferred
+        self.jobs.is_empty() && self.retired.is_empty() && !self.ready_deferred
     }
     pub(crate) fn with_memory(mut self, account: crate::memory::Account) -> Self {
         self.memory = Some(account);
@@ -393,12 +371,11 @@ impl MeshStream {
             .chain(self.retained.get(&slot).map(|retained| &retained.loaded))
             .chain(self.shadow.confirmed(slot))
             .find_map(|loaded| {
-                (loaded.mesh.id() == mesh && loaded.allocation.authored_bytes_current)
-                    .then_some((
-                        loaded.allocation.tier.level,
-                        &loaded.mesh,
-                        loaded.allocation.bytes,
-                    ))
+                (loaded.mesh.id() == mesh && loaded.allocation.authored_bytes_current).then_some((
+                    loaded.allocation.tier.level,
+                    &loaded.mesh,
+                    loaded.allocation.bytes,
+                ))
             })
     }
     pub fn budget_held(&self, id: &str) -> bool {
@@ -413,10 +390,7 @@ impl MeshStream {
                 && !self.retained.contains_key(slot)
                 && !self.shadow.loaded.contains_key(slot)
                 && !self.retired.iter().any(|(r, ..)| r.tier.slot == *slot)
-                && !self
-                    .job
-                    .as_ref()
-                    .is_some_and(|j| j.allocation.tier.slot == *slot)
+                && !self.has_pending_slot(*slot)
         })
     }
     fn active(&self, slot: usize) -> Option<&Loaded> {
@@ -626,8 +600,10 @@ impl MeshStream {
 
     fn taint_authored_mesh(&mut self, id: AssetId<Mesh>) {
         let mut changed = false;
-        if let Some(job) = &mut self.job
-            && matches!(&job.stage, Stage::Uploading { mesh, .. } if mesh.id() == id)
+        if let Some(job) = self
+            .jobs
+            .values_mut()
+            .find(|job| job.stage.asset_id() == Some(id))
         {
             changed |= std::mem::take(&mut job.allocation.authored_bytes_current);
         }
@@ -792,6 +768,7 @@ impl MeshStream {
     pub fn flush(&mut self) -> io::Result<()> {
         if let Some(trace) = &mut self.trace {
             trace.out.flush()?;
+            trace.pipeline.flush()?;
         }
         Ok(())
     }
@@ -822,7 +799,7 @@ impl MeshStream {
                     .map(|l| l.allocation.bytes),
             )
             .chain(self.retired.iter().map(|(r, ..)| r.bytes))
-            .chain(self.job.iter().map(|j| j.allocation.bytes))
+            .chain(self.jobs.values().map(|j| j.allocation.bytes))
             .sum()
     }
     fn mesh_range(&self, tier: Tier) -> MeshRange {
@@ -984,304 +961,6 @@ impl MeshStream {
         }
     }
 
-    fn upload_is_stale(&self, job: &Job) -> bool {
-        let r = job.allocation;
-        let tier = r.tier;
-        // Coarse is required by every consumer, independently of its detail request.
-        job.stale
-            || match r.owner {
-                shadow::Owner::Shadow => self.shadow.wanted.get(&tier.slot) != Some(&tier.level),
-                shadow::Owner::Forest => {
-                    !r.authored_bytes_current || !self.wants_forest_geometry(tier)
-                }
-                shadow::Owner::MainDetail => {
-                    !r.authored_bytes_current || !self.wants_main_detail(tier, r.bytes)
-                }
-                shadow::Owner::Visible => self.demand.get(&tier.slot).is_none_or(|d| {
-                    tier.level != self.coarse(tier.slot) && d.level() != job.wanted
-                }),
-            }
-    }
-
-    fn should_cancel_managed_upload(
-        &self,
-        job: &Job,
-        status: Option<ManagedMeshUploadStatus>,
-    ) -> bool {
-        self.upload_is_stale(job)
-            || !job.allocation.authored_bytes_current
-            || (matches!(status, Some(ManagedMeshUploadStatus::Deferred { .. }))
-                && job.admission_priority == ManagedMeshPriority::Ordinary
-                && self.has_uncovered_main_coverage(job.allocation.bytes))
-    }
-
-    fn has_uncovered_main_coverage(&self, deferred_bytes: u64) -> bool {
-        let Some(account) = &self.memory else {
-            return false;
-        };
-        // Cancellation can return this job's logical charge without releasing
-        // existing mesh slices or consuming backing for another view.
-        let available = account.coverage_free().saturating_add(deferred_bytes);
-        self.main_slots()
-            .filter(|&slot| self.active(slot).is_none())
-            .any(|slot| {
-                let tier = Tier {
-                    slot,
-                    level: self.coarse(slot),
-                };
-                if self.failed_detail.get(&slot) == Some(&tier.level) || !self.device_fits(tier) {
-                    return false;
-                }
-                let range = self.mesh_range(tier);
-                range.bytes <= available
-                    && range.read_bound <= self.budgets.read_bytes
-                    && self
-                        .staging_cost(tier, &range, self.shadow.certifies_pair(tier))
-                        .and_then(StagingCost::host_peak_bytes)
-                        .is_some_and(|peak| account.can_request_coverage(range.bytes, peak))
-            })
-    }
-
-    /// Returns whether the allocator has committed this exact mesh ID.
-    fn sync_managed_upload(&mut self, gate: &mut ManagedMeshUpload) -> bool {
-        if self.memory.is_none() {
-            return true;
-        }
-        let Some(job) = &self.job else {
-            gate.clear_request();
-            return false;
-        };
-        let Stage::Uploading {
-            mesh,
-            state: UploadState::Waiting,
-            ..
-        } = &job.stage
-        else {
-            gate.clear_request();
-            return false;
-        };
-        let id = mesh.id();
-        gate.request(id, job.admission_priority);
-        let discard = match gate.status(id) {
-            Some(ManagedMeshUploadStatus::Allocated) => return true,
-            Some(ManagedMeshUploadStatus::Canceled) => UploadDiscard::Canceled,
-            Some(ManagedMeshUploadStatus::Rejected) => UploadDiscard::Rejected,
-            Some(ManagedMeshUploadStatus::DeviceLost) => UploadDiscard::DeviceLost,
-            status @ (None | Some(ManagedMeshUploadStatus::Deferred { .. })) => {
-                if self.should_cancel_managed_upload(job, status) {
-                    gate.cancel(id);
-                }
-                return false;
-            }
-        };
-        let Stage::Uploading { state, .. } = &mut self.job.as_mut().unwrap().stage else {
-            unreachable!("managed upload observed above")
-        };
-        *state = UploadState::Unallocated(discard);
-        gate.clear_request();
-        false
-    }
-
-    fn fail_pending_mesh(
-        &mut self,
-        r: Reservation,
-        wanted: usize,
-        id: Option<AssetId<Mesh>>,
-        payload: u64,
-        error: io::Error,
-    ) -> io::Result<()> {
-        let tier = r.tier;
-        let event = match r.owner {
-            shadow::Owner::Forest => {
-                self.fail_forest_geometry(tier);
-                "forest_error"
-            }
-            shadow::Owner::MainDetail => {
-                self.fail_main_detail(tier);
-                "main_detail_error"
-            }
-            _ if r.origin == shadow::Owner::Shadow || r.owner == shadow::Owner::Shadow => {
-                self.shadow.failed.insert(tier.slot, tier.level);
-                "shadow_error"
-            }
-            _ if tier.level != self.coarse(tier.slot) => {
-                self.failed_detail.insert(tier.slot, wanted);
-                "detail_error"
-            }
-            _ => return Err(error),
-        };
-        warn!(
-            "mesh {} LOD {} unavailable ({event}): {error}",
-            self.asset(tier.slot).id,
-            tier.level
-        );
-        self.note(event, tier, Some(r), id, payload, None);
-        Ok(())
-    }
-
-    fn poll(
-        &mut self,
-        meshes: &mut Assets<Mesh>,
-        inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
-    ) -> io::Result<()> {
-        if self
-            .job
-            .as_ref()
-            .is_some_and(|job| job.allocation.owner != shadow::Owner::Forest)
-        {
-            self.retarget_optional_read();
-        }
-        let Some(mut job) = self.job.take() else {
-            return Ok(());
-        };
-        let r = job.allocation;
-        let tier = r.tier;
-        job.stale = self.upload_is_stale(&job);
-        match &mut job.stage {
-            Stage::Reading(task) => {
-                if let Some((result, payload)) = block_on(poll_once(task)) {
-                    if job.stale {
-                        drop(result);
-                        self.memory_leases.remove(&r.generation);
-                        self.note("discard_read", tier, Some(r), None, payload, None);
-                        return Ok(());
-                    }
-                    let decoded = match result {
-                        Ok(mesh) => mesh,
-                        Err(error) => {
-                            self.memory_leases.remove(&r.generation);
-                            return self.fail_pending_mesh(r, job.wanted, None, payload, error);
-                        }
-                    };
-                    let handle = if r.owner == shadow::Owner::Forest {
-                        meshes.add(decoded.mesh)
-                    } else {
-                        self.add_decoded_mesh(meshes, tier, decoded.mesh)
-                    };
-                    let id = handle.id();
-                    if r.owner != shadow::Owner::Forest
-                        && let Some(sources) = &mut self.planar_sources
-                    {
-                        sources.insert(id);
-                    }
-                    if decoded.skin.is_none() && decoded.paired_indices.is_none() {
-                        job.host_retained_bytes = 0;
-                    }
-                    if let Some((indices, digest)) = decoded.paired_indices {
-                        let certificate = PairedIndexCertificate {
-                            generation: r.generation,
-                            count: u32::try_from(indices.len())
-                                .expect("paired index count bounded by the original"),
-                            digest: *digest.as_bytes(),
-                        };
-                        self.shadow.paired_indices.insert(
-                            id,
-                            PairedIndexSource {
-                                certificate,
-                                indices: Some(indices),
-                            },
-                        );
-                    }
-                    job.stage = Stage::Uploading {
-                        mesh: handle,
-                        skin: decoded.skin.map(|(rig, matrices)| PreparedSkin {
-                            rig: Arc::new(rig),
-                            inverse_bindposes: inverse_bindposes.add(matrices),
-                        }),
-                        state: UploadState::Waiting,
-                    };
-                    self.job = Some(job);
-                    self.note("read", tier, Some(r), Some(id), payload, None);
-                    return Ok(());
-                }
-            }
-            Stage::Uploading {
-                mesh,
-                skin,
-                state: UploadState::Unallocated(discard),
-            } => {
-                let id = mesh.id();
-                // The renderer has dropped its source and owns no slices on the
-                // current device. Unpublished sidecars are private to this job.
-                drop(meshes.remove(id));
-                if let Some(skin) = skin.take() {
-                    drop(inverse_bindposes.remove(skin.inverse_bindposes.id()));
-                    drop(skin);
-                }
-                if let Some(sources) = &mut self.planar_sources {
-                    sources.remove(&id);
-                }
-                self.revoke_paired_indices(id);
-                self.revoke_cooked_bounds(id);
-                self.memory_leases.remove(&r.generation);
-                if *discard == UploadDiscard::Rejected && !job.stale {
-                    return self.fail_pending_mesh(
-                        r,
-                        job.wanted,
-                        Some(id),
-                        0,
-                        io::Error::other("mesh allocator rejected upload"),
-                    );
-                }
-                let event = if *discard == UploadDiscard::DeviceLost {
-                    "upload_device_lost"
-                } else {
-                    "discard_upload"
-                };
-                self.note(event, tier, Some(r), Some(id), 0, None);
-                return Ok(());
-            }
-            Stage::Uploading {
-                mesh,
-                skin,
-                state: UploadState::Ready,
-            } => {
-                let next = Loaded {
-                    allocation: r,
-                    mesh: mesh.clone(),
-                    skin: skin.take(),
-                };
-                if job.stale {
-                    self.retire(next, "discard_gpu");
-                    return Ok(());
-                }
-                match r.owner {
-                    shadow::Owner::Shadow => self.publish_shadow(next, "shadow_publish"),
-                    shadow::Owner::Forest => self.publish_forest_geometry(next),
-                    shadow::Owner::MainDetail => {
-                        self.publish_main_detail(next, "main_detail_publish")
-                    }
-                    shadow::Owner::Visible => self.publish_confirmed(next, None),
-                }
-                return Ok(());
-            }
-            // A pending upload remains charged until the renderer either proves
-            // it was discarded or verifies the allocated mesh and its slices.
-            Stage::Uploading {
-                state: UploadState::Waiting,
-                ..
-            } => {}
-        }
-        self.job = Some(job);
-        Ok(())
-    }
-
-    fn poll_started_coverage(
-        &mut self,
-        previous_generation: u64,
-        meshes: &mut Assets<Mesh>,
-        inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
-    ) -> io::Result<()> {
-        if self.job.as_ref().is_some_and(|job| {
-            job.allocation.generation != previous_generation
-                && job.admission_priority == ManagedMeshPriority::Coverage
-                && matches!(job.stage, Stage::Reading(_))
-        }) {
-            return self.poll(meshes, inverse_bindposes);
-        }
-        Ok(())
-    }
-
     fn hold(&mut self, tier: Tier) {
         if self.held.insert(tier.slot, tier.level) != Some(tier.level) {
             self.note("budget_hold", tier, None, None, 0, None);
@@ -1300,30 +979,46 @@ impl MeshStream {
         }
         // Retiring allocations remain charged through the renderer fence. New
         // work can use independent headroom while those allocations drain.
-        if self.max_buffer_size.is_none() || self.job.is_some() {
+        if self.max_buffer_size.is_none() || !self.can_start_mesh(ManagedMeshPriority::Coverage) {
             return;
         }
         self.clear_memory_coverage();
-        let mut growth_free = self.free_gpu_bytes();
-        let coverage_free = self
-            .memory
-            .as_ref()
-            .map_or(growth_free, crate::memory::Account::coverage_free);
         let mut order: Vec<_> = self
             .demand
             .iter()
-            .map(|(&slot, &d)| ((self.active(slot).is_some(), d.main.is_none(), slot), d))
+            .filter_map(|(&slot, &d)| {
+                let current = self.active(slot).map(|l| l.allocation.tier);
+                current
+                    .is_none_or(|tier| tier.level != d.level() || self.held.contains_key(&slot))
+                    .then_some(((current.is_some(), d.main.is_none(), slot), d, current))
+            })
             .collect();
-        order.sort_unstable_by_key(|(priority, _)| *priority);
+        order.sort_unstable_by_key(|(priority, ..)| *priority);
         let mut waiting_for_coarse = false;
-        for ((_, _, slot), d) in order {
+        let read_headroom = |stream: &Self| {
+            let free = stream.free_gpu_bytes();
+            let coverage = stream
+                .memory
+                .as_ref()
+                .map_or(free, crate::memory::Account::coverage_free);
+            (free, coverage)
+        };
+        let (mut growth_free, mut coverage_free) = read_headroom(self);
+        for ((_, _, slot), d, current) in order {
+            if self.has_pending_visible_slot(slot) {
+                continue;
+            }
             // Transfers preserve the physical reservation but can change which
             // detail handles are reclaimable for the next candidate.
             let shadow_bytes = self.shadow.loaded_bytes;
-            let current = self.active(slot).map(|l| l.allocation.tier);
             let coarse = self.coarse(slot);
             let cold_main = current.is_none() && d.main.is_some();
-            if !cold_main && self.memory_coverage.is_some() {
+            let priority = if cold_main {
+                ManagedMeshPriority::Coverage
+            } else {
+                ManagedMeshPriority::Ordinary
+            };
+            if !self.can_start_mesh(priority) || (!cold_main && self.memory_coverage.is_some()) {
                 break;
             }
             let free = if cold_main {
@@ -1337,6 +1032,9 @@ impl MeshStream {
                     slot,
                     level: coarse,
                 };
+                if self.jobs.contains_key(&tier) {
+                    continue;
+                }
                 let range = self.mesh_range(tier);
                 if range.bytes > free
                     && range.read_bound <= self.budgets.read_bytes
@@ -1347,9 +1045,9 @@ impl MeshStream {
                         && let Some(peak) = self
                             .staging_cost(tier, &range, self.shadow.certifies_pair(tier))
                             .and_then(StagingCost::host_peak_bytes)
-                        && self.request_memory_coverage(tier, range.bytes, peak)
                     {
-                        growth_free = self.free_gpu_bytes();
+                        self.request_memory_coverage(tier, range.bytes, peak);
+                        (growth_free, coverage_free) = read_headroom(self);
                     }
                     self.hold(tier);
                     waiting_for_coarse = true;
@@ -1391,11 +1089,13 @@ impl MeshStream {
                 .map(|level| Tier { slot, level })
                 .find_map(|tier| {
                     let range = self.mesh_range(tier);
+                    let pending = self.jobs.contains_key(&tier);
                     let retained = self
                         .retained
                         .get(&slot)
                         .is_some_and(|r| r.loaded.allocation.tier == tier);
-                    (retained
+                    (pending
+                        || retained
                         || (range.bytes <= reclaimable
                             && range.read_bound <= self.budgets.read_bytes
                             && self.device_fits(tier)
@@ -1490,6 +1190,10 @@ impl MeshStream {
                 });
                 continue;
             };
+            if self.jobs.contains_key(&tier) {
+                self.retarget_optional_read(tier);
+                continue;
+            }
             if self
                 .shadow
                 .loaded
@@ -1519,21 +1223,20 @@ impl MeshStream {
                     }
                     return;
                 }
-                if self.start(tier, wanted, shadow::Owner::Visible, range) {
+                let started = self.start(tier, wanted, shadow::Owner::Visible, range);
+                (growth_free, coverage_free) = read_headroom(self);
+                if started {
                     self.held.remove(&slot);
-                    return;
+                    continue;
                 }
                 self.hold(tier);
-                if cold_main {
-                    waiting_for_coarse = true;
-                    growth_free = self.free_gpu_bytes();
-                }
+                waiting_for_coarse |= cold_main;
             }
             if self.ready_deferred {
                 return;
             }
         }
-        if self.memory_coverage.is_none() {
+        if !self.ready_deferred && self.memory_coverage.is_none() {
             self.schedule_shadow(growth_free);
         }
     }
@@ -1578,7 +1281,10 @@ impl MeshStream {
     }
 
     fn reclaim_memory(&mut self, texture_standby: bool) {
-        let bytes = self.memory.as_ref().map_or(0, crate::memory::Account::pressure);
+        let bytes = self
+            .memory
+            .as_ref()
+            .map_or(0, crate::memory::Account::pressure);
         if bytes == 0 || !self.retired.is_empty() {
             return;
         }
@@ -1590,135 +1296,15 @@ impl MeshStream {
         if !self.retired.is_empty() || texture_standby || self.release_forest_bytes(bytes) {
             return;
         }
-        let detail = self.live.iter()
+        let detail = self
+            .live
+            .iter()
             .filter(|(tier, _)| tier.level != self.coarse(tier.slot))
             .max_by_key(|(_, loaded)| loaded.allocation.bytes)
             .map(|(&tier, _)| tier);
         if let Some(detail) = detail {
             self.fall_back(detail);
         }
-    }
-
-    fn start(
-        &mut self,
-        tier: Tier,
-        wanted: usize,
-        owner: shadow::Owner,
-        mesh_range: MeshRange,
-    ) -> bool {
-        let certify = owner != shadow::Owner::Forest && self.shadow.certifies_pair(tier);
-        let bytes = mesh_range.bytes;
-        let admission_priority = if owner == shadow::Owner::Visible
-            && self.active(tier.slot).is_none()
-            && self
-                .demand
-                .get(&tier.slot)
-                .is_some_and(|d| d.main.is_some())
-        {
-            ManagedMeshPriority::Coverage
-        } else {
-            ManagedMeshPriority::Ordinary
-        };
-        let host_retained_bytes = if let Some(account) = &self.memory {
-            let Some((cost, peak)) = self
-                .staging_cost(tier, &mesh_range, certify)
-                .and_then(|cost| Some((cost, cost.host_peak_bytes()?)))
-            else {
-                return false;
-            };
-            let cold_main = admission_priority == ManagedMeshPriority::Coverage;
-            let lease = if cold_main {
-                account.reserve_coverage_staged(bytes, peak, cost.gpu_upload_bytes)
-            } else {
-                account.reserve_staged(bytes, peak, cost.gpu_upload_bytes)
-            };
-            let Some(lease) = lease else {
-                if cold_main {
-                    self.request_memory_coverage(tier, bytes, peak);
-                }
-                return false;
-            };
-            if cold_main {
-                self.memory_coverage = None;
-            }
-            self.memory_leases.insert(self.generation + 1, lease);
-            cost.host_retained_bytes
-        } else {
-            0
-        };
-        let vfs = self.vfs.clone();
-        let index = self.index.clone();
-        let forest = (owner == shadow::Owner::Forest).then(|| {
-            self.forest
-                .as_ref()
-                .expect("registered forest tier")
-                .catalog
-                .clone()
-        });
-        let delay = self.delay;
-        let MeshRange {
-            range,
-            resource_len,
-            read_bound,
-            ..
-        } = mesh_range;
-        let task = IoTaskPool::get().spawn(async move {
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
-            let asset = forest::registered_asset(&index, forest.as_deref(), tier.slot);
-            let read = {
-                #[cfg(feature = "tracy")]
-                let _zone = info_span!("streaming.worker.geometry.read").entered();
-                match crate::residency::read_range(
-                    &vfs,
-                    &asset.key,
-                    range,
-                    resource_len,
-                    read_bound,
-                ) {
-                    Ok(read) => read,
-                    Err(e) => return (Err(e), 0),
-                }
-            };
-            #[cfg(feature = "tracy")]
-            let _zone = info_span!("streaming.worker.geometry.decode_mesh").entered();
-            let geometry = asset
-                .decode_lod(tier.level, &read.bytes)
-                .map_err(io::Error::other);
-            let mesh = geometry.and_then(|geometry| {
-                let indices = certify
-                    .then(|| paired_cards::indices(&geometry))
-                    .flatten()
-                    .map(|indices| {
-                        let digest = paired_cards::index_digest(&indices);
-                        (indices, digest)
-                    });
-                let mut mesh = render_mesh(geometry)?;
-                mesh.paired_indices = indices;
-                Ok(mesh)
-            });
-            (mesh, read.payload_bytes_read)
-        });
-        self.generation += 1;
-        let allocation = Reservation {
-            tier,
-            generation: self.generation,
-            bytes,
-            origin: owner,
-            owner,
-            authored_bytes_current: true,
-        };
-        self.job = Some(Job {
-            allocation,
-            admission_priority,
-            wanted,
-            stale: false,
-            host_retained_bytes,
-            stage: Stage::Reading(task),
-        });
-        self.note("request", tier, Some(allocation), None, 0, None);
-        true
     }
 
     pub fn attachments<'a>(
@@ -1890,7 +1476,7 @@ pub fn update(
     let mut budget = FrameBudget::new(geometry.schedule_budget, Instant::now);
     if let Err(err) = geometry.collect(&projected).and_then(|()| {
         geometry.reconcile_with_budget(&mut budget);
-        geometry.poll(&mut meshes, &mut inverse_bindposes)
+        geometry.poll_with_budget(&mut meshes, &mut inverse_bindposes, &mut budget, None)
     }) {
         error!("mesh streaming: {err}");
         exit.write(AppExit::error());
@@ -1954,10 +1540,12 @@ pub fn update(
         geometry.schedule_forest_geometry(&mut budget);
     }
     // Small cold reads can finish during binding and reach this frame's extract.
-    // The single upload slot and its reservation still belong to the same job.
-    if let Err(err) =
-        geometry.poll_started_coverage(previous_generation, &mut meshes, &mut inverse_bindposes)
-    {
+    if let Err(err) = geometry.poll_with_budget(
+        &mut meshes,
+        &mut inverse_bindposes,
+        &mut budget,
+        Some(previous_generation),
+    ) {
         error!("mesh streaming: {err}");
         exit.write(AppExit::error());
         return;
@@ -2037,93 +1625,12 @@ pub fn observe_gpu(
         world.write_message(AppExit::error());
         return;
     }
-    let allocated = managed
-        .as_deref_mut()
-        .is_none_or(|gate| stream.sync_managed_upload(gate));
-    if allocated
-        && let Some(Job {
-            allocation,
-            host_retained_bytes,
-            stage:
-                Stage::Uploading {
-                    mesh,
-                    skin,
-                    state: UploadState::Waiting,
-                },
-            ..
-        }) = &stream.job
+    if let Err(error) =
+        stream.observe_pending_meshes(managed.as_deref_mut(), &meshes, &allocator, &queue)
     {
-        let (r, id) = (*allocation, mesh.id());
-        let retained_skin = if skin.is_some() {
-            *host_retained_bytes
-        } else {
-            0
-        };
-        if let (Some(render), Some(vertices), Some(indices)) = (
-            meshes.get(id),
-            allocator.mesh_vertex_slice(&id),
-            allocator.mesh_index_slice(&id),
-        ) {
-            let asset = stream.asset(r.tier.slot);
-            let lod = &asset.lods[r.tier.level];
-            if render.vertex_count != lod.vertices
-                || render.layout.0.layout().array_stride != asset.vertex_stride()
-                || render.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX) != asset.skin.is_some()
-                || render.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT) != asset.skin.is_some()
-                || !matches!(render.buffer_info,RenderMeshBufferInfo::Indexed {count,index_format:IndexFormat::Uint32} if count==lod.indices)
-                || vertices.range.end - vertices.range.start < lod.vertices
-                || indices.range.end - indices.range.start < lod.indices
-            {
-                if r.owner == shadow::Owner::Forest {
-                    stream.reject_forest_upload();
-                    return;
-                }
-                if r.owner == shadow::Owner::MainDetail || r.origin == shadow::Owner::MainDetail {
-                    stream.reject_main_detail_upload();
-                    return;
-                }
-                if r.origin == shadow::Owner::Shadow {
-                    stream.reject_shadow_upload();
-                    return;
-                }
-                error!("GPU mesh buffers differ from requested LOD");
-                world.write_message(AppExit::error());
-                return;
-            }
-            if let Some(Job {
-                stage: Stage::Uploading { state, .. },
-                ..
-            }) = &mut stream.job
-            {
-                *state = UploadState::Ready;
-            }
-            if let Some(gate) = managed.as_deref_mut() {
-                gate.clear_request();
-            }
-            let paired_bytes = stream
-                .shadow
-                .paired_indices
-                .get(&id)
-                .and_then(|source| source.indices.as_deref())
-                .map_or(0, |indices| size_of_val(indices) as u64);
-            if let Some(lease) = stream.memory_leases.get_mut(&r.generation) {
-                let (upload, paired) = lease.confirm_upload_with_optional_host(
-                    retained_skin + paired_bytes,
-                    0,
-                    paired_bytes,
-                );
-                if let Some(upload) = upload {
-                    queue.on_submitted_work_done(move || drop(upload));
-                }
-                if let Some(paired) = paired {
-                    stream
-                        .shadow
-                        .paired_host_leases
-                        .insert(r.generation, (id, paired));
-                }
-            }
-            stream.note("gpu_ready", r.tier, Some(r), Some(id), 0, None);
-        }
+        error!("mesh streaming: {error}");
+        world.write_message(AppExit::error());
+        return;
     }
     stream.reclaim_native_retained(
         texture_standby,

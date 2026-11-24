@@ -380,16 +380,24 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
 #[derive(Resource)]
 pub struct PrepareNextFrameAssets<A: RenderAsset> {
     assets: Vec<(AssetId<A::SourceAsset>, A::SourceAsset)>,
-    /// The mesh allocator can withhold one in-flight managed source before
-    /// preparation. Only that allocator may release it to the prepare system.
-    deferred_before_prepare: Option<(AssetId<A::SourceAsset>, A::SourceAsset)>,
+    /// Sources withheld by the allocator until their GPU backing is installed.
+    /// The generic prepare system must never consume this queue.
+    deferred_before_prepare: HashMap<AssetId<A::SourceAsset>, A::SourceAsset>,
 }
 
 impl<A: RenderAsset> PrepareNextFrameAssets<A> {
     pub(crate) fn take_deferred_before_prepare(
         &mut self,
-    ) -> Option<(AssetId<A::SourceAsset>, A::SourceAsset)> {
-        self.deferred_before_prepare.take()
+        id: AssetId<A::SourceAsset>,
+    ) -> Option<A::SourceAsset> {
+        self.deferred_before_prepare.remove(&id)
+    }
+
+    pub(crate) fn deferred_before_prepare(
+        &self,
+        id: AssetId<A::SourceAsset>,
+    ) -> Option<&A::SourceAsset> {
+        self.deferred_before_prepare.get(&id)
     }
 
     pub(crate) fn defer_before_prepare(
@@ -397,21 +405,17 @@ impl<A: RenderAsset> PrepareNextFrameAssets<A> {
         id: AssetId<A::SourceAsset>,
         asset: A::SourceAsset,
     ) {
-        debug_assert!(self.deferred_before_prepare.is_none());
-        self.deferred_before_prepare = Some((id, asset));
+        self.deferred_before_prepare.insert(id, asset);
     }
 
-    /// Recovers an already allocated source waiting on generic preparation.
-    /// Its allocation must be performed again on the replacement device.
-    pub(crate) fn recover_retry_before_prepare(&mut self, id: AssetId<A::SourceAsset>) -> bool {
-        if self.deferred_before_prepare.is_some() {
-            return false;
-        }
-        let Some(index) = self.assets.iter().position(|(queued_id, _)| *queued_id == id) else {
-            return false;
-        };
-        self.deferred_before_prepare = Some(self.assets.swap_remove(index));
-        true
+    /// Recovers sources that need to be allocated again before generic
+    /// preparation can consume them on the replacement device.
+    pub(crate) fn recover_retries_before_prepare(
+        &mut self,
+        mut needs_allocation: impl FnMut(AssetId<A::SourceAsset>) -> bool,
+    ) {
+        self.deferred_before_prepare
+            .extend(self.assets.extract_if(.., |(id, _)| needs_allocation(*id)));
     }
 
     /// Requires sorted IDs. A missing retry queue or any matching pending device
@@ -425,8 +429,8 @@ impl<A: RenderAsset> PrepareNextFrameAssets<A> {
                 .iter()
                 .all(|(id, _)| ids.binary_search(id).is_err())
                 && q.deferred_before_prepare
-                    .as_ref()
-                    .is_none_or(|(id, _)| ids.binary_search(id).is_err())
+                    .keys()
+                    .all(|id| ids.binary_search(id).is_err())
         }) && world
             .get_resource::<RenderAssetsToReExtract<A>>()
             .is_none_or(|q| q.ids.iter().all(|id| ids.binary_search(id).is_err()))
@@ -437,7 +441,7 @@ impl<A: RenderAsset> PrepareNextFrameAssets<A> {
     /// source events must be checked separately before extraction.
     pub fn is_quiescent(world: &bevy_ecs::world::World) -> bool {
         world.get_resource::<Self>().is_some_and(|pending| {
-            pending.assets.is_empty() && pending.deferred_before_prepare.is_none()
+            pending.assets.is_empty() && pending.deferred_before_prepare.is_empty()
         }) && world
             .get_resource::<RenderAssetsToReExtract<A>>()
             .is_none_or(|pending| pending.ids.is_empty())
@@ -448,7 +452,7 @@ impl<A: RenderAsset> Default for PrepareNextFrameAssets<A> {
     fn default() -> Self {
         Self {
             assets: Default::default(),
-            deferred_before_prepare: None,
+            deferred_before_prepare: Default::default(),
         }
     }
 }
@@ -655,12 +659,14 @@ mod tests {
     use bevy_mesh::{Mesh, PrimitiveTopology};
 
     #[test]
-    fn recovery_keeps_the_managed_render_only_retry_source() {
+    fn recovery_keeps_managed_retry_sources_by_id_alongside_deferred_sources() {
         let id = |value| AssetId::Uuid {
             uuid: Uuid::from_u128(value),
         };
-        let managed = id(1);
-        let ordinary = id(2);
+        let first = id(1);
+        let second = id(2);
+        let ordinary = id(3);
+        let deferred = id(4);
         let mut source = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::RENDER_WORLD,
@@ -668,15 +674,21 @@ mod tests {
         source.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3]);
         let mut world = World::new();
         world.insert_resource(RenderAssets::<RenderMesh>::default());
-        world.insert_resource(PrepareNextFrameAssets::<RenderMesh> {
-            assets: vec![(ordinary, source.clone()), (managed, source)],
+        let mut waiting = PrepareNextFrameAssets::<RenderMesh> {
+            assets: vec![
+                (first, source.clone()),
+                (ordinary, source.clone()),
+                (second, source.clone()),
+            ],
             ..Default::default()
-        });
+        };
+        waiting.defer_before_prepare(deferred, source);
+        world.insert_resource(waiting);
         let mut startup = Schedule::new(RenderStartup);
         startup.add_systems(
             (
                 move |mut waiting: ResMut<PrepareNextFrameAssets<RenderMesh>>| {
-                    assert!(waiting.recover_retry_before_prepare(managed));
+                    waiting.recover_retries_before_prepare(|id| id == first || id == second);
                 },
                 collect_render_assets_to_reextract::<RenderMesh>,
             )
@@ -686,9 +698,11 @@ mod tests {
 
         let mut waiting = world.resource_mut::<PrepareNextFrameAssets<RenderMesh>>();
         assert!(waiting.assets.is_empty());
-        let (id, source) = waiting.take_deferred_before_prepare().unwrap();
-        assert_eq!(id, managed);
-        assert_eq!(source.count_vertices(), 3);
-        assert_eq!(source.asset_usage, RenderAssetUsages::RENDER_WORLD);
+        assert!(waiting.take_deferred_before_prepare(ordinary).is_none());
+        for id in [first, second, deferred] {
+            let source = waiting.take_deferred_before_prepare(id).unwrap();
+            assert_eq!(source.count_vertices(), 3);
+            assert_eq!(source.asset_usage, RenderAssetUsages::RENDER_WORLD);
+        }
     }
 }

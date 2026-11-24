@@ -1,5 +1,5 @@
 use super::*;
-use bevy::tasks::TaskPool;
+use bevy::tasks::{IoTaskPool, TaskPool};
 use mundus_world::{Bounds, MeshLod, Pose, SpawnPoint, WORLD_FORMAT_VERSION, WorldRepresentation};
 
 pub(super) fn stream() -> MeshStream {
@@ -172,6 +172,47 @@ fn dormant_mesh_edit_taints_the_generation_until_it_is_replaced() {
 }
 
 impl MeshStream {
+    pub(super) fn only_job(&self) -> Option<&Job> {
+        assert!(self.jobs.len() <= 1);
+        self.jobs.values().next()
+    }
+
+    pub(super) fn only_job_mut(&mut self) -> Option<&mut Job> {
+        assert!(self.jobs.len() <= 1);
+        self.jobs.values_mut().next()
+    }
+
+    pub(super) fn has_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        meshes: &mut Assets<Mesh>,
+        inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+    ) -> io::Result<()> {
+        self.poll_with_budget(
+            meshes,
+            inverse_bindposes,
+            &mut FrameBudget::new(Duration::MAX, Instant::now),
+            None,
+        )
+    }
+
+    fn poll_started_coverage(
+        &mut self,
+        generation: u64,
+        meshes: &mut Assets<Mesh>,
+        inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+    ) -> io::Result<()> {
+        self.poll_with_budget(
+            meshes,
+            inverse_bindposes,
+            &mut FrameBudget::new(Duration::MAX, Instant::now),
+            Some(generation),
+        )
+    }
+
     pub(super) fn reconcile(&mut self) {
         self.reconcile_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
     }
@@ -197,25 +238,29 @@ impl MeshStream {
         self.generation += 1;
         let mesh = assets.add(Mesh::from(Cuboid::default()));
         let id = mesh.id();
-        self.job = Some(Job {
-            admission_priority: ManagedMeshPriority::Ordinary,
-            allocation: Reservation {
-                tier,
-                generation: self.generation,
-                origin: shadow::Owner::Visible,
-                owner: shadow::Owner::Visible,
-                bytes: self.mesh_range(tier).bytes,
-                authored_bytes_current: true,
+        self.jobs.insert(
+            tier,
+            Job {
+                admission_priority: ManagedMeshPriority::Ordinary,
+                allocation: Reservation {
+                    tier,
+                    generation: self.generation,
+                    origin: shadow::Owner::Visible,
+                    owner: shadow::Owner::Visible,
+                    bytes: self.mesh_range(tier).bytes,
+                    authored_bytes_current: true,
+                },
+                wanted: self.demand[&slot].level(),
+                stale: false,
+                discard_for_backing: false,
+                host_retained_bytes: 0,
+                stage: Stage::Uploading {
+                    mesh,
+                    skin: None,
+                    state: UploadState::Ready,
+                },
             },
-            wanted: self.demand[&slot].level(),
-            stale: false,
-            host_retained_bytes: 0,
-            stage: Stage::Uploading {
-                mesh,
-                skin: None,
-                state: UploadState::Ready,
-            },
-        });
+        );
         self.poll(assets, &mut Assets::default()).unwrap();
         id
     }
@@ -448,7 +493,7 @@ fn exact_and_intermediate_ready_swaps_share_time_and_resume_with_the_same_handle
             assert_eq!(s.selected(slot).unwrap().1.id() == id, slot < advanced);
         }
         assert_eq!(s.settled(), advanced == 4);
-        assert!(s.job.is_none() && s.retired.is_empty());
+        assert!(s.jobs.is_empty() && s.retired.is_empty());
         assert_eq!((s.reserved(), s.generation), (reserved, generation));
     }
 }
@@ -488,7 +533,7 @@ fn deferred_exact_swaps_leave_free_capacity_available_to_cold_coarse() {
     s.reconcile_with_budget(&mut budget);
     assert!(s.ready_deferred);
     s.schedule_with_budget(&mut budget);
-    let cold = s.job.as_ref().unwrap().allocation.tier;
+    let cold = s.only_job().unwrap().allocation.tier;
     assert_eq!((cold.slot, cold.level), (2, 2));
 }
 
@@ -512,7 +557,7 @@ fn warm_detail_reversal_reuses_handles_and_selects_all_three_spatial_tiers() {
     s.demand.get_mut(&0).unwrap().main = Some(0);
     s.reconcile();
     s.schedule();
-    assert!(s.settled() && s.job.is_none());
+    assert!(s.settled() && s.jobs.is_empty());
     assert_eq!(s.generation, 3);
     assert_eq!(s.selected(0).unwrap().1.id(), fine);
     assert_eq!(
@@ -596,10 +641,10 @@ fn cold_coarse_and_other_active_detail_preempt_standby_with_deferred_gpu_release
         assert_eq!(s.retained_bytes, 0);
         assert_eq!(s.reserved(), charge);
         s.schedule();
-        assert!(s.job.is_none());
+        assert!(s.jobs.is_empty());
         s.retired.clear();
         s.schedule();
-        assert_eq!(s.job.as_ref().unwrap().allocation.tier.level, level);
+        assert_eq!(s.only_job().unwrap().allocation.tier.level, level);
         assert!(s.reserved() <= charge);
     }
 }
@@ -668,11 +713,11 @@ fn pinned_coarse_covers_tight_detail_downgrade_until_render_release() {
     assert_eq!(s.retired.len(), 1);
     assert_eq!(s.reserved(), s.budgets.gpu_bytes);
     s.schedule();
-    assert!(s.job.is_none());
+    assert!(s.jobs.is_empty());
     s.retired.clear(); // RenderMesh and both allocator slices have disappeared.
     IoTaskPool::get_or_init(TaskPool::default);
     s.schedule();
-    assert_eq!(s.job.as_ref().unwrap().allocation.tier.level, 1);
+    assert_eq!(s.only_job().unwrap().allocation.tier.level, 1);
     assert!(s.reserved() <= s.budgets.gpu_bytes);
 }
 
@@ -729,37 +774,158 @@ fn cold_coverage_uses_spare_headroom_while_an_unrelated_mesh_retires() {
     let previous_generation = s.generation;
     s.schedule();
 
-    let job = s.job.as_ref().unwrap();
+    assert_eq!(s.ordered_jobs().next(), Some(cold));
+    let job = &s.jobs[&cold];
     assert_eq!(job.allocation.tier, cold);
     assert_eq!(job.admission_priority, ManagedMeshPriority::Coverage);
     assert_eq!(s.selected(0).unwrap().1.id(), coarse);
     assert_eq!(s.retired.len(), 1);
     assert_eq!(s.retired[0].1, fine);
     assert!(s.memory_leases.contains_key(&allocation.generation));
-    assert_eq!(
-        account.coverage_free(),
-        limit - allocation.bytes - job.allocation.bytes
-    );
+    let pending: u64 = s.jobs.values().map(|job| job.allocation.bytes).sum();
+    assert!(s.jobs.values().all(|job| {
+        s.memory_leases.contains_key(&job.allocation.generation)
+            && (job.allocation.tier == cold
+                || job.admission_priority == ManagedMeshPriority::Ordinary)
+    }));
+    assert_eq!(account.coverage_free(), limit - allocation.bytes - pending);
 
     let generation = s.generation;
     let mut inverse_bindposes = Assets::default();
     s.poll_started_coverage(generation, &mut assets, &mut inverse_bindposes)
         .unwrap();
-    assert!(matches!(s.job.as_ref().unwrap().stage, Stage::Reading(_)));
+    assert!(matches!(s.jobs[&cold].stage, Stage::Reading(_)));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while matches!(s.job.as_ref().unwrap().stage, Stage::Reading(_)) {
+    while matches!(s.jobs[&cold].stage, Stage::Reading(_)) {
         assert!(Instant::now() < deadline);
         s.poll_started_coverage(previous_generation, &mut assets, &mut inverse_bindposes)
             .unwrap();
         std::thread::yield_now();
     }
     assert!(matches!(
-        s.job.as_ref().unwrap().stage,
+        s.jobs[&cold].stage,
         Stage::Uploading {
             state: UploadState::Waiting,
             ..
         }
     ));
+}
+
+#[test]
+fn distinct_coverage_jobs_stage_together_and_publish_out_of_order() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    let mut stream =
+        stream().with_memory(crate::memory::install(&mut App::new(), Default::default()).1);
+    let mut meshes = Assets::default();
+    let mut skins = Assets::default();
+
+    let mut second = stream.index.meshes[0].clone();
+    second.id = "second".to_owned();
+    Arc::make_mut(&mut stream.index).meshes.push(second);
+    stream.demand.insert(1, stream.demand[&0]);
+    let first = Tier { slot: 0, level: 2 };
+    let second = Tier { slot: 1, level: 2 };
+    let read = stream.mesh_range(first);
+    let _payload = mount_test_tier(&mut stream, first, &read);
+    stream.schedule();
+    assert_eq!(stream.ordered_jobs().collect::<Vec<_>>(), [first, second]);
+    assert_eq!(stream.memory_leases.len(), 2);
+    for job in stream.jobs.values() {
+        assert_eq!(job.admission_priority, ManagedMeshPriority::Coverage);
+        assert!(matches!(job.stage, Stage::Reading(_)));
+    }
+    stream.schedule();
+    assert_eq!(stream.jobs.len(), 2);
+    assert_eq!(stream.generation, 2);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline);
+        stream.poll(&mut meshes, &mut skins).unwrap();
+        if stream.jobs.values().all(|job| {
+            matches!(
+                job.stage,
+                Stage::Uploading {
+                    state: UploadState::Waiting,
+                    ..
+                }
+            )
+        }) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+
+    let Stage::Uploading { mesh, state, .. } = &mut stream.jobs.get_mut(&second).unwrap().stage
+    else {
+        unreachable!()
+    };
+    let second_id = mesh.id();
+    *state = UploadState::Ready;
+    stream.poll(&mut meshes, &mut skins).unwrap();
+    assert!(stream.active(first.slot).is_none());
+    assert_eq!(stream.active(second.slot).unwrap().mesh.id(), second_id);
+    assert!(stream.jobs.contains_key(&first));
+}
+
+#[test]
+fn ready_publications_share_the_frame_budget_and_keep_priority() {
+    let mut stream = stream();
+    let mut meshes = Assets::default();
+    let mut skins = Assets::default();
+    let mut second = stream.index.meshes[0].clone();
+    second.id = "second".to_owned();
+    Arc::make_mut(&mut stream.index).meshes.push(second);
+    stream.demand.insert(1, stream.demand[&0]);
+    let ordinary = Tier { slot: 0, level: 2 };
+    let coverage = Tier { slot: 1, level: 2 };
+    for (tier, admission_priority) in [
+        (ordinary, ManagedMeshPriority::Ordinary),
+        (coverage, ManagedMeshPriority::Coverage),
+    ] {
+        stream.generation += 1;
+        stream.jobs.insert(
+            tier,
+            Job {
+                allocation: Reservation {
+                    tier,
+                    generation: stream.generation,
+                    origin: shadow::Owner::Visible,
+                    owner: shadow::Owner::Visible,
+                    bytes: stream.mesh_range(tier).bytes,
+                    authored_bytes_current: true,
+                },
+                admission_priority,
+                wanted: tier.level,
+                stale: false,
+                discard_for_backing: false,
+                host_retained_bytes: 0,
+                stage: Stage::Uploading {
+                    mesh: meshes.add(Mesh::from(Cuboid::default())),
+                    skin: None,
+                    state: UploadState::Ready,
+                },
+            },
+        );
+    }
+
+    let mut now = Instant::now();
+    let step = Duration::from_micros(10);
+    let mut budget = FrameBudget::new(step, || {
+        now += step;
+        now
+    });
+    stream
+        .poll_with_budget(&mut meshes, &mut skins, &mut budget, None)
+        .unwrap();
+    assert!(stream.active(coverage.slot).is_some());
+    assert!(stream.active(ordinary.slot).is_none());
+    assert!(stream.ready_deferred);
+    assert_eq!(budget.completed, 1);
+
+    stream.poll(&mut meshes, &mut skins).unwrap();
+    assert!(stream.active(ordinary.slot).is_some());
+    assert!(stream.jobs.is_empty());
 }
 
 #[test]
@@ -781,15 +947,15 @@ fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
     s.shadow.budget = bytes - 1;
     s.shadow.admit = true;
     s.schedule();
-    assert!(s.job.is_none());
+    assert!(s.jobs.is_empty());
     s.shadow.budget = bytes;
     s.budgets.read_bytes = bound - 1;
     s.schedule();
-    assert!(s.job.is_none());
+    assert!(s.jobs.is_empty());
     s.budgets.read_bytes = bound;
     s.shadow.admit = false;
     s.schedule();
-    assert!(s.job.is_none());
+    assert!(s.jobs.is_empty());
     s.shadow.admit = true;
     s.schedule();
     assert_eq!(s.shadow_reserved(), bytes);
@@ -797,7 +963,8 @@ fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         s.poll(&mut meshes, &mut Assets::default()).unwrap();
-        if let Stage::Uploading { state, .. } = &mut s.job.as_mut().expect("range decoded").stage {
+        if let Stage::Uploading { state, .. } = &mut s.only_job_mut().expect("range decoded").stage
+        {
             *state = UploadState::Ready;
             break;
         }
@@ -849,7 +1016,7 @@ fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
     assert_eq!(s.reserved(), s.budgets.gpu_bytes);
     s.retired.clear();
     s.schedule();
-    assert_eq!(s.job.as_ref().unwrap().allocation.tier.slot, 1);
+    assert_eq!(s.only_job().unwrap().allocation.tier.slot, 1);
     assert_eq!(s.shadow_reserved(), 0);
 }
 
@@ -875,20 +1042,20 @@ fn portal_demand_precedes_optional_reads_and_adopts_already_uploading_mesh() {
     s.shadow.budget = 1 << 16;
     s.shadow.admit = true;
     s.schedule();
-    assert!(s.job.is_none(), "unresolved portal still needs LOD0");
+    assert!(s.jobs.is_empty(), "unresolved portal still needs LOD0");
     s.demand.get_mut(&1).unwrap().portal = Some(2);
     s.schedule();
     let generation = s.generation;
     let mesh = meshes.add(Mesh::from(Cuboid::default()));
     let id = mesh.id();
-    s.job.as_mut().unwrap().stage = Stage::Uploading {
+    s.only_job_mut().unwrap().stage = Stage::Uploading {
         mesh,
         skin: None,
         state: UploadState::Waiting,
     };
     s.shadow.wanted.clear();
     s.poll(&mut meshes, &mut Assets::default()).unwrap();
-    assert!(s.job.as_ref().unwrap().stale);
+    assert!(s.only_job().unwrap().stale);
     s.demand.insert(
         0,
         Demand {
@@ -897,7 +1064,7 @@ fn portal_demand_precedes_optional_reads_and_adopts_already_uploading_mesh() {
         },
     );
     s.poll(&mut meshes, &mut Assets::default()).unwrap();
-    let job = s.job.as_mut().unwrap();
+    let job = s.only_job_mut().unwrap();
     assert_eq!(
         (job.allocation.origin, job.allocation.owner),
         (shadow::Owner::Shadow, shadow::Owner::Visible)
@@ -931,7 +1098,7 @@ fn shadow_failures_and_stale_uploads_do_not_control_visible_retries() {
         }
         // No mounted payload: this uses the production decoder/error path.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while s.job.is_some() {
+        while s.has_jobs() {
             assert!(std::time::Instant::now() < deadline);
             s.poll(&mut meshes, &mut Assets::default()).unwrap();
             std::thread::yield_now();
@@ -942,7 +1109,7 @@ fn shadow_failures_and_stale_uploads_do_not_control_visible_retries() {
         assert_eq!(s.generation, generation + u64::from(adopt));
         if adopt {
             assert_eq!(
-                s.job.as_ref().unwrap().allocation.origin,
+                s.only_job().unwrap().allocation.origin,
                 shadow::Owner::Visible
             );
         }
@@ -959,19 +1126,20 @@ fn shadow_failures_and_stale_uploads_do_not_control_visible_retries() {
         let charge = s.shadow_reserved();
         let mesh = meshes.add(Mesh::from(Cuboid::default()));
         let id = mesh.id();
-        s.job.as_mut().unwrap().stage = Stage::Uploading {
+        s.only_job_mut().unwrap().stage = Stage::Uploading {
             mesh,
             skin: None,
             state: UploadState::Waiting,
         };
         s.shadow.wanted.clear();
         s.poll(&mut meshes, &mut Assets::default()).unwrap();
-        assert!(s.job.as_ref().unwrap().stale);
+        assert!(s.only_job().unwrap().stale);
         assert_eq!(s.shadow_reserved(), charge);
         if invalid {
-            s.reject_shadow_upload();
+            let job = s.jobs.remove(&Tier { slot: 0, level: 1 }).unwrap();
+            s.reject_shadow_upload(job);
         } else {
-            let Stage::Uploading { state, .. } = &mut s.job.as_mut().unwrap().stage else {
+            let Stage::Uploading { state, .. } = &mut s.only_job_mut().unwrap().stage else {
                 unreachable!()
             };
             *state = UploadState::Ready;
@@ -1007,12 +1175,13 @@ fn rejected_shadow_upload_keeps_its_host_peak_until_renderer_cleanup() {
     assert_eq!(account.host_headroom(0, false), headroom - charge);
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while matches!(&stream.job.as_ref().unwrap().stage, Stage::Reading(_)) {
+    while matches!(&stream.only_job().unwrap().stage, Stage::Reading(_)) {
         assert!(Instant::now() < deadline);
         stream.poll(&mut meshes, &mut Assets::default()).unwrap();
         std::thread::yield_now();
     }
-    stream.reject_shadow_upload();
+    let job = stream.jobs.remove(&tier).unwrap();
+    stream.reject_shadow_upload(job);
     assert_eq!(account.host_headroom(0, false), headroom - charge);
     let (allocation, ..) = stream.retired.pop().unwrap();
     let callback_lease = stream.memory_leases.remove(&allocation.generation).unwrap();
@@ -1043,7 +1212,7 @@ fn unallocated_upload_releases_private_payload_without_retiring_the_incumbent() 
         let initial = account.host_headroom(0, false);
         assert!(stream.start(tier, tier.level, shadow::Owner::Shadow, read));
         assert_eq!(
-            stream.job.as_ref().unwrap().admission_priority,
+            stream.only_job().unwrap().admission_priority,
             ManagedMeshPriority::Ordinary
         );
         let charged = account.host_headroom(0, false);
@@ -1053,7 +1222,7 @@ fn unallocated_upload_releases_private_payload_without_retiring_the_incumbent() 
         let (id, generation) = loop {
             assert!(Instant::now() < deadline);
             stream.poll(&mut meshes, &mut skins).unwrap();
-            let job = stream.job.as_ref().unwrap();
+            let job = stream.only_job().unwrap();
             if let Stage::Uploading {
                 mesh,
                 state: UploadState::Waiting,
@@ -1068,12 +1237,12 @@ fn unallocated_upload_releases_private_payload_without_retiring_the_incumbent() 
         assert_eq!(account.host_headroom(0, false), charged);
         assert!(stream.planar_sources.as_ref().unwrap().contains(&id));
         assert!(stream.cooked_bounds.as_ref().unwrap().contains_key(&id));
-        let Stage::Uploading { state, .. } = &mut stream.job.as_mut().unwrap().stage else {
+        let Stage::Uploading { state, .. } = &mut stream.only_job_mut().unwrap().stage else {
             unreachable!()
         };
         *state = UploadState::Unallocated(reason);
         stream.poll(&mut meshes, &mut skins).unwrap();
-        assert!(stream.job.is_none());
+        assert!(stream.jobs.is_empty());
         assert!(stream.retired.is_empty());
         assert!(!stream.memory_leases.contains_key(&generation));
         assert_eq!(account.host_headroom(0, false), initial);
@@ -1110,7 +1279,7 @@ fn deferred_detail_yields_to_feasible_uncovered_main_coarse_after_acknowledgment
     loop {
         assert!(Instant::now() < deadline);
         stream.poll(&mut meshes, &mut skins).unwrap();
-        if matches!(stream.job.as_ref().unwrap().stage, Stage::Uploading { .. }) {
+        if matches!(stream.only_job().unwrap().stage, Stage::Uploading { .. }) {
             break;
         }
         std::thread::yield_now();
@@ -1118,7 +1287,7 @@ fn deferred_detail_yields_to_feasible_uncovered_main_coarse_after_acknowledgment
     let deferred = Some(ManagedMeshUploadStatus::Deferred {
         additional_buffer_bytes: 4096,
     });
-    assert!(!stream.should_cancel_managed_upload(stream.job.as_ref().unwrap(), deferred));
+    assert!(!stream.should_cancel_managed_upload(stream.only_job().unwrap(), deferred));
     assert_eq!(mesh.coverage_free(), 0);
 
     let mut asset = stream.index.meshes[0].clone();
@@ -1134,36 +1303,47 @@ fn deferred_detail_yields_to_feasible_uncovered_main_coarse_after_acknowledgment
             ..default()
         },
     );
-    assert!(!stream.should_cancel_managed_upload(stream.job.as_ref().unwrap(), deferred));
+    assert!(!stream.should_cancel_managed_upload(stream.only_job().unwrap(), deferred));
     stream.demand.get_mut(&1).unwrap().main = Some(2);
     let old_read_budget = stream.budgets.read_bytes;
     stream.budgets.read_bytes = 0;
-    assert!(!stream.should_cancel_managed_upload(stream.job.as_ref().unwrap(), deferred));
+    assert!(!stream.should_cancel_managed_upload(stream.only_job().unwrap(), deferred));
     stream.budgets.read_bytes = old_read_budget;
-    assert!(!stream.should_cancel_managed_upload(stream.job.as_ref().unwrap(), None));
-    assert!(stream.should_cancel_managed_upload(stream.job.as_ref().unwrap(), deferred));
-    let generation = stream.job.as_ref().unwrap().allocation.generation;
+    assert!(!stream.should_cancel_managed_upload(stream.only_job().unwrap(), None));
+    assert!(stream.should_cancel_managed_upload(stream.only_job().unwrap(), deferred));
+    let generation = stream.only_job().unwrap().allocation.generation;
     stream.schedule();
-    assert_eq!(
-        stream.job.as_ref().unwrap().allocation.generation,
-        generation
-    );
+    assert_eq!(stream.only_job().unwrap().allocation.generation, generation);
     assert_eq!(mesh.coverage_free(), 0);
 
-    let Stage::Uploading { state, .. } = &mut stream.job.as_mut().unwrap().stage else {
+    let Stage::Uploading { state, .. } = &mut stream.only_job_mut().unwrap().stage else {
         unreachable!()
     };
     *state = UploadState::Unallocated(UploadDiscard::Canceled);
     stream.poll(&mut meshes, &mut skins).unwrap();
     stream.schedule();
-    let job = stream.job.as_ref().unwrap();
-    assert_eq!(job.allocation.tier, cold);
-    assert_eq!(job.admission_priority, ManagedMeshPriority::Coverage);
+    assert_eq!(stream.ordered_jobs().next(), Some(cold));
+    assert_eq!(
+        stream.jobs[&cold].admission_priority,
+        ManagedMeshPriority::Coverage
+    );
+    assert!(
+        !stream.jobs.contains_key(&detail),
+        "the denied tier cannot immediately reacquire the released capacity"
+    );
     assert!(!stream.memory_leases.contains_key(&generation));
-    assert_eq!(stream.memory_leases.len(), 1);
+    assert_eq!(stream.memory_leases.len(), stream.jobs.len());
+    assert!(stream.jobs.values().all(|job| {
+        stream
+            .memory_leases
+            .contains_key(&job.allocation.generation)
+            && (job.allocation.tier == cold
+                || job.admission_priority == ManagedMeshPriority::Ordinary)
+    }));
+    let pending: u64 = stream.jobs.values().map(|job| job.allocation.bytes).sum();
     assert_eq!(
         mesh.coverage_free(),
-        settings.streaming_limit_bytes.unwrap().get() - 16 - cold_range.bytes
+        settings.streaming_limit_bytes.unwrap().get() - 16 - pending
     );
     assert_eq!(stream.selected(0).unwrap().1.id(), incumbent);
     assert!(stream.retired.is_empty());
@@ -1180,7 +1360,7 @@ fn detail_read_failure_keeps_coarse_and_prevents_same_demand_retry() {
     s.schedule();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut bindposes = Assets::default();
-    while s.job.is_some() {
+    while s.has_jobs() {
         assert!(std::time::Instant::now() < deadline);
         s.poll(&mut assets, &mut bindposes).unwrap();
         std::thread::yield_now();
@@ -1240,7 +1420,7 @@ fn device_caps_apply_to_individual_buffers_and_keep_the_pinned_mesh() {
     let mut assets = Assets::<Mesh>::default();
     publish(&mut s, &mut assets, 2);
     s.schedule();
-    assert!(s.job.is_none());
+    assert!(s.jobs.is_empty());
     assert_eq!(s.draw_level("test", None), Some(2));
     assert!(s.budget_held("test"));
 }

@@ -504,18 +504,19 @@ impl MeshStream {
         if self.shadow.view != owner {
             self.shadow.view = owner;
             self.shadow.failed.clear();
-            if let Some(job) = &mut self.job
-                && job.allocation.owner == Owner::Shadow
+            for job in self
+                .jobs
+                .values_mut()
+                .filter(|job| job.allocation.owner == Owner::Shadow)
             {
                 job.stale = true;
             }
         }
     }
 
-    pub(super) fn reject_shadow_upload(&mut self) {
-        let job = self.job.as_ref().expect("pending upload");
+    pub(super) fn reject_shadow_upload(&mut self, job: super::Job) {
         let r = job.allocation;
-        let Stage::Uploading { mesh, .. } = &job.stage else {
+        let Stage::Uploading { mesh, skin, .. } = job.stage else {
             unreachable!("observed GPU mesh")
         };
         let id = mesh.id();
@@ -525,10 +526,6 @@ impl MeshStream {
         );
         self.shadow.failed.insert(r.tier.slot, r.tier.level);
         self.note("shadow_error", r.tier, Some(r), Some(id), 0, None);
-        let job = self.job.take().unwrap();
-        let Stage::Uploading { mesh, skin, .. } = job.stage else {
-            unreachable!()
-        };
         self.retire(
             Loaded {
                 allocation: r,
@@ -545,8 +542,8 @@ impl MeshStream {
         }
         self.shadow.loaded_bytes
             + self
-                .job
-                .iter()
+                .jobs
+                .values()
                 .map(|j| j.allocation)
                 .chain(self.retired.iter().map(|(r, ..)| *r))
                 .filter(|r| r.owner == Owner::Shadow)
@@ -683,7 +680,8 @@ impl MeshStream {
     }
 
     pub(super) fn schedule_shadow(&mut self, free: u64) {
-        if !self.shadow.admit
+        if !self.can_start_mesh(super::ManagedMeshPriority::Ordinary)
+            || !self.shadow.admit
             || self.shadow.wanted.is_empty()
             || self.demand.iter().any(|(&slot, d)| {
                 self.active(slot)
@@ -697,6 +695,10 @@ impl MeshStream {
         for (&slot, &level) in &self.shadow.wanted {
             let tier = Tier { slot, level };
             if self.confirmed(tier).is_some()
+                || self.jobs.contains_key(&tier)
+                || self.jobs.values().any(|job| {
+                    job.allocation.tier.slot == slot && job.allocation.owner == Owner::Shadow
+                })
                 || self.demand.get(&slot).is_none_or(|d| d.main.is_none())
                 || self.shadow.loaded.contains_key(&slot)
                 || self.shadow.failed.get(&slot) == Some(&level)
@@ -734,7 +736,7 @@ impl MeshStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::tasks::TaskPool;
+    use bevy::tasks::{IoTaskPool, TaskPool};
 
     fn view() -> ShadowView {
         let mut world = World::new();
@@ -1129,10 +1131,10 @@ mod tests {
         assert_eq!(s.shadow.confirmed(1).unwrap().mesh.id(), wanted);
         assert_eq!(s.reserved(), s.budgets.gpu_bytes);
         s.schedule();
-        assert!(s.job.is_none());
+        assert!(s.jobs.is_empty());
         s.retired.clear(); // Render acknowledgement of both freed allocator slices.
         s.schedule();
-        let tier = s.job.as_ref().unwrap().allocation.tier;
+        let tier = s.only_job().unwrap().allocation.tier;
         assert_eq!((tier.slot, tier.level), (2, 3));
         assert!(s.reserved() <= s.budgets.gpu_bytes);
     }
@@ -1185,12 +1187,12 @@ mod tests {
         s.shadow.set_target(0, Some(2), true);
         s.reconcile();
         s.schedule();
-        assert!(s.job.is_none());
+        assert!(s.jobs.is_empty());
         assert_eq!(s.retired[0].1, old);
         assert_eq!(s.shadow_reserved(), bytes);
         s.retired.clear();
         s.schedule();
-        let tier = s.job.as_ref().unwrap().allocation.tier;
+        let tier = s.only_job().unwrap().allocation.tier;
         assert_eq!((tier.slot, tier.level), (0, 2));
         assert!(s.shadow_reserved() <= s.shadow.budget);
     }
@@ -1221,10 +1223,10 @@ mod tests {
         assert_eq!(s.shadow.confirmed(1).unwrap().mesh.id(), wanted);
         assert_eq!(s.shadow_reserved(), s.shadow.budget);
         s.schedule();
-        assert!(s.job.is_none());
+        assert!(s.jobs.is_empty());
         s.retired.clear();
         s.schedule();
-        let request = s.job.as_ref().unwrap().allocation;
+        let request = s.only_job().unwrap().allocation;
         assert_eq!(
             (request.tier.slot, request.tier.level, request.owner),
             (2, 1, Owner::Shadow)

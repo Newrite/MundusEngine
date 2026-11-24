@@ -1,5 +1,5 @@
-use super::visual_tier;
 use super::shadow::Owner;
+use super::visual_tier;
 use super::{FrameBudget, Instant, Loaded, MeshStream, RetainedDetail, SpatialLods, Stage, Tier};
 use crate::config::MainForestDistanceLod;
 use bevy::{math::DVec3, prelude::*};
@@ -413,11 +413,12 @@ impl MeshStream {
 
     /// Optional consumers may take over one existing read without duplicating
     /// its reservation. An exact primary request always takes precedence.
-    pub(super) fn retarget_optional_read(&mut self) {
-        let Some(job) = self.job.as_ref() else { return };
+    pub(super) fn retarget_optional_read(&mut self, tier: Tier) {
+        let job = &self.jobs[&tier];
         let r = job.allocation;
-        let tier = r.tier;
-        if r.owner == Owner::Visible || (r.owner == Owner::MainDetail && !r.authored_bytes_current)
+        if !matches!(r.owner, Owner::Shadow | Owner::MainDetail)
+            || !r.authored_bytes_current
+            || job.discard_for_backing
         {
             return;
         }
@@ -427,6 +428,7 @@ impl MeshStream {
             .demand
             .get(&tier.slot)
             .is_some_and(|d| d.level() == tier.level)
+            && !self.has_pending_visible_slot(tier.slot)
         {
             (
                 Owner::Visible,
@@ -444,20 +446,23 @@ impl MeshStream {
             && r.authored_bytes_current
             && self.shadow.admit
             && !self.shadow.loaded.contains_key(&tier.slot)
+            && !self.jobs.values().any(|other| {
+                other.allocation.tier.slot == tier.slot && other.allocation.owner == Owner::Shadow
+            })
             && r.bytes <= self.shadow.budget.saturating_sub(self.shadow_reserved())
         {
             (Owner::Shadow, "main_detail_share_shadow")
         } else {
             return;
         };
-        let job = self.job.as_mut().expect("current optional mesh request");
+        let job = self
+            .jobs
+            .get_mut(&tier)
+            .expect("current optional mesh request");
         job.allocation.owner = owner;
         job.wanted = tier.level;
         job.stale = false;
-        let id = match &job.stage {
-            Stage::Reading(_) => None,
-            Stage::Uploading { mesh, .. } => Some(mesh.id()),
-        };
+        let id = job.stage.asset_id();
         let r = job.allocation;
         self.note(event, tier, Some(r), id, 0, None);
     }
@@ -466,7 +471,7 @@ impl MeshStream {
         &mut self,
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
     ) {
-        if self.job.is_some() || self.ready_deferred {
+        if self.ready_deferred || !self.can_start_mesh(super::ManagedMeshPriority::Ordinary) {
             return;
         }
         let free = self.free_gpu_bytes();
@@ -476,6 +481,7 @@ impl MeshStream {
             .values()
             .filter_map(|&(tier, savings)| {
                 if self.main_detail.failed.get(&tier.slot) == Some(&tier.level)
+                    || self.jobs.contains_key(&tier)
                     || self.live.contains_key(&tier)
                     || self
                         .shadow
@@ -504,8 +510,7 @@ impl MeshStream {
         self.main_detail.failed.insert(tier.slot, tier.level);
     }
 
-    pub(super) fn reject_main_detail_upload(&mut self) {
-        let job = self.job.take().expect("pending main detail upload");
+    pub(super) fn reject_main_detail_upload(&mut self, job: super::Job) {
         let r = job.allocation;
         let Stage::Uploading { mesh, skin, .. } = job.stage else {
             unreachable!("observed GPU mesh")
@@ -661,8 +666,14 @@ mod tests {
             let (color, _) =
                 stream.main_visual_choice(visual, &spatial, None, source, visible_pixels, 17);
             assert_eq!(color.unwrap_or(id), coarse);
-            let (pending_middle, demand) =
-                stream.main_forest_choice(visual, &spatial, stream.main_detail_lod(0), source, 1, 17);
+            let (pending_middle, demand) = stream.main_forest_choice(
+                visual,
+                &spatial,
+                stream.main_detail_lod(0),
+                source,
+                1,
+                17,
+            );
             assert_eq!(demand, 102);
             assert_eq!(pending_middle.unwrap_or(id), fine);
         }
@@ -762,7 +773,7 @@ mod tests {
         assert!(stream.main_detail_lod(0).unwrap().ready.is_none());
         let mesh = meshes.add(Mesh::from(Cuboid::default()));
         let id = mesh.id();
-        let job = stream.job.as_mut().unwrap();
+        let job = stream.only_job_mut().unwrap();
         assert!(job.allocation.tier == tier && job.allocation.owner == Owner::MainDetail);
         job.stage = Stage::Uploading {
             mesh,
@@ -802,25 +813,29 @@ mod tests {
         let id = mesh.id();
         let generation = stream.generation + 1;
         stream.generation = generation;
-        stream.job = Some(Job {
-            admission_priority: ManagedMeshPriority::Ordinary,
-            allocation: Reservation {
-                tier,
-                generation,
-                bytes: stream.shadow.budget,
-                origin: Owner::Shadow,
-                owner: Owner::Shadow,
-                authored_bytes_current: true,
+        stream.jobs.insert(
+            tier,
+            Job {
+                admission_priority: ManagedMeshPriority::Ordinary,
+                allocation: Reservation {
+                    tier,
+                    generation,
+                    bytes: stream.shadow.budget,
+                    origin: Owner::Shadow,
+                    owner: Owner::Shadow,
+                    authored_bytes_current: true,
+                },
+                wanted: 1,
+                stale: false,
+                discard_for_backing: false,
+                host_retained_bytes: 0,
+                stage: Stage::Uploading {
+                    mesh,
+                    skin: None,
+                    state: UploadState::Ready,
+                },
             },
-            wanted: 1,
-            stale: false,
-            host_retained_bytes: 0,
-            stage: Stage::Uploading {
-                mesh,
-                skin: None,
-                state: UploadState::Ready,
-            },
-        });
+        );
         let reserved = stream.reserved();
         stream.schedule_main_detail(&mut FrameBudget::new(Duration::MAX, Instant::now));
         stream.poll(&mut meshes, &mut Assets::default()).unwrap();

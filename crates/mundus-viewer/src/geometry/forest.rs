@@ -204,8 +204,7 @@ impl MeshStream {
             .insert(tier);
     }
 
-    pub(super) fn reject_forest_upload(&mut self) {
-        let job = self.job.take().expect("pending forest upload");
+    pub(super) fn reject_forest_upload(&mut self, job: super::Job) {
         let allocation = job.allocation;
         let Stage::Uploading { mesh, skin, .. } = job.stage else {
             unreachable!("observed forest GPU mesh");
@@ -286,7 +285,7 @@ impl MeshStream {
         &mut self,
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
     ) {
-        if self.job.is_some() || self.ready_deferred {
+        if self.ready_deferred || !self.can_start_mesh(super::ManagedMeshPriority::Ordinary) {
             return;
         }
         let Some(forest) = self.forest.as_ref() else {
@@ -299,7 +298,10 @@ impl MeshStream {
             .chain(&forest.upper_wanted)
             .copied()
             .find_map(|tier| {
-                if forest.loaded.contains_key(&tier) || forest.failed.contains(&tier) {
+                if self.jobs.contains_key(&tier)
+                    || forest.loaded.contains_key(&tier)
+                    || forest.failed.contains(&tier)
+                {
                     return None;
                 }
                 let range = self.mesh_range(tier);
@@ -388,7 +390,7 @@ mod tests {
         loop {
             stream.poll(&mut meshes, &mut skin).unwrap();
             assert!(stream.confirmed_forest_geometry(key).is_none());
-            let job = stream.job.as_mut().expect("pending packed forest mesh");
+            let job = stream.only_job_mut().expect("pending packed forest mesh");
             if let Stage::Uploading { state, .. } = &mut job.stage {
                 *state = UploadState::Ready;
                 break;
@@ -410,7 +412,7 @@ mod tests {
         assert!(stream.planar_tier_signature().is_empty());
         stream.schedule_forest_geometry(&mut budget);
         assert!(
-            stream.job.is_none(),
+            stream.jobs.is_empty(),
             "a second consumer added a duplicate mesh job"
         );
 
