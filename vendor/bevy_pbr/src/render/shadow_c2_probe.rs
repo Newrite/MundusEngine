@@ -3,11 +3,9 @@
 use super::{
     ExtractedDirectionalLight, LightEntity, ShadowOverlayView, StaticShadowDepthGeneration,
     StaticShadowSeed, ViewLightEntities, ViewShadowBindings,
-    directional_shadow_source::linked_planar_camera,
+    directional_shadow_source::linked_planar_camera, linked_planar_shadow_camera,
 };
-use crate::{
-    PlanarWaterCapture, PlanarWaterReceiver, opaque_snapshot::planar_shadow_bounds::Footprint,
-};
+use crate::{PlanarWaterReceiver, opaque_snapshot::planar_shadow_bounds::Footprint};
 use bevy_app::SubApp;
 use bevy_ecs::prelude::*;
 use bevy_math::Vec3;
@@ -38,14 +36,7 @@ fn prepare(world: &mut World) {
             .single(world)
             .ok()?;
         let link = receiver.0;
-        let mut mirrors = world.query::<(Entity, &PlanarWaterCapture)>();
-        let mut linked = mirrors
-            .iter(world)
-            .filter_map(|(camera, capture)| (capture.0 == link).then_some(camera));
-        let mirror = linked.next()?;
-        if linked.next().is_some() || !linked_planar_camera(world, primary, mirror) {
-            return None;
-        }
+        let mirror = linked_planar_shadow_camera(world, primary)?;
         let stamp = |camera, owner, role| {
             let texture = world
                 .get::<ViewShadowBindings>(camera)?
