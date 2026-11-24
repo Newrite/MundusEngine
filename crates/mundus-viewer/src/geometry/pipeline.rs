@@ -50,10 +50,20 @@ pub(super) struct Job {
     pub(super) stage: Stage,
 }
 
-// Work in flight is scaled to existing worker capacity, with a bounded number
-// of extracted sources and CPU completions to inspect on each frame. Resource
-// size and total residency are governed separately by the shared leases.
-const MAX_IN_FLIGHT: usize = 8;
+// CPU sources and staged renderer work have separate windows. A renderer
+// acknowledgment cannot consume the slots needed to read the next group.
+// Shared leases still bound the byte cost of both windows together.
+const MAX_STAGE_JOBS: usize = 8;
+
+fn stage_limit() -> usize {
+    IoTaskPool::try_get().map_or(2, |pool| (2 * pool.thread_num()).clamp(2, MAX_STAGE_JOBS))
+}
+
+fn stage_has_room(count: usize, priority: ManagedMeshPriority) -> bool {
+    // Leave space in each stage for newly uncovered main-view geometry.
+    let reserved = usize::from(priority == ManagedMeshPriority::Ordinary);
+    count < stage_limit() - reserved
+}
 
 impl Stage {
     pub(super) fn asset_id(&self) -> Option<AssetId<Mesh>> {
@@ -75,7 +85,7 @@ impl Job {
 
 impl MeshStream {
     pub(super) fn ordered_jobs(&self) -> impl Iterator<Item = Tier> + use<> {
-        let mut tiers = [Tier { slot: 0, level: 0 }; MAX_IN_FLIGHT];
+        let mut tiers = [Tier { slot: 0, level: 0 }; 2 * MAX_STAGE_JOBS];
         let queued = &mut tiers[..self.jobs.len()];
         queued
             .iter_mut()
@@ -92,12 +102,13 @@ impl MeshStream {
         {
             return false;
         }
-        let limit =
-            IoTaskPool::try_get().map_or(2, |pool| (2 * pool.thread_num()).clamp(2, MAX_IN_FLIGHT));
-        // Ordinary work leaves one in-flight position for newly uncovered
-        // main-view coverage even while ordinary work waits on the renderer.
-        let reserved = usize::from(priority == ManagedMeshPriority::Ordinary);
-        self.jobs.len() < limit - reserved
+        let prepared = self.jobs.values().filter(|job| job.stage.asset_id().is_none()).count();
+        stage_has_room(prepared, priority)
+    }
+
+    fn can_stage_mesh(&self, priority: ManagedMeshPriority) -> bool {
+        let staged = self.jobs.values().filter(|job| job.stage.asset_id().is_some()).count();
+        stage_has_room(staged, priority)
     }
 
     pub(super) fn has_pending_slot(&self, slot: usize) -> bool {
@@ -263,6 +274,15 @@ impl MeshStream {
                         ..
                     }
             ) {
+                continue;
+            }
+            let job = &self.jobs[&tier];
+            if matches!(job.stage, Stage::Decoded(Ok(_), _))
+                && !job.stale
+                && !job.discard_for_backing
+                && !self.can_stage_mesh(job.admission_priority)
+            {
+                self.ready_deferred = true;
                 continue;
             }
             if let Some(result) =
@@ -906,6 +926,46 @@ fn decode_mesh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saturated_renderer_window_leaves_admission_for_cpu_preparation() {
+        IoTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let mut stream = super::super::tests::stream();
+        let mut meshes = Assets::default();
+        let limit = stage_limit();
+        for slot in 0..limit {
+            let tier = Tier { slot, level: 2 };
+            stream.jobs.insert(
+                tier,
+                Job {
+                    allocation: Reservation {
+                        tier,
+                        generation: slot as u64 + 1,
+                        origin: shadow::Owner::Visible,
+                        owner: shadow::Owner::Visible,
+                        bytes: 0,
+                        authored_bytes_current: true,
+                    },
+                    admission_priority: ManagedMeshPriority::Coverage,
+                    wanted: tier.level,
+                    stale: false,
+                    discard_for_backing: false,
+                    host_retained_bytes: 0,
+                    stage: Stage::Uploading {
+                        mesh: meshes.add(Mesh::from(Cuboid::default())),
+                        skin: None,
+                        state: UploadState::Waiting,
+                    },
+                },
+            );
+        }
+        assert!(!stream.can_stage_mesh(ManagedMeshPriority::Coverage));
+        assert!(stream.can_start_mesh(ManagedMeshPriority::Ordinary));
+
+        stream.jobs.remove(&Tier { slot: 0, level: 2 });
+        assert!(stream.can_stage_mesh(ManagedMeshPriority::Coverage));
+        assert!(!stream.can_stage_mesh(ManagedMeshPriority::Ordinary));
+    }
 
     #[test]
     fn uma_deferral_drains_younger_cpu_sources_and_keeps_allocated_meshes() {
