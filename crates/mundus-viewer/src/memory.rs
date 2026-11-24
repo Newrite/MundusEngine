@@ -163,6 +163,10 @@ pub(crate) fn install_pressure_route(
     if other_route {
         return Err("the memory pressure route requires an ordinary game or editor launch".into());
     }
+    app.world()
+        .resource::<Memory>()
+        .pool
+        .observe_host_activity();
     let mode = if editor { "editor" } else { "game" };
     app.insert_resource(route).add_systems(
         Update,

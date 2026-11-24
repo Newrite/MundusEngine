@@ -11,7 +11,7 @@ use std::{
 use bevy::{app::AppExit, prelude::*};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::ledger::{HostSnapshot, PoolSnapshot};
+use super::ledger::{HostActivity, HostSnapshot, PoolSnapshot};
 
 const SCRIPT_ENV: &str = "MUNDUS_MEMORY_PRESSURE_SCRIPT";
 
@@ -91,11 +91,12 @@ pub(super) struct PressureRoute {
     active: Option<ActiveStage>,
 }
 
-#[derive(Clone, Copy)]
 struct ActiveStage {
     started: Instant,
     frame: u64,
     snapshot: PoolSnapshot,
+    host: HostSnapshot,
+    host_window: HostWindow,
 }
 
 impl PressureRoute {
@@ -160,20 +161,26 @@ impl PressureRoute {
             self.marker("ready", now, readiness, snapshot, host).emit();
         }
 
-        let Some(active) = self.active else {
+        let Some(active) = &mut self.active else {
             let (snapshot, host) =
                 apply_limits(stage.streaming_limit_bytes, stage.host_limit_bytes);
             let mut marker = self.marker("start", now, readiness, snapshot, host);
             marker.stage = Some(self.stage_marker(stage));
             marker.emit();
+            let mut host_window = HostWindow::default();
+            host_window.observe(host, host.limit);
             self.active = Some(ActiveStage {
                 started: now,
                 frame: self.frame,
                 snapshot,
+                host,
+                host_window,
             });
             return None;
         };
 
+        // Compare carried reservations to the limit actually applied at entry.
+        active.host_window.observe(host, active.host.limit);
         let held_frames = self.frame - active.frame;
         let held = now.duration_since(active.started);
         let hold_ms = stage.hold_ms.map_or(0, NonZeroU64::get);
@@ -181,11 +188,16 @@ impl PressureRoute {
             return None;
         }
 
+        let delta = Delta::between(active.snapshot, snapshot);
+        let host_window = active
+            .host_window
+            .finish(active.host.activity, host.activity);
         let mut marker = self.marker("end", now, readiness, snapshot, host);
         marker.stage = Some(self.stage_marker(stage));
         marker.held_frames = Some(held_frames);
         marker.held_ms = Some(held.as_millis());
-        marker.delta = Some(Delta::between(active.snapshot, snapshot));
+        marker.delta = Some(delta);
+        marker.host_window = Some(host_window);
         marker.emit();
         self.active = None;
         self.stage += 1;
@@ -216,6 +228,7 @@ impl PressureRoute {
             held_frames: None,
             held_ms: None,
             delta: None,
+            host_window: None,
             error: None,
         }
     }
@@ -249,6 +262,8 @@ struct Marker<'a> {
     held_ms: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delta: Option<Delta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_window: Option<HostWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'static str>,
 }
@@ -290,6 +305,39 @@ impl Delta {
                 .saturating_sub(start.texture_confirmed),
             mesh_confirmed: end.mesh_confirmed.saturating_sub(start.mesh_confirmed),
         }
+    }
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct HostWindow {
+    #[serde(flatten)]
+    activity: HostActivity,
+    peak_reserved: u64,
+    peak_pending: u64,
+    peak_transient: u64,
+    peak_post_carry_reserved: u64,
+    #[serde(skip)]
+    carry_cleared: bool,
+}
+
+impl HostWindow {
+    fn observe(&mut self, host: HostSnapshot, opening_limit: u64) {
+        self.peak_reserved = self.peak_reserved.max(host.reserved);
+        self.peak_pending = self.peak_pending.max(host.pending);
+        self.peak_transient = self.peak_transient.max(host.pending + host.uploading);
+        self.carry_cleared |= host.reserved <= opening_limit;
+        if self.carry_cleared {
+            self.peak_post_carry_reserved = self.peak_post_carry_reserved.max(host.reserved);
+        }
+    }
+
+    fn finish(mut self, start: HostActivity, end: HostActivity) -> Self {
+        self.activity = HostActivity {
+            admitted_bytes: end.admitted_bytes - start.admitted_bytes,
+            denied_attempts: end.denied_attempts.saturating_sub(start.denied_attempts),
+            upload_completed_bytes: end.upload_completed_bytes - start.upload_completed_bytes,
+        };
+        self
     }
 }
 
@@ -340,6 +388,11 @@ mod tests {
         retained: 24,
         retiring: 6,
         committed: 8,
+        activity: HostActivity {
+            admitted_bytes: 0,
+            denied_attempts: 0,
+            upload_completed_bytes: 0,
+        },
     };
 
     #[test]
@@ -458,6 +511,61 @@ mod tests {
         assert_eq!(
             route.step(started, READY, SNAPSHOT, HOST, no_change),
             Some(AppExit::Success)
+        );
+    }
+
+    #[test]
+    fn host_window_reports_admission_vetoes_carry_and_upload_completion() {
+        use super::super::ledger::{Consumer, Pool};
+
+        let pool = Pool::new(100);
+        pool.observe_host_activity();
+        let texture = pool.account(Consumer::Texture);
+        let mut old = texture.reserve_staged(1, 40, 30).unwrap();
+        let old_upload = old.confirm_upload(10, 10).unwrap();
+        pool.set_memory_limits(100, 100, 32, None);
+        let start = pool.host_snapshot();
+        let mut window = HostWindow::default();
+        window.observe(start, start.limit);
+        assert_eq!(window.peak_post_carry_reserved, 0);
+
+        assert_eq!(texture.host_headroom(1, false), 0);
+        assert!(texture.reserve_staged(100, 4, 4).is_none());
+        assert_eq!(pool.host_snapshot().activity.denied_attempts, 0);
+        assert!(texture.reserve_staged(1, 4, 4).is_none());
+        assert_eq!(pool.host_snapshot().activity.upload_completed_bytes, 0);
+
+        drop(old_upload); // Model the queue consuming the mapped upload.
+        window.observe(pool.host_snapshot(), start.limit);
+        texture.note_host_candidate_denial(20); // A fitting candidate isn't denied.
+        texture.note_host_candidate_denial(23);
+        let mut next = texture.reserve_staged(1, 20, 14).unwrap();
+        window.observe(pool.host_snapshot(), start.limit);
+        let next_upload = next.confirm_upload(4, 4).unwrap();
+        window.observe(pool.host_snapshot(), start.limit);
+        drop(next_upload);
+        let end = pool.host_snapshot();
+        window.observe(end, start.limit);
+
+        let now = Instant::now();
+        let route = PressureRoute::new(Script::parse(SCRIPT.as_bytes()).unwrap(), now);
+        let mut marker = route.marker("end", now, READY, SNAPSHOT, end);
+        marker.host_window = Some(window.finish(start.activity, end.activity));
+        let json = serde_json::to_value(marker).unwrap();
+        assert_eq!(json["host"]["admitted_bytes"], 60);
+        assert_eq!(json["host"]["denied_attempts"], 2);
+        assert_eq!(json["host"]["upload_completed_bytes"], 44);
+        assert_eq!(
+            json["host_window"],
+            serde_json::json!({
+                "admitted_bytes": 20,
+                "denied_attempts": 2,
+                "upload_completed_bytes": 44,
+                "peak_reserved": 40,
+                "peak_pending": 20,
+                "peak_transient": 30,
+                "peak_post_carry_reserved": 30,
+            })
         );
     }
 

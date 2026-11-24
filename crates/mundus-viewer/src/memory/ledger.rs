@@ -28,6 +28,8 @@ struct Ledger {
     host_retained: AtomicU64,
     host_retiring: AtomicU64,
     host_committed: AtomicU64,
+    observe_host_activity: AtomicBool,
+    host_denied_attempts: AtomicU64,
 }
 
 #[derive(Default)]
@@ -36,6 +38,7 @@ struct Observations {
     last: usize,
     gpu_committed_released: u128,
     host_committed_released: u128,
+    host_activity: HostActivity,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -115,6 +118,16 @@ pub(crate) struct HostSnapshot {
     pub(crate) retiring: u64,
     /// Known retained backing eligible for native sample credit.
     pub(crate) committed: u64,
+    /// Lifetime counters collected only while the pressure route is enabled.
+    #[serde(flatten)]
+    pub(super) activity: HostActivity,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(super) struct HostActivity {
+    pub(super) admitted_bytes: u128,
+    pub(super) denied_attempts: u64,
+    pub(super) upload_completed_bytes: u128,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -212,12 +225,17 @@ impl Pool {
         }
     }
 
-    pub(super) fn host_snapshot(&self) -> HostSnapshot {
-        let _observation = self.0.observations.lock().unwrap();
-        self.host_snapshot_locked()
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(super) fn observe_host_activity(&self) {
+        self.0.observe_host_activity.store(true, Relaxed);
     }
 
-    fn host_snapshot_locked(&self) -> HostSnapshot {
+    pub(super) fn host_snapshot(&self) -> HostSnapshot {
+        let observation = self.0.observations.lock().unwrap();
+        self.host_snapshot_locked(&observation)
+    }
+
+    fn host_snapshot_locked(&self, observation: &Observations) -> HostSnapshot {
         let state = &self.0;
         let reserved = state.host_reserved.load(Relaxed);
         let uploading = state.host_uploading.load(Relaxed);
@@ -232,6 +250,10 @@ impl Pool {
             retained,
             retiring: state.host_retiring.load(Relaxed),
             committed: self.host_committed(),
+            activity: HostActivity {
+                denied_attempts: state.host_denied_attempts.load(Relaxed),
+                ..observation.host_activity
+            },
         }
     }
 
@@ -245,7 +267,7 @@ impl Pool {
         let observation = self.0.observations.lock().unwrap();
         (
             self.snapshot_locked(&observation),
-            self.host_snapshot_locked(),
+            self.host_snapshot_locked(&observation),
         )
     }
 
@@ -386,6 +408,21 @@ impl Account {
             .load(Relaxed)
             .min(unified_host)
             .saturating_sub(state.host_reserved.load(Relaxed))
+    }
+
+    /// The texture scheduler has a current, GPU-fitting candidate whose
+    /// staging bound was rejected. Count it only if the host cap alone vetoes it.
+    pub(crate) fn note_host_candidate_denial(&self, host_peak: u64) {
+        let state = &self.pool.0;
+        if state.observe_host_activity.load(Relaxed)
+            && host_peak
+                > state
+                    .host_limit
+                    .load(Relaxed)
+                    .saturating_sub(state.host_reserved.load(Relaxed))
+        {
+            state.host_denied_attempts.fetch_add(1, Relaxed);
+        }
     }
 
     pub(crate) fn set_coverage_need(&self, bytes: Option<u64>) {
@@ -534,16 +571,24 @@ impl Account {
             (state.hard_limit.load(Relaxed), &state.unified_hard_limit)
         };
         let next = pool.reserved().checked_add(bytes)?;
+        let gpu_with_coverage = next.checked_add(protected.gpu)?;
+        if upload > host_peak || gpu_with_coverage > limit {
+            return None;
+        }
         let host = state.host_reserved.load(Relaxed).checked_add(host_peak)?;
         let host_with_coverage = host.checked_add(protected.host)?;
+        if host_with_coverage > state.host_limit.load(Relaxed) {
+            // Count only a final admission veto by the independent host cap.
+            if state.observe_host_activity.load(Relaxed) {
+                state.host_denied_attempts.fetch_add(1, Relaxed);
+            }
+            return None;
+        }
         let unified_limit = match state.active_unified_limit(unified_limit) {
             Some(limit) => limit.checked_sub(host_with_coverage)?,
             None => u64::MAX,
         };
-        if upload > host_peak
-            || host_with_coverage > state.host_limit.load(Relaxed)
-            || next.checked_add(protected.gpu)? > limit.min(unified_limit)
-        {
+        if gpu_with_coverage > unified_limit {
             return None;
         }
         // Commit both charges and the replacement claim together. No partial
@@ -555,6 +600,9 @@ impl Account {
         state.host_reserved.store(host, Relaxed);
         state.streams[self.consumer as usize].fetch_add(bytes, Relaxed);
         state.pending.fetch_add(bytes, Relaxed);
+        if state.observe_host_activity.load(Relaxed) {
+            coverage.host_activity.admitted_bytes += u128::from(host_peak);
+        }
         if matches!(admission, Admission::Coverage) {
             let owner = self.consumer as usize;
             coverage.last = owner;
@@ -707,9 +755,12 @@ impl Drop for Lease {
 impl Drop for UploadLease {
     fn drop(&mut self) {
         let pool = &self.pool.0;
-        let _observation = pool.observations.lock().unwrap();
+        let mut observation = pool.observations.lock().unwrap();
         pool.host_reserved.fetch_sub(self.bytes, Relaxed);
         pool.host_uploading.fetch_sub(self.bytes, Relaxed);
+        if pool.observe_host_activity.load(Relaxed) {
+            observation.host_activity.upload_completed_bytes += u128::from(self.bytes);
+        }
     }
 }
 

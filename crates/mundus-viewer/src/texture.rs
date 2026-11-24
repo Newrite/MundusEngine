@@ -114,10 +114,22 @@ struct StagingBytes {
     upload: u64,
 }
 
+#[derive(Clone, Copy)]
 enum StagingPurpose {
     Ordinary,
+    CurrentDemand { adequate_mip: Option<u32> },
     Coverage,
     Replacement,
+}
+
+impl StagingPurpose {
+    fn note_host_denial(self, account: &Account, mip: u32, host_peak: u64) {
+        if let Self::CurrentDemand { adequate_mip } = self
+            && adequate_mip.is_none_or(|current| mip < current)
+        {
+            account.note_host_candidate_denial(host_peak);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -136,11 +148,14 @@ impl AdmissionLimits<'_> {
     ) -> Option<Admission> {
         if let Some((account, row_pitch)) = self.staging {
             let headroom = match purpose {
-                StagingPurpose::Ordinary => Some(account.host_headroom(admission.payload, false)),
+                StagingPurpose::Ordinary | StagingPurpose::CurrentDemand { .. } => {
+                    Some(account.host_headroom(admission.payload, false))
+                }
                 StagingPurpose::Coverage => None,
                 StagingPurpose::Replacement => Some(account.host_headroom(admission.payload, true)),
             };
             if headroom.is_some_and(|bytes| admission.payload > bytes) {
+                purpose.note_host_denial(account, admission.mip, admission.payload);
                 return None;
             }
             let read =
@@ -151,6 +166,7 @@ impl AdmissionLimits<'_> {
                 || account.can_request_coverage(admission.payload, host_peak),
                 |bytes| host_peak <= bytes,
             ) {
+                purpose.note_host_denial(account, admission.mip, host_peak);
                 return None;
             }
             admission.staging = Some(StagingBytes {
@@ -210,10 +226,20 @@ fn admit(
     gpu: GpuCapacity,
     limits: AdmissionLimits<'_>,
 ) -> Option<Admission> {
+    admit_for(layout, desired, gpu, limits, StagingPurpose::Ordinary)
+}
+
+fn admit_for(
+    layout: TextureLayout,
+    desired: u32,
+    gpu: GpuCapacity,
+    limits: AdmissionLimits<'_>,
+    purpose: StagingPurpose,
+) -> Option<Admission> {
     limits
         .tails(layout, desired)
         .filter(|a| gpu.fits(a.payload))
-        .find_map(|a| limits.stage(layout, a, StagingPurpose::Ordinary))
+        .find_map(|a| limits.stage(layout, a, purpose))
 }
 
 pub(crate) struct StartupMip<'a> {
@@ -1063,7 +1089,20 @@ impl TextureStream {
                 steady_free,
                 other_can_downgrade: active_can_downgrade > 0 || pending_can_downgrade,
             };
-            let selected = admit(meta.layout, desired, capacity, self.admission_limits());
+            let purpose = if speculative || (current.is_none() && demand.main.is_some()) {
+                StagingPurpose::Ordinary
+            } else {
+                StagingPurpose::CurrentDemand {
+                    adequate_mip: current.filter(|&mip| mip >= desired),
+                }
+            };
+            let selected = admit_for(
+                meta.layout,
+                desired,
+                capacity,
+                self.admission_limits(),
+                purpose,
+            );
             let idle_bytes = self.idle_shadow_tails.bytes + self.held_textures.bytes;
             let idle_nonterminal =
                 self.idle_shadow_tails.nonterminal + self.held_textures.nonterminal;
