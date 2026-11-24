@@ -71,6 +71,10 @@ pub trait ManagedMeshUploadBudget: Send + Sync + 'static {
     /// Observes actual allocator-owned backing, including unmanaged meshes and
     /// detached resize sources still awaiting queue completion.
     fn observe_backing(&self, _usage: SlabMemoryUsage) {}
+
+    /// Publishes the minimum additional backing blocking a fresh coverage
+    /// allocation so the budget can plan reclamation.
+    fn set_coverage_growth_need(&self, _bytes: Option<u64>) {}
 }
 
 /// Progress of a fresh application-managed mesh, before material publication.
@@ -87,6 +91,9 @@ pub enum ManagedMeshUploadStatus {
     Canceled,
     /// The request could not be allocated because its mesh layout is invalid.
     Rejected,
+    /// Device recovery invalidated the allocation after preparation consumed
+    /// its CPU source. The application can retry with a fresh source asset.
+    DeviceLost,
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +124,7 @@ pub struct ManagedMeshUpload {
     status: Option<ManagedMeshUploadStatus>,
     denied: Option<ManagedMeshAttempt>,
     backing: Option<SlabMemoryUsage>,
+    coverage_growth_need: Option<u64>,
 }
 
 impl ManagedMeshUpload {
@@ -128,6 +136,7 @@ impl ManagedMeshUpload {
             status: None,
             denied: None,
             backing: None,
+            coverage_growth_need: None,
         }
     }
 
@@ -135,7 +144,10 @@ impl ManagedMeshUpload {
     pub fn request(&mut self, id: AssetId<Mesh>, priority: ManagedMeshPriority) {
         if let Some(request) = &mut self.request {
             if request.id == id {
-                request.priority = priority;
+                if request.priority != priority {
+                    request.priority = priority;
+                    self.update_coverage_growth_need();
+                }
                 return;
             }
         }
@@ -151,8 +163,9 @@ impl ManagedMeshUpload {
     /// still follows normal handle retirement and queue completion.
     pub fn cancel(&mut self, id: AssetId<Mesh>) {
         if let Some(request) = &mut self.request {
-            if request.id == id {
+            if request.id == id && !request.cancel {
                 request.cancel = true;
+                self.update_coverage_growth_need();
             }
         }
     }
@@ -169,6 +182,34 @@ impl ManagedMeshUpload {
         self.request = None;
         self.status = None;
         self.denied = None;
+        self.update_coverage_growth_need();
+    }
+
+    fn set_status(&mut self, status: ManagedMeshUploadStatus) {
+        if self.status != Some(status) {
+            self.status = Some(status);
+            self.update_coverage_growth_need();
+        }
+    }
+
+    fn update_coverage_growth_need(&mut self) {
+        let need = match (self.request, self.status) {
+            (
+                Some(ManagedMeshRequest {
+                    priority: ManagedMeshPriority::Coverage,
+                    cancel: false,
+                    ..
+                }),
+                Some(ManagedMeshUploadStatus::Deferred {
+                    additional_buffer_bytes,
+                }),
+            ) if additional_buffer_bytes != 0 => Some(additional_buffer_bytes),
+            _ => None,
+        };
+        if self.coverage_growth_need != need {
+            self.coverage_growth_need = need;
+            self.budget.set_coverage_growth_need(need);
+        }
     }
 
     fn take_candidate(
@@ -188,11 +229,14 @@ impl ManagedMeshUpload {
             .map(|index| extracted.extracted.remove(index).1);
         extracted.added.remove(&request.id);
         let modified = extracted.modified.remove(&request.id);
+        if self.status == Some(ManagedMeshUploadStatus::DeviceLost) {
+            return None;
+        }
         let unused = extracted.removed.contains(&request.id);
         if request.cancel || modified || unused {
             // Unused is still forwarded for normal RenderAsset cleanup.
             if self.status != Some(ManagedMeshUploadStatus::Canceled) {
-                self.status = Some(ManagedMeshUploadStatus::Canceled);
+                self.set_status(ManagedMeshUploadStatus::Canceled);
                 tracing::trace!(
                     target: MANAGED_MESH_TRACE,
                     asset = ?request.id,
@@ -251,13 +295,27 @@ impl ManagedMeshUpload {
         // physical allocation attempt.
         extracted.added.insert(id);
         extracted.extracted.push((id, mesh));
-        self.status = Some(ManagedMeshUploadStatus::Allocated);
+        self.set_status(ManagedMeshUploadStatus::Allocated);
         self.denied = None;
     }
 
-    fn observe_backing(&mut self, allocator: &MeshAllocator, changed: bool, reset: bool) {
+    fn reset_backing(&mut self, allocator: &MeshAllocator) {
+        if matches!(self.status, Some(ManagedMeshUploadStatus::Deferred { .. })) {
+            // The previous attempt described a different allocator's holes.
+            self.status = None;
+            self.denied = None;
+            self.update_coverage_growth_need();
+        }
+        self.publish_backing(allocator.memory_usage());
+    }
+
+    fn publish_backing(&mut self, usage: SlabMemoryUsage) {
+        self.backing = Some(usage);
+        self.budget.observe_backing(usage);
+    }
+
+    fn observe_backing(&mut self, allocator: &MeshAllocator, changed: bool) {
         if !changed
-            && !reset
             && self
                 .backing
                 .is_some_and(|previous| previous.resize_source_bytes_in_flight == 0)
@@ -265,15 +323,12 @@ impl ManagedMeshUpload {
             return;
         }
         let usage = allocator.memory_usage();
-        if reset
-            || self.backing.is_none_or(|previous| {
-                previous.created_buffer_bytes != usage.created_buffer_bytes
-                    || previous.detached_buffer_bytes != usage.detached_buffer_bytes
-                    || previous.resize_source_bytes_in_flight != usage.resize_source_bytes_in_flight
-            })
-        {
-            self.backing = Some(usage);
-            self.budget.observe_backing(usage);
+        if self.backing.is_none_or(|previous| {
+            previous.created_buffer_bytes != usage.created_buffer_bytes
+                || previous.detached_buffer_bytes != usage.detached_buffer_bytes
+                || previous.resize_source_bytes_in_flight != usage.resize_source_bytes_in_flight
+        }) {
+            self.publish_backing(usage);
         }
     }
 }
@@ -470,7 +525,23 @@ impl Plugin for MeshAllocatorPlugin {
 
         // The `RenderAdapter` isn't available until now, so we can't do this in
         // [`Plugin::build`].
-        render_app.init_gpu_resource::<MeshAllocator>();
+        render_app.init_gpu_resource::<MeshAllocator>().add_systems(
+            RenderStartup,
+            observe_mesh_backing_baseline
+                .after(crate::init_gpu_resource::<MeshAllocator>)
+                .after(recover_managed_mesh_retry),
+        );
+    }
+}
+
+fn observe_mesh_backing_baseline(
+    managed: Option<ResMut<ManagedMeshUpload>>,
+    allocator: Res<MeshAllocator>,
+) {
+    if let Some(mut gate) = managed {
+        // Publish the empty allocator before uploads can make its cumulative
+        // counter equal or exceed the old device's counter.
+        gate.reset_backing(&allocator);
     }
 }
 
@@ -484,14 +555,19 @@ fn recover_managed_mesh_retry(
     let Some(request) = gate.request else {
         return;
     };
-    if gate.status == Some(ManagedMeshUploadStatus::Allocated)
-        && waiting.recover_retry_before_prepare(request.id)
-    {
+    if gate.status != Some(ManagedMeshUploadStatus::Allocated) {
+        return;
+    }
+    if waiting.recover_retry_before_prepare(request.id) {
         // The old allocator's slices are gone. The retained render-only
         // source must pass allocation again before generic preparation.
         gate.status = None;
-        gate.denied = None;
+    } else {
+        // RenderStartup also drains the old prepared meshes before the
+        // application's Extract observer can see this outcome.
+        gate.set_status(ManagedMeshUploadStatus::DeviceLost);
     }
+    gate.denied = None;
 }
 
 fn managed_buffer_fits(byte_len: u64, device_limit: u64) -> bool {
@@ -592,7 +668,7 @@ pub fn allocate_and_free_meshes(
     }
     let device_changed = render_device.is_changed();
     if let Some(gate) = &mut managed {
-        gate.observe_backing(&mesh_allocator, freed || allocated, device_changed);
+        gate.observe_backing(&mesh_allocator, freed || allocated);
     }
 
     let (Some((request, mesh)), Some(gate)) = (candidate, managed.as_mut()) else {
@@ -628,7 +704,7 @@ pub fn allocate_and_free_meshes(
             .any(|request| !managed_buffer_fits(request.byte_len, limits.max_buffer_size))
     {
         warn!("Managed mesh {:?} has an invalid buffer size", request.id);
-        gate.status = Some(ManagedMeshUploadStatus::Rejected);
+        gate.set_status(ManagedMeshUploadStatus::Rejected);
         if let Some(backing) = created_before_managed {
             trace_managed_mesh_result(request, "rejected", backing, 0, &mesh_allocator);
         }
@@ -675,7 +751,7 @@ pub fn allocate_and_free_meshes(
             } else {
                 "backed_reuse"
             };
-            gate.observe_backing(&mesh_allocator, true, false);
+            gate.observe_backing(&mesh_allocator, true);
             if !ordinary_changed {
                 mesh_allocator.content_generation =
                     mesh_allocator.content_generation.saturating_add(1);
@@ -690,7 +766,7 @@ pub fn allocate_and_free_meshes(
         }) => {
             drop(stage);
             waiting.defer_before_prepare(request.id, mesh);
-            gate.status = Some(ManagedMeshUploadStatus::Deferred {
+            gate.set_status(ManagedMeshUploadStatus::Deferred {
                 additional_buffer_bytes,
             });
             gate.denied = Some(attempt);
@@ -699,7 +775,7 @@ pub fn allocate_and_free_meshes(
         Err(error) => {
             drop(stage);
             warn!("Cannot allocate managed mesh {:?}: {:?}", request.id, error);
-            gate.status = Some(ManagedMeshUploadStatus::Rejected);
+            gate.set_status(ManagedMeshUploadStatus::Rejected);
             gate.denied = None;
             "rejected"
         }
@@ -1225,11 +1301,13 @@ impl ElementClass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::create_dummy_device;
+    use crate::{render_asset::RenderAssets, test_utils::create_dummy_device};
     use bevy_asset::{RenderAssetUsages, uuid::Uuid};
+    use bevy_ecs::schedule::Schedule;
     use bevy_mesh::PrimitiveTopology;
     use bevy_shape::Aabb3d;
     use glam::{Vec2, Vec3};
+    use std::sync::Mutex;
 
     fn test_mesh() -> Mesh {
         let mut mesh = Mesh::new(
@@ -1293,11 +1371,15 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct TestBudget(core::sync::atomic::AtomicU64);
+    struct TestBudget {
+        revision: core::sync::atomic::AtomicU64,
+        backing_receipts: Mutex<Vec<u128>>,
+        coverage_growth_needs: Mutex<Vec<Option<u64>>>,
+    }
 
     impl ManagedMeshUploadBudget for TestBudget {
         fn revision(&self) -> u64 {
-            self.0.load(core::sync::atomic::Ordering::Relaxed)
+            self.revision.load(core::sync::atomic::Ordering::Relaxed)
         }
 
         fn reserve_growth(
@@ -1307,6 +1389,124 @@ mod tests {
         ) -> Option<Box<dyn MeshGrowthReservation>> {
             None
         }
+
+        fn observe_backing(&self, usage: SlabMemoryUsage) {
+            self.backing_receipts
+                .lock()
+                .unwrap()
+                .push(usage.created_buffer_bytes);
+        }
+
+        fn set_coverage_growth_need(&self, bytes: Option<u64>) {
+            self.coverage_growth_needs.lock().unwrap().push(bytes);
+        }
+    }
+
+    #[test]
+    fn device_recovery_reports_empty_backing_before_larger_new_growth() {
+        let budget = Arc::new(TestBudget::default());
+        let mut gate = ManagedMeshUpload::new(budget.clone());
+        let id = mesh_id(1);
+        gate.request(id, ManagedMeshPriority::Coverage);
+        gate.set_status(ManagedMeshUploadStatus::Deferred {
+            additional_buffer_bytes: 8,
+        });
+        let backing = |bytes| SlabMemoryUsage {
+            created_buffer_bytes: bytes,
+            ..Default::default()
+        };
+        gate.publish_backing(backing(4));
+        let mut world = World::new();
+        world.insert_resource(gate);
+        world.insert_resource(mesh_allocator(true));
+        let mut startup = Schedule::new(RenderStartup);
+        startup.add_systems(observe_mesh_backing_baseline);
+        startup.run(&mut world);
+        world
+            .resource_mut::<ManagedMeshUpload>()
+            .publish_backing(backing(6));
+
+        assert_eq!(*budget.backing_receipts.lock().unwrap(), [4, 0, 6]);
+        assert_eq!(
+            *budget.coverage_growth_needs.lock().unwrap(),
+            [Some(8), None]
+        );
+        assert_eq!(world.resource::<ManagedMeshUpload>().status(id), None);
+    }
+
+    #[test]
+    fn device_recovery_reports_loss_of_an_already_consumed_source() {
+        let id = mesh_id(1);
+        let mut gate = ManagedMeshUpload::new(Arc::new(TestBudget::default()));
+        gate.request(id, ManagedMeshPriority::Coverage);
+        gate.set_status(ManagedMeshUploadStatus::Allocated);
+        let mut world = World::new();
+        world.insert_resource(gate);
+        world.insert_resource(RenderAssets::<RenderMesh>::default());
+        world.insert_resource(PrepareNextFrameAssets::<RenderMesh>::default());
+        let mut startup = Schedule::new(RenderStartup);
+        startup.add_systems(
+            recover_managed_mesh_retry.before(collect_render_assets_to_reextract::<RenderMesh>),
+        );
+        startup.run(&mut world);
+
+        assert_eq!(
+            world.resource::<ManagedMeshUpload>().status(id),
+            Some(ManagedMeshUploadStatus::DeviceLost),
+        );
+    }
+
+    #[test]
+    fn coverage_growth_need_follows_the_current_deferred_request() {
+        use ManagedMeshPriority::{Coverage, Ordinary};
+        use ManagedMeshUploadStatus::{Allocated, Canceled, Deferred, Rejected};
+
+        let budget = Arc::new(TestBudget::default());
+        let mut gate = ManagedMeshUpload::new(budget.clone());
+        let id = mesh_id(1);
+        let deferred = |bytes| Deferred {
+            additional_buffer_bytes: bytes,
+        };
+        gate.request(id, Coverage);
+        gate.set_status(deferred(0));
+        gate.set_status(deferred(32));
+        gate.set_status(deferred(32));
+        gate.request(id, Coverage);
+        gate.request(id, Ordinary);
+        gate.request(id, Coverage);
+        gate.cancel(mesh_id(2));
+        gate.cancel(id);
+        gate.set_status(Canceled);
+        gate.request(mesh_id(2), Coverage);
+        gate.set_status(deferred(24));
+        gate.set_status(Rejected);
+        gate.request(mesh_id(3), Coverage);
+        gate.set_status(deferred(16));
+        gate.set_status(Allocated);
+        gate.request(mesh_id(4), Coverage);
+        gate.set_status(deferred(8));
+        gate.request(mesh_id(5), Coverage);
+        gate.set_status(deferred(4));
+        gate.clear_request();
+        gate.clear_request();
+
+        assert_eq!(
+            *budget.coverage_growth_needs.lock().unwrap(),
+            [
+                Some(32),
+                None,
+                Some(32),
+                None,
+                Some(24),
+                None,
+                Some(16),
+                None,
+                Some(8),
+                None,
+                Some(4),
+                None
+            ]
+        );
     }
 
     #[test]
@@ -1380,7 +1580,7 @@ mod tests {
             gate.next_attempt(ManagedMeshPriority::Ordinary, 1, true)
                 .is_some()
         );
-        budget.0.store(1, Relaxed);
+        budget.revision.store(1, Relaxed);
         let retry = gate
             .next_attempt(ManagedMeshPriority::Ordinary, 1, false)
             .unwrap();
