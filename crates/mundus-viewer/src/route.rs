@@ -725,7 +725,7 @@ pub fn drive(
                 _ => unreachable!(),
             };
             if r.frames == 1 {
-                match view.camera(&stream) {
+                match view.camera(&stream, &geometry) {
                     Ok(eye) => motion.0 = Some(eye),
                     Err(error) => r.failure = Some(error),
                 }

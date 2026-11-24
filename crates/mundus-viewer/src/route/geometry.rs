@@ -7,7 +7,7 @@ use std::{
 
 use bevy::{
     camera::visibility::VisibleEntities, ecs::system::SystemParam, material::OpaqueRendererMethod,
-    pbr::StaticMeshInstances, prelude::*,
+    pbr::StaticMeshInstances, prelude::*, window::PrimaryWindow,
 };
 use mundus_world::{BaseGeometry, PlacementMarker, Pose, WorldIndex};
 
@@ -92,6 +92,7 @@ pub(crate) struct Geometry<'w, 's> {
     surface: Option<Res<'w, Surface>>,
     batch: Option<Res<'w, BatchProbe>>,
     materials: Option<Res<'w, Assets<StandardMaterial>>>,
+    primary_window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     visibility: Query<'w, 's, &'static VisibleEntities>,
     placements: Placements<'w, 's>,
     entities: Query<'w, 's, Entity>,
@@ -262,19 +263,26 @@ impl MeshView {
         }
     }
 
-    pub(super) fn camera(self, rooms: &Stream) -> Result<Transform, String> {
+    pub(super) fn camera(self, rooms: &Stream, geometry: &Geometry) -> Result<Transform, String> {
         let center = rooms
             .mesh_bounds(WEST.space, WEST.id)
             .ok_or("cannot position the geometry camera without the west sculpture bounds")?
             .center;
-        Ok(self.camera_at(center))
+        let window = geometry.primary_window.single().map_err(|error| {
+            format!("could not read the primary window for mesh capture ({error})")
+        })?;
+        Ok(self.camera_at(center, window.physical_size().y))
     }
 
-    fn camera_at(self, center: Vec3) -> Transform {
-        // The distant view rises above the courtyard wall and keeps the same FOV.
+    fn camera_at(self, center: Vec3, viewport_height: u32) -> Transform {
         let offset = match self {
             Self::Near | Self::Culled => Vec3::new(0.0, 0.25, 2.4),
-            Self::Far => Vec3::new(0.0, 0.50, 1.0).normalize() * 37.0,
+            Self::Far => {
+                // The archived 600 px view clears the wall and requests a
+                // simplified tier. Keep its pixel footprint when resolution rises.
+                let scale = (viewport_height as f32 / 600.0).max(1.0);
+                Vec3::new(0.0, 0.50, 1.0).normalize() * (37.0 * scale)
+            }
         };
         let direction = match self {
             Self::Culled => offset,
@@ -575,14 +583,60 @@ mod tests {
     #[test]
     fn mesh_probe_moves_at_fixed_projection_and_culls_by_turning() {
         let center = Vec3::new(-2.2, 0.9, 2.7);
-        let near = MeshView::Near.camera_at(center);
-        let culled = MeshView::Culled.camera_at(center);
-        let far = MeshView::Far.camera_at(center);
+        let near = MeshView::Near.camera_at(center, 600);
+        let culled = MeshView::Culled.camera_at(center, 600);
+        let far = MeshView::Far.camera_at(center, 600);
         assert_eq!(near.translation, culled.translation);
         assert!(near.forward().dot(*culled.forward()) < -0.999);
         for eye in [near, far] {
             assert!(eye.forward().dot((center - eye.translation).normalize()) > 0.999);
         }
         assert!(far.translation.distance(center) > 10.0 * near.translation.distance(center));
+    }
+
+    #[test]
+    fn mesh_probe_far_frames_the_authored_sculptures_at_each_viewport_height() {
+        use crate::texture::{SubjectBounds, TextureView};
+
+        let index = WorldIndex::from_bytes(include_bytes!(
+            "../../../../data/portal-lab/world/portal-lab/index.json"
+        ))
+        .unwrap();
+        let scene = mundus_world::SpaceScene::from_bytes(include_bytes!(
+            "../../../../data/portal-lab/world/portal-lab/spaces/courtyard.json"
+        ))
+        .unwrap();
+        let asset = index
+            .meshes
+            .iter()
+            .find(|asset| asset.id == WEST.base)
+            .unwrap();
+        let bounds = [WEST, EAST].map(|key| {
+            let placement = scene.placements.iter().find(|p| p.id == key.id).unwrap();
+            SubjectBounds::authored_mesh(crate::transform(placement.pose), asset.bounds)
+        });
+        let diameter =
+            (Vec3::from_array(asset.bounds.max) - Vec3::from_array(asset.bounds.min)).max_element();
+        for size in [
+            UVec2::new(960, 600),
+            UVec2::new(1280, 720),
+            UVec2::new(2560, 1440),
+            UVec2::new(3840, 2160),
+        ] {
+            let far = TextureView::main(MeshView::Far.camera_at(bounds[0].center, size.y), size);
+            for subject in &bounds {
+                let pixels = far
+                    .pixels(subject)
+                    .expect("sculpture framed by far checkpoint");
+                assert!(
+                    asset.lods[1].error * pixels as f32 <= diameter,
+                    "{size}: {pixels} px"
+                );
+                assert!(
+                    asset.lods[2].error * pixels as f32 > diameter,
+                    "{size}: {pixels} px"
+                );
+            }
+        }
     }
 }
