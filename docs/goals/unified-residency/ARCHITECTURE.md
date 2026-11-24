@@ -11,7 +11,7 @@ The application memory pool admits GPU backing and host working memory separatel
 | Terrain | Sample image backing for near and overview tiles | Publish a balanced near cut before revealing placements. Keep valid withdrawn tiles while headroom permits. Terrain edits and GPU recovery invalidate affected generations. |
 | Static model and HLOD | Exact shared instance page buffer and separately admitted forest projection data | Share page storage across views. Trim eligible pages outside the current and attempted cuts. Use stock instances when the exact batched backing cannot be admitted. |
 | Vegetation | Shared field, chunk and mask/height buffers plus per-view buffers | Reuse source descriptors across views. Preserve current source edits. Dormant backing enters shared pressure reclamation. |
-| Shadows | Stock depth arrays and physically allocated restored C2/C3 arrays | Retain compatible stock backing across view demand changes. Retire restored C2 before C3. Stock submission supplies coverage while optional restored data is unavailable. |
+| Shadows | Stock depth arrays, restored C2/C3 arrays and live caster arena buffers and alpha mips | Retain compatible stock backing across view demand changes. Retire restored C2 before C3. Stock submission supplies coverage while optional backing is unavailable. |
 | Reflections | Planar target, opaque exports, temporal history, compact donor and target backing | Share existing scene resources. Park optional view backing and reuse valid descriptors. Release withdrawn resources through the submitting queue. |
 
 ## Streaming and presentation
