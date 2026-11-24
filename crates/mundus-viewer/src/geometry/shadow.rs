@@ -293,7 +293,7 @@ impl MeshStream {
     /// Shared alternate-index ceiling for the direct view scopes. Each payload
     /// is half its distinct source index allocation in the stock geometry budget.
     pub(crate) fn paired_gpu_bytes(&self) -> u64 {
-        self.budgets.gpu_bytes / 2
+        self.gpu_limit() / 2
     }
 
     fn paired_indices_for(&self, tier: Tier) -> Option<PairedIndices> {

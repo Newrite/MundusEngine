@@ -469,7 +469,7 @@ impl MeshStream {
         if self.job.is_some() || !self.retired.is_empty() || self.ready_deferred {
             return;
         }
-        let free = self.budgets.gpu_bytes - self.reserved();
+        let free = self.free_gpu_bytes();
         let next = self
             .main_detail
             .wanted

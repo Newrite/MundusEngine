@@ -292,7 +292,7 @@ impl MeshStream {
         let Some(forest) = self.forest.as_ref() else {
             return;
         };
-        let free = self.budgets.gpu_bytes - self.reserved();
+        let free = self.free_gpu_bytes();
         let tier = forest
             .wanted
             .iter()

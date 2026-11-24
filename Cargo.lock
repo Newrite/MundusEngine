@@ -4040,6 +4040,7 @@ dependencies = [
 name = "mundus-viewer"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bevy",
  "bevy_egui",
  "bevy_grass",
@@ -4053,9 +4054,11 @@ dependencies = [
  "mundus-world",
  "serde",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "tracy-client",
  "wgpu",
+ "windows",
 ]
 
 [[package]]

@@ -205,6 +205,8 @@ pub struct MeshStream {
     held: BTreeMap<usize, usize>,
     failed_detail: BTreeMap<usize, usize>,
     budgets: Budgets,
+    memory: Option<crate::memory::Account>,
+    memory_leases: HashMap<u64, crate::memory::Lease>,
     schedule_budget: Duration,
     ready_deferred: bool,
     max_buffer_size: Option<u64>,
@@ -265,6 +267,8 @@ impl MeshStream {
             held: default(),
             failed_detail: default(),
             budgets,
+            memory: None,
+            memory_leases: HashMap::new(),
             schedule_budget: Duration::from_micros(DEFAULT_MESH_SCHEDULE_BUDGET_US.get()),
             ready_deferred: false,
             max_buffer_size: None,
@@ -280,6 +284,23 @@ impl MeshStream {
 
     pub fn settled(&self) -> bool {
         self.job.is_none() && self.retired.is_empty() && !self.ready_deferred
+    }
+    pub(crate) fn with_memory(mut self, account: crate::memory::Account) -> Self {
+        self.memory = Some(account);
+        self
+    }
+
+    fn gpu_limit(&self) -> u64 {
+        self.memory
+            .as_ref()
+            .map_or(self.budgets.gpu_bytes, crate::memory::Account::allowance)
+    }
+
+    fn free_gpu_bytes(&self) -> u64 {
+        self.memory.as_ref().map_or_else(
+            || self.budgets.gpu_bytes.saturating_sub(self.reserved()),
+            crate::memory::Account::free,
+        )
     }
     pub fn with_schedule_budget(mut self, micros: NonZeroU64) -> Self {
         self.schedule_budget = Duration::from_micros(micros.get());
@@ -859,7 +880,7 @@ impl MeshStream {
             }
             total += u128::from(bytes);
         }
-        if total > u128::from(self.budgets.gpu_bytes) {
+        if self.memory.is_none() && total > u128::from(self.budgets.gpu_bytes) {
             return Err(io::Error::other(format!(
                 "main room coarse meshes need {total} GPU bytes, budget {}",
                 self.budgets.gpu_bytes
@@ -870,6 +891,9 @@ impl MeshStream {
 
     fn retire(&mut self, loaded: Loaded, event: &str) {
         let r = loaded.allocation;
+        if let Some(lease) = self.memory_leases.get_mut(&r.generation) {
+            lease.retire();
+        }
         self.mark_full_detail_change(r.tier);
         let id = loaded.mesh.id();
         self.shadow.paired_indices.remove(&id);
@@ -944,6 +968,9 @@ impl MeshStream {
         match &mut job.stage {
             Stage::Reading(task) => {
                 if let Some((result, payload)) = block_on(poll_once(task)) {
+                    if job.stale || result.is_err() {
+                        self.memory_leases.remove(&r.generation);
+                    }
                     if job.stale {
                         self.note("discard_read", tier, Some(r), None, payload, None);
                         return Ok(());
@@ -1062,7 +1089,7 @@ impl MeshStream {
         if self.max_buffer_size.is_none() || self.job.is_some() || !self.retired.is_empty() {
             return;
         }
-        let free = self.budgets.gpu_bytes - self.reserved();
+        let free = self.free_gpu_bytes();
         let mut order: Vec<_> = self
             .demand
             .iter()
@@ -1129,7 +1156,7 @@ impl MeshStream {
                     slot,
                     level: coarse,
                 });
-                if bytes <= self.budgets.gpu_bytes
+                if bytes <= self.gpu_limit()
                     && read <= self.budgets.read_bytes
                     && self.device_fits(Tier {
                         slot,
@@ -1253,8 +1280,36 @@ impl MeshStream {
         self.note_current(detail.slot, "downgrade");
     }
 
+    fn reclaim_memory(&mut self, texture_standby: bool) {
+        let bytes = self.memory.as_ref().map_or(0, crate::memory::Account::pressure);
+        if bytes == 0 || !self.retired.is_empty() {
+            return;
+        }
+        self.release_retained_bytes(bytes);
+        if !self.retired.is_empty() {
+            return;
+        }
+        self.release_shadow_bytes(bytes);
+        if !self.retired.is_empty() || texture_standby || self.release_forest_bytes(bytes) {
+            return;
+        }
+        let detail = self.live.iter()
+            .filter(|(tier, _)| tier.level != self.coarse(tier.slot))
+            .max_by_key(|(_, loaded)| loaded.allocation.bytes)
+            .map(|(&tier, _)| tier);
+        if let Some(detail) = detail {
+            self.fall_back(detail);
+        }
+    }
+
     fn start(&mut self, tier: Tier, wanted: usize, owner: shadow::Owner) {
         let (range, bytes, bound) = self.range_size(tier);
+        if let Some(account) = &self.memory {
+            let Some(lease) = account.reserve(bytes) else {
+                return;
+            };
+            self.memory_leases.insert(self.generation + 1, lease);
+        }
         let vfs = self.vfs.clone();
         let index = self.index.clone();
         let forest = (owner == shadow::Owner::Forest).then(|| {
@@ -1387,6 +1442,7 @@ impl MeshStream {
             self.forest.as_ref().map(|forest| forest.catalog.as_ref()),
             tier.slot,
         );
+        let gpu_limit = self.gpu_limit();
         if let Err(e) = writeln!(
             self.trace.as_mut().expect("trace exists").out,
             "{},{event},{},{generation},{},{},{},{},{},{bytes},{bound},{read},{reserved},{},{},{},{fields},{origin},{owner},{shadow_reserved},{shadow_budget}",
@@ -1397,7 +1453,7 @@ impl MeshStream {
             tier.level,
             range.start,
             range.end,
-            self.budgets.gpu_bytes,
+            gpu_limit,
             self.budgets.read_bytes,
             mesh.map(handle_text).unwrap_or_default()
         ) {
@@ -1486,6 +1542,7 @@ pub fn update(
         exit.write(AppExit::error());
         return;
     }
+    geometry.reclaim_memory(textures.as_ref().is_some_and(|stream| stream.has_memory_standby()));
     geometry.schedule_with_budget(&mut budget);
     let revoked = projected.restore_if_forest_meshes_revoked(&stream, &geometry);
     if revoked.contains(&true) {
@@ -1591,6 +1648,7 @@ pub fn observe_gpu(
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
     device: Res<RenderDevice>,
+    queue: Res<bevy::render::renderer::RenderQueue>,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.ack.geometry").entered();
@@ -1650,9 +1708,13 @@ pub fn observe_gpu(
             {
                 *ready = true;
             }
+            if let Some(lease) = stream.memory_leases.get_mut(&r.generation) {
+                lease.confirm();
+            }
             stream.note("gpu_ready", r.tier, Some(r), Some(id), 0, None);
         }
     }
+    let mut released = Vec::new();
     for i in (0..stream.retired.len()).rev() {
         let (r, id) = stream.retired[i];
         if meshes.get(id).is_none()
@@ -1660,7 +1722,13 @@ pub fn observe_gpu(
             && allocator.mesh_index_slice(&id).is_none()
         {
             stream.retired.swap_remove(i);
+            if let Some(lease) = stream.memory_leases.remove(&r.generation) {
+                released.push(lease);
+            }
             stream.note("gpu_release", r.tier, Some(r), Some(id), 0, None);
         }
+    }
+    if !released.is_empty() {
+        queue.on_submitted_work_done(move || drop(released));
     }
 }

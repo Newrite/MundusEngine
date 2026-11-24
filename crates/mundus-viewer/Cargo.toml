@@ -28,6 +28,15 @@ tempfile = "3"
 # Let the Bevy Tracy layer start the native client on demand, on loopback only.
 tracy-client = { version = "0.19", optional = true, default-features = false, features = ["manual-lifetime", "only-localhost", "ondemand"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sysinfo = { version = "=0.39.6", default-features = false, features = ["system"] }
+
+[target.'cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies]
+ash = { version = "=0.38.0", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Graphics_Dxgi"] }
+
 [[example]]
 name = "rtgi-reference"
 required-features = ["rtgi-reference"]

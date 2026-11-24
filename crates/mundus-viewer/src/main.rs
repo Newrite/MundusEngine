@@ -11,6 +11,7 @@ mod forest_view;
 mod frame_budget;
 mod placement_startup;
 mod geometry;
+mod memory;
 mod grass;
 mod portal;
 mod render;
@@ -894,6 +895,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         ..default()
     });
     let mut app = App::new();
+    let (texture_memory, mesh_memory) = memory::install(&mut app, settings.memory);
     #[cfg(feature = "dlaa")]
     let plugins = if settings.dlaa {
         app.insert_resource(dlaa::project_id());
@@ -947,7 +949,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         settings.texture_read_ahead,
         settings.load_delay,
         output,
-    )?)
+    )?.with_memory(texture_memory))
     .insert_resource(texture_retention)
     .add_systems(
         PostUpdate,
@@ -961,6 +963,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             settings.load_delay,
             output.map(|dir| (dir, settings.mesh_attachments)),
         )?
+        .with_memory(mesh_memory)
         .with_schedule_budget(settings.mesh_schedule_budget_us)
         .with_retained_detail_budget(settings.mesh_retained_detail_bytes)
         .with_main_spatial_middle_lod(settings.main_spatial_middle_lod)
@@ -1017,6 +1020,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             environment::update,
             render::update_views,
             stream::update_placement_demand,
+            memory::update,
             texture::update,
             geometry::update,
             terrain::update,

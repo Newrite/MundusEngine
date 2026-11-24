@@ -175,6 +175,7 @@ struct TailRead {
 }
 
 struct Job<T> {
+    memory: Option<crate::memory::Lease>,
     tier: Tier,
     requested: u32,
     stale: bool,
@@ -189,6 +190,7 @@ impl<T> Job<T> {
 }
 
 struct Allocation {
+    memory: Option<crate::memory::Lease>,
     tier: Tier,
     image: Handle<Image>,
     gpu: TextureId,
@@ -198,6 +200,7 @@ struct Allocation {
 }
 
 struct Retired {
+    memory: Option<crate::memory::Lease>,
     tier: Tier,
     image: AssetId<Image>,
     gpu: TextureId,
@@ -260,6 +263,7 @@ pub struct TextureStream {
     upload: Option<Job<Upload>>,
     read_ahead: bool,
     budgets: Budgets,
+    memory: Option<crate::memory::Account>,
     device_dimension: u32,
     delay: Duration,
     frame: u64,
@@ -309,6 +313,7 @@ impl TextureStream {
             upload: None,
             read_ahead,
             budgets,
+            memory: None,
             delay,
             device_dimension: 0,
             frame: 0,
@@ -320,6 +325,21 @@ impl TextureStream {
 
     pub fn settled(&self) -> bool {
         self.read.is_none() && self.upload.is_none() && self.retired.is_empty()
+    }
+
+    pub(crate) fn with_memory(mut self, account: crate::memory::Account) -> Self {
+        self.memory = Some(account);
+        self
+    }
+
+    fn gpu_limit(&self) -> u64 {
+        self.memory
+            .as_ref()
+            .map_or(self.budgets.gpu_bytes, crate::memory::Account::allowance)
+    }
+
+    pub(crate) fn has_memory_standby(&self) -> bool {
+        self.held_textures.bytes != 0 || self.idle_shadow_tails.bytes != 0
     }
 
     /// Allocations that can still become this slot's sampled mip tail.
@@ -454,6 +474,7 @@ impl TextureStream {
         let read_bound =
             Vfs::range_read_bound(start..end, meta.layout.byte_len()).unwrap_or_default();
         let gpu = gpu.map(|g| format!("{g:?}")).unwrap_or_default();
+        let gpu_limit = self.gpu_limit();
         let writer = self.trace.as_mut().expect("checked trace");
         if let Err(e) = writeln!(
             writer,
@@ -465,7 +486,7 @@ impl TextureStream {
             text(demand.portal),
             text(mip),
             end - start,
-            self.budgets.gpu_bytes,
+            gpu_limit,
             self.budgets.read_bytes
         ) {
             self.trace_error = Some(e);
@@ -542,10 +563,14 @@ impl TextureStream {
 
     fn retire(&mut self, old: Allocation, reason: Retire) {
         let Allocation {
-            tier, image, gpu, ..
+            tier, image, gpu, mut memory, ..
         } = old;
+        if let Some(lease) = &mut memory {
+            lease.retire();
+        }
         let (slot, mip) = (tier.slot, tier.mip);
         self.retired.push(Retired {
+            memory,
             tier,
             image: image.id(),
             gpu,
@@ -670,6 +695,24 @@ impl TextureStream {
         }
     }
 
+    fn reclaim_memory(&mut self) {
+        let pressure = self.memory.as_ref().map_or(0, crate::memory::Account::pressure);
+        if pressure == 0 {
+            return;
+        }
+        if let Some((slot, _)) = self.held_textures.slots.pop() {
+            let old = self.resident.remove(&slot).expect("resident held texture");
+            self.held_textures.bytes -= old.tier.bytes;
+            self.held_textures.nonterminal -= usize::from(old.tier.bytes > TERMINAL_BYTES);
+            self.retire(old, Retire::OrdinaryPressure);
+        } else if let Some(slot) = self.idle_shadow_tails.slots.pop() {
+            let old = self.resident.remove(&slot).expect("resident idle mask tail");
+            self.idle_shadow_tails.bytes -= old.tier.bytes;
+            self.idle_shadow_tails.nonterminal -= usize::from(old.tier.bytes > TERMINAL_BYTES);
+            self.retire(old, Retire::ShadowPressure);
+        }
+    }
+
     fn release_idle_for_camera(
         &mut self,
         payload: u64,
@@ -708,6 +751,7 @@ impl TextureStream {
             let job = self.upload.take().expect("confirmed upload");
             let Tier { slot, mip, .. } = job.tier;
             let next = Allocation {
+                memory: job.memory,
                 tier: job.tier,
                 image: job.stage.image,
                 gpu,
@@ -767,6 +811,7 @@ impl TextureStream {
         let tail = self.metadata[slot].layout.tail(mip).expect("scheduled mip");
         let image = images.add(tail::image_from_tail(&tail, read.bytes));
         self.upload = Some(Job {
+            memory: job.memory,
             tier: job.tier,
             requested: job.requested,
             stale: false,
@@ -788,7 +833,10 @@ impl TextureStream {
         if self.read.is_some() || (speculative && !self.read_ahead) || self.device_dimension == 0 {
             return;
         }
-        let transient_free = self.budgets.gpu_bytes - self.reserved();
+        let transient_free = self.memory.as_ref().map_or_else(
+            || self.budgets.gpu_bytes.saturating_sub(self.reserved()),
+            crate::memory::Account::free,
+        );
         let reclaiming: u64 = if self.room_textures.has_owner() {
             self.retired
                 .iter()
@@ -844,8 +892,8 @@ impl TextureStream {
                 .as_ref()
                 .is_some_and(|j| j.tier.bytes > TERMINAL_BYTES);
             let active_can_downgrade = can_downgrade - usize::from(old_bytes > TERMINAL_BYTES);
-            let steady_free =
-                self.budgets.gpu_bytes - (resident_bytes - old_bytes + pending_growth);
+            let steady_free = self.gpu_limit()
+                .saturating_sub(resident_bytes - old_bytes + pending_growth);
             let capacity = GpuCapacity {
                 transient_free,
                 steady_free,
@@ -916,6 +964,14 @@ impl TextureStream {
                 payload: bytes,
                 read_bound,
             } = selected.expect("admissible tier");
+            let memory = if let Some(account) = &self.memory {
+                let Some(lease) = account.reserve(bytes) else {
+                    return;
+                };
+                Some(lease)
+            } else {
+                None
+            };
             let key = meta.asset.key.clone();
             let len = meta.layout.byte_len();
             let vfs = self.vfs.clone();
@@ -932,6 +988,7 @@ impl TextureStream {
             });
             self.blocked.remove(&slot);
             self.read = Some(Job {
+                memory,
                 tier: Tier { slot, mip, bytes },
                 requested: desired,
                 stale: false,
@@ -1042,6 +1099,7 @@ pub fn update(
     if retention.enabled() {
         textures.mark_current_textures(time.elapsed());
     }
+    textures.reclaim_memory();
     if textures.idle_shadow_tails.bytes != 0 || textures.held_textures.bytes != 0 {
         // Under pressure the camera may release held tails. Clear their
         // material handles in this update so the normal GPU fences can drain.
@@ -1073,6 +1131,7 @@ pub fn observe_gpu(
     mut world: ResMut<MainWorld>,
     images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
+    queue: Res<bevy::render::renderer::RenderQueue>,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.ack.texture").entered();
@@ -1098,18 +1157,19 @@ pub fn observe_gpu(
             world.write_message(AppExit::error());
             return;
         }
-        textures
-            .upload
-            .as_mut()
-            .expect("observed upload")
-            .stage
-            .confirmed = Some(id);
+        let upload = textures.upload.as_mut().expect("observed upload");
+        upload.stage.confirmed = Some(id);
+        if let Some(lease) = &mut upload.memory {
+            lease.confirm();
+        }
         textures.note("gpu_ready", slot, Some(mip), 0, Some(id));
     }
     // Retired IDs have all been observed as live GpuImages before entering this list.
+    let mut released = Vec::new();
     for i in (0..textures.retired.len()).rev() {
         if images.get(textures.retired[i].image).is_none() {
             let old = textures.retired.swap_remove(i);
+            released.extend(old.memory);
             textures.note(
                 "gpu_release",
                 old.tier.slot,
@@ -1118,5 +1178,8 @@ pub fn observe_gpu(
                 Some(old.gpu),
             );
         }
+    }
+    if !released.is_empty() {
+        queue.on_submitted_work_done(move || drop(released));
     }
 }

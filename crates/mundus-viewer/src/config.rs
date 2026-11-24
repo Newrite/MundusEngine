@@ -53,6 +53,8 @@ pub enum AtmosphereDiffuseFilter {
 #[serde(default, deny_unknown_fields)]
 pub struct Overrides {
     #[serde(deserialize_with = "optional_object")]
+    memory: Option<crate::memory::Settings>,
+    #[serde(deserialize_with = "optional_object")]
     lighting: Option<LightingSettings>,
     #[serde(deserialize_with = "optional_object")]
     ray_irradiance: Option<crate::rtgi::Settings>,
@@ -872,6 +874,7 @@ pub struct PairedMaskIndices {
 }
 
 pub struct Settings {
+    pub(crate) memory: crate::memory::Settings,
     pub lighting: LightingSettings,
     pub lighting_from_config: bool,
     pub ray_irradiance: Option<crate::rtgi::Settings>,
@@ -954,6 +957,7 @@ impl Overrides {
         let mut terrain_colors = file.terrain_colors;
         terrain_colors.extend(self.terrain_colors);
         let settings = Settings {
+            memory: self.memory.or(file.memory).unwrap_or_default(),
             lighting_from_config: self.lighting.is_some() || file.lighting.is_some(),
             lighting: self.lighting.or(file.lighting).unwrap_or_default(),
             ray_irradiance: self.ray_irradiance.or(file.ray_irradiance),
