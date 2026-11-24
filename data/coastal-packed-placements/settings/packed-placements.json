@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "budget": {
+    "world_bytes": 1048576,
+    "source_bytes": 268435456,
+    "metadata_bytes": 67108864,
+    "staged_bytes": 268435456,
+    "published_bytes": 268435456,
+    "max_placements": 1000000,
+    "max_override_ids": 65536,
+    "max_rooms": 4
+  }
+}

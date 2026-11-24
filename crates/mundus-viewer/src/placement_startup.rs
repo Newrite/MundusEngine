@@ -5,68 +5,24 @@ use crate::{
 };
 use bevy::prelude::*;
 use mundus_vfs::Vfs;
-use mundus_world::{PlacementPages, WORLD_INDEX_KEY, WorldIndex, placement_overrides};
-use serde::{Deserialize, Deserializer};
+use mundus_world::{
+    PackedPlacementStartup, PlacementPages, PlacementStartupBudget, WORLD_INDEX_KEY, WorldIndex,
+    placement_overrides,
+};
 use std::{
     error::Error,
     fs, io,
-    num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-const POLICY_KEY: &str = "settings/packed-placements.json";
-const POLICY_BYTES: u64 = 64 << 10;
+const POLICY_KEY: &str = PackedPlacementStartup::KEY;
 
 pub(crate) struct Startup {
     pub(crate) world: Arc<WorldIndex>,
     pub(crate) cut: Option<StartupPlacementCut>,
     pub(crate) products: Option<PathBuf>,
     pub(crate) forest_products: Option<PathBuf>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PackedPlacementStartup {
-    #[serde(rename = "version", deserialize_with = "packed_placement_version")]
-    _version: u32,
-    budget: PlacementStartupBudget,
-}
-
-fn packed_placement_version<'de, D: Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
-    let version = u32::deserialize(de)?;
-    if version != 1 {
-        return Err(serde::de::Error::custom(format!(
-            "unsupported packed placement startup record version {version}, expected 1"
-        )));
-    }
-    Ok(version)
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlacementStartupBudget {
-    world_bytes: NonZeroU64,
-    source_bytes: NonZeroU64,
-    metadata_bytes: NonZeroU64,
-    staged_bytes: NonZeroU64,
-    published_bytes: NonZeroU64,
-    max_placements: NonZeroUsize,
-    max_override_ids: NonZeroUsize,
-    max_rooms: NonZeroUsize,
-}
-
-impl PlacementStartupBudget {
-    fn per_room(self) -> mundus_world::PlacementResolveBudget {
-        mundus_world::PlacementResolveBudget {
-            source_bytes: self.source_bytes.get(),
-            metadata_bytes: self.metadata_bytes.get(),
-            staged_bytes: self.staged_bytes.get(),
-            published_bytes: self.published_bytes.get(),
-            max_placements: self.max_placements.get(),
-            max_override_ids: self.max_override_ids.get(),
-        }
-    }
 }
 
 impl Startup {
@@ -171,20 +127,12 @@ fn forest_products_in(namespace: &Path, authored: &[&Path]) -> io::Result<PathBu
 }
 
 fn read_policy(vfs: &Vfs) -> Result<Option<PackedPlacementStartup>, Box<dyn Error>> {
-    let length = match vfs.resource_len(POLICY_KEY) {
-        Ok(length) => length,
+    let bytes = match PackedPlacementStartup::read_bytes(vfs) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    if length > POLICY_BYTES {
-        return Err("packed placement startup policy exceeds 64 KiB".into());
-    }
-    let bytes = vfs
-        .read_range_exact_measured(POLICY_KEY, 0..length, length)?
-        .bytes;
-    Ok(Some(
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid {POLICY_KEY}: {e}"))?,
-    ))
+    Ok(Some(PackedPlacementStartup::from_bytes(&bytes)?))
 }
 
 fn selected_rooms(

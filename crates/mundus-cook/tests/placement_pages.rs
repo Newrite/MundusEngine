@@ -7,8 +7,8 @@ use mundus_cook::source_provenance::{self, AuthoringProvenance};
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::placement_overrides::{self, PlacementOverride};
 use mundus_world::{
-    Bounds, PackedPlacementSource, PlacementPages, PlacementResolveBudget, SpaceScene,
-    USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
+    Bounds, PackedPlacementSource, PackedPlacementStartup, PlacementPages, PlacementResolveBudget,
+    SpaceScene, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
 };
 
 #[test]
@@ -149,11 +149,17 @@ fn ordinary_editor_baseline_records_consumed_raw_world_scene_and_assets() {
 
 #[test]
 fn placement_pages_are_opt_in_for_both_mounts() {
-    let fixture = fixture();
+    const POLICY: &[u8] =
+        include_bytes!("../../../data/coastal-packed-placements/settings/packed-placements.json");
     let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    stage_fixture(&Vfs::new(vec![Mount::loose(&fixture()).unwrap()]), &source);
+    let policy = source.join(PackedPlacementStartup::KEY);
+    fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    fs::write(policy, POLICY).unwrap();
     let pack = scratch.path().join("pack");
     let loose = scratch.path().join("loose");
-    cook(&fixture, &pack, &[], None);
+    cook(&source, &pack, &[], None);
     let ordinary = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
     let original_keys = ordinary.keys().unwrap();
     assert!(
@@ -161,14 +167,20 @@ fn placement_pages_are_opt_in_for_both_mounts() {
             .iter()
             .any(|key| key.starts_with("placement-pages/"))
     );
+    assert!(
+        !original_keys
+            .iter()
+            .any(|key| key == PackedPlacementStartup::KEY)
+    );
 
-    cook(&fixture, &pack, &["--placement-pages"], None);
-    cook(&fixture, &loose, &["--loose", "--placement-pages"], None);
+    cook(&source, &pack, &["--placement-pages"], None);
+    cook(&source, &loose, &["--loose", "--placement-pages"], None);
     let packed = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
     let loose = Vfs::new(vec![Mount::loose(&loose).unwrap()]);
     let keys = packed.keys().unwrap();
     assert_eq!(keys, loose.keys().unwrap());
     assert!(keys.iter().any(|key| key.starts_with("placement-pages/")));
+    assert_eq!(PackedPlacementStartup::read_bytes(&packed).unwrap(), POLICY);
     for key in &keys {
         assert_eq!(packed.read(key).unwrap(), loose.read(key).unwrap(), "{key}");
     }
@@ -179,8 +191,8 @@ fn placement_pages_are_opt_in_for_both_mounts() {
             "{key}"
         );
     }
-    assert!(cook(&fixture, &pack, &["--placement-pages"], None).contains("written_entries: 0"));
-    cook(&fixture, &pack, &[], None);
+    assert!(cook(&source, &pack, &["--placement-pages"], None).contains("written_entries: 0"));
+    cook(&source, &pack, &[], None);
     assert_eq!(
         Vfs::new(vec![Mount::packed(&pack).unwrap()])
             .keys()
@@ -374,11 +386,7 @@ fn dense_cells_are_sharded_deterministically_without_truncation() {
     let fixture = Vfs::new(vec![Mount::loose(&fixture()).unwrap()]);
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("source");
-    for key in fixture.keys().unwrap() {
-        let path = source.join(&key);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, fixture.read(&key).unwrap()).unwrap();
-    }
+    stage_fixture(&fixture, &source);
     let authoring_world = world(&fixture);
     let scene_path = source.join(&authoring_world.space("courtyard").unwrap().scene);
     let mut scene = SpaceScene::from_bytes(&fs::read(&scene_path).unwrap()).unwrap();
@@ -437,6 +445,14 @@ fn world(vfs: &Vfs) -> Arc<WorldIndex> {
 
 fn fixture() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab")
+}
+
+fn stage_fixture(fixture: &Vfs, source: &Path) {
+    for key in fixture.keys().unwrap() {
+        let path = source.join(&key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, fixture.read(&key).unwrap()).unwrap();
+    }
 }
 
 fn cook(source: &Path, destination: &Path, flags: &[&str], layer: Option<&Path>) -> String {

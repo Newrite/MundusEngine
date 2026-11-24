@@ -33,8 +33,9 @@ pub use local_lights::{AuthoredSpotLight, LOCAL_LIGHTS_PREFIX, LocalLights};
 pub use lod_categories::{LodCategories, LodCategory};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use placement_pages::{
-    PackedPlacementSource, PlacementPage, PlacementPageId, PlacementPagePublisher, PlacementPages,
-    PlacementPublishBudget, PlacementResolveBudget, PlacementResolveReads, ResolvedPlacements,
+    PackedPlacementSource, PackedPlacementStartup, PlacementPage, PlacementPageId,
+    PlacementPagePublisher, PlacementPages, PlacementPublishBudget, PlacementResolveBudget,
+    PlacementResolveReads, PlacementStartupBudget, ResolvedPlacements,
 };
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{

@@ -10,21 +10,24 @@
 
 ## Сборка
 
-В корне репозитория выполните PowerShell-команды. Папки `dcc`, `authoring` и `loose` внутри выбранного каталога должны отсутствовать на момент первого запуска.
+В корне репозитория выполните PowerShell-команды. Для сборки с нуля выберите новый каталог сцены.
 
 ```powershell
-cargo build --locked --offline --release -p mundus-viewer -p mundus-cook -p mundus-world --bins --example coastal_highlands
+cargo build --locked --offline --release -p mundus-viewer -p mundus-cook -p mundus-world --bins --example coastal_highlands --example placement_page_probe
 $scene = 'local-data/coastal-continental-replay'
 $bin = 'target/release'
 & 'F:/Programms/Blender/blender.exe' --background --factory-startup --disable-autoexec --threads 1 --python-exit-code 5 --python tools/build_coastal_highlands_assets.py -- "$scene/dcc"
 & "$bin/examples/coastal_highlands.exe" --assets "$scene/dcc" --cooker "$bin/mundus-cook.exe" --output "$scene/authoring"
-& "$bin/mundus-cook.exe" "$scene/authoring" "$scene/pack"
+& "$bin/mundus-cook.exe" --placement-pages "$scene/authoring" "$scene/pack"
 & "$bin/mundus-cook.exe" --loose "$scene/authoring" "$scene/loose"
+& "$bin/examples/placement_page_probe.exe" packed "$scene/pack" verify
 ```
 
-Повтор `mundus-cook "$scene/authoring" "$scene/pack"` переиспользует неизменившиеся объекты. В каталоге `dcc` есть переносимый `coastal-highlands.blend` с запакованными текстурами, `topology.json` и лист силуэтов `asset-lod-sheet.png`. Для 22 meshes подготовлено 66 LOD. Четыре текстуры генерируются в 2048 × 2048, остальные в 512 × 512. Кукер валидирует геометрию, bounds и порядок LOD перед публикацией.
+Повтор `mundus-cook --placement-pages "$scene/authoring" "$scene/pack"` переиспользует неизменившиеся объекты. В каталоге `dcc` есть переносимый `coastal-highlands.blend` с запакованными текстурами, `topology.json` и лист силуэтов `asset-lod-sheet.png`. Для 22 meshes подготовлено 66 LOD. Четыре текстуры генерируются в 2048 × 2048, остальные в 512 × 512. Кукер валидирует геометрию, bounds и порядок LOD перед публикацией.
 
 Генератор включает авторскую запись категорий в `authoring`, а `mundus-cook` проверяет её ссылки и сохраняет запись в pack или cooked loose. В версии 1 запись содержит `world` и массив `categories`, в каждой категории есть `id` и `mesh_ids`. Правила отображения выбирают категории по `id`. Один меш может входить в несколько категорий. [Запись Coastal](../../../data/coastal-lod-categories/lod-categories/coastal-highlands.json).
+
+Генератор также включает `settings/packed-placements.json` версии 1. Кук с `--placement-pages` переносит проверенную запись в pack вместе с пространственными страницами размещений. Запись задаёт бюджеты чтения и публикации для потребителей размещений в packed game. `placement_page_probe` сверяет страницы и метаданные с полной сценой. [Бюджеты Coastal](../../../data/coastal-packed-placements/settings/packed-placements.json).
 
 ## Запуск и пролёты
 
