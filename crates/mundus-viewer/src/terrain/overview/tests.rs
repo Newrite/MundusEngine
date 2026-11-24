@@ -827,3 +827,72 @@ fn root_mesh_supplies_valid_draw_bounds_even_if_the_last_base_page_collapses() {
     assert!(bounds.half_extents.x > 0.);
     assert_eq!(bounds.half_extents.y, 0.);
 }
+
+#[test]
+fn undrawn_overview_tiles_keep_their_image_until_a_matching_source_edit_or_pressure() {
+    use crate::memory::{self, BackingKind, Consumer, Memory};
+    let mut f = fixture_grid(20, 3);
+    let mut app = App::new();
+    let (other, _) = memory::install(&mut app, Default::default());
+    f.terrain = f.terrain.with_memory(
+        app.world()
+            .resource::<Memory>()
+            .account(Consumer::Terrain, BackingKind::Dedicated),
+    );
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() > 1);
+    let root = f.terrain.rooms["yard"]
+        .source
+        .layout
+        .overview_root()
+        .unwrap();
+    let key = *f.terrain.overview.rooms["yard"]
+        .1
+        .active
+        .iter()
+        .find(|k| k.tile.level == 0)
+        .unwrap();
+    let image = f.terrain.overview.rooms["yard"].1.assets[&key]
+        .buffer
+        .samples
+        .id();
+    let free = other.free();
+    f.terrain.rooms.get_mut("yard").unwrap().eye = None;
+    tick(&mut f);
+    assert!(
+        f.terrain.overview.rooms["yard"]
+            .1
+            .dormant
+            .contains_key(&key)
+    );
+    assert!(f.terrain.overview.rooms["yard"].1.active.is_empty());
+    assert_eq!(other.free(), free);
+    f.terrain.rooms.get_mut("yard").unwrap().eye = Some(Vec2::ZERO);
+    until(&mut f, true, |o| o.rooms["yard"].1.active.contains(&key));
+    assert_eq!(
+        f.terrain.overview.rooms["yard"].1.assets[&key]
+            .buffer
+            .samples
+            .id(),
+        image
+    );
+    f.terrain.rooms.get_mut("yard").unwrap().eye = None;
+    tick(&mut f);
+    f.terrain
+        .overview
+        .invalidate_dormant("yard", &[key.tile.coord].into(), root.level)
+        .unwrap();
+    assert!(
+        !f.terrain.overview.rooms["yard"]
+            .1
+            .dormant
+            .contains_key(&key)
+    );
+    assert!(
+        f.terrain
+            .overview
+            .ledger
+            .retired
+            .iter()
+            .any(|r| r.surface.samples == image)
+    );
+}

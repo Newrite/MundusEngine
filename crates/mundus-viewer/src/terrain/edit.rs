@@ -24,6 +24,14 @@ pub(super) struct Edits {
 }
 
 impl Edits {
+    pub(super) fn reset_device(&mut self) {
+        *self = Self {
+            published: self.epoch,
+            epoch: self.epoch,
+            ..default()
+        };
+    }
+
     pub(super) fn contains(&self, coord: [u32; 2]) -> bool {
         self.remaining.contains(&coord) || self.staged.contains_key(&coord)
     }

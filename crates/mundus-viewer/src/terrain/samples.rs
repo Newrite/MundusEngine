@@ -1,10 +1,8 @@
 //! Logical ownership of the unique sample image, separate from the shared
 //! patch mesh and packed vegetation tables. The scheduler reserves a cohort
 //! before starting any member of an atomic terrain cut or edit. A dormant
-//! root keeps this same lease and its preparation certificate until a source
-//! edit invalidates it or pressure withdraws it. Device recovery needs to
-//! rebuild the render-only samples from the current source revision before
-//! that certificate can be reused on a new device.
+//! page keeps its lease and preparation certificate. Source changes or device
+//! replacement revoke the affected certificates before re-admission.
 use super::{Account, Cost, Lease};
 use std::collections::BTreeMap;
 
@@ -101,6 +99,14 @@ impl SampleBudget {
             leases.insert(key, lease);
         }
         Ok(leases)
+    }
+
+    pub(super) fn denied_by_headroom(&self) -> bool {
+        self.account.as_ref().is_some_and(|account| {
+            self.coverage
+                .is_some_and(|need| need > account.coverage_free())
+                || self.optional.is_some_and(|need| need > account.free())
+        })
     }
 
     pub(super) fn pressured(&self) -> bool {

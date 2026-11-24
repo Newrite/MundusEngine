@@ -1623,6 +1623,15 @@ impl Stream {
         *draw = (entity, Some(mesh), material);
     }
 
+    pub(crate) fn reset_terrain_device(&mut self, space: &str, root: Entity) {
+        if let Some(room) = self.resident.get_mut(space).filter(|r| r.root == root) {
+            room.terrain_draws.clear();
+            room.coverage_ready = false;
+            room.terrain_display = TerrainDisplay::Waiting;
+            room.preparation = Preparation::Unassigned;
+        }
+    }
+
     pub(crate) fn set_coverage(&mut self, space: &str, covered: bool) {
         self.resident
             .get_mut(space)

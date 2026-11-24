@@ -78,6 +78,7 @@ struct Cut {
     // A confirmed root can replace the entire refined cut under pressure.
     // It owns no draw while dormant. Editing its source invalidates it.
     dormant_root: Option<Allocation>,
+    dormant: super::retention::ParkedPages<CoverTile, Allocation>,
     active: BTreeSet<CoverTile>,
     // Only allocator-confirmed meshes enter this map. Common keys keep their handles.
     assets: BTreeMap<CoverTile, Allocation>,
@@ -372,6 +373,62 @@ impl StartupOverview {
 }
 
 impl Overview {
+    pub(super) fn reset_device(&mut self, commands: &mut Commands) -> io::Result<()> {
+        for (_, (_, cut)) in std::mem::take(&mut self.rooms) {
+            for allocation in cut
+                .assets
+                .into_values()
+                .chain(cut.dormant.into_values())
+                .chain(cut.dormant_root)
+            {
+                if let Some(entity) = allocation.entity {
+                    commands.entity(entity).try_despawn();
+                }
+                self.ledger.retire(allocation)?;
+            }
+        }
+        for allocation in std::mem::take(&mut self.edit_ready).into_values() {
+            self.ledger.retire(allocation)?;
+        }
+        self.edit_failed.clear();
+        for mut job in std::mem::take(&mut self.jobs) {
+            match job.stage {
+                Stage::Reading(_) => {
+                    job.stale = true;
+                    self.jobs.push(job);
+                }
+                Stage::Uploading { buffer, result } => {
+                    self.ledger.retired.push(Retired {
+                        id: buffer.material.id(),
+                        surface: buffer.retirement(),
+                        confirmed_bytes: if matches!(result, Some(Ok(()))) {
+                            job.ticket.cost.gpu
+                        } else {
+                            0
+                        },
+                        ticket: job.ticket,
+                    });
+                }
+            }
+        }
+        self.ledger.reserved = self
+            .ledger
+            .retired
+            .iter()
+            .map(|r| r.ticket.cost.gpu)
+            .sum::<u64>()
+            + self.jobs.iter().map(|j| j.ticket.cost.gpu).sum::<u64>();
+        self.ledger.confirmed = self.ledger.retired.iter().map(|r| r.confirmed_bytes).sum();
+        self.ledger.reading = self.jobs.iter().map(|j| j.ticket.cost.read).sum();
+        Ok(())
+    }
+
+    pub(super) fn revoke_retired(&mut self, mut revoke: impl FnMut(&mut RetiredSurface)) {
+        for retired in &mut self.ledger.retired {
+            revoke(&mut retired.surface);
+        }
+    }
+
     pub(super) fn shadow_witnesses(
         &self,
         space: &str,
@@ -481,7 +538,30 @@ impl Overview {
         })
     }
 
-    pub(super) fn invalidate_dormant_root(&mut self, space: &str) -> io::Result<()> {
+    pub(super) fn invalidate_dormant(
+        &mut self,
+        space: &str,
+        dirty: &BTreeSet<Cell>,
+        depth: u8,
+    ) -> io::Result<()> {
+        if let Some((_, cut)) = self.rooms.get_mut(space)
+            && !cut.dormant.is_empty()
+        {
+            // An edited base page affects only its ancestor chain and stitch variants.
+            for &cell in dirty {
+                for level in 0..=depth {
+                    let tile = TerrainTile {
+                        level,
+                        coord: cell.map(|c| c >> level),
+                    };
+                    for stitch_mask in 0..16 {
+                        if let Some(old) = cut.dormant.remove(&CoverTile { tile, stitch_mask }) {
+                            self.ledger.retire(old)?;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(root) = self
             .rooms
             .get_mut(space)
@@ -617,7 +697,12 @@ impl Overview {
         for space in gone {
             let (root, mut cut) = self.rooms.remove(&space).unwrap();
             self.cancel_queue(&mut cut);
-            for allocation in cut.assets.into_values().chain(cut.dormant_root) {
+            for allocation in cut
+                .assets
+                .into_values()
+                .chain(cut.dormant.into_values())
+                .chain(cut.dormant_root)
+            {
                 if allocation.entity.is_some() {
                     self.ledger.note(
                         "hide",
@@ -649,9 +734,13 @@ impl Overview {
                     tile: room.source.layout.overview_root().expect("local layout"),
                     stitch_mask: 0,
                 };
-                let pressure = self.samples.pressured() && room.live.revision_committed();
+                let mut pressure = self.samples.pressured() && room.live.revision_committed();
                 let continuing = match self.rooms.get_mut(space) {
                     Some((_, cut)) => {
+                        if pressure && let Some(old) = cut.dormant.pop_oldest() {
+                            self.ledger.retire(old)?;
+                            pressure = self.samples.pressured();
+                        }
                         let continuing = cut.observe_motion(room, frame, editor.is_none());
                         let refined = cut.wants_refinement(root_key, pressure);
                         let driver = center.map(|c| (c, refined));
@@ -707,6 +796,11 @@ impl Overview {
                         {
                             debug_assert!(cut.dormant_root.is_none());
                             cut.dormant_root = Some(a);
+                        } else if !pressure
+                            && self.samples.account.is_some()
+                            && room.live.revision_committed()
+                        {
+                            cut.dormant.insert(key, a, frame);
                         } else {
                             self.ledger.retire(a)?;
                         }
@@ -738,6 +832,11 @@ impl Overview {
                         {
                             debug_assert!(cut.dormant_root.is_none());
                             cut.dormant_root = Some(a);
+                        } else if !pressure
+                            && self.samples.account.is_some()
+                            && room.live.revision_committed()
+                        {
+                            cut.dormant.insert(*key, a, frame);
                         } else {
                             self.ledger.retire(a)?;
                         }
@@ -843,6 +942,15 @@ impl Overview {
         let mut oversize = false;
         let mut last_progress = None;
         for &key in &keys {
+            if let Some(allocation) = cut.dormant.remove(&key) {
+                self.ledger.note(
+                    "reuse",
+                    &allocation.ticket,
+                    Some(allocation.buffer.material.id()),
+                    0,
+                )?;
+                cut.assets.insert(key, allocation);
+            }
             if cut.assets.contains_key(&key) {
                 continue;
             }
@@ -907,7 +1015,13 @@ impl Overview {
             {
                 // The existing terrain-wide policy also includes topology.
                 // A parked root must yield to an otherwise affordable cohort.
-                if let Some(root) = self
+                if let Some(old) = cut.dormant.pop_oldest().or_else(|| {
+                    self.rooms
+                        .values_mut()
+                        .find_map(|(_, other)| other.dormant.pop_oldest())
+                }) {
+                    self.ledger.retire(old)?;
+                } else if let Some(root) = self
                     .rooms
                     .values_mut()
                     .filter(|(_, other)| other.active.is_empty())
@@ -931,6 +1045,16 @@ impl Overview {
             ) {
                 Ok(leases) => p.sample_leases = leases,
                 Err(available) => {
+                    if self.samples.denied_by_headroom()
+                        && self.ledger.retired.is_empty()
+                        && let Some(old) = cut.dormant.pop_oldest().or_else(|| {
+                            self.rooms
+                                .values_mut()
+                                .find_map(|(_, other)| other.dormant.pop_oldest())
+                        })
+                    {
+                        self.ledger.retire(old)?;
+                    }
                     let hold = (available, p.sample_bytes);
                     if p.held_at.replace(hold) != Some(hold) {
                         self.ledger.cut_event("hold", space, room, cut)?;

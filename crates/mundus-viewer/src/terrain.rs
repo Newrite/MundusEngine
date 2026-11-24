@@ -5,6 +5,8 @@ mod live;
 mod overview;
 mod page;
 pub(crate) mod ray;
+mod recovery;
+mod retention;
 mod samples;
 use bootstrap::Bootstrap;
 use edit::{EditPhase, Edits};
@@ -191,6 +193,7 @@ impl Buffer {
         RetiredSurface {
             lease: self.lease,
             unused_extracted: false,
+            previous_device: None,
             geometry: Arc::downgrade(&self.geometry),
             mesh: self.geometry.handle.id(),
             samples: self.samples.id(),
@@ -202,6 +205,7 @@ impl Buffer {
 struct RetiredSurface {
     lease: Option<Lease>,
     unused_extracted: bool,
+    previous_device: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     geometry: Weak<PatchMesh>,
     mesh: AssetId<Mesh>,
     samples: AssetId<Image>,
@@ -220,6 +224,10 @@ impl RetiredSurface {
         let may_release = self.lease.is_none() || self.unused_extracted;
         self.unused_extracted |= gpu.extracted_images.removed.contains(&self.samples);
         may_release
+            && self
+                .previous_device
+                .as_ref()
+                .is_none_or(|done| done.load(std::sync::atomic::Ordering::Acquire))
             && gpu.images.get(self.samples).is_none()
             && gpu.materials.get(self.material).is_none()
             && (self.geometry.strong_count() != 0
@@ -332,11 +340,13 @@ struct Room {
     ray_sources: Option<ray::TerrainRaySources>,
     live: live::LiveRoom,
     near_changed: bool,
+    recovering_device: bool,
     root: Entity,
     revision: u64,
     source: Arc<PageSource>,
     appearance: Option<Arc<TerrainAppearance>>,
     pages: BTreeMap<usize, Draw>,
+    dormant: retention::ParkedPages<(Cell, TerrainLod), retention::Parked>,
     failed_coarse: BTreeSet<[u32; 2]>,
     target: Option<Cell>,
     cores: Cores,
@@ -384,6 +394,9 @@ impl Room {
     }
 
     fn revision_committed(&self) -> bool {
+        if self.recovering_device {
+            return false;
+        }
         if self.source.local() && self.source.is_editor() {
             self.live.revision_committed()
         } else {
@@ -587,6 +600,7 @@ pub(crate) struct TerrainStream {
     overview: overview::Overview,
     samples: SampleBudget,
     under_pressure: bool,
+    discarded_grass: Vec<Entity>,
     vfs: Arc<Vfs>,
     budgets: Budgets,
     detail_radius_meters: f32,
@@ -638,6 +652,7 @@ impl TerrainStream {
             overview: overview::Overview::new(overview_budgets, evidence)?,
             samples: Default::default(),
             under_pressure: false,
+            discarded_grass: Vec::new(),
             vfs,
             budgets,
             detail_radius_meters,
@@ -1080,6 +1095,9 @@ impl TerrainStream {
             for (_, a) in room.edits.staged {
                 self.retire(a, "discard")?;
             }
+            for parked in room.dormant.into_values() {
+                self.retire(parked.allocation, "retire")?;
+            }
             for page in room.pages.into_values() {
                 self.retire(page.coarse, "retire")?;
                 if let Some(f) = page.fine {
@@ -1097,11 +1115,13 @@ impl TerrainStream {
                         ray_sources: None,
                         live: default(),
                         near_changed: true,
+                        recovering_device: false,
                         root,
                         revision,
                         source: source.clone(),
                         appearance: self.appearance.clone(),
                         pages: BTreeMap::new(),
+                        dormant: default(),
                         failed_coarse: default(),
                         target: None,
                         cores: default(),
@@ -1337,11 +1357,19 @@ impl TerrainStream {
                 self.residency_scan.requested = true;
                 return Ok(false);
             }
-            self.evict_page(&name, index, stream, commands)?;
+            if !shared_pressure && self.can_park(&name) {
+                self.park_page(&name, index, stream, commands)?;
+            } else {
+                self.evict_page(&name, index, stream, commands)?;
+            }
             self.needs_work = true;
         } else if !room.allowed || room.distance(coord) > radius || shared_pressure {
             if page.fine.is_some() {
-                self.downgrade(&name, index, stream, commands)?;
+                if !shared_pressure && self.can_park(&name) {
+                    self.park_detail(&name, index, stream, commands)?;
+                } else {
+                    self.downgrade(&name, index, stream, commands)?;
+                }
                 self.needs_work = true;
             } else {
                 let page = self
@@ -1764,6 +1792,7 @@ impl TerrainStream {
 
     fn coarse_available(&self, room: &Room, coord: Cell) -> bool {
         room.missing_coarse(coord)
+            && !room.dormant.contains_key(&(coord, TerrainLod::Coarse))
             && !self
                 .job
                 .iter()
@@ -2004,6 +2033,10 @@ impl TerrainStream {
         commands: &mut Commands,
         editor: Option<&Editor>,
     ) -> io::Result<()> {
+        if self.restore_parked(stream, commands)? {
+            self.needs_work = true;
+            return Ok(());
+        }
         let mut recovery = self.coarse_recovery.take();
         let parallel = self.allows_parallel_coarse(editor);
         if self.device_limit == 0
@@ -2114,6 +2147,21 @@ impl TerrainStream {
                     page.held = false;
                     return self.start(r, editor);
                 }
+                if r.cost.gpu <= self.budgets.gpu_bytes.saturating_sub(gpu_headroom)
+                    && r.cost.gpu > optional_gpu
+                    && self.retired.is_empty()
+                    && self.retire_one_parked()?
+                {
+                    self.needs_work = true;
+                    return Ok(());
+                }
+                let page = self
+                    .rooms
+                    .get_mut(&name)
+                    .unwrap()
+                    .pages
+                    .get_mut(&i)
+                    .unwrap();
                 if !page.held {
                     page.held = true;
                     self.note("hold", &r, None, 0, PageStats::default())?;
@@ -2135,6 +2183,10 @@ impl TerrainStream {
         let shortfall = requested - (self.budgets.gpu_bytes - self.reserved);
         let mut pending: u64 = self.retired.iter().map(|a| a.request.cost.gpu).sum();
         let mut recovery = recovery.unwrap_or_default();
+        if pending < shortfall && self.retire_one_parked()? {
+            self.needs_work = true;
+            return Ok(());
+        }
         while pending < shortfall && self.retired.len() < RETIREMENT_BACKLOG {
             let first = self.retired.len();
             let Some(step) =
@@ -2198,9 +2250,19 @@ pub(crate) fn publish_before_motion(
     mut stream: ResMut<Stream>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
+    mut recovery: recovery::DeviceRecovery,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.publish_before_motion.terrain").entered();
+    if let Some(old) = recovery.replacement() {
+        if let Err(error) = terrain.replace_device(&mut stream, &mut commands, |surface| {
+            recovery.revoke(surface, &old)
+        }) {
+            error!("terrain device recovery: {error}");
+            exit.write(AppExit::error());
+            return;
+        }
+    }
     let start = terrain.trace.is_some().then(Instant::now);
     if let Err(error) = terrain.publish_step(&pilot, motion.0, &index, &mut stream, &mut commands) {
         error!("terrain motion publication: {error}");
@@ -2261,6 +2323,9 @@ pub(crate) fn update(
             terrain.residency_scan.requested = true;
         }
         terrain.under_pressure = pressure;
+        if pressure && terrain.retired.len() < RETIREMENT_BACKLOG && terrain.retire_one_parked()? {
+            terrain.needs_work = true;
+        }
         let changed = std::mem::take(&mut terrain.needs_work);
         if changed
             || terrain.samples.retry_ready()
@@ -2293,7 +2358,16 @@ pub(crate) fn update(
                 &mut commands,
                 editor.as_deref(),
             )?;
+            if terrain.samples.denied_by_headroom()
+                && terrain.retired.is_empty()
+                && terrain.retire_one_parked()?
+            {
+                terrain.needs_work = true;
+            }
             terrain.reconcile(&mut residency, &mut stream, &mut commands)?;
+        }
+        for entity in terrain.discarded_grass.drain(..) {
+            commands.entity(entity).try_despawn();
         }
         let terrain = &mut *terrain;
         terrain.overview.samples.begin();
@@ -2309,6 +2383,14 @@ pub(crate) fn update(
             &mut commands,
             editor.as_deref(),
         )?;
+        for (space, room) in &mut terrain.rooms {
+            if room.recovering_device
+                && room.covered()
+                && terrain.overview.initial_cover_available(space, room)
+            {
+                room.recovering_device = false;
+            }
+        }
         if let Some(editor) = &editor {
             terrain.advance_live(editor, &mut stream, &mut commands)?;
         }

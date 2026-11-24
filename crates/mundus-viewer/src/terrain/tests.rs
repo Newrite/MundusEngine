@@ -114,6 +114,7 @@ impl Fixture {
                 ray_sources: None,
                 live: default(),
                 near_changed: true,
+                recovering_device: false,
                 root,
                 revision: 0,
                 source,
@@ -127,6 +128,7 @@ impl Fixture {
                 edits: default(),
                 bootstrap: editor.then(Bootstrap::default),
                 pages: default(),
+                dormant: default(),
                 failed_coarse: default(),
                 target: None,
                 cores: Cores {
@@ -1501,4 +1503,117 @@ fn terrain_detail_radius_selects_fine_pages_and_yields_to_scripted_overrides() {
     }
     f.terrain.radius_override = None;
     assert_eq!(candidates(&f.terrain), 3);
+}
+
+#[test]
+fn near_samples_reuse_the_confirmed_image_and_source_edits_retire_it() {
+    use crate::memory::{self, BackingKind, Consumer, Memory};
+    let mut f = Fixture::grid(8, 3, false);
+    let mut app = App::new();
+    let (other, _) = memory::install(&mut app, Default::default());
+    f.terrain = f.terrain.with_memory(
+        app.world()
+            .resource::<Memory>()
+            .account(Consumer::Terrain, BackingKind::Dedicated),
+    );
+    f.upload(0, 0, true);
+    f.poll();
+    let page = &f.terrain.rooms["yard"].pages[&0];
+    let image = page.coarse.buffers.surface.samples.id();
+    let cost = page.coarse.request.cost;
+    let lease = f.terrain.samples.reserve(cost, true).unwrap();
+    f.terrain
+        .rooms
+        .get_mut("yard")
+        .unwrap()
+        .pages
+        .get_mut(&0)
+        .unwrap()
+        .coarse
+        .buffers
+        .surface
+        .lease = lease;
+    let free = other.free();
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.eye = Some(Vec2::new(
+        room.source.layout.spacing * TerrainLayout::PAGE_CELLS as f32 * 6.,
+        0.,
+    ));
+    room.cores.first = Some([6, 0]);
+    f.terrain.residency_scan.requested = true;
+    f.reconcile(&mut test_residency_budget());
+    assert!(f.terrain.rooms["yard"].pages.is_empty());
+    assert!(f.terrain.retired.is_empty());
+    assert_eq!(other.free(), free);
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.eye = Some(Vec2::ZERO);
+    room.cores.first = Some([0, 0]);
+    f.schedule();
+    assert_eq!(
+        f.terrain.rooms["yard"].pages[&0]
+            .coarse
+            .buffers
+            .surface
+            .samples
+            .id(),
+        image
+    );
+    assert!(f.terrain.job.is_none());
+    assert_eq!(other.free(), free);
+    f.terrain
+        .park_page("yard", 0, &mut f.rooms, &mut f.world.commands())
+        .unwrap();
+    f.terrain
+        .invalidate_parked("yard", &[[0, 0]].into())
+        .unwrap();
+    assert!(f.terrain.rooms["yard"].dormant.is_empty());
+    assert_eq!(f.terrain.retired[0].surface.samples, image);
+    assert_eq!(other.free(), free);
+    f.release();
+    assert!(other.free() > free);
+}
+
+#[test]
+fn replacing_a_device_revokes_prepared_and_parked_samples_before_source_readmission() {
+    use std::sync::atomic::AtomicBool;
+    let mut f = Fixture::grid(8, 3, false);
+    for x in 0..2 {
+        f.upload(x, 0, true);
+        f.poll();
+    }
+    let id = f.terrain.rooms["yard"].pages[&0]
+        .coarse
+        .buffers
+        .surface
+        .samples
+        .id();
+    f.terrain
+        .park_page("yard", 1, &mut f.rooms, &mut f.world.commands())
+        .unwrap();
+    let fence = Arc::new(AtomicBool::new(false));
+    f.terrain
+        .replace_device(&mut f.rooms, &mut f.world.commands(), |s| {
+            s.revoke(Some(&mut f.images), Some(&mut f.materials), &fence)
+        })
+        .unwrap();
+    let room = &f.terrain.rooms["yard"];
+    assert!(room.dormant.is_empty() && room.pages.is_empty());
+    assert!(!room.covered() && !room.revision_committed() && !f.rooms.ready("yard"));
+    assert!(!f.images.contains(id));
+    assert_eq!(f.terrain.retired.len(), 2);
+    assert!(f.terrain.retired.iter().all(|r| {
+        r.surface
+            .previous_device
+            .as_ref()
+            .is_some_and(|f| Arc::ptr_eq(f, &fence))
+    }));
+    assert_eq!(
+        f.terrain.reserved,
+        f.terrain
+            .retired
+            .iter()
+            .map(|r| r.request.cost.gpu)
+            .sum::<u64>()
+    );
+    assert_eq!(room.next_coarse(false, u64::MAX), Some([0, 0]));
 }

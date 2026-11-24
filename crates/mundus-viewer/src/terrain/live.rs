@@ -122,6 +122,16 @@ pub(super) struct LiveRoom {
 }
 
 impl LiveRoom {
+    pub(super) fn reset_device(&mut self) {
+        // No previous visual survives replacement. New jobs capture the editor's
+        // current authoring snapshot, including edits that were still staged.
+        *self = Self {
+            published: self.epoch,
+            epoch: self.epoch,
+            ..default()
+        };
+    }
+
     pub(super) fn revision_committed(&self) -> bool {
         self.phase == EditPhase::Idle && self.epoch == self.published
     }
@@ -319,7 +329,17 @@ impl TerrainStream {
         samples: Vec<TerrainSampleChange>,
     ) -> io::Result<()> {
         self.cancel_live(name)?;
-        self.overview.invalidate_dormant_root(name)?;
+        self.overview.invalidate_dormant(
+            name,
+            &pages,
+            self.rooms[name]
+                .source
+                .layout
+                .overview_root()
+                .expect("local layout")
+                .level,
+        )?;
+        self.invalidate_parked(name, &pages)?;
         let room = self.rooms.get_mut(name).unwrap();
         let fresh = room.pages.is_empty()
             && !self
