@@ -1438,7 +1438,7 @@ fn observe(
                     packet,
                     frame.application_frame,
                     target.eye,
-                    target.source.len(),
+                    &target.source,
                     prepared,
                     stock,
                     frame

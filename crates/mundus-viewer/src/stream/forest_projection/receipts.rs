@@ -11,6 +11,11 @@ use serde::Serialize;
 
 use super::{ForestProjectionPass, ForestProjectionVisits, ForestSourceCoverage};
 
+pub(crate) fn alpha_calibration_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MUNDUS_ALPHA_MASK_FOOTPRINT").as_deref() == Ok("1"))
+}
+
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct Node {
     width_meters: u32,

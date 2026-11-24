@@ -18,8 +18,11 @@ use serde::Serialize;
 
 use crate::{
     forest_view::frontier::{ForestFrontierEntry, ForestFrontierKind},
-    render::MainEye,
-    stream::forest_projection::receipts::{self, Node},
+    render::{MainEye, alpha_mask_proof::forest_alpha_sample},
+    stream::{
+        forest_projection::receipts::{self, Node},
+        forest_source::ForestSourceDraw,
+    },
 };
 
 use super::PreparedCut;
@@ -123,6 +126,15 @@ struct Render<'a> {
     recovery_candidates: usize,
     full_eye_recheck: bool,
     visibility: Option<&'a Cull>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alpha_scope: Option<AlphaScope>,
+}
+
+#[derive(Serialize)]
+struct AlphaScope {
+    main_entities: Vec<u64>,
+    mask_deferred_draws: u32,
+    mask_forward_draws: u32,
 }
 
 /// Call after the renderer proves this exact packet's full submitted range.
@@ -151,6 +163,18 @@ pub(super) fn observe(
     let proxy_tiles_within_footprint = proxy_tiles
         .clone()
         .all(|tile| receipts::contains(footprint, tile));
+    let alpha_scope = (!reflected && forest_alpha_sample(app_frame)).then(|| AlphaScope {
+        main_entities: cut
+            .models()
+            .iter()
+            .filter(|model| model.deferred_phase() == 3)
+            .map(|model| model.representative.to_bits())
+            .collect(),
+        // The submission witness already matched the real phase costs and
+        // proved that no covered stock command survived in any phase.
+        mask_deferred_draws: cut.color_cost()[1].commands,
+        mask_forward_draws: 0,
+    });
     receipts::emit(Render {
         stage: "render_admission",
         app_frame,
@@ -168,6 +192,7 @@ pub(super) fn observe(
         recovery_candidates: work.recovery_candidates,
         full_eye_recheck: work.full_eye_recheck,
         visibility,
+        alpha_scope,
     });
 }
 
@@ -228,7 +253,7 @@ impl StockControl {
         packet: &StaticMeshPrimaryPacket,
         app_frame: u32,
         render_eye: Entity,
-        source_inputs: usize,
+        source: &[ForestSourceDraw],
         (prepared, culled): (usize, usize),
         stock: StaticMeshSourceReceipt,
         link: Option<PlanarWaterLink>,
@@ -238,7 +263,7 @@ impl StockControl {
         // the prepared direct draws and the physical deferred-only totals.
         if self.reflected != link.is_some()
             || prepared == 0
-            || prepared.checked_add(culled) != Some(source_inputs)
+            || prepared.checked_add(culled) != Some(source.len())
             || stock.draws[0..2]
                 .iter()
                 .chain(&stock.draws[4..6])
@@ -250,6 +275,11 @@ impl StockControl {
         }
         let scope = cut.scope();
         let cost = cut.color_cost();
+        let alpha_scope = (!self.reflected && forest_alpha_sample(app_frame)).then(|| AlphaScope {
+            main_entities: source.iter().map(|draw| draw.entity.to_bits()).collect(),
+            mask_deferred_draws: stock.draws[3],
+            mask_forward_draws: stock.draws[5],
+        });
         receipts::emit(Stock {
             stage: "scoped_stock",
             app_frame,
@@ -262,7 +292,7 @@ impl StockControl {
             scope_root: scope.root.into(),
             packet: packet.generation().get(),
             proxy_tiles: proxy_tiles(cut).map(Node::from).collect(),
-            source_inputs,
+            source_inputs: source.len(),
             culled,
             stock_draws: stock.draws,
             stock_instances: stock.instances,
@@ -270,6 +300,7 @@ impl StockControl {
             planned_proxy_draws: cost.map(|phase| phase.commands),
             planned_proxy_indices: cost.map(|phase| phase.indices),
             visibility,
+            alpha_scope,
         });
     }
 }
@@ -295,4 +326,6 @@ struct Stock<'a> {
     planned_proxy_draws: [u32; 2],
     planned_proxy_indices: [u64; 2],
     visibility: Option<&'a Cull>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alpha_scope: Option<AlphaScope>,
 }
