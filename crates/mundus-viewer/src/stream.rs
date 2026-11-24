@@ -740,6 +740,17 @@ impl Stream {
         (self.aperture_ready && view.camera == camera && view.shadows).then_some(room.root)
     }
 
+    /// The base room and the eye must agree. Each covered placement page
+    /// proves its own preparation independently of neighboring pages.
+    pub(crate) fn ready_forest_room(&self, space: &str, camera: Entity) -> Option<Entity> {
+        let room = self.resident.get(space)?;
+        (self.aperture_ready
+            && room.covered()
+            && room.revision == room.requested_revision
+            && matches!(room.preparation, Preparation::Ready(view) if view.camera == camera))
+        .then_some(room.root)
+    }
+
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
             ray_environment: None,
@@ -1388,9 +1399,8 @@ impl Stream {
             trace.release(geometry.frame())?;
         }
         geometry.begin_main_detail_demand();
-        let forest = projected
-            .forest(forest_projection::ForestProjectionPass::Main)
-            .filter(|cut| cut.applies(self));
+        let forest =
+            projected.forest_for_binding(forest_projection::ForestProjectionPass::Main, self);
         let trace_visits = demand::trace_forest_visits();
         let mut visits = projected.visits;
         for (name, room) in &mut self.resident {
@@ -1409,6 +1419,7 @@ impl Stream {
             if let Some(pages) = &mut room.pages {
                 for (&id, page) in &mut pages.resident {
                     let residual = forest
+                        .as_ref()
                         .filter(|_| projected.is_main_space(name))
                         .and_then(|cut| cut.page(id, page.draws.root));
                     bind_draw_geometry(
@@ -1431,8 +1442,8 @@ impl Stream {
         }
         if trace_visits {
             let reflected_sparse = projected
-                .forest(forest_projection::ForestProjectionPass::Reflected)
-                .is_some_and(|cut| cut.applies(self));
+                .forest_for_binding(forest_projection::ForestProjectionPass::Reflected, self)
+                .is_some();
             info!(
                 frame = projected.application_frame,
                 geometry_frame = geometry.frame(),

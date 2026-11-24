@@ -1423,6 +1423,7 @@ pub fn update(
     mut stream: ResMut<Stream>,
     mut projected: ResMut<PlacementDemand>,
     mut forest: Option<ResMut<crate::stream::forest_projection::ForestProjectionCache>>,
+    mut textures: Option<ResMut<crate::texture::TextureStream>>,
     mut geometry: ResMut<MeshStream>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
@@ -1451,15 +1452,41 @@ pub fn update(
                 }
             }
         }
-        if let Err(err) = geometry.collect(&projected) {
-            error!("mesh streaming: {err}");
-            exit.write(AppExit::error());
-            return;
-        }
+    }
+    let scoped_revoked = restore_scoped_mesh_demand(
+        &stream,
+        &geometry,
+        &mut projected,
+        forest.as_deref_mut(),
+        textures.as_deref_mut(),
+    );
+    if (revoked.contains(&true) || scoped_revoked)
+        && let Err(err) = geometry.collect(&projected)
+    {
+        error!("mesh streaming: {err}");
+        exit.write(AppExit::error());
+        return;
     }
     if let Err(err) = stream.bind_geometry(&mut geometry, &projected, &mut commands) {
         error!("mesh draw LOD trace: {err}");
         exit.write(AppExit::error());
+        return;
+    }
+    // Shared shadow or secondary-eye bindings can change a certified page
+    // during this pass. Rebind its original main demand before extraction.
+    if restore_scoped_mesh_demand(
+        &stream,
+        &geometry,
+        &mut projected,
+        forest.as_deref_mut(),
+        textures.as_deref_mut(),
+    ) && let Err(err) = geometry
+        .collect(&projected)
+        .and_then(|()| stream.bind_geometry(&mut geometry, &projected, &mut commands))
+    {
+        error!("mesh streaming recovery: {err}");
+        exit.write(AppExit::error());
+        return;
     }
     geometry.schedule_main_detail(&mut budget);
     geometry.schedule_forest_geometry(&mut budget);
@@ -1467,6 +1494,28 @@ pub fn update(
         error!("mesh trace: {err}");
         exit.write(AppExit::error());
     }
+}
+
+fn restore_scoped_mesh_demand(
+    stream: &Stream,
+    geometry: &MeshStream,
+    demand: &mut PlacementDemand,
+    cache: Option<&mut crate::stream::forest_projection::ForestProjectionCache>,
+    textures: Option<&mut crate::texture::TextureStream>,
+) -> bool {
+    let Some(cache) = cache else { return false };
+    if !cache
+        .scoped
+        .revoke_mesh_backing(stream, geometry)
+        .contains(&true)
+    {
+        return false;
+    }
+    demand.restore_update_scopes(stream, cache);
+    if let Some(textures) = textures {
+        textures.apply_placement_demand(demand, Some(cache));
+    }
+    true
 }
 
 /// Keep the packed allocation proof current even outside an active shadow scene.

@@ -82,6 +82,7 @@ pub(crate) struct ScopedForestProjection {
 struct ProjectedRoot {
     scope: ForestFrontierScope,
     packet: StaticMeshPrimaryPacket,
+    source_eye: Entity,
     space: String,
     sections: BTreeMap<HlodNode, ProjectedSection>,
 }
@@ -149,15 +150,23 @@ impl ScopedForestProjectionCache {
     ) where
         Sections: IntoIterator<Item = ScopedForestSection<'a>>,
     {
-        self.revoke_invalid(inputs);
         let index = view.pass.index();
+        if self.views[1 - index].is_some() {
+            self.revoke_invalid(
+                inputs.stream,
+                inputs.geometry,
+                inputs.textures,
+                inputs.materials,
+            );
+        }
         self.requested[index].clear();
         let mut usage = StandbyUsage::default();
         let other = self.views[1 - index].as_ref();
         if other.is_some_and(|projection| {
-            projection
-                .standby()
-                .any(|standby| usage.add(standby, grant.standby).is_none())
+            projection.roots.len() > grant.max_roots_per_view
+                || projection
+                    .standby()
+                    .any(|standby| usage.add(standby, grant.standby).is_none())
         }) {
             self.views[1 - index] = None;
             self.requested[1 - index].clear();
@@ -202,14 +211,12 @@ impl ScopedForestProjectionCache {
         reservation: &mut StandbyUsage,
     ) -> Option<ProjectedRoot> {
         let scope = cut.scope;
-        let age = inputs.frame.wrapping_sub(cut.completed_frame);
         if scope.eye != view.eye
             || scope.tier.room != view.room
             || scope.root.level() != HlodLevel::Cell1024
             || inputs.geometry.forest_geometry_manifest() != Some(scope.tier.geometry_manifest)
-            || !valid_room(inputs.stream, view.space, scope)
-            || age == 0
-            || age >= (1 << 31)
+            || !valid_room(inputs.stream, view.space, scope, view.source_eye)
+            || !recent_submission(inputs.frame, cut.completed_frame)
             || cut.packet.completed_frontier()
                 != Some((cut.completed_frame, StaticMeshRangeFrontier::Parent))
         {
@@ -246,6 +253,7 @@ impl ScopedForestProjectionCache {
         (!retained.is_empty()).then(|| ProjectedRoot {
             scope,
             packet: cut.packet.clone(),
+            source_eye: view.source_eye,
             space: view.space.to_owned(),
             sections: retained,
         })
@@ -324,13 +332,40 @@ impl ScopedForestProjectionCache {
 
     /// Revalidate all roots before handing a changed snapshot to demand.
     /// A shared binding loss removes every affected root in the same operation.
-    pub(crate) fn revoke_invalid(&mut self, inputs: &ScopedProjectionInputs<'_>) -> [bool; 2] {
+    pub(crate) fn revoke_invalid(
+        &mut self,
+        stream: &Stream,
+        geometry: &MeshStream,
+        textures: &TextureStream,
+        materials: &Assets<StandardMaterial>,
+    ) -> [bool; 2] {
+        self.revoke_where(|root| {
+            !root.backing_is_current(stream, geometry, |standby| {
+                standby.is_current(stream, geometry, textures, materials)
+            })
+        })
+    }
+
+    /// Recheck after mesh polling and after binding shared geometry.
+    pub(crate) fn revoke_mesh_backing(
+        &mut self,
+        stream: &Stream,
+        geometry: &MeshStream,
+    ) -> [bool; 2] {
+        self.revoke_where(|root| {
+            !root.backing_is_current(stream, geometry, |standby| {
+                standby.meshes_are_current(stream, geometry)
+            })
+        })
+    }
+
+    fn revoke_where(&mut self, revoked: impl Fn(&ProjectedRoot) -> bool) -> [bool; 2] {
         let changed = self.views.each_mut().map(|view| {
             let Some(previous) = view else { return false };
             let invalid: Vec<_> = previous
                 .roots
                 .iter()
-                .filter_map(|(&node, root)| (!root.backing_is_current(inputs)).then_some(node))
+                .filter_map(|(&node, root)| revoked(root).then_some(node))
                 .collect();
             if invalid.is_empty() {
                 return false;
@@ -447,7 +482,7 @@ impl ScopedForestProjection {
 
 impl ProjectedRoot {
     fn current(&self, stream: &Stream) -> bool {
-        valid_room(stream, &self.space, self.scope)
+        valid_room(stream, &self.space, self.scope, self.source_eye)
             && self
                 .packet
                 .completed_frontier()
@@ -460,24 +495,22 @@ impl ProjectedRoot {
             })
     }
 
-    fn backing_is_current(&self, inputs: &ScopedProjectionInputs<'_>) -> bool {
-        self.current(inputs.stream)
-            && inputs.geometry.forest_geometry_manifest() == Some(self.scope.tier.geometry_manifest)
+    fn backing_is_current(
+        &self,
+        stream: &Stream,
+        geometry: &MeshStream,
+        backing: impl Fn(&ForestSourceStandby) -> bool,
+    ) -> bool {
+        self.current(stream)
+            && geometry.forest_geometry_manifest() == Some(self.scope.tier.geometry_manifest)
             && self.sections.values().all(|section| {
                 let attempt = &section.attempt;
                 attempt
                     .partition
-                    .current(inputs.stream, &section.packet, attempt.room, &self.space)
-                    .and_then(|source| source.binding_revisions(inputs.stream, attempt.eye))
+                    .current(stream, &section.packet, attempt.room, &self.space)
+                    .and_then(|source| source.binding_revisions(stream, attempt.eye))
                     .is_some_and(|bindings| bindings == attempt.bindings)
-                    && attempt.reusable.as_ref().is_some_and(|standby| {
-                        standby.is_current(
-                            inputs.stream,
-                            inputs.geometry,
-                            inputs.textures,
-                            inputs.materials,
-                        )
-                    })
+                    && attempt.reusable.as_deref().is_some_and(&backing)
             })
     }
 
@@ -488,19 +521,37 @@ impl ProjectedRoot {
     }
 }
 
-fn valid_room(stream: &Stream, space: &str, scope: ForestFrontierScope) -> bool {
+fn recent_submission(frame: u32, completed: u32) -> bool {
+    // Update can overlap one render invocation. Allow its latest finished
+    // receipt, while requiring an earlier application frame.
+    matches!(frame.wrapping_sub(completed), 1 | 2)
+}
+
+fn valid_room(
+    stream: &Stream,
+    space: &str,
+    scope: ForestFrontierScope,
+    source_eye: Entity,
+) -> bool {
     stream
         .selected_placement_source(space)
         .is_some_and(|(_, authority)| authority == scope.tier.authority)
-        && stream
-            .resident
-            .get(space)
-            .is_some_and(|room| room.root == scope.tier.room)
+        && stream.ready_forest_room(space, source_eye) == Some(scope.tier.room)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submitted_frame_must_precede_update_with_at_most_one_render_in_flight() {
+        assert!(recent_submission(80, 79));
+        assert!(recent_submission(80, 78));
+        assert!(recent_submission(0, u32::MAX));
+        assert!(!recent_submission(80, 77));
+        assert!(!recent_submission(80, 80));
+        assert!(!recent_submission(80, 81));
+    }
 
     fn standby(
         mesh: Handle<Mesh>,

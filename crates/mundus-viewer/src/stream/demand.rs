@@ -12,9 +12,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
-enum ForestDemandCut {
+pub(super) enum ForestDemandCut {
     Legacy(ForestResidualProjection),
-    #[allow(dead_code, reason = "published with the normal cut recovery systems")]
     Scoped(Arc<ScopedForestProjection>),
 }
 
@@ -34,7 +33,11 @@ impl ForestDemandCut {
         }
     }
 
-    fn page(&self, id: mundus_world::PlacementPageId, root: Entity) -> Option<&ForestPageResidual> {
+    pub(super) fn page(
+        &self,
+        id: mundus_world::PlacementPageId,
+        root: Entity,
+    ) -> Option<&ForestPageResidual> {
         match self {
             Self::Legacy(cut) => cut.page(id, root),
             Self::Scoped(view) => view.page(id, root),
@@ -159,27 +162,24 @@ impl PlacementDemand {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "used when normal geometry residuals are activated"
-    )]
-    pub(super) fn forest_page(
+    pub(super) fn forest_for_binding(
         &self,
         pass: ForestProjectionPass,
-        id: mundus_world::PlacementPageId,
-        page_root: Entity,
-    ) -> Option<&ForestPageResidual> {
-        self.forest[pass.index()].as_ref()?.page(id, page_root)
+        stream: &Stream,
+    ) -> Option<ForestDemandCut> {
+        self.forest[pass.index()]
+            .clone()?
+            .for_current(stream, &self.previous.main_space)
     }
 
-    #[allow(dead_code, reason = "published with the normal cut recovery systems")]
-    pub(crate) fn scoped_texture_pixels(
-        &self,
+    pub(crate) fn forest_texture_pixels<'a>(
+        &'a self,
         pass: ForestProjectionPass,
-    ) -> Option<&std::collections::BTreeMap<usize, u32>> {
-        match self.forest[pass.index()].as_ref()? {
-            ForestDemandCut::Legacy(_) => None,
-            ForestDemandCut::Scoped(view) => Some(view.retained_texture_pixels()),
+        cache: Option<&'a ForestProjectionCache>,
+    ) -> Option<&'a std::collections::BTreeMap<usize, u32>> {
+        match self.forest[pass.index()].as_ref() {
+            Some(ForestDemandCut::Scoped(view)) => Some(view.retained_texture_pixels()),
+            _ => cache?.retained_texture_pixels(pass),
         }
     }
 
@@ -307,6 +307,7 @@ impl PlacementDemand {
         self.collect_scoped(stream, main_space, main, portal, active, mirror, [None; 2])
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "the existing views and their independently owned forest cuts"
@@ -329,34 +330,6 @@ impl PlacementDemand {
             active,
             mirror,
             forest.map(|cut| cut.cloned().map(ForestDemandCut::Legacy)),
-        )
-    }
-
-    /// Call with the same snapshots used for texture floors and mesh recovery.
-    /// Recollect after revoking a snapshot and before any dependent consumption.
-    #[allow(dead_code, reason = "published with the normal cut recovery systems")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the existing views and their forest cut snapshots"
-    )]
-    pub(super) fn collect_update_scopes(
-        &mut self,
-        stream: &Stream,
-        main_space: &str,
-        main: &TextureView,
-        portal: Option<(&str, &TextureView)>,
-        active: bool,
-        mirror: Option<&TextureView>,
-        forest: [Option<&Arc<ScopedForestProjection>>; 2],
-    ) -> bool {
-        self.collect_projected(
-            stream,
-            main_space,
-            main,
-            portal,
-            active,
-            mirror,
-            forest.map(|view| view.cloned().map(ForestDemandCut::Scoped)),
         )
     }
 
@@ -507,24 +480,28 @@ impl PlacementDemand {
             return;
         }
         let remaining = ForestProjectionPass::ALL.map(|pass| {
-            self.forest(pass)
-                .filter(|_| !revoked[pass.index()])
-                .cloned()
-                .map(ForestDemandCut::Legacy)
+            let current = &self.forest[pass.index()];
+            if revoked[pass.index()] && matches!(current, Some(ForestDemandCut::Legacy(_))) {
+                None
+            } else {
+                current.clone()
+            }
         });
         self.restore_projected(stream, remaining);
     }
 
-    #[allow(dead_code, reason = "published with the normal cut recovery systems")]
-    pub(crate) fn restore_update_scopes(
-        &mut self,
-        stream: &Stream,
-        forest: [Option<&Arc<ScopedForestProjection>>; 2],
-    ) {
-        self.restore_projected(
-            stream,
-            forest.map(|view| view.cloned().map(ForestDemandCut::Scoped)),
-        );
+    pub(crate) fn restore_update_scopes(&mut self, stream: &Stream, cache: &ForestProjectionCache) {
+        self.restore_projected(stream, current_forest(Some(cache)));
+        self.record_retained_texture_slots(Some(cache));
+    }
+
+    fn record_retained_texture_slots(&mut self, cache: Option<&ForestProjectionCache>) {
+        let [main, reflected] = ForestProjectionPass::ALL.map(|pass| {
+            self.forest_texture_pixels(pass, cache)
+                .map_or(0, |floors| floors.len())
+        });
+        self.visits.main_retained_texture_slots = main;
+        self.visits.reflected_retained_texture_slots = reflected;
     }
 
     fn restore_projected(&mut self, stream: &Stream, forest: [Option<ForestDemandCut>; 2]) {
@@ -582,6 +559,18 @@ pub(super) fn trace_forest_visits() -> bool {
     *ENABLED.get_or_init(|| std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() == Ok("1"))
 }
 
+fn current_forest(cache: Option<&ForestProjectionCache>) -> [Option<ForestDemandCut>; 2] {
+    ForestProjectionPass::ALL.map(|pass| {
+        let cache = cache?;
+        cache
+            .scoped
+            .current(pass)
+            .cloned()
+            .map(ForestDemandCut::Scoped)
+            .or_else(|| cache.current(pass).cloned().map(ForestDemandCut::Legacy))
+    })
+}
+
 pub(crate) fn update_placement_demand(
     stream: Res<Stream>,
     pilot: Res<Pilot>,
@@ -600,7 +589,7 @@ pub(crate) fn update_placement_demand(
         .as_ref()
         .map(|(name, view)| (name.as_str(), view));
     demand.application_frame = frame.0;
-    demand.collect_scoped(
+    demand.collect_projected(
         &stream,
         &pilot.space,
         &main,
@@ -609,16 +598,9 @@ pub(crate) fn update_placement_demand(
         mirror
             .as_deref()
             .and_then(crate::render::water::Mirror::demand),
-        ForestProjectionPass::ALL.map(|pass| forest.as_ref().and_then(|cache| cache.current(pass))),
+        current_forest(forest.as_deref()),
     );
-    let [main, reflected] = ForestProjectionPass::ALL.map(|pass| {
-        forest
-            .as_deref()
-            .and_then(|cache| cache.retained_texture_pixels(pass))
-            .map_or(0, |floors| floors.len())
-    });
-    demand.visits.main_retained_texture_slots = main;
-    demand.visits.reflected_retained_texture_slots = reflected;
+    demand.record_retained_texture_slots(forest.as_deref());
 }
 
 #[cfg(test)]

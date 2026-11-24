@@ -19,11 +19,6 @@ use super::forest_source::{
     CurrentForestSource, ForestPageResidual, ForestSourceCoverage, ForestSourcePartition,
 };
 
-// The normal owner installs this path once the Update recovery systems consume its receipts.
-#[allow(
-    dead_code,
-    reason = "the normal cut producer and recovery gates activate together"
-)]
 pub(crate) mod scoped;
 
 #[repr(usize)]
@@ -110,10 +105,6 @@ pub(crate) struct ForestProjectionCache {
     // Both views select from the one current authored root. They share its
     // source owners and reserve, while keeping distinct completion receipts.
     attempted: Option<StandbyAttempt>,
-    #[allow(
-        dead_code,
-        reason = "normal cut publication is gated until Update recovery is connected"
-    )]
     pub(crate) scoped: scoped::ScopedForestProjectionCache,
 }
 

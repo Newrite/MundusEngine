@@ -4,6 +4,7 @@ mod canonical;
 mod driver;
 mod mirror;
 mod models;
+mod projection;
 mod promotion;
 mod source;
 
@@ -56,6 +57,7 @@ pub(crate) fn install(app: &mut App) {
             ..Default::default()
         });
         driver::install(app, trace);
+        projection::install(app);
     }
 }
 

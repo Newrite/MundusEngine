@@ -154,6 +154,10 @@ impl ForestTierStartup {
         self.job.policy.max_nodes()
     }
 
+    pub(crate) fn source_draw_grant(&self) -> usize {
+        self.job.lower.node_packet_read_grant().max_rows as usize
+    }
+
     pub(crate) fn request_placement_bases(&self) -> &GroupPlacementBases {
         self.job.lower.placement_bases()
     }

@@ -472,6 +472,17 @@ impl TextureStream {
         }
     }
 
+    pub(crate) fn apply_placement_demand(
+        &mut self,
+        projected: &PlacementDemand,
+        forest: Option<&ForestProjectionCache>,
+    ) {
+        self.update_demand(
+            projected,
+            ForestProjectionPass::ALL.map(|pass| projected.forest_texture_pixels(pass, forest)),
+        );
+    }
+
     fn update_demand(
         &mut self,
         projected: &PlacementDemand,
@@ -1006,12 +1017,7 @@ pub fn update(
             .map(|(space, slot, material)| (slot, space == pilot.space, material)),
         &mut stream_state.resident,
     );
-    textures.update_demand(
-        &projected,
-        ForestProjectionPass::ALL.map(|pass| {
-            forest.as_deref().and_then(|cache| cache.retained_texture_pixels(pass))
-        }),
-    );
+    textures.apply_placement_demand(&projected, forest.as_deref());
     let mask_slots = textures.shadow_tail_retention.as_ref().and_then(|request| {
         let (room, placements) = stream.placement_page_source(&pilot.space)?;
         (room == request.room
