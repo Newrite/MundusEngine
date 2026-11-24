@@ -52,6 +52,29 @@ python tools/verify_forest_nested_capture.py route west-station.json --arm A2 > 
 
 Для измерительного повтора собрать одно частное калибровочное размещение из тех же авторских записей. В точной ячейке оставить весь подтверждённый forest source, его геометрию, alpha cutoff, текстуры и позы. Из остальной сцены убрать только другие целевые forest группы и посторонние masked размещения, сохраняя пригодные opaque фон и terrain. Собрать placement pages и forest geometry один раз для обоих плеч. Для 256/512/1024 аналогично изолируется полный выбранный родитель. Сохранять исходный room transform и camera projection. Калибровочный pack показывает фактические invocations и passing-пиксели раннего G-buffer с этим фоном. Время кадра, взаимное заслонение независимых крон и видимость в полном pack требуют собственного измерения.
 
+Для Coastal v2 калибровку `128 [66,39]` подготавливает `tools/prepare_coastal_forest_alpha.py`. При сверке исходной сцены с двумя shards страницы `256 [33,19]` получены 219 авторских крон и 219 стволов. У крон четырёх пород cutoff 0.45. Записаны точные ID и позы, BLAKE3 геометрии и исходных текстур, хеш исходной сцены и отдельный набор настроек без профилирования GPU. Общая конечная позиция камеры сверху — `[8512.373046875, 512.2996826171875, 5056.00927734375]`. Маршрут проходит внутри комнаты. Диагностическая копия сохраняет terrain и opaque окружение. Из неё исключены остальные деревья, сторонние masked размещения и grass patches.
+
+Для повторной подготовки из опубликованного комплекта `ordinary-coastal-v2-provenance-01` использовать новый каталог:
+
+```powershell
+$evidence = 'F:/MundusEngine/artifacts/lighting/recovery'
+$v2 = "$evidence/ordinary-coastal-v2-provenance-01"
+$case = "$evidence/coastal-alpha-calibration-v2-66-39"
+cargo build --locked --release -p mundus-cook --example forest_alpha_fixture
+python -B tools/prepare_coastal_forest_alpha.py prepare --v2 $v2 --case $case --utility target/release/examples/forest_alpha_fixture.exe --config config/viewer-coastal-continental.json
+& "$v2/mundus-cook.exe" --placement-pages --authoring-provenance "$case/authoring" "$case/pack"
+```
+
+Последняя команда собирает один калибровочный pack на все три плеча. Файл `case.json` фиксирует argv и отпечатки входов. Использовать `binary.json` сборки с физической квитанцией scoped alpha из `f0e2c788` или её потомка. Команда без `--execute` выводит argv и окружение. Для отдельного контекстного кадра и двух разведочных повторов:
+
+```powershell
+python -B tools/prepare_coastal_forest_alpha.py launch --case $case --binary-pin $binary --arm context --execute
+python -B tools/prepare_coastal_forest_alpha.py launch --case $case --binary-pin $binary --arm scout-stock --execute
+python -B tools/prepare_coastal_forest_alpha.py launch --case $case --binary-pin $binary --arm scout-hlod --execute
+```
+
+Плечо `context` запускает только неизменённый полный v2 pack. Остальные запускают только калибровочный pack. В разведочных логах выбрать кадры устойчивого удержания с положительными квитанциями `scoped_stock` для A/A2 и `render_admission` для B. Передать их как `--frames app:...` при запуске `--arm A`, `--arm B` и `--arm A2`. Абсолютные номера кадров могут сдвигаться при повторном запуске. При промахе использовать новый общий `--run NAME` и проверенные кадры. После трёх прогонов выполнить `python -B tools/prepare_coastal_forest_alpha.py reduce --case $case` с тем же `--run`, если он задан. Редуктор сверит зарегистрированные кадры, камеры, footprint и фактические пути отрисовки.
+
 На удержании сначала найти точные спокойные кадры с `MUNDUS_FOREST_MAIN_RECEIPTS=1` и `MUNDUS_FOREST_FOOTPRINT_CPU=128:66:39`. Для калибровочных повторов включить `MUNDUS_ALPHA_MASK_FOOTPRINT=1` и `MUNDUS_ALPHA_MASK_SAMPLES=app:FRAME,FRAME`. В A и A2 использовать `MUNDUS_FOREST_FOOTPRINT_STOCK_ONLY=main`, в B обычный принятый HLOD. При `--capture-spawn <ARM>/capture.png` квитанция `main-alpha-mask-proof.json` сохраняется в папке кадра. Снимать GPU timing отдельным прогоном.
 
 `python tools/verify_forest_scoped_alpha.py case.json` принимает `footprint` (`[метры,x,z]`), общие SHA-256 `pins` (`binary`, `pack`, `config`) и три `arms` (`A`, `B`, `A2`). Каждое плечо указывает собственные `pins`, пути `probe` и `log` относительно файла. Редуктор проверяет идентичность позы, проекции и viewport. В каждом кадре он связывает фактические ранние deferred fragment invocations и уникальные passing-пиксели с подготовленными direct draw IDs и физически отправленным stock или HLOD scope. Неопознанный кандидат, слитый multi-entity batch, неполное покрытие, чужой draw или несовпадающий кадр останавливают редукцию.
