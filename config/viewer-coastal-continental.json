@@ -14,7 +14,7 @@
   "static_shadow_lod": {
     "category": "forest-tree",
     "max_error_texels": 0.5,
-    "prefetch_gpu_bytes": 131072,
+    "prefetch": true,
     "retain_ready_tiers": true
   },
   "terrain_grass": {
@@ -47,7 +47,6 @@
     "lod1_distance_m": 100,
     "lod2_distance_m": 250
   },
-  "mesh_retained_detail_bytes": 2097152,
   "static_mesh_batch_deferred": true,
   "placement_page_apply_budget_us": 3000,
   "terrain_detail_radius_meters": 112.0,

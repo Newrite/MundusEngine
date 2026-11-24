@@ -69,8 +69,9 @@ struct ShadowView {
 pub(super) struct ShadowAllocation {
     pub(super) loaded: Loaded,
     view: Option<ShadowView>,
-    pub(super) idle: bool,
 }
+
+const SHADOW_RECLAIM_PER_UPDATE: usize = 16;
 
 #[derive(Default)]
 pub(super) struct Prefetch {
@@ -82,13 +83,14 @@ pub(super) struct Prefetch {
     // Only confirmed, charged CPU payloads. Generation order visits older sources first.
     pub(super) paired_host_leases: BTreeMap<u64, (AssetId<Mesh>, crate::memory::Lease)>,
     retiring_paired_host: VecDeque<(Arc<[u32]>, crate::memory::Lease)>,
-    pub(super) budget: u64,
     error_texels: f32,
     slots: Vec<usize>,
     retain_ready: bool,
     view: Option<ShadowView>,
     pub(super) wanted: BTreeMap<usize, usize>,
     pub(super) loaded: BTreeMap<usize, ShadowAllocation>,
+    pub(super) idle: BTreeSet<usize>,
+    pub(super) dirty: BTreeSet<usize>,
     pub(super) loaded_bytes: u64,
     pub(super) failed: BTreeMap<usize, usize>,
     pub(super) admit: bool,
@@ -139,7 +141,7 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
             invalidate_modified_shadow_mesh.after(bevy::asset::AssetEventSystems),
         );
     }
-    if policy.prefetch_gpu_bytes == 0 {
+    if !policy.prefetch {
         return;
     }
     let mut meshes = app.world_mut().resource_mut::<MeshStream>();
@@ -149,7 +151,6 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
         .filter_map(|id| meshes.slots.get(id).copied())
         .filter(|&s| meshes.index.meshes[s].skin.is_none())
         .collect();
-    meshes.shadow.budget = policy.prefetch_gpu_bytes;
     meshes.shadow.retain_ready = policy.retain_ready_tiers;
     if meshes.shadow.slots.is_empty() {
         return;
@@ -482,15 +483,22 @@ impl Prefetch {
     }
 
     fn set_target(&mut self, slot: usize, target: Option<usize>, main_draw: bool) {
-        if let Some(level) = target {
-            self.wanted.insert(slot, level);
+        let previous = if let Some(level) = target {
+            self.wanted.insert(slot, level)
         } else {
-            self.wanted.remove(&slot);
-        }
-        if self.retain_ready
-            && let Some(allocation) = self.loaded.get_mut(&slot)
-        {
-            allocation.idle = target.is_none() && main_draw && allocation.view == self.view;
+            self.wanted.remove(&slot)
+        };
+        if let Some(allocation) = self.loaded.get(&slot) {
+            let keep_ready =
+                self.retain_ready && target.is_none() && main_draw && allocation.view == self.view;
+            let changed = if keep_ready {
+                self.idle.insert(slot)
+            } else {
+                self.idle.remove(&slot)
+            };
+            if previous != target || changed {
+                self.dirty.insert(slot);
+            }
         }
     }
 
@@ -505,6 +513,8 @@ impl MeshStream {
     fn set_shadow_view(&mut self, owner: Option<ShadowView>) {
         if self.shadow.view != owner {
             self.shadow.view = owner;
+            self.shadow.idle.clear();
+            self.shadow.dirty.extend(self.shadow.loaded.keys().copied());
             self.shadow.failed.clear();
             for job in self
                 .jobs
@@ -539,9 +549,6 @@ impl MeshStream {
     }
 
     pub(super) fn shadow_reserved(&self) -> u64 {
-        if self.shadow.budget == 0 {
-            return 0;
-        }
         self.shadow.loaded_bytes
             + self
                 .jobs
@@ -557,7 +564,7 @@ impl MeshStream {
         let tier = loaded.allocation.tier;
         if self.shadow.wanted.get(&tier.slot) == Some(&tier.level)
             && !self.shadow.loaded.contains_key(&tier.slot)
-            && loaded.allocation.bytes <= self.shadow.budget.saturating_sub(self.shadow_reserved())
+            && loaded.allocation.authored_bytes_current
         {
             self.mark_full_detail_change(tier);
             self.publish_shadow(loaded, "shadow_demote");
@@ -574,10 +581,10 @@ impl MeshStream {
             ShadowAllocation {
                 loaded,
                 view: self.shadow.view,
-                idle: false,
             },
         );
         debug_assert!(previous.is_none());
+        self.shadow.dirty.insert(r.tier.slot);
         self.shadow.loaded_bytes += r.bytes;
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
@@ -592,28 +599,31 @@ impl MeshStream {
     }
 
     pub(super) fn reconcile_shadow(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
-        if self.shadow.loaded.is_empty() {
-            return;
-        }
         let mut promote = Vec::new();
         let mut retire = Vec::new();
-        for (&slot, entry) in &self.shadow.loaded {
+        for slot in std::mem::take(&mut self.shadow.dirty) {
+            let entry = &self.shadow.loaded[&slot];
             let level = entry.loaded.allocation.tier.level;
             if self.demand.get(&slot).is_some_and(|d| d.level() == level) {
                 promote.push(slot);
             } else if self.shadow.confirmed(slot).is_none()
-                || (!entry.idle && self.shadow.wanted.get(&slot) != Some(&level))
+                || (!self.shadow.idle.contains(&slot)
+                    && self.shadow.wanted.get(&slot) != Some(&level))
             {
                 retire.push(slot);
             }
         }
         for slot in promote {
-            self.transfer_ready(slot, Self::promote_shadow, budget);
+            if !self.transfer_ready(slot, Self::promote_shadow, budget) {
+                self.shadow.dirty.insert(slot);
+            }
         }
         for slot in retire {
             let r = self.shadow.loaded[&slot].loaded.allocation;
-            if r.authored_bytes_current && self.wants_main_detail(r.tier, r.bytes) {
-                self.transfer_ready(slot, Self::retain_shadow_for_main_detail, budget);
+            if r.authored_bytes_current && self.wants_main_detail(r.tier) {
+                if !self.transfer_ready(slot, Self::retain_shadow_for_main_detail, budget) {
+                    self.shadow.dirty.insert(slot);
+                }
             } else {
                 let loaded = self.take_shadow(slot);
                 self.preserve_standby(loaded, "shadow_retire");
@@ -627,6 +637,8 @@ impl MeshStream {
     }
 
     fn take_shadow(&mut self, slot: usize) -> Loaded {
+        self.shadow.idle.remove(&slot);
+        self.shadow.dirty.remove(&slot);
         let loaded = self
             .shadow
             .loaded
@@ -644,31 +656,18 @@ impl MeshStream {
         bytes
     }
 
-    fn idle_shadow_bytes(&self) -> u64 {
-        self.shadow
-            .loaded
-            .values()
-            .filter(|entry| entry.idle)
-            .map(|entry| entry.loaded.allocation.bytes)
-            .sum()
-    }
-
     pub(super) fn release_shadow_bytes(&mut self, mut bytes: u64) {
-        if self.shadow.retain_ready {
-            let mut victims = Vec::new();
-            for (&slot, entry) in self.shadow.loaded.iter().rev().filter(|(_, e)| e.idle) {
-                if bytes == 0 {
-                    break;
-                }
-                bytes = bytes.saturating_sub(entry.loaded.allocation.bytes);
-                victims.push(slot);
+        for _ in 0..SHADOW_RECLAIM_PER_UPDATE {
+            if bytes == 0 {
+                break;
             }
-            for slot in victims {
-                self.retire_shadow(slot);
-            }
-        }
-        while bytes > 0 {
-            let Some((&slot, _)) = self.shadow.loaded.last_key_value() else {
+            let Some(slot) = self
+                .shadow
+                .idle
+                .last()
+                .copied()
+                .or_else(|| self.shadow.loaded.last_key_value().map(|(&slot, _)| slot))
+            else {
                 break;
             };
             bytes = bytes.saturating_sub(self.retire_shadow(slot));
@@ -689,10 +688,7 @@ impl MeshStream {
         {
             return;
         }
-        let shadow_room = self.shadow.budget.saturating_sub(self.shadow_reserved());
-        let room = free.min(shadow_room);
         let can_start = self.can_start_mesh(super::ManagedMeshPriority::Ordinary);
-        let mut idle_bytes = None;
         for (&slot, &level) in &self.shadow.wanted {
             let tier = Tier { slot, level };
             if self.confirmed(tier).is_some()
@@ -708,7 +704,7 @@ impl MeshStream {
             }
             let range = self.mesh_range(tier);
             let bytes = range.bytes;
-            if bytes <= shadow_room && self.standby.contains(tier) {
+            if self.standby.contains(tier) {
                 let done = budget.run(|| {
                     let loaded = self.take_standby(tier)?;
                     self.publish_shadow(loaded, "shadow_reuse_standby");
@@ -728,15 +724,8 @@ impl MeshStream {
             {
                 continue;
             }
-            if bytes <= room {
+            if bytes <= free {
                 self.start(tier, level, Owner::Shadow, range);
-                return;
-            }
-            if self.retired.is_empty()
-                && self.shadow.retain_ready
-                && bytes - room <= *idle_bytes.get_or_insert_with(|| self.idle_shadow_bytes())
-            {
-                self.release_shadow_bytes(bytes - room);
                 return;
             }
         }
@@ -1059,7 +1048,6 @@ mod tests {
         let mut assets = Assets::default();
         s.shadow.retain_ready = true;
         s.shadow.admit = true;
-        s.shadow.budget = 1 << 16;
         s.set_shadow_view(Some(view()));
         let mut asset = s.index.meshes[0].clone();
         asset.lods.insert(
@@ -1113,6 +1101,7 @@ mod tests {
             "only the visible source was uploaded"
         );
         s.demand.get_mut(&0).unwrap().main = Some(1);
+        s.shadow.dirty.insert(0);
         s.reconcile();
         assert_eq!(s.selected(0).unwrap().1.id(), middle);
         assert_eq!(s.shadow_reserved(), 0);
@@ -1192,7 +1181,8 @@ mod tests {
         let (mut s, _assets) = warm(1);
         let old = s.shadow.confirmed(0).unwrap().mesh.id();
         let bytes = s.shadow_reserved();
-        s.shadow.budget = bytes;
+        let limit = s.reserved();
+        s.budgets.gpu_bytes = limit;
         s.shadow.set_target(0, None, true);
         s.shadow.set_target(0, Some(2), true);
         s.reconcile();
@@ -1204,14 +1194,13 @@ mod tests {
         s.schedule();
         let tier = s.only_job().unwrap().allocation.tier;
         assert_eq!((tier.slot, tier.level), (0, 2));
-        assert!(s.shadow_reserved() <= s.shadow.budget);
+        assert!(s.reserved() <= limit);
     }
 
     #[test]
-    fn new_shadow_request_can_reclaim_idle_capacity_without_evicting_wanted() {
+    fn optional_shadow_request_waits_for_shared_headroom_without_evicting_ready_tiers() {
         IoTaskPool::get_or_init(TaskPool::default);
         let (mut s, mut meshes) = warm(2);
-        s.shadow.budget = s.shadow_reserved();
         let idle = s.shadow.confirmed(0).unwrap().mesh.id();
         let wanted = s.shadow.confirmed(1).unwrap().mesh.id();
         s.shadow.set_target(0, None, true);
@@ -1227,20 +1216,19 @@ mod tests {
         s.confirm_test_lod(&mut meshes, 2, 3);
         s.confirm_test_lod(&mut meshes, 2, 0);
         s.shadow.set_target(2, Some(1), true);
+        let limit = s.reserved();
+        s.budgets.gpu_bytes = limit;
         s.schedule();
-        assert_eq!(s.retired.len(), 1);
-        assert_eq!(s.retired[0].1, idle);
+        assert!(s.jobs.is_empty() && s.retired.is_empty());
+        assert_eq!(s.shadow.confirmed(0).unwrap().mesh.id(), idle);
         assert_eq!(s.shadow.confirmed(1).unwrap().mesh.id(), wanted);
-        assert_eq!(s.shadow_reserved(), s.shadow.budget);
-        s.schedule();
-        assert!(s.jobs.is_empty());
-        s.retired.clear();
+        s.budgets.gpu_bytes += s.mesh_range(Tier { slot: 2, level: 1 }).bytes;
         s.schedule();
         let request = s.only_job().unwrap().allocation;
         assert_eq!(
             (request.tier.slot, request.tier.level, request.owner),
             (2, 1, Owner::Shadow)
         );
-        assert_eq!(s.shadow_reserved(), s.shadow.budget);
+        assert_eq!(s.reserved(), s.budgets.gpu_bytes);
     }
 }

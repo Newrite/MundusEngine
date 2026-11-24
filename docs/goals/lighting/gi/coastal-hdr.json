@@ -25,7 +25,7 @@
       "silver-birch-trunk"
     ],
     "max_error_texels": 0.5,
-    "prefetch_gpu_bytes": 131072,
+    "prefetch": true,
     "retain_ready_tiers": true
   },
   "terrain_grass": {
@@ -102,7 +102,6 @@
   "mesh_schedule_budget_us": 1000,
   "terrain_residency_budget_us": 1000,
   "terrain_overview_stall_timeout_ms": 200,
-  "mesh_retained_detail_bytes": 2097152,
   "terrain_publish_before_motion": true,
   "dlaa": true,
   "ray_irradiance": {

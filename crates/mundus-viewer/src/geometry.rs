@@ -10,7 +10,7 @@ pub(crate) mod shadow;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     io::{self, BufWriter, Write},
     num::NonZeroU64,
@@ -190,12 +190,12 @@ pub struct MeshStream {
     demand: BTreeMap<usize, Demand>,
     // One pinned coarse plus at most one selected detail per demanded asset.
     live: BTreeMap<Tier, Loaded>,
-    // The view policy exposes at most one optional detail per slot. Its
-    // historical cap keeps the same spatial, planar and shadow candidate
-    // sets. Other eligible exact tiers can stay dormant in the shared budget.
+    // The view policy exposes at most one optional detail per slot. Other
+    // exact tiers can stay dormant under the same shared account.
     retained: BTreeMap<usize, RetainedDetail>,
     retained_bytes: u64,
-    retained_budget: u64,
+    retained_dirty: BTreeSet<usize>,
+    retained_reclaim: retention::RetainedReclaim,
     standby: retention::DormantMeshes,
     main_detail: main_detail::MainDetail,
     shadow: shadow::Prefetch,
@@ -254,7 +254,7 @@ impl MeshStream {
         let trace = evidence.map(|(dir, attachments)| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("meshes.csv"))?);
-            writeln!(out,"frame,event,mesh,generation,main_lod,portal_lod,lod,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,space,placement,base,material_handle,x,y,z,qx,qy,qz,qw,instances,allocation_origin,allocation_owner,shadow_reserved_bytes,shadow_budget")?;
+            writeln!(out,"frame,event,mesh,generation,main_lod,portal_lod,lod,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,space,placement,base,material_handle,x,y,z,qx,qy,qz,qw,instances,allocation_origin,allocation_owner,shadow_reserved_bytes")?;
             let mut pipeline = BufWriter::new(File::create(dir.join("mesh-pipeline.csv"))?);
             writeln!(pipeline, "frame,event,mesh,lod,generation,elapsed_us,workers,decoded,uploading,confirmed,coverage,queued_us,read_start_us,read_end_us,decode_start_us,decode_end_us")?;
             Ok(MeshTrace { out, pipeline, started: Instant::now(), attachments })
@@ -267,7 +267,8 @@ impl MeshStream {
             live: default(),
             retained: default(),
             retained_bytes: 0,
-            retained_budget: 0,
+            retained_dirty: default(),
+            retained_reclaim: default(),
             standby: default(),
             main_detail: default(),
             shadow: default(),
@@ -320,10 +321,6 @@ impl MeshStream {
     }
     pub fn with_schedule_budget(mut self, micros: NonZeroU64) -> Self {
         self.schedule_budget = Duration::from_micros(micros.get());
-        self
-    }
-    pub fn with_retained_detail_budget(mut self, bytes: u64) -> Self {
-        self.retained_budget = bytes;
         self
     }
     pub fn draw_level(&self, id: &str, pixels: Option<u32>) -> Option<usize> {
@@ -550,7 +547,7 @@ impl MeshStream {
                     .values()
                     .filter(|entry| {
                         let tier = entry.loaded.allocation.tier;
-                        !entry.idle
+                        !self.shadow.idle.contains(&tier.slot)
                             || self
                                 .main_detail_lod(tier.slot)
                                 .is_some_and(|lod| lod.tier == tier)
@@ -648,6 +645,9 @@ impl MeshStream {
         {
             if loaded.mesh.id() == id {
                 changed |= std::mem::take(&mut loaded.allocation.authored_bytes_current);
+                if loaded.allocation.owner == shadow::Owner::MainDetail {
+                    self.retained_dirty.insert(loaded.allocation.tier.slot);
+                }
             }
         }
         if changed {
@@ -860,9 +860,7 @@ impl MeshStream {
         for (&slot, pixels) in &projected.meshes {
             let asset = &self.index.meshes[slot];
             let mut next = Demand {
-                spatial: self.retained_budget != 0
-                    && asset.skin.is_none()
-                    && projected.spatial_meshes.contains(&slot),
+                spatial: asset.skin.is_none() && projected.spatial_meshes.contains(&slot),
                 ..default()
             };
             for (main, size) in [(true, pixels.main_room()), (false, pixels.portal)] {
@@ -893,6 +891,12 @@ impl MeshStream {
             return Ok(());
         }
         for (slot, level) in changes {
+            if self.retained.contains_key(&slot) {
+                self.retained_dirty.insert(slot);
+            }
+            if self.shadow.loaded.contains_key(&slot) {
+                self.shadow.dirty.insert(slot);
+            }
             self.held.remove(&slot);
             self.failed_detail.remove(&slot);
             self.main_detail.failed.remove(&slot);
@@ -1176,8 +1180,7 @@ impl MeshStream {
                         self.release_shadow_bytes(bytes.saturating_sub(free));
                         return;
                     }
-                    if self.retained_bytes > 0 {
-                        self.release_retained_bytes(bytes.saturating_sub(free));
+                    if self.release_retained_bytes(bytes.saturating_sub(free)) {
                         return;
                     }
                     if let Some(t) = self
@@ -1222,11 +1225,10 @@ impl MeshStream {
                         self.release_shadow_bytes(bytes - free);
                         return;
                     }
-                    if self.retained_bytes > 0
-                        && let Some(bytes) = after_release
+                    if let Some(bytes) = after_release
                         && bytes > free
+                        && self.release_retained_bytes(bytes - free)
                     {
-                        self.release_retained_bytes(bytes - free);
                         return;
                     }
                     if t.level < wanted || after_release.is_some() {
@@ -1319,12 +1321,13 @@ impl MeshStream {
         slot: usize,
         transfer: fn(&mut Self, usize),
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
-    ) {
+    ) -> bool {
         let done = budget.run(|| {
             transfer(self, slot);
             Some(())
         });
         self.ready_deferred |= done.is_none();
+        done.is_some()
     }
 
     fn fall_back(&mut self, detail: Tier) {
@@ -1345,8 +1348,7 @@ impl MeshStream {
         if self.reclaim_standby(bytes) {
             return;
         }
-        self.release_retained_bytes(bytes);
-        if !self.retired.is_empty() {
+        if self.release_retained_bytes(bytes) {
             return;
         }
         self.release_shadow_bytes(bytes);
@@ -1430,7 +1432,6 @@ impl MeshStream {
         let origin = allocation.map_or("", |r| r.origin.name());
         let owner = allocation.map_or("", |r| r.owner.name());
         let shadow_reserved = self.shadow_reserved();
-        let shadow_budget = self.shadow.budget;
         let demand = self.demand.get(&tier.slot).copied().unwrap_or_default();
         let number = |x: Option<usize>| x.map(|x| x.to_string()).unwrap_or_default();
         let fields = attachment.unwrap_or(format_args!(",,,,,,,,,,,"));
@@ -1442,7 +1443,7 @@ impl MeshStream {
         let gpu_limit = self.gpu_limit();
         if let Err(e) = writeln!(
             self.trace.as_mut().expect("trace exists").out,
-            "{},{event},{},{generation},{},{},{},{},{},{bytes},{bound},{read},{reserved},{},{},{},{fields},{origin},{owner},{shadow_reserved},{shadow_budget}",
+            "{},{event},{},{generation},{},{},{},{},{},{bytes},{bound},{read},{reserved},{},{},{},{fields},{origin},{owner},{shadow_reserved}",
             self.frame,
             asset.id,
             number(demand.main),

@@ -88,8 +88,6 @@ pub struct Overrides {
     main_forest_distance_lod: Option<MainForestDistanceLod>,
     static_mesh_batch_deferred: Option<bool>,
     #[serde(deserialize_with = "specified")]
-    mesh_retained_detail_bytes: Option<u64>,
-    #[serde(deserialize_with = "specified")]
     mesh_schedule_budget_us: Option<NonZeroU64>,
     #[serde(deserialize_with = "specified")]
     placement_page_apply_budget_us: Option<NonZeroU64>,
@@ -584,8 +582,9 @@ pub struct StaticShadowLod {
     /// Also select resident LODs for main-eye C2 and linked planar C2/C3.
     #[serde(default)]
     pub far_cascade_lods: bool,
+    /// Request missing shadow tiers after visible coverage, using shared memory.
     #[serde(default)]
-    pub prefetch_gpu_bytes: u64,
+    pub prefetch: bool,
     #[serde(default)]
     pub retain_ready_tiers: bool,
     pub paired_mask_indices: Option<PairedMaskIndices>,
@@ -914,7 +913,6 @@ pub struct Settings {
     pub main_spatial_visual_projection: bool,
     pub(crate) main_forest_distance_lod: Option<MainForestDistanceLod>,
     pub static_mesh_batch_deferred: bool,
-    pub mesh_retained_detail_bytes: u64,
     pub mesh_schedule_budget_us: NonZeroU64,
     pub placement_page_apply_budget_us: NonZeroU64,
     pub placement_page_read_bytes: NonZeroU64,
@@ -1021,7 +1019,6 @@ impl Overrides {
                 .static_mesh_batch_deferred
                 .or(file.static_mesh_batch_deferred)
                 .unwrap_or(false),
-            mesh_retained_detail_bytes: file.mesh_retained_detail_bytes.unwrap_or_default(),
             texture: self.texture.resolve(file.texture),
             texture_read_ahead: self
                 .texture_read_ahead
@@ -1574,9 +1571,11 @@ impl Overrides {
                 || !settings.main_spatial_middle_lod
                 || !settings.main_spatial_visual_projection
                 || !settings.static_mesh_batch
-                || settings.mesh_retained_detail_bytes == 0
             {
-                return Err("main_forest_distance_lod requires main spatial LODs, static mesh batching and retained mesh detail".into());
+                return Err(
+                    "main_forest_distance_lod requires main spatial LODs and static mesh batching"
+                        .into(),
+                );
             }
         }
         Ok(settings)
@@ -1971,7 +1970,10 @@ mod tests {
                 .unwrap()
                 .far_cascade_lods
         );
-        assert_eq!(policy.prefetch_gpu_bytes, 0);
+        assert!(!policy.prefetch);
+        assert!(
+            serde_json::from_str::<Overrides>(r#"{"mesh_retained_detail_bytes":2097152}"#).is_err()
+        );
         assert!(!policy.retain_ready_tiers);
         assert!(policy.paired_mask_indices.is_none());
         assert!(policy.paired_mask_c2_mesh_ids.is_empty());
@@ -1994,7 +1996,8 @@ mod tests {
         assert_eq!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_indices":{"mesh_id":"oak","level":2}}}"#).unwrap().unwrap().paired_mask_indices.unwrap().level,2);
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_indices":{"mesh_id":"other","level":2}}}"#).is_err());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["foliage"],"max_error_texels":0.5,"retain_ready_tiers":true}}"#).unwrap().unwrap().retain_ready_tiers);
-        assert_eq!(parse(r#"{"static_shadow_lod":{"mesh_ids":["foliage"],"max_error_texels":0.5,"prefetch_gpu_bytes":131072}}"#).unwrap().unwrap().prefetch_gpu_bytes, 131072);
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["foliage"],"max_error_texels":0.5,"prefetch":true}}"#).unwrap().unwrap().prefetch);
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["foliage"],"max_error_texels":0.5,"prefetch_gpu_bytes":131072}}"#).is_err());
         for (ids, budget) in [
             ("[]", "1"),
             (r#"[""]"#, "1"),
@@ -2498,7 +2501,6 @@ mod tests {
             r#"{
                 "static_mesh_batch": true,
                 "static_mesh_batch_cell_meters": 256,
-                "mesh_retained_detail_bytes": 2097152,
                 "texture_read_ahead": false,
                 "texture": {"read_bytes": 11},
                 "mesh": {"read_bytes": 21},
@@ -2530,7 +2532,6 @@ mod tests {
         assert!(!file_only.texture_read_ahead);
         assert!(file_only.static_mesh_batch);
         assert_eq!(file_only.static_mesh_batch_cell_meters.get(), 256);
-        assert_eq!(file_only.mesh_retained_detail_bytes, 2097152);
         assert_eq!(file_only.resolution.physical_size().to_array(), [800, 450]);
         assert_eq!(file_only.resolution.scale_factor_override(), Some(1.0));
         assert_eq!(file_only.load_delay, Duration::from_millis(45));
@@ -2622,7 +2623,6 @@ mod tests {
                 .static_mesh_batch_deferred
         );
         assert_eq!(settings.static_mesh_batch_cell_meters.get(), 128);
-        assert_eq!(settings.mesh_retained_detail_bytes, 0);
         assert_eq!(
             (
                 settings.terrain_overview.gpu_bytes,

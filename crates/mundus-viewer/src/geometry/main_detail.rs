@@ -1,6 +1,6 @@
 use super::shadow::Owner;
 use super::visual_tier;
-use super::{FrameBudget, Instant, Loaded, MeshStream, RetainedDetail, SpatialLods, Stage, Tier};
+use super::{FrameBudget, Instant, Loaded, MeshStream, SpatialLods, Stage, Tier};
 use crate::config::MainForestDistanceLod;
 use bevy::{math::DVec3, prelude::*};
 use mundus_world::{BaseAlpha, BaseGeometry, LodCategories, Placement};
@@ -372,7 +372,7 @@ impl MeshStream {
         }
     }
 
-    pub(super) fn wants_main_detail(&self, tier: Tier, bytes: u64) -> bool {
+    pub(super) fn wants_main_detail(&self, tier: Tier) -> bool {
         self.main_detail
             .wanted
             .get(&tier.slot)
@@ -384,22 +384,13 @@ impl MeshStream {
                 .active(tier.slot)
                 .is_some_and(|active| active.allocation.tier.level < tier.level)
             && !self.retained.contains_key(&tier.slot)
-            && bytes <= self.retained_budget.saturating_sub(self.retained_bytes)
     }
 
     pub(super) fn publish_main_detail(&mut self, mut loaded: Loaded, event: &str) {
         loaded.allocation.owner = Owner::MainDetail;
         let r = loaded.allocation;
         let id = loaded.mesh.id();
-        self.retained_bytes += r.bytes;
-        let previous = self.retained.insert(
-            r.tier.slot,
-            RetainedDetail {
-                loaded,
-                since: self.frame,
-            },
-        );
-        debug_assert!(previous.is_none());
+        self.insert_retained(loaded);
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
 
@@ -423,7 +414,7 @@ impl MeshStream {
             return;
         }
         let shadow_wants = self.shadow.wanted.get(&tier.slot) == Some(&tier.level);
-        let main_wants = r.authored_bytes_current && self.wants_main_detail(tier, r.bytes);
+        let main_wants = self.wants_main_detail(tier);
         let (owner, event) = if self
             .demand
             .get(&tier.slot)
@@ -449,7 +440,6 @@ impl MeshStream {
             && !self.jobs.values().any(|other| {
                 other.allocation.tier.slot == tier.slot && other.allocation.owner == Owner::Shadow
             })
-            && r.bytes <= self.shadow.budget.saturating_sub(self.shadow_reserved())
         {
             (Owner::Shadow, "main_detail_share_shadow")
         } else {
@@ -498,7 +488,7 @@ impl MeshStream {
                         && range.bytes <= free
                         && range.read_bound <= self.budgets.read_bytes
                         && self.device_fits(tier)))
-                    && self.wants_main_detail(tier, range.bytes))
+                    && self.wants_main_detail(tier))
                 .then_some((tier, savings, range))
             })
             .max_by_key(|&(tier, savings, _)| (savings, std::cmp::Reverse(tier.slot)));
@@ -554,7 +544,6 @@ mod tests {
         let mut meshes = Assets::default();
         let tier = Tier { slot: 0, level: 1 };
         let bytes = stream.mesh_range(tier).bytes;
-        stream.retained_budget = bytes;
         stream.demand.get_mut(&0).unwrap().spatial = true;
         let coarse = stream.confirm_test_lod(&mut meshes, 0, 2);
         let fine = stream.confirm_test_lod(&mut meshes, 0, 0);
@@ -602,9 +591,8 @@ mod tests {
         let middle = stream.main_detail_lod(0).unwrap();
         assert_eq!(middle.tier.level, 1);
         assert!(middle.ready.is_none());
-        let bytes = stream.mesh_range(middle.tier).bytes;
         stream.request_main_detail(middle.tier, 1);
-        assert!(stream.wants_main_detail(middle.tier, bytes));
+        assert!(stream.wants_main_detail(middle.tier));
         assert!(!stream.demand[&0].spatial);
     }
 
@@ -693,13 +681,7 @@ mod tests {
         let mut stream = stream.with_main_spatial_visual_projection(true);
         let tier = Tier { slot: 0, level: 0 };
         let loaded = stream.live.remove(&tier).unwrap();
-        stream.retained.insert(
-            0,
-            RetainedDetail {
-                loaded,
-                since: stream.frame(),
-            },
-        );
+        stream.insert_retained(loaded);
         let spatial = stream.spatial_lods(0);
         let (source, id) = spatial.choose(u32::MAX).unwrap();
         assert_eq!(id, coarse);
@@ -815,7 +797,7 @@ mod tests {
     fn shadow_upload_and_main_middle_use_one_allocation() {
         let (mut stream, mut meshes, tier, coarse, fine) = visible();
         stream.shadow.wanted.insert(0, 1);
-        stream.shadow.budget = stream.mesh_range(tier).bytes;
+        let bytes = stream.mesh_range(tier).bytes;
         stream.request_main_detail(tier, 102);
         let mesh = meshes.add(Mesh::from(Cuboid::default()));
         let id = mesh.id();
@@ -828,7 +810,7 @@ mod tests {
                 allocation: Reservation {
                     tier,
                     generation,
-                    bytes: stream.shadow.budget,
+                    bytes,
                     origin: Owner::Shadow,
                     owner: Owner::Shadow,
                     authored_bytes_current: true,

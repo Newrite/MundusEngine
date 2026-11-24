@@ -154,7 +154,7 @@ impl MeshStream {
                     !r.authored_bytes_current || !self.wants_forest_geometry(tier)
                 }
                 shadow::Owner::MainDetail => {
-                    !r.authored_bytes_current || !self.wants_main_detail(tier, r.bytes)
+                    !r.authored_bytes_current || !self.wants_main_detail(tier)
                 }
                 shadow::Owner::Visible => self.demand.get(&tier.slot).is_none_or(|d| {
                     tier.level != self.coarse(tier.slot) && d.level() != job.wanted

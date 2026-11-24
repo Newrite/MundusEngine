@@ -821,7 +821,6 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
 
     // Warm the middle LOD from a real view, then move so the two nearby
     // batches straddle its one-pixel threshold. The third batch stays coarse.
-    let mut geometry = geometry.with_retained_detail_budget(2 << 20);
     let update = |app: &App, geometry: &mut MeshStream, demand: &mut PlacementDemand, z| {
         let view = TextureView::main(Transform::from_xyz(0., 0., z), size);
         assert!(demand.collect(

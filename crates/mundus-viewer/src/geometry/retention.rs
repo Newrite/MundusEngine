@@ -25,6 +25,7 @@ use super::{FrameBudget, Instant, Loaded, MeshStream, RetainedDetail, Tier, shad
 
 const NATIVE_RECLAIM_PROBES_PER_EXTRACT: usize = 8;
 const STANDBY_RECLAIM_PROBES_PER_UPDATE: usize = 16;
+const RETAINED_RECLAIM_PROBES_PER_UPDATE: usize = 16;
 const STANDBY_RESTORES_PER_UPDATE: usize = 32;
 
 type Backing = [Option<MeshBacking>; 4];
@@ -189,9 +190,17 @@ struct ReclaimRetirement {
     finished: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
+pub(super) struct RetainedReclaim {
+    oldest: BTreeSet<(u64, usize)>,
+    cursor: Option<(u64, usize)>,
+    frame: Option<u64>,
+    probes: usize,
+}
+
 impl MeshStream {
     /// Keep valid ordinary allocations reusable after a draw loses demand.
-    /// The spatial/view candidate quota is independent of this parked state.
+    /// A parked tier has no published view role.
     pub(super) fn preserve_standby(&mut self, mut loaded: Loaded, discard: &str) {
         let r = loaded.allocation;
         if self.memory.is_none() || !r.authored_bytes_current {
@@ -287,7 +296,7 @@ impl MeshStream {
                 || d.main == Some(tier.level)
                 || d.portal == Some(tier.level)
         }) || self.shadow.wanted.get(&tier.slot) == Some(&tier.level)
-            || self.wants_main_detail(tier, r.bytes)
+            || self.wants_main_detail(tier)
             || match &loaded.mesh {
                 Handle::Strong(handle) => Arc::strong_count(handle) != 1,
                 _ => true,
@@ -568,47 +577,75 @@ impl MeshStream {
         (coarse.allocation.authored_bytes_current && ready(coarse.mesh.id())).then_some(entry)
     }
 
+    pub(super) fn insert_retained(&mut self, loaded: Loaded) {
+        let r = loaded.allocation;
+        let slot = r.tier.slot;
+        self.retained_bytes += r.bytes;
+        let previous = self.retained.insert(
+            slot,
+            RetainedDetail {
+                loaded,
+                since: self.frame,
+            },
+        );
+        debug_assert!(previous.is_none());
+        self.retained_reclaim.oldest.insert((self.frame, slot));
+        self.retained_dirty.insert(slot);
+    }
+
     fn take_retained(&mut self, slot: usize) -> Loaded {
-        let loaded = self.retained.remove(&slot).expect("retained detail").loaded;
+        let RetainedDetail { loaded, since } =
+            self.retained.remove(&slot).expect("retained detail");
         self.retained_bytes -= loaded.allocation.bytes;
+        self.retained_reclaim.oldest.remove(&(since, slot));
+        self.retained_dirty.remove(&slot);
         loaded
     }
 
-    /// Drop the oldest standby handles first. Their bytes remain charged to
-    /// the GPU budget until the render mesh and both allocator slices vanish.
-    pub(super) fn release_retained_bytes(&mut self, bytes: u64) {
-        self.trim_retained(bytes, false);
-    }
-
-    fn trim_retained(&mut self, bytes: u64, preserve_shadow: bool) {
-        if bytes == 0 {
-            return;
+    /// True if we retired a published optional tier or have more to inspect.
+    /// Exact visible swaps stay eligible while their transfer budget drains.
+    pub(super) fn release_retained_bytes(&mut self, mut bytes: u64) -> bool {
+        if bytes == 0 || self.retained.is_empty() {
+            return false;
         }
-        let target = self.retained_bytes.saturating_sub(bytes);
-        // Demand may reverse for several slots in the same frame. Their exact
-        // warm targets are active work even before reconcile promotes them.
-        let mut victims: Vec<_> =
-            self.retained
-                .iter()
-                .filter(|(slot, entry)| {
-                    !self.demand.get(slot).is_some_and(|d| {
-                        d.spatial && d.level() == entry.loaded.allocation.tier.level
-                    })
-                })
-                .map(|(&slot, entry)| (entry.since, slot))
-                .collect();
-        victims.sort_unstable();
-        for (_, slot) in victims {
-            if self.retained_bytes <= target {
-                break;
+        if self.retained_reclaim.frame != Some(self.frame) {
+            self.retained_reclaim.frame = Some(self.frame);
+            self.retained_reclaim.probes = 0;
+        }
+        let mut retired = false;
+        while self.retained_reclaim.probes < RETAINED_RECLAIM_PROBES_PER_UPDATE {
+            let next = match self.retained_reclaim.cursor {
+                Some(cursor) => self
+                    .retained_reclaim
+                    .oldest
+                    .range((Excluded(cursor), Unbounded))
+                    .next(),
+                None => self.retained_reclaim.oldest.first(),
+            };
+            let Some(&order @ (_, slot)) = next else {
+                self.retained_reclaim.cursor = None;
+                return retired;
+            };
+            self.retained_reclaim.cursor = Some(order);
+            self.retained_reclaim.probes += 1;
+            let r = self.retained[&slot].loaded.allocation;
+            if self
+                .demand
+                .get(&slot)
+                .is_some_and(|d| d.level() == r.tier.level)
+            {
+                continue;
             }
-            let old = self.take_retained(slot);
-            if preserve_shadow {
-                self.demote_or_preserve(old, "retire_retained");
-            } else {
-                self.retire(old, "retire_retained");
+            let loaded = self.take_retained(slot);
+            self.retire(loaded, "retire_retained");
+            retired = true;
+            bytes = bytes.saturating_sub(r.bytes);
+            if bytes == 0 {
+                self.retained_reclaim.cursor = None;
+                return true;
             }
         }
+        true
     }
 
     /// Displace the previous *active* detail only after its replacement (or
@@ -616,31 +653,17 @@ impl MeshStream {
     pub(super) fn displace_detail(&mut self, previous: Tier) {
         let r = self.live[&previous].allocation;
         let slot = previous.slot;
-        if r.bytes > self.retained_budget || !self.demand.get(&slot).is_some_and(|d| d.spatial) {
-            let old = self.live.remove(&previous).expect("previous detail");
+        let old = self.live.remove(&previous).expect("previous detail");
+        if !self.demand.get(&slot).is_some_and(|d| d.spatial) {
             self.demote_or_preserve(old, "retire");
             return;
         }
         if self.retained.contains_key(&slot) {
-            let old = self.take_retained(slot);
-            self.demote_or_preserve(old, "retire_retained");
-        }
-        let room = self.retained_budget - r.bytes;
-        self.trim_retained(self.retained_bytes.saturating_sub(room), true);
-        let old = self.live.remove(&previous).expect("previous detail");
-        if self.retained_bytes > room {
-            self.demote_or_preserve(old, "retire");
-            return;
+            let displaced = self.take_retained(slot);
+            self.demote_or_preserve(displaced, "retire_retained");
         }
         let id = old.mesh.id();
-        self.retained_bytes += r.bytes;
-        self.retained.insert(
-            slot,
-            RetainedDetail {
-                loaded: old,
-                since: self.frame,
-            },
-        );
+        self.insert_retained(old);
         self.note("retain", previous, Some(r), Some(id), 0, None);
     }
 
@@ -674,41 +697,30 @@ impl MeshStream {
     }
 
     pub(super) fn reconcile_retained(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
-        // A room or batch admission change can remove the last spatial draw
-        // independently of the slot's requested level.
-        let changes: Vec<_> = self
-            .retained
-            .iter()
-            .filter_map(|(&slot, entry)| {
-                let allocation = entry.loaded.allocation;
-                if allocation.owner == super::shadow::Owner::MainDetail
-                    && !allocation.authored_bytes_current
-                {
-                    return Some((slot, false));
-                }
-                match self.demand.get(&slot) {
-                    Some(d) if d.spatial && d.level() == allocation.tier.level => {
-                        Some((slot, true))
-                    }
-                    Some(d) if d.spatial => None,
-                    _ => Some((slot, false)),
-                }
-            })
-            .collect();
-        for (slot, reuse) in changes {
-            // A prior promotion may displace an older standby to stay under cap.
-            if self.retained.contains_key(&slot) {
-                if reuse {
-                    self.transfer_ready(slot, Self::reuse_detail, budget);
-                } else {
-                    let old = self.take_retained(slot);
-                    if old.allocation.owner != super::shadow::Owner::MainDetail
-                        || old.allocation.authored_bytes_current
-                    {
-                        self.demote_or_preserve(old, "retire_retained");
-                    } else {
-                        self.retire(old, "retire_retained");
-                    }
+        let changes = std::mem::take(&mut self.retained_dirty);
+        let mut transfers_available = true;
+        for slot in changes {
+            let r = self.retained[&slot].loaded.allocation;
+            if r.owner == Owner::MainDetail && !r.authored_bytes_current {
+                let old = self.take_retained(slot);
+                self.retire(old, "retire_retained");
+                continue;
+            }
+            let demand = self.demand.get(&slot);
+            let has_view_role = demand.is_some_and(|d| {
+                d.spatial
+                    || (r.owner == Owner::MainDetail
+                        && d.main.is_some()
+                        && self.forest_distance_bands(slot).is_some())
+            });
+            if !has_view_role {
+                let old = self.take_retained(slot);
+                self.demote_or_preserve(old, "retire_retained");
+            } else if demand.is_some_and(|d| d.level() == r.tier.level) {
+                transfers_available =
+                    transfers_available && self.transfer_ready(slot, Self::reuse_detail, budget);
+                if !transfers_available {
+                    self.retained_dirty.insert(slot);
                 }
             }
         }
@@ -722,7 +734,7 @@ mod tests {
     use std::cell::Cell;
 
     fn retained() -> (MeshStream, Assets<Mesh>, [AssetId<Mesh>; 3]) {
-        let mut stream = super::super::tests::stream().with_retained_detail_budget(1 << 20);
+        let mut stream = super::super::tests::stream();
         let mut assets = Assets::default();
         stream.demand.get_mut(&0).unwrap().spatial = true;
         let coarse = stream.confirm_test_lod(&mut assets, 0, 2);
@@ -949,5 +961,41 @@ mod tests {
         assert!(stream.native_mesh_reclaim.candidate.is_none());
         assert!(stream.retired.is_empty());
         assert!(stream.retained.contains_key(&0));
+    }
+
+    #[test]
+    fn retained_pressure_resumes_past_a_frame_of_exact_visible_targets() {
+        let (mut stream, mut assets, _) = retained();
+        let end = RETAINED_RECLAIM_PROBES_PER_UPDATE;
+        let asset = stream.index.meshes[0].clone();
+        Arc::make_mut(&mut stream.index).meshes = vec![asset; end + 1];
+        for slot in 1..=end {
+            stream.demand.insert(
+                slot,
+                super::super::Demand {
+                    main: Some(0),
+                    spatial: true,
+                    ..Default::default()
+                },
+            );
+            stream.confirm_test_lod(&mut assets, slot, 2);
+            stream.confirm_test_lod(&mut assets, slot, 0);
+            stream.demand.get_mut(&slot).unwrap().main = Some(1);
+            stream.confirm_test_lod(&mut assets, slot, 1);
+        }
+        for slot in 0..end {
+            stream.demand.get_mut(&slot).unwrap().main = Some(0);
+        }
+        let id = stream.retained[&end].loaded.mesh.id();
+        let charge = stream.reserved();
+        assert!(stream.release_retained_bytes(1));
+        assert!(stream.retired.is_empty());
+        assert!(stream.release_retained_bytes(1));
+        assert!(stream.retired.is_empty());
+        stream.frame += 1;
+        assert!(stream.release_retained_bytes(1));
+        assert_eq!(stream.retired[0].1, id);
+        assert_eq!(stream.retained.len(), end);
+        assert_eq!(stream.reserved(), charge);
     }
 }
