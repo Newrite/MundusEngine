@@ -162,8 +162,8 @@ impl PlanarChoice {
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
     ) -> Option<u32> {
-        self.compatible_target(meshes, allocator)
-            .map(|(_, count)| count)
+        self.checked_target(meshes, allocator, |source, target| target < source)
+            .map(|(_, source)| source)
     }
 
     pub(super) fn compatible_target<'a>(
@@ -171,12 +171,22 @@ impl PlanarChoice {
         meshes: &'a RenderAssets<RenderMesh>,
         allocator: &'a MeshAllocator,
     ) -> Option<(ShadowDrawGeometry<'a>, u32)> {
+        self.checked_target(meshes, allocator, |_, _| true)
+    }
+
+    fn checked_target<'a>(
+        &self,
+        meshes: &'a RenderAssets<RenderMesh>,
+        allocator: &'a MeshAllocator,
+        allow_counts: impl FnOnce(u32, u32) -> bool,
+    ) -> Option<(ShadowDrawGeometry<'a>, u32)> {
         let source = ShadowDrawGeometry::get(self.source, meshes, allocator)?;
         let target = ShadowDrawGeometry::get(self.target, meshes, allocator)?;
         let source_count = indexed_count(&source)?;
         let target_count = indexed_count(&target)?;
-        shadow_lods::compatible_static_mesh(source.mesh, target.mesh, source_count, target_count)
-            .then_some((target, source_count))
+        (allow_counts(source_count, target_count)
+            && shadow_lods::compatible_static_layout(source.mesh, target.mesh))
+        .then_some((target, source_count))
     }
 }
 

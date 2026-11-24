@@ -161,9 +161,11 @@ pub(super) fn compatible_static_mesh(
     source_count: u32,
     count: u32,
 ) -> bool {
-    !(count == 0
-        || count >= source_count
-        || original.primitive_topology() != PrimitiveTopology::TriangleList
+    count > 0 && count < source_count && compatible_static_layout(original, alternate)
+}
+
+pub(super) fn compatible_static_layout(original: &RenderMesh, alternate: &RenderMesh) -> bool {
+    !(original.primitive_topology() != PrimitiveTopology::TriangleList
         || original.layout != alternate.layout
         || original.key_bits.bits() != alternate.key_bits.bits()
         || original.has_morph_targets()

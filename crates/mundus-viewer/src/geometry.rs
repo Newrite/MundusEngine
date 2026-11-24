@@ -1,6 +1,7 @@
 mod main_detail;
 pub(crate) mod paired_cards;
 mod retention;
+mod visual_tier;
 pub(crate) use main_detail::{MainDetailLod, MainVisualLods};
 pub(crate) mod shadow;
 #[cfg(test)]
