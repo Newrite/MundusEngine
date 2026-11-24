@@ -13,8 +13,9 @@ use bevy_ecs::{
     prelude::*,
     system::SystemParam,
 };
-use bevy_math::Affine3A;
+use bevy_math::{Affine3A, Vec3A};
 use bevy_mesh::Mesh3d;
+use bevy_shape::ViewFrustum;
 use bevy_transform::components::GlobalTransform;
 use bevy_utils::Parallel;
 use core::mem;
@@ -58,9 +59,50 @@ pub struct DirectionalShadowScope {
 // predicates (including layers, visibility range and parent visibility) stay live.
 struct VisibleBounds {
     view: DirectionalShadowView,
-    cascade: usize,
-    frustum: Frustum,
+    proof: BoundsProof,
     sources: EntityHashMap<(Aabb, Affine3A)>,
+}
+
+enum BoundsProof {
+    Exact {
+        cascade: usize,
+        frustum: Frustum,
+    },
+    Enclosed {
+        cascades: Box<[usize]>,
+        bounds: Aabb,
+    },
+}
+
+impl BoundsProof {
+    fn matches_view(&self, frusta: &[Frustum]) -> bool {
+        match self {
+            Self::Exact { cascade, frustum } => {
+                frusta.get(*cascade).is_some_and(|f| f.0 == frustum.0)
+            }
+            Self::Enclosed { .. } => true,
+        }
+    }
+
+    fn accepts(
+        &self,
+        cascade: usize,
+        frustum: &Frustum,
+        stats: &mut DirectionalShadowScopeStats,
+    ) -> bool {
+        match self {
+            Self::Exact { cascade: held, .. } => *held == cascade,
+            Self::Enclosed { cascades, bounds } => {
+                if cascades.binary_search(&cascade).is_err() {
+                    return false;
+                }
+                stats.aggregate_tests += 1;
+                frustum.half_spaces.iter().enumerate().all(|(i, plane)| {
+                    i == ViewFrustum::NEAR_PLANE_IDX || bounds.is_in_half_space_identity(plane)
+                })
+            }
+        }
+    }
 }
 
 /// Authenticates residuals against the current ECS scope membership.
@@ -147,8 +189,64 @@ impl DirectionalShadowScopeReader<'_, '_> {
         let mut scope = self.prepare(root, frusta.len(), 0, [])?;
         scope.replay = Some(Arc::new(VisibleBounds {
             view,
-            cascade,
-            frustum,
+            proof: BoundsProof::Exact { cascade, frustum },
+            sources,
+        }));
+        Some(scope)
+    }
+
+    /// Build an aggregate positive visibility proof for immutable world-space
+    /// stock casters. Each frame performs one aggregate test per chosen cascade.
+    /// A changed source falls back to its exact ordinary test in that frame.
+    pub fn prepare_enclosed_replay(
+        &self,
+        root: Entity,
+        view: DirectionalShadowView,
+        cascades: Box<[usize]>,
+        ids: &[Entity],
+        limit: usize,
+    ) -> Option<DirectionalShadowScope> {
+        let members = self.scopes.get(root).ok()?;
+        let frusta = self.lights.get(view.light).ok()?.frusta.get(&view.camera)?;
+        if ids.is_empty()
+            || ids.len() > limit
+            || ids.len() != members.0.len()
+            || !ids.windows(2).all(|w| w[0] < w[1])
+            || cascades.is_empty()
+            || !cascades.windows(2).all(|w| w[0] < w[1])
+            || cascades[cascades.len() - 1] >= frusta.len()
+        {
+            return None;
+        }
+        let mut sources = EntityHashMap::with_capacity(ids.len());
+        let mut lo = Vec3A::splat(f32::INFINITY);
+        let mut hi = Vec3A::splat(f32::NEG_INFINITY);
+        for &id in ids {
+            let (aabb, transform) = self.geometry.get(id).ok()?;
+            let affine = transform.affine();
+            if !members.0.contains(&id)
+                || affine != Affine3A::IDENTITY
+                || !aabb.center.is_finite()
+                || !aabb.half_extents.is_finite()
+                || aabb.half_extents.min_element() < 0.0
+            {
+                return None;
+            }
+            lo = lo.min(aabb.min());
+            hi = hi.max(aabb.max());
+            sources.insert(id, (*aabb, affine));
+        }
+        // Keep the enclosing box conservative through f32 center, extent and
+        // half-space rounding, including relatively large world coordinates.
+        let padding = lo.abs().max(hi.abs()).max(Vec3A::ONE) * (8.0 * f32::EPSILON);
+        let bounds = Aabb::from_min_max((lo - padding).into(), (hi + padding).into());
+        if !bounds.center.is_finite() || !bounds.half_extents.is_finite() {
+            return None;
+        }
+        let mut scope = self.prepare(root, frusta.len(), 0, [])?;
+        scope.replay = Some(Arc::new(VisibleBounds {
+            view,
+            proof: BoundsProof::Enclosed { cascades, bounds },
             sources,
         }));
         Some(scope)
@@ -179,9 +277,7 @@ impl DirectionalShadowScopeReader<'_, '_> {
         if frusta.len() != scope.cascade_count
             || !scope.matches(&members)
             || scope.replay.as_ref().is_some_and(|r| {
-                r.view != view
-                    || frusta.get(r.cascade).is_none_or(|f| f.0 != r.frustum.0)
-                    || bounds.is_some()
+                r.view != view || !r.proof.matches_view(frusta) || bounds.is_some()
             })
         {
             return false;
@@ -404,10 +500,13 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
             queue.lists.resize(frusta.len(), Vec::new());
             let mut ordinary = Vec::new();
             let mut residuals = Vec::new();
+            let mut replayed = Vec::new();
             for (root, members) in &self.scopes {
                 ordinary.clear();
                 residuals.clear();
+                replayed.clear();
                 let policy = current.get(&root);
+                let replay = policy.and_then(|p| p.scope.replay.as_deref());
                 for (cascade, frustum) in frusta.iter().enumerate() {
                     if let Some(bounds) = policy.and_then(|p| p.bounds.as_ref()) {
                         queue.stats.aggregate_tests += 1;
@@ -419,6 +518,11 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
                         residuals.push((cascade, ids));
                     } else {
                         ordinary.push(cascade);
+                        if replay
+                            .is_some_and(|r| r.proof.accepts(cascade, frustum, &mut queue.stats))
+                        {
+                            replayed.push(cascade);
+                        }
                     }
                 }
                 if !ordinary.is_empty() {
@@ -429,7 +533,7 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
                                 item,
                                 ordinary.iter().copied(),
                                 &mut queue,
-                                policy.and_then(|p| p.scope.replay.as_deref()),
+                                replay.map(|proof| (proof, &replayed[..])),
                             );
                         }
                     }
@@ -488,7 +592,7 @@ impl View<'_> {
         (entity, inherited, layers, aabb, transform, has_range, no_culling, _): Caster<'_>,
         cascades: impl IntoIterator<Item = usize>,
         output: &mut Visible,
-        replay: Option<&VisibleBounds>,
+        replay: Option<(&VisibleBounds, &[usize])>,
     ) {
         if !inherited.get()
             || !self.mask.intersects(layers.unwrap_or_default())
@@ -506,16 +610,18 @@ impl View<'_> {
         let mut any = false;
         for cascade in cascades {
             if let Some((aabb, transform)) = &bounds {
-                let hit = replay.filter(|r| r.cascade == cascade).is_some_and(|r| {
-                    output.stats.replay_bounds_checks += 1;
-                    let hit = r
-                        .sources
-                        .get(&entity)
-                        .is_some_and(|(bound, affine)| bound == *aabb && affine == transform);
-                    output.stats.replay_frustum_hits += usize::from(hit);
-                    output.stats.replay_frustum_misses += usize::from(!hit);
-                    hit
-                });
+                let hit = replay
+                    .filter(|(_, eligible)| eligible.contains(&cascade))
+                    .is_some_and(|(r, _)| {
+                        output.stats.replay_bounds_checks += 1;
+                        let hit = r
+                            .sources
+                            .get(&entity)
+                            .is_some_and(|(bound, affine)| bound == *aabb && affine == transform);
+                        output.stats.replay_frustum_hits += usize::from(hit);
+                        output.stats.replay_frustum_misses += usize::from(!hit);
+                        hit
+                    });
                 if !hit {
                     output.stats.frustum_tests += 1;
                 }
@@ -701,6 +807,64 @@ mod tests {
         app.update();
         assert!(visible(&app, view, 1, b));
         assert!(!visible(&app, view, 1, a));
+    }
+
+    #[test]
+    fn enclosing_bounds_replay_rechecks_each_changed_cascade_and_caster() {
+        let mut app = app();
+        let camera = app.world_mut().spawn_empty().id();
+        let root = app.world_mut().spawn_empty().id();
+        let sun = light(&mut app, [(camera, vec![frustum(0.); 3])]);
+        let a = caster(&mut app, root, 0.);
+        let b = caster(&mut app, root, 0.);
+        app.world_mut().get_mut::<Aabb>(b).unwrap().center = Vec3A::X;
+        let view = DirectionalShadowView { camera, light: sun };
+        let mut ids = [a, b];
+        ids.sort_unstable();
+        let mut state = SystemState::<(
+            DirectionalShadowScopeReader,
+            ResMut<DirectionalShadowCandidateScopes>,
+        )>::new(app.world_mut());
+        let (reader, mut selections) = state.get_mut(app.world_mut()).unwrap();
+        let proof = reader
+            .prepare_enclosed_replay(root, view, Box::new([1, 2]), &ids, 2)
+            .unwrap();
+        assert!(reader.publish(&mut selections, view, &proof, None));
+        app.update();
+        let stats = app
+            .world()
+            .resource::<DirectionalShadowCandidateScopes>()
+            .stats(view)
+            .unwrap();
+        assert_eq!((stats.aggregate_tests, stats.replay_frustum_hits), (2, 4));
+
+        app.world_mut().get_mut::<Aabb>(b).unwrap().center = Vec3A::X * 40.;
+        app.world_mut()
+            .get_mut::<CascadesFrusta>(sun)
+            .unwrap()
+            .frusta
+            .get_mut(&camera)
+            .unwrap()[2] = frustum(40.);
+        let (reader, mut selections) = state.get_mut(app.world_mut()).unwrap();
+        assert!(reader.publish(&mut selections, view, &proof, None));
+        app.update();
+        assert!(visible(&app, view, 1, a));
+        assert!(!visible(&app, view, 1, b));
+        assert!(!visible(&app, view, 2, a));
+        assert!(visible(&app, view, 2, b));
+        let stats = app
+            .world()
+            .resource::<DirectionalShadowCandidateScopes>()
+            .stats(view)
+            .unwrap();
+        assert_eq!(
+            (
+                stats.aggregate_tests,
+                stats.replay_frustum_hits,
+                stats.replay_frustum_misses
+            ),
+            (2, 1, 1)
+        );
     }
 
     #[test]

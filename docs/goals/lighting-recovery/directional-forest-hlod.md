@@ -33,8 +33,14 @@ Debug logs include discovery visits by eye, sun and cascade, selection and
 qualification time, source draws checked and omitted, and proxy commands
 and index references. The pass command census reports the issued total and
 the equivalent total with its covered stock items. These counters measure
-work reduction in encoding and rasterization. Visibility and shadow-phase
-preparation still process the ordinary source.
+work reduction in encoding and rasterization.
+
+`visibility_replay` optionally reuses positive stock visibility for physically
+drawn groups. It tests an enclosing world-space box once per chosen cascade.
+Unchanged member bounds in a fully enclosed group skip ordinary per-caster
+intersection tests. A changed caster or a grazing scope runs the current
+stock test. All original IDs remain available to extraction and the stock
+phase so a withdrawn geometry group can restore the same frame.
 
 Native qualification should compare the same pack and route with this field
 present and absent. Join each physical cascade to its held and moving depth

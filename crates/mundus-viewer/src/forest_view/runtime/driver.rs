@@ -269,6 +269,9 @@ pub(super) fn install(app: &mut App, trace: bool) {
             .init_resource::<ForestDirectionalCuts>()
             .add_systems(ExtractSchedule, directional::extract);
     }
+    if directional_policy.is_some_and(|policy| policy.visibility_replay) {
+        directional::visibility::install(app);
+    }
 }
 
 fn update(

@@ -45,13 +45,17 @@ const FAR_CASCADES: [usize; 2] = [2, 3];
 const COLOR_VIEWS: usize = 2;
 const VIEW_COUNT: usize = COLOR_VIEWS + COLOR_VIEWS * FAR_CASCADES.len();
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq, SystemSet)]
+pub(crate) struct DispatchForestDiscovery;
+
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<DirectionalForestViews>().add_systems(
         PostUpdate,
         dispatch
             .after(CameraUpdateSystems)
             .after(VisibilitySystems::UpdateFrusta)
-            .after(update_directional_light_frusta),
+            .after(update_directional_light_frusta)
+            .in_set(DispatchForestDiscovery),
     );
 }
 

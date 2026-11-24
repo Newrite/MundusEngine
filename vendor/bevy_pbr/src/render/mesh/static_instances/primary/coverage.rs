@@ -195,6 +195,9 @@ impl StaticMeshStockRoster {
     pub fn draw_count(&self) -> usize {
         self.0.draws.len()
     }
+    pub fn draws(&self) -> impl ExactSizeIterator<Item = MainEntity> + '_ {
+        self.0.draws.iter().map(|draw| draw.draw)
+    }
     pub(super) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
