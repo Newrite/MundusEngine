@@ -1460,6 +1460,16 @@ pub fn queue_prepass_material_meshes(
                 OpaqueRendererMethod::Auto => unreachable!(),
             };
 
+            let view = extracted_view.retained_view_entity;
+            let phase_type = if deferred && packet_buffers.primary_alias(view, *visible_entity) {
+                BinnedRenderPhaseType::NonMesh
+            } else {
+                BinnedRenderPhaseType::mesh(
+                    mesh_instance.should_batch() && !packet_buffers.primary_source(view, *visible_entity),
+                    &gpu_preprocessing_support,
+                )
+            };
+
             match material.properties.render_phase_type {
                 RenderPhaseType::Opaque => {
                     if deferred {
@@ -1475,10 +1485,7 @@ pub fn queue_prepass_material_meshes(
                             },
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
-                            BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch() && !packet_buffers.primary_source(extracted_view.retained_view_entity, *visible_entity),
-                                &gpu_preprocessing_support,
-                            ),
+                            phase_type,
                         );
                     } else if let Some(opaque_phase) = opaque_phase.as_mut() {
                         let depth_only_draw_function = material
@@ -1502,10 +1509,7 @@ pub fn queue_prepass_material_meshes(
                             },
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
-                            BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch() && !packet_buffers.primary_source(extracted_view.retained_view_entity, *visible_entity),
-                                &gpu_preprocessing_support,
-                            ),
+                            phase_type,
                         );
                     }
                 }
@@ -1523,10 +1527,7 @@ pub fn queue_prepass_material_meshes(
                             },
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
-                            BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch() && !packet_buffers.primary_source(extracted_view.retained_view_entity, *visible_entity),
-                                &gpu_preprocessing_support,
-                            ),
+                            phase_type,
                         );
                     } else if let Some(alpha_mask_phase) = alpha_mask_phase.as_mut() {
                         alpha_mask_phase.add(
@@ -1541,10 +1542,7 @@ pub fn queue_prepass_material_meshes(
                             },
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
-                            BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch() && !packet_buffers.primary_source(extracted_view.retained_view_entity, *visible_entity),
-                                &gpu_preprocessing_support,
-                            ),
+                            phase_type,
                         );
                     }
                 }

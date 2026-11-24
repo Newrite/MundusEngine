@@ -5022,6 +5022,7 @@ impl DrawMesh {
             && (!has_preprocess_bind_group
                 || !preprocess_pipelines
                     .pipelines_are_loaded(&pipeline_cache, &preprocessing_support))
+            && !static_instances.admitted_deferred_alias::<P>(range_eye, item.main_entity())
         {
             return RenderCommandResult::Skip;
         }

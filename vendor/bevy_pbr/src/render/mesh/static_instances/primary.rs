@@ -177,6 +177,16 @@ pub(in crate::render::mesh) fn extract_primary(
                     .filter(|id| next.is_none_or(|next| !next.packet.0.sources.contains(*id)))
                     .copied(),
             );
+            ids.extend(
+                old.packet
+                    .0
+                    .aliases
+                    .iter()
+                    .filter(|id| {
+                        next.is_none_or(|next| next.packet.0.aliases.binary_search(id).is_err())
+                    })
+                    .copied(),
+            );
         }
         if let Some(new) = &current {
             let previous = frame.current.as_ref().filter(|old| old.view == new.view);
@@ -187,6 +197,16 @@ pub(in crate::render::mesh) fn extract_primary(
                     .sources
                     .iter()
                     .filter(|id| previous.is_none_or(|prev| !prev.packet.0.sources.contains(*id)))
+                    .copied(),
+            );
+            ids.extend(
+                new.packet
+                    .0
+                    .aliases
+                    .iter()
+                    .filter(|id| {
+                        previous.is_none_or(|prev| prev.packet.0.aliases.binary_search(id).is_err())
+                    })
                     .copied(),
             );
         }
@@ -499,10 +519,20 @@ impl StaticMeshPacketPhases<'_, '_> {
             };
             match mat.properties.render_phase_type {
                 RenderPhaseType::Opaque => {
-                    prepared_direct(self.opaque.get(&current.view)?, batch, bin, id)?
+                    self.opaque
+                        .get(&current.view)?
+                        .non_mesh_items
+                        .get(&(batch, bin))?
+                        .entities
+                        .get(&id)?;
                 }
                 RenderPhaseType::AlphaMask => {
-                    prepared_direct(self.masked.get(&current.view)?, batch, bin, id)?
+                    self.masked
+                        .get(&current.view)?
+                        .non_mesh_items
+                        .get(&(batch, bin))?
+                        .entities
+                        .get(&id)?;
                 }
                 _ => return None,
             }
@@ -527,6 +557,40 @@ impl StaticMeshInstanceBuffers {
             .current
             .as_ref()
             .is_some_and(|s| s.view == view && s.packet.0.sources.contains(&id))
+    }
+
+    /// A named deferred alias supplies all model rows itself. Its phase item
+    /// still uses the stock pipeline and material but needs no automatic GPU
+    /// preprocessing output, including for other entities sharing its bin.
+    pub(crate) fn primary_alias(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
+        self.primary
+            .current
+            .as_ref()
+            .is_some_and(|s| s.view == view && s.packet.0.aliases.binary_search(&id).is_ok())
+    }
+
+    pub(in crate::render::mesh) fn admitted_deferred_alias<P: PhaseItem>(
+        &self,
+        eye: Option<Entity>,
+        id: MainEntity,
+    ) -> bool {
+        let Some(eye) = eye else {
+            return false;
+        };
+        self.primary.selected.is_some()
+            && self
+                .primary
+                .current
+                .as_ref()
+                .is_some_and(|s| s.eye == eye && s.packet.0.aliases.binary_search(&id).is_ok())
+            && matches!(stock_planar_lods::static_color_phase::<P>(), Some(2 | 3))
+            && self
+                .ranges
+                .get(&id)
+                .and_then(Option::as_ref)
+                .is_some_and(|candidate| {
+                    candidate.eye == eye && candidate.ready.is_some() && candidate.admitted()
+                })
     }
 
     pub(crate) fn primary_rebin(
