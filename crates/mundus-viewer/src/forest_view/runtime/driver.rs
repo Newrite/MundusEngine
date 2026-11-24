@@ -248,6 +248,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
             .after(CameraUpdateSystems)
             .after(VisibilitySystems::UpdateFrusta)
             .after(crate::geometry::track_authored_mesh_changes)
+            .after(crate::texture::track_authored_image_changes)
             .before(VisibilitySystems::VisibilityPropagate)
             .in_set(RequestStaticMeshPrimary),
     );
