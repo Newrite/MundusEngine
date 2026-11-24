@@ -109,12 +109,7 @@ pub(crate) enum ForestSpatialPrefetch {
 }
 
 impl ForestSpatialIndex {
-    pub(crate) fn read(
-        vfs: &Vfs,
-        request: HlodRequest,
-        plans: &BTreeMap<HlodNode, NodeTierPlan>,
-        slabs: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
-    ) -> Result<Option<Self>, WorldError> {
+    pub(crate) fn read_bands(vfs: &Vfs) -> Result<Option<HlodDistanceBands>, WorldError> {
         let len = match vfs.resource_len(BANDS_KEY) {
             Ok(len) => len,
             Err(source) if source.kind() == ErrorKind::NotFound => return Ok(None),
@@ -130,7 +125,15 @@ impl ForestSpatialIndex {
         let read = vfs
             .read_range_exact_measured(BANDS_KEY, 0..len, len)
             .map_err(band_io)?;
-        let bands = HlodDistanceBands::from_bytes(&read.bytes)?;
+        HlodDistanceBands::from_bytes(&read.bytes).map(Some)
+    }
+
+    pub(crate) fn new(
+        bands: HlodDistanceBands,
+        request: HlodRequest,
+        plans: &BTreeMap<HlodNode, NodeTierPlan>,
+        slabs: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+    ) -> Result<Self, WorldError> {
         let mut footprints = BTreeMap::new();
         for (&node, plan) in plans {
             if plan.node() != node || plan.request() != request {
@@ -181,11 +184,7 @@ impl ForestSpatialIndex {
             let footprint = TierFootprint::build(plan, canonical)?;
             footprints.insert(node, footprint);
         }
-        Ok(Some(Self { bands, footprints }))
-    }
-
-    pub(crate) fn distance_bands(&self) -> HlodDistanceBands {
-        self.bands
+        Ok(Self { bands, footprints })
     }
 
     pub(crate) fn current<'a>(

@@ -15,12 +15,14 @@ use mundus_world::hlod::donors::DonorResolver;
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
+use mundus_world::hlod::selection::HlodDistanceBands;
 use mundus_world::hlod::service::HlodProductService;
 use mundus_world::hlod::{HlodNode, HlodRequest};
 use mundus_world::{PlacementPages, WorldError, WorldIndex};
 
 use crate::forest_spatial::{ForestSpatialIndex, ForestSpatialTiers, ForestTierScope};
 use crate::forest_startup::ForestStartup;
+use crate::geometry::MeshStream;
 use crate::stream::{self, Stream};
 
 mod requests;
@@ -48,9 +50,11 @@ struct TierJob {
     policy: ForestTierPolicy,
     lower: Arc<ForestPacketPolicy>,
     output: PathBuf,
+    bands: Option<HlodDistanceBands>,
 }
 
 enum TierState {
+    AwaitingRequests,
     Pending,
     Working(Task<Result<Option<ReadyTiers>, String>>),
     Ready(ReadyTiers),
@@ -169,6 +173,38 @@ pub(crate) fn install(
         .selected_placement_source(&space)
         .ok_or("missing sealed placement source for forest tiers")?;
     let pages = pages.clone();
+    let bands = match ForestSpatialIndex::read_bands(pages.source().0) {
+        Ok(bands) => bands,
+        Err(error) => {
+            warn!(%space, %error, "forest spatial bands unavailable");
+            None
+        }
+    };
+    if app
+        .world()
+        .resource::<MeshStream>()
+        .forest_geometry_manifest()
+        .is_none()
+    {
+        match policy.open_geometry(vfs.clone(), pages.source().1.clone()) {
+            Ok(Some(catalog)) => {
+                if let Err(error) = app
+                    .world_mut()
+                    .resource_mut::<MeshStream>()
+                    .install_forest_geometry(catalog)
+                {
+                    warn!(%space, %error, "forest tier geometry unavailable");
+                }
+            }
+            Ok(None) => warn!(%space, "forest tier geometry manifest unavailable"),
+            Err(error) => warn!(%space, %error, "forest tier geometry unavailable"),
+        }
+    }
+    let state = if policy.startup_nodes().is_empty() {
+        TierState::AwaitingRequests
+    } else {
+        TierState::Pending
+    };
     app.insert_resource(ForestTierStartup {
         space,
         vfs: vfs.clone(),
@@ -183,8 +219,9 @@ pub(crate) fn install(
             policy,
             lower,
             output,
+            bands,
         }),
-        state: TierState::Pending,
+        state,
         requests: Requests::default(),
         started: Instant::now(),
         announced: false,
@@ -356,7 +393,10 @@ fn prepare_tiers(
     }
     drop(store);
     let report = work.publish(open, &current, &current)?;
-    let spatial = ForestSpatialIndex::read(assets, report.request, &report.plans, &slabs.by_node)?;
+    let spatial = job
+        .bands
+        .map(|bands| ForestSpatialIndex::new(bands, report.request, &report.plans, &slabs.by_node))
+        .transpose()?;
     Ok(Some(ReadyTiers {
         request: report.request,
         lower: job.lower.clone(),

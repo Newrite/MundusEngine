@@ -170,6 +170,20 @@ impl ForestTierPolicy {
         &self.startup_nodes
     }
 
+    pub fn open_geometry(
+        &self,
+        vfs: Arc<Vfs>,
+        world: Arc<mundus_world::WorldIndex>,
+    ) -> Result<Option<ForestGeometry>, WorldError> {
+        ForestGeometry::open(
+            vfs,
+            world,
+            &self.geometry_profile,
+            &self.geometry_recipe,
+            self.limits.geometry_record_bytes.get(),
+        )
+    }
+
     pub fn max_nodes(&self) -> usize {
         self.limits.max_nodes.get()
     }
@@ -263,14 +277,7 @@ impl<'source> ForestTierWork<'source> {
                 "forest tier policy requires canonical LOD2 slabs for its exact category",
             ));
         }
-        let Some(geometry) = ForestGeometry::open(
-            Arc::new(vfs.clone()),
-            world.clone(),
-            &policy.geometry_profile,
-            &policy.geometry_recipe,
-            policy.limits.geometry_record_bytes.get(),
-        )?
-        else {
+        let Some(geometry) = policy.open_geometry(Arc::new(vfs.clone()), world.clone())? else {
             return Ok(None);
         };
         Ok(Some(Self {

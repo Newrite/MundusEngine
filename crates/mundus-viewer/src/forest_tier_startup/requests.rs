@@ -13,7 +13,6 @@ use super::{
     ForestTierPolicy, ForestTierStartup, HlodNode, HlodRequest, Instant, Ordering, PlacementPages,
     ReadyTiers, Stream, Task, TierState, Vfs, WorldError, block_on, poll_once, prepare_tiers,
 };
-use crate::forest_spatial::ForestSpatialIndex;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum ForestTierIntent {
@@ -161,19 +160,7 @@ impl ForestTierStartup {
 
     pub(crate) fn request_distance_bands(&self, stream: &Stream) -> Option<HlodDistanceBands> {
         self.request_scope(stream)?;
-        let published = self
-            .requests
-            .published
-            .as_ref()
-            .filter(|window| window.scope.is_current(stream))
-            .and_then(|window| window.ready.spatial.as_ref());
-        let bootstrap = match &self.state {
-            TierState::Ready(ready) => ready.spatial.as_ref(),
-            _ => None,
-        };
-        published
-            .or(bootstrap)
-            .map(ForestSpatialIndex::distance_bands)
+        self.job.bands
     }
 
     pub(crate) fn request_scope(&self, stream: &Stream) -> Option<ForestTierRequestScope> {

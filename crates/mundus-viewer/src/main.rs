@@ -693,8 +693,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .map(|_| render::water::cache::read_recipe(&vfs, hlod_recipe_root.as_deref()))
             .transpose()?;
         let target = recipe.as_ref().map(|recipe| recipe.target()).transpose()?;
-        let forest_tiers = mundus_cook::hlod::forest_tiers::ForestTierPolicy::read_optional(&vfs)?
-            .filter(|policy| !policy.startup_nodes().is_empty());
+        let forest_tiers = mundus_cook::hlod::forest_tiers::ForestTierPolicy::read_optional(&vfs)?;
         let forest = mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_optional(&vfs)?
             .filter(|policy| forest_tiers.is_some() || !policy.startup_parents().is_empty())
             .map(Arc::new);
