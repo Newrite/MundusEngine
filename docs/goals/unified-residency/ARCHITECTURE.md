@@ -18,6 +18,8 @@ The application memory pool admits GPU backing and host working memory separatel
 
 The current and attempted camera cuts determine packed placement demand. The cut includes supported secondary views and offscreen shadow casters. Offline export and certified mass restore can explicitly request the complete caster domain. Ordinary placement reads and preparation hold bounded grants. Stale results lose their publication authority even when their worker finishes later.
 
+The ordinary editor uses the same page scheduler and renderer confirmation. The editable scene retains its original placement order and owns the source rows. Workers snapshot only the admitted authored page. An edit refits its page bounds and updates the existing grouped draw. Deferred picks validate the page owner and ordinal. Cooked products and packed shadow and ray certificates still use their authenticated packed sources.
+
 Mesh reads and decodes can continue while prior uploads await render acknowledgment. Texture streaming has separate read and acknowledgment windows. Publication checks the exact generation and renderer identity. Draw selection continues to apply the relevant view and asset policy when additional LODs or mips are resident.
 
 Private placement packs keep independently addressable canonical and effective keys. For identical cold payloads both entries reference one physical packed range. An override can replace the effective entry in a later transaction without rewriting the canonical payload.
