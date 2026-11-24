@@ -291,7 +291,7 @@ pub(super) fn candidate<'a>(
             .cascades
             .get(&camera_entity)?
             .get(cascade_index)?
-            .texel_size;
+            .texel_size * bindings.directional_texel_scale;
         let far_bound = *light.cascade_shadow_config.bounds.get(cascade_index)?;
         let overlap = light.cascade_shadow_config.overlap_proportion;
         if !texel_size.is_finite()

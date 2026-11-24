@@ -1065,6 +1065,8 @@ pub struct ViewShadowBindings {
     pub point_light_depth_texture_view: TextureView,
     pub directional_light_depth_texture: Texture,
     pub directional_light_depth_texture_view: TextureView,
+    /// Converts authored directional cascade texel spacing to the spacing sampled by this view.
+    pub directional_texel_scale: f32,
 }
 
 /// A component that holds the shadow cascade views for all shadow cascades
@@ -2144,6 +2146,7 @@ pub fn prepare_lights(
                 point_light_depth_texture: point_light_depth_texture.texture.clone(),
                 point_light_depth_texture_view: point_light_depth_texture.default_view.clone(),
                 directional_light_depth_texture: directional_light_depth_texture.texture.clone(),
+                directional_texel_scale,
                 directional_light_depth_texture_view: directional_light_depth_texture
                     .default_view
                     .clone(),

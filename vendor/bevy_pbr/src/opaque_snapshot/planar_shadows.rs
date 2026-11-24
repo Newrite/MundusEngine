@@ -17,7 +17,6 @@ use bevy_render::{
     camera::TemporalJitter,
     extract_component::ExtractComponent,
     occlusion_culling::OcclusionCulling,
-    render_resource::Texture,
     sync_world::MainEntity,
     view::{ExtractedView, NoIndirectDrawing},
 };
@@ -155,7 +154,7 @@ pub(crate) fn raw_receiver_footprint(
         camera,
         view,
         shadow_view,
-        &bindings.directional_light_depth_texture,
+        bindings,
         *cascade_index,
         *sun,
         light,
@@ -178,11 +177,12 @@ fn receiver_slice(
     camera: Entity,
     view: &ExtractedView,
     shadow: &ExtractedView,
-    texture: &Texture,
+    bindings: &ViewShadowBindings,
     cascade_index: usize,
     sun: MainEntity,
     light: &ExtractedDirectionalLight,
 ) -> Option<ReceiverSlice> {
+    let texture = &bindings.directional_light_depth_texture;
     let owner = shadow.retained_view_entity;
     if owner.main_entity != sun
         || owner.auxiliary_entity != Some(view.retained_view_entity.main_entity)
@@ -207,6 +207,7 @@ fn receiver_slice(
     let near = cascade_index
         .checked_sub(1)
         .map_or(0., |i| config.bounds[i] * (1. - config.overlap_proportion));
+    let texel_size = cascade.texel_size * bindings.directional_texel_scale;
     Some(ReceiverSlice {
         projection: view.clip_from_view,
         world_from_view: view.world_from_view.to_matrix(),
@@ -216,7 +217,7 @@ fn receiver_slice(
         near,
         far,
         bias_distance: light.shadow_depth_bias.abs()
-            + light.shadow_normal_bias.abs() * cascade.texel_size,
+            + light.shadow_normal_bias.abs() * texel_size,
     })
 }
 
@@ -282,7 +283,6 @@ pub(super) fn prepare(
     } else {
         Coverage::Unknown
     };
-    let texture = &bindings.directional_light_depth_texture;
     for &shadow in &cascades.lights {
         let Ok((
             LightEntity::Directional {
@@ -301,7 +301,7 @@ pub(super) fn prepare(
             camera,
             view,
             shadow_view,
-            texture,
+            bindings,
             *cascade_index,
             *main_light,
             light,
