@@ -1611,7 +1611,7 @@ fn bind_draw_geometry(
             let detail = available[1].is_some();
             let view_changed = detail && group.view_revision != Some(view);
             let main_detail = main_space.then(|| geometry.main_detail_lod(slot)).flatten();
-            let main_visual = (main_space && detail)
+            let main_visual = main_space
                 .then(|| geometry.main_visual_lods(&choices))
                 .flatten();
             let forest = main_visual.and_then(|_| geometry.forest_distance_bands(slot));
@@ -1643,17 +1643,15 @@ fn bind_draw_geometry(
                     let (chosen, chosen_id) = choices.choose(lod.pixels).expect("confirmed group");
                     let (entity, current, material) = &mut room.assets[draw];
                     let target = if let Some(visual) = main_visual {
-                        let (target, benefit) = if forest.is_some() {
+                        let (target, benefit) = if main_eye.is_none() || lod.main_pixels == 0 {
+                            (None, 0)
+                        } else if forest.is_some() {
                             geometry.main_forest_choice(
                                 visual,
                                 &choices,
                                 main_detail,
                                 chosen,
-                                if lod.main_pixels > 0 {
-                                    lod.main_forest_lod
-                                } else {
-                                    0
-                                },
+                                lod.main_forest_lod,
                                 lod.members.len(),
                             )
                         } else {
