@@ -174,7 +174,9 @@ impl Rebuild {
         self.issued = false;
         self.source_issued = false;
         #[cfg(test)]
-        self.published = None;
+        {
+            self.published = None;
+        }
         self.status = if self.source_invalidated {
             "Editor source changed. Reopen with a current ordinary cooked baseline".into()
         } else if self.request.is_some() {
@@ -367,6 +369,8 @@ impl Rebuild {
             decoded_pages = receipt.decoded_pages, placement_input_bytes = receipt.placement_payload_bytes,
             build_reads = ?receipt.build_reads, "editor committed current HLOD products");
         #[cfg(test)]
-        self.published = Some(published);
+        {
+            self.published = Some(published);
+        }
     }
 }
