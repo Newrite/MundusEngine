@@ -256,6 +256,10 @@ pub(crate) struct CullingVolume {
 }
 
 impl CullingVolume {
+    pub(crate) fn eye_position(&self) -> DVec3 {
+        self.eye
+    }
+
     /// Upper bound on a projected displacement in the uncropped reflected image.
     /// Both endpoints are inside the batch's cooked all-tier world AABB.
     pub(crate) fn planar_pixels_per_meter(&self, bounds: [Vec3; 2]) -> Option<f64> {

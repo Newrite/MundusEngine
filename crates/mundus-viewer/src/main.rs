@@ -879,7 +879,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .with_schedule_budget(settings.mesh_schedule_budget_us)
         .with_retained_detail_budget(settings.mesh_retained_detail_bytes)
         .with_main_spatial_middle_lod(settings.main_spatial_middle_lod)
-        .with_main_spatial_visual_projection(settings.main_spatial_visual_projection),
+        .with_main_spatial_visual_projection(settings.main_spatial_visual_projection)
+        .with_main_forest_distance_lod(settings.main_forest_distance_lod.as_ref())?,
     )
     .insert_resource(
         terrain::TerrainStream::new(

@@ -82,6 +82,8 @@ pub struct Overrides {
     main_spatial_middle_lod: Option<bool>,
     #[serde(deserialize_with = "specified")]
     main_spatial_visual_projection: Option<bool>,
+    #[serde(deserialize_with = "optional_object")]
+    main_forest_distance_lod: Option<MainForestDistanceLod>,
     static_mesh_batch_deferred: Option<bool>,
     #[serde(deserialize_with = "specified")]
     mesh_retained_detail_bytes: Option<u64>,
@@ -549,6 +551,14 @@ pub struct StaticShadowLod {
     pub cooked_c2_restore: Option<CookedShadowC2Restore>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MainForestDistanceLod {
+    pub(crate) mesh_ids: Vec<String>,
+    pub(crate) lod1_distance_m: f32,
+    pub(crate) lod2_distance_m: f32,
+}
+
 impl StaticShadowLod {
     pub(crate) fn has_paired_mask(&self) -> bool {
         self.paired_mask_indices.is_some()
@@ -718,6 +728,7 @@ pub struct Settings {
     pub static_mesh_batch_spatial_lod: bool,
     pub main_spatial_middle_lod: bool,
     pub main_spatial_visual_projection: bool,
+    pub(crate) main_forest_distance_lod: Option<MainForestDistanceLod>,
     pub static_mesh_batch_deferred: bool,
     pub mesh_retained_detail_bytes: u64,
     pub mesh_schedule_budget_us: NonZeroU64,
@@ -818,6 +829,9 @@ impl Overrides {
             static_mesh_batch_spatial_lod: file.static_mesh_batch_spatial_lod.unwrap_or(false),
             main_spatial_middle_lod: file.main_spatial_middle_lod.unwrap_or(false),
             main_spatial_visual_projection: file.main_spatial_visual_projection.unwrap_or(false),
+            main_forest_distance_lod: self
+                .main_forest_distance_lod
+                .or(file.main_forest_distance_lod),
             static_mesh_batch_deferred: self
                 .static_mesh_batch_deferred
                 .or(file.static_mesh_batch_deferred)
@@ -1323,6 +1337,29 @@ impl Overrides {
         }
         if settings.tracy && !cfg!(feature = "tracy") {
             return Err("Tracy profiling requires a viewer built with `cargo build --locked -p mundus-viewer --features tracy`".into());
+        }
+        if let Some(policy) = &settings.main_forest_distance_lod {
+            let mut ids = std::collections::HashSet::new();
+            if policy.mesh_ids.is_empty()
+                || policy
+                    .mesh_ids
+                    .iter()
+                    .any(|id| id.trim().is_empty() || !ids.insert(id))
+                || !policy.lod1_distance_m.is_finite()
+                || !policy.lod2_distance_m.is_finite()
+                || policy.lod1_distance_m <= 0.0
+                || policy.lod2_distance_m <= policy.lod1_distance_m
+            {
+                return Err("main_forest_distance_lod requires distinct mesh IDs and increasing finite positive distances".into());
+            }
+            if !settings.static_mesh_batch_spatial_lod
+                || !settings.main_spatial_middle_lod
+                || !settings.main_spatial_visual_projection
+                || settings.static_mesh_batch_gpu_bytes == 0
+                || settings.mesh_retained_detail_bytes == 0
+            {
+                return Err("main_forest_distance_lod requires main spatial LODs and static batch and retained detail budgets".into());
+            }
         }
         Ok(settings)
     }

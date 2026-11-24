@@ -88,6 +88,12 @@ impl PlacementDemand {
         self.previous.main.is_some() && self.previous.main_space == space
     }
 
+    pub(super) fn main_eye_position(&self) -> Option<bevy::math::DVec3> {
+        self.main_volume
+            .as_ref()
+            .map(crate::texture::CullingVolume::eye_position)
+    }
+
     pub(super) fn draw_pixels(
         &self,
         space: &str,
@@ -278,6 +284,7 @@ mod tests {
             diameter: 12.0_f64.sqrt(),
             pixels: 0,
             main_pixels: 0,
+            main_forest_lod: 0,
             members: Vec::new(),
             poses: Arc::downgrade(&Arc::<[bevy::math::Affine3A]>::from([])),
             main_detail: None,

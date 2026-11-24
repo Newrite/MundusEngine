@@ -1599,6 +1599,7 @@ fn bind_draw_geometry(
     let view = (projected.revision, shadows);
     let project = projected.draw_pixels(name, shadows);
     let main_space = projected.is_main_space(name);
+    let main_eye = projected.main_eye_position();
     for (&slot, group) in &mut room.mesh_groups {
         let Some((tier, mesh)) = geometry.selected(slot) else {
             continue;
@@ -1613,6 +1614,7 @@ fn bind_draw_geometry(
             let main_visual = (main_space && detail)
                 .then(|| geometry.main_visual_lods(&choices))
                 .flatten();
+            let forest = main_visual.and_then(|_| geometry.forest_distance_bands(slot));
             let main_view_changed =
                 main_visual.is_some() && group.main_view_revision != Some(projected.main_revision);
             if view_changed
@@ -1631,6 +1633,9 @@ fn bind_draw_geometry(
                         .expect("published spatial batch");
                     if main_view_changed {
                         lod.main_pixels = projected.main_draw_pixels(lod);
+                        lod.main_forest_lod = forest
+                            .zip(main_eye)
+                            .map_or(0, |(bands, eye)| bands.level(eye, lod.bounds));
                     }
                     if view_changed {
                         lod.pixels = project(lod, main_visual.map(|_| lod.main_pixels));
@@ -1638,14 +1643,29 @@ fn bind_draw_geometry(
                     let (chosen, chosen_id) = choices.choose(lod.pixels).expect("confirmed group");
                     let (entity, current, material) = &mut room.assets[draw];
                     let target = if let Some(visual) = main_visual {
-                        let (target, benefit) = geometry.main_visual_choice(
-                            visual,
-                            &choices,
-                            main_detail,
-                            chosen,
-                            lod.main_pixels,
-                            lod.members.len(),
-                        );
+                        let (target, benefit) = if forest.is_some() {
+                            geometry.main_forest_choice(
+                                visual,
+                                &choices,
+                                main_detail,
+                                chosen,
+                                if lod.main_pixels > 0 {
+                                    lod.main_forest_lod
+                                } else {
+                                    0
+                                },
+                                lod.members.len(),
+                            )
+                        } else {
+                            geometry.main_visual_choice(
+                                visual,
+                                &choices,
+                                main_detail,
+                                chosen,
+                                lod.main_pixels,
+                                lod.members.len(),
+                            )
+                        };
                         savings = savings.saturating_add(benefit);
                         target
                     } else {
