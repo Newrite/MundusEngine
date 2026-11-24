@@ -76,6 +76,10 @@ pub(super) fn install_selected(
 }
 
 fn install_lane(app: &mut App, settings: CookedShadowUpload, selected: bool) {
+    let account = app
+        .world()
+        .resource::<Memory>()
+        .account(Consumer::Shadow, BackingKind::Dedicated);
     app.insert_resource(Build::new(settings, selected))
         .add_systems(Update, prepare_scene);
     app.sub_app_mut(RenderApp)
@@ -94,6 +98,12 @@ fn install_lane(app: &mut App, settings: CookedShadowUpload, selected: bool) {
             submission: 0,
             producer: None,
             attempted_raster: false,
+            admission: ArenaAdmission {
+                account,
+                retry_bytes: None,
+            },
+            arena_lease: None,
+            reset_selected: false,
         })
         .add_systems(ExtractSchedule, extract)
         .add_systems(
@@ -154,6 +164,7 @@ struct Build {
     settings: CookedShadowUpload,
     wanted: Option<Scene>,
     attempted: Option<Scene>,
+    retry: AtomicBool,
     job: Option<Job>,
     ready: Mutex<Option<(Scene, [u32; 3], CasterArenaUpload)>>,
     current_rays: Option<[f32; 3]>,
@@ -169,6 +180,7 @@ impl Build {
             selected,
             wanted: None,
             attempted: None,
+            retry: AtomicBool::new(false),
             job: None,
             ready: Mutex::new(None),
             current_rays: None,
@@ -283,6 +295,9 @@ fn prepare_scene(
     let Some(wanted) = build.wanted.clone() else {
         return;
     };
+    if build.retry.swap(false, Ordering::AcqRel) {
+        build.attempted = None;
+    }
     if build.attempted.as_ref() == Some(&wanted) {
         return;
     }
@@ -332,7 +347,7 @@ struct Upload {
     wanted: Option<Scene>,
     pending: Option<ArenaUploader>,
     resident: Option<CasterArena>,
-    retiring: Option<Retired>,
+    retiring: Option<Arc<AtomicBool>>,
     current_rays: Option<[u32; 3]>,
     projected_rays: Option<[u32; 3]>,
     reported_coverage: Option<bool>,
@@ -341,21 +356,86 @@ struct Upload {
     submission: u64,
     producer: Option<PackedTileProducer>,
     attempted_raster: bool,
+    admission: ArenaAdmission,
+    arena_lease: Option<ArenaBacking>,
+    reset_selected: bool,
+}
+
+struct ArenaAdmission {
+    account: Account,
+    retry_bytes: Option<u64>,
+}
+
+impl ArenaAdmission {
+    fn reserve(&mut self, bytes: u64) -> Option<Lease> {
+        let grant = self
+            .account
+            .allows_growth()
+            .then(|| self.account.reserve(bytes))
+            .flatten();
+        self.retry_bytes = grant.is_none().then_some(bytes);
+        grant
+    }
+
+    // A denied plan can contain tens of megabytes of host-side packed bodies.
+    // Drop it, and do not repack the same source until the known backing fits.
+    fn can_retry(&self, bytes: u64) -> bool {
+        self.account.allows_growth() && self.account.free() >= bytes
+    }
 }
 
 impl Upload {
-    fn retire(&mut self, queue: &RenderQueue) {
-        if self.pending.is_some() || self.resident.is_some() {
+    /// The plan charges exactly one physical group of transforms, bounds, mesh
+    /// buffers and alpha mip chains. Both whole-scene and selected writers use it.
+    fn admit_arena(
+        &mut self,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        plan: CasterArenaUpload,
+    ) -> bool {
+        if self.arena_lease.is_some() {
+            return false;
+        }
+        let bytes = plan.body_bytes;
+        let Some(mut lease) = self.admission.reserve(bytes) else {
+            return false;
+        };
+        let Some(uploader) = ArenaUploader::new(device, plan) else {
+            return false;
+        };
+        lease.confirm_upload(0, 0);
+        self.arena_lease = Some(ArenaBacking {
+            bytes,
+            lease,
+            queue: queue.clone(),
+        });
+        self.pending = Some(uploader);
+        info!(target: "mundus_shadow_residency", event = "confirm", selected = self.selected, bytes, "live caster arena");
+        true
+    }
+
+    fn retire(&mut self) {
+        if let Some(ArenaBacking {
+            bytes,
+            mut lease,
+            queue,
+        }) = self.arena_lease.take()
+        {
+            let retired = Retired {
+                pending: self.pending.take(),
+                resident: self.resident.take(),
+                producer: self.producer.take(),
+            };
             let ready = Arc::new(AtomicBool::new(false));
-            let done = ready.clone();
-            self.retiring = Some(Retired {
-                _pending: self.pending.take(),
-                _resident: self.resident.take(),
-                _producer: self.producer.take(),
-                ready,
-            });
+            self.retiring = Some(ready.clone());
+            lease.retire();
+            let selected = self.selected;
+            info!(target: "mundus_shadow_residency", event = "retire", selected, bytes, "live caster arena");
             queue.on_submitted_work_done(move || {
-                done.store(true, Ordering::Release);
+                retired.release();
+                drop(lease);
+                info!(target: "mundus_shadow_residency", event = "release", selected, bytes, "live caster arena");
+                ready.store(true, Ordering::Release);
             });
         }
         self.projected_rays = None;
@@ -372,11 +452,43 @@ pub(super) fn mask_fixture_arena(world: &World) -> Option<&CasterArena> {
         .filter(|arena| arena.selected.is_none())
 }
 
+struct ArenaBacking {
+    bytes: u64,
+    lease: Lease,
+    queue: RenderQueue,
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 struct Retired {
-    _pending: Option<ArenaUploader>,
-    _resident: Option<CasterArena>,
-    _producer: Option<PackedTileProducer>,
-    ready: Arc<AtomicBool>,
+    pending: Option<ArenaUploader>,
+    resident: Option<CasterArena>,
+    producer: Option<PackedTileProducer>,
+}
+
+impl Retired {
+    fn release(self) {
+        // An opt-in probe can cache a bind group beyond the source generation.
+        // Pending upload descriptors were never exposed to readers.
+        if let Some(arena) = &self.resident {
+            arena.affines.destroy();
+            arena.bounds.destroy();
+            for mesh in arena.meshes.values() {
+                mesh.vertex.destroy();
+                mesh.index.destroy();
+            }
+            for slot in arena.alpha.keys() {
+                if let Some(texture) = arena.alpha_texture(*slot) {
+                    texture.destroy();
+                }
+            }
+        }
+        drop((self.producer, self.pending, self.resident));
+    }
 }
 
 fn extract(
@@ -389,16 +501,27 @@ fn extract(
     if upload
         .retiring
         .as_ref()
-        .is_some_and(|entry| entry.ready.load(Ordering::Acquire))
+        .is_some_and(|entry| entry.load(Ordering::Acquire))
     {
         upload.retiring = None;
     }
     if upload.wanted != build.wanted {
-        upload.retire(&queue);
+        upload.retire();
+        upload.admission.retry_bytes = None;
         upload.wanted = build.wanted.clone();
         upload.projected_rays = None;
         upload.reported_coverage = None;
         upload.attempted_raster = false;
+    }
+    if let Some(backing) = upload.arena_lease.as_ref()
+        && upload.admission.account.pressure() != 0
+    {
+        let bytes = backing.bytes;
+        upload.retire();
+        upload.admission.retry_bytes = Some(bytes);
+        if let Some(offline) = offline.as_ref() {
+            offline.fail("shared memory pressure withdrew the offline caster arena".to_owned());
+        }
     }
     upload.eye = build.eye;
     upload.sun = build.sun;
@@ -410,6 +533,17 @@ fn extract(
     if upload.retiring.is_some() || upload.pending.is_some() || upload.resident.is_some() {
         return;
     }
+    if let Some(bytes) = upload.admission.retry_bytes {
+        if !upload.admission.can_retry(bytes) {
+            return;
+        }
+        upload.admission.retry_bytes = None;
+        if upload.selected {
+            upload.reset_selected = true;
+        } else {
+            build.retry.store(true, Ordering::Release);
+        }
+    }
     let Some((scene, projected_rays, result)) =
         build.ready.lock().expect("cooked sun warm result").take()
     else {
@@ -419,11 +553,10 @@ fn extract(
         return;
     }
     let started = Instant::now();
-    upload.pending = ArenaUploader::new(&device, result);
-    if upload.pending.is_none()
-        && let Some(offline) = offline.as_ref()
-    {
-        offline.fail("offline caster arena GPU allocations were rejected".to_owned());
+    let admitted = upload.admit_arena(&device, &queue, result);
+    if !admitted && let Some(offline) = offline.as_ref() {
+        offline
+            .fail("offline caster arena device or shared memory admission was rejected".to_owned());
     }
     upload.projected_rays = Some(projected_rays);
     info!(
@@ -617,5 +750,47 @@ fn export_completed(
         export.step(&mut ctx, producer, arena, light);
     } else {
         export.stale();
+    }
+}
+
+#[cfg(test)]
+mod arena_admission_tests {
+    use super::*;
+
+    #[test]
+    fn denied_arena_waits_for_incumbent_fence_before_retrying() {
+        let mut app = App::new();
+        let (other, _) = crate::memory::install(
+            &mut app,
+            crate::memory::Settings {
+                streaming_limit_bytes: std::num::NonZeroU64::new(100),
+                ..default()
+            },
+        );
+        let account = app
+            .world()
+            .resource::<Memory>()
+            .account(Consumer::Shadow, BackingKind::Dedicated);
+        let mut admission = ArenaAdmission {
+            account,
+            retry_bytes: None,
+        };
+        let mut incumbent = other.reserve(70).unwrap();
+        incumbent.confirm_upload(0, 0);
+        assert!(admission.reserve(40).is_none());
+        let required = admission.retry_bytes.unwrap();
+        assert_eq!(required, 40);
+        assert!(!admission.can_retry(required));
+        incumbent.retire();
+        assert!(!admission.can_retry(required));
+        drop(incumbent);
+        assert!(admission.can_retry(required));
+        let mut arena = admission.reserve(required).unwrap();
+        assert_eq!(other.free(), 60);
+        arena.confirm_upload(0, 0);
+        arena.retire();
+        assert_eq!(other.free(), 60);
+        drop(arena);
+        assert_eq!(other.free(), 100);
     }
 }

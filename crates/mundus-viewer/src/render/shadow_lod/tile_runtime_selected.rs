@@ -1,6 +1,6 @@
 //! Private selected writer from an actual stock observation to the primary queue offer.
 
-use super::super::{ArenaError, ArenaLimits, ArenaUploader, TileGrid};
+use super::super::{ArenaError, ArenaLimits, TileGrid};
 use super::*;
 use crate::{
     config::SelectedOpaqueC3,
@@ -136,7 +136,7 @@ impl Selected {
         true
     }
 
-    fn retire(&mut self, upload: &mut Upload, queue: &RenderQueue) {
+    fn retire(&mut self, upload: &mut Upload) {
         if let Some((cancel, _)) = self.job.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -150,7 +150,7 @@ impl Selected {
         self.previous = None;
         self.rays = None;
         self.reset = false;
-        upload.retire(queue);
+        upload.retire();
     }
 
     /// Build the inverse packed member index once per current page lease.
@@ -271,11 +271,14 @@ fn extract(
     device: Res<RenderDevice>,
 ) {
     if state.reset {
-        state.retire(&mut upload, &queue);
+        upload.admission.retry_bytes = None;
+    }
+    if std::mem::take(&mut upload.reset_selected) || state.reset {
+        state.retire(&mut upload);
     }
     state.valid_submission = None;
     let Some(scene) = upload.wanted.clone() else {
-        state.retire(&mut upload, &queue);
+        state.retire(&mut upload);
         return;
     };
     let check = (|| {
@@ -418,7 +421,7 @@ fn extract(
                 break;
             }
         }
-        if !state.preparing.is_empty() && state.preparing.len() == state.targets.len() {
+        if upload.admission.retry_bytes.is_none() && !state.preparing.is_empty() && state.preparing.len() == state.targets.len() {
             let active = Arc::new(SelectedOpaqueCohort::new(
                 std::mem::take(&mut state.preparing),
                 limit,
@@ -454,7 +457,8 @@ fn extract(
         Some(())
     })();
     if check.is_none() {
-        state.retire(&mut upload, &queue);
+        upload.admission.retry_bytes = None;
+        state.retire(&mut upload);
         return;
     }
     state.valid_submission = Some(upload.submission);
@@ -469,8 +473,9 @@ fn extract(
             Ok(plan) => {
                 info!(pages=?state.pages,draws=state.targets.len(),poses=plan.pose_count,body=plan.body_bytes,
                     "selected opaque C3 upload prepared");
-                upload.pending = ArenaUploader::new(&device, plan);
-                upload.projected_rays = state.rays;
+                if upload.admit_arena(&device, &queue, plan) {
+                    upload.projected_rays = state.rays;
+                }
             }
             Err(error) => warn!(?error, "selected opaque C3 upload rejected"),
         }
