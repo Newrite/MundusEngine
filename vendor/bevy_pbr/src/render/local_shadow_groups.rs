@@ -20,10 +20,14 @@ impl FromWorld for LocalShadowGroupCommands {
         let functions = world.resource::<DrawFunctions<Shadow>>().read();
         Self {
             routes: [
-                (functions.id::<DrawPrepass<DrawShadowMesh>>(),
-                    functions.id::<DrawPrepass<DrawShadowMesh<true>>>()),
-                (functions.id::<DrawDepthOnlyPrepass<DrawShadowMesh>>(),
-                    functions.id::<DrawDepthOnlyPrepass<DrawShadowMesh<true>>>()),
+                (
+                    functions.id::<DrawPrepass<DrawShadowMesh>>(),
+                    functions.id::<DrawPrepass<DrawShadowMesh<true>>>(),
+                ),
+                (
+                    functions.id::<DrawDepthOnlyPrepass<DrawShadowMesh>>(),
+                    functions.id::<DrawDepthOnlyPrepass<DrawShadowMesh<true>>>(),
+                ),
             ],
         }
     }
@@ -31,7 +35,10 @@ impl FromWorld for LocalShadowGroupCommands {
 
 impl LocalShadowGroupCommands {
     pub(super) fn direct(&self, stock: DrawFunctionId) -> Option<DrawFunctionId> {
-        self.routes.iter().find(|(from, _)| *from == stock).map(|(_, to)| *to)
+        self.routes
+            .iter()
+            .find(|(from, _)| *from == stock)
+            .map(|(_, to)| *to)
     }
 
     pub(super) fn renders_late(&self, kind: PreparedBinnedItemKind, draw: DrawFunctionId) -> bool {
@@ -67,7 +74,10 @@ impl LocalShadowGroupDrawProbe {
         groups: impl IntoIterator<Item = MainEntity>,
         record: impl Fn(LocalShadowGroupDraw) + Send + Sync + 'static,
     ) -> Self {
-        Self { groups: groups.into_iter().collect(), record: Box::new(record) }
+        Self {
+            groups: groups.into_iter().collect(),
+            record: Box::new(record),
+        }
     }
 
     pub(super) fn record(&self, draw: LocalShadowGroupDraw) {
@@ -95,7 +105,10 @@ mod tests {
         let conventional = world.spawn_empty().id();
         let retained = RetainedViewEntity::new(world.spawn_empty().id().into(), None, 0);
         let commands = LocalShadowGroupCommands {
-            routes: [(DrawFunctionId(1), DrawFunctionId(2)), (DrawFunctionId(3), DrawFunctionId(4))],
+            routes: [
+                (DrawFunctionId(1), DrawFunctionId(2)),
+                (DrawFunctionId(3), DrawFunctionId(4)),
+            ],
         };
         let stock = ShadowBatchSetKey {
             pipeline: CachedRenderPipelineId::INVALID,
@@ -103,20 +116,32 @@ mod tests {
             material_bind_group_index: None,
             slabs: Default::default(),
         };
-        let bin = ShadowBinKey { asset_id: AssetId::<Mesh>::default().untyped() };
+        let bin = ShadowBinKey {
+            asset_id: AssetId::<Mesh>::default().untyped(),
+        };
         let mut phases = ViewBinnedRenderPhases::<Shadow>::default();
         phases.prepare_for_new_frame(retained, GpuPreprocessingMode::Culling);
         let phase = phases.get_mut(&retained).unwrap();
-        phase.add(stock.clone(), bin.clone(), (conventional, conventional.into()),
-            Default::default(), BinnedRenderPhaseType::MultidrawableMesh);
+        phase.add(
+            stock.clone(),
+            bin.clone(),
+            (conventional, conventional.into()),
+            Default::default(),
+            BinnedRenderPhaseType::MultidrawableMesh,
+        );
         let mut direct = stock.clone();
         direct.draw_function = commands.direct(stock.draw_function).unwrap();
-        phase.add(direct.clone(), bin.clone(), (group, group.into()),
-            Default::default(), BinnedRenderPhaseType::NonMesh);
+        phase.add(
+            direct.clone(),
+            bin.clone(),
+            (group, group.into()),
+            Default::default(),
+            BinnedRenderPhaseType::NonMesh,
+        );
         for _ in 0..2 {
             let members = &phase.non_mesh_items[&(direct.clone(), bin.clone())].entities;
             assert_eq!(members.len(), 1);
-            assert_eq!(members.get(&group.into()), Some(&group));
+            assert_eq!(members.get(&MainEntity::from(group)), Some(&group));
             assert!(!commands.renders_late(PreparedBinnedItemKind::NonMesh, direct.draw_function));
             assert!(phase.has_queued_mesh(conventional.into(), &stock, &bin));
             phase.prepare_for_new_frame();
@@ -124,8 +149,13 @@ mod tests {
         assert!(commands.renders_late(PreparedBinnedItemKind::Batchable, stock.draw_function));
         assert!(commands.renders_late(PreparedBinnedItemKind::NonMesh, DrawFunctionId(5)));
         phase.remove(group.into());
-        phase.add(stock.clone(), bin.clone(), (group, group.into()),
-            Default::default(), BinnedRenderPhaseType::MultidrawableMesh);
+        phase.add(
+            stock.clone(),
+            bin.clone(),
+            (group, group.into()),
+            Default::default(),
+            BinnedRenderPhaseType::MultidrawableMesh,
+        );
         assert!(phase.non_mesh_items.is_empty());
         assert!(phase.has_queued_mesh(group.into(), &stock, &bin));
     }

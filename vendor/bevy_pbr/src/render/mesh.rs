@@ -5234,7 +5234,10 @@ impl DrawMesh {
             }
             return RenderCommandResult::Success;
         }
-        if static_instances.is_range(item.main_entity()) {
+        if static_instances.is_range(item.main_entity())
+            || (require_static_rows && matches!(geometry.mesh.buffer_info, RenderMeshBufferInfo::Indexed { .. }))
+        {
+            // A direct indexed owner above could not resolve its actual slice.
             return RenderCommandResult::Skip;
         }
         if let Some(compact) = &geometry.compact {
