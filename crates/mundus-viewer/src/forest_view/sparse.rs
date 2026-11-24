@@ -192,23 +192,31 @@ fn select_reflected(
     geometry: Res<MeshStream>,
     textures: Res<TextureStream>,
     materials: Res<Assets<StandardMaterial>>,
+    mut trace: Local<ReflectedGateTrace>,
 ) {
     let pass = ForestProjectionPass::Reflected;
     cache.clear_current(pass);
-    let eligible = (|| {
-        let capture = mirror?.forest_capture_for_demand(&stream, &terrain, &pilot)?;
-        let camera = eyes.get(capture.link.mirror).ok()?;
-        let receiver = receivers.get(capture.link.eye).ok()?;
-        let node = owner.node.as_ref()?;
+    let mut keep_scope = false;
+    let result = (|| -> Result<u32, &'static str> {
+        let capture = mirror
+            .ok_or("ordinary mirror resource unavailable")?
+            .forest_capture_for_demand(&stream, &terrain, &pilot)?;
+        let camera = eyes
+            .get(capture.link.mirror)
+            .map_err(|_| "mirror camera unavailable")?;
+        let receiver = receivers
+            .get(capture.link.eye)
+            .map_err(|_| "mirror receiver unavailable")?;
+        let node = owner.node.as_ref().ok_or("forest node unavailable")?;
         let Partition::Ready { proof, .. } = &node.source else {
-            return None;
+            return Err("ordinary forest source partition unready");
         };
         startup
             .with_current_main_packet(&stream, |input| {
                 if input.space != pilot.space || !Arc::ptr_eq(input.packet, &node.packet) {
-                    return None;
+                    return Err("current forest packet or room changed");
                 }
-                let (cut, completed) = node.reflection.sparse_cut(
+                let (cut, submission) = node.reflection.sparse_cut(
                     node,
                     capture,
                     frame.0,
@@ -216,17 +224,22 @@ fn select_reflected(
                     camera,
                     receiver,
                 )?;
-                cache.retain_texture_scope(pass, &cut, proof, &stream)?;
-                if completed
-                    && node.reflection.tier_is_ready(
-                        cut.renderer_frontier,
-                        &node.packet,
-                        &geometry,
-                        &textures,
-                        &materials,
-                    )
-                {
-                    let _ = cache.select(
+                cache
+                    .retain_texture_scope(pass, &cut, proof, &stream)
+                    .ok_or("current forest source coverage unavailable")?;
+                keep_scope = true;
+                let submitted_frame = submission?;
+                if !node.reflection.tier_is_ready(
+                    cut.renderer_frontier,
+                    &node.packet,
+                    &geometry,
+                    &textures,
+                    &materials,
+                ) {
+                    return Err("current reflected tier assets unready");
+                }
+                cache
+                    .select(
                         pass,
                         &cut,
                         proof,
@@ -239,14 +252,40 @@ fn select_reflected(
                             max_source_draws: input.max_rows,
                             max_retained_bytes: stream.static_mesh_batch_gpu_bytes,
                         },
-                    );
-                }
-                Some(())
+                    )
+                    .ok_or("exact source standby unavailable")?;
+                Ok(submitted_frame)
             })
-            .flatten()
+            .ok_or("current authored forest packet unavailable")?
     })();
-    if eligible.is_none() {
+    if !keep_scope {
         cache.withdraw(pass);
+    }
+    if owner.trace_frames {
+        trace.record(frame.0, result);
+    }
+}
+
+#[derive(Default)]
+struct ReflectedGateTrace {
+    status: Option<&'static str>,
+    emitted: u8,
+}
+
+impl ReflectedGateTrace {
+    fn record(&mut self, update_frame: u32, result: Result<u32, &'static str>) {
+        let status = result.err().unwrap_or("admitted");
+        if self.status != Some(status) && self.emitted < 32 {
+            self.status = Some(status);
+            self.emitted += 1;
+            let proof_frame = result.ok();
+            info!(
+                update_frame,
+                status,
+                ?proof_frame,
+                "forest reflected Update admission"
+            );
+        }
     }
 }
 

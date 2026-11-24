@@ -130,18 +130,22 @@ impl Mirror {
         stream: &Stream,
         terrain: &crate::terrain::TerrainStream,
         pilot: &Pilot,
-    ) -> Option<ForestCapture> {
-        let capture = self.forest_capture()?;
-        let owner = self.owner.as_ref()?;
-        (owner.crossing == pilot.crossings
-            && owner.plane == capture.link.plane_height.to_bits()
-            && stream.planar_source_room(
+    ) -> Result<ForestCapture, &'static str> {
+        let capture = self.forest_capture().ok_or("no current ordinary mirror camera recipe")?;
+        let owner = self.owner.as_ref().ok_or("no ordinary mirror owner")?;
+        if owner.crossing != pilot.crossings || owner.plane != capture.link.plane_height.to_bits() {
+            return Err("current mirror crossing or water plane changed");
+        }
+        let room = stream.planar_source_room(
                 &pilot.space,
                 capture.link.eye,
                 terrain,
                 capture.pose.translation,
-            )? == owner.room)
-            .then_some(capture)
+            ).ok_or("current mirror room or terrain is unready")?;
+        if room != owner.room {
+            return Err("current mirror room revision changed");
+        }
+        Ok(capture)
     }
 }
 

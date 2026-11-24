@@ -11,14 +11,57 @@ use bevy::{
     pbr::{PlanarBinding, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver},
     transform::TransformSystems,
 };
+use std::sync::Mutex;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Request {
     link: PlanarWaterLink,
     world_from_view: Mat4,
     clip_from_view: Mat4,
     size: UVec2,
     wanted: Coverage,
+}
+
+#[derive(Clone, Copy)]
+struct SparseSubmission {
+    extracted_frame: u32,
+    request: Request,
+}
+
+impl SparseSubmission {
+    fn from_completed(
+        extracted_frame: u32,
+        request: Request,
+        frontier: StaticMeshRangeFrontier,
+        completed: Option<(u32, StaticMeshRangeFrontier)>,
+    ) -> Result<Self, &'static str> {
+        // The vendor uses the PostUpdate intent frame. Last increments it once
+        // before extraction, so compare in the intent's space.
+        if completed != Some((extracted_frame.wrapping_sub(1), frontier)) {
+            return Err("current physical mirror completion missing or wrong epoch");
+        }
+        Ok(Self {
+            extracted_frame,
+            request,
+        })
+    }
+
+    fn reaches_update(extracted_frame: u32, update_frame: u32) -> bool {
+        // Last increments FrameCount before Extract. A synchronous predecessor
+        // therefore has this Update's label. While that predecessor is in
+        // flight, the pipeline can expose the one previous physical submission.
+        extracted_frame == update_frame || extracted_frame == update_frame.wrapping_sub(1)
+    }
+
+    fn matches(self, update_frame: u32, request: Request) -> Result<u32, &'static str> {
+        if !Self::reaches_update(self.extracted_frame, update_frame) {
+            return Err("stale physical mirror submission");
+        }
+        if self.request != request {
+            return Err("submitted mirror recipe changed");
+        }
+        Ok(self.extracted_frame)
+    }
 }
 
 impl Request {
@@ -59,6 +102,7 @@ struct MirrorPacket {
     packet: StaticMeshPrimaryPacket,
     aliases: [Box<[Entity]>; 2],
     applied: AtomicU8,
+    sparse_submission: Mutex<Result<SparseSubmission, &'static str>>,
 }
 
 impl View {
@@ -75,38 +119,46 @@ impl View {
             &RenderTarget,
         ),
         receiver: (&Camera, &PlanarWaterReceiver, &RenderTarget),
-    ) -> Option<(ForestViewCut<'a>, bool)> {
-        let request = self.request?;
-        let installed = self.installed.as_ref()?;
+    ) -> Result<(ForestViewCut<'a>, Result<u32, &'static str>), &'static str> {
+        let request = self.request.ok_or("missing prior mirror request")?;
+        let installed = self.installed.as_ref().ok_or("missing mirror packet")?;
         let (camera, transform, marker, target) = camera;
         let (receiver_camera, receiver, receiver_target) = receiver;
         if capture.root != node.root
             || capture.link.eye != node.eye
             || capture.link != request.link
             || installed.link != request.link
-            || capture.size != request.size
+        {
+            return Err("mirror link or room changed");
+        }
+        if capture.size != request.size
             || GlobalTransform::from(capture.pose).to_matrix() != request.world_from_view
             || capture.projection.get_clip_from_view() != request.clip_from_view
-            || !matches!(target, RenderTarget::Image(image) if image.handle.id() == request.link.mirror_target)
+        {
+            return Err("desired mirror camera changed");
+        }
+        if !matches!(target, RenderTarget::Image(image) if image.handle.id() == request.link.mirror_target)
             || !matches!(receiver_target, RenderTarget::Window(WindowRef::Primary))
             || !request.camera_matches(camera, transform, marker, receiver_camera, receiver)
         {
-            return None;
+            return Err("live reciprocal camera or target does not match");
         }
         let coverage = match request.wanted {
             Coverage::Parent => ForestSourceCoverage::Parent,
             Coverage::Children => ForestSourceCoverage::Children([true; 4]),
-            Coverage::Source => return None,
+            Coverage::Source => return Err("mirror wants ordinary source"),
         };
-        let frontier = request.wanted.frontier()?;
-        let ready = Coverage::load(&installed.applied) == request.wanted
-            && installed
-                .packet
-                .completed_frontier()
-                .is_some_and(|(completed_frame, completed)| {
-                    frame.wrapping_sub(completed_frame) == 1 && frontier == completed
-                });
-        Some((
+        let frontier = request
+            .wanted
+            .frontier()
+            .ok_or("mirror wants ordinary source")?;
+        let submission = installed
+            .sparse_submission
+            .lock()
+            .map_err(|_| "mirror submission lock poisoned")
+            .and_then(|receipt| *receipt)
+            .and_then(|receipt| receipt.matches(frame, request));
+        Ok((
             ForestViewCut {
                 source_eye: node.eye,
                 room: node.root,
@@ -116,7 +168,7 @@ impl View {
                 renderer_packet: &installed.packet,
                 renderer_frontier: frontier,
             },
-            ready,
+            submission,
         ))
     }
 
@@ -327,6 +379,7 @@ impl View {
             packet,
             aliases,
             applied: AtomicU8::new(Coverage::Source as u8),
+            sparse_submission: Mutex::new(Err("waiting for a physical mirror submission")),
         }));
     }
 }
@@ -376,6 +429,10 @@ pub(super) fn install(app: &mut App, steady: bool) {
                 .after(bevy::asset::AssetEventSystems)
                 .in_set(RequestStaticMeshPrimary),
         );
+        app.sub_app_mut(RenderApp).add_systems(
+            Render,
+            record_sparse_submission.in_set(RenderSystems::PostCleanup),
+        );
     }
     app.sub_app_mut(RenderApp)
         .init_resource::<Frame>()
@@ -392,6 +449,41 @@ pub(super) fn install(app: &mut App, steady: bool) {
                     .before(RenderSystems::Cleanup),
             ),
         );
+}
+
+fn record_sparse_submission(frame: Res<Frame>) {
+    let Some(installed) = &frame.last else {
+        return;
+    };
+    let receipt = (|| {
+        let target = frame
+            .target
+            .as_ref()
+            .ok_or("no current mirror extraction")?;
+        if !Arc::ptr_eq(installed, &target.packet) || !frame.planar_confirmed {
+            return Err("current physical mirror binding unconfirmed");
+        }
+        let request = target.request;
+        let frontier = request
+            .wanted
+            .frontier()
+            .ok_or("mirror wants ordinary source")?;
+        if frame.applied != request.wanted {
+            return Err("physical mirror submitted another frontier");
+        }
+        // The vendor receipt is written during Cleanup under the PostUpdate
+        // intent frame. Publish the camera recipe with its physical Extract
+        // frame only after that exact same submission has been validated.
+        SparseSubmission::from_completed(
+            target.application_frame,
+            request,
+            frontier,
+            installed.packet.completed_frontier(),
+        )
+    })();
+    if let Ok(mut current) = installed.sparse_submission.lock() {
+        *current = receipt;
+    }
 }
 
 #[expect(
@@ -827,6 +919,78 @@ fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_update_uses_the_completed_physical_mirror_epoch_and_recipe() {
+        let request = Request {
+            link: PlanarWaterLink {
+                eye: Entity::PLACEHOLDER,
+                mirror: Entity::PLACEHOLDER,
+                eye_target: bevy::pbr::WaterEyeTarget::Window(Entity::PLACEHOLDER),
+                mirror_target: Handle::<Image>::default().id(),
+                plane_height: 0.,
+                revision: 9,
+            },
+            world_from_view: Mat4::from_translation(Vec3::NEG_Y),
+            clip_from_view: Mat4::IDENTITY,
+            size: UVec2::new(640, 360),
+            wanted: Coverage::Parent,
+        };
+        let parent = StaticMeshRangeFrontier::Parent;
+        let stamp = SparseSubmission::from_completed(196, request, parent, Some((195, parent)))
+            .ok()
+            .unwrap();
+        assert_eq!(stamp.matches(196, request), Ok(196));
+        assert_eq!(stamp.matches(197, request), Ok(196));
+        assert_eq!(
+            stamp.matches(198, request),
+            Err("stale physical mirror submission")
+        );
+        assert!(
+            SparseSubmission::from_completed(196, request, parent, Some((196, parent))).is_err()
+        );
+        assert!(
+            SparseSubmission::from_completed(
+                196,
+                request,
+                parent,
+                Some((195, StaticMeshRangeFrontier::Children)),
+            )
+            .is_err()
+        );
+        for changed in [
+            Request {
+                size: UVec2::new(641, 360),
+                ..request
+            },
+            Request {
+                world_from_view: Mat4::IDENTITY,
+                ..request
+            },
+            Request {
+                clip_from_view: Mat4::from_scale(Vec3::splat(2.)),
+                ..request
+            },
+            Request {
+                link: PlanarWaterLink {
+                    revision: 10,
+                    ..request.link
+                },
+                ..request
+            },
+            Request {
+                wanted: Coverage::Children,
+                ..request
+            },
+        ] {
+            assert_eq!(
+                stamp.matches(197, changed),
+                Err("submitted mirror recipe changed")
+            );
+        }
+        assert!(SparseSubmission::reaches_update(u32::MAX, 0));
+        assert!(!SparseSubmission::reaches_update(0, u32::MAX));
+    }
 
     #[test]
     fn pending_reflected_tiers_keep_a_current_outgoing_owner() {
