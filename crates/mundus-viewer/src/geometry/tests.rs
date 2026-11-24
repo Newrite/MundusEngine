@@ -63,6 +63,35 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
 }
 
 #[test]
+fn reflected_lod_uses_current_leases_and_its_own_projected_error() {
+    let mut stream = stream().with_retained_detail_budget(u64::MAX);
+    stream.demand.get_mut(&0).unwrap().spatial = true;
+    let mut assets = Assets::default();
+    let [coarse, middle, fine] =
+        [2, 1, 0].map(|level| stream.confirm_test_lod(&mut assets, 0, level));
+    stream.planar_sources = Some([fine, middle, coarse].into());
+
+    let choose = |stream: &MeshStream, source, scale| {
+        stream.planar_lod_choice(0, stream.planar_lod_leases(0), source, scale)
+    };
+    assert_eq!(choose(&stream, fine, 4.), Some((0, 2, coarse)));
+    assert_eq!(choose(&stream, middle, 4.8), Some((1, 2, coarse)));
+    assert_eq!(choose(&stream, fine, 10.), Some((0, 1, middle)));
+    assert_eq!(choose(&stream, coarse, 10.), Some((2, 1, middle)));
+    assert_eq!(choose(&stream, coarse, 80.), Some((2, 0, fine)));
+    assert_eq!(choose(&stream, middle, 10.), None);
+    assert_eq!(choose(&stream, coarse, f64::NAN), None);
+
+    stream.taint_authored_mesh(fine);
+    // No ready tier meets the near target. Use the finest current tier rather
+    // than inheriting the coarse base assignment or waiting on another upload.
+    assert_eq!(choose(&stream, coarse, 80.), Some((2, 1, middle)));
+    assert_eq!(choose(&stream, fine, 4.), None);
+    stream.planar_sources.as_mut().unwrap().remove(&middle);
+    assert_eq!(choose(&stream, coarse, 80.), None);
+}
+
+#[test]
 fn dormant_mesh_edit_taints_the_generation_until_it_is_replaced() {
     let mut app = App::new();
     let mut meshes = stream();
@@ -440,24 +469,6 @@ fn warm_detail_reversal_reuses_handles_and_selects_all_three_spatial_tiers() {
     for (px, expected) in [(500, fine), (50, middle), (3, coarse)] {
         assert_eq!(s.selected_for_draw(0, Some(px)).unwrap().1.id(), expected);
     }
-    let cooked = [fine, middle, coarse].into_iter().collect();
-    let tiers = s.spatial_lods(0);
-    assert_eq!(tiers.planar_choice(fine, 100.0, &cooked), None);
-    assert_eq!(tiers.planar_choice(fine, 20.0, &cooked), Some((0, 1, middle)));
-    assert_eq!(tiers.planar_choice(fine, 3.0, &cooked), Some((0, 2, coarse)));
-    assert_eq!(tiers.planar_choice(coarse, 3.0, &cooked), None);
-    assert_eq!(
-        tiers.planar_choice(fine, 3.0, &[fine, middle].into_iter().collect()),
-        Some((0, 1, middle))
-    );
-    assert_eq!(
-        tiers.planar_choice(fine, 3.0, &[middle, coarse].into_iter().collect()),
-        None
-    );
-    // Coarse is within a pixel of L0 at this scale, but its error plus L1's exceeds one pixel.
-    assert_eq!(tiers.planar_choice(middle, 4.8, &cooked), None);
-    assert_eq!(tiers.planar_choice(fine, 4.8, &cooked), Some((0, 2, coarse)));
-    assert_eq!(tiers.planar_choice(fine, 0.0, &cooked), None);
     assert_eq!(s.selected(0).unwrap().1.id(), fine);
     assert_eq!(s.reserved(), charge);
     s.demand.clear();

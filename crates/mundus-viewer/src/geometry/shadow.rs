@@ -360,7 +360,7 @@ fn update_view(
             .is_none_or(|(space, _)| stream.ready(space));
     for i in 0..s.slots.len() {
         let slot = s.slots[i];
-        let main_pixels = demand.meshes.get(&slot).and_then(|d| d.main);
+        let main_pixels = demand.meshes.get(&slot).and_then(|d| d.main_room());
         let main_draw = texel.is_some()
             && main_pixels.is_some_and(|p| p > 0 || s.retain_ready)
             && stream.has_static_mesh_draw(&pilot.space, slot);

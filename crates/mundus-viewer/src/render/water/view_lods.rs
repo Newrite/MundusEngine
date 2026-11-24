@@ -1,12 +1,12 @@
 use super::Mirror;
 use crate::{
     Pilot,
-    geometry::MeshStream,
+    geometry::{MeshStream, PlanarLodLeases},
     stream::{PlacementDemand, Stream},
     texture::TextureView,
 };
 use bevy::{
-    pbr::{PlanarMeshLods, PlanarWaterCapture, PlanarWaterLink},
+    pbr::{PlanarMeshLods, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver},
     prelude::*,
     render::{Extract, ExtractSchedule, RenderApp},
 };
@@ -36,7 +36,7 @@ struct Snapshot {
     projection: Mat4,
     extent: UVec2,
     demand: u64,
-    tiers: Vec<(usize, [Option<AssetId<Mesh>>; 3])>,
+    tiers: Vec<(usize, PlanarLodLeases)>,
 }
 
 fn extract(
@@ -46,16 +46,22 @@ fn extract(
     meshes: Extract<Res<MeshStream>>,
     demand: Extract<Res<PlacementDemand>>,
     cameras: Extract<Query<(&Camera, &GlobalTransform, &Projection, &PlanarWaterCapture)>>,
+    receivers: Extract<Query<(&Camera, &PlanarWaterReceiver)>>,
     mut previous: Local<Option<Snapshot>>,
     mut choices: ResMut<PlanarMeshLods>,
 ) {
     let snapshot = (|| {
-        let (eye, _, size) = mirror.producer.as_ref()?;
+        let (eye, target, size) = mirror.producer.as_ref()?;
         let (camera, transform, projection, capture) = cameras.get(*eye).ok()?;
+        let (receiver_camera, receiver) = receivers.get(capture.0.eye).ok()?;
         let Projection::Perspective(perspective) = projection else {
             return None;
         };
         if !camera.is_active
+            || !receiver_camera.is_active
+            || receiver.0 != capture.0
+            || capture.0.mirror != *eye
+            || capture.0.mirror_target != target.id()
             || camera.viewport.is_some()
             || camera.physical_viewport_size()? != *size
         {

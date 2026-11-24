@@ -9,18 +9,36 @@ use std::collections::HashSet;
 pub(crate) struct ViewPixels {
     pub main: Option<u32>,
     pub portal: Option<u32>,
+    reflected: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum DemandView {
+    Main,
+    Portal,
+    Reflected,
 }
 
 impl ViewPixels {
-    fn get(&self, main: bool) -> u32 {
-        (if main { self.main } else { self.portal }).unwrap_or_default()
+    /// Reflection still shares the room's physical allocations and priority.
+    pub(crate) fn main_room(&self) -> Option<u32> {
+        self.main.max(self.reflected)
     }
 
-    fn add(&mut self, main: bool, pixels: u32) {
-        let field = if main {
-            &mut self.main
-        } else {
-            &mut self.portal
+    fn get(&self, view: DemandView) -> u32 {
+        match view {
+            DemandView::Main => self.main,
+            DemandView::Portal => self.portal,
+            DemandView::Reflected => self.reflected,
+        }
+        .unwrap_or_default()
+    }
+
+    fn add(&mut self, view: DemandView, pixels: u32) {
+        let field = match view {
+            DemandView::Main => &mut self.main,
+            DemandView::Portal => &mut self.portal,
+            DemandView::Reflected => &mut self.reflected,
         };
         *field = Some(field.unwrap_or_default().max(pixels));
     }
@@ -147,14 +165,20 @@ impl PlacementDemand {
             && stream.resident.contains_key(space)
     }
 
-    fn project(&mut self, index: &PlacementIndex, view: &TextureView, main: bool, meshes: bool) {
+    fn project(
+        &mut self,
+        index: &PlacementIndex,
+        view: &TextureView,
+        owner: DemandView,
+        meshes: bool,
+    ) {
         let volume = view.culling_volume();
         for group in &index.groups {
             let mesh = group.mesh.filter(|_| meshes);
             let texture_floor = group
                 .texture
-                .map(|s| self.textures.get(&s).map_or(0, |p| p.get(main)));
-            let mesh_floor = mesh.map(|s| self.meshes.get(&s).map_or(0, |p| p.get(main)));
+                .map(|s| self.textures.get(&s).map_or(0, |p| p.get(owner)));
+            let mesh_floor = mesh.map(|s| self.meshes.get(&s).map_or(0, |p| p.get(owner)));
             let Some(floor) = texture_floor.into_iter().chain(mesh_floor).min() else {
                 continue;
             };
@@ -163,10 +187,10 @@ impl PlacementDemand {
                 continue;
             }
             if let Some(slot) = group.texture {
-                self.textures.entry(slot).or_default().add(main, pixels);
+                self.textures.entry(slot).or_default().add(owner, pixels);
             }
             if let Some(slot) = mesh {
-                self.meshes.entry(slot).or_default().add(main, pixels);
+                self.meshes.entry(slot).or_default().add(owner, pixels);
             }
         }
     }
@@ -206,17 +230,27 @@ impl PlacementDemand {
         }
         for (space, room) in &stream.resident {
             let is_main = space == main_space;
+            let owner = if is_main {
+                DemandView::Main
+            } else {
+                DemandView::Portal
+            };
             for draws in room.draw_sets() {
                 for (&slot, group) in &draws.mesh_groups {
-                    self.meshes.entry(slot).or_default().add(is_main, 0);
+                    self.meshes.entry(slot).or_default().add(owner, 0);
                     if group.spatial_count > 0 {
                         self.spatial_meshes.insert(slot);
                     }
                 }
                 if is_main {
-                    self.project(&draws.index, main, true, true);
+                    self.project(&draws.index, main, DemandView::Main, true);
                     if let Some(view) = mirror {
-                        self.project(&draws.index, view, true, true);
+                        let owner = if stream.planar_lods {
+                            DemandView::Reflected
+                        } else {
+                            DemandView::Main
+                        };
+                        self.project(&draws.index, view, owner, true);
                     }
                 }
                 if let Some((target, view)) = portal
@@ -224,10 +258,13 @@ impl PlacementDemand {
                 {
                     if view.prefetch {
                         for &slot in &draws.texture_slots {
-                            self.textures.entry(slot).or_default().add(false, 1);
+                            self.textures
+                                .entry(slot)
+                                .or_default()
+                                .add(DemandView::Portal, 1);
                         }
                     } else {
-                        self.project(&draws.index, view, false, active && !is_main);
+                        self.project(&draws.index, view, DemandView::Portal, active && !is_main);
                     }
                 }
             }
@@ -268,6 +305,40 @@ mod tests {
     use super::*;
     use crate::{portal::Candidate, stream::PlacementSubject, texture::SubjectBounds};
     use mundus_world::{Portal, PortalEndpoint, Pose, Primitive};
+
+    #[test]
+    fn reflected_projection_keeps_its_own_pixels_and_matches_legacy_room_demand() {
+        let index = PlacementIndex::new(vec![PlacementSubject {
+            texture: Some(3),
+            mesh: Some(7),
+            bounds: SubjectBounds::new(
+                Transform::from_xyz(0., 4., -20.),
+                Primitive::Box { size: [2.; 3] },
+            ),
+        }]);
+        let main = TextureView::main(Transform::IDENTITY, UVec2::new(900, 600));
+        let reflected = TextureView::reflected(
+            Transform::from_xyz(0., 4., -10.),
+            UVec2::new(900, 600),
+            0.7,
+            0.,
+        );
+        let mut split = PlacementDemand::default();
+        let mut legacy = PlacementDemand::default();
+        for demand in [&mut split, &mut legacy] {
+            demand.project(&index, &main, DemandView::Main, true);
+        }
+        split.project(&index, &reflected, DemandView::Reflected, true);
+        legacy.project(&index, &reflected, DemandView::Main, true);
+        for (split, legacy) in [
+            (&split.meshes[&7], &legacy.meshes[&7]),
+            (&split.textures[&3], &legacy.textures[&3]),
+        ] {
+            assert!(split.reflected > split.main && split.main.is_some());
+            assert_eq!(split.main_room(), legacy.main);
+            assert_eq!(legacy.reflected, None);
+        }
+    }
 
     #[test]
     fn secondary_projection_changes_combined_pixels_without_expiring_main_pixels() {
@@ -365,7 +436,12 @@ mod tests {
             for (view, is_main, include_mesh) in
                 [(&main, true, true), (&portal, false, portal_meshes)]
             {
-                demand.project(&index, view, is_main, include_mesh);
+                let owner = if is_main {
+                    DemandView::Main
+                } else {
+                    DemandView::Portal
+                };
+                demand.project(&index, view, owner, include_mesh);
                 for &(texture, mesh, ref bounds) in &original {
                     if let Some(pixels) = view.pixels(bounds) {
                         if let Some(t) = texture {

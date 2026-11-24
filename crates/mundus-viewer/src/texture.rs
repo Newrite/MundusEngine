@@ -476,7 +476,7 @@ impl TextureStream {
         for (&slot, pixels) in &projected.textures {
             let meta = &self.metadata[slot];
             let mut next = Demand::default();
-            for (main, size) in [(true, pixels.main), (false, pixels.portal)] {
+            for (main, size) in [(true, pixels.main_room()), (false, pixels.portal)] {
                 if let Some(size) = size {
                     next.add(main, size, meta.mip(size));
                 }
