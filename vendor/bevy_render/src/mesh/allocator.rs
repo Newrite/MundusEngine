@@ -27,6 +27,7 @@ use crate::{
     render_asset::{
         ExtractedAssets, PrepareNextFrameAssets, collect_render_assets_to_reextract, prepare_assets,
     },
+    render_resource::BufferId,
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     slab_allocator::{
         Slab, SlabAllocationBufferSlice, SlabAllocator, SlabAllocatorSettings, SlabGroupError,
@@ -399,6 +400,17 @@ const MORPH_ATTRIBUTE_ELEMENT_LAYOUT: ElementLayout = ElementLayout {
 
 /// The ID of a single slab.
 pub type MeshSlabId = SlabId<MeshSlabItem>;
+
+/// Identity and descriptor size of a buffer currently owned by a mesh slab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshBacking {
+    /// The allocator's slab for this buffer.
+    pub slab: MeshSlabId,
+    /// Identity of this allocation of the backing buffer.
+    pub buffer: BufferId,
+    /// The buffer descriptor size in bytes.
+    pub bytes: u64,
+}
 
 /// The slab buffer and location within that slab in which each mesh is
 /// allocated.
@@ -796,6 +808,42 @@ impl MeshAllocator {
     pub fn content_generation(&self) -> Option<u64> {
         (self.content_generation < u64::MAX && self.slab_allocator.extra_buffer_usages.is_empty())
             .then_some(self.content_generation)
+    }
+
+    /// Current nonempty buffers for which the mesh is the sole occupant.
+    ///
+    /// Whole-buffer removal requires an empty slab after the mesh is removed.
+    /// Recheck exclusivity before requesting removal. These sizes describe
+    /// allocator ownership, while submission and driver release occur separately.
+    pub fn exclusive_backing(&self, mesh: &AssetId<Mesh>) -> SmallVec<[MeshBacking; 4]> {
+        let mut result = SmallVec::<[MeshBacking; 4]>::new();
+        for class in [
+            ElementClass::Metadata,
+            ElementClass::Vertex,
+            ElementClass::Index,
+            #[cfg(feature = "morph")]
+            ElementClass::MorphTarget,
+        ] {
+            let key = MeshAllocationKey::new(*mesh, class);
+            let Some((slab, buffer)) = self.slab_allocator.exclusive_backing(&key) else {
+                continue;
+            };
+            let (id, bytes) = (buffer.id(), buffer.size());
+            if bytes != 0 && !result.iter().any(|backing| backing.buffer == id) {
+                result.push(MeshBacking {
+                    slab,
+                    buffer: id,
+                    bytes,
+                });
+            }
+        }
+        result
+    }
+
+    /// Whether the allocator still owns the quoted buffer under its slab ID.
+    pub fn has_backing(&self, backing: MeshBacking) -> bool {
+        self.buffer_for_slab(backing.slab)
+            .is_some_and(|buffer| buffer.id() == backing.buffer && buffer.size() == backing.bytes)
     }
 
     /// Returns the buffer and range within that buffer of the metadata for
@@ -1368,6 +1416,85 @@ mod tests {
         AssetId::<Mesh>::Uuid {
             uuid: Uuid::from_u128(id),
         }
+    }
+
+    #[test]
+    fn exclusive_backing_excludes_shared_mesh_classes() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = mesh_allocator(false); // Dedicated vertex buffers.
+        let mut layouts = MeshVertexBufferLayouts::default();
+        let first = mesh_id(1);
+        let second = mesh_id(2);
+        let mut extracted = extracted_mesh(first, full_mesh());
+        extracted.extracted.push((second, full_mesh()));
+        extracted.added.insert(second);
+        allocator.allocate_meshes(
+            &MeshAllocatorSettings::default(),
+            &extracted,
+            &mut layouts,
+            &device,
+            &queue,
+        );
+
+        let quote = allocator.exclusive_backing(&first);
+        let vertices = allocator.mesh_vertex_slice(&first).unwrap();
+        assert_eq!(
+            quote.as_slice(),
+            [MeshBacking {
+                slab: *allocator.mesh_id_to_vertex_slab(&first).unwrap(),
+                buffer: vertices.buffer.id(),
+                bytes: vertices.buffer.size(),
+            }]
+        );
+        assert_eq!(
+            allocator.mesh_id_to_index_slab(&first),
+            allocator.mesh_id_to_index_slab(&second),
+        );
+        assert!(allocator.has_backing(quote[0]));
+        let mut removed = ExtractedAssets::default();
+        removed.removed.insert(first);
+        allocator.free_meshes(&removed);
+        assert!(!allocator.has_backing(quote[0]));
+        assert!(allocator.buffer_for_slab(quote[0].slab).is_none());
+        assert!(allocator.mesh_index_slice(&second).is_some());
+    }
+
+    #[test]
+    fn exclusive_backing_rechecks_pending_refill_and_replaced_buffer() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = mesh_allocator(true);
+        let settings = SlabAllocatorSettings {
+            large_threshold: 4096,
+            ..small_slab_settings().slab_allocator_settings
+        };
+        let layout = ElementLayout::new(ElementClass::Vertex, 4);
+        let [first, second, third] =
+            [1, 2, 3].map(|id| MeshAllocationKey::new(mesh_id(id), ElementClass::Vertex));
+        let mut stage = allocator.stage_allocation();
+        stage.allocate(&first, 384, layout, &settings);
+        assert!(stage.allocator.exclusive_backing(&first).is_none()); // No buffer yet.
+        stage.commit(&device, &queue);
+        allocator.copy_element_data(&first, 384, |_| {}, &device, &queue);
+        let quote = allocator.exclusive_backing(&first.mesh_id);
+        assert_eq!(quote.len(), 1);
+        let quote = quote[0];
+
+        let mut stage = allocator.stage_allocation();
+        stage.allocate(&second, 384, layout, &settings);
+        assert!(stage.allocator.exclusive_backing(&first).is_none());
+        stage.commit(&device, &queue);
+        allocator.copy_element_data(&second, 384, |_| {}, &device, &queue);
+        assert!(allocator.exclusive_backing(&first.mesh_id).is_empty());
+        assert!(allocator.has_backing(quote));
+
+        let mut stage = allocator.stage_allocation();
+        stage.allocate(&third, quote.bytes, layout, &settings);
+        stage.commit(&device, &queue);
+        allocator.copy_element_data(&third, quote.bytes as usize, |_| {}, &device, &queue);
+        let replacement = allocator.buffer_for_slab(quote.slab).unwrap();
+        assert_ne!(replacement.id(), quote.buffer);
+        assert!(replacement.size() > quote.bytes);
+        assert!(!allocator.has_backing(quote));
     }
 
     #[derive(Default)]

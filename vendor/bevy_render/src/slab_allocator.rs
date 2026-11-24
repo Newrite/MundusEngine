@@ -1318,6 +1318,26 @@ where
         self.slabs.get(&slab_id).and_then(|slab| slab.buffer())
     }
 
+    /// Returns the current buffer of a slab occupied solely by this key.
+    pub(crate) fn exclusive_backing(&self, key: &I::Key) -> Option<(SlabId<I>, &Buffer)> {
+        let id = *self.key_to_slab.get(key)?;
+        let slab = self.slabs.get(&id)?;
+        if let Slab::General(general) = slab {
+            let sole_occupant = match (
+                general.resident_allocations.len(),
+                general.pending_allocations.len(),
+            ) {
+                (1, 0) => general.resident_allocations.contains_key(key),
+                (0, 1) => general.pending_allocations.contains_key(key),
+                _ => false,
+            };
+            if !sole_occupant {
+                return None;
+            }
+        }
+        Some((id, slab.buffer()?))
+    }
+
     /// Given a slab and the key of data located with it, returns the buffer
     /// and range of that data within the slab.
     pub fn slab_allocation_slice(
