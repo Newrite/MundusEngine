@@ -264,6 +264,72 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
         policy.to_string(),
     )
     .unwrap();
+    fs::write(
+        settings.join("packed-placements.json"),
+        br#"{"version":1,"budget":{"world_bytes":1048576,"source_bytes":4194304,
+        "metadata_bytes":4194304,"staged_bytes":4194304,"published_bytes":4194304,
+        "max_placements":1024,"max_override_ids":16,"max_rooms":2}}"#,
+    )
+    .unwrap();
+    let policy_pack = directory.path().join("policy-pack");
+    let staged = Vfs::new(vec![Mount::loose(&policy_dir).unwrap()]);
+    mundus_vfs::publish(&staged, &policy_pack).unwrap();
+    let game_vfs = Arc::new(Vfs::new(vec![
+        Mount::packed(&cooked).unwrap(),
+        Mount::packed(&policy_pack).unwrap(),
+    ]));
+    let game_policy = ForestPacketPolicy::read_optional(&game_vfs)
+        .unwrap()
+        .unwrap();
+    let game = crate::placement_startup::Startup::prepare(
+        game_vfs,
+        &cooked,
+        &[&cooked, &policy_pack],
+        Some(&output),
+        None,
+        Some(("portal-lab", SPACE)),
+    )
+    .unwrap();
+    let (game_pages, _) = game.cut.as_ref().unwrap().room(SPACE).unwrap();
+    let derived = crate::placement_startup::forest_product_store(
+        &output,
+        &cooked,
+        &[&raw, &cooked, &policy_dir],
+    )
+    .unwrap();
+    assert_eq!(game.forest_products.as_deref(), Some(derived.as_path()));
+    assert_ne!(
+        crate::placement_startup::forest_product_store(
+            &output,
+            &policy_pack,
+            &[&cooked, &policy_pack],
+        )
+        .unwrap(),
+        derived,
+    );
+    assert!(
+        crate::placement_startup::forest_product_store(&raw, &cooked, &[&raw, &cooked]).is_err()
+    );
+    let reconcile_game = |sequence| {
+        mundus_cook::hlod::forest_packets::reconcile(
+            game_pages,
+            &game_policy,
+            game_policy.startup_parents(),
+            &derived,
+            HlodRequest {
+                source_generation: 1,
+                sequence,
+            },
+            || true,
+            || true,
+        )
+        .unwrap()
+    };
+    let cold_game = reconcile_game(1);
+    assert_eq!(cold_game.hits, 0);
+    assert_eq!(cold_game.nodes.len(), 2);
+    assert!(cold_game.publication.is_some());
+
     let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
     let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
     let mut editor = Editor::new(world, directory.path().join("edits"));
@@ -273,9 +339,11 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
             .unwrap()
             .is_none()
     );
-    let forest = ForestPacketPolicy::read_editor_optional(&loose, Some(&policy_dir)).unwrap();
+    let forest = ForestPacketPolicy::read_editor_optional(&loose, Some(&policy_dir))
+        .unwrap()
+        .unwrap();
     editor
-        .enable_hlod_products(None, forest, output.clone())
+        .enable_hlod_products(None, Some((forest, derived.clone())), output.clone())
         .unwrap();
     editor
         .attach_hlod_base(&cooked, &raw, loose.clone())
@@ -301,10 +369,12 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
     app.insert_resource(editor)
         .add_systems(Update, editor::poll_hlod);
     wait_until(&mut app, |editor| forest_publication(editor).is_some());
-    let first = forest_publication(app.world().resource::<Editor>())
-        .unwrap()
-        .request;
-    let derived = output.join("forest-node-packets");
+    let first = forest_publication(app.world().resource::<Editor>()).unwrap();
+    assert_eq!(first.nodes, cold_game.nodes);
+    assert_eq!(first.hits, 2);
+    assert_eq!(first.placement_payload_bytes, 0);
+    assert!(first.publication.is_none());
+    let first = first.request;
     let control = "hlod/portal-lab/courtyard/forest-editor-proof/node-packets/256/-1/-1";
     let control_fingerprints = || {
         let vfs = Vfs::new(vec![Mount::packed(&derived).unwrap()]);
@@ -350,6 +420,11 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
     );
     assert_eq!(report.hits, 1);
     assert_eq!(control_fingerprints(), original_control);
+    let warm_game = reconcile_game(2);
+    assert_eq!(warm_game.nodes, cold_game.nodes);
+    assert_eq!(warm_game.hits, 2);
+    assert_eq!(warm_game.placement_payload_bytes, 0);
+    assert!(warm_game.publication.is_none());
 
     let restored = report.request;
     let active = derived.join("active.idx");

@@ -74,15 +74,14 @@ impl Drop for Rebuild {
 impl Rebuild {
     pub(super) fn new(
         recipe: Option<HlodCookRecipe>,
-        forest: Option<ForestPacketPolicy>,
+        forest: Option<(ForestPacketPolicy, PathBuf)>,
         target: HlodProductTarget,
         output: PathBuf,
         revision: u64,
     ) -> Self {
         Self {
             recipe: recipe.map(Arc::new),
-            forest: forest
-                .map(|policy| forest::Rebuild::new(policy, output.join("forest-node-packets"))),
+            forest: forest.map(|(policy, store)| forest::Rebuild::new(policy, store)),
             target,
             output,
             request: Some(HlodRequest {

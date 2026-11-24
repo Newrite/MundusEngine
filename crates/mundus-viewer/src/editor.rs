@@ -218,7 +218,7 @@ impl Editor {
     pub(crate) fn enable_hlod_products(
         &mut self,
         recipe: Option<mundus_cook::hlod::HlodCookRecipe>,
-        forest: Option<mundus_cook::hlod::forest_packets::ForestPacketPolicy>,
+        forest: Option<(mundus_cook::hlod::forest_packets::ForestPacketPolicy, PathBuf)>,
         output: PathBuf,
     ) -> Result<(), WorldError> {
         if self.hlod.is_some() {
@@ -230,7 +230,7 @@ impl Editor {
             .as_ref()
             .map(|recipe| recipe.target())
             .transpose()?
-            .or_else(|| forest.as_ref().map(|policy| policy.target().clone()))
+            .or_else(|| forest.as_ref().map(|(policy, _)| policy.target().clone()))
             .ok_or_else(|| WorldError::Invalid("editor requires an HLOD product policy".into()))?;
         if self.world.index().id != target.world
             || self.world.index().space(&target.space).is_none()
@@ -239,7 +239,7 @@ impl Editor {
                 "editor HLOD recipe targets a different world or space".into(),
             ));
         }
-        if forest.as_ref().is_some_and(|policy| {
+        if forest.as_ref().is_some_and(|(policy, _)| {
             policy.target().world != target.world || policy.target().space != target.space
         }) {
             return Err(WorldError::Invalid(
