@@ -24,7 +24,7 @@ mod lease;
 mod source_watch;
 pub use lease::{
     StaticMeshPrimaryIntent, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
-    install_static_mesh_primary_steady, leased_deferred_mask_material,
+    install_static_mesh_primary_steady, leased_deferred_mask_material, leased_deferred_opaque_material,
 };
 
 /// Immutable membership for one authored footprint in one primary direct eye.

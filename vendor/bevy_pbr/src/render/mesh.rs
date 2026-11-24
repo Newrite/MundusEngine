@@ -17,7 +17,7 @@ pub use static_instances::{
     StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
     StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshSourceReceipt, StaticMeshSourceRecipes,
     StaticMeshUploadStats, StaticShadowCasterScales, install_static_mesh_primary_steady,
-    leased_deferred_mask_material,
+    leased_deferred_mask_material, leased_deferred_opaque_material,
 };
 
 use crate::contact_shadows::ContactShadows;

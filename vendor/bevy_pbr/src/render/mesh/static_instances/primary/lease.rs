@@ -8,7 +8,9 @@ use bevy_camera::visibility::{ListedVisibilityCandidate, ManagedVisibilityCandid
 use bevy_camera::visibility::{VisibilitySystems, VisibleEntities};
 use bevy_ecs::change_detection::Tick;
 use bevy_image::Image;
-use bevy_render::render_phase::{AddRenderCommand, BinnedRenderPhaseType, DrawFunctions};
+use bevy_render::render_phase::{
+    AddRenderCommand, BinnedRenderPhaseType, CachedRenderPipelinePhaseItem, DrawFunctions,
+};
 use bevy_render::{Render, RenderApp, RenderSystems};
 use core::ops::Range;
 
@@ -1086,20 +1088,39 @@ pub fn leased_deferred_mask_material(
     eye: Entity,
     item: &AlphaMask3dDeferred,
 ) -> Option<AssetId<StandardMaterial>> {
+    leased_deferred_material(world, eye, item, &item.bin_key, true)
+}
+
+/// Current opaque material for a prepared item from the exact leased emitter.
+pub fn leased_deferred_opaque_material(
+    world: &World,
+    eye: Entity,
+    item: &Opaque3dDeferred,
+) -> Option<AssetId<StandardMaterial>> {
+    leased_deferred_material(world, eye, item, &item.bin_key, false)
+}
+
+fn leased_deferred_material<P: PhaseItem + CachedRenderPipelinePhaseItem>(
+    world: &World,
+    eye: Entity,
+    item: &P,
+    bin: &OpaqueNoLightmap3dBinKey,
+    masked: bool,
+) -> Option<AssetId<StandardMaterial>> {
     let f = world
         .get_resource::<StaticMeshPrimarySteady>()?
         .active
         .as_ref()?;
     let id = world
-        .get_resource::<DrawFunctions<AlphaMask3dDeferred>>()?
+        .get_resource::<DrawFunctions<P>>()?
         .read()
         .get_id::<DrawLease>()?;
     let (bucket, _) = f.lookup(eye, item.main_entity())?;
-    (bucket.masked
+    (bucket.masked == masked
         && item.draw_function() == id
         && item.entity() == bucket.render
-        && item.batch_set_key.pipeline == bucket.batch.pipeline
-        && item.bin_key == bucket.bin)
+        && item.cached_pipeline() == bucket.batch.pipeline
+        && bin == &bucket.bin)
         .then_some(bucket.material_id)
 }
 
