@@ -25,7 +25,7 @@ use bevy::{
         PrepareStaticMeshInstances, RequestStaticMeshPrimary, StaticMeshCutScope,
         StaticMeshInstanceBuffers, StaticMeshPacketPhases, StaticMeshPrimaryCut,
         StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
-        StaticMeshRangeFrontier, StaticMeshSubmittedCover,
+        StaticMeshRangeFrontier, StaticMeshSourceRecipes, StaticMeshSubmittedCover,
     },
     prelude::*,
     render::{
@@ -61,7 +61,7 @@ use super::{
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope, ForestRuntime,
     PendingCut, PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
-    models::{ModelProbe, Models},
+    models::{GeometryGate, ModelProbe, Models},
     promotion::{ExtractedPreview, Preview},
 };
 
@@ -106,6 +106,7 @@ struct Driver {
     models: Models,
     retired: Mutex<Vec<Arc<ModelAllocation>>>,
     generation: u64,
+    trace: bool,
 }
 
 struct Root {
@@ -116,6 +117,7 @@ struct Root {
     installed: Option<Arc<Attachment>>,
     submitted: Option<StaticMeshSubmittedCover>,
     preview: Option<Arc<Preview>>,
+    geometry_gates: BTreeMap<HlodNode, GeometryGate>,
 }
 
 struct Attachment {
@@ -123,10 +125,39 @@ struct Attachment {
     exclusive: AtomicBool,
     acknowledged: AtomicBool,
     report: Mutex<Option<SubmittedCut>>,
+    stock_gate: Option<Mutex<Option<StockGate>>>,
 }
 
-pub(super) fn install(app: &mut App) {
-    app.init_resource::<Driver>().add_systems(
+#[derive(Debug, PartialEq, Eq)]
+enum StockGate {
+    ViewPending,
+    StockBindingsPending,
+    Recipes(Option<StaticMeshSourceRecipes>),
+    StockPhasePending,
+    AliasPhasePending,
+    OfferPending,
+    Offered,
+    Exclusive,
+}
+
+impl Attachment {
+    fn report_stock_gate(&self, gate: StockGate) {
+        let Some(last) = &self.stock_gate else { return };
+        let mut last = last.lock().unwrap();
+        if last.as_ref() != Some(&gate) {
+            let scope = self.pending.cut().scope();
+            info!(camera = ?scope.eye, root = ?scope.root, ?gate, "forest runtime scoped render acquisition gate");
+            *last = Some(gate);
+        }
+    }
+}
+
+pub(super) fn install(app: &mut App, trace: bool) {
+    app.insert_resource(Driver {
+        trace,
+        ..Default::default()
+    })
+    .add_systems(
         PostUpdate,
         update
             .after(VisibilitySystems::UpdateFrusta)
@@ -304,11 +335,11 @@ fn update(
                     let Some(key) = next_serial(&mut driver.generation) else { return };
                     driver.roots.insert(node, Root {
                         key, footprint: None, canonical: None, incoming: None,
-                        installed: None, submitted: None, preview: None,
+                        installed: None, submitted: None, preview: None, geometry_gates: BTreeMap::new(),
                     });
                 }
                 let root = driver.roots.get_mut(&node).unwrap();
-                root.resolve(camera, node, &tiers);
+                root.resolve(camera, node, &tiers, driver.trace);
             }
             for root in driver.roots.values_mut() {
                 let Some((_, footprint)) = &root.footprint else { continue };
@@ -325,9 +356,18 @@ fn update(
                     |scope, member| {
                         let token = match member.kind {
                             ForestFrontierKind::Source => PreparedMember::Source,
-                            ForestFrontierKind::Proxy => PreparedMember::Proxy(
-                                driver.models.ready_for(member.node, camera, basis, &layers, frustum, &mut commands)?,
-                            ),
+                            ForestFrontierKind::Proxy => {
+                                if driver.trace {
+                                    let state = driver.models.gate(member.node, basis, frustum);
+                                    if root.geometry_gates.insert(member.node, state) != Some(state) {
+                                        info!(?camera, root = ?scope.root, node = ?member.node, ?state,
+                                            "forest runtime model preparation gate");
+                                    }
+                                }
+                                PreparedMember::Proxy(
+                                    driver.models.ready_for(member.node, camera, basis, &layers, frustum, &mut commands)?,
+                                )
+                            }
                         };
                         Some(ForestFrontierReady { scope, member, token: Arc::new(token) })
                     },
@@ -412,6 +452,7 @@ fn update(
                         root.installed = Some(Arc::new(Attachment {
                             pending, exclusive: AtomicBool::new(false), acknowledged: AtomicBool::new(false),
                             report: Mutex::new(None),
+                            stock_gate: driver.trace.then(Mutex::default),
                         }));
                         // At most one new physical scope per main update.
                         break;
@@ -456,7 +497,13 @@ fn update(
 }
 
 impl Root {
-    fn resolve(&mut self, eye: Entity, node: HlodNode, tiers: &CurrentForestTiers<'_>) {
+    fn resolve(
+        &mut self,
+        eye: Entity,
+        node: HlodNode,
+        tiers: &CurrentForestTiers<'_>,
+        trace: bool,
+    ) {
         let mut stamp = Vec::new();
         for child in node.children().expect("stable 1024 m root") {
             for slab in child.children().expect("512 m child") {
@@ -480,6 +527,11 @@ impl Root {
             .is_some_and(|(prior, _)| prior.len() > stamp.len())
         {
             return;
+        }
+        if trace {
+            info!(?eye, root = ?node, canonical_slabs = stamp.len(),
+                occupied_slabs = stamp.iter().filter(|slab| slab.rows != 0).count(),
+                "forest runtime root slab acquisition gate");
         }
         self.footprint = ForestFrontierFootprints::from_tiers(eye, node, tiers)
             .ok()
@@ -534,6 +586,8 @@ struct Extracted {
     probes: Vec<ModelProbe>,
     targets: Vec<RenderTargetCut>,
     previews: Vec<ExtractedPreview>,
+    app_frame: u32,
+    trace: bool,
 }
 
 struct RenderTargetCut {
@@ -551,9 +605,12 @@ fn extract(
     materials: Extract<Res<Assets<StandardMaterial>>>,
     stream: Extract<Res<Stream>>,
     eyes: Extract<Query<&RenderEntity, With<MainEye>>>,
+    app_frame: Extract<Res<FrameCount>>,
     queue: Res<RenderQueue>,
 ) {
     frame.probes = driver.models.probes(&geometry, &textures, &materials);
+    frame.app_frame = app_frame.0;
+    frame.trace = driver.trace;
     frame.targets.clear();
     frame.previews.clear();
     let retired = std::mem::take(&mut *driver.retired.lock().unwrap());
@@ -633,18 +690,22 @@ fn publish(
     mut steady: ResMut<StaticMeshPrimarySteady>,
 ) {
     for target in &frame.targets {
-        let packet = &target.attachment.pending.packet;
+        let attachment = &target.attachment;
+        let packet = &attachment.pending.packet;
         let eye = target.eye;
-        let exclusive =
-            deferred.geometry_view_ready(eye, target.camera) && steady.is_exclusive(eye, packet);
-        target
-            .attachment
-            .exclusive
-            .store(exclusive, Ordering::Release);
-        if exclusive
-            || target.source.is_empty()
-            || !deferred.geometry_view_ready(eye, target.camera)
-        {
+        let view_ready = deferred.geometry_view_ready(eye, target.camera);
+        let exclusive = view_ready && steady.is_exclusive(eye, packet);
+        attachment.exclusive.store(exclusive, Ordering::Release);
+        if exclusive {
+            attachment.report_stock_gate(StockGate::Exclusive);
+            continue;
+        }
+        if !view_ready {
+            attachment.report_stock_gate(StockGate::ViewPending);
+            continue;
+        }
+        if target.source.is_empty() {
+            attachment.report_stock_gate(StockGate::StockBindingsPending);
             continue;
         }
         let inputs = || {
@@ -653,14 +714,28 @@ fn publish(
                 .iter()
                 .map(|draw| (draw.entity.into(), draw.mesh, draw.material, draw.instances))
         };
-        if phases
-            .source_recipes(eye, packet, &rows, inputs())
-            .is_some_and(|recipes| recipes.all_deferred())
-            && phases.source_ready(eye, packet, &rows, inputs()).is_some()
-            && rows.commit_primary_ranges(eye, packet, StaticMeshRangeFrontier::Parent, &phases)
+        let recipes = phases.source_recipes(eye, packet, &rows, inputs());
+        if !recipes
+            .as_ref()
+            .is_some_and(StaticMeshSourceRecipes::all_deferred)
         {
-            steady.stage(eye, packet, &rows, &phases, inputs());
+            attachment.report_stock_gate(StockGate::Recipes(recipes));
+            continue;
         }
+        if phases.source_ready(eye, packet, &rows, inputs()).is_none() {
+            attachment.report_stock_gate(StockGate::StockPhasePending);
+            continue;
+        }
+        if !rows.commit_primary_ranges(eye, packet, StaticMeshRangeFrontier::Parent, &phases) {
+            attachment.report_stock_gate(StockGate::AliasPhasePending);
+            continue;
+        }
+        let staged = steady.stage(eye, packet, &rows, &phases, inputs());
+        attachment.report_stock_gate(if staged {
+            StockGate::Offered
+        } else {
+            StockGate::OfferPending
+        });
     }
 }
 
@@ -674,6 +749,17 @@ fn observe(
     }
     for target in &frame.targets {
         let attached = &target.attachment;
+        if frame.trace {
+            let packet = &attached.pending.packet;
+            let scope = attached.pending.cut().scope();
+            let work = steady.work_for(target.eye, packet);
+            let source = rows.primary_source_receipt(target.eye, packet);
+            info!(app_frame = frame.app_frame, camera = ?target.camera, eye = ?target.eye,
+                root = ?scope.root, exclusive = steady.is_exclusive(target.eye, packet),
+                extracted_source_inputs = target.source.len(), ?work,
+                physical_source_draws = ?source.map(|receipt| receipt.draws),
+                "forest runtime scoped source work");
+        }
         if !attached.acknowledged.load(Ordering::Acquire)
             && steady.submitted_current(target.eye, &attached.pending.packet, &rows)
             && let Some(proof) = attached.pending.observe(target.eye, &rows, &steady)

@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -11,7 +11,10 @@ use bevy::{
     pbr::{StaticMeshCanonicalRows, StaticMeshStockCoverage, StaticMeshStockRoster},
     prelude::*,
 };
-use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest, node_packet::tier::NodeTierSlab};
+use mundus_world::{
+    PlacementPageId,
+    hlod::{HlodLevel, HlodNode, HlodRequest, node_packet::tier::NodeTierSlab},
+};
 
 use crate::{
     forest_tier_startup::CurrentForestTiers,
@@ -154,6 +157,25 @@ pub(super) struct SourceProofs {
         ForestSourcePartitionBuild,
         Instant,
     )>,
+    trace: Option<Mutex<BTreeMap<HlodNode, SourceGate>>>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum SourceGate {
+    PagePending(PlacementPageId),
+    MixedSource {
+        draws: usize,
+        rows: usize,
+    },
+    MixedCut {
+        draw: Entity,
+        covered: u64,
+        total: u64,
+    },
+    RowGrant(usize),
+    Reservation(u64),
+    Invalid,
+    Ready,
 }
 
 struct Proof {
@@ -182,6 +204,22 @@ pub(in crate::forest_view) struct CompletedProof {
 }
 
 impl SourceProofs {
+    pub(super) fn new(trace: bool) -> Self {
+        Self {
+            trace: trace.then(Mutex::default),
+            ..Default::default()
+        }
+    }
+
+    fn gate(&self, node: HlodNode, gate: SourceGate) {
+        let Some(trace) = &self.trace else { return };
+        let mut trace = trace.lock().unwrap();
+        if trace.get(&node) != Some(&gate) {
+            info!(?node, ?gate, "forest runtime stock preparation gate");
+            trace.insert(node, gate);
+        }
+    }
+
     pub(super) fn share(&mut self, roster: &SourceRoster) {
         for proof in &roster.proof {
             self.ready
@@ -200,6 +238,12 @@ impl SourceProofs {
     ) -> SourceProgress {
         use SourceProgress::{Complete, MixedOrUnavailable, Waiting};
         let now = Instant::now();
+        if let Some(trace) = &mut self.trace {
+            trace
+                .get_mut()
+                .unwrap()
+                .retain(|node, _| requested.contains(node));
+        }
         self.paused
             .retain(|key, until| requested.contains(key) && *until > now);
         let matches = |node: &HlodNode, old: &NodeTierSlab| {
@@ -226,8 +270,10 @@ impl SourceProofs {
                     *since = now;
                     Waiting
                 }
-                Ok(ForestSourceStep::WaitingForPage(_)) => {
-                    if now.duration_since(*since) > Duration::from_millis(250) {
+                Ok(ForestSourceStep::WaitingForPage(page)) => {
+                    let stalled = now.duration_since(*since) > Duration::from_millis(250);
+                    self.gate(node, SourceGate::PagePending(page));
+                    if stalled {
                         self.pause(node, now);
                     }
                     Waiting
@@ -235,6 +281,15 @@ impl SourceProofs {
                 Ok(ForestSourceStep::Ready) => {
                     let (_, slab, work, _) = self.building.take().expect("advanced source proof");
                     let finished = work.finish(stream, tiers.request).ok().and_then(|report| {
+                        if report.census.mixed_draws != 0 {
+                            self.gate(
+                                node,
+                                SourceGate::MixedSource {
+                                    draws: report.census.mixed_draws,
+                                    rows: report.census.mixed_rows,
+                                },
+                            );
+                        }
                         let partition = report.partition?;
                         (report.census.mixed_draws == 0
                             && report.census.whole_rows == slab.receipt().rows as usize
@@ -253,7 +308,13 @@ impl SourceProofs {
                         SourceProgress::Prepared,
                     )
                 }
-                Ok(ForestSourceStep::NeedsRows(_)) | Err(_) => {
+                Ok(ForestSourceStep::NeedsRows(rows)) => {
+                    self.gate(node, SourceGate::RowGrant(rows));
+                    self.pause(node, now);
+                    MixedOrUnavailable
+                }
+                Err(_) => {
+                    self.gate(node, SourceGate::Invalid);
                     self.pause(node, now);
                     MixedOrUnavailable
                 }
@@ -284,6 +345,7 @@ impl SourceProofs {
             ForestSourceCoverage::Parent,
             tiers.max_rows,
         ) else {
+            self.gate(node, SourceGate::Invalid);
             self.pause(node, now);
             return MixedOrUnavailable;
         };
@@ -305,6 +367,7 @@ impl SourceProofs {
         }
         let node = completed.slab.packet().parent();
         let Some(reservation) = stream.reserve_forest_model_bytes(completed.retained_bytes) else {
+            self.gate(node, SourceGate::Reservation(completed.retained_bytes));
             self.pause(node, Instant::now());
             return false;
         };
@@ -316,6 +379,7 @@ impl SourceProofs {
                 _reservation: reservation,
             }),
         );
+        self.gate(node, SourceGate::Ready);
         true
     }
 
@@ -346,7 +410,16 @@ impl SourceProofs {
                 }
                 // Do not include any proxy row of an original draw that would
                 // still have to emit a nonselected instance.
-                if included != range_rows(draw.rows) {
+                let total = range_rows(draw.rows);
+                if included != total {
+                    self.gate(
+                        *node,
+                        SourceGate::MixedCut {
+                            draw: draw.entity,
+                            covered: included,
+                            total,
+                        },
+                    );
                     return None;
                 }
                 let rows = basis.rows(

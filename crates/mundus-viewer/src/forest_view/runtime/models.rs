@@ -40,7 +40,63 @@ pub(super) struct ModelProbe {
     pub(super) ready: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GeometryGate {
+    LayoutPending,
+    ForeignBasis,
+    Empty,
+    Grazing,
+    Allocations { ready: usize, expected: usize },
+    GpuPending,
+    Ready,
+}
+
+impl Node {
+    fn gate(
+        &self,
+        basis: &CanonicalSlabs,
+        frustum: &bevy::camera::primitives::Frustum,
+    ) -> GeometryGate {
+        use GeometryGate::*;
+        if !self.basis.same_basis(basis) {
+            return ForeignBasis;
+        }
+        let Some(bounds) = self.layout.bounds else {
+            return Empty;
+        };
+        let aabb = bevy::camera::primitives::Aabb::from_min_max(
+            Vec3::from_array(bounds.min),
+            Vec3::from_array(bounds.max),
+        );
+        if !frustum.contains_aabb_identity(&aabb) {
+            return Grazing;
+        }
+        if self.buffers.len() != self.layout.draws.len() {
+            return Allocations {
+                ready: self.buffers.len(),
+                expected: self.layout.draws.len(),
+            };
+        }
+        if !self.ready.load(Ordering::Acquire) {
+            return GpuPending;
+        }
+        Ready
+    }
+}
+
 impl Models {
+    pub(super) fn gate(
+        &self,
+        node: HlodNode,
+        basis: &CanonicalSlabs,
+        frustum: &bevy::camera::primitives::Frustum,
+    ) -> GeometryGate {
+        self.nodes
+            .get(&node)
+            .map_or(GeometryGate::LayoutPending, |node| {
+                node.gate(basis, frustum)
+            })
+    }
     pub(super) fn resolve_one(
         &mut self,
         order: impl IntoIterator<Item = (HlodNode, Arc<CanonicalSlabs>)>,
@@ -151,17 +207,8 @@ impl Models {
         commands: &mut Commands,
     ) -> Option<Box<[Arc<Model>]>> {
         let staged = self.nodes.get_mut(&node)?;
-        let bounds = staged.layout.bounds?;
-        let aabb = bevy::camera::primitives::Aabb::from_min_max(
-            Vec3::from_array(bounds.min),
-            Vec3::from_array(bounds.max),
-        );
         // A wider grazing cut remains ordinary pending its exact per-run range plan.
-        if !staged.basis.same_basis(basis)
-            || !frustum.contains_aabb_identity(&aabb)
-            || !staged.ready.load(Ordering::Acquire)
-            || staged.buffers.len() != staged.layout.draws.len()
-        {
+        if staged.gate(basis, frustum) != GeometryGate::Ready {
             return None;
         }
         Some(

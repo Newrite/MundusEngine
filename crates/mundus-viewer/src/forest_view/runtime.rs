@@ -49,8 +49,12 @@ pub(crate) fn install(app: &mut App) {
         return;
     }
     if bevy::pbr::install_static_mesh_primary_steady(app) {
-        app.init_resource::<ForestRuntime>();
-        driver::install(app);
+        let trace = std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() == Ok("1");
+        app.insert_resource(ForestRuntime {
+            source: SourceProofs::new(trace),
+            ..Default::default()
+        });
+        driver::install(app, trace);
     }
 }
 
