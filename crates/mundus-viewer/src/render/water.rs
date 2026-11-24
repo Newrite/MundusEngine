@@ -53,6 +53,12 @@ impl WaterBounds {
 #[derive(Component)]
 struct WaterMirror;
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PreparePlanarCamera;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PreparePlanarDemand;
+
 #[derive(Default)]
 struct ScreenOwner {
     room: Option<((Entity, u64, u64), u32, bool)>,
@@ -72,11 +78,74 @@ pub(crate) struct Mirror {
     // even if the new space occupies exactly the same coordinates.
     owner: Option<MirrorOwner>,
     generation: u64,
+    forest_hlod: bool,
+}
+
+/// Current camera recipe, checked again against the extracted camera before draw admission.
+pub(crate) struct ForestCapture {
+    pub link: PlanarWaterLink,
+    pub root: Entity,
+    pub pose: Transform,
+    pub size: UVec2,
+    pub projection: PerspectiveProjection,
 }
 
 impl Mirror {
     pub(crate) fn demand(&self) -> Option<&TextureView> {
         self.request.as_ref().map(|request| &request.demand)
+    }
+
+    pub(crate) fn forest_capture(&self) -> Option<ForestCapture> {
+        if !self.forest_hlod {
+            return None;
+        }
+        let request = self.request.as_ref()?;
+        let owner = self.owner.as_ref()?;
+        let (mirror, target, size) = self.producer.as_ref()?;
+        if owner.room.0 != request.root || request.size != *size {
+            return None;
+        }
+        let mut projection = request.projection.clone();
+        projection.update(size.x as f32, size.y as f32);
+        Some(ForestCapture {
+            link: PlanarWaterLink {
+                eye: owner.eye,
+                mirror: *mirror,
+                eye_target: owner.target,
+                mirror_target: target.id(),
+                revision: self.generation,
+                plane_height: request.height,
+            },
+            root: request.root,
+            pose: request.pose,
+            size: *size,
+            projection,
+        })
+    }
+
+    /// Recheck the inputs which can withdraw or replace the current camera at
+    /// its later Update. An old target or link is never sufficient for demand.
+    pub(crate) fn forest_capture_for_demand(
+        &self,
+        stream: &Stream,
+        terrain: &crate::terrain::TerrainStream,
+        pilot: &Pilot,
+    ) -> Result<ForestCapture, &'static str> {
+        let capture = self.forest_capture().ok_or("no current ordinary mirror camera recipe")?;
+        let owner = self.owner.as_ref().ok_or("no ordinary mirror owner")?;
+        if owner.crossing != pilot.crossings || owner.plane != capture.link.plane_height.to_bits() {
+            return Err("current mirror crossing or water plane changed");
+        }
+        let room = stream.planar_source_room(
+                &pilot.space,
+                capture.link.eye,
+                terrain,
+                capture.pose.translation,
+            ).ok_or("current mirror room or terrain is unready")?;
+        if room != owner.room {
+            return Err("current mirror room revision changed");
+        }
+        Ok(capture)
     }
 }
 
@@ -118,17 +187,20 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
             Update,
             update_demand
                 .after(super::update_views)
+                .in_set(PreparePlanarDemand)
                 .before(crate::stream::update_placement_demand),
         );
         if let Some(policy) = water.compact_planar {
             compact::install(app, policy);
             return;
         }
+        app.world_mut().resource_mut::<Mirror>().forest_hlod = water.planar_forest_hlod;
         app.add_systems(
             Update,
             update_capture
                 .after(update_demand)
-                .after(crate::terrain::update),
+                .after(crate::terrain::update)
+                .in_set(PreparePlanarCamera),
         )
         .add_systems(
             PostUpdate,

@@ -1,19 +1,21 @@
 use std::cell::RefCell;
 use std::env;
 use std::error::Error;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use mundus_cook::mesh;
 use mundus_cook::source_provenance::{self, AuthoringProvenance};
-use mundus_vfs::{Mount, ResourceFingerprint, Vfs, publish, validate_key};
+use mundus_cook::staged_file;
+use mundus_vfs::{Mount, ResourceFingerprint, Vfs, publish};
 use mundus_world::{CookOptions, PackedPlacementStartup, USER_LAYER_KEY};
 
 mod cache;
+mod forest_world;
 mod hlod_command;
-mod mesh;
 mod sun_horizon;
 mod texture;
 use cache::ProductCache;
@@ -160,6 +162,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             start.elapsed().as_secs_f64()
         );
     } else {
+        let forest = options.placement_pages
+            && forest_world::stage_settings(&base, stage.path(), provenance.as_ref())?;
         let mut cache = ProductCache::open(destination.join(".cook-cache"))?;
         options.cook_cached_to(read, write, copy, |product, key, compile| {
             cache.product(product, key, compile)
@@ -172,7 +176,11 @@ fn run() -> Result<(), Box<dyn Error>> {
 
         let staged = Vfs::new(vec![Mount::loose(stage.path())?]);
         let start = Instant::now();
-        let stats = publish(&staged, destination)?;
+        let stats = if forest {
+            forest_world::publish_world(staged, destination)?
+        } else {
+            publish(&staged, destination)?
+        };
         println!(
             "Prepared records in {:.3} s and published in {:.3} s. Scene products built={} reused={}. Terrain page products built={} reused={}. Terrain tile products built={} reused={}. {stats:?}",
             cook_time.as_secs_f64(),
@@ -214,13 +222,4 @@ fn require_fresh_destination(destination: &Path) -> io::Result<()> {
             format!("destination already exists: {}", destination.display()),
         )),
     }
-}
-
-fn staged_file(directory: &Path, key: &str) -> io::Result<File> {
-    validate_key(key)?;
-    let path = directory.join(key);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    OpenOptions::new().write(true).create_new(true).open(path)
 }

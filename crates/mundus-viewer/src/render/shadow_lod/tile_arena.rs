@@ -6,7 +6,7 @@ use super::{
     tile_payload::{
         CasterAlpha, CasterGeometry, PayloadError, ShadowPagePayloads, ShadowPageSource,
     },
-    tile_selected::SelectedOpaqueWriter,
+    tile_selected::SelectedOpaqueCohort,
 };
 use mundus_world::{MeshGeometry, MipTail, PlacementPageId, PlacementPages, TextureLayout};
 use std::{
@@ -95,7 +95,7 @@ impl AlphaMipDigests {
 }
 
 pub struct CasterArenaUpload {
-    pub(super) selected: Option<Arc<SelectedOpaqueWriter>>,
+    pub(super) selected: Option<Arc<SelectedOpaqueCohort>>,
     pub source: ShadowPageSource,
     pub payloads: ShadowPagePayloads,
     pub pages: BTreeMap<PlacementPageId, PageUpload>,
@@ -137,7 +137,7 @@ pub fn build_caster_upload(
 /// Builds the same packed raster inputs under one retained physical writer address.
 pub(super) fn build_selected_caster_upload(
     source: &ShadowPageSource,
-    writer: Arc<SelectedOpaqueWriter>,
+    writer: Arc<SelectedOpaqueCohort>,
     grid: Arc<TileGrid>,
     apron: u32,
     limits: ArenaLimits,
@@ -146,13 +146,13 @@ pub(super) fn build_selected_caster_upload(
     if !Arc::ptr_eq(source.placements(), writer.placements()) || !writer.assets_current() {
         return Err(ArenaError::UnavailableCaster);
     }
-    let source = source.select(writer.page().clone())?;
+    let source = source.select(writer.pages.clone())?;
     build_upload(source, Some(writer), grid, apron, limits, &[], cancel)
 }
 
 fn build_upload(
     source: ShadowPageSource,
-    selected: Option<Arc<SelectedOpaqueWriter>>,
+    selected: Option<Arc<SelectedOpaqueCohort>>,
     grid: Arc<TileGrid>,
     apron: u32,
     limits: ArenaLimits,

@@ -21,22 +21,29 @@ mod source;
 mod tests;
 
 enum Worker {
-    Source(Task<Result<(ResolvedPlacements, Arc<source::Verified>), String>>),
+    Source(Task<Result<AcceptedSource, String>>),
     Cook(Task<Result<PreparedHlodCook, String>>),
     Publish(Task<Result<HlodCookReceipt, String>>),
 }
 
 enum Completed {
-    Source(ResolvedPlacements, Arc<source::Verified>),
+    Source(AcceptedSource),
     Cook(PreparedHlodCook),
     Publish(HlodCookReceipt),
+}
+
+struct AcceptedSource {
+    resolved: ResolvedPlacements,
+    proof: Arc<source::Verified>,
+    forest: Option<forest::Changes>,
 }
 
 impl Worker {
     fn poll(&mut self) -> Option<Result<Completed, String>> {
         match self {
-            Self::Source(task) => block_on(poll_once(task))
-                .map(|result| result.map(|(pages, proof)| Completed::Source(pages, proof))),
+            Self::Source(task) => {
+                block_on(poll_once(task)).map(|result| result.map(Completed::Source))
+            }
             Self::Cook(task) => block_on(poll_once(task)).map(|result| result.map(Completed::Cook)),
             Self::Publish(task) => {
                 block_on(poll_once(task)).map(|result| result.map(Completed::Publish))
@@ -147,6 +154,7 @@ impl Rebuild {
             scene_key,
             &self.output,
             grant,
+            self.forest.is_some(),
         )?);
         Ok(())
     }
@@ -266,7 +274,7 @@ impl Rebuild {
             self.worker = None;
             if self.request == Some(issued) && issued.source_generation == revision && resident {
                 let current = match &result {
-                    Ok(Completed::Source(_, proof)) => proof.current(),
+                    Ok(Completed::Source(source)) => source.proof.current(),
                     _ => self.verified.as_ref().is_none_or(|proof| proof.current()),
                 };
                 if !current {
@@ -276,7 +284,11 @@ impl Rebuild {
                     return;
                 }
                 match result {
-                    Ok(Completed::Source(resolved, proof)) => {
+                    Ok(Completed::Source(AcceptedSource {
+                        resolved,
+                        proof,
+                        forest: changes,
+                    })) => {
                         if self.accept_source(issued, resolved.pages, world) {
                             info!(
                                 space = %self.target.space,
@@ -286,11 +298,18 @@ impl Rebuild {
                                 writes = ?resolved.publication,
                                 "editor accepted current effective HLOD placement pages"
                             );
+                            if let (Some(forest), Some(pages), Some(changes)) =
+                                (&mut self.forest, &self.pages, changes)
+                            {
+                                forest.accept_source(
+                                    pages.clone(),
+                                    resolved.authority,
+                                    changes,
+                                    &proof,
+                                );
+                            }
                             self.verified = Some(proof);
                             self.next_source_file = 0;
-                            if let (Some(forest), Some(pages)) = (&mut self.forest, &self.pages) {
-                                forest.accept_source(pages.clone(), resolved.authority);
-                            }
                         }
                     }
                     Ok(Completed::Cook(work)) if self.pages.is_some() => {
@@ -361,13 +380,24 @@ impl Rebuild {
         let output = self.output.clone();
         let sequence = self.sequence.clone();
         let verified = self.verified.clone();
+        let forest = self.forest.as_ref().map(forest::Rebuild::diff_input);
         self.source_issued = true;
         self.status = "Resolving current editor HLOD placement pages".into();
         self.worker = Some((
             request,
             Worker::Source(IoTaskPool::get().spawn(async move {
-                source.resolve(verified, &target, &output, snapshot, || {
-                    sequence.load(Ordering::Acquire) == request.sequence
+                let footprint = forest.as_ref().map(|input| input.footprint(&snapshot));
+                let current = || sequence.load(Ordering::Acquire) == request.sequence;
+                let (resolved, proof) =
+                    source.resolve(verified, &target, &output, snapshot, current)?;
+                let forest = forest
+                    .zip(footprint)
+                    .map(|(input, footprint)| input.changes(&resolved.pages, footprint, current))
+                    .transpose()?;
+                Ok(AcceptedSource {
+                    resolved,
+                    proof,
+                    forest,
                 })
             })),
         ));

@@ -1,6 +1,7 @@
 //! Measure rigid C3 inputs whose whole authored bounds miss the current receivers.
 //! No depth limit toward the sun: an arbitrarily distant up-sun blocker may contribute.
 use super::*;
+use crate::render::shadow_lod::near_receiver::{NearCaster, NearReceiverRefinement};
 use bevy::{
     app::SubApp,
     camera::{
@@ -13,7 +14,7 @@ use bevy::{
     mesh::{morph::MorphWeights, skinning::SkinnedMesh},
     render::{
         camera::TemporalJitter,
-        sync_world::MainEntity,
+        sync_world::{MainEntity, RenderEntity},
         view::{RenderExtractedShadowMapVisibleEntities, collect_visible_cpu_culled_entities},
     },
 };
@@ -106,6 +107,29 @@ impl Slabs {
         Self { origin, planes }
     }
 
+    fn for_near_receivers(g: &Geometry) -> Option<Self> {
+        if g.stock.row(3) != Vec4::W {
+            return None;
+        }
+        let depth = g.stock.row(2).truncate().as_dvec3().try_normalize()?;
+        let mut footprint = Self::new(g);
+        // Stock C3 uses reverse Z. A box wholly below the receiver depth can
+        // never occlude this slice, even when it overlaps in the light plane.
+        let receiver_min = g
+            .corners
+            .iter()
+            .map(|corner| depth.dot(corner.as_dvec3() - footprint.origin))
+            .fold(f64::INFINITY, f64::min);
+        let bias =
+            f64::from(g.owner.normal_bias.abs()) * f64::from(g.texel) * std::f64::consts::SQRT_2
+                + f64::from(g.owner.depth_bias.abs())
+                + f64::from(g.pixel_guard_m);
+        footprint
+            .planes
+            .push((depth, receiver_min - bias, f64::INFINITY));
+        Some(footprint)
+    }
+
     pub(super) fn outside(&self, aabb: &Aabb) -> bool {
         let center = aabb.center.as_dvec3();
         let half = aabb.half_extents.as_dvec3();
@@ -122,6 +146,25 @@ impl Slabs {
     }
 }
 
+fn interior_corners(corners: [Vec3; 8], stock: [f32; 2], near: [f32; 2]) -> Option<[Vec3; 8]> {
+    let [first, last] = stock.map(f64::from);
+    let [start, end] = near.map(f64::from);
+    if !(first.is_finite() && last.is_finite() && first < start && start < end && end < last) {
+        return None;
+    }
+    let weights = [
+        (start - first) / (last - first),
+        (end - first) / (last - first),
+    ];
+    Some(std::array::from_fn(|i| {
+        let ray = i & 3;
+        corners[ray]
+            .as_dvec3()
+            .lerp(corners[ray + 4].as_dvec3(), weights[i >> 2])
+            .as_vec3()
+    }))
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -134,9 +177,20 @@ pub(super) fn sample(
     culling: Option<Res<Culling>>,
     current: Res<Extracted>,
     lights: Extract<Query<&CascadesVisibleEntities>>,
+    frame: Extract<Res<bevy::diagnostic::FrameCount>>,
+    materials: Extract<Option<Res<Assets<StandardMaterial>>>>,
     rigid: Extract<
         Query<
-            (&Aabb, &GlobalTransform),
+            (
+                &Aabb,
+                &GlobalTransform,
+                Option<(
+                    &RenderEntity,
+                    &Mesh3d,
+                    &MeshMaterial3d<StandardMaterial>,
+                    &StaticMeshInstances,
+                )>,
+            ),
             (
                 With<StaticMeshInstances>,
                 With<MeshMaterial3d<StandardMaterial>>,
@@ -148,6 +202,7 @@ pub(super) fn sample(
         >,
     >,
     mut out: ResMut<FootprintSample>,
+    mut refinement: Option<ResMut<NearReceiverRefinement>>,
 ) {
     let started = std::time::Instant::now();
     out.view = None;
@@ -158,6 +213,10 @@ pub(super) fn sample(
         .and_then(|v| v.requested_frame())
         .filter(|frame| *frame == meshes.frame());
     out.outside.clear();
+    if let Some(refinement) = &mut refinement {
+        refinement.casters.clear();
+        refinement.view = None;
+    }
     if culling.is_none()
         && !route.as_ref().is_some_and(|route| {
             let row = route.recorded_rows();
@@ -180,13 +239,53 @@ pub(super) fn sample(
         return;
     };
     let slabs = Slabs::new(g);
+    let mut near = refinement
+        .as_deref_mut()
+        .filter(|_| culling.is_some())
+        .and_then(|refinement| {
+            let mut narrow = g.clone();
+            narrow.corners =
+                interior_corners(g.corners, g.owner.split, refinement.policy.receiver_depth_m)?;
+            let footprint = Slabs::for_near_receivers(&narrow)?;
+            refinement.frame = frame.0;
+            refinement.view = Some(id);
+            refinement.clip = g.stock.to_cols_array().map(f32::to_bits);
+            refinement.size = g.owner.size;
+            refinement.bias = [g.owner.depth_bias.to_bits(), g.owner.normal_bias.to_bits()];
+            refinement.texel = g.stock_texel;
+            refinement.elevation = (g.owner.rotation * Vec3::Z).y.abs();
+            Some((refinement, footprint))
+        });
     for &entity in &groups.entities {
-        if let Ok((aabb, transform)) = rigid.get(entity)
+        if let Ok((aabb, transform, binding)) = rigid.get(entity)
             && transform.affine() == Affine3A::IDENTITY
         {
             out.tested += 1;
             if slabs.outside(aabb) {
                 out.outside.insert(entity);
+            } else if let Some((refinement, footprint)) = &mut near
+                && refinement.casters.len() < refinement.policy.max_groups.get() as usize
+                && let Some((render, mesh, material, instances)) = binding
+                && refinement.ready_meshes.contains(&mesh.0.id())
+                && materials
+                    .as_ref()
+                    .and_then(|assets| assets.get(&material.0))
+                    .is_some_and(|material| material.alpha_mode == AlphaMode::Opaque)
+                && aabb.center.is_finite()
+                && aabb.half_extents.is_finite()
+                && aabb.half_extents.min_element() >= 0.
+                && !footprint.outside(aabb)
+                && let Ok(count) = u32::try_from(instances.transforms().len())
+            {
+                refinement.casters.push(NearCaster {
+                    main: entity,
+                    render: render.id(),
+                    mesh: mesh.0.id(),
+                    material: material.0.id(),
+                    poses: instances.pose_lifetime(),
+                    instances: count,
+                    scale: instances.max_scale(),
+                });
             }
         }
     }
@@ -293,6 +392,70 @@ fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interior_receiver_span_rejects_leading_split_and_far_boundary() {
+        let points = std::array::from_fn(|i| {
+            let z = if i < 4 { 2.0 } else { 20.0 };
+            Vec3::new(if i & 1 == 0 { -z } else { z }, z, -z)
+        });
+        for unsupported in [[1., 3.], [2., 4.], [3., 20.], [19., 21.]] {
+            assert!(interior_corners(points, [2., 20.], unsupported).is_none());
+        }
+        let inside = interior_corners(points, [2., 20.], [3., 5.]).unwrap();
+        assert_eq!(inside[0], Vec3::new(-3., 3., -3.));
+        assert_eq!(inside[7], Vec3::new(5., 5., -5.));
+    }
+
+    #[test]
+    fn broad_receiver_overlap_does_not_make_a_group_near() {
+        let points = std::array::from_fn(|i| {
+            let z = if i < 4 { 2.0 } else { 20.0 };
+            Vec3::new(
+                if i & 1 == 0 { -z } else { z },
+                if i & 2 == 0 { -z } else { z },
+                -z,
+            )
+        });
+        let mut geometry = Geometry {
+            owner: Owner {
+                view: RetainedViewEntity::new(
+                    Entity::PLACEHOLDER.into(),
+                    Some(Entity::PLACEHOLDER.into()),
+                    3,
+                ),
+                viewport: UVec2::splat(1024),
+                size: 1024,
+                rotation: Quat::IDENTITY,
+                projection: Mat4::IDENTITY,
+                split: [2., 20.],
+                filter: ShadowFilteringMethod::Gaussian,
+                normal_bias: 0.,
+                depth_bias: 0.,
+            },
+            corners: points,
+            stock: Mat4::IDENTITY,
+            producer: Mat4::IDENTITY,
+            stock_texel: 0.1,
+            texel: 0.1,
+            pixel_guard_m: 0.1,
+            margin: Vec3::ZERO,
+        };
+        let broad = Slabs::new(&geometry);
+        geometry.corners = interior_corners(points, geometry.owner.split, [3., 5.]).unwrap();
+        let near = Slabs::for_near_receivers(&geometry).unwrap();
+        let caster = |x, z| Aabb {
+            center: Vec3::new(x, 0., z).into(),
+            half_extents: Vec3::splat(0.2).into(),
+        };
+        assert!(!broad.outside(&caster(10., 500.)));
+        assert!(near.outside(&caster(10., 500.)));
+        assert!(!near.outside(&caster(2., 500.)));
+        assert!(near.outside(&caster(2., -50.)));
+        assert!(!near.outside(&caster(2., -5.2)));
+        assert!(!broad.outside(&caster(2., -50.)));
+    }
+
     #[test]
     fn returning_caster_and_disabled_filter_reenter_the_existing_phase() {
         use bevy::render::view::RenderVisibleEntitiesClass;

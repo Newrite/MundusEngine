@@ -36,7 +36,10 @@ pub use crate::residency::Budgets;
 use crate::{
     Pilot,
     config::texture_retention::TextureRetention,
-    stream::{PlacementDemand, Stream},
+    stream::{
+        PlacementDemand, Stream,
+        forest_projection::{ForestProjectionCache, ForestProjectionPass},
+    },
 };
 use retention::{HeldTextures, Hold, RetentionFrame, RoomTextures};
 pub(crate) use tail::ResidentShadowTail;
@@ -469,14 +472,49 @@ impl TextureStream {
         }
     }
 
-    fn update_demand(&mut self, projected: &PlacementDemand) {
+    pub(crate) fn apply_placement_demand(
+        &mut self,
+        projected: &PlacementDemand,
+        forest: Option<&ForestProjectionCache>,
+    ) {
+        self.update_demand(
+            projected,
+            ForestProjectionPass::ALL.map(|pass| projected.forest_texture_pixels(pass, forest)),
+        );
+    }
+
+    fn update_demand(
+        &mut self,
+        projected: &PlacementDemand,
+        forest_floors: [Option<&BTreeMap<usize, u32>>; 2],
+    ) {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.demand").entered();
         let mut changes = Vec::new();
-        for (&slot, pixels) in &projected.textures {
+        let [main_floor, reflected_floor] = forest_floors;
+        let floor = |slot: usize| {
+            main_floor.and_then(|floors| floors.get(&slot)).copied()
+                .max(reflected_floor.and_then(|floors| floors.get(&slot)).copied())
+        };
+        let extra = main_floor
+            .into_iter()
+            .flat_map(|floors| floors.keys())
+            .chain(
+                reflected_floor.into_iter().flat_map(|floors| floors.keys())
+                    .filter(|&slot| main_floor.is_none_or(|floors| !floors.contains_key(slot))),
+            )
+            .filter(|&slot| !projected.textures.contains_key(slot));
+        for &slot in projected.textures.keys().chain(extra) {
+            let (main_pixels, portal_pixels) = projected
+                .textures
+                .get(&slot)
+                .map_or((None, None), |pixels| (pixels.main_room(), pixels.portal));
             let meta = &self.metadata[slot];
             let mut next = Demand::default();
-            for (main, size) in [(true, pixels.main_room()), (false, pixels.portal)] {
+            for (main, size) in [
+                (true, main_pixels.max(floor(slot))),
+                (false, portal_pixels),
+            ] {
                 if let Some(size) = size {
                     next.add(main, size, meta.mip(size));
                 }
@@ -489,7 +527,7 @@ impl TextureStream {
         // Keep the previous deterministic trace order: changed slots, then removed slots.
         changes.sort_unstable_by_key(|&(slot, _)| slot);
         self.demands.retain(|slot, _| {
-            let keep = projected.textures.contains_key(slot);
+            let keep = projected.textures.contains_key(slot) || floor(*slot).is_some();
             if !keep {
                 changes.push((*slot, None));
             }
@@ -951,6 +989,7 @@ pub fn update(
     stream: Res<Stream>,
     pilot: Res<Pilot>,
     projected: Res<PlacementDemand>,
+    forest: Option<Res<ForestProjectionCache>>,
     retention: Res<TextureRetention>,
     time: Res<Time<Real>>,
     mut textures: ResMut<TextureStream>,
@@ -978,7 +1017,7 @@ pub fn update(
             .map(|(space, slot, material)| (slot, space == pilot.space, material)),
         &mut stream_state.resident,
     );
-    textures.update_demand(&projected);
+    textures.apply_placement_demand(&projected, forest.as_deref());
     let mask_slots = textures.shadow_tail_retention.as_ref().and_then(|request| {
         let (room, placements) = stream.placement_page_source(&pilot.space)?;
         (room == request.room

@@ -1,0 +1,280 @@
+use super::*;
+use ForestDiscoveryIntent::{Current, Near, Prefetch};
+use HlodLevel::{Cell256, Cell512, Cell1024};
+use mundus_world::hlod::selection::HlodDistanceBand;
+
+const BUDGET: ForestDiscoveryBudget = ForestDiscoveryBudget {
+    max_visits: 64,
+    max_candidates: 16,
+};
+
+type Shard = (PlacementPageId, Bounds, u64, u64);
+
+fn shard(cell: [i128; 2], shard: u64, min_x: f32, max_x: f32) -> Shard {
+    (
+        PlacementPageId { cell, shard },
+        Bounds {
+            min: [min_x, 0.0, 0.0],
+            max: [max_x, 20.0, 1.0],
+        },
+        4,
+        128,
+    )
+}
+
+fn index(shards: impl IntoIterator<Item = Shard>) -> Result<ForestDiscovery, WorldError> {
+    let bands = HlodDistanceBands::new(
+        [
+            (250.0, 225.0, 235.0),
+            (600.0, 550.0, 575.0),
+            (1500.0, 1400.0, 1450.0),
+            (4000.0, 3700.0, 3850.0),
+        ]
+        .map(|(enter, exit, prefetch)| {
+            HlodDistanceBand::new(enter, exit, prefetch, prefetch).unwrap()
+        }),
+    )?;
+    ForestDiscovery::from_shards(
+        ResourceFingerprint {
+            len: 122,
+            digest: [7; 32],
+        },
+        [4; 32],
+        HlodRequest {
+            source_generation: 1,
+            sequence: 2,
+        },
+        bands,
+        shards,
+    )
+}
+
+#[test]
+fn preserves_canonical_shards_and_negative_root_order() {
+    let first = shard([-4, -4], 0, -1030.0, -1000.0);
+    let second = shard([-4, -4], 2, -1020.0, -995.0);
+    let last = shard([-1, -1], 0, -100.0, -80.0);
+    let index = index([first, second, last]).unwrap();
+    let report = index
+        .query(
+            &mut ForestDiscoveryCursor::default(),
+            [6000.0, 0.0, 0.0],
+            BUDGET,
+            |_| true,
+            |_| HlodCoverage::Source,
+            |candidate| {
+                assert_eq!(candidate.node, HlodNode::new(Cell1024, [-1, -1]).unwrap());
+                assert_eq!(candidate.intent, Current);
+                assert_eq!(candidate.bounds, union(first.1, last.1));
+                assert_eq!(candidate.source.rows_upper_bound, 12);
+                assert_eq!(candidate.source.source_bytes, 384);
+                let slabs = candidate.source.slabs().collect::<Vec<_>>();
+                assert_eq!(slabs.len(), 16);
+                assert_eq!(
+                    slabs.iter().map(|slab| slab.node.xz()).collect::<Vec<_>>(),
+                    [
+                        [-4, -4],
+                        [-4, -3],
+                        [-3, -4],
+                        [-3, -3],
+                        [-4, -2],
+                        [-4, -1],
+                        [-3, -2],
+                        [-3, -1],
+                        [-2, -4],
+                        [-2, -3],
+                        [-1, -4],
+                        [-1, -3],
+                        [-2, -2],
+                        [-2, -1],
+                        [-1, -2],
+                        [-1, -1],
+                    ],
+                );
+                assert_eq!(slabs[0].bounds, Some(union(first.1, second.1)));
+                assert_eq!(slabs[0].shards, [first.0, second.0]);
+                assert_eq!(slabs[0].rows_upper_bound, 8);
+                assert_eq!(slabs[0].source_bytes, 256);
+                assert_eq!(slabs[15].shards, [last.0]);
+                assert!(
+                    slabs[1..15]
+                        .iter()
+                        .all(|slab| slab.shards.is_empty() && slab.bounds.is_none())
+                );
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(report.admitted, 1);
+    assert!(!report.truncated);
+}
+
+#[test]
+fn a_visible_grazing_shard_counts_but_the_gap_between_slabs_does_not() {
+    let index = index([shard([0, 0], 0, -8.0, 10.0), shard([3, 0], 0, 780.0, 800.0)]).unwrap();
+    for (x, admitted) in [(350.0, 0), (-8.0, 1), (800.0, 1)] {
+        let report = index
+            .query(
+                &mut ForestDiscoveryCursor::default(),
+                [6000.0, 0.0, 0.0],
+                BUDGET,
+                |bounds| bounds.min[0] <= x && x <= bounds.max[0],
+                |_| HlodCoverage::Source,
+                |candidate| {
+                    assert_eq!(candidate.node.level(), Cell1024);
+                    assert_eq!(
+                        candidate.distance,
+                        HlodDistance::from_meters(5200.0).unwrap()
+                    );
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(report.admitted, admitted);
+    }
+}
+
+#[test]
+fn bands_admit_disjoint_current_cuts_and_prefetch_the_adjacent_frontier() {
+    let index = index([shard([0, 0], 0, 0.0, 10.0)]).unwrap();
+    for (distance, previous_root, expected) in [
+        (130.0, HlodCoverage::Source, &[(Cell256, Near)][..]),
+        (575.0, HlodCoverage::Source, &[(Cell256, Near)]),
+        (600.0, HlodCoverage::Source, &[(Cell256, Current)]),
+        (
+            1450.0,
+            HlodCoverage::Source,
+            &[(Cell256, Current), (Cell512, Prefetch)],
+        ),
+        (1500.0, HlodCoverage::Source, &[(Cell512, Current)]),
+        (
+            3850.0,
+            HlodCoverage::Source,
+            &[(Cell512, Current), (Cell1024, Prefetch)],
+        ),
+        (4000.0, HlodCoverage::Source, &[(Cell1024, Current)]),
+        (
+            3850.0,
+            HlodCoverage::Proxy,
+            &[(Cell1024, Current), (Cell512, Prefetch)],
+        ),
+        (3700.0, HlodCoverage::Proxy, &[(Cell512, Current)]),
+    ] {
+        let mut found = Vec::new();
+        index
+            .query(
+                &mut ForestDiscoveryCursor::default(),
+                [-distance, 0.0, 0.0],
+                BUDGET,
+                |_| true,
+                |node| {
+                    if node.level() == Cell1024 {
+                        previous_root
+                    } else {
+                        HlodCoverage::Source
+                    }
+                },
+                |candidate| {
+                    found.push((candidate.node.level(), candidate.intent));
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            found, expected,
+            "distance {distance}, previous {previous_root:?}"
+        );
+    }
+}
+
+#[test]
+fn budgeted_walk_resumes_in_deterministic_order_and_restarts_for_a_new_index() {
+    let shard_at = |root: i128| {
+        shard(
+            [root * 4, 0],
+            0,
+            root as f32 * 1024.0,
+            root as f32 * 1024.0 + 2.0,
+        )
+    };
+    let world = index((0..12).map(shard_at)).unwrap();
+    let query = |current: &ForestDiscovery,
+                 cursor: &mut ForestDiscoveryCursor,
+                 budget,
+                 found: &mut Vec<_>| {
+        current
+            .query(
+                cursor,
+                [0.0; 3],
+                budget,
+                |_| true,
+                |_| HlodCoverage::Source,
+                |candidate| {
+                    found.push((candidate.node, candidate.intent));
+                    true
+                },
+            )
+            .unwrap()
+    };
+    let mut full = Vec::new();
+    let mut cursor = ForestDiscoveryCursor::default();
+    assert!(!query(&world, &mut cursor, BUDGET, &mut full).truncated);
+    assert_eq!(full.len(), 12);
+    let budget = ForestDiscoveryBudget {
+        max_visits: 3,
+        max_candidates: 1,
+    };
+    let mut partial = Vec::new();
+    loop {
+        let report = query(&world, &mut cursor, budget, &mut partial);
+        assert!(report.visited <= 3 && report.admitted <= 1);
+        if !report.truncated {
+            break;
+        }
+    }
+    assert_eq!(partial, full);
+
+    assert!(query(&world, &mut cursor, budget, &mut partial).truncated);
+    let other = index([shard_at(21)]).unwrap();
+    partial.clear();
+    assert!(!query(&other, &mut cursor, BUDGET, &mut partial).truncated);
+    assert_eq!(
+        partial,
+        [(HlodNode::new(Cell1024, [21, 0]).unwrap(), Current)]
+    );
+
+    cursor.reset();
+    let report = world
+        .query(
+            &mut cursor,
+            [0.0; 3],
+            BUDGET,
+            |_| false,
+            |_| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap();
+    assert_eq!(report.visited, 1);
+    assert_eq!(report.admitted, 0);
+    assert!(!report.truncated);
+}
+
+#[test]
+fn rejects_overflow_and_nonfinite_view_positions() {
+    let mut first = shard([0, 0], 0, 0.0, 10.0);
+    first.3 = u64::MAX;
+    assert!(index([first, shard([0, 0], 1, 0.0, 10.0)]).is_err());
+    let empty = index([]).unwrap();
+    assert!(
+        empty
+            .query(
+                &mut ForestDiscoveryCursor::default(),
+                [f32::NAN; 3],
+                BUDGET,
+                |_| true,
+                |_| unreachable!(),
+                |_| unreachable!()
+            )
+            .is_err()
+    );
+}

@@ -1,5 +1,6 @@
 use super::*;
-use crate::{RenderMaterialInstances, StandardMaterial};
+use crate::{RenderMaterialInstances, StandardMaterial, WarmOpaqueShadowDraw};
+use bevy_asset::UntypedAssetId;
 use bevy_render::mesh::allocator::MeshBufferSlice;
 use core::ops::Range;
 
@@ -146,12 +147,28 @@ impl<'a> ShadowDrawGeometry<'a> {
 struct ShadowLodView {
     entity: Option<Entity>,
     targets: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
+    groups: Option<HashMap<MainEntity, ShadowGroupLod>>,
+}
+
+struct ShadowGroupLod {
+    source: AssetId<Mesh>,
+    material: AssetId<StandardMaterial>,
+    target: AssetId<Mesh>,
+}
+
+impl ShadowGroupLod {
+    fn matches(&self, source: AssetId<Mesh>, material: UntypedAssetId) -> bool {
+        self.source == source && self.material.untyped() == material
+    }
 }
 
 impl ShadowLodView {
     fn reset(&mut self, entity: Option<Entity>) {
         self.entity = entity;
         self.targets.clear();
+        if let Some(groups) = &mut self.groups {
+            groups.clear();
+        }
     }
 }
 
@@ -164,7 +181,7 @@ pub(super) fn compatible_static_mesh(
     count > 0 && count < source_count && compatible_static_layout(original, alternate)
 }
 
-pub(super) fn compatible_static_layout(original: &RenderMesh, alternate: &RenderMesh) -> bool {
+pub(crate) fn compatible_static_layout(original: &RenderMesh, alternate: &RenderMesh) -> bool {
     !(original.primitive_topology() != PrimitiveTopology::TriangleList
         || original.layout != alternate.layout
         || original.key_bits.bits() != alternate.key_bits.bits()
@@ -198,7 +215,7 @@ impl StaticMeshShadowLods {
 
     /// Discard last frame's eligibility, including when a camera or demand disappears.
     pub fn begin(&mut self, frame: u32, view: Option<Entity>) {
-        self.primary_frame = view.map(|_| frame);
+        self.primary_frame = Some(frame);
         self.primary.reset(view);
         if let Some(slots) = &mut self.additional {
             for slot in slots {
@@ -209,6 +226,20 @@ impl StaticMeshShadowLods {
 
     pub(crate) fn primary_current(&self, view: Entity, frame: u32) -> bool {
         self.primary_frame == Some(frame) && self.primary.entity == Some(view)
+    }
+
+    /// The early selector sealed this exact view in this frame, including a source fallback.
+    pub fn current_candidate(
+        &self,
+        view: Entity,
+        frame: u32,
+        source: AssetId<Mesh>,
+    ) -> Option<AssetId<Mesh>> {
+        if self.primary_frame != Some(frame) {
+            return None;
+        }
+        let slot = self.view(view)?;
+        Some(slot.targets.get(&source).copied().unwrap_or(source))
     }
 
     /// Register one of the three optional additional views for this frame.
@@ -260,6 +291,53 @@ impl StaticMeshShadowLods {
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
     ) -> bool {
+        self.insert_geometry(view, source, target, meshes, allocator, false)
+    }
+
+    /// Current full indexed vertex/index allocation for an authored rigid source or fallback.
+    pub fn resident_geometry_ready(
+        id: AssetId<Mesh>,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+    ) -> bool {
+        let Some(mesh) = meshes.get(id) else {
+            return false;
+        };
+        let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info else {
+            return false;
+        };
+        compatible_static_layout(mesh, mesh)
+            && mesh.vertex_count > 0
+            && count > 0
+            && allocator
+                .mesh_vertex_slice(&id)
+                .is_some_and(|s| s.range.len() >= mesh.vertex_count as usize)
+            && allocator
+                .mesh_index_slice(&id)
+                .is_some_and(|s| s.range.len() >= count as usize)
+    }
+
+    /// The owning shadow view selected an independently authored tier, which may be finer.
+    pub fn try_insert_resident(
+        &mut self,
+        view: Entity,
+        source: AssetId<Mesh>,
+        target: AssetId<Mesh>,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+    ) -> bool {
+        self.insert_geometry(view, source, target, meshes, allocator, true)
+    }
+
+    fn insert_geometry(
+        &mut self,
+        view: Entity,
+        source: AssetId<Mesh>,
+        target: AssetId<Mesh>,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+        independent: bool,
+    ) -> bool {
         let Some(slot) = (if self.primary.entity == Some(view) {
             Some(&mut self.primary)
         } else {
@@ -285,7 +363,17 @@ impl StaticMeshShadowLods {
         else {
             return false;
         };
-        if !compatible_static_mesh(original, alternate, *source_count, *count)
+        if independent {
+            if source == target || !compatible_static_layout(original, alternate) {
+                return false;
+            }
+            if ![source, target]
+                .into_iter()
+                .all(|id| Self::resident_geometry_ready(id, meshes, allocator))
+            {
+                return false;
+            }
+        } else if !compatible_static_mesh(original, alternate, *source_count, *count)
             || [source, target].into_iter().any(|id| {
                 allocator.mesh_vertex_slice(&id).is_none()
                     || allocator.mesh_index_slice(&id).is_none()
@@ -295,6 +383,55 @@ impl StaticMeshShadowLods {
         }
         slot.targets.insert(source, target);
         true
+    }
+
+    /// Refine one current opaque main C3 draw while leaving its broad
+    /// fallback intact. The caller certifies local receiver need and tier error.
+    pub fn try_insert_opaque_group_refinement(
+        &mut self,
+        proof: &WarmOpaqueShadowDraw,
+        target: AssetId<Mesh>,
+        remaining_index_references: u64,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+    ) -> Option<u64> {
+        let view = proof.observed_view();
+        let draw = proof.observed_draw();
+        if !self.primary_current(view.view, view.frame)
+            || view.retained.subview_index != 3
+            || self
+                .primary
+                .groups
+                .as_ref()
+                .is_some_and(|groups| groups.contains_key(&draw.entity))
+            || self.effective_candidate(draw.mesh) != draw.effective_mesh
+            || !Self::resident_geometry_ready(target, meshes, allocator)
+        {
+            return None;
+        }
+        let original = meshes.get(draw.mesh)?;
+        let alternate = meshes.get(target)?;
+        let RenderMeshBufferInfo::Indexed { count, .. } = alternate.buffer_info else {
+            return None;
+        };
+        if !compatible_static_layout(original, alternate) {
+            return None;
+        }
+        let extra = refinement_references(
+            u32::try_from(draw.indices.len()).ok()?,
+            count,
+            u32::try_from(draw.instances.len()).ok()?,
+            remaining_index_references,
+        )?;
+        self.primary.groups.get_or_insert_default().insert(
+            draw.entity,
+            ShadowGroupLod {
+                source: draw.mesh,
+                material: draw.material,
+                target,
+            },
+        );
+        Some(extra)
     }
 
     /// Effective alternate and index count for a ready direct static group.
@@ -308,17 +445,64 @@ impl StaticMeshShadowLods {
         meshes: &'a RenderAssets<RenderMesh>,
         allocator: &'a MeshAllocator,
     ) -> Option<ShadowDrawGeometry<'a>> {
-        let choice = self.view(view)?.targets.get(&source)?;
-        if materials.mesh_material(entity)?.type_id() != TypeId::of::<StandardMaterial>() {
+        let choices = self.view(view)?;
+        let material = materials.mesh_material(entity)?;
+        if material.type_id() != TypeId::of::<StandardMaterial>() {
             return None;
         }
-        ShadowDrawGeometry::get(*choice, meshes, allocator)
+        if let Some(group) = choices
+            .groups
+            .as_ref()
+            .and_then(|groups| groups.get(&entity))
+            && group.matches(source, material)
+            && let Some(geometry) = ShadowDrawGeometry::get(group.target, meshes, allocator)
+        {
+            return Some(geometry);
+        }
+        ShadowDrawGeometry::get(*choices.targets.get(&source)?, meshes, allocator)
     }
+}
+
+fn refinement_references(
+    fallback_indices: u32,
+    candidate_indices: u32,
+    members: u32,
+    remaining: u64,
+) -> Option<u64> {
+    let added = u64::from(candidate_indices.checked_sub(fallback_indices)?) * u64::from(members);
+    (added > 0 && added <= remaining).then_some(added)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_group_refinement_requires_the_same_current_source_and_material() {
+        let [source, other, target] = [1, 2, 3].map(|id| AssetId::Uuid {
+            uuid: bevy_asset::uuid::Uuid::from_u128(id),
+        });
+        let [material, other_material] = [4, 5].map(|id| AssetId::Uuid {
+            uuid: bevy_asset::uuid::Uuid::from_u128(id),
+        });
+        let group = ShadowGroupLod {
+            source,
+            material,
+            target,
+        };
+        assert!(group.matches(source, material.untyped()));
+        assert!(!group.matches(other, material.untyped()));
+        assert!(!group.matches(source, other_material.untyped()));
+    }
+
+    #[test]
+    fn receiver_refinement_charges_only_positive_added_indices_for_actual_instances() {
+        assert_eq!(refinement_references(12, 18, 4, 24), Some(24));
+        assert_eq!(refinement_references(12, 18, 4, 23), None);
+        assert_eq!(refinement_references(12, 6, 4, 99), None);
+        assert_eq!(refinement_references(12, 12, 4, 99), None);
+        assert_eq!(refinement_references(12, 18, 0, 99), None);
+    }
 
     #[test]
     fn additional_choices_are_bounded_view_local_and_cleared_each_frame() {

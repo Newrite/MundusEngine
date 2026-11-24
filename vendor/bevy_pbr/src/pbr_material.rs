@@ -1479,6 +1479,13 @@ impl Material for StandardMaterial {
     ) -> Result<(), SpecializedMeshPipelineError> {
         if let Some(fragment) = descriptor.fragment.as_mut() {
             let shader_defs = &mut fragment.shader_defs;
+            if key
+                .mesh_key
+                .contains(MeshPipelineKey::DEFERRED_PREPASS | MeshPipelineKey::MAY_DISCARD)
+                && crate::prepass::deferred_mask_coverage_requested()
+            {
+                shader_defs.push(crate::prepass::MASK_COVERAGE_SHADER_DEF.into());
+            }
 
             for (flags, shader_def) in [
                 (

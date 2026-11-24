@@ -245,6 +245,19 @@ pub enum RenderSystems {
 #[derive(ScheduleLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
 pub struct RenderStartup;
 
+/// Optional main/render-world handoff after device state has been updated and
+/// before entity synchronization and extraction. Install only in a renderer
+/// that owns this handoff.
+#[derive(Resource)]
+pub struct RenderExtractionGuard(pub fn(&mut World, &mut World));
+
+fn prepare_render_extraction(main: &mut World, render: &mut World) {
+    error_handler::update_state(main, render);
+    if let Some(guard) = render.get_resource::<RenderExtractionGuard>() {
+        (guard.0)(main, render);
+    }
+}
+
 /// Constructs a `T` resource with `from_world` and inserts it.
 pub fn init_gpu_resource<R: Resource + FromWorld>(world: &mut World) {
     let res = R::from_world(world);
@@ -394,7 +407,7 @@ impl Plugin for RenderPlugin {
             // We only create the render world and set up extraction if we
             // have a rendering backend available.
             app.add_plugins(ExtractPlugin::<RenderApp>::new(
-                error_handler::update_state,
+                prepare_render_extraction,
                 Render::base_schedule,
                 Render.intern(),
                 RenderSystems::ExtractCommands.intern(),

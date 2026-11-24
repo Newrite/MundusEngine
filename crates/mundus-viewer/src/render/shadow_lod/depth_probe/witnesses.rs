@@ -120,6 +120,15 @@ impl Snapshot {
         }
     }
 
+    pub(super) fn extract_partition(
+        &self,
+        partition: &mut super::cohort_partition::Partition,
+        main: &MainWorld,
+        row: u64,
+    ) {
+        partition.extract(main, row, &self.keys);
+    }
+
     pub(crate) fn active(&self, row: u64, view: bevy::render::view::RetainedViewEntity) -> bool {
         self.target
             .as_ref()

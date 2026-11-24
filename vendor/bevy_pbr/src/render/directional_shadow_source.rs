@@ -97,7 +97,8 @@ impl StaticShadowSeed {
             && (camera == primary_camera || linked_planar_camera(world, primary_camera, camera))
     }
 
-    pub(super) fn record<'pass>(&'pass self, pass: &mut TrackedRenderPass<'pass>) {
+    /// Record this seed's exact depth resolve (also used to inspect a committed seed in isolation).
+    pub fn record<'pass>(&'pass self, pass: &mut TrackedRenderPass<'pass>) {
         pass.set_render_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.inputs, &[]);
         pass.draw(0..6, 0..self.tiles.get());
@@ -123,7 +124,8 @@ pub struct StaticShadowViewOffer {
     pub seed: StaticShadowSeed,
 }
 
-pub(super) fn linked_planar_camera(world: &World, primary: Entity, mirror: Entity) -> bool {
+/// Verify the current reciprocal camera owners and their exact render targets.
+pub fn linked_planar_camera(world: &World, primary: Entity, mirror: Entity) -> bool {
     let Some(link) = world
         .get::<PlanarWaterReceiver>(primary)
         .map(|receiver| receiver.0)
@@ -375,12 +377,16 @@ pub(super) fn begin_queue(plans: &mut StaticShadowPlans, frame: u32) {
 
 /// Whether QueueMeshes already committed this view to static depth plus its residual.
 pub fn static_shadow_depth_queued(world: &World, view: &ShadowOverlayView) -> bool {
-    queued_seed(
-        world.get_resource::<StaticShadowPlans>(),
-        view.view,
-        view.frame,
-    )
-    .is_some_and(|(seed, _)| &seed.view == view)
+    queued_static_shadow_depth(world, view).is_some()
+}
+
+/// Borrow the exact seed and generation already committed by QueueMeshes for this view.
+pub fn queued_static_shadow_depth<'w>(
+    world: &'w World,
+    view: &ShadowOverlayView,
+) -> Option<(&'w StaticShadowSeed, StaticShadowDepthGeneration)> {
+    queued_seed(world.get_resource::<StaticShadowPlans>(), view.view, view.frame)
+        .filter(|(seed, _)| &seed.view == view)
 }
 
 pub(super) fn queued_seed(

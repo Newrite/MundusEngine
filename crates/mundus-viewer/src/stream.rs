@@ -52,18 +52,24 @@ use bevy::{
 use bevy_water::water::material::StandardWaterMaterial;
 pub(crate) use demand::{PlacementDemand, update_placement_demand};
 use mundus_vfs::Vfs;
+use mundus_world::hlod::{HlodNode, donors::geometry::GroupPlacementBases};
 use mundus_world::{
     BaseAlpha, BaseGeometry, LoadedAuthoringScene, Placement, PlacementPageId, PlacementPages,
     Primitive, SpaceScene, Sun,
 };
 use spatial::{PlacementHit, PlacementIndex, PlacementSubject};
+use forest_projection::ForestProjectionVisits;
+use forest_source::ForestPageResidual;
 
 mod authoring;
 #[cfg(test)]
 pub(crate) use authoring::tests::{test_app as test_editor_app, until as wait_for_editor_stream};
 mod batches;
 mod deferred;
+pub(crate) use deferred::DeferredReadiness;
 mod draw_lod;
+pub(crate) mod forest_projection;
+pub(crate) mod forest_source;
 #[cfg(test)]
 pub(crate) mod placement_page_tests;
 mod placement_pages;
@@ -290,6 +296,7 @@ struct PlacementDraws {
     texture_slots: Vec<usize>,
     mesh_groups: BTreeMap<usize, MeshGroup>,
     root: Entity,
+    mesh_binding_revision: u64,
     // Keep joint dirtiness out of the static placement and terrain tree.
     skinned_root: Option<Entity>,
     assets: Vec<DrawAsset>,
@@ -334,6 +341,7 @@ impl PlacementDraws {
             texture_slots: Vec::new(),
             mesh_groups: BTreeMap::new(),
             root,
+            mesh_binding_revision: 0,
             skinned_root: None,
             assets: Vec::new(),
             mesh_placements: Vec::new(),
@@ -416,6 +424,7 @@ struct MeshGroup {
     main_detail_savings: u64,
     main_visual: Option<MainVisualLods>,
     main_view_revision: Option<u64>,
+    forest_residual_only: bool,
     // Placements using the shared handle. Each spatial batch owns its member list.
     members: Vec<usize>,
     bound: Option<AssetId<Mesh>>,
@@ -502,10 +511,13 @@ pub struct Stream {
     placement_assets: PlacementAssets,
     resident: BTreeMap<String, Resident>,
     pub(crate) static_mesh_batch_gpu_bytes: u64,
+    forest_model_reservations: Vec<(Weak<()>, u64)>,
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
     pub(crate) static_mesh_batch_spatial_lod: bool,
     pub(crate) planar_lods: bool,
     pub(crate) static_mesh_batch_deferred: bool,
+    forest_leaf_batches: Option<ForestLeafBatches>,
+    forest_deferred_singletons: Option<ForestDeferredSingletons>,
     draw_lod_trace: Option<DrawLodTrace>,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
@@ -537,6 +549,18 @@ struct EffectivePlacementSource {
     pages: Arc<PlacementPages>,
     authority: [u8; 32],
     legacy_index_matches: bool,
+}
+
+struct ForestDeferredSingletons {
+    space: String,
+    parent: HlodNode,
+    source: Weak<PlacementPages>,
+    bases: Arc<GroupPlacementBases>,
+}
+
+struct ForestLeafBatches {
+    source: Weak<PlacementPages>,
+    bases: Arc<GroupPlacementBases>,
 }
 
 impl EffectivePlacementSource {
@@ -722,6 +746,17 @@ impl Stream {
         (self.aperture_ready && view.camera == camera && view.shadows).then_some(room.root)
     }
 
+    /// The base room and the eye must agree. Each covered placement page
+    /// proves its own preparation independently of neighboring pages.
+    pub(crate) fn ready_forest_room(&self, space: &str, camera: Entity) -> Option<Entity> {
+        let room = self.resident.get(space)?;
+        (self.aperture_ready
+            && room.covered()
+            && room.revision == room.requested_revision
+            && matches!(room.preparation, Preparation::Ready(view) if view.camera == camera))
+        .then_some(room.root)
+    }
+
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
             ray_environment: None,
@@ -743,10 +778,13 @@ impl Stream {
             placement_assets: default(),
             resident: BTreeMap::new(),
             static_mesh_batch_gpu_bytes: 0,
+            forest_model_reservations: Vec::new(),
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
             static_mesh_batch_spatial_lod: false,
             planar_lods: false,
             static_mesh_batch_deferred: false,
+            forest_leaf_batches: None,
+            forest_deferred_singletons: None,
             draw_lod_trace: None,
             skin_settings: default(),
             skin_seconds: 0.0,
@@ -1352,6 +1390,7 @@ impl Stream {
             let (entity, current, _) = &mut room.assets[placement.draw];
             if *current != Some(mesh.id()) {
                 room.ray_watch.invalidate();
+                room.mesh_binding_revision += 1;
             }
             let phase = prepared.rig.phase_seconds(name, &placement.record.id);
             crate::skin::install(commands, *entity, mesh, prepared, phase, self.skin_seconds);
@@ -1367,6 +1406,10 @@ impl Stream {
             trace.release(geometry.frame())?;
         }
         geometry.begin_main_detail_demand();
+        let forest =
+            projected.forest_for_binding(forest_projection::ForestProjectionPass::Main, self);
+        let trace_visits = demand::trace_forest_visits();
+        let mut visits = projected.visits;
         for (name, room) in &mut self.resident {
             bind_draw_geometry(
                 name,
@@ -1376,9 +1419,16 @@ impl Stream {
                 projected,
                 commands,
                 &mut self.draw_lod_trace,
+                None,
+                trace_visits,
+                &mut visits,
             )?;
             if let Some(pages) = &mut room.pages {
-                for page in pages.resident.values_mut() {
+                for (&id, page) in &mut pages.resident {
+                    let residual = forest
+                        .as_ref()
+                        .filter(|_| projected.is_main_space(name))
+                        .and_then(|cut| cut.page(id, page.draws.root));
                     bind_draw_geometry(
                         name,
                         &mut page.draws,
@@ -1387,12 +1437,28 @@ impl Stream {
                         projected,
                         commands,
                         &mut self.draw_lod_trace,
+                        residual,
+                        trace_visits,
+                        &mut visits,
                     )?;
                 }
             }
         }
         if let Some(trace) = &mut self.draw_lod_trace {
             trace.flush()?;
+        }
+        if trace_visits {
+            let reflected_sparse = projected
+                .forest_for_binding(forest_projection::ForestProjectionPass::Reflected, self)
+                .is_some();
+            info!(
+                frame = projected.application_frame,
+                geometry_frame = geometry.frame(),
+                sparse = forest.is_some(),
+                ?visits,
+                reflected_sparse,
+                "forest main Update visits"
+            );
         }
         Ok(())
     }
@@ -1577,15 +1643,115 @@ impl Stream {
     }
 
     fn static_batch_bytes(&self) -> u64 {
+        let left = self.forest_model_reservations.iter().fold(
+            self.static_mesh_batch_gpu_bytes,
+            |left, (lifetime, bytes)| {
+                if lifetime.strong_count() != 0 {
+                    left.saturating_sub(*bytes)
+                } else {
+                    left
+                }
+            },
+        );
         self.resident
             .values()
             .flat_map(Resident::draw_sets)
-            .fold(self.static_mesh_batch_gpu_bytes, |left, draws| {
+            .fold(left, |left, draws| {
                 left.saturating_sub(draws.static_draws.reserved_bytes)
             })
     }
+
+    pub(crate) fn reserve_forest_model_bytes(&mut self, bytes: u64) -> Option<Arc<()>> {
+        self.forest_model_reservations
+            .retain(|(lifetime, _)| lifetime.strong_count() != 0);
+        if bytes == 0
+            || bytes
+                > self
+                    .static_batch_bytes()
+                    .saturating_sub(self.page_work.reserved_static_bytes())
+        {
+            return None;
+        }
+        let lifetime = Arc::new(());
+        self.forest_model_reservations
+            .push((Arc::downgrade(&lifetime), bytes));
+        Some(lifetime)
+    }
+
+    pub(crate) fn forest_material(
+        &mut self,
+        color: [f32; 3],
+        alpha: BaseAlpha,
+        texture: Option<usize>,
+        assets: &mut Assets<StandardMaterial>,
+    ) -> Handle<StandardMaterial> {
+        self.placement_assets.material(
+            color,
+            alpha,
+            texture,
+            self.static_mesh_batch_deferred,
+            assets,
+        )
+    }
+
+    pub(crate) fn configure_forest_deferred_singletons(
+        &mut self,
+        source: &Arc<PlacementPages>,
+        parent: HlodNode,
+        bases: GroupPlacementBases,
+    ) -> Result<(), String> {
+        if !self.static_mesh_batch_deferred {
+            return Err("deferred forest singletons require static_mesh_batch_deferred".into());
+        }
+        self.forest_deferred_singletons = Some(ForestDeferredSingletons {
+            space: source.space().id.clone(),
+            parent,
+            source: Arc::downgrade(source),
+            bases: Arc::new(bases),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn configure_forest_leaf_batches(
+        &mut self,
+        source: &Arc<PlacementPages>,
+        bases: GroupPlacementBases,
+    ) {
+        self.forest_leaf_batches = Some(ForestLeafBatches {
+            source: Arc::downgrade(source),
+            bases: Arc::new(bases),
+        });
+    }
+
+    fn forest_leaf_bases(&self, source: &Arc<PlacementPages>) -> Option<Arc<GroupPlacementBases>> {
+        let scope = self.forest_leaf_batches.as_ref()?;
+        (scope.source.as_ptr() == Arc::as_ptr(source)).then(|| scope.bases.clone())
+    }
+
+    fn forest_singleton_bases(
+        &self,
+        space: &str,
+        page: PlacementPageId,
+        source: &Weak<PlacementPages>,
+    ) -> Option<Arc<GroupPlacementBases>> {
+        if !self.static_mesh_batch_deferred {
+            return None;
+        }
+        if let Some(scope) = &self.forest_leaf_batches
+            && scope.source.ptr_eq(source)
+        {
+            return Some(scope.bases.clone());
+        }
+        let scope = self.forest_deferred_singletons.as_ref()?;
+        (scope.space == space && scope.parent.xz() == page.cell && scope.source.ptr_eq(source))
+            .then(|| scope.bases.clone())
+    }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one current page scope and its measured visits"
+)]
 fn bind_draw_geometry(
     name: &str,
     room: &mut PlacementDraws,
@@ -1594,24 +1760,35 @@ fn bind_draw_geometry(
     projected: &PlacementDemand,
     commands: &mut Commands,
     trace: &mut Option<DrawLodTrace>,
+    residual: Option<&ForestPageResidual>,
+    trace_visits: bool,
+    visits: &mut ForestProjectionVisits,
 ) -> io::Result<()> {
     let shadows = preparation.shadows();
     let view = (projected.revision, shadows);
     let project = projected.draw_pixels(name, shadows);
     let main_space = projected.is_main_space(name);
     let main_eye = projected.main_eye_position();
+    let shared = projected.uses_secondary_geometry(name, shadows);
     for (&slot, group) in &mut room.mesh_groups {
         let Some((tier, mesh)) = geometry.selected(slot) else {
             continue;
         };
+        let remaining = residual.and_then(|page| page.group(slot));
+        let main_spatial = main_space
+            && (residual.is_none() || remaining.is_some_and(|group| !group.spatial().is_empty()));
+        let residual_only = residual.is_some() && !shared;
+        let shared_scope_changed = group.forest_residual_only != residual_only;
+        group.forest_residual_only = residual_only;
         let id = mesh.id();
         let choices = (group.spatial_count > 0).then(|| geometry.spatial_lods(slot));
         if let Some(choices) = choices {
             let available = choices.handles();
             let detail = available[1].is_some();
-            let view_changed = detail && group.view_revision != Some(view);
-            let main_detail = main_space.then(|| geometry.main_detail_lod(slot)).flatten();
-            let main_visual = main_space
+            let view_changed =
+                detail && (group.view_revision != Some(view) || shared_scope_changed);
+            let main_detail = main_spatial.then(|| geometry.main_detail_lod(slot)).flatten();
+            let main_visual = main_spatial
                 .then(|| geometry.main_visual_lods(&choices))
                 .flatten();
             let forest = main_visual.and_then(|_| geometry.forest_distance_bands(slot));
@@ -1622,27 +1799,59 @@ fn bind_draw_geometry(
                 || main_detail != group.main_detail
                 || main_view_changed
                 || main_visual != group.main_visual
+                || shared_scope_changed
             {
                 #[cfg(feature = "tracy")]
                 let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
                 let mut savings = 0u64;
-                for &draw in &group.draws[..group.spatial_count] {
+                let originals = &group.draws[..group.spatial_count];
+                let remaining = remaining.map_or(&[][..], |group| group.spatial());
+                let draws = if residual_only { remaining } else { originals };
+                let mut main_draws = remaining.iter().peekable();
+                for &draw in draws {
+                    // Compare two existing ordered slices while visiting shared
+                    // bindings. The primary consumer never searches a covered roster.
+                    let primary =
+                        residual.is_none() || main_draws.next_if(|&&next| next == draw).is_some();
+                    if trace_visits && shared {
+                        visits.shared_binding_draws += 1;
+                        visits.shadow_shared_binding_draws += usize::from(shadows);
+                    }
                     let lod = room
                         .static_draws
                         .lod_mut(draw)
                         .expect("published spatial batch");
-                    if main_view_changed {
+                    if primary && main_space && trace_visits {
+                        if residual.is_some() {
+                            visits.main_residual_binding_draws += 1;
+                        } else {
+                            visits.main_original_binding_draws += 1;
+                        }
+                    }
+                    if primary && main_view_changed {
                         lod.main_pixels = projected.main_draw_pixels(lod);
                         lod.main_forest_lod = forest
                             .zip(main_eye)
                             .map_or(0, |(bands, eye)| bands.level(eye, lod.bounds));
                     }
                     if view_changed {
-                        lod.pixels = project(lod, main_visual.map(|_| lod.main_pixels));
+                        lod.pixels = project(
+                            lod,
+                            main_visual.filter(|_| primary).map(|_| lod.main_pixels),
+                        );
                     }
                     let (chosen, chosen_id) = choices.choose(lod.pixels).expect("confirmed group");
                     let (entity, current, material) = &mut room.assets[draw];
-                    let target = if let Some(visual) = main_visual {
+                    if primary && main_space && trace_visits {
+                        if residual.is_some() {
+                            visits.main_residual_color_draws += 1;
+                        } else {
+                            visits.main_original_color_draws += 1;
+                        }
+                    }
+                    let target = if !primary {
+                        None
+                    } else if let Some(visual) = main_visual {
                         let (target, benefit) = if main_eye.is_none() || lod.main_pixels == 0 {
                             (None, 0)
                         } else if forest.is_some() {
@@ -1679,28 +1888,31 @@ fn bind_draw_geometry(
                             middle.ready.filter(|_| benefit > 0)
                         })
                     };
-                    if let Some(target) = target {
-                        if lod.main_detail != Some(target) || *current != Some(chosen_id) {
+                    if primary {
+                        if let Some(target) = target {
+                            if lod.main_detail != Some(target) || *current != Some(chosen_id) {
+                                commands
+                                    .entity(*entity)
+                                    .insert(bevy::pbr::MainViewMeshLod::new(
+                                        chosen_id,
+                                        target,
+                                        *material,
+                                        lod.poses.clone(),
+                                    ));
+                            }
+                        } else if lod.main_detail.is_some() {
                             commands
                                 .entity(*entity)
-                                .insert(bevy::pbr::MainViewMeshLod::new(
-                                    chosen_id,
-                                    target,
-                                    *material,
-                                    lod.poses.clone(),
-                                ));
+                                .remove::<bevy::pbr::MainViewMeshLod>();
                         }
-                    } else if lod.main_detail.is_some() {
-                        commands
-                            .entity(*entity)
-                            .remove::<bevy::pbr::MainViewMeshLod>();
+                        lod.main_detail = target;
                     }
-                    lod.main_detail = target;
                     if *current == Some(chosen_id) {
                         continue;
                     }
                     *current = Some(chosen_id);
                     room.ray_watch.invalidate();
+                    room.mesh_binding_revision += 1;
                     commands
                         .entity(*entity)
                         .insert(Mesh3d(geometry.confirmed_handle(chosen).clone()));
@@ -1735,7 +1947,7 @@ fn bind_draw_geometry(
                 geometry.request_main_detail(middle.tier, group.main_detail_savings);
             }
         }
-        if group.bound == Some(id) {
+        if group.bound == Some(id) && !shared_scope_changed {
             continue;
         }
         let (_, mesh) = geometry.selected(slot).expect("confirmed group");
@@ -1746,10 +1958,25 @@ fn bind_draw_geometry(
                 continue;
             }
         } else {
-            for &draw in &group.draws[group.spatial_count..] {
+            let draws = if residual_only {
+                remaining.map_or(&[][..], |remaining| remaining.nonspatial())
+            } else {
+                &group.draws[group.spatial_count..]
+            };
+            for &draw in draws {
+                if trace_visits && shared {
+                    visits.shared_binding_draws += 1;
+                    visits.shadow_shared_binding_draws += usize::from(shadows);
+                }
+                if trace_visits && main_space && residual.is_none() {
+                    visits.main_original_binding_draws += 1;
+                } else if trace_visits && main_space && residual_only {
+                    visits.main_residual_binding_draws += 1;
+                }
                 let (entity, current, _) = &mut room.assets[draw];
                 if *current != Some(id) {
                     room.ray_watch.invalidate();
+                    room.mesh_binding_revision += 1;
                 }
                 *current = Some(id);
                 commands.entity(*entity).insert(Mesh3d(mesh.clone()));
@@ -2439,6 +2666,7 @@ pub fn stream_spaces(
                             stream.static_mesh_batch_spatial_lod,
                             stream.planar_lods,
                             stream.static_mesh_batch_deferred,
+                            None,
                             &mut commands,
                             &mut stream.placement_assets,
                             &mut meshes,
@@ -2656,10 +2884,13 @@ pub fn stream_spaces(
                         &room.placements,
                         &index,
                         &slots,
-                        space.bounds.min,
-                        cell_meters,
-                        capacity,
-                        bytes,
+                        batches::BatchSettings {
+                            origin: space.bounds.min,
+                            cell_meters,
+                            capacity,
+                            static_bytes: bytes,
+                            forest_leaves: None,
+                        },
                     );
                     LoadedRoom::Admission(room, None)
                 })
@@ -2702,6 +2933,7 @@ fn spawn_placements(
     spatial_lod: bool,
     planar_lods: bool,
     deferred: bool,
+    forest_singletons: Option<&GroupPlacementBases>,
     commands: &mut Commands,
     shared: &mut PlacementAssets,
     meshes: &mut Assets<Mesh>,
@@ -2721,6 +2953,7 @@ fn spawn_placements(
     let mut material_pairs = std::collections::HashSet::new();
     let mut mesh_groups = BTreeMap::<usize, MeshGroup>::new();
     let mut placements = Vec::new();
+    let mut deferred_singletons = 0;
     let mut static_draws = StaticDraws {
         reserved_bytes: batches.reserved_bytes,
         ..default()
@@ -2831,7 +3064,21 @@ fn spawn_placements(
         } else {
             let base_slot = index.2.bases[&p.base];
             let base = &index.0.base_objects[base_slot];
-            let mat = shared.material(base.color, base.alpha, subject.texture, false, materials);
+            let forest_deferred = deferred
+                && forest_singletons.is_some_and(|bases| bases.contains(&p.base))
+                && p.marker.is_none()
+                && subject
+                    .mesh
+                    .is_some_and(|slot| index.0.meshes[slot].skin.is_none())
+                && matches!(base.alpha, BaseAlpha::Opaque {} | BaseAlpha::Mask { .. });
+            deferred_singletons += usize::from(forest_deferred);
+            let mat = shared.material(
+                base.color,
+                base.alpha,
+                subject.texture,
+                forest_deferred,
+                materials,
+            );
             let material = mat.id();
             let skin_bounds = skinned_bounds
                 .next_if(|(i, _)| *i == ordinal)
@@ -2935,6 +3182,12 @@ fn spawn_placements(
         }
     }
     debug_assert!(skinned_bounds.next().is_none());
+    if deferred_singletons != 0 {
+        info!(
+            space = name,
+            deferred_singletons, "forest deferred source singletons published"
+        );
+    }
     let texture_slots = texture_bindings
         .iter()
         .map(|b| b.slot)
@@ -2947,6 +3200,7 @@ fn spawn_placements(
         pose_bytes: prepared.pose_bytes as u64, // already admitted against a u64 budget
         static_draws,
         root,
+        mesh_binding_revision: 0,
         skinned_root,
         index: prepared.index,
         texture_slots,

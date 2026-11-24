@@ -1,0 +1,602 @@
+//! Canonical whole-slab stock proofs shared across forest cuts and eyes.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use bevy::{
+    pbr::{StaticMeshCanonicalRows, StaticMeshStockCoverage, StaticMeshStockRoster},
+    prelude::*,
+};
+use mundus_world::{
+    PlacementPageId,
+    hlod::{HlodLevel, HlodNode, HlodRequest, node_packet::tier::NodeTierSlab},
+};
+
+use crate::{
+    forest_tier_startup::CurrentForestTiers,
+    stream::{
+        Stream,
+        forest_source::{
+            ForestSourceCoverage, ForestSourceDraw, ForestSourceDrawAddress, ForestSourceInput,
+            ForestSourcePartition, ForestSourcePartitionBuild, ForestSourceStep,
+        },
+    },
+};
+
+use super::{
+    ForestFrontier, ForestFrontierEntry, ForestFrontierKind, PreparedMember,
+    canonical::CanonicalSlabs,
+};
+
+const ALL_LEAVES: u8 = 0b1111;
+
+pub(super) struct SourceShape {
+    slabs: BTreeMap<HlodNode, Vec<Range<u32>>>,
+    covered_rows: u64,
+}
+
+impl SourceShape {
+    pub(super) fn current(
+        frontier: &ForestFrontier<PreparedMember>,
+        tiers: &CurrentForestTiers<'_>,
+    ) -> Option<Self> {
+        let mut masks = BTreeMap::new();
+        for entry in frontier.entries() {
+            if let ForestFrontierEntry::Drawable(draw) = entry
+                && draw.member.kind == ForestFrontierKind::Proxy
+            {
+                mark_leaves(draw.member.node, &mut masks)?;
+            }
+        }
+        let mut slabs = BTreeMap::new();
+        let mut covered_rows = 0u64;
+        let root = frontier.scope().root;
+        for (node, mask) in masks {
+            if node.parent()?.parent()? != root {
+                return None;
+            }
+            let slab = tiers.slabs.get(&node)?;
+            if slab.packet().parent() != node || !slab.packet().matches_request(tiers.request) {
+                return None;
+            }
+            let ranges = leaf_ranges(slab, mask);
+            let rows = range_rows(&ranges);
+            if rows == 0 {
+                continue;
+            }
+            covered_rows = covered_rows.checked_add(rows)?;
+            slabs.insert(node, ranges);
+        }
+        Some(Self {
+            slabs,
+            covered_rows,
+        })
+    }
+
+    pub(super) fn requests(&self) -> impl Iterator<Item = HlodNode> + '_ {
+        self.slabs.keys().copied()
+    }
+}
+
+fn mark_leaves(node: HlodNode, masks: &mut BTreeMap<HlodNode, u8>) -> Option<()> {
+    if node.level() == HlodLevel::Cell128 {
+        let slab = node.parent()?;
+        let ordinal = slab.children()?.iter().position(|child| *child == node)?;
+        let previous = masks.entry(slab).or_default();
+        let bit = 1 << ordinal;
+        if *previous & bit != 0 {
+            return None;
+        }
+        *previous |= bit;
+    } else if node.level() == HlodLevel::Cell256 {
+        if masks.insert(node, ALL_LEAVES).is_some() {
+            return None;
+        }
+    } else {
+        for child in node.children()? {
+            mark_leaves(child, masks)?;
+        }
+    }
+    Some(())
+}
+
+fn leaf_ranges(slab: &NodeTierSlab, mask: u8) -> Vec<Range<u32>> {
+    slab.packet()
+        .buckets()
+        .iter()
+        .flat_map(|bucket| {
+            bucket
+                .children
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, child)| {
+                    (mask & (1 << i) != 0 && !child.rows.is_empty()).then(|| child.rows.clone())
+                })
+        })
+        .collect()
+}
+
+fn range_rows(ranges: &[Range<u32>]) -> u64 {
+    ranges.iter().map(|r| u64::from(r.end - r.start)).sum()
+}
+
+pub(super) fn member_rows(tiers: &CurrentForestTiers<'_>, node: HlodNode) -> Option<u64> {
+    let mut masks = BTreeMap::new();
+    mark_leaves(node, &mut masks)?;
+    masks.into_iter().try_fold(0u64, |rows, (slab, mask)| {
+        rows.checked_add(range_rows(&leaf_ranges(tiers.slabs.get(&slab)?, mask)))
+    })
+}
+
+fn intersection_rows(draw: &[Range<u32>], selection: &[Range<u32>]) -> u64 {
+    draw.iter()
+        .map(|run| {
+            let first = selection.partition_point(|selected| selected.end <= run.start);
+            selection[first..]
+                .iter()
+                .take_while(|selected| selected.start < run.end)
+                .map(|selected| {
+                    u64::from(selected.end.min(run.end) - selected.start.max(run.start))
+                })
+                .sum::<u64>()
+        })
+        .sum()
+}
+
+/// One bounded exact stock classification per canonical slab. Changed leaf
+/// masks compare the stored intervals and never rescan placement rows.
+#[derive(Default)]
+pub(super) struct SourceProofs {
+    ready: BTreeMap<HlodNode, Arc<Proof>>,
+    paused: BTreeMap<HlodNode, Instant>,
+    building: Option<(
+        HlodNode,
+        Arc<NodeTierSlab>,
+        ForestSourcePartitionBuild,
+        Instant,
+    )>,
+    trace: Option<Mutex<BTreeMap<HlodNode, SourceGate>>>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum SourceGate {
+    PagePending(PlacementPageId),
+    MixedSource {
+        draws: usize,
+        rows: usize,
+    },
+    MixedCut {
+        draw: Entity,
+        covered: u64,
+        total: u64,
+    },
+    RowGrant(usize),
+    Reservation(u64),
+    Invalid,
+    Ready,
+}
+
+struct Proof {
+    slab: Arc<NodeTierSlab>,
+    partition: Arc<ForestSourcePartition>,
+    _reservation: Arc<()>,
+}
+
+impl Proof {
+    fn current(&self, stream: &Stream, request: HlodRequest) -> bool {
+        self.partition.is_current(stream, request)
+    }
+}
+
+pub(in crate::forest_view) enum SourceProgress {
+    Complete,
+    Waiting,
+    MixedOrUnavailable,
+    Prepared(CompletedProof),
+}
+
+pub(in crate::forest_view) struct CompletedProof {
+    slab: Arc<NodeTierSlab>,
+    partition: ForestSourcePartition,
+    retained_bytes: u64,
+}
+
+impl SourceProofs {
+    pub(super) fn new(trace: bool) -> Self {
+        Self {
+            trace: trace.then(Mutex::default),
+            ..Default::default()
+        }
+    }
+
+    fn gate(&self, node: HlodNode, gate: SourceGate) {
+        let Some(trace) = &self.trace else { return };
+        let mut trace = trace.lock().unwrap();
+        if trace.get(&node) != Some(&gate) {
+            info!(?node, ?gate, "forest runtime stock preparation gate");
+            trace.insert(node, gate);
+        }
+    }
+
+    pub(super) fn share(&mut self, roster: &SourceRoster) {
+        for proof in &roster.proof {
+            self.ready
+                .entry(proof.slab.packet().parent())
+                .or_insert_with(|| proof.clone());
+        }
+    }
+
+    /// Spend at most one existing bounded source-shard step. Skip a stalled
+    /// candidate for a short retry interval so independent roots can finish.
+    pub(super) fn advance(
+        &mut self,
+        requested: &BTreeSet<HlodNode>,
+        tiers: &CurrentForestTiers<'_>,
+        stream: &Stream,
+    ) -> SourceProgress {
+        use SourceProgress::{Complete, MixedOrUnavailable, Waiting};
+        let now = Instant::now();
+        if let Some(trace) = &mut self.trace {
+            trace
+                .get_mut()
+                .unwrap()
+                .retain(|node, _| requested.contains(node));
+        }
+        self.paused
+            .retain(|key, until| requested.contains(key) && *until > now);
+        let matches = |node: &HlodNode, old: &NodeTierSlab| {
+            requested.contains(node)
+                && tiers
+                    .slabs
+                    .get(node)
+                    .is_some_and(|current| current.receipt() == old.receipt())
+        };
+        self.ready.retain(|node, proof| {
+            matches(node, &proof.slab) && proof.current(stream, tiers.request)
+        });
+        if self
+            .building
+            .as_ref()
+            .is_some_and(|(node, slab, _, _)| !matches(node, slab))
+        {
+            self.building = None;
+        }
+        if let Some((key, _, work, since)) = &mut self.building {
+            let node = *key;
+            return match work.advance(stream, tiers.request, tiers.max_rows) {
+                Ok(ForestSourceStep::More) => {
+                    *since = now;
+                    Waiting
+                }
+                Ok(ForestSourceStep::WaitingForPage(page)) => {
+                    let stalled = now.duration_since(*since) > Duration::from_millis(250);
+                    self.gate(node, SourceGate::PagePending(page));
+                    if stalled {
+                        self.pause(node, now);
+                    }
+                    Waiting
+                }
+                Ok(ForestSourceStep::Ready) => {
+                    let (_, slab, work, _) = self.building.take().expect("advanced source proof");
+                    let finished = work.finish(stream, tiers.request).ok().and_then(|report| {
+                        if report.census.mixed_draws != 0 {
+                            self.gate(
+                                node,
+                                SourceGate::MixedSource {
+                                    draws: report.census.mixed_draws,
+                                    rows: report.census.mixed_rows,
+                                },
+                            );
+                        }
+                        let partition = report.partition?;
+                        (report.census.mixed_draws == 0
+                            && report.census.whole_rows == slab.receipt().rows as usize
+                            && report.census.whole_draws != 0)
+                            .then(|| CompletedProof {
+                                slab,
+                                partition,
+                                retained_bytes: report.census.retained_bytes as u64,
+                            })
+                    });
+                    finished.map_or_else(
+                        || {
+                            self.pause(node, now);
+                            MixedOrUnavailable
+                        },
+                        SourceProgress::Prepared,
+                    )
+                }
+                Ok(ForestSourceStep::NeedsRows(rows)) => {
+                    self.gate(node, SourceGate::RowGrant(rows));
+                    self.pause(node, now);
+                    MixedOrUnavailable
+                }
+                Err(_) => {
+                    self.gate(node, SourceGate::Invalid);
+                    self.pause(node, now);
+                    MixedOrUnavailable
+                }
+            };
+        }
+        let Some(&node) = requested
+            .iter()
+            .find(|node| !self.ready.contains_key(node) && !self.paused.contains_key(node))
+        else {
+            return if requested.len() == self.ready.len() {
+                Complete
+            } else {
+                Waiting
+            };
+        };
+        let Some(slab) = tiers.slabs.get(&node) else {
+            return MixedOrUnavailable;
+        };
+        let input = ForestSourceInput {
+            source: tiers.source,
+            authority: tiers.authority,
+            request: tiers.request,
+            bases: tiers.bases,
+        };
+        let Ok(build) = stream.begin_forest_source_partition(
+            input,
+            slab.packet_arc().clone(),
+            ForestSourceCoverage::Parent,
+            tiers.max_rows,
+        ) else {
+            self.gate(node, SourceGate::Invalid);
+            self.pause(node, now);
+            return MixedOrUnavailable;
+        };
+        self.building = Some((node, slab.clone(), build.with_canonical_rows(), now));
+        Waiting
+    }
+
+    fn pause(&mut self, node: HlodNode, now: Instant) {
+        self.building = None;
+        self.paused.insert(node, now + Duration::from_secs(1));
+    }
+
+    pub(super) fn publish(&mut self, completed: CompletedProof, stream: &mut Stream) -> bool {
+        if !completed
+            .partition
+            .is_current(stream, completed.slab.packet().request())
+        {
+            return false;
+        }
+        let node = completed.slab.packet().parent();
+        let Some(reservation) = stream.reserve_forest_model_bytes(completed.retained_bytes) else {
+            self.gate(node, SourceGate::Reservation(completed.retained_bytes));
+            self.pause(node, Instant::now());
+            return false;
+        };
+        self.ready.insert(
+            node,
+            Arc::new(Proof {
+                slab: completed.slab,
+                partition: Arc::new(completed.partition),
+                _reservation: reservation,
+            }),
+        );
+        self.gate(node, SourceGate::Ready);
+        true
+    }
+
+    pub(super) fn roster(
+        &self,
+        shape: &SourceShape,
+        basis: &CanonicalSlabs,
+        stream: &Stream,
+        request: HlodRequest,
+    ) -> Option<SourceRoster> {
+        if !shape.requests().all(|node| self.ready.contains_key(&node)) {
+            return None;
+        }
+        let mut proof = Vec::new();
+        let mut fully_covered = Vec::new();
+        let mut stock = BTreeSet::new();
+        let mut covered = BTreeMap::new();
+        let mut selected_rows = 0u64;
+        for (node, ranges) in &shape.slabs {
+            let item = self.ready.get(node)?;
+            for draw in item.partition.canonical_draws(stream, request)? {
+                if !stock.insert(draw.entity) {
+                    return None;
+                }
+                let included = intersection_rows(draw.rows, ranges);
+                if included == 0 {
+                    continue;
+                }
+                // Do not include any proxy row of an original draw that would
+                // still have to emit a nonselected instance.
+                let total = range_rows(draw.rows);
+                if included != total {
+                    self.gate(
+                        *node,
+                        SourceGate::MixedCut {
+                            draw: draw.entity,
+                            covered: included,
+                            total,
+                        },
+                    );
+                    return None;
+                }
+                let rows = basis.rows(
+                    draw.rows
+                        .iter()
+                        .cloned()
+                        .map(|range| (item.slab.receipt(), range)),
+                )?;
+                selected_rows = selected_rows.checked_add(u64::from(rows.row_count()))?;
+                covered.insert(
+                    draw.entity,
+                    CoveredDraw {
+                        proof: item.clone(),
+                        address: draw.address,
+                        entity: draw.entity,
+                        material: draw.material,
+                        rows,
+                    },
+                );
+            }
+            if range_rows(ranges) == u64::from(item.slab.receipt().rows) {
+                fully_covered.push(proof.len());
+            }
+            proof.push(item.clone());
+        }
+        if selected_rows != shape.covered_rows {
+            return None;
+        }
+        let ids = covered.keys().copied().collect();
+        let residual = stock
+            .iter()
+            .copied()
+            .filter(|draw| !covered.contains_key(draw))
+            .collect();
+        Some(SourceRoster {
+            proof: proof.into_boxed_slice(),
+            fully_covered: fully_covered.into_boxed_slice(),
+            draws: covered.into_values().collect(),
+            stock: stock.into_iter().collect(),
+            covered: ids,
+            residual,
+            covered_rows: selected_rows,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CoveredDraw {
+    proof: Arc<Proof>,
+    address: ForestSourceDrawAddress,
+    entity: Entity,
+    material: AssetId<StandardMaterial>,
+    rows: StaticMeshCanonicalRows,
+}
+
+impl CoveredDraw {
+    fn live(&self, stream: &Stream, request: HlodRequest) -> Option<ForestSourceDraw> {
+        let draw = self
+            .proof
+            .partition
+            .canonical_binding(stream, request, self.address)?;
+        (draw.entity == self.entity
+            && draw.material == self.material
+            && draw.instances == self.rows.row_count())
+        .then_some(draw)
+    }
+
+    fn witness(&self) -> StaticMeshStockCoverage {
+        StaticMeshStockCoverage {
+            draw: self.entity.into(),
+            material: self.material,
+            rows: self.rows.clone(),
+        }
+    }
+}
+
+pub(super) struct SourceRoster {
+    proof: Box<[Arc<Proof>]>,
+    fully_covered: Box<[usize]>,
+    draws: Box<[CoveredDraw]>,
+    pub(super) stock: Box<[Entity]>,
+    pub(super) covered: Box<[Entity]>,
+    pub(super) residual: Box<[Entity]>,
+    pub(super) covered_rows: u64,
+}
+
+impl SourceRoster {
+    pub(super) fn full_source_sections(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &Arc<mundus_world::hlod::node_packet::NodePacket>,
+            &Arc<ForestSourcePartition>,
+        ),
+    > {
+        self.fully_covered.iter().map(|&i| {
+            let proof = &self.proof[i];
+            (proof.slab.packet_arc(), &proof.partition)
+        })
+    }
+    pub(super) fn current(&self, stream: &Stream, request: HlodRequest) -> bool {
+        self.proof
+            .iter()
+            .all(|proof| proof.current(stream, request))
+    }
+
+    /// Resolve the exact covered binds during initial overlap or stock return.
+    pub(super) fn source_inputs(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+    ) -> Option<Vec<ForestSourceDraw>> {
+        self.draws
+            .iter()
+            .map(|draw| draw.live(stream, request))
+            .collect()
+    }
+
+    pub(super) fn canonical_stock(&self) -> Option<StaticMeshStockRoster> {
+        StaticMeshStockRoster::new(self.draws.iter().map(CoveredDraw::witness).collect())
+    }
+
+    pub(super) fn delta(&self, outgoing: &Self) -> Option<SourceDelta> {
+        if !outgoing
+            .stock
+            .iter()
+            .all(|draw| self.stock.binary_search(draw).is_ok())
+            || outgoing.covered.len() >= self.covered.len()
+            || !outgoing
+                .covered
+                .iter()
+                .all(|draw| self.covered.binary_search(draw).is_ok())
+        {
+            return None;
+        }
+        let draws = self
+            .draws
+            .iter()
+            .filter(|draw| outgoing.covered.binary_search(&draw.entity).is_err())
+            .cloned()
+            .collect();
+        Some(SourceDelta { draws })
+    }
+}
+
+pub(super) struct SourceDelta {
+    draws: Box<[CoveredDraw]>,
+}
+
+impl SourceDelta {
+    pub(super) fn witness(&self) -> Box<[StaticMeshStockCoverage]> {
+        self.draws.iter().map(CoveredDraw::witness).collect()
+    }
+
+    pub(super) fn inputs(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+    ) -> Option<Vec<ForestSourceDraw>> {
+        self.draws
+            .iter()
+            .map(|draw| draw.live(stream, request))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::intersection_rows;
+
+    #[test]
+    fn selected_leaf_intervals_detect_exact_whole_and_mixed_draws() {
+        let selected = [1..3, 5..9, 11..12];
+        assert_eq!(intersection_rows(&[0..1, 9..11], &selected), 0);
+        assert_eq!(intersection_rows(&[1..3, 5..7, 11..12], &selected), 5);
+        assert_eq!(intersection_rows(&[0..2, 7..11], &selected), 3);
+    }
+}

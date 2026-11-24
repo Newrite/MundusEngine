@@ -1,5 +1,6 @@
 //! Optional rigid geometry selection for camera-owned far exterior sun cascades.
 pub(crate) mod depth_probe;
+pub(super) mod near_receiver;
 mod tile_arena;
 #[allow(dead_code, reason = "static receiver publication requires a certified overlay")]
 mod tile_atlas;
@@ -70,6 +71,7 @@ struct Candidates {
     policy: StaticShadowLod,
     camera_sun: Option<(Entity, Entity)>,
     assets: Vec<(usize, RigidShadowLevels)>,
+    resident: Vec<ResidentAsset>,
     capture_frame: Option<u64>,
     paired: Option<PairedIndices>,
     paired_c2: HashMap<AssetId<Mesh>, Arc<[u32]>>,
@@ -77,6 +79,12 @@ struct Candidates {
     paired_mirror_c3: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     paired_certificates: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     paired_gpu_bytes: u64,
+}
+
+#[derive(Default)]
+struct ResidentAsset {
+    slot: Option<usize>,
+    levels: Vec<(usize, AssetId<Mesh>, f32)>,
 }
 
 #[derive(Default)]
@@ -90,15 +98,26 @@ struct PairedBins {
 pub(super) struct PrepareShadowLods;
 
 #[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
+pub(super) struct ExtractShadowCandidates;
+
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
 struct SelectPrimaryShadowLod;
+
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
+struct SelectFarShadowLods;
 
 fn configure_lod_schedule(render: &mut SubApp, before_queue: bool) {
     // Far views, paired cards and diagnostics depend on late model and material preparation.
     render.configure_sets(
         Render,
-        PrepareShadowLods
-            .after(RenderSystems::Prepare)
-            .before(RenderSystems::Render),
+        (
+            PrepareShadowLods
+                .after(RenderSystems::Prepare)
+                .before(RenderSystems::Render),
+            SelectFarShadowLods
+                .in_set(PrepareShadowLods)
+                .after(SelectPrimaryShadowLod),
+        ),
     );
     if before_queue {
         // The primary selector only reads extracted light views and prepared mesh allocations.
@@ -114,7 +133,12 @@ fn configure_lod_schedule(render: &mut SubApp, before_queue: bool) {
     }
 }
 
-pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: bool) {
+pub(crate) fn install(
+    app: &mut App,
+    policy: StaticShadowLod,
+    terrain_omission: bool,
+    cull_receivers: bool,
+) {
     configure_lod_schedule(
         app.sub_app_mut(RenderApp),
         policy.primary_c3_lod_before_queue,
@@ -133,13 +157,24 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
         }
     }
     crate::geometry::shadow::install(app, &policy);
+    if let Some(refinement) = policy
+        .ordinary_receiver_refinement()
+        .filter(|_| cull_receivers)
+    {
+        app.sub_app_mut(RenderApp)
+            .insert_resource(near_receiver::NearReceiverRefinement::new(refinement))
+            .add_systems(
+                Render,
+                near_receiver::prepare
+                    .in_set(PrepareShadowLods)
+                    .after(SelectPrimaryShadowLod),
+            );
+    }
+    app.sub_app_mut(RenderApp)
+        .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
     if policy.far_cascade_lods {
-        app.sub_app_mut(RenderApp).add_systems(
-            Render,
-            prepare_far
-                .in_set(PrepareShadowLods)
-                .after(SelectPrimaryShadowLod),
-        );
+        app.sub_app_mut(RenderApp)
+            .add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
     }
     if policy.has_paired_mask() {
         app.sub_app_mut(RenderApp)
@@ -160,6 +195,7 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
     app.sub_app_mut(RenderApp)
         .insert_resource(Candidates {
             assets: Vec::with_capacity(policy.mesh_ids.len()),
+            resident: Vec::new(),
             policy,
             camera_sun: None,
             capture_frame: None,
@@ -171,8 +207,7 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
             paired_gpu_bytes: 0,
         })
         .init_resource::<StaticMeshShadowLods>()
-        .add_systems(ExtractSchedule, extract)
-        .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
+        .add_systems(ExtractSchedule, extract.in_set(ExtractShadowCandidates));
 }
 
 fn extract(
@@ -181,6 +216,7 @@ fn extract(
     stream: Extract<Res<Stream>>,
     meshes: Extract<Res<MeshStream>>,
     capture: Extract<Option<Res<crate::spawn_capture::SpawnCapture>>>,
+    mut refinement: Option<ResMut<near_receiver::NearReceiverRefinement>>,
     mut candidates: ResMut<Candidates>,
 ) {
     let c = &mut *candidates;
@@ -204,6 +240,21 @@ fn extract(
     c.paired_certificates
         .extend(meshes.paired_index_certificates());
     c.paired_gpu_bytes = meshes.paired_gpu_bytes();
+    if c.policy.check_cooked_source_geometry() || refinement.is_some() {
+        c.resident
+            .resize_with(c.policy.mesh_ids.len(), ResidentAsset::default);
+        for (asset, id) in c.resident.iter_mut().zip(&c.policy.mesh_ids) {
+            asset.slot = meshes.resident_shadow_levels(id, &mut asset.levels);
+        }
+    }
+    if let Some(refinement) = &mut refinement {
+        refinement.ready_meshes.clear();
+        refinement.ready_meshes.extend(
+            c.resident
+                .iter()
+                .flat_map(|asset| asset.levels.iter().map(|(_, mesh, _)| *mesh)),
+        );
+    }
     if c.camera_sun.is_some() {
         c.paired_c2.extend(meshes.paired_c2_shadow_indices());
         c.paired_c3.extend(meshes.paired_c3_shadow_indices());
@@ -619,16 +670,22 @@ fn select_view(
     meshes: &RenderAssets<RenderMesh>,
     allocator: &MeshAllocator,
 ) {
+    // Broad directional choices use the same proven coarser-only map for
+    // every admitted view. Per-group refinement needs a separate proof.
     let capture_frame = c
         .capture_frame
         .filter(|_| choices.prepared_view() == Some(view));
+    let mut attempted = 0;
+    let mut admitted = 0;
     for (i, levels) in &c.assets {
         select(
             levels,
             texel,
             c.policy.max_error_texels,
             |source, target| {
+                attempted += 1;
                 let accepted = choices.try_insert(view, source, target, meshes, allocator);
+                admitted += usize::from(accepted);
                 if accepted && let Some(frame) = capture_frame {
                     let error = |id| {
                         levels
@@ -649,6 +706,15 @@ fn select_view(
                 }
                 accepted
             },
+        );
+    }
+    if let Some(frame) = c.capture_frame {
+        info!(
+            frame,
+            ?view,
+            attempted,
+            admitted,
+            "directional shadow coarse candidate map"
         );
     }
 }
@@ -705,12 +771,7 @@ mod tests {
                     ),
                 );
                 if far_views {
-                    render.add_systems(
-                        Render,
-                        mark("far")
-                            .in_set(PrepareShadowLods)
-                            .after(SelectPrimaryShadowLod),
-                    );
+                    render.add_systems(Render, mark("far").in_set(SelectFarShadowLods));
                 }
                 render.world_mut().run_schedule(Render);
                 let mut expected = if before_queue {
@@ -803,6 +864,28 @@ mod tests {
             &PlanarWaterCapture(link),
             auxiliary
         ));
+    }
+
+    #[test]
+    fn broad_shadow_map_keeps_the_source_if_no_ready_coarser_tier_fits() {
+        let [coarse, mid, fine] = [1, 2, 3].map(|i| AssetId::Uuid {
+            uuid: bevy::asset::uuid::Uuid::from_u128(i),
+        });
+        let levels = [Some((coarse, 1.5)), Some((mid, 0.4)), Some((fine, 0.))];
+        select(&levels, 0.125, 0.5, |_, _| {
+            panic!("a tight tolerance does not promote a ready finer source")
+        });
+        let mut accepted = Vec::new();
+        select(&levels, 4., 0.5, |source, target| {
+            assert_ne!(source, coarse);
+            assert_ne!(target, fine);
+            if target == coarse {
+                return false;
+            }
+            accepted.push((source, target));
+            true
+        });
+        assert_eq!(accepted, [(fine, mid)]);
     }
 
     #[test]

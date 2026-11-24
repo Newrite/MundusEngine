@@ -1,4 +1,5 @@
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use super::{AlphaKey, PreparedPlacements};
 use crate::{ModelSlots, texture::SubjectBounds, transform};
@@ -8,7 +9,16 @@ use bevy::{
     pbr::StaticMeshInstances,
     prelude::*,
 };
+use mundus_world::hlod::{HlodLevel, HlodNode, donors::geometry::GroupPlacementBases};
 use mundus_world::{BaseAlpha, BaseGeometry, Bounds, WorldIndex};
+
+pub(super) struct BatchSettings {
+    pub origin: [f32; 3],
+    pub cell_meters: NonZeroU32,
+    pub capacity: u32,
+    pub static_bytes: u64,
+    pub forest_leaves: Option<Arc<GroupPlacementBases>>,
+}
 
 #[derive(Default)]
 pub(super) struct BatchPlan {
@@ -58,7 +68,44 @@ struct Key {
     geometry: BatchGeometry,
     color: [u32; 3],
     texture: Option<usize>,
-    cell: [i64; 3],
+    cell: BatchCell,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BatchCell {
+    Room([i64; 3]),
+    ForestLeaf { leaf: HlodNode, height: i64 },
+}
+
+fn batch_cell(
+    position: [f32; 3],
+    origin: [f32; 3],
+    cell_meters: f64,
+    forest: bool,
+) -> Option<BatchCell> {
+    let cell = std::array::from_fn(|axis| {
+        ((f64::from(position[axis]) - f64::from(origin[axis])) / cell_meters).floor()
+    });
+    // At this scale adjacent integer cells cease to be distinguishable in f64.
+    if cell
+        .iter()
+        .any(|x| !x.is_finite() || x.abs() >= (1u64 << 52) as f64)
+    {
+        return None;
+    }
+    let cell = cell.map(|x| x as i64);
+    if forest {
+        // Canonical packet ownership follows placement origin in world X/Z.
+        // Keep the ordinary vertical subdivision.
+        let [x, _, z] = position;
+        let leaf = HlodNode::from_world_xz(HlodLevel::Cell128, [x, z]).ok()?;
+        Some(BatchCell::ForestLeaf {
+            leaf,
+            height: cell[1],
+        })
+    } else {
+        Some(BatchCell::Room(cell))
+    }
 }
 
 impl BatchPlan {
@@ -66,20 +113,18 @@ impl BatchPlan {
         placements: &PreparedPlacements,
         world: &WorldIndex,
         slots: &ModelSlots,
-        origin: [f32; 3],
-        cell_meters: NonZeroU32,
-        device_capacity: u32,
-        bytes: u64,
+        settings: BatchSettings,
     ) -> Self {
         let mut plan = Self::default();
         let stride = StaticMeshInstances::instance_stride();
-        let capacity = device_capacity.min(256) as usize;
+        let bytes = settings.static_bytes;
+        let capacity = settings.capacity.min(256) as usize;
         if capacity < 2 || bytes / stride < 2 {
             return plan;
         }
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.static_mesh_batches").entered();
-        let cell_meters = f64::from(cell_meters.get());
+        let cell_meters = f64::from(settings.cell_meters.get());
         let mut candidates = Vec::new();
         for (ordinal, p) in placements.records.iter().enumerate() {
             let subject = placements.index.subject(ordinal);
@@ -95,23 +140,23 @@ impl BatchPlan {
                 None if matches!(alpha, AlphaKey::Mask(_)) => BatchGeometry::Primitive(base_slot),
                 _ => continue,
             };
-            let cell = std::array::from_fn(|i| {
-                ((f64::from(p.pose.translation[i]) - f64::from(origin[i])) / cell_meters).floor()
-            });
-            // At this scale adjacent integer cells cease to be distinguishable in f64.
-            if cell
-                .iter()
-                .any(|x| !x.is_finite() || x.abs() >= (1u64 << 52) as f64)
-            {
+            let forest = matches!(geometry, BatchGeometry::Mesh(_))
+                && p.marker.is_none()
+                && settings
+                    .forest_leaves
+                    .as_ref()
+                    .is_some_and(|bases| bases.contains(&p.base));
+            let Some(cell) = batch_cell(p.pose.translation, settings.origin, cell_meters, forest)
+            else {
                 continue;
-            }
+            };
             candidates.push((
                 Key {
                     alpha,
                     geometry,
                     color: base.color.map(f32::to_bits),
                     texture: subject.texture,
-                    cell: cell.map(|x| x as i64),
+                    cell,
                 },
                 ordinal,
             ));
@@ -161,7 +206,7 @@ impl BatchPlan {
         }
         StaticMeshInstances::assign_pages(
             plan.groups.iter_mut().map(|group| &mut group.instances),
-            device_capacity,
+            settings.capacity,
         );
         plan
     }
@@ -224,8 +269,94 @@ fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<(Aabb, Vec3)> {
 mod tests {
     use super::*;
     use crate::{SceneIndex, config::DEFAULT_STATIC_MESH_BATCH_CELL_METERS};
-    use mundus_world::{Placement, Pose, Primitive};
-    use std::{collections::BTreeMap, sync::Arc};
+    use mundus_world::{Placement, PlacementMarker, Pose, Primitive};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Arc,
+    };
+
+    #[test]
+    fn packed_forest_batches_split_the_reproduced_shifted_cell_and_keep_marked_stock() {
+        let world = WorldIndex::from_bytes(include_bytes!(
+            "../../../../data/portal-lab/world/portal-lab/index.json"
+        ))
+        .unwrap();
+        let index = SceneIndex::new(Arc::new(world));
+        let records = [6263.5493, 6263.3184, 6272.0, 6280.0, 6264.0, 6275.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| Placement {
+                id: format!("stock-{i}"),
+                base: "sculpture".into(),
+                marker: (i >= 4).then_some(PlacementMarker::Inspectable),
+                origin: None,
+                pose: Pose {
+                    translation: [x, 197.0, 1551.0],
+                    ..Pose::IDENTITY
+                },
+            })
+            .collect();
+        let placements = PreparedPlacements::new(records, &index.0, &index.2, false).unwrap();
+        let build = |forest_leaves| {
+            BatchPlan::build(
+                &placements,
+                &index.0,
+                &index.2,
+                BatchSettings {
+                    origin: [-30000.0, -240.0, -30000.0],
+                    cell_meters: NonZeroU32::new(128).unwrap(),
+                    capacity: 256,
+                    static_bytes: u64::MAX,
+                    forest_leaves,
+                },
+            )
+        };
+        let ordinary = build(None);
+        assert_eq!(ordinary.groups.len(), 1);
+        assert_eq!(ordinary.groups[0].count, 6);
+
+        let bases =
+            GroupPlacementBases::try_from(BTreeSet::from(["sculpture".to_owned()])).unwrap();
+        let aligned = build(Some(Arc::new(bases)));
+        assert_eq!(aligned.groups.len(), 3);
+        let group = |row: usize| aligned.by_ordinal[row].unwrap();
+        assert_eq!(group(0), group(1));
+        assert_eq!(group(2), group(3));
+        assert_eq!(group(4), group(5));
+        assert_ne!(group(0), group(2));
+        assert_ne!(group(0), group(4));
+        assert_ne!(group(2), group(4));
+        assert_eq!(aligned.reserved_bytes, ordinary.reserved_bytes);
+    }
+
+    #[test]
+    fn forest_cell_uses_signed_canonical_xz_and_preserves_height_subdivision() {
+        let origin = [-1000.0, -240.0, -1000.0];
+        let west = [-128.01, 145.0, -128.0];
+        let east = [-128.0, 145.0, -128.0];
+        assert_eq!(
+            batch_cell(west, origin, 128.0, false),
+            batch_cell(east, origin, 128.0, false)
+        );
+        assert_eq!(
+            batch_cell(west, origin, 128.0, true),
+            Some(BatchCell::ForestLeaf {
+                leaf: HlodNode::new(HlodLevel::Cell128, [-2, -1]).unwrap(),
+                height: 3
+            })
+        );
+        assert_eq!(
+            batch_cell(east, origin, 128.0, true),
+            Some(BatchCell::ForestLeaf {
+                leaf: HlodNode::new(HlodLevel::Cell128, [-1, -1]).unwrap(),
+                height: 3
+            })
+        );
+        assert_ne!(
+            batch_cell(east, origin, 128.0, true),
+            batch_cell([-128.0, 100.0, -128.0], origin, 128.0, true)
+        );
+    }
 
     #[test]
     fn partition_preserves_ordinals_materials_bounds_and_limits() {
@@ -369,10 +500,13 @@ mod tests {
                 &placements,
                 &index.0,
                 &index.2,
-                origin,
-                cell_meters,
-                cap,
-                bytes,
+                BatchSettings {
+                    origin,
+                    cell_meters,
+                    capacity: cap,
+                    static_bytes: bytes,
+                    forest_leaves: None,
+                },
             )
         };
         for cap in [3, 255, 1024] {

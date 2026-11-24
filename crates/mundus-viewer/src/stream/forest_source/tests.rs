@@ -1,0 +1,565 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+
+use bevy::material::OpaqueRendererMethod;
+use mundus_vfs::{Mount, Vfs};
+use mundus_world::hlod::HlodReadBudget;
+use mundus_world::hlod::donors::{DonorRecipe, DonorResolver};
+use mundus_world::hlod::node_packet::{NodePacketGrant, NodePacketRecipe};
+
+use super::*;
+use crate::SceneIndex;
+use crate::stream::placement_page_tests::{cooked_viewer_placements, until};
+use crate::stream::placement_pages::publish_test_page;
+use crate::stream::{EffectivePlacementSource, StartupPlacementCut};
+
+const REQUEST: HlodRequest = HlodRequest {
+    source_generation: 1,
+    sequence: 2,
+};
+const AUTHORITY: [u8; 32] = [5; 32];
+
+struct Fixture {
+    _pack: tempfile::TempDir,
+    app: App,
+    source: Arc<PlacementPages>,
+    page: PlacementPageId,
+    bases: GroupPlacementBases,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let (loose, mut app, space) =
+            cooked_viewer_placements("sculpture-east", None, |scene, template| {
+                let obelisk = scene
+                    .placements
+                    .iter()
+                    .find(|row| row.id == "obelisk")
+                    .unwrap();
+                [
+                    ("covered-west", 20.0, template),
+                    ("covered-east", 130.0, template),
+                    ("covered-direct", 251.0, template),
+                    ("uncovered", 15.0, obelisk),
+                ]
+                .map(|(id, x, row)| Placement {
+                    id: id.into(),
+                    pose: Pose {
+                        translation: [x, 1.0, 3.0],
+                        ..Pose::IDENTITY
+                    },
+                    ..row.clone()
+                })
+                .into()
+            });
+        let pack = tempfile::tempdir().unwrap();
+        let output = pack.path().join("pack");
+        let loose = Vfs::new(vec![Mount::loose(loose.path()).unwrap()]);
+        mundus_vfs::publish(&loose, &output).unwrap();
+        let vfs = Arc::new(Vfs::new(vec![Mount::packed(&output).unwrap()]));
+        let world = app.world().resource::<SceneIndex>().0.clone();
+        let source = Arc::new(PlacementPages::read(&vfs, world.clone(), &space).unwrap());
+        assert_eq!(source.pages().len(), 1);
+        let page = source.pages()[0].id;
+        let mut stream = Stream::new(vfs.clone(), Duration::ZERO);
+        stream.placement_page_jobs = 0;
+        stream.static_mesh_batch_cell_meters = NonZeroU32::new(256).unwrap();
+        stream.static_mesh_batch_gpu_bytes = 1 << 20;
+        stream
+            .install_effective_placements(
+                &world,
+                StartupPlacementCut {
+                    vfs,
+                    world: world.clone(),
+                    rooms: BTreeMap::from([(
+                        space.clone(),
+                        EffectivePlacementSource {
+                            pages: source.clone(),
+                            authority: AUTHORITY,
+                            legacy_index_matches: true,
+                        },
+                    )]),
+                    receipts: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        app.insert_resource(stream);
+        until(&mut app, |w| {
+            w.resource::<Stream>().mounted_placement_authority(&space) == Some(AUTHORITY)
+        });
+        Self {
+            _pack: pack,
+            app,
+            source,
+            page,
+            bases: bases("sculpture"),
+        }
+    }
+
+    fn stream(&self) -> &Stream {
+        self.app.world().resource::<Stream>()
+    }
+
+    fn packet(&self, bases: &GroupPlacementBases) -> Arc<NodePacket> {
+        let (assets, world) = self.source.source();
+        let resolver = DonorResolver::new(assets, world);
+        Arc::new(
+            NodePacket::build(
+                &self.source,
+                &resolver,
+                HlodNode::new(HlodLevel::Cell256, self.page.cell).unwrap(),
+                REQUEST,
+                NodePacketRecipe {
+                    bases,
+                    donor: DonorRecipe {
+                        name: "forest-source-test",
+                        version: 1,
+                        profile: "fixture",
+                        tier: 0,
+                    },
+                },
+                |_| Some(0),
+                NodePacketGrant {
+                    shard_reads: &mut HlodReadBudget::new(1 << 20),
+                    max_rows: 4,
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    fn begin(
+        &self,
+        packet: Arc<NodePacket>,
+        coverage: ForestSourceCoverage,
+        row_limit: usize,
+    ) -> Result<ForestSourcePartitionBuild, String> {
+        self.stream().begin_forest_source_partition(
+            ForestSourceInput {
+                source: &self.source,
+                authority: AUTHORITY,
+                request: REQUEST,
+                bases: &self.bases,
+            },
+            packet,
+            coverage,
+            row_limit,
+        )
+    }
+
+    fn publish(&mut self) {
+        assert!(publish_test_page(
+            self.app.world_mut(),
+            &self.source.space().id,
+            self.page,
+            32
+        ));
+    }
+}
+
+fn bases(base: &str) -> GroupPlacementBases {
+    GroupPlacementBases::try_from(BTreeSet::from([base.to_owned()])).unwrap()
+}
+
+#[test]
+fn authored_singleton_scope_uses_deferred_only_for_covered_rigid_members() {
+    let mut fixture = Fixture::new();
+    let parent = HlodNode::new(HlodLevel::Cell256, fixture.page.cell).unwrap();
+    {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        stream.static_mesh_batch_deferred = true;
+        stream
+            .configure_forest_deferred_singletons(&fixture.source, parent, fixture.bases.clone())
+            .unwrap();
+    }
+    fixture.publish();
+    let placements = &fixture.stream().resident[&fixture.source.space().id]
+        .pages
+        .as_ref()
+        .unwrap()
+        .resident[&fixture.page]
+        .draws;
+    let materials = fixture.app.world().resource::<Assets<StandardMaterial>>();
+    for (id, method) in [
+        ("covered-direct", OpaqueRendererMethod::Deferred),
+        ("uncovered", OpaqueRendererMethod::Auto),
+    ] {
+        let member = placements
+            .mesh_placements
+            .iter()
+            .find(|p| p.record.id == id)
+            .unwrap();
+        assert_eq!(draw_instances(placements, member.draw), 1);
+        let material = materials.get(placements.assets[member.draw].2).unwrap();
+        assert_eq!(material.opaque_render_method, method);
+    }
+}
+
+#[test]
+fn authored_leaf_scope_keeps_ordinary_singletons_on_the_configured_render_path() {
+    for deferred in [false, true] {
+        let mut fixture = Fixture::new();
+        {
+            let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+            stream.static_mesh_batch_deferred = deferred;
+            stream.configure_forest_leaf_batches(&fixture.source, fixture.bases.clone());
+        }
+        fixture.publish();
+        let placements = &fixture.stream().resident[&fixture.source.space().id]
+            .pages
+            .as_ref()
+            .unwrap()
+            .resident[&fixture.page]
+            .draws;
+        let materials = fixture.app.world().resource::<Assets<StandardMaterial>>();
+        for (id, enrolled) in [("covered-west", true), ("uncovered", false)] {
+            let row = placements
+                .mesh_placements
+                .iter()
+                .find(|row| row.record.id == id)
+                .unwrap();
+            assert_eq!(draw_instances(placements, row.draw), 1);
+            let expected = if enrolled && deferred {
+                OpaqueRendererMethod::Deferred
+            } else {
+                OpaqueRendererMethod::Auto
+            };
+            assert_eq!(
+                materials
+                    .get(placements.assets[row.draw].2)
+                    .unwrap()
+                    .opaque_render_method,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn parent_uses_whole_batches_and_singletons_and_retains_only_uncovered_primary_rows() {
+    let mut fixture = Fixture::new();
+    let packet = fixture.packet(&fixture.bases);
+    assert_eq!(packet.members().len(), 3);
+    assert!(
+        fixture
+            .begin(packet.clone(), ForestSourceCoverage::Parent, 3)
+            .is_err()
+    );
+    let mut build = fixture
+        .begin(packet, ForestSourceCoverage::Parent, 4)
+        .unwrap();
+    assert_eq!(
+        build.advance(fixture.stream(), REQUEST, 4).unwrap(),
+        ForestSourceStep::WaitingForPage(fixture.page)
+    );
+    fixture.publish();
+    assert_eq!(
+        build.advance(fixture.stream(), REQUEST, 3).unwrap(),
+        ForestSourceStep::NeedsRows(4)
+    );
+    assert_eq!(
+        build.advance(fixture.stream(), REQUEST, 4).unwrap(),
+        ForestSourceStep::Ready
+    );
+    let report = build.finish(fixture.stream(), REQUEST).unwrap();
+    let partition = report.partition.unwrap();
+    assert_eq!(
+        (report.census.whole_draws, report.census.whole_rows),
+        (2, 3)
+    );
+    assert_eq!(
+        (report.census.uncovered_draws, report.census.uncovered_rows),
+        (1, 1)
+    );
+    assert_eq!(report.census.mixed_draws, 0);
+    assert!(report.census.retained_bytes > 0);
+
+    let draws: Vec<_> = partition
+        .replaced_draws(fixture.stream(), REQUEST)
+        .unwrap()
+        .collect();
+    assert_eq!(
+        draws.iter().map(|draw| draw.instances).collect::<Vec<_>>(),
+        [2, 1]
+    );
+    assert_ne!(draws[0].entity, draws[1].entity);
+    let original = &fixture.stream().resident[&fixture.source.space().id]
+        .pages
+        .as_ref()
+        .unwrap()
+        .resident[&fixture.page]
+        .draws;
+    let uncovered = original
+        .mesh_placements
+        .iter()
+        .find(|row| row.record.id == "uncovered")
+        .unwrap();
+    let residual = partition
+        .residual(fixture.stream(), REQUEST, fixture.page)
+        .unwrap();
+    assert_eq!(*residual.ordinals, [uncovered.ordinal]);
+    assert_eq!(*residual.draws, [uncovered.draw]);
+    assert_eq!(residual.index.len(), 1);
+    assert_eq!(original.index.len(), 4);
+    assert_eq!(original.assets.len(), 3);
+    let revoked = HlodRequest {
+        sequence: REQUEST.sequence + 1,
+        ..REQUEST
+    };
+    assert!(
+        partition
+            .replaced_draws(fixture.stream(), revoked)
+            .is_none()
+    );
+    assert!(
+        partition
+            .residual(fixture.stream(), revoked, fixture.page)
+            .is_none()
+    );
+    assert_eq!(original.index.len(), 4);
+}
+
+#[test]
+fn checked_primary_source_uses_only_residual_rows_and_exact_current_roots() {
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let packet = fixture.packet(&fixture.bases);
+    let mut build = fixture
+        .begin(packet.clone(), ForestSourceCoverage::Parent, 4)
+        .unwrap();
+    build.advance(fixture.stream(), REQUEST, 4).unwrap();
+    let partition = build
+        .finish(fixture.stream(), REQUEST)
+        .unwrap()
+        .partition
+        .unwrap();
+    let space = fixture.source.space().id.as_str();
+    let (room, _) = fixture.stream().placement_page_source(space).unwrap();
+    let original = &fixture.stream().resident[space]
+        .pages
+        .as_ref()
+        .unwrap()
+        .resident[&fixture.page]
+        .draws;
+    let current = partition
+        .current(fixture.stream(), &packet, room, space)
+        .unwrap();
+    let residual = current.page(fixture.page, original.root).unwrap();
+    let uncovered = original
+        .mesh_placements
+        .iter()
+        .find(|row| row.record.id == "uncovered")
+        .unwrap();
+    let slot = original.index.subject(uncovered.ordinal).mesh.unwrap();
+    let group = residual.group(slot).unwrap();
+    assert_eq!(
+        group
+            .spatial()
+            .iter()
+            .chain(group.nonspatial())
+            .copied()
+            .collect::<Vec<_>>(),
+        [uncovered.draw]
+    );
+    for row in &original.mesh_placements {
+        if row.draw != uncovered.draw {
+            let slot = original.index.subject(row.ordinal).mesh.unwrap();
+            assert!(residual.group(slot).is_none_or(|group| {
+                !group.spatial().contains(&row.draw) && !group.nonspatial().contains(&row.draw)
+            }));
+        }
+    }
+    assert_eq!(residual.index.len(), 1);
+    assert_eq!(original.index.len(), 4);
+    assert!(current.page(fixture.page, room).is_none());
+    assert!(
+        partition
+            .current(
+                fixture.stream(),
+                &fixture.packet(&fixture.bases),
+                room,
+                space
+            )
+            .is_none()
+    );
+
+    {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        stream.placement_revision += 1;
+    }
+    assert!(!current.applies(fixture.stream()));
+    assert!(
+        partition
+            .current(fixture.stream(), &packet, room, space)
+            .is_some()
+    );
+    {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        stream.resident.get_mut(space).unwrap().requested_revision += 1;
+    }
+    assert!(
+        partition
+            .current(fixture.stream(), &packet, room, space)
+            .is_none()
+    );
+}
+
+#[test]
+fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
+    use crate::stream::PlacementDemand;
+    use crate::stream::forest_projection::{ForestProjectionPass, ForestResidualProjection};
+    use crate::texture::TextureView;
+
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let packet = fixture.packet(&fixture.bases);
+    let mut build = fixture
+        .begin(packet, ForestSourceCoverage::Parent, 4)
+        .unwrap();
+    build.advance(fixture.stream(), REQUEST, 4).unwrap();
+    let partition = build
+        .finish(fixture.stream(), REQUEST)
+        .unwrap()
+        .partition
+        .unwrap();
+    let stream = fixture.stream();
+    let projection = ForestResidualProjection::test_partition(Arc::new(partition), stream);
+    let space = fixture.source.space().id.as_str();
+    let main = TextureView::main(Transform::from_xyz(20., 1., 30.), UVec2::new(900, 600));
+    let mut demand = PlacementDemand::default();
+    assert!(demand.collect(stream, space, &main, None, false, None));
+    let original = demand.main_revision;
+    assert!(demand.collect_scoped(
+        stream,
+        space,
+        &main,
+        None,
+        false,
+        None,
+        [Some(&projection), None]
+    ));
+    assert_eq!(demand.main_revision, original + 1);
+    assert!(!demand.collect_scoped(
+        stream,
+        space,
+        &main,
+        None,
+        false,
+        None,
+        [Some(&projection), None]
+    ));
+    assert_eq!(demand.main_revision, original + 1);
+    demand.restore_forest_sources(stream, [true, false]);
+    assert_eq!(demand.main_revision, original + 2);
+    assert!(demand.forest(ForestProjectionPass::Main).is_none());
+
+    let mirror = TextureView::reflected(
+        Transform::from_xyz(20., -1., 30.),
+        UVec2::new(450, 300),
+        1.,
+        0.,
+    );
+    assert!(demand.collect(stream, space, &main, None, false, Some(&mirror)));
+    let main_revision = demand.main_revision;
+    let binding_revision = demand.revision;
+    let reflected = [None, Some(&projection)];
+    assert!(demand.collect_scoped(stream, space, &main, None, false, Some(&mirror), reflected));
+    assert_eq!(demand.main_revision, main_revision);
+    assert_eq!(demand.revision, binding_revision);
+    assert_eq!(demand.visits.reflected_sparse_projection_rebuilds, 1);
+    assert_eq!(demand.visits.reflected_covered_demand_rows, 3);
+    let both = [Some(&projection), Some(&projection)];
+    assert!(demand.collect_scoped(stream, space, &main, None, false, Some(&mirror), both));
+    assert!(!demand.collect_scoped(stream, space, &main, None, false, Some(&mirror), both));
+    demand.restore_forest_sources(stream, [false, true]);
+    assert!(demand.forest(ForestProjectionPass::Main).is_some());
+    assert!(demand.forest(ForestProjectionPass::Reflected).is_none());
+    assert_eq!(demand.main_revision, main_revision + 1);
+    assert_eq!(demand.revision, binding_revision + 1);
+    assert_eq!(demand.visits.main_sparse_projection_rebuilds, 1);
+    assert_eq!(demand.visits.reflected_sparse_projection_rebuilds, 0);
+}
+
+#[test]
+fn mixed_child_batch_blocks_the_whole_frontier_and_eviction_revokes_it() {
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let packet = fixture.packet(&fixture.bases);
+    let mut build = fixture
+        .begin(
+            packet.clone(),
+            ForestSourceCoverage::Children([false, false, true, false]),
+            4,
+        )
+        .unwrap();
+    assert_eq!(
+        build.advance(fixture.stream(), REQUEST, 4).unwrap(),
+        ForestSourceStep::Ready
+    );
+    let report = build.finish(fixture.stream(), REQUEST).unwrap();
+    assert!(report.partition.is_none());
+    assert_eq!(
+        (report.census.whole_draws, report.census.whole_rows),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            report.census.mixed_draws,
+            report.census.mixed_rows,
+            report.census.mixed_selected_rows
+        ),
+        (1, 2, 1)
+    );
+    assert_eq!(
+        (report.census.uncovered_draws, report.census.uncovered_rows),
+        (1, 1)
+    );
+
+    let mut complete = fixture
+        .begin(packet, ForestSourceCoverage::Parent, 4)
+        .unwrap();
+    complete.advance(fixture.stream(), REQUEST, 4).unwrap();
+    let partition = complete
+        .finish(fixture.stream(), REQUEST)
+        .unwrap()
+        .partition
+        .unwrap();
+    let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+    let page = stream
+        .resident
+        .get_mut(&fixture.source.space().id)
+        .unwrap()
+        .pages
+        .as_mut()
+        .unwrap()
+        .resident
+        .remove(&fixture.page);
+    assert!(page.is_some());
+    assert!(!partition.is_current(&stream, REQUEST));
+    assert!(partition.residual(&stream, REQUEST, fixture.page).is_none());
+}
+
+#[test]
+fn packet_missing_an_entire_authorized_base_cannot_claim_source() {
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let packet = fixture.packet(&bases("absent"));
+    assert!(packet.members().is_empty());
+    let mut build = fixture
+        .begin(packet, ForestSourceCoverage::Parent, 4)
+        .unwrap();
+    let error = build.advance(fixture.stream(), REQUEST, 4).unwrap_err();
+    assert!(error.contains("omits source placement"));
+    assert!(build.finish(fixture.stream(), REQUEST).is_err());
+}
+
+#[test]
+fn member_pose_requires_the_exact_packet_bits() {
+    let mut changed = Pose::IDENTITY;
+    assert!(same_pose(changed, Pose::IDENTITY));
+    changed.translation[0] = -0.0;
+    assert!(!same_pose(changed, Pose::IDENTITY));
+    changed = Pose::IDENTITY;
+    changed.rotation[3] = -1.0;
+    assert!(!same_pose(changed, Pose::IDENTITY));
+}

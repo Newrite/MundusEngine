@@ -93,10 +93,8 @@ pub(crate) fn install(
         if spec.needs_hdr() {
             crate::render::viewport_depth::install(app);
         }
-        app.insert_resource(fixture::Run::new(spec)).add_systems(
-            Update,
-            fixture::drive_motion.before(crate::portal::advance),
-        );
+        app.insert_resource(fixture::Run::new(spec))
+            .add_systems(Update, fixture::drive_motion.before(crate::portal::advance));
     }
     let complete = Arc::new(AtomicBool::new(false));
     let ambient_occlusion = capture_ao.then(|| {
@@ -149,8 +147,25 @@ fn request_capture(
         return;
     }
     if capture.started.elapsed() >= TIMEOUT {
+        let space = &pilot.space;
+        let eye = Vec3::from_array(pilot.pose.translation);
+        let terrain = capture
+            .wait_for_terrain
+            .then(|| streams.terrain.startup_coverage(space, eye));
+        error!(
+            %space,
+            ?eye,
+            requested_frame = ?capture.requested_frame(),
+            room_ready = streams.stream.ready(space),
+            textures_settled = streams.textures.settled(),
+            meshes_settled = streams.meshes.settled(),
+            terrain_ready = !capture.wait_for_terrain || streams.terrain.spawn_capture_ready(space, eye),
+            terrain_settled = streams.terrain.settled(),
+            ?terrain,
+            "spawn capture timed out: {}",
+            capture.path.display(),
+        );
         capture.progress = Progress::Finished;
-        error!("spawn capture timed out: {}", capture.path.display());
         exit.write(AppExit::error());
         return;
     }

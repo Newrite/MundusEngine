@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "world": "coastal-highlands",
+  "space": "coastal-highlands",
+  "category": "forest-tree",
+  "geometry_profile": "forest-far",
+  "geometry_recipe": "settings/forest-far-lods.json",
+  "startup_nodes": [],
+  "limits": {
+    "max_nodes": 32,
+    "jobs_per_window": 4,
+    "rows_per_window": 20000,
+    "max_rows_per_node": 20000,
+    "max_runs_per_node": 4096,
+    "record_bytes_per_node": 262144,
+    "geometry_record_bytes": 262144,
+    "metadata_bytes": 524288,
+    "write_bytes": 1048576
+  }
+}

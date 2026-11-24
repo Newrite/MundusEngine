@@ -1,3 +1,4 @@
+mod alpha_mask_coverage;
 mod normal_timing;
 mod prepass_bindings;
 
@@ -49,6 +50,8 @@ use bevy_render::{
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
 use bevy_transform::prelude::GlobalTransform;
 use core::any::TypeId;
+pub(crate) use alpha_mask_coverage::{MASK_COVERAGE_SHADER_DEF, deferred_mask_coverage_requested};
+pub use alpha_mask_coverage::{DeferredMaskCoverageCohort, deferred_mask_coverage_cohort};
 pub use normal_timing::{install_normal_prepass_timing, NormalPrepassTimingVariants};
 pub use prepass_bindings::*;
 use tracing::{error, warn};
@@ -1337,7 +1340,7 @@ pub fn queue_prepass_material_meshes(
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     render_material_instances: Res<RenderMaterialInstances>,
     mesh_allocator: Res<MeshAllocator>,
-    gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
+    (gpu_preprocessing_support, packet_buffers): (Res<GpuPreprocessingSupport>, Res<crate::StaticMeshInstanceBuffers>),
     mut opaque_prepass_render_phases: ResMut<ViewBinnedRenderPhases<Opaque3dPrepass>>,
     mut alpha_mask_prepass_render_phases: ResMut<ViewBinnedRenderPhases<AlphaMask3dPrepass>>,
     mut opaque_deferred_render_phases: ResMut<ViewBinnedRenderPhases<Opaque3dDeferred>>,
@@ -1392,7 +1395,7 @@ pub fn queue_prepass_material_meshes(
         for &main_entity in dirty_specializations.iter_to_dequeue(
             extracted_view.retained_view_entity,
             render_visible_mesh_entities,
-        ) {
+        ).chain(packet_buffers.primary_rebin(extracted_view.retained_view_entity)) {
             if let Some(ref mut opaque_phase) = opaque_phase {
                 opaque_phase.remove(main_entity);
             }
@@ -1413,7 +1416,13 @@ pub fn queue_prepass_material_meshes(
             render_visible_mesh_entities,
             &view_pending_prepass_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
-        ) {
+        )
+        .filter(|(render, id)| {
+            !packet_buffers.primary_rebin_contains(extracted_view.retained_view_entity, id)
+                && (!packet_buffers.primary_source(extracted_view.retained_view_entity, **id)
+                    || render_visible_mesh_entities.entity_pair_is_visible(**render, **id))
+        })
+        .chain(packet_buffers.primary_requeue(extracted_view.retained_view_entity, render_visible_mesh_entities)) {
             let Some(&(_, pipeline_id, draw_function)) =
                 view_specialized_material_pipeline_cache.get(visible_entity)
             else {
@@ -1454,6 +1463,16 @@ pub fn queue_prepass_material_meshes(
                 OpaqueRendererMethod::Auto => unreachable!(),
             };
 
+            let view = extracted_view.retained_view_entity;
+            let phase_type = if deferred && packet_buffers.primary_alias(view, *visible_entity) {
+                BinnedRenderPhaseType::NonMesh
+            } else {
+                BinnedRenderPhaseType::mesh(
+                    mesh_instance.should_batch() && !packet_buffers.primary_source(view, *visible_entity),
+                    &gpu_preprocessing_support,
+                )
+            };
+
             match material.properties.render_phase_type {
                 RenderPhaseType::Opaque => {
                     if deferred {
@@ -1469,10 +1488,7 @@ pub fn queue_prepass_material_meshes(
                             },
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
-                            BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch(),
-                                &gpu_preprocessing_support,
-                            ),
+                            phase_type,
                         );
                     } else if let Some(opaque_phase) = opaque_phase.as_mut() {
                         let depth_only_draw_function = material
@@ -1496,10 +1512,7 @@ pub fn queue_prepass_material_meshes(
                             },
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
-                            BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch(),
-                                &gpu_preprocessing_support,
-                            ),
+                            phase_type,
                         );
                     }
                 }
@@ -1517,10 +1530,7 @@ pub fn queue_prepass_material_meshes(
                             },
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
-                            BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch(),
-                                &gpu_preprocessing_support,
-                            ),
+                            phase_type,
                         );
                     } else if let Some(alpha_mask_phase) = alpha_mask_phase.as_mut() {
                         alpha_mask_phase.add(
@@ -1535,10 +1545,7 @@ pub fn queue_prepass_material_meshes(
                             },
                             (*render_entity, *visible_entity),
                             mesh_instance.current_uniform_index,
-                            BinnedRenderPhaseType::mesh(
-                                mesh_instance.should_batch(),
-                                &gpu_preprocessing_support,
-                            ),
+                            phase_type,
                         );
                     }
                 }

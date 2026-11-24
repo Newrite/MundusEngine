@@ -3,7 +3,7 @@ pub mod node;
 
 use core::ops::Range;
 
-use crate::prepass::{OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey};
+use crate::prepass::{OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey, ViewPrepassTextures};
 use bevy_ecs::prelude::*;
 use bevy_render::sync_world::MainEntity;
 use bevy_render::{
@@ -11,12 +11,34 @@ use bevy_render::{
         BinnedPhaseItem, CachedRenderPipelinePhaseItem, DrawFunctionId, PhaseItem,
         PhaseItemExtraIndex,
     },
-    render_resource::{CachedRenderPipelineId, TextureFormat},
+    render_resource::{CachedRenderPipelineId, QuerySet, TextureFormat},
+    renderer::RenderContext,
+    view::ExtractedView,
 };
 
 pub const DEFERRED_PREPASS_FORMAT: TextureFormat = TextureFormat::Rgba32Uint;
 pub const DEFERRED_LIGHTING_PASS_ID_FORMAT: TextureFormat = TextureFormat::R8Uint;
 pub const DEFERRED_LIGHTING_PASS_ID_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth16Unorm;
+
+type BeginMaskProbe = for<'w> fn(&'w World, Entity, &ExtractedView) -> Option<&'w QuerySet>;
+type FinishMaskProbe = fn(
+    &World,
+    Entity,
+    &ExtractedView,
+    &ViewPrepassTextures,
+    bool,
+    Result<(), &'static str>,
+    &mut RenderContext<'_, '_>,
+);
+
+/// Optional proof of the exact early deferred mask commands. The consumer
+/// resolves query 0 and records coverage after the pass on the same encoder.
+#[doc(hidden)]
+#[derive(Resource)]
+pub struct EarlyDeferredMaskProbe {
+    pub begin: BeginMaskProbe,
+    pub finish: FinishMaskProbe,
+}
 
 /// Opaque phase of the 3D Deferred pass.
 ///

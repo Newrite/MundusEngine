@@ -21,7 +21,7 @@ pub struct DeferredReadiness<'w, 's> {
         's,
         (
             &'static MainEntity,
-            &'static DeferredLightingPipeline,
+            Option<&'static DeferredLightingPipeline>,
             &'static ViewPrepassTextures,
             Has<MotionVectorPrepass>,
         ),
@@ -46,17 +46,24 @@ impl DeferredReadiness<'_, '_> {
         pipeline.map_or(Ok(false), |p| pipeline_state_ready(&p.state))
     }
 
-    pub(super) fn view_ready(&self, camera: Entity, cache: &PipelineCache) -> Result<bool, String> {
-        let Some((_, lighting, textures, motion)) =
+    fn geometry_ready(textures: &ViewPrepassTextures, motion: bool) -> bool {
+        textures.depth.is_some() && textures.deferred.is_some()
+            && textures.deferred_lighting_pass_id.is_some() && (!motion || textures.motion_vectors.is_some())
+    }
+
+    pub(crate) fn geometry_view_ready(&self, eye: Entity, camera: Entity) -> bool {
+        self.views.get(eye).is_ok_and(|(id, _, textures, motion)| {
+            id.id() == camera && Self::geometry_ready(textures, motion)
+        })
+    }
+
+    pub(crate) fn view_ready(&self, camera: Entity, cache: &PipelineCache) -> Result<bool, String> {
+        let Some((_, Some(lighting), textures, motion)) =
             self.views.iter().find(|(id, ..)| id.id() == camera)
         else {
             return Ok(false);
         };
-        Ok(textures.depth.is_some()
-            && textures.deferred.is_some()
-            && textures.deferred_lighting_pass_id.is_some()
-            && (!motion || textures.motion_vectors.is_some())
-            && pipeline_ready(cache, lighting.pipeline_id)?)
+        Ok(Self::geometry_ready(textures, motion) && pipeline_ready(cache, lighting.pipeline_id)?)
     }
 
     pub(super) fn draw_ready(

@@ -308,6 +308,8 @@ pub struct ExteriorWater {
     /// Overrides the optional VFS planar mesh policy for this viewer session.
     #[serde(default, deserialize_with = "optional_object")]
     pub planar_mesh_lods: Option<PlanarMeshLodSettings>,
+    /// Opt in to current shared forest packets in the ordinary planar camera.
+    pub(crate) planar_forest_hlod: bool,
     /// Overrides the optional VFS compact planar policy for this viewer session.
     #[serde(default, deserialize_with = "optional_object")]
     pub(crate) compact_planar: Option<CompactPlanarPolicy>,
@@ -419,6 +421,7 @@ impl Default for ExteriorWater {
             screen_history: None,
             planar_height_meters: None,
             planar_mesh_lods: None,
+            planar_forest_hlod: false,
             compact_planar: None,
             planar_surface_shadows: false,
             planar_shadow_retention: None,
@@ -525,8 +528,19 @@ pub(crate) fn c3_terrain_omission_enabled(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticShadowLod {
+    /// Ordinary geometry domain resolved from the mounted world's authenticated categories.
+    pub category: Option<String>,
+    /// Explicit membership for frozen diagnostic configurations.
+    #[serde(default)]
     pub mesh_ids: Vec<String>,
     pub max_error_texels: f32,
+    /// Check cooked source geometry and allow an explicit near-receiver refinement.
+    #[serde(default)]
+    pub independent_resident_lods: bool,
+    /// Optional approximate 128/256 opaque forest packet in the primary C3 pass.
+    pub forest_shadow_packet: Option<ForestShadowPacketPolicy>,
+    /// Optional finer opaque groups for a strictly interior main C3 receiver interval.
+    pub(crate) near_receiver_refinement: Option<NearReceiverShadowRefinement>,
     /// Select the primary C3 mesh candidates before view preparation and shadow queueing.
     #[serde(default)]
     pub primary_c3_lod_before_queue: bool,
@@ -556,6 +570,14 @@ pub struct StaticShadowLod {
     pub cooked_c2_restore: Option<CookedShadowC2Restore>,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NearReceiverShadowRefinement {
+    pub receiver_depth_m: [f32; 2],
+    pub max_groups: std::num::NonZeroU32,
+    pub max_added_index_references: std::num::NonZeroU64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MainForestDistanceLod {
@@ -564,7 +586,42 @@ pub(crate) struct MainForestDistanceLod {
     pub(crate) lod2_distance_m: f32,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestShadowPacketPolicy {
+    pub mesh_id: String,
+    pub child_distance_m: f64,
+    pub min_sun_elevation_degrees: f32,
+    pub parent_distance_m: f64,
+    pub max_source_draws: NonZeroU32,
+    pub max_rows: NonZeroU32,
+    pub offer: bool,
+    /// Capture independent stock commands and qualify a held direct C3 packet.
+    #[serde(default)]
+    pub held_stock_standby: bool,
+    /// Reuse the exact stock C3 frustum result for held opaque originals.
+    #[serde(default)]
+    pub held_visibility_replay: bool,
+    /// Native restore control, counted only after physical indexed packet draws.
+    pub revoke_after: Option<NonZeroU32>,
+}
+
 impl StaticShadowLod {
+    pub(crate) fn check_cooked_source_geometry(&self) -> bool {
+        self.independent_resident_lods && self.cooked_upload.is_some()
+    }
+
+    pub(crate) fn ordinary_receiver_refinement(&self) -> Option<NearReceiverShadowRefinement> {
+        self.near_receiver_refinement.filter(|_| {
+            self.independent_resident_lods
+                && self.cooked_upload.is_none()
+                && self.cooked_restore.is_none()
+                && self.cooked_c2_restore.is_none()
+                && self.selected_opaque_c3.is_none()
+                && !self.has_paired_mask()
+        })
+    }
+
     pub fn restore_upload(&self) -> Option<CookedShadowUpload> {
         let mut full = self.cooked_upload?;
         if let Some(selected) = &self.selected_opaque_c3 {
@@ -585,16 +642,75 @@ impl StaticShadowLod {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedOpaqueC3 {
-    pub page: mundus_world::PlacementPageId,
+    pub page: Option<mundus_world::PlacementPageId>,
     pub mesh: String,
-    pub ordered_pose_hash: String,
+    pub ordered_pose_hash: Option<String>,
+    /// All certified static groups of the named opaque mesh on each listed page.
+    #[serde(default)]
+    pub pages: Vec<mundus_world::PlacementPageId>,
+    /// A page cohort waits for every group to use this effective packed tier.
+    pub effective_level: Option<usize>,
     /// Optional exact primary cascade layout for a stationary native qualification hold.
     pub clip_from_world_bits: Option<[u32; 16]>,
     pub offer: bool,
+    /// Keep the same GPU partition and physical publisher while measuring ordinary stock.
+    #[serde(default)]
+    pub skip_warmup: bool,
     /// Withdraw after this many admitted frames for a same-run stock restoration.
     pub revoke_after: Option<NonZeroU32>,
     /// Dedicated cap taken out of the configured cooked GPU grant.
     pub gpu_bytes: NonZeroU32,
+}
+
+impl SelectedOpaqueC3 {
+    fn valid_selection(&self) -> bool {
+        if self.skip_warmup && self.offer {
+            return false;
+        }
+        match (&self.page, &self.ordered_pose_hash, self.effective_level) {
+            (Some(_), Some(hash), None) => {
+                self.pages.is_empty() && blake3::Hash::from_hex(hash).is_ok()
+            }
+            (None, None, Some(_)) => {
+                !self.pages.is_empty()
+                    && self
+                        .pages
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == self.pages.len()
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod selected_c3_tests {
+    use super::SelectedOpaqueC3;
+    #[test]
+    fn complete_page_cohort_is_unique_tiered_and_can_hold_cold_stock() {
+        let mut target: SelectedOpaqueC3 = serde_json::from_value(serde_json::json!({
+            "mesh":"oak", "pages":[{"cell":[3,8],"shard":0},{"cell":[4,8],"shard":0}],
+            "effective_level":1,"offer":false,"skip_warmup":true,"gpu_bytes":256
+        }))
+        .unwrap();
+        assert!(target.valid_selection());
+        target.offer = true;
+        assert!(!target.valid_selection());
+        target.skip_warmup = false;
+        assert!(target.valid_selection());
+        target.pages.push(target.pages[0]);
+        assert!(!target.valid_selection());
+        target.pages.pop();
+        target.effective_level = None;
+        assert!(!target.valid_selection());
+        target.page = Some(target.pages[0]);
+        target.ordered_pose_hash = Some("00".repeat(32));
+        assert!(!target.valid_selection());
+        target.pages.clear();
+        assert!(target.valid_selection());
+    }
 }
 
 /// Opt-in warm-up of the immutable cooked rigid caster arena.
@@ -1092,6 +1208,11 @@ impl Overrides {
             return Err("exterior_water.planar_mesh_lods requires planar_height_meters".into());
         }
         if settings.exterior_view.water.is_some_and(|water| {
+            water.planar_forest_hlod && water.planar_height_meters.is_none()
+        }) {
+            return Err("exterior_water.planar_forest_hlod requires planar_height_meters".into());
+        }
+        if settings.exterior_view.water.is_some_and(|water| {
             water.planar_shadow_census.is_some() && water.planar_shadow_retention.is_none()
         }) {
             return Err(
@@ -1131,6 +1252,11 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
+            if lod.forest_shadow_packet.is_some() && !lod.primary_c3_lod_before_queue {
+                return Err(
+                    "forest_shadow_packet requires a current pre-queue primary C3 selector".into(),
+                );
+            }
             if let Some(target) = &lod.selected_opaque_c3 {
                 let allowed = lod.cooked_upload.is_some_and(|upload| {
                     let Some(raster) = upload.raster else {
@@ -1145,7 +1271,7 @@ impl Overrides {
                 if !allowed
                     || !lod.primary_c3_lod_before_queue
                     || target.mesh.is_empty()
-                    || blake3::Hash::from_hex(&target.ordered_pose_hash).is_err()
+                    || !target.valid_selection()
                 {
                     return Err("selected_opaque_c3 requires a packed writer, early C3 LOD, early receiver and a bounded GPU partition".into());
                 }
@@ -1230,15 +1356,22 @@ impl Overrides {
                     "static_shadow_lod.max_error_texels must be finite and positive".into(),
                 );
             }
+            if lod.near_receiver_refinement.is_some_and(|policy| {
+                let [near, far] = policy.receiver_depth_m;
+                !near.is_finite() || !far.is_finite() || near < 0. || far <= near
+            }) {
+                return Err("static_shadow_lod.near_receiver_refinement needs a finite increasing receiver_depth_m".into());
+            }
             let mut ids = std::collections::HashSet::new();
-            if lod.mesh_ids.is_empty()
+            if lod.category.is_some() != lod.mesh_ids.is_empty()
+                || lod.category.as_ref().is_some_and(|id| id.trim().is_empty())
                 || lod
                     .mesh_ids
                     .iter()
                     .any(|id| id.trim().is_empty() || !ids.insert(id))
             {
                 return Err(
-                    "static_shadow_lod.mesh_ids requires distinct nonempty mesh IDs".into(),
+                    "static_shadow_lod requires one category or distinct nonempty explicit mesh IDs".into(),
                 );
             }
             if lod.paired_mask_pipeline_at_draw && lod.paired_mask_indices.is_none() {
@@ -1248,6 +1381,7 @@ impl Overrides {
                 );
             }
             if let Some(card) = &lod.paired_mask_indices
+                && lod.category.is_none()
                 && !ids.contains(&card.mesh_id)
             {
                 return Err(
@@ -1264,10 +1398,11 @@ impl Overrides {
                 ),
             ] {
                 paired_ids.clear();
-                if mesh_ids
-                    .iter()
-                    .any(|id| !ids.contains(id) || !paired_ids.insert(id))
-                {
+                if mesh_ids.iter().any(|id| {
+                    (lod.category.is_none() && !ids.contains(id))
+                        || id.trim().is_empty()
+                        || !paired_ids.insert(id)
+                }) {
                     return Err(format!(
                         "static_shadow_lod.{field} requires distinct IDs from mesh_ids"
                     )
@@ -1787,6 +1922,9 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(policy.mesh_ids, ["foliage"]);
+        assert!(parse(r#"{"static_shadow_lod":{"category":"forest-tree","max_error_texels":0.5,"independent_resident_lods":true}}"#)
+            .unwrap().unwrap().independent_resident_lods);
+        assert!(parse(r#"{"static_shadow_lod":{"category":"forest-tree","mesh_ids":["foliage"],"max_error_texels":0.5}}"#).is_err());
         assert_eq!(policy.max_error_texels, 0.5);
         assert!(!policy.primary_c3_lod_before_queue);
         assert!(!policy.far_cascade_lods);

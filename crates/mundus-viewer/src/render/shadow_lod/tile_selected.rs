@@ -1,7 +1,9 @@
 //! Physical stock authority and ordered packed inputs for one private opaque tile arena.
 
 use super::{
-    tile_coverage::WorldBounds, tile_geometry::caster_instance, tile_payload::SelectedPage,
+    tile_coverage::WorldBounds,
+    tile_geometry::caster_instance,
+    tile_payload::{SelectedPage, SelectedPages},
 };
 use crate::{
     geometry::{MeshStream, shadow::CookedMeshBounds},
@@ -31,6 +33,7 @@ impl SelectedOpaqueWriter {
         pages: &CookedShadowPages<'_>,
         page_id: PlacementPageId,
         draw_ordinal: usize,
+        offsets: &[usize],
         stock: WarmOpaqueShadowDraw,
         geometry: &MeshStream,
         packet_limit: u64,
@@ -71,11 +74,10 @@ impl SelectedOpaqueWriter {
         let mut high = [f32::NEG_INFINITY; 3];
         let mut members = Vec::new();
         members.try_reserve_exact(poses.len()).ok()?;
-        let mut offset = 0;
-        while let Some(member) = page.member(offset) {
-            offset += 1;
+        for &offset in offsets {
+            let member = page.member(offset)?;
             if member.entity != certified.entity {
-                continue;
+                return None;
             }
             let pose = member.record.pose;
             let affine = crate::transform(pose).compute_affine();
@@ -155,5 +157,54 @@ impl SelectedOpaqueWriter {
         self.lease.strong_count() > 0
             && self.source_mesh.is_current()
             && self.effective_mesh.is_current()
+    }
+}
+
+/// The coverage roster and raster source are frozen together before upload.
+pub(super) struct SelectedOpaqueCohort {
+    pub writers: Vec<SelectedOpaqueWriter>,
+    pub pages: Arc<SelectedPages>,
+    pub covered: Arc<bevy::pbr::CoveredShadowCasters>,
+}
+
+impl SelectedOpaqueCohort {
+    pub fn new(writers: Vec<SelectedOpaqueWriter>, limit: u64) -> Option<Self> {
+        let placements = writers.first()?.placements();
+        let mut covered = bevy::pbr::CoveredShadowCasters::default();
+        for writer in &writers {
+            let (main, render) = writer.covered_pair();
+            if !Arc::ptr_eq(placements, writer.placements())
+                || covered.insert(main, render).is_some()
+            {
+                return None;
+            }
+        }
+        let pages = Arc::new(SelectedPages::new(
+            writers.iter().map(|w| w.page().clone()),
+        )?);
+        let cohort = Self {
+            writers,
+            pages,
+            covered: Arc::new(covered),
+        };
+        (cohort.bytes()? <= limit).then_some(cohort)
+    }
+
+    pub fn placements(&self) -> &Arc<PlacementPages> {
+        self.writers[0].placements()
+    }
+    pub fn assets_current(&self) -> bool {
+        self.writers
+            .iter()
+            .all(SelectedOpaqueWriter::assets_current)
+    }
+    pub fn bytes(&self) -> Option<u64> {
+        self.writers
+            .iter()
+            .try_fold(size_of::<Self>() as u64, |sum, writer| {
+                sum.checked_add(writer.bytes()?)?.checked_add(
+                    (size_of::<(MainEntity, Entity)>() + 6 * size_of::<usize>()) as u64,
+                )
+            })
     }
 }

@@ -1,3 +1,4 @@
+pub(crate) mod forest;
 mod main_detail;
 pub(crate) mod paired_cards;
 mod retention;
@@ -66,7 +67,7 @@ impl Demand {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Tier {
     slot: usize,
     pub(crate) level: usize,
@@ -193,6 +194,7 @@ pub struct MeshStream {
     retained_budget: u64,
     main_detail: main_detail::MainDetail,
     shadow: shadow::Prefetch,
+    forest: Option<forest::ForestMeshes>,
     // Populated only by fresh, validated mesh decodes when the mirror requests authored LODs.
     pub(crate) planar_sources: Option<std::collections::HashSet<AssetId<Mesh>>>,
     cooked_bounds: Option<HashMap<AssetId<Mesh>, shadow::CookedMeshBounds>>,
@@ -254,6 +256,7 @@ impl MeshStream {
             retained_budget: 0,
             main_detail: default(),
             shadow: default(),
+            forest: None,
             planar_sources: None,
             cooked_bounds: None,
             retired: default(),
@@ -292,14 +295,53 @@ impl MeshStream {
         )
     }
     pub fn handle(&self, id: &str, level: usize) -> Option<AssetId<Mesh>> {
+        Some(self.confirmed_asset(id, level)?.id())
+    }
+
+    pub(crate) fn confirmed_asset(&self, id: &str, level: usize) -> Option<&Handle<Mesh>> {
         Some(
-            self.confirmed(Tier {
-                slot: *self.slots.get(id)?,
-                level,
-            })?
-            .mesh
-            .id(),
+            &self
+                .confirmed(Tier {
+                    slot: *self.slots.get(id)?,
+                    level,
+                })?
+                .mesh,
         )
+    }
+
+    /// Find the exact current authored ordinary allocation already bound by
+    /// the source draw. A retired handle cannot certify standby even if its
+    /// GPU storage has not drained. This never adds demand or uploads a tier.
+    pub(crate) fn confirmed_forest_source_mesh(
+        &self,
+        vfs: &Arc<Vfs>,
+        slot: usize,
+        mesh: AssetId<Mesh>,
+    ) -> Option<(usize, &Handle<Mesh>, u64)> {
+        if !Arc::ptr_eq(vfs, &self.vfs)
+            || !self.vfs.is_packed_snapshot()
+            || self.index.meshes.get(slot)?.skin.is_some()
+        {
+            return None;
+        }
+        self.live
+            .range(
+                Tier { slot, level: 0 }..=Tier {
+                    slot,
+                    level: usize::MAX,
+                },
+            )
+            .map(|(_, loaded)| loaded)
+            .chain(self.retained.get(&slot).map(|retained| &retained.loaded))
+            .chain(self.shadow.confirmed(slot))
+            .find_map(|loaded| {
+                (loaded.mesh.id() == mesh && loaded.allocation.authored_bytes_current)
+                    .then_some((
+                        loaded.allocation.tier.level,
+                        &loaded.mesh,
+                        loaded.allocation.bytes,
+                    ))
+            })
     }
     pub fn budget_held(&self, id: &str) -> bool {
         self.slots
@@ -371,6 +413,39 @@ impl MeshStream {
             levels,
             diameter: mesh_diameter(asset),
         }
+    }
+
+    /// The shared authored allocations, including standby visual/shadow detail, in coarse-to-fine order.
+    pub(crate) fn resident_shadow_levels(
+        &self,
+        id: &str,
+        levels: &mut Vec<(usize, AssetId<Mesh>, f32)>,
+    ) -> Option<usize> {
+        levels.clear();
+        let slot = *self.slots.get(id)?;
+        let asset = &self.index.meshes[slot];
+        if asset.skin.is_none() && !self.shadow_mesh_bytes_tainted(slot) {
+            let live = self
+                .live
+                .range(
+                    Tier { slot, level: 0 }..=Tier {
+                        slot,
+                        level: usize::MAX,
+                    },
+                )
+                .map(|(_, loaded)| loaded);
+            for loaded in live
+                .chain(self.retained.get(&slot).map(|entry| &entry.loaded))
+                .chain(self.shadow.confirmed(slot))
+            {
+                let level = loaded.allocation.tier.level;
+                if loaded.allocation.authored_bytes_current {
+                    levels.push((level, loaded.mesh.id(), asset.lods[level].error));
+                }
+            }
+            levels.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        }
+        Some(slot)
     }
 
     pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {
@@ -472,6 +547,11 @@ impl MeshStream {
                     .values_mut()
                     .map(|shadow| &mut shadow.loaded),
             )
+            .chain(
+                self.forest
+                    .iter_mut()
+                    .flat_map(|forest| forest.loaded.values_mut()),
+            )
         {
             if loaded.mesh.id() == id {
                 loaded.allocation.authored_bytes_current = false;
@@ -484,7 +564,7 @@ impl MeshStream {
     }
 
     fn mark_full_detail_change(&mut self, tier: Tier) {
-        if tier.level == 0 {
+        if tier.level == 0 && tier.slot < self.index.meshes.len() {
             self.full_detail_revision = self
                 .full_detail_revision
                 .checked_add(1)
@@ -622,7 +702,7 @@ impl MeshStream {
     // Bevy allocates distinct vertex and index buffers for large meshes.
     // Each buffer must fit the adapter independently of the total byte budget.
     fn device_fits(&self, tier: Tier) -> bool {
-        let asset = &self.index.meshes[tier.slot];
+        let asset = self.asset(tier.slot);
         let lod = &asset.lods[tier.level];
         let vertices = u64::from(lod.vertices) * asset.vertex_stride();
         let indices = u64::from(lod.indices) * size_of::<u32>() as u64;
@@ -635,12 +715,18 @@ impl MeshStream {
             .map(|l| l.allocation.bytes)
             .chain(std::iter::once(self.retained_bytes))
             .chain(std::iter::once(self.shadow.loaded_bytes))
+            .chain(
+                self.forest
+                    .iter()
+                    .flat_map(|forest| forest.loaded.values())
+                    .map(|l| l.allocation.bytes),
+            )
             .chain(self.retired.iter().map(|(r, _)| r.bytes))
             .chain(self.job.iter().map(|j| j.allocation.bytes))
             .sum()
     }
     fn range_size(&self, tier: Tier) -> (std::ops::Range<u64>, u64, u64) {
-        let mesh = &self.index.meshes[tier.slot];
+        let mesh = self.asset(tier.slot);
         let range = mesh.range(tier.level).expect("validated mesh range");
         // Only vertex and index buffers consume the geometry budget. The range and
         // its physical read bound also cover the rig payload of a weighted mesh.
@@ -752,6 +838,7 @@ impl MeshStream {
         self.ready_deferred = false;
         self.reconcile_shadow(budget);
         self.reconcile_retained(budget);
+        self.reconcile_forest_geometry();
         let remove: Vec<_> = self
             .live
             .keys()
@@ -786,7 +873,13 @@ impl MeshStream {
         meshes: &mut Assets<Mesh>,
         inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
     ) -> io::Result<()> {
-        self.retarget_optional_read();
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.allocation.owner != shadow::Owner::Forest)
+        {
+            self.retarget_optional_read();
+        }
         let Some(mut job) = self.job.take() else {
             return Ok(());
         };
@@ -795,6 +888,7 @@ impl MeshStream {
         // Coarse is required by every consumer, independently of its detail request.
         job.stale |= match r.owner {
             shadow::Owner::Shadow => self.shadow.wanted.get(&tier.slot) != Some(&tier.level),
+            shadow::Owner::Forest => !r.authored_bytes_current || !self.wants_forest_geometry(tier),
             shadow::Owner::MainDetail => {
                 !r.authored_bytes_current || !self.wants_main_detail(tier, r.bytes)
             }
@@ -812,6 +906,16 @@ impl MeshStream {
                     }
                     let decoded = match result {
                         Ok(mesh) => mesh,
+                        Err(error) if r.owner == shadow::Owner::Forest => {
+                            warn!(
+                                "optional forest mesh {} tier {} unavailable: {error}",
+                                self.asset(tier.slot).id,
+                                tier.level
+                            );
+                            self.fail_forest_geometry(tier);
+                            self.note("forest_error", tier, Some(r), None, payload, None);
+                            return Ok(());
+                        }
                         Err(error) if r.owner == shadow::Owner::MainDetail => {
                             warn!(
                                 "optional main LOD {} of {} unavailable: {error}",
@@ -844,9 +948,15 @@ impl MeshStream {
                         }
                         Err(error) => return Err(error),
                     };
-                    let handle = self.add_decoded_mesh(meshes, tier, decoded.mesh);
+                    let handle = if r.owner == shadow::Owner::Forest {
+                        meshes.add(decoded.mesh)
+                    } else {
+                        self.add_decoded_mesh(meshes, tier, decoded.mesh)
+                    };
                     let id = handle.id();
-                    if let Some(sources) = &mut self.planar_sources {
+                    if r.owner != shadow::Owner::Forest
+                        && let Some(sources) = &mut self.planar_sources
+                    {
                         sources.insert(id);
                     }
                     if let Some(indices) = decoded.paired_indices {
@@ -881,6 +991,7 @@ impl MeshStream {
                 }
                 match r.owner {
                     shadow::Owner::Shadow => self.publish_shadow(next, "shadow_publish"),
+                    shadow::Owner::Forest => self.publish_forest_geometry(next),
                     shadow::Owner::MainDetail => {
                         self.publish_main_detail(next, "main_detail_publish")
                     }
@@ -982,6 +1093,9 @@ impl MeshStream {
                     })
                 {
                     waiting_for_coarse = true;
+                    if self.release_forest_bytes(bytes.saturating_sub(free)) {
+                        return;
+                    }
                     if shadow_bytes > 0 {
                         self.release_shadow_bytes(bytes.saturating_sub(free));
                         return;
@@ -1099,13 +1213,20 @@ impl MeshStream {
         let (range, bytes, bound) = self.range_size(tier);
         let vfs = self.vfs.clone();
         let index = self.index.clone();
+        let forest = (owner == shadow::Owner::Forest).then(|| {
+            self.forest
+                .as_ref()
+                .expect("registered forest tier")
+                .catalog
+                .clone()
+        });
         let delay = self.delay;
-        let certify = self.shadow.certifies_pair(tier);
+        let certify = owner != shadow::Owner::Forest && self.shadow.certifies_pair(tier);
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            let asset = &index.meshes[tier.slot];
+            let asset = forest::registered_asset(&index, forest.as_deref(), tier.slot);
             let read = {
                 #[cfg(feature = "tracy")]
                 let _zone = info_span!("streaming.worker.geometry.read").entered();
@@ -1217,11 +1338,16 @@ impl MeshStream {
         let demand = self.demand.get(&tier.slot).copied().unwrap_or_default();
         let number = |x: Option<usize>| x.map(|x| x.to_string()).unwrap_or_default();
         let fields = attachment.unwrap_or(format_args!(",,,,,,,,,,,"));
+        let asset = forest::registered_asset(
+            &self.index,
+            self.forest.as_ref().map(|forest| forest.catalog.as_ref()),
+            tier.slot,
+        );
         if let Err(e) = writeln!(
             self.trace.as_mut().expect("trace exists").out,
             "{},{event},{},{generation},{},{},{},{},{},{bytes},{bound},{read},{reserved},{},{},{},{fields},{origin},{owner},{shadow_reserved},{shadow_budget}",
             self.frame,
-            self.index.meshes[tier.slot].id,
+            asset.id,
             number(demand.main),
             number(demand.portal),
             tier.level,
@@ -1295,7 +1421,9 @@ fn render_mesh(geometry: MeshGeometry) -> io::Result<DecodedMesh> {
 
 pub fn update(
     mut stream: ResMut<Stream>,
-    projected: Res<PlacementDemand>,
+    mut projected: ResMut<PlacementDemand>,
+    mut forest: Option<ResMut<crate::stream::forest_projection::ForestProjectionCache>>,
+    mut textures: Option<ResMut<crate::texture::TextureStream>>,
     mut geometry: ResMut<MeshStream>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
@@ -1315,15 +1443,79 @@ pub fn update(
         return;
     }
     geometry.schedule_with_budget(&mut budget);
+    let revoked = projected.restore_if_forest_meshes_revoked(&stream, &geometry);
+    if revoked.contains(&true) {
+        if let Some(cache) = &mut forest {
+            for pass in crate::stream::forest_projection::ForestProjectionPass::ALL {
+                if revoked[pass.index()] {
+                    cache.revoke_current(pass);
+                }
+            }
+        }
+    }
+    let scoped_revoked = restore_scoped_mesh_demand(
+        &stream,
+        &geometry,
+        &mut projected,
+        forest.as_deref_mut(),
+        textures.as_deref_mut(),
+    );
+    if (revoked.contains(&true) || scoped_revoked)
+        && let Err(err) = geometry.collect(&projected)
+    {
+        error!("mesh streaming: {err}");
+        exit.write(AppExit::error());
+        return;
+    }
     if let Err(err) = stream.bind_geometry(&mut geometry, &projected, &mut commands) {
         error!("mesh draw LOD trace: {err}");
         exit.write(AppExit::error());
+        return;
+    }
+    // Shared shadow or secondary-eye bindings can change a certified page
+    // during this pass. Rebind its original main demand before extraction.
+    if restore_scoped_mesh_demand(
+        &stream,
+        &geometry,
+        &mut projected,
+        forest.as_deref_mut(),
+        textures.as_deref_mut(),
+    ) && let Err(err) = geometry
+        .collect(&projected)
+        .and_then(|()| stream.bind_geometry(&mut geometry, &projected, &mut commands))
+    {
+        error!("mesh streaming recovery: {err}");
+        exit.write(AppExit::error());
+        return;
     }
     geometry.schedule_main_detail(&mut budget);
+    geometry.schedule_forest_geometry(&mut budget);
     if let Some(err) = geometry.trace_error.take() {
         error!("mesh trace: {err}");
         exit.write(AppExit::error());
     }
+}
+
+fn restore_scoped_mesh_demand(
+    stream: &Stream,
+    geometry: &MeshStream,
+    demand: &mut PlacementDemand,
+    cache: Option<&mut crate::stream::forest_projection::ForestProjectionCache>,
+    textures: Option<&mut crate::texture::TextureStream>,
+) -> bool {
+    let Some(cache) = cache else { return false };
+    if !cache
+        .scoped
+        .revoke_mesh_backing(stream, geometry)
+        .contains(&true)
+    {
+        return false;
+    }
+    demand.restore_update_scopes(stream, cache);
+    if let Some(textures) = textures {
+        textures.apply_placement_demand(demand, Some(cache));
+    }
+    true
 }
 
 /// Keep the packed allocation proof current even outside an active shadow scene.
@@ -1369,7 +1561,7 @@ pub fn observe_gpu(
             allocator.mesh_vertex_slice(&id),
             allocator.mesh_index_slice(&id),
         ) {
-            let asset = &stream.index.meshes[r.tier.slot];
+            let asset = stream.asset(r.tier.slot);
             let lod = &asset.lods[r.tier.level];
             if render.vertex_count != lod.vertices
                 || render.layout.0.layout().array_stride != asset.vertex_stride()
@@ -1379,6 +1571,10 @@ pub fn observe_gpu(
                 || vertices.range.end - vertices.range.start < lod.vertices
                 || indices.range.end - indices.range.start < lod.indices
             {
+                if r.owner == shadow::Owner::Forest {
+                    stream.reject_forest_upload();
+                    return;
+                }
                 if r.owner == shadow::Owner::MainDetail || r.origin == shadow::Owner::MainDetail {
                     stream.reject_main_detail_upload();
                     return;

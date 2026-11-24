@@ -533,13 +533,6 @@ struct PageCompletion {
     result: Option<Result<PreparedPage, String>>,
 }
 
-struct BatchSettings {
-    origin: [f32; 3],
-    cell_meters: NonZeroU32,
-    capacity: u32,
-    static_bytes: u64,
-}
-
 #[derive(Default)]
 pub(super) struct PageWork {
     loads: Vec<PageLoad>,
@@ -574,6 +567,10 @@ impl PageWork {
                 read_bytes: sum.read_bytes + active.read_bytes,
                 static_bytes: sum.static_bytes + active.static_bytes,
             })
+    }
+
+    pub(super) fn reserved_static_bytes(&self) -> u64 {
+        self.reservations().static_bytes
     }
 
     fn queued_ids(&self, generation: Entity) -> HashSet<PlacementPageId> {
@@ -832,6 +829,7 @@ pub(super) fn schedule(
             continue;
         };
         let source = source.clone();
+        let forest_leaves = stream.forest_leaf_bases(&source);
         let Some(pages) = stream
             .resident
             .get(space)
@@ -865,11 +863,12 @@ pub(super) fn schedule(
                 reservation,
                 source.clone(),
                 index,
-                BatchSettings {
+                batches::BatchSettings {
                     origin: bounds.min,
                     cell_meters: cell,
                     capacity,
                     static_bytes,
+                    forest_leaves: forest_leaves.clone(),
                 },
                 delay,
             ));
@@ -891,7 +890,7 @@ fn start_page(
     reserved: Reservation,
     source: Arc<PlacementPages>,
     index: &SceneIndex,
-    settings: BatchSettings,
+    settings: batches::BatchSettings,
     delay: Duration,
 ) -> PageLoad {
     let slots = index.2.clone();
@@ -930,10 +929,7 @@ fn start_page(
                 &placements,
                 &world,
                 &slots,
-                settings.origin,
-                settings.cell_meters,
-                settings.capacity,
-                settings.static_bytes,
+                settings,
             );
             debug!(?id, ?generation, read_validate_us = %read.as_micros(),
                 prepare_us = %prepare.as_micros(), batch_plan_us = %batch_started.elapsed().as_micros(),
@@ -1129,6 +1125,7 @@ fn publish_page(
             .checked_add(prepared.batches.groups.len())?;
         budget.reserve(draw_count)
     });
+    let singletons = stream.forest_singleton_bases(&space, id, &prepared.source);
     let draws = spawn_placements(
         &space,
         layer_root,
@@ -1140,6 +1137,7 @@ fn publish_page(
         stream.static_mesh_batch_spatial_lod,
         stream.planar_lods,
         stream.static_mesh_batch_deferred,
+        singletons.as_deref(),
         &mut commands,
         &mut stream.placement_assets,
         &mut meshes,
@@ -1185,6 +1183,47 @@ fn publish_page(
     stream.placement_revision += 1;
     debug!(space = %space, ?id, ?generation, "placement page published");
     true
+}
+
+/// Supply the native instance capacity without creating a GPU for the CPU fixture.
+#[cfg(test)]
+pub(super) fn publish_test_page(
+    world: &mut World,
+    space: &str,
+    id: PlacementPageId,
+    capacity: u32,
+) -> bool {
+    let stream = world.resource::<Stream>();
+    let (generation, source) = stream.placement_page_source(space).unwrap();
+    let index = world.resource::<SceneIndex>();
+    let placements =
+        PreparedPlacements::new(source.read_page(id).unwrap(), &index.0, &index.2, false).unwrap();
+    let batches = batches::BatchPlan::build(
+        &placements,
+        &index.0,
+        &index.2,
+        batches::BatchSettings {
+            origin: source.space().bounds.min,
+            cell_meters: stream.static_mesh_batch_cell_meters,
+            capacity,
+            static_bytes: stream.static_batch_bytes(),
+            forest_leaves: stream.forest_leaf_bases(source),
+        },
+    );
+    let input = PublishPage {
+        request: PageRequest {
+            space: space.into(),
+            generation,
+            id,
+        },
+        reserved: Reservation::default(),
+        prepared: PreparedPage {
+            source: Arc::downgrade(source),
+            placements,
+            batches,
+        },
+    };
+    world.run_system_cached_with(publish_page, input).unwrap()
 }
 
 #[cfg(test)]

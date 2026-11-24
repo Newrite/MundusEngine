@@ -8,16 +8,16 @@ use bevy_log::info_span;
 use bevy_render::view::{ExtractedView, NoIndirectDrawing};
 use bevy_render::{
     camera::ExtractedCamera,
-    diagnostic::RecordDiagnostics,
+    diagnostic::{RecordDiagnostics, WritePipelineStatistics},
     render_phase::ViewBinnedRenderPhases,
-    render_resource::{RenderPassDescriptor, StoreOp},
+    render_resource::{LoadOp, RenderPassDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
     view::ViewDepthStencilTexture,
 };
 
 use crate::prepass::{EarlyPrepassKind, EarlyPrepassTimingHook, ViewPrepassTextures};
 
-use super::{AlphaMask3dDeferred, Opaque3dDeferred};
+use super::{AlphaMask3dDeferred, EarlyDeferredMaskProbe, Opaque3dDeferred};
 
 /// Type alias for the deferred prepass view query.
 type DeferredPrepassViewQueryData = (
@@ -204,6 +204,34 @@ fn run_deferred_prepass_system(
         color_attachments.clear();
     }
 
+    let probe = (!is_late)
+        .then(|| world.get_resource::<EarlyDeferredMaskProbe>())
+        .flatten()
+        .and_then(|probe| Some((probe, (probe.begin)(world, view_entity, extracted_view)?)));
+    let coverage = probe.map(|_| {
+        let cleared = color_attachments
+            .get(2)
+            .and_then(Option::as_ref)
+            .is_some_and(|a| {
+                matches!(a.ops.load, LoadOp::Clear(color) if color.a == 0.0 || color.a == 1.0)
+                    && a.ops.store == StoreOp::Store
+                    && a.resolve_target.is_none()
+            });
+        if !cleared {
+            Err("gbuffer_not_cleared_and_stored")
+        } else if resolution_override.is_some_and(|size| {
+            size.0.to_array()
+                != [
+                    view_prepass_textures.size.width,
+                    view_prepass_textures.size.height,
+                ]
+        }) {
+            Err("viewport_resolution_override")
+        } else {
+            Ok(())
+        }
+    });
+
     let depth_stencil_attachment = Some(view_depth_texture.get_attachment(StoreOp::Store));
 
     let descriptor = RenderPassDescriptor {
@@ -224,7 +252,10 @@ fn run_deferred_prepass_system(
         );
     }
     let mut render_pass = ctx.begin_tracked_render_pass(descriptor);
-    let pass_span = diagnostics.pass_span(&mut render_pass, label);
+    // Statistics queries cannot nest. The proof run is separate from pass timing.
+    let mut pass_span = probe
+        .is_none()
+        .then(|| diagnostics.pass_span(&mut render_pass, label));
 
     if let Some(viewport) =
         Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
@@ -232,6 +263,7 @@ fn run_deferred_prepass_system(
         render_pass.set_camera_viewport(&viewport);
     }
 
+    let mut opaque_succeeded = true;
     if !opaque_deferred_phase.multidrawable_meshes.is_empty()
         || !opaque_deferred_phase.batchable_meshes.is_empty()
         || !opaque_deferred_phase.unbatchable_meshes.is_empty()
@@ -239,19 +271,31 @@ fn run_deferred_prepass_system(
         #[cfg(feature = "trace")]
         let _opaque_prepass_span = info_span!("opaque_deferred_prepass").entered();
         if let Err(err) = opaque_deferred_phase.render(&mut render_pass, world, view_entity) {
+            opaque_succeeded = false;
             error!("Error encountered while rendering the opaque deferred phase {err:?}");
         }
     }
 
+    if let Some((_, query)) = probe {
+        render_pass.begin_pipeline_statistics_query(query, 0);
+    }
+    let mut mask_succeeded = true;
     if !alpha_mask_deferred_phase.is_empty() {
         #[cfg(feature = "trace")]
         let _alpha_mask_deferred_span = info_span!("alpha_mask_deferred_prepass").entered();
         if let Err(err) = alpha_mask_deferred_phase.render(&mut render_pass, world, view_entity) {
+            mask_succeeded = false;
             error!("Error encountered while rendering the alpha mask deferred phase {err:?}");
         }
     }
 
-    pass_span.end(&mut render_pass);
+    if probe.is_some() {
+        render_pass.end_pipeline_statistics_query();
+    }
+    if let Some(span) = pass_span.take() {
+        span.end(&mut render_pass);
+    }
+    drop(pass_span);
     drop(render_pass);
 
     // After rendering to the view depth texture, copy it to the prepass depth texture
@@ -260,6 +304,21 @@ fn run_deferred_prepass_system(
             view_depth_texture.texture().as_image_copy(),
             prepass_depth_texture.texture.texture.as_image_copy(),
             view_prepass_textures.size,
+        );
+    }
+    if let Some((probe, _)) = probe {
+        (probe.finish)(
+            world,
+            view_entity,
+            extracted_view,
+            view_prepass_textures,
+            mask_succeeded,
+            if opaque_succeeded {
+                coverage.expect("mask probe coverage receipt")
+            } else {
+                Err("partial_opaque_deferred_phase")
+            },
+            ctx,
         );
     }
 }

@@ -76,13 +76,20 @@ fn extract_changed_main_lods(
 pub struct PlanarMeshLods {
     owner: Option<(crate::PlanarWaterLink, Mat4, Mat4, UVec2)>,
     pub(super) choices: MainEntityHashMap<PlanarChoice>,
+    covers: HashMap<(Option<StaticMeshCutScope>,bool), StaticMeshPrimaryPacket>,
+    next_covers: HashMap<(Option<StaticMeshCutScope>,bool), StaticMeshPrimaryPacket>,
+    covered: MainEntityHashSet,
+    standby: MainEntityHashMap<PlanarChoice>,
 }
 
 impl PlanarMeshLods {
     /// Withdraw all nominations when the view or its physical target disappears.
     pub fn clear(&mut self) {
         self.owner = None;
+        self.covers.clear();
+        self.covered.clear();
         self.choices.clear();
+        self.standby.clear();
     }
 
     /// Start a new set for these exact producer coordinates and viewport.
@@ -94,15 +101,16 @@ impl PlanarMeshLods {
         extent: UVec2,
     ) {
         self.choices.clear();
+        self.standby.clear();
         self.owner = Some((link, world_from_view, clip_from_view, extent));
     }
 
     pub fn len(&self) -> usize {
-        self.choices.len()
+        self.choices.len() + self.standby.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.choices.is_empty()
+        self.choices.is_empty() && self.standby.is_empty()
     }
 
     pub fn insert(
@@ -116,8 +124,14 @@ impl PlanarMeshLods {
         poses: Weak<[Affine3A]>,
     ) {
         if from != to && source != target {
-            self.choices.insert(
-                entity.into(),
+            let id = entity.into();
+            let nominations = if self.covered.contains(&id) {
+                &mut self.standby
+            } else {
+                &mut self.choices
+            };
+            nominations.insert(
+                id,
                 PlanarChoice {
                     source,
                     target,
@@ -128,6 +142,47 @@ impl PlanarMeshLods {
             );
         }
     }
+
+    // Move only covered keys on a frontier change. Every normal Prepare iteration
+    // then traverses just the residual set. A viewport/LOD rebuild still supplies
+    // current standby nominations, which are restored before any stock fallback.
+    pub(super) fn set_covers<'a>(
+        &mut self,
+        next: impl Iterator<Item = &'a StaticMeshPrimaryPacket>,
+    ) -> usize {
+        let covers = &mut self.covers;
+        let staged = &mut self.next_covers;
+        staged.extend(next.map(|p| (p.planar_coverage_key(), p.clone())));
+        let mut visits = 0;
+        covers.retain(|key, old| {
+            if staged.get(key).is_some_and(|p| p.same_source(old)) {
+                staged.remove(key);
+                return true;
+            }
+            for id in old.source_ids() {
+                self.covered.remove(id);
+                if let Some(c) = self.standby.remove(id) {
+                    self.choices.insert(*id, c);
+                }
+                visits += 1;
+            }
+            false
+        });
+        for (&key, p) in staged.iter() {
+            for id in p.source_ids() {
+                self.covered.insert(*id);
+                if let Some(c) = self.choices.remove(id) {
+                    self.standby.insert(*id, c);
+                }
+                visits += 1;
+            }
+            covers.insert(key, p.clone());
+        }
+        staged.clear();
+        visits
+    }
+
+    pub(super) fn held_count(&self) -> usize { self.standby.len() }
 
     pub(crate) fn matches(&self, view: &ExtractedView, link: crate::PlanarWaterLink) -> bool {
         view.retained_view_entity.main_entity.id() == link.mirror
@@ -223,4 +278,34 @@ fn indexed_count(geometry: &ShadowDrawGeometry<'_>) -> Option<u32> {
         && u64::from(vertex_end).checked_mul(stride)? <= geometry.vertex.buffer.size()
         && u64::from(index_end) * width <= index.buffer.size())
     .then_some(count)
+}
+
+#[cfg(test)]
+#[test]
+fn steady_mirror_prepares_residual_nominations_and_restores_the_current_target() {
+    use core::num::NonZeroU64;
+    let mut world = World::new();
+    let [source, other, alias] = core::array::from_fn(|_| world.spawn_empty().id());
+    let packet = StaticMeshPrimaryPacket::new(NonZeroU64::MIN, [source.into()], [alias.into()]).unwrap();
+    let mut lods = PlanarMeshLods::default();
+    let mesh = AssetId::<Mesh>::default();
+    let variant = |n| AssetId::<Mesh>::Uuid { uuid: bevy_asset::uuid::Uuid::from_u128(n) };
+    let poses: Arc<[Affine3A]> = Arc::from([Affine3A::IDENTITY]);
+    let add = |lods: &mut PlanarMeshLods, entity, target| {
+        lods.insert(entity, mesh, default(), target, 0, 1, Arc::downgrade(&poses));
+    };
+    add(&mut lods, source, variant(1));
+    add(&mut lods, other, variant(1));
+    assert_eq!(lods.set_covers(Some(&packet).into_iter()), 1);
+    assert_eq!(lods.set_covers(Some(&packet).into_iter()), 0);
+    assert_eq!(lods.choices.len(), 1);
+    assert!(lods.choices.contains_key(&MainEntity::from(other)));
+    lods.begin(crate::PlanarWaterLink {
+        eye: other, mirror: alias, eye_target: crate::WaterEyeTarget::Window(other),
+        mirror_target: default(), plane_height: 0., revision: 1
+    }, Mat4::IDENTITY, Mat4::IDENTITY, UVec2::ONE);
+    add(&mut lods, source, variant(2));
+    assert_eq!(lods.held_count(), 1);
+    assert_eq!(lods.set_covers(None.into_iter()), 1);
+    assert_eq!(lods.choices[&MainEntity::from(source)].target, variant(2));
 }

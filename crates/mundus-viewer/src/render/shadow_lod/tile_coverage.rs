@@ -84,6 +84,13 @@ impl WorldBounds {
             .then_some(Self { min, max })
     }
 
+    pub(super) fn union(self, other: Self) -> Self {
+        Self {
+            min: std::array::from_fn(|i| self.min[i].min(other.min[i])),
+            max: std::array::from_fn(|i| self.max[i].max(other.max[i])),
+        }
+    }
+
     fn corners(self) -> [Point; 8] {
         std::array::from_fn(|corner| {
             std::array::from_fn(|axis| {

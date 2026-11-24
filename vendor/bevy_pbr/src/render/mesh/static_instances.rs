@@ -5,6 +5,20 @@
 //! same rows. The selected assets must resolve on every frame. A change to the
 //! material slot or metadata index rewrites the rows. Changing only the
 //! metadata buffer needs a new bind group.
+mod primary;
+pub use primary::{
+    StaticMeshPromotionStatus, RequestStaticMeshPrimary, StaticMeshPacketPhases, StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
+    StaticMeshCutScope, StaticMeshPrimaryCut,
+    StaticMeshCoverageSlab, StaticMeshCoverageBasis, StaticMeshCanonicalRun, StaticMeshCanonicalRows,
+    StaticMeshStockRoster, StaticMeshStockCoverage, StaticMeshSubmittedCover, StaticMeshPromotionCoverage, StaticMeshPromotionCandidate, StaticMeshPromotionPreparation,
+    StaticMeshPrimarySteady, StaticMeshPrimaryWork, StaticMeshSourceReceipt, StaticMeshSourceRecipes,
+    install_static_mesh_primary_steady, leased_deferred_mask_material, leased_deferred_opaque_material,
+};
+pub(super) use primary::extract_primary;
+mod ranges;
+pub use ranges::{StaticMeshInstanceRange, StaticMeshRangeFrontier, StaticMeshRangeReceipt};
+pub(super) use ranges::{extract_ranges, prepare_ranges};
+
 use super::*;
 use bevy_camera::visibility::NoAutoAabb;
 use bevy_math::Affine3A;
@@ -22,6 +36,75 @@ use std::sync::{OnceLock, Weak};
 pub struct StaticMeshInstances {
     poses: Arc<[Affine3A]>,
     page: Option<PageAssignment>,
+}
+
+// Maximum absolute row sum of M^T M bounds its largest eigenvalue, including shear.
+fn scale_bound(transform: &Affine3A) -> f64 {
+    if !transform.is_finite() {
+        return f64::INFINITY;
+    }
+    let m = transform.matrix3;
+    let axes = [m.x_axis, m.y_axis, m.z_axis].map(|a| a.as_dvec3());
+    axes.iter()
+        .map(|a| axes.iter().map(|b| a.dot(*b).abs()).sum::<f64>())
+        .fold(0.0, f64::max)
+        .sqrt()
+        * (1.0 + 8.0 * f64::EPSILON)
+}
+
+/// Largest current world-space amplification for a source mesh across all its extracted static groups.
+/// Collected only when a shadow policy requests it.
+#[derive(Resource, Default)]
+pub struct StaticShadowCasterScales(HashMap<AssetId<Mesh>, std::collections::BTreeMap<u64, usize>>);
+impl StaticShadowCasterScales {
+    pub fn get(&self, source: AssetId<Mesh>) -> Option<f64> {
+        self.0
+            .get(&source)?
+            .last_key_value()
+            .map(|(&bits, _)| f64::from_bits(bits))
+    }
+
+    fn remove(&mut self, source: Option<AssetId<Mesh>>, scale: f64) {
+        let Some(source) = source else {
+            return;
+        };
+        let Some(scales) = self.0.get_mut(&source) else {
+            return;
+        };
+        let key = scale.to_bits();
+        let count = scales.get_mut(&key).expect("registered caster scale");
+        *count -= 1;
+        if *count == 0 {
+            scales.remove(&key);
+        }
+        if scales.is_empty() {
+            self.0.remove(&source);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        source: Option<AssetId<Mesh>>,
+        root: &Affine3A,
+        models: &StaticMeshInstances,
+    ) -> f64 {
+        let Some(source) = source else {
+            return 0.;
+        };
+        let local = models.max_scale();
+        let bound = if *root == Affine3A::IDENTITY {
+            local
+        } else {
+            scale_bound(root) * local
+        };
+        *self
+            .0
+            .entry(source)
+            .or_default()
+            .entry(bound.to_bits())
+            .or_default() += 1;
+        bound
+    }
 }
 
 struct PagePlan {
@@ -51,6 +134,11 @@ impl StaticMeshInstances {
     /// Ordered local-space transforms represented by this draw.
     pub fn transforms(&self) -> &[Affine3A] {
         &self.poses
+    }
+
+    /// Upper bound on local distance amplification by any model in this group.
+    pub fn max_scale(&self) -> f64 {
+        self.poses.iter().map(scale_bound).fold(0.0, f64::max)
     }
 
     /// Weak identity for an ordered set of certified local-space poses.
@@ -121,7 +209,7 @@ impl StaticMeshInstances {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Source {
     mesh: Option<AssetId<Mesh>>,
     material: Option<AssetId<StandardMaterial>>,
@@ -177,6 +265,7 @@ enum UploadReason {
 struct Group {
     // Allocate a witness only for observers of these exact prepared rows.
     depth_generation: OnceLock<Arc<()>>,
+    shadow_scale: f64,
     poses: Arc<[Affine3A]>,
     source: Source,
     page: PageKey,
@@ -235,6 +324,7 @@ struct Page {
     _plan: Option<Arc<PagePlan>>,
     count: u32,
     groups: usize,
+    used_by_ranges: bool,
     buffer: Option<Buffer>,
     // Own these through prepare: even if every member changes LOD together,
     // the same metadata slab can immediately reuse its existing bind group.
@@ -246,6 +336,7 @@ fn retain_page(pages: &mut HashMap<PageKey, Page>, key: PageKey, instances: &Sta
         _plan: instances.page.as_ref().map(|page| page.plan.clone()),
         count: instances.page_instance_count(),
         groups: 0,
+        used_by_ranges: false,
         buffer: None,
         bindings: HashMap::default(),
     });
@@ -257,7 +348,7 @@ fn release_page(
     key: PageKey,
     entity: MainEntity,
     bytes: &mut u64,
-) {
+) -> Option<Buffer> {
     let Entry::Occupied(mut entry) = pages.entry(key) else {
         unreachable!("extracted static group owns a page");
     };
@@ -265,6 +356,9 @@ fn release_page(
     if entry.get().groups == 0 {
         let page = entry.remove();
         if let Some(buffer) = page.buffer {
+            if page.used_by_ranges {
+                return Some(buffer);
+            }
             *bytes -= buffer.size();
             tracing::debug!(target: "mundus_static_pages", event = "release", page = ?buffer.id(),
                 entity = ?entity, entity_bits = entity.id().to_bits(), count = page.count,
@@ -272,6 +366,7 @@ fn release_page(
                 "static model page");
         }
     }
+    None
 }
 
 /// Current render-world model buffer and binding readiness for opted-in draws.
@@ -279,6 +374,10 @@ fn release_page(
 pub struct StaticMeshInstanceBuffers {
     groups: MainEntityHashMap<Group>,
     pages: HashMap<PageKey, Page>,
+    ranges: MainEntityHashMap<Option<ranges::Candidate>>,
+    retired: ranges::RetiredPages,
+    primary: primary::PrimaryFrame,
+    partition_writes: MainEntityHashMap<Arc<ranges::Partition>>,
     bytes: u64,
 }
 
@@ -388,9 +487,27 @@ impl StaticMeshInstanceBuffers {
         Self::prepared_depth_source(group)
     }
 
+    /// Borrow a prepared immutable static model binding for the same physical storage owner.
+    /// Shaders using this binding must consume exactly this group's world-space rows.
+    pub(crate) fn opaque_packet_rows(
+        &self,
+        owner: MainEntity,
+        poses: &Weak<[Affine3A]>,
+        expected: crate::OpaqueShadowSource,
+    ) -> Option<(BindGroup, core::ops::Range<u32>)> {
+        if self.depth_source_with_poses(owner, poses)? != expected {
+            return None;
+        }
+        let group = self.groups.get(&owner)?;
+        Some((
+            (*group.prepared.as_ref().ok()?.bind_group).clone(),
+            group.range.clone(),
+        ))
+    }
+
     /// Whether a queued entity belongs to the static model path, including pending groups.
     pub fn contains_group(&self, entity: MainEntity) -> bool {
-        self.groups.contains_key(&entity)
+        self.groups.contains_key(&entity) || self.ranges.contains_key(&entity)
     }
 
     /// Returns the number of instances prepared for this entity generation and exact mesh.
@@ -404,12 +521,36 @@ impl StaticMeshInstanceBuffers {
         Some(self.groups.get(&entity)?.prepared.as_ref().ok()?.key.rows.material_slot)
     }
 
-    /// Bytes of live model storage, including any pending ranges on allocated pages.
+    /// Bytes of model storage, including range pages awaiting their last GPU readers.
     pub fn resident_bytes(&self) -> u64 {
         self.bytes
     }
 
     pub(crate) fn draw<P: PhaseItem>(&self, item: &P, mesh: Option<AssetId<Mesh>>) -> Draw<'_> {
+        self.draw_in_view(item, mesh, None)
+    }
+
+    pub(super) fn draw_in_view<P: PhaseItem>(
+        &self,
+        item: &P,
+        mesh: Option<AssetId<Mesh>>,
+        eye: Option<Entity>,
+    ) -> Draw<'_> {
+        if self.primary_blocks::<P>(eye, item.main_entity()) { return Draw::Pending; }
+        if let Some(candidate) = self.ranges.get(&item.main_entity()) {
+            let Some(candidate) = candidate else { return Draw::Pending };
+            if candidate.admitted() && eye == Some(candidate.eye)
+                && matches!(item.extra_index(), PhaseItemExtraIndex::None)
+                && stock_planar_lods::static_color_phase::<P>().is_some()
+                && candidate.source.mesh == mesh
+                && let Some(range) = &candidate.ready
+                && let Some(group) = self.groups.get(&candidate.owner)
+                && let Ok(prepared) = &group.prepared
+            {
+                return Draw::Ready(&prepared.bind_group, range.clone());
+            }
+            return Draw::Pending;
+        }
         let Some(group) = self.groups.get(&item.main_entity()) else {
             return Draw::Ordinary;
         };
@@ -443,6 +584,8 @@ pub(super) fn local_vertex_stream(
 
 pub(super) fn extract(
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
+    mut scales: Option<ResMut<StaticShadowCasterScales>>,
+    queue: Res<RenderQueue>,
     mut removed: Extract<RemovedComponents<StaticMeshInstances>>,
     query: Extract<
         Query<(
@@ -461,13 +604,19 @@ pub(super) fn extract(
         groups,
         pages,
         bytes,
+        retired,
+        ..
     } = &mut *buffers;
+    retired.collect(bytes);
     for entity in removed.read() {
         let entity = MainEntity::from(entity);
         if let Some(group) = groups.remove(&entity) {
+            if let Some(scales) = scales.as_deref_mut() {
+                scales.remove(group.source.mesh, group.shadow_scale);
+            }
             let page = group.page;
             drop(group);
-            release_page(pages, page, entity, bytes);
+            retired.enqueue(release_page(pages, page, entity, bytes), &queue);
         }
     }
     for (entity, instances, mesh, material, transform, no_shadow, transmitted, tag) in &query {
@@ -499,10 +648,19 @@ pub(super) fn extract(
                 if group.page != page || group.range != range {
                     group.resident_rows = None;
                     group.invalidate(UploadReason::PageRange);
-                    release_page(pages, group.page, entity, bytes);
+                    retired.enqueue(release_page(pages, group.page, entity, bytes), &queue);
                     retain_page(pages, page, instances);
                     group.page = page;
                     group.range = range;
+                }
+                if let Some(scales) = scales.as_deref_mut()
+                    && (group.source.mesh != source.mesh
+                        || group.source.model.transform != source.model.transform
+                        || !Arc::ptr_eq(&group.poses, &instances.poses))
+                {
+                    scales.remove(group.source.mesh, group.shadow_scale);
+                    group.shadow_scale =
+                        scales.insert(source.mesh, &source.model.transform, instances);
                 }
                 group.update_source(source, &instances.poses);
             }
@@ -510,6 +668,9 @@ pub(super) fn extract(
                 retain_page(pages, page, instances);
                 entry.insert(Group {
                     depth_generation: OnceLock::new(),
+                    shadow_scale: scales.as_deref_mut().map_or(0., |s| {
+                        s.insert(source.mesh, &source.model.transform, instances)
+                    }),
                     source,
                     poses: instances.poses.clone(),
                     page,
@@ -633,6 +794,8 @@ impl UploadScratch {
             groups,
             pages,
             bytes,
+            partition_writes,
+            ..
         } = buffers;
         pending.sort_unstable_by_key(|upload| (upload.page, upload.range.start));
         let mut remaining = pending.as_slice();
@@ -679,6 +842,10 @@ impl UploadScratch {
         for upload in pending.drain(..) {
             let group = groups.get_mut(&upload.entity).expect("queued static group");
             let member_bytes = upload.range.len() as u64 * stride;
+            if !partition_writes.is_empty() && let Some(owner) = partition_writes.get(&upload.entity) {
+                owner.writes.fetch_add(1, Ordering::Relaxed);
+                owner.written.fetch_add(member_bytes, Ordering::Relaxed);
+            }
             if let Some(measurement) = &mut measurement {
                 let reason = group
                     .prepared
@@ -730,6 +897,7 @@ pub(super) fn prepare(
         groups,
         pages,
         bytes,
+        ..
     } = &mut *buffers;
     for (&entity, group) in groups.iter_mut() {
         let Some((mesh, material)) = group.source.mesh.zip(group.source.material) else {
@@ -839,6 +1007,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removing_largest_caster_restores_current_source_scale() {
+        let mesh = Some(AssetId::<Mesh>::default());
+        let models = StaticMeshInstances::new(vec![Affine3A::IDENTITY].into()).unwrap();
+        let mut scales = StaticShadowCasterScales::default();
+        let unit = scales.insert(mesh, &Affine3A::IDENTITY, &models);
+        let large = scales.insert(mesh, &Affine3A::from_scale(Vec3::splat(4.)), &models);
+        assert!(large >= 4. && large < 4.00001);
+        assert_eq!(scales.get(mesh.unwrap()), Some(large));
+        scales.remove(mesh, large);
+        assert_eq!(scales.get(mesh.unwrap()), Some(unit));
+        scales.remove(mesh, unit);
+        assert!(scales.get(mesh.unwrap()).is_none());
+    }
+
+    #[test]
     fn cooked_pose_receipt_requires_the_same_rows_and_parent_transform() {
         let instances = StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY; 3])).unwrap();
         let receipt = instances.pose_lifetime();
@@ -857,6 +1040,7 @@ mod tests {
             entity,
             Group {
                 depth_generation: OnceLock::new(),
+                shadow_scale: 0.,
                 poses: instances.poses.clone(),
                 source,
                 page: PageKey::Standalone(entity),
@@ -955,6 +1139,7 @@ mod tests {
         };
         let mut group = Group {
             depth_generation: OnceLock::new(),
+            shadow_scale: 0.,
             poses: poses.clone(),
             source,
             page: PageKey::Room(1),
@@ -1082,11 +1267,11 @@ mod tests {
         retain_page(&mut pages, key(&first), &first);
         retain_page(&mut pages, key(&second), &second);
         retain_page(&mut pages, key(&reloaded), &reloaded);
-        release_page(&mut pages, key(&first), entity, &mut bytes);
+        assert!(release_page(&mut pages, key(&first), entity, &mut bytes).is_none());
         assert_eq!(pages[&key(&second)].count, 5);
         assert_eq!(pages[&key(&second)].groups, 1);
         assert_eq!(second.instance_range(), 2..5);
-        release_page(&mut pages, key(&second), entity, &mut bytes);
+        assert!(release_page(&mut pages, key(&second), entity, &mut bytes).is_none());
         assert!(!pages.contains_key(&key(&second)));
         assert!(pages.contains_key(&key(&reloaded)));
         assert_eq!(bytes, 0);

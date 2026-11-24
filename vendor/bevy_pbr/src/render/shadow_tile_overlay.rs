@@ -52,6 +52,9 @@ use std::time::Instant;
 #[path = "warm_opaque_shadow.rs"]
 mod warm_opaque_shadow;
 pub use warm_opaque_shadow::WarmOpaqueShadowDraw;
+#[path = "forest_shadow_packet.rs"]
+mod forest_shadow_packet;
+pub use forest_shadow_packet::{ForestShadowHeld, ForestShadowMember, ForestShadowPacket, ForestShadowRestore, ForestShadowRoster, ForestShadowStandby, ForestShadowWork};
 
 /// The layer actually addressed by Bevy's directional shadow binding.
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,6 +87,11 @@ pub struct ShadowOverlayView {
 }
 
 impl ShadowOverlayView {
+    /// Same physical cascade, attachment, light, clip and biases, across frame numbers.
+    pub fn same_layout(&self, other: &Self) -> bool {
+        Self { frame: other.frame, ..self.clone() } == *other
+    }
+
     /// Snapshot the stock layout after `prepare_lights` in `CreateViews`.
     /// A snapshot alone does not establish that the phase can be replayed.
     pub fn current(world: &World, view: Entity) -> Option<Self> {
@@ -970,6 +978,12 @@ struct OpaqueDraws<'w> {
 
 impl<'w> OpaqueDraws<'w> {
     fn new(world: &'w World, view: Entity) -> Option<Self> {
+        // A packet carrier has different model rows and indexed geometry from its
+        // original stock item. Never issue an exact stock/atlas witness for this pass.
+        if world.get_resource::<ForestShadowPacket>().is_some_and(|packet|
+            world.get_resource::<FrameCount>().is_some_and(|frame| packet.replaces_stock(view, frame.0))) {
+            return None;
+        }
         let stock = StockCommands::get(world)?;
         let pipelines = world.get_resource::<PipelineCache>();
         let support = world

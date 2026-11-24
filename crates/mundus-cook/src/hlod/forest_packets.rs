@@ -3,6 +3,7 @@
 use std::io::ErrorKind;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::Path;
+use std::sync::Arc;
 
 use mundus_vfs::{DeltaPublishStats, Mount, Vfs};
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
@@ -10,17 +11,21 @@ use mundus_world::hlod::donors::{DonorRecipe, DonorResolver};
 use mundus_world::hlod::node_packet::codec::{
     self, NodePacketIdentity, NodePacketReadGrant, NodePacketSource,
 };
+use mundus_world::hlod::node_packet::tier::NodeTierSlab;
 use mundus_world::hlod::node_packet::{NodePacket, NodePacketGrant, NodePacketRecipe};
+use mundus_world::hlod::selection::HlodDistanceBands;
+use mundus_world::hlod::service::node_packet::NodePacketStore;
 use mundus_world::hlod::service::{HlodProductService, HlodProductTarget, HlodPublicationGrant};
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodReadBudget, HlodRequest};
 use mundus_world::{PlacementPages, WorldError};
 use serde::Deserialize;
 
-use super::{EditorSourceGrant, invalid, io, json, keyed};
+use super::{EditorSourceGrant, invalid, io, json, keyed, read_record};
 
 pub const POLICY_KEY: &str = "settings/forest-node-packets.json";
 const VERSION: u32 = 1;
 const POLICY_BYTES: u64 = 1 << 20;
+const DISTANCE_BANDS_BYTES: u64 = 64 << 10;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,7 +37,43 @@ struct Record {
     bases: GroupPlacementBases,
     mesh_lod: u32,
     startup_parents: Vec<[i128; 2]>,
+    main_view: Option<MainViewRecord>,
+    deferred_singletons_parent: Option<[i128; 2]>,
     limits: Limits,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MainViewRecord {
+    #[serde(default)]
+    steady_deferred: bool,
+    parent: [i128; 2],
+    distance_bands: String,
+    parent_geometry: Option<ForestParentGeometry>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestParentGeometry {
+    pub profile: String,
+    pub recipe: String,
+    pub metadata_bytes: NonZeroU64,
+}
+
+#[derive(Clone)]
+pub struct ForestMainView {
+    pub steady_deferred: bool,
+    pub parent: HlodNode,
+    pub distance_bands: HlodDistanceBands,
+    pub max_rows: NonZeroU32,
+    pub parent_geometry: Option<ForestParentGeometry>,
+}
+
+struct MainViewPolicy {
+    steady_deferred: bool,
+    parent: HlodNode,
+    bands: String,
+    parent_geometry: Option<ForestParentGeometry>,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +95,8 @@ pub struct ForestPacketPolicy {
     bases: GroupPlacementBases,
     mesh_lod: u32,
     startup_parents: Vec<HlodNode>,
+    main_view: Option<MainViewPolicy>,
+    deferred_singletons_parent: Option<HlodNode>,
     limits: Limits,
 }
 
@@ -126,6 +169,48 @@ impl ForestPacketPolicy {
         if startup_parents.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(invalid("duplicate forest startup parent"));
         }
+        let main_view = record
+            .main_view
+            .map(|record| {
+                let parent = HlodNode::new(HlodLevel::Cell256, record.parent)?;
+                if startup_parents.binary_search(&parent).is_err() {
+                    return Err(invalid(
+                        "main-view forest parent is outside the startup scope",
+                    ));
+                }
+                mundus_vfs::validate_key(&record.distance_bands)
+                    .map_err(|error| io(&record.distance_bands, error))?;
+                if let Some(geometry) = &record.parent_geometry {
+                    mundus_vfs::validate_key(&geometry.recipe)
+                        .map_err(|error| io(&geometry.recipe, error))?;
+                }
+                Ok(MainViewPolicy {
+                    parent,
+                    bands: record.distance_bands,
+                    steady_deferred: record.steady_deferred,
+                    parent_geometry: record.parent_geometry,
+                })
+            })
+            .transpose()?;
+        let deferred_singletons_parent = record
+            .deferred_singletons_parent
+            .map(|cell| {
+                let parent = HlodNode::new(HlodLevel::Cell256, cell)?;
+                if startup_parents.binary_search(&parent).is_err() {
+                    return Err(invalid(
+                        "deferred forest singletons parent is outside the startup scope",
+                    ));
+                }
+                Ok(parent)
+            })
+            .transpose()?;
+        if let (Some(main), Some(singletons)) = (&main_view, deferred_singletons_parent)
+            && main.parent != singletons
+        {
+            return Err(invalid(
+                "deferred forest singletons must share the main-view parent",
+            ));
+        }
         let recipe = keyed(
             "mundus-cook:forest-node-packets:v1",
             &(record.version, codec::FORMAT_VERSION, record.mesh_lod),
@@ -140,6 +225,8 @@ impl ForestPacketPolicy {
             bases: record.bases,
             mesh_lod: record.mesh_lod,
             startup_parents,
+            main_view,
+            deferred_singletons_parent,
             limits: record.limits,
         })
     }
@@ -152,6 +239,33 @@ impl ForestPacketPolicy {
         &self.startup_parents
     }
 
+    pub fn read_main_view(&self, vfs: &Vfs) -> Result<Option<ForestMainView>, WorldError> {
+        let Some(main) = &self.main_view else {
+            return Ok(None);
+        };
+        if !vfs.is_packed_snapshot() {
+            return Err(invalid(
+                "main-view forest distance bands require the packed source",
+            ));
+        }
+        let bytes = read_record(vfs, &main.bands, DISTANCE_BANDS_BYTES)?;
+        Ok(Some(ForestMainView {
+            parent: main.parent,
+            distance_bands: HlodDistanceBands::from_bytes(&bytes)?,
+            max_rows: self.limits.max_rows_per_node,
+            steady_deferred: main.steady_deferred,
+            parent_geometry: main.parent_geometry.clone(),
+        }))
+    }
+
+    pub fn placement_bases(&self) -> &GroupPlacementBases {
+        &self.bases
+    }
+
+    pub fn deferred_singletons_parent(&self) -> Option<HlodNode> {
+        self.deferred_singletons_parent
+    }
+
     pub fn includes_base(&self, base: &str) -> bool {
         self.bases.contains(base)
     }
@@ -160,7 +274,27 @@ impl ForestPacketPolicy {
         self.limits.editor_source
     }
 
-    fn publication_grant(&self) -> HlodPublicationGrant {
+    pub fn node_packet_recipe(&self) -> NodePacketRecipe<'_> {
+        NodePacketRecipe {
+            donor: DonorRecipe {
+                name: "forest-node-packet",
+                version: VERSION,
+                profile: &self.target.profile,
+                tier: self.mesh_lod,
+            },
+            bases: &self.bases,
+        }
+    }
+
+    pub fn node_packet_read_grant(&self) -> NodePacketReadGrant {
+        NodePacketReadGrant {
+            product_bytes: self.limits.product_bytes.get(),
+            max_rows: self.limits.max_rows_per_node.get(),
+            working_bytes: self.limits.working_bytes.get(),
+        }
+    }
+
+    pub fn publication_grant(&self) -> HlodPublicationGrant {
         HlodPublicationGrant {
             metadata_bytes: self.limits.metadata_bytes.get(),
             product_bytes: self.limits.product_bytes.get(),
@@ -183,6 +317,14 @@ pub struct ForestPacketReport {
     pub nodes: Vec<ForestPacketNode>,
     pub placement_payload_bytes: u64,
     pub publication: Option<DeltaPublishStats>,
+    pub retained: Option<RetainedForestPacket>,
+}
+
+/// One decoder-admitted packet, with its full working allowance reserved as
+/// a conservative retained charge. Other verified startup nodes are summaries.
+pub struct RetainedForestPacket {
+    pub slab: Arc<NodeTierSlab>,
+    pub charged_bytes: u64,
 }
 
 /// Reopen an exact requested set against an immutable room, cook only misses,
@@ -198,6 +340,30 @@ pub fn reconcile(
     current: impl Fn() -> bool,
     before_publish: impl FnOnce() -> bool,
 ) -> Result<ForestPacketReport, WorldError> {
+    reconcile_with_retention(
+        pages,
+        policy,
+        parents,
+        output,
+        request,
+        None,
+        current,
+        before_publish,
+    )
+}
+
+/// Keep one exact packet from the final verified reopen. The selected parent
+/// is decoded last so it cannot overlap another packet's decode workspace.
+pub fn reconcile_with_retention(
+    pages: &PlacementPages,
+    policy: &ForestPacketPolicy,
+    parents: &[HlodNode],
+    output: &Path,
+    request: HlodRequest,
+    retain: Option<HlodNode>,
+    current: impl Fn() -> bool,
+    before_publish: impl FnOnce() -> bool,
+) -> Result<ForestPacketReport, WorldError> {
     if !parents.windows(2).all(|pair| pair[0] < pair[1]) {
         return Err(invalid("forest requested parents must be strictly ordered"));
     }
@@ -207,21 +373,18 @@ pub fn reconcile(
             "forest requested parents exceed the metadata grant",
         ));
     }
+    if retain.is_some_and(|parent| parents.binary_search(&parent).is_err()) {
+        return Err(invalid(
+            "retained forest parent is outside the reconcile scope",
+        ));
+    }
     require_current(&current)?;
     let (assets, world) = pages.source();
     let resolver = DonorResolver::new(assets, world);
     let source = NodePacketSource {
         pages,
         resolver: &resolver,
-        recipe: NodePacketRecipe {
-            donor: DonorRecipe {
-                name: "forest-node-packet",
-                version: VERSION,
-                profile: &policy.target.profile,
-                tier: policy.mesh_lod,
-            },
-            bases: &policy.bases,
-        },
+        recipe: policy.node_packet_recipe(),
     };
     let open = || {
         HlodProductService::open_node_packets_if_current(
@@ -232,26 +395,47 @@ pub fn reconcile(
         )
     };
     let select = |_: &str| Some(policy.mesh_lod as usize);
-    let read = NodePacketReadGrant {
-        product_bytes: policy.limits.product_bytes.get(),
-        max_rows: policy.limits.max_rows_per_node.get(),
-        working_bytes: policy.limits.working_bytes.get(),
+    let read = policy.node_packet_read_grant();
+    let reopen = |store: &NodePacketStore| -> Result<ReopenedPackets, WorldError> {
+        let mut result = ReopenedPackets::default();
+        let ordered = parents
+            .iter()
+            .copied()
+            .filter(|&parent| Some(parent) != retain)
+            .chain(retain);
+        for parent in ordered {
+            require_current(&current)?;
+            if Some(parent) == retain {
+                match store.reopen_tier_slab(source, parent, request, read, select)? {
+                    Some(slab) => {
+                        result.nodes.push(summarize(slab.packet()));
+                        result.retained = Some(RetainedForestPacket {
+                            slab: Arc::new(slab),
+                            charged_bytes: read.working_bytes,
+                        });
+                    }
+                    None => result.missed.push(parent),
+                }
+            } else if let Some(packet) = store.reopen(source, parent, request, read, select)? {
+                result.nodes.push(summarize(&packet));
+            } else {
+                result.missed.push(parent);
+            }
+        }
+        if retain.is_some() {
+            result.nodes.sort_unstable_by_key(|node| node.parent);
+        }
+        Ok(result)
     };
     let store = open()?;
-    let mut nodes = Vec::new();
-    let mut missed = Vec::new();
-    for &parent in parents {
-        require_current(&current)?;
-        match store.reopen(source, parent, request, read, select)? {
-            Some(packet) => nodes.push(summarize(&packet)),
-            None => missed.push(parent),
-        }
-    }
-    let hits = nodes.len();
+    let mut verified = reopen(&store)?;
+    let hits = verified.nodes.len();
     let mut payloads = HlodReadBudget::new(policy.limits.source_payload_bytes.get());
-    let publication = if missed.is_empty() {
+    let publication = if verified.missed.is_empty() {
         None
     } else {
+        let missed = std::mem::take(&mut verified.missed);
+        verified.retained = None;
         let mut batch = store.prepare_batch(source, request, missed)?;
         while batch.pending() != 0 {
             batch.advance(
@@ -280,25 +464,28 @@ pub fn reconcile(
             return Err(invalid("forest packet source changed before publication"));
         }
         let committed = prepared.publish_if_current(request, &current)?;
-        let store = open()?;
-        nodes.clear();
-        for &parent in parents {
-            require_current(&current)?;
-            let packet = store
-                .reopen(source, parent, request, read, select)?
-                .ok_or_else(|| invalid("current forest packet missing after publication"))?;
-            nodes.push(summarize(&packet));
+        verified = reopen(&open()?)?;
+        if !verified.missed.is_empty() {
+            return Err(invalid("current forest packet missing after publication"));
         }
         Some(committed.stats)
     };
     require_current(&current)?;
     Ok(ForestPacketReport {
         request,
-        nodes,
+        nodes: verified.nodes,
         hits,
         placement_payload_bytes: payloads.used_bytes(),
         publication,
+        retained: verified.retained,
     })
+}
+
+#[derive(Default)]
+struct ReopenedPackets {
+    nodes: Vec<ForestPacketNode>,
+    missed: Vec<HlodNode>,
+    retained: Option<RetainedForestPacket>,
 }
 
 fn summarize(packet: &NodePacket) -> ForestPacketNode {
@@ -320,15 +507,12 @@ fn require_current(current: &impl Fn() -> bool) -> Result<(), WorldError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mundus_world::{CookOptions, WORLD_INDEX_KEY, WorldIndex};
+    use std::fs;
+    use std::io::Write;
 
-    #[test]
-    fn forest_policy_is_optional_and_demand_does_not_rekey_packet_products() {
-        assert!(
-            ForestPacketPolicy::read_optional(&Vfs::new(vec![]))
-                .unwrap()
-                .is_none()
-        );
-        let mut record = serde_json::json!({
+    fn policy_record() -> serde_json::Value {
+        serde_json::json!({
             "version": 1,
             "world": "world",
             "space": "coast",
@@ -346,7 +530,17 @@ mod tests {
                 "max_rows_per_node": 4096,
                 "jobs_per_window": 1
             }
-        });
+        })
+    }
+
+    #[test]
+    fn forest_policy_is_optional_and_demand_does_not_rekey_packet_products() {
+        assert!(
+            ForestPacketPolicy::read_optional(&Vfs::new(vec![]))
+                .unwrap()
+                .is_none()
+        );
+        let mut record = policy_record();
         let parse = |record: &serde_json::Value| {
             ForestPacketPolicy::from_bytes(&serde_json::to_vec(record).unwrap())
         };
@@ -355,6 +549,38 @@ mod tests {
         record["startup_parents"] = serde_json::json!([[2, 1]]);
         record["bases"] = serde_json::json!(["oak-crown", "oak-trunk", "fir-crown"]);
         assert_eq!(parse(&record).unwrap().target(), original.target());
+        record["main_view"] = serde_json::json!({
+            "parent": [2, 1], "distance_bands": "settings/forest-distance-bands.json"
+        });
+        assert_eq!(parse(&record).unwrap().target(), original.target());
+        assert!(!parse(&record).unwrap().main_view.unwrap().steady_deferred);
+        record["main_view"]["steady_deferred"] = serde_json::json!(true);
+        assert!(parse(&record).unwrap().main_view.unwrap().steady_deferred);
+        record["main_view"]["parent_geometry"] = serde_json::json!({
+            "profile": "forest-far", "recipe": "settings/forest-far-lods.json", "metadata_bytes": 131072
+        });
+        assert_eq!(parse(&record).unwrap().target(), original.target());
+        record["main_view"]["parent_geometry"]["recipe"] =
+            serde_json::json!("../forest-far-lods.json");
+        assert!(parse(&record).is_err());
+        record["main_view"]["parent_geometry"]["recipe"] =
+            serde_json::json!("settings/forest-far-lods.json");
+        record["main_view"]["parent"] = serde_json::json!([3, 1]);
+        assert!(parse(&record).is_err());
+        record["main_view"]["parent"] = serde_json::json!([2, 1]);
+        record["main_view"]["distance_bands"] = serde_json::json!("../distance-bands.json");
+        assert!(parse(&record).is_err());
+        record["main_view"] = serde_json::Value::Null;
+        record["deferred_singletons_parent"] = serde_json::json!([2, 1]);
+        let source_only = parse(&record).unwrap();
+        assert_eq!(
+            source_only.deferred_singletons_parent().unwrap().xz(),
+            [2, 1]
+        );
+        assert_eq!(source_only.target(), original.target());
+        record["deferred_singletons_parent"] = serde_json::json!([3, 1]);
+        assert!(parse(&record).is_err());
+        record["deferred_singletons_parent"] = serde_json::Value::Null;
         record["startup_parents"] = serde_json::json!([[2, 1], [2, 1]]);
         assert!(parse(&record).is_err());
         record["version"] = serde_json::json!(0);
@@ -362,5 +588,161 @@ mod tests {
             parse(&record),
             Err(WorldError::Version { found: 0, .. })
         ));
+    }
+
+    #[test]
+    fn forest_reconcile_retains_only_the_authored_verified_packet() {
+        const SPACE: &str = "courtyard";
+        const BANDS: &str = "settings/forest-distance-bands.json";
+        let root = tempfile::tempdir().unwrap();
+        let mut record = policy_record();
+        record["world"] = "portal-lab".into();
+        record["space"] = SPACE.into();
+        record["bases"] = serde_json::json!(["sculpture"]);
+        record["startup_parents"] = serde_json::json!([[-1, 0], [0, 0]]);
+        record["main_view"] = serde_json::json!({ "parent": [-1, 0], "distance_bands": BANDS });
+        let stage = root.path().join("loose");
+        let file = |key: &str| {
+            let path = stage.join(key);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::File::create(path)
+        };
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let source = Vfs::new(vec![Mount::loose(&source).unwrap()]);
+        CookOptions {
+            placement_pages: true,
+        }
+        .cook_to(
+            |key| {
+                let bytes = source.read(key)?;
+                if key != "world/portal-lab/spaces/courtyard.json" {
+                    return Ok(bytes);
+                }
+                let mut scene: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let rows = scene["placements"].as_array_mut().unwrap();
+                rows.retain(|row| row["id"] == "sculpture-west");
+                rows[0].as_object_mut().unwrap().remove("marker");
+                scene.as_object_mut().unwrap().remove("terrain");
+                scene["grass_patches"] = serde_json::json!([]);
+                Ok(serde_json::to_vec(&scene).unwrap())
+            },
+            |key, bytes| file(key)?.write_all(bytes),
+            |key, len| {
+                source.copy_exact_to(key, len, &mut file(key)?)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        file(POLICY_KEY)
+            .unwrap()
+            .write_all(record.to_string().as_bytes())
+            .unwrap();
+        file(BANDS)
+            .unwrap()
+            .write_all(
+                br#"{
+            "version": 2,
+            "cell_128": {"enter_meters": 100, "exit_meters": 80,
+                         "prefetch_enter_meters": 90, "prefetch_exit_meters": 90},
+            "cell_256": {"enter_meters": 250, "exit_meters": 220,
+                         "prefetch_enter_meters": 235, "prefetch_exit_meters": 235},
+            "cell_512": {"enter_meters": 500, "exit_meters": 440,
+                         "prefetch_enter_meters": 470, "prefetch_exit_meters": 470},
+            "cell_1024": {"enter_meters": 1000, "exit_meters": 900,
+                          "prefetch_enter_meters": 950, "prefetch_exit_meters": 950}
+        }"#,
+            )
+            .unwrap();
+        let packed = root.path().join("packed");
+        mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&stage).unwrap()]), &packed).unwrap();
+        let vfs = Vfs::new(vec![Mount::packed(&packed).unwrap()]);
+        let world = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        let pages = PlacementPages::read(&vfs, Arc::new(world), SPACE).unwrap();
+        let policy = ForestPacketPolicy::read_optional(&vfs).unwrap().unwrap();
+        let main = policy.read_main_view(&vfs).unwrap().unwrap();
+        assert_eq!(main.parent.xz(), [-1, 0]);
+        assert_eq!(
+            main.distance_bands.band(HlodLevel::Cell256).exit_meters(),
+            220.0
+        );
+        let output = root.path().join("derived");
+        let request = |sequence| HlodRequest {
+            source_generation: 1,
+            sequence,
+        };
+        let retained = |sequence| {
+            reconcile_with_retention(
+                &pages,
+                &policy,
+                policy.startup_parents(),
+                &output,
+                request(sequence),
+                Some(main.parent),
+                || true,
+                || true,
+            )
+            .unwrap()
+        };
+        let mut cold = retained(1);
+        assert_eq!(cold.hits, 0);
+        assert!(cold.publication.is_some());
+        assert_eq!(
+            cold.retained.take().unwrap().slab.packet().parent(),
+            main.parent
+        );
+        let warm = retained(2);
+        assert_eq!(warm.hits, 2);
+        assert_eq!(warm.placement_payload_bytes, 0);
+        assert!(warm.publication.is_none());
+        assert_eq!(warm.nodes, cold.nodes);
+        let retained = warm.retained.unwrap();
+        assert_eq!(retained.charged_bytes, policy.limits.working_bytes.get());
+        assert_eq!(retained.slab.packet().parent(), main.parent);
+        assert!(retained.slab.packet().matches_request(request(2)));
+        assert_eq!(retained.slab.packet().members()[0].id, "sculpture-west");
+        assert!(retained.slab.packet().buckets()[0].parent.bounds.is_some());
+        assert_eq!(
+            codec::identity(retained.slab.packet()),
+            warm.nodes[0].identity
+        );
+        let (assets, world) = pages.source();
+        let resolver = DonorResolver::new(assets, world);
+        let source = NodePacketSource {
+            pages: &pages,
+            resolver: &resolver,
+            recipe: policy.node_packet_recipe(),
+        };
+        let store = HlodProductService::open_node_packets(
+            &output,
+            policy.target().clone(),
+            policy.publication_grant(),
+        )
+        .unwrap();
+        assert!(
+            store
+                .retained_tier_slab_is_current(source, &retained.slab, request(2))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .retained_tier_slab_is_current(source, &retained.slab, request(3))
+                .unwrap()
+        );
+        assert!(std::ptr::eq(
+            retained.slab.packet(),
+            retained.slab.packet_arc().as_ref()
+        ));
+        let stats = reconcile(
+            &pages,
+            &policy,
+            policy.startup_parents(),
+            &output,
+            request(3),
+            || true,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(stats.nodes, warm.nodes);
+        assert!(stats.retained.is_none());
     }
 }

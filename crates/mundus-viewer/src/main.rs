@@ -3,7 +3,11 @@ mod config;
 mod dlaa;
 mod editor;
 mod environment;
+mod forest_discovery;
+mod forest_spatial;
 mod forest_startup;
+mod forest_tier_startup;
+mod forest_view;
 mod frame_budget;
 mod placement_startup;
 mod geometry;
@@ -161,7 +165,7 @@ impl Source {
 fn open_inputs(
     sources: &[Source],
     user: Option<&Path>,
-) -> Result<(Arc<Vfs>, Option<editor::Editor>), Box<dyn Error>> {
+) -> Result<(Arc<Vfs>, Option<editor::Editor>, Vec<Mount>), Box<dyn Error>> {
     if let Some(directory) = user {
         let [Source::Loose(source)] = sources else {
             return Err(
@@ -189,7 +193,7 @@ fn open_inputs(
             }
         })?;
         let editor = editor::Editor::new(world, directory.to_owned());
-        return Ok((base, Some(editor)));
+        return Ok((base, Some(editor), Vec::new()));
     }
     let mut mounts = sources
         .iter()
@@ -198,7 +202,7 @@ fn open_inputs(
     if mounts.is_empty() {
         mounts.push(Mount::packed("local-data/portal-lab".as_ref())?);
     }
-    Ok((Arc::new(Vfs::new(mounts)), None))
+    Ok((Arc::new(Vfs::new(mounts.clone())), None, mounts))
 }
 
 #[derive(Default)]
@@ -585,6 +589,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .or(large_edit_evidence.as_deref())
         .or(authoring_evidence.as_deref())
         .or(ray_editor_evidence.as_deref());
+    let alpha_evidence = output
+        .or_else(|| capture_spawn.as_deref().and_then(Path::parent))
+        .map(Path::to_path_buf);
     let mut settings = overrides.resolve(
         config_path.as_deref(),
         edit_evidence.is_some(),
@@ -597,7 +604,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .as_deref()
         .map(spawn_capture::Fixture::read)
         .transpose()?;
-    let (vfs, mut author) = open_inputs(&sources, user_dir.as_deref())?;
+    let (vfs, mut author, authored_mounts) = open_inputs(&sources, user_dir.as_deref())?;
     let texture_retention = config::texture_retention::TextureRetention::open(
         &vfs,
         user_dir.as_deref(),
@@ -634,7 +641,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             water.resolve_planar_mesh_lods(&vfs)?;
         }
     }
-    let (index, placements, donor, forest) = if let Some(editor) = &mut author {
+    let (index, placements, donor, forest, forest_tiers) = if let Some(editor) = &mut author {
         if let (Some(pack), Some(cache)) = (hlod_editor_base.as_deref(), hlod_cache.as_deref()) {
             let [Source::Loose(source)] = sources.as_slice() else {
                 return Err("--hlod-editor-base requires one loose authoring source".into());
@@ -668,7 +675,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             editor.enable_hlod_products(recipe, forest, output)?;
             editor.attach_hlod_base(pack, source, vfs.clone())?;
         }
-        (Arc::new(editor.world.index().clone()), None, None, None)
+        (Arc::new(editor.world.index().clone()), None, None, None, None)
     } else {
         let base = sources
             .first()
@@ -687,16 +694,29 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .map(|_| render::water::cache::read_recipe(&vfs, hlod_recipe_root.as_deref()))
             .transpose()?;
         let target = recipe.as_ref().map(|recipe| recipe.target()).transpose()?;
+        let forest_tiers = mundus_cook::hlod::forest_tiers::ForestTierPolicy::read_optional(&vfs)?;
         let forest = mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_optional(&vfs)?
-            .filter(|policy| !policy.startup_parents().is_empty());
-        let forest_room = forest.as_ref().map(|policy| {
+            .filter(|policy| forest_tiers.is_some() || !policy.startup_parents().is_empty())
+            .map(Arc::new);
+        if let Some(tiers) = &forest_tiers {
+            let lower = forest.as_ref().ok_or("forest tiers require the canonical forest packet policy")?;
+            let target = lower.target();
+            if tiers.scope() != (target.world.as_str(), target.space.as_str()) {
+                return Err("forest tier and canonical packet policies must select the same room".into());
+            }
+        }
+        let forest_source = forest.as_ref().map(|policy| {
             let target = policy.target();
-            (target.world.as_str(), target.space.as_str())
+            placement_startup::ForestStartupInputs {
+                scope: (target.world.as_str(), target.space.as_str()),
+                tiers: forest_tiers.as_ref(),
+                mounts: &authored_mounts,
+            }
         });
-        let placements = placement_startup::Startup::prepare(
+        let placements = placement_startup::Startup::prepare_game(
             vfs.clone(), base, &authored, hlod_cache.as_deref(),
             target.as_ref().map(|t| (t.world.as_str(), t.space.as_str())),
-            forest_room,
+            forest_source,
         )?;
         if hlod_cache.is_some() && placements.cut.is_none() {
             return Err(
@@ -719,8 +739,39 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     .map(|output| (policy, output))
             })
             .transpose()?;
-        (placements.world.clone(), Some(placements), donor, forest)
+        let forest_tiers = forest_tiers
+            .filter(|_| placements.forest_geometry_ready())
+            .zip(forest.as_ref())
+            .map(|(policy, (lower, output))| (policy, lower.clone(), output.clone()));
+        let forest = forest.filter(|(policy, _)| !policy.startup_parents().is_empty());
+        (placements.world.clone(), Some(placements), donor, forest, forest_tiers)
     };
+    let vfs = placements.as_ref().map_or(vfs, |startup| startup.vfs.clone());
+    if let Some(lod) = &mut settings.static_shadow_lod
+        && let Some(id) = &lod.category
+    {
+        let categories = mundus_world::LodCategories::read(&index, |key| vfs.read(key))?
+            .ok_or("static_shadow_lod requires mounted world LOD categories")?;
+        let category = categories
+            .category(id)
+            .ok_or_else(|| format!("unknown static shadow LOD category {id}"))?;
+        lod.mesh_ids = category
+            .mesh_slots()
+            .iter()
+            .map(|&slot| index.meshes[slot].id.clone())
+            .collect();
+        if lod
+            .paired_mask_indices
+            .iter()
+            .map(|c| &c.mesh_id)
+            .chain(&lod.paired_mask_c2_mesh_ids)
+            .chain(&lod.paired_mask_c3_mesh_ids)
+            .chain(&lod.paired_mask_mirror_c3_mesh_ids)
+            .any(|mesh| !lod.mesh_ids.contains(mesh))
+        {
+            return Err("paired shadow mesh is outside the mounted shadow category".into());
+        }
+    }
     if placements
         .as_ref()
         .and_then(|startup| startup.cut.as_ref())
@@ -980,7 +1031,25 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         placements.install(&mut app)?;
     }
     if let Some((policy, output)) = forest {
-        forest_startup::install(&mut app, policy, output)?;
+        forest_startup::install(&mut app, &vfs, policy, output)?;
+    }
+    let cull_receivers = settings
+        .exterior_view
+        .shadows
+        .is_some_and(|s| s.c3_receiver_culling);
+    if let Some(lod) = &settings.static_shadow_lod
+        && let Some(packet) = &lod.forest_shadow_packet
+    {
+        if packet.offer && cull_receivers && lod.ordinary_receiver_refinement().is_some() {
+            warn!("main C3 receiver refinement retains ownership of the stock caster bins");
+        } else {
+            forest_view::shadow::install(&mut app, packet.clone())?;
+        }
+    }
+    if let Some((policy, lower, output)) = forest_tiers {
+        forest_tier_startup::install(&mut app, &vfs, policy, lower, output)?;
+        forest_discovery::dispatch::install(&mut app);
+        forest_view::runtime::install(&mut app);
     }
     if let Some(policy) = settings.local_spot_shadows {
         render::local_spot_shadows::install(&mut app, policy);
@@ -1015,10 +1084,6 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     {
         bevy_wilderness::streamed::StreamedTerrainPlugin::enable_planar_bounds(&mut app);
     }
-    let cull_receivers = settings
-        .exterior_view
-        .shadows
-        .is_some_and(|s| s.c3_receiver_culling);
     if cull_receivers || settings.c3_reuse_diagnostics {
         render::gpu_frame_timing::install_c3_receivers(&mut app, cull_receivers);
     }
@@ -1029,7 +1094,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         output.is_some() || capture_spawn.is_some(),
     );
     if let Some(policy) = settings.static_shadow_lod {
-        render::shadow_lod::install(&mut app, policy, terrain_omission);
+        render::shadow_lod::install(&mut app, policy, terrain_omission, cull_receivers);
     }
     let restored_atlas = cooked_restore
         .map(|(config, upload, c2)| {
@@ -1216,6 +1281,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     } else {
         None
     };
+    let alpha_mask_proof = render::alpha_mask_proof::install(
+        &mut app,
+        alpha_evidence.as_deref(),
+        settings.gpu_frame_timing || settings.gpu_pass_rows,
+    )?;
     let captured = capture_spawn.map(|path| {
         spawn_capture::install(
             &mut app,
@@ -1243,6 +1313,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         writer.join().map_err(|_| "lighting memory writer panicked")??;
     }
     if let Some(proof) = atmosphere_proof {
+        proof.save()?;
+    }
+    if let Some(proof) = alpha_mask_proof {
         proof.save()?;
     }
     if let Some(export) = shadow_atlas_export {

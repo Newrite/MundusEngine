@@ -2866,10 +2866,11 @@ pub fn queue_shadows(
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
     frame: Res<FrameCount>,
-    mut static_depth: Option<ResMut<StaticShadowPlans>>,
+    replacement: (Option<ResMut<StaticShadowPlans>>, Option<ResMut<crate::ForestShadowPacket>>),
     mut static_coverage: Local<ShadowQueueCoverage>,
     mut restored: Local<MainEntityHashMap<Entity>>,
 ) {
+    let (mut static_depth, mut forest) = replacement;
     let queue_inputs = StockShadowQueue {
         meshes: &render_mesh_instances,
         materials: &render_materials,
@@ -2911,7 +2912,12 @@ pub fn queue_shadows(
 
         let ready =
             directional_shadow_source::queued_seed(static_depth.as_deref(), view_entity, frame.0);
-        let coverage = ready.map(|(seed, _)| &seed.covered);
+        // The exact atlas has first ownership of its view. A forest packet keeps one
+        // ordinary phase carrier to reuse the stock view, pipeline and pass bindings.
+        let forest_coverage = forest.as_deref_mut().and_then(|packet|
+            packet.commit(view_entity, frame.0, ready.is_none())
+        );
+        let coverage = ready.map(|(seed, _)| &seed.covered).or(forest_coverage);
         restored.clear();
         let mut removed_binned = 0_u32;
         static_coverage.update(
@@ -2975,12 +2981,12 @@ pub fn queue_shadows(
                 restored_visible += 1;
             }
         }
-        if ready.is_some() || restored_visible != 0 {
+        if ready.is_some() || forest_coverage.is_some() || restored_visible != 0 {
             let cascade = extracted_view_light.retained_view_entity.subview_index;
             tracing::debug!(frame = frame.0, view = ?view_entity,
                 retained = ?extracted_view_light.retained_view_entity,
                 generation = ?ready.map(|(_, generation)| generation.revision),
-                removed_binned, skipped, restored_visible, "directional C{cascade} source queue");
+                approximate_forest = forest_coverage.is_some(), removed_binned, skipped, restored_visible, "directional C{cascade} source queue");
         }
     }
     static_coverage.finish();
@@ -3554,7 +3560,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .then(|| render_pass.end_draw_census())
         .flatten();
     if result.is_ok() && let (Some(stamp), Some(counts)) = (lattice, counts.as_ref()) {
-        super::shadow_c2_probe::record(stamp, footprint, static_depth, counts);
+        super::shadow_c2_probe::record(world, stamp, footprint, static_depth, counts);
     }
     if census && let Some(counts) = counts.as_ref() {
         let cascade = extracted_light_view.retained_view_entity.subview_index;
@@ -3570,6 +3576,13 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     if let Err(err) = &result {
         error!("Error encountered while rendering the shadow phase {err:?}");
+    }
+    if result.is_ok() && clear && !IS_LATE && !occlusion_culling
+        && extracted_light_view.retained_view_entity.subview_index == 3
+        && matches!(footprint, Footprint::Full)
+        && let Some(packet) = world.get_resource::<crate::ForestShadowPacket>()
+    {
+        packet.finish_full_pass(view_light_entity, world.resource::<FrameCount>().0);
     }
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
     drop(render_pass);

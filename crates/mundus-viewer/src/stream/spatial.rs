@@ -5,6 +5,7 @@ use bevy::{
 };
 use std::{num::NonZeroUsize, ops::Range};
 
+#[derive(Clone, Copy)]
 pub(crate) struct PlacementSubject {
     pub bounds: SubjectBounds,
     pub texture: Option<usize>,
@@ -153,6 +154,21 @@ impl PlacementIndex {
 
     pub(crate) fn subject(&self, ordinal: usize) -> &PlacementSubject {
         &self.subjects[self.subject_positions[ordinal]]
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.subjects.len()
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.subjects.capacity() * size_of::<PlacementSubject>()
+            + self.subject_positions.capacity() * size_of::<usize>()
+            + self
+                .pick_ordinals
+                .as_ref()
+                .map_or(0, |ordinals| ordinals.capacity() * size_of::<usize>())
+            + self.nodes.capacity() * size_of::<Node>()
+            + self.groups.capacity() * size_of::<PlacementGroup>()
     }
 
     pub(super) fn is_pickable(&self) -> bool {

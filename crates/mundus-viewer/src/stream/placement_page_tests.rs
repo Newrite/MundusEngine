@@ -99,6 +99,30 @@ pub(super) fn cooked_viewer_material(
     template_id: &str,
     texture: Option<&str>,
 ) -> (tempfile::TempDir, App, String) {
+    cooked_viewer_placements(template_id, texture, |_, template| {
+        [
+            ("near-orb", 0.0),
+            ("near-west-orb", -5.0),
+            ("far-orb", 5000.0),
+            ("abandoned-orb", 10000.0),
+        ]
+        .map(|(id, x)| Placement {
+            id: id.into(),
+            pose: Pose {
+                translation: [x, 1.0, 3.0],
+                ..Pose::IDENTITY
+            },
+            ..template.clone()
+        })
+        .into()
+    })
+}
+
+pub(super) fn cooked_viewer_placements(
+    template_id: &str,
+    texture: Option<&str>,
+    rows: impl FnOnce(&SpaceScene, &Placement) -> Vec<Placement>,
+) -> (tempfile::TempDir, App, String) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let scratch = tempfile::tempdir().unwrap();
     let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
@@ -126,24 +150,19 @@ pub(super) fn cooked_viewer_material(
             .unwrap()
             .base_color_texture = Some(texture.into());
     }
-    let placement = |id: &str, x: f32| Placement {
-        id: id.into(),
-        pose: Pose {
-            translation: [x, 1.0, 3.0],
-            ..Pose::IDENTITY
-        },
-        ..template.clone()
-    };
-    scene.placements = vec![
-        placement("near-orb", 0.0),
-        placement("near-west-orb", -5.0),
-        placement("far-orb", 5000.0),
-        placement("abandoned-orb", 10000.0),
-    ];
+    scene.placements = rows(&scene, template);
     scene.sun = None;
     scene.terrain = None;
     scene.water_surfaces.clear();
     scene.grass_patches.clear();
+    let write = |key: &str, bytes: &[u8]| -> std::io::Result<()> {
+        if key != scene_key {
+            let path = scratch.path().join(key);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, bytes)?;
+        }
+        Ok(())
+    };
     CookOptions {
         placement_pages: true,
     }
@@ -153,15 +172,11 @@ pub(super) fn cooked_viewer_material(
             key if key == scene_key => Ok(serde_json::to_vec(&scene).unwrap()),
             key => source.read(key),
         },
-        |key, bytes| {
-            if key != scene_key {
-                let path = scratch.path().join(key);
-                fs::create_dir_all(path.parent().unwrap())?;
-                fs::write(path, bytes)?;
-            }
-            Ok(())
+        &write,
+        |key, len| {
+            let payload = source.read_range_exact_measured(key, 0..len, len)?;
+            write(key, &payload.bytes)
         },
-        |_, _| Ok(()),
     )
     .unwrap();
     let vfs = Arc::new(Vfs::new(vec![Mount::loose(scratch.path()).unwrap()]));
