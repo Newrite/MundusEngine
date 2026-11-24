@@ -959,10 +959,18 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
     assert!(editor.set_portal_half_size("unknown", [1.0, 1.0]).is_err());
     let placement_change = Some(EditorChange::Placement {
         space: "courtyard".to_owned(),
+        ordinal: editor
+            .scene("courtyard")
+            .unwrap()
+            .placements
+            .iter()
+            .position(|placement| placement.id == "floor")
+            .unwrap(),
     });
     assert_eq!(editor.take_last_change(), placement_change);
     assert_eq!(editor.take_last_change(), None);
     assert!(editor.undo());
+    assert_eq!(editor.take_last_change(), placement_change);
     assert!(editor.undo());
     assert_eq!(editor.take_last_change(), Some(EditorChange::Portal));
     assert!(editor.redo());
