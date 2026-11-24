@@ -195,14 +195,15 @@ fn restore_cpu_candidates(
         ..Default::default()
     };
     for &id in recovery.additions.iter() {
-        if let Ok((item, listed)) = candidates.get_mut(id) {
-            if listed {
-                counts.list_only_visits += 1;
-            } else {
-                counts.source_visits += 1;
-            }
-            view.check(&mut additions, item);
+        // Membership or archetype can change after the scheduled cull. Let
+        // the caller restore the current full-eye policy in that case.
+        let (item, listed) = candidates.get_mut(id).ok()?;
+        if listed {
+            counts.list_only_visits += 1;
+        } else {
+            counts.source_visits += 1;
         }
+        view.check(&mut additions, item);
     }
     for (class, mut extra) in additions {
         let entities = visible.get_mut(class);
@@ -377,6 +378,26 @@ mod tests {
             *world.get::<CpuVisibilitySelectionStats>(primary).unwrap(),
             CpuVisibilitySelectionStats::default()
         );
+    }
+
+    #[test]
+    fn source_unmanaged_after_cull_requires_current_eye_recheck() {
+        let mut world = World::new();
+        let eye = camera(&mut world);
+        let source = candidate(&mut world, ManagedVisibilityCandidate);
+        let alias = candidate(&mut world, ListedVisibilityCandidate);
+        let selected = CpuVisibilitySelection::new([alias]);
+        let standby = CpuVisibilitySelection::new([source, alias]);
+        let recovery = CpuVisibilityRecovery::new(selected.clone(), standby.clone()).unwrap();
+        world.entity_mut(eye).insert(selected);
+        schedule().run(&mut world);
+        visible(&world, eye, vec![alias]);
+        world.entity_mut(source).remove::<ManagedVisibilityCandidate>();
+        assert!(recovery.restore(&mut world, eye).is_none());
+        world.entity_mut(eye).insert(standby);
+        assert!(CpuVisibilityRecovery::restore_current(&mut world, eye));
+        visible(&world, eye, vec![source, alias]);
+        assert!(world.get::<ViewVisibility>(source).unwrap().get());
     }
 
     #[test]
