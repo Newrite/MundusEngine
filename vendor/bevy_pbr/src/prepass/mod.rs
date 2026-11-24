@@ -1,3 +1,4 @@
+mod alpha_mask_coverage;
 mod normal_timing;
 mod prepass_bindings;
 
@@ -49,6 +50,8 @@ use bevy_render::{
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
 use bevy_transform::prelude::GlobalTransform;
 use core::any::TypeId;
+pub(crate) use alpha_mask_coverage::{MASK_COVERAGE_SHADER_DEF, deferred_mask_coverage_requested};
+pub use alpha_mask_coverage::{DeferredMaskCoverageCohort, deferred_mask_coverage_cohort};
 pub use normal_timing::{install_normal_prepass_timing, NormalPrepassTimingVariants};
 pub use prepass_bindings::*;
 use tracing::{error, warn};

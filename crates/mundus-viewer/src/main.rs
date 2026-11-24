@@ -1236,6 +1236,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     } else {
         None
     };
+    let alpha_mask_proof = render::alpha_mask_proof::install(
+        &mut app,
+        output,
+        settings.gpu_frame_timing || settings.gpu_pass_rows,
+    )?;
     let captured = capture_spawn.map(|path| {
         spawn_capture::install(
             &mut app,
@@ -1263,6 +1268,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         writer.join().map_err(|_| "lighting memory writer panicked")??;
     }
     if let Some(proof) = atmosphere_proof {
+        proof.save()?;
+    }
+    if let Some(proof) = alpha_mask_proof {
         proof.save()?;
     }
     if let Some(export) = shadow_atlas_export {

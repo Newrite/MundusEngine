@@ -1,3 +1,4 @@
+pub(crate) mod alpha_mask_proof;
 pub(crate) mod atmosphere_proof;
 pub(crate) mod gpu_frame_timing;
 pub(crate) mod lighting;
