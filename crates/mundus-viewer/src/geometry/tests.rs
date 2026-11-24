@@ -1275,6 +1275,87 @@ fn unallocated_upload_releases_private_payload_without_retiring_the_incumbent() 
 }
 
 #[test]
+fn coverage_wave_protects_multiple_misses_and_rebuilds_after_real_admission() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    let mut stream = stream();
+    let coarse = Tier { slot: 0, level: 2 };
+    let bytes = stream.mesh_range(coarse).bytes;
+    let settings = crate::memory::Settings {
+        streaming_limit_bytes: NonZeroU64::new(4 * bytes),
+        ..Default::default()
+    };
+    let (texture, mesh) = crate::memory::install(&mut App::new(), settings);
+    let mut occupants: Vec<_> = (0..4).map(|_| texture.reserve(bytes).unwrap()).collect();
+    stream = stream.with_memory(mesh.clone());
+    let asset = stream.index.meshes[0].clone();
+    Arc::make_mut(&mut stream.index).meshes = vec![asset; 4];
+    let mut projected = PlacementDemand::default();
+    for slot in 0..4 {
+        projected.meshes.entry(slot).or_default().main = Some(0);
+    }
+    stream.update_test_demand(&projected);
+    let available = stream.mesh_start_room(ManagedMeshPriority::Coverage);
+    stream.schedule();
+    let initial = available.min(4);
+    assert_eq!(stream.memory_coverage.len(), initial);
+    assert_eq!(mesh.pressure(), initial as u64 * bytes);
+    assert!(stream.jobs.is_empty());
+
+    drop(occupants.pop());
+    assert!(texture.reserve(1).is_none());
+    stream.schedule();
+    assert_eq!(stream.jobs.len(), 1);
+    assert_eq!(stream.ordered_jobs().next(), Some(coarse));
+    assert_eq!(stream.memory_coverage.len(), initial - 1);
+    assert_eq!(mesh.pressure(), (initial as u64 - 1) * bytes);
+    assert!(stream.memory_coverage.iter().all(|c| c.tier != coarse));
+    assert_eq!(stream.memory_leases.len(), 1);
+
+    projected.meshes.retain(|&slot, _| slot == 0);
+    stream.update_test_demand(&projected);
+    assert!(stream.memory_coverage.is_empty());
+    assert_eq!(mesh.pressure(), 0);
+}
+
+#[test]
+fn coverage_wave_keeps_an_exact_lead_when_combined_host_peaks_do_not_fit() {
+    let mut stream = stream();
+    let coarse = Tier { slot: 0, level: 2 };
+    let range = stream.mesh_range(coarse);
+    let peak = stream
+        .staging_cost(coarse, &range, false)
+        .unwrap()
+        .host_peak_bytes()
+        .unwrap();
+    let settings = crate::memory::Settings {
+        streaming_limit_bytes: NonZeroU64::new(range.bytes * 3),
+        host_limit_bytes: NonZeroU64::new(peak),
+        ..Default::default()
+    };
+    let (texture, mesh) = crate::memory::install(&mut App::new(), settings);
+    let occupant = texture.reserve(range.bytes * 3).unwrap();
+    stream = stream.with_memory(mesh.clone());
+    let asset = stream.index.meshes[0].clone();
+    Arc::make_mut(&mut stream.index).meshes = vec![asset; 3];
+    let mut projected = PlacementDemand::default();
+    for slot in 0..3 {
+        projected.meshes.entry(slot).or_default().main = Some(0);
+    }
+    stream.update_test_demand(&projected);
+    stream.schedule();
+    let [candidate] = stream.memory_coverage.as_slice() else {
+        panic!("only one exact staging peak fits the host policy");
+    };
+    assert_eq!(candidate.tier, coarse);
+    assert_eq!(
+        (candidate.gpu_bytes, candidate.host_peak),
+        (range.bytes, peak)
+    );
+    assert_eq!(mesh.pressure(), range.bytes);
+    drop(occupant);
+}
+
+#[test]
 fn deferred_detail_yields_to_feasible_uncovered_main_coarse_after_acknowledgment() {
     IoTaskPool::get_or_init(TaskPool::default);
     let mut stream = stream();

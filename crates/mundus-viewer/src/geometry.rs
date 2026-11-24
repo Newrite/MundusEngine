@@ -142,11 +142,19 @@ struct DecodedMesh {
     paired_indices: Option<(Arc<[u32]>, blake3::Hash)>,
 }
 
+#[derive(Clone)]
 struct MeshRange {
     range: Range<u64>,
     resource_len: u64,
     bytes: u64,
     read_bound: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CoverageCandidate {
+    tier: Tier,
+    gpu_bytes: u64,
+    host_peak: u64,
 }
 
 struct MeshTrace {
@@ -215,7 +223,7 @@ pub struct MeshStream {
     budgets: Budgets,
     memory: Option<crate::memory::Account>,
     memory_leases: HashMap<u64, crate::memory::Lease>,
-    memory_coverage: Option<Tier>,
+    memory_coverage: Vec<CoverageCandidate>,
     schedule_budget: Duration,
     ready_deferred: bool,
     max_buffer_size: Option<u64>,
@@ -285,7 +293,7 @@ impl MeshStream {
             budgets,
             memory: None,
             memory_leases: HashMap::new(),
-            memory_coverage: None,
+            memory_coverage: default(),
             schedule_budget: Duration::from_micros(DEFAULT_MESH_SCHEDULE_BUDGET_US.get()),
             ready_deferred: false,
             max_buffer_size: None,
@@ -903,6 +911,7 @@ impl MeshStream {
             self.refresh_standby_demand(slot);
             self.note("demand", Tier { slot, level }, None, None, 0, None);
         }
+        self.refresh_coverage_wave();
         self.check_main_budget()
     }
 
@@ -997,15 +1006,6 @@ impl MeshStream {
     }
 
     fn schedule_with_budget(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
-        if let Some(tier) = self.memory_coverage
-            && (!self
-                .demand
-                .get(&tier.slot)
-                .is_some_and(|d| d.main.is_some())
-                || self.active(tier.slot).is_some())
-        {
-            self.clear_memory_coverage();
-        }
         // Retiring allocations remain charged through the renderer fence. New
         // work can use independent headroom while those allocations drain.
         if self.max_buffer_size.is_none() {
@@ -1014,10 +1014,11 @@ impl MeshStream {
         // Confirmed warm transfers use the same frame budget as other handoffs,
         // independently of read and upload positions.
         self.restore_standby(budget);
+        self.refresh_coverage_wave();
         if !self.can_start_mesh(ManagedMeshPriority::Coverage) {
+            self.set_coverage_wave(Vec::new());
             return;
         }
-        self.clear_memory_coverage();
         let mut order: Vec<_> = self
             .demand
             .iter()
@@ -1029,17 +1030,23 @@ impl MeshStream {
             })
             .collect();
         order.sort_unstable_by_key(|(priority, ..)| *priority);
-        let mut waiting_for_coarse = false;
-        let read_headroom = |stream: &Self| {
-            let free = stream.free_gpu_bytes();
-            let coverage = stream
-                .memory
-                .as_ref()
-                .map_or(free, crate::memory::Account::coverage_free);
-            (free, coverage)
+        let managed_coverage = if let Some(account) = self.memory.clone() {
+            let cold_count =
+                order.partition_point(|&((covered, portal_only, _), ..)| !covered && !portal_only);
+            self.schedule_coverage_wave(
+                &account,
+                order[..cold_count].iter().map(|&((_, _, slot), ..)| slot),
+            );
+            if !self.memory_coverage.is_empty() {
+                return;
+            }
+            cold_count
+        } else {
+            0
         };
-        let (mut growth_free, mut coverage_free) = read_headroom(self);
-        for ((_, _, slot), d, current) in order {
+        let mut waiting_for_coarse = false;
+        let mut free = self.free_gpu_bytes();
+        for ((_, _, slot), d, current) in order.into_iter().skip(managed_coverage) {
             if self.has_pending_visible_slot(slot) {
                 continue;
             }
@@ -1053,14 +1060,9 @@ impl MeshStream {
             } else {
                 ManagedMeshPriority::Ordinary
             };
-            if !self.can_start_mesh(priority) || (!cold_main && self.memory_coverage.is_some()) {
+            if !self.can_start_mesh(priority) {
                 break;
             }
-            let free = if cold_main {
-                coverage_free
-            } else {
-                growth_free
-            };
             let reclaimable = free
                 .saturating_add(self.retained_bytes)
                 .saturating_add(self.standby.bytes)
@@ -1074,30 +1076,6 @@ impl MeshStream {
                 // The warmed tier was deferred, or its pinned coarse was
                 // restored earlier this update. Never duplicate its backing.
                 continue;
-            }
-            if cold_main && self.memory.is_some() {
-                let tier = exact;
-                if self.jobs.contains_key(&tier) {
-                    continue;
-                }
-                let range = self.mesh_range(tier);
-                if range.bytes > free
-                    && range.read_bound <= self.budgets.read_bytes
-                    && self.device_fits(tier)
-                    && self.failed_detail.get(&slot) != Some(&coarse)
-                {
-                    if self.memory_coverage.is_none()
-                        && let Some(peak) = self
-                            .staging_cost(tier, &range, self.shadow.certifies_pair(tier))
-                            .and_then(StagingCost::host_peak_bytes)
-                    {
-                        self.request_memory_coverage(tier, range.bytes, peak);
-                        (growth_free, coverage_free) = read_headroom(self);
-                    }
-                    self.hold(tier);
-                    waiting_for_coarse = true;
-                    continue;
-                }
             }
             // Cold coverage may start a real read alongside deferred handle
             // swaps. Keep their confirmed targets safe from pressure eviction.
@@ -1279,7 +1257,7 @@ impl MeshStream {
                     return;
                 }
                 let started = self.start(tier, wanted, shadow::Owner::Visible, range);
-                (growth_free, coverage_free) = read_headroom(self);
+                free = self.free_gpu_bytes();
                 if started {
                     self.held.remove(&slot);
                     continue;
@@ -1291,29 +1269,118 @@ impl MeshStream {
                 return;
             }
         }
-        if !self.ready_deferred && self.memory_coverage.is_none() {
-            self.schedule_shadow_with_budget(growth_free, budget);
+        if !self.ready_deferred {
+            self.schedule_shadow_with_budget(free, budget);
         }
     }
 
-    fn clear_memory_coverage(&mut self) {
-        if self.memory_coverage.take().is_some()
-            && let Some(account) = &self.memory
+    fn still_needs_coverage(&self, tier: Tier) -> bool {
+        self.demand
+            .get(&tier.slot)
+            .is_some_and(|d| d.main.is_some())
+            && self.active(tier.slot).is_none()
+            && !self.has_pending_visible_slot(tier.slot)
+            && !self.jobs.contains_key(&tier)
+            && !self.standby.contains(tier)
+            && self.failed_detail.get(&tier.slot) != Some(&tier.level)
+    }
+
+    fn refresh_coverage_wave(&mut self) {
+        if self
+            .memory_coverage
+            .iter()
+            .any(|c| !self.still_needs_coverage(c.tier))
         {
-            account.set_staged_coverage_need(None);
+            let current = self
+                .memory_coverage
+                .iter()
+                .copied()
+                .filter(|c| self.still_needs_coverage(c.tier))
+                .collect();
+            self.set_coverage_wave(current);
         }
     }
 
-    fn request_memory_coverage(&mut self, tier: Tier, bytes: u64, peak: u64) -> bool {
-        if self.memory_coverage.is_none()
-            && let Some(account) = &self.memory
-            && account.can_request_coverage(bytes, peak)
-        {
-            account.set_staged_coverage_need(Some((bytes, peak)));
-            self.memory_coverage = Some(tier);
-            return true;
+    fn set_coverage_wave(&mut self, candidates: Vec<CoverageCandidate>) {
+        if self.memory_coverage.is_empty() && candidates.is_empty() {
+            return;
         }
-        false
+        let need = (!candidates.is_empty()).then(|| {
+            candidates.iter().fold((0, 0), |(gpu, host), c| {
+                (gpu + c.gpu_bytes, host + c.host_peak)
+            })
+        });
+        if self.memory_coverage != candidates {
+            trace!(count = candidates.len(), ?need, "staged mesh coverage wave");
+        }
+        self.memory
+            .as_ref()
+            .expect("managed coverage wave")
+            .set_staged_coverage_need(need);
+        self.memory_coverage = candidates;
+    }
+
+    fn schedule_coverage_wave(
+        &mut self,
+        account: &crate::memory::Account,
+        cold_slots: impl Iterator<Item = usize>,
+    ) {
+        let mut remaining = self.mesh_start_room(ManagedMeshPriority::Coverage);
+        let mut missed = Vec::new();
+        let mut cost = (0_u64, 0_u64);
+        let mut free = account.coverage_free();
+        for slot in cold_slots {
+            if remaining == 0 {
+                break;
+            }
+            let tier = Tier {
+                slot,
+                level: self.coarse(slot),
+            };
+            if !self.still_needs_coverage(tier) {
+                continue;
+            }
+            let range = self.mesh_range(tier);
+            if range.read_bound > self.budgets.read_bytes || !self.device_fits(tier) {
+                continue;
+            }
+            if range.bytes <= free
+                && self.start(tier, tier.level, shadow::Owner::Visible, range.clone())
+            {
+                remaining -= 1;
+                free = account.coverage_free();
+                self.held.remove(&slot);
+                continue;
+            }
+            self.hold(tier);
+            if missed.len() >= remaining {
+                if free == 0 {
+                    break;
+                }
+                continue;
+            }
+            let Some(host_peak) = self
+                .staging_cost(tier, &range, self.shadow.certifies_pair(tier))
+                .and_then(StagingCost::host_peak_bytes)
+            else {
+                continue;
+            };
+            if let Some(gpu) = cost.0.checked_add(range.bytes)
+                && let Some(host) = cost.1.checked_add(host_peak)
+                && account.can_request_coverage(gpu, host)
+            {
+                cost = (gpu, host);
+                missed.push(CoverageCandidate {
+                    tier,
+                    gpu_bytes: range.bytes,
+                    host_peak,
+                });
+            }
+        }
+        // Actual coverage admissions reset this account's claim. Publish only
+        // blocked requests the remaining preparation slots can accommodate.
+        missed.truncate(remaining);
+        self.set_coverage_wave(missed);
     }
 
     fn transfer_ready(
@@ -1338,6 +1405,7 @@ impl MeshStream {
     }
 
     fn reclaim_memory(&mut self, texture_standby: bool) {
+        self.refresh_coverage_wave();
         let bytes = self
             .memory
             .as_ref()
@@ -1596,7 +1664,7 @@ pub fn update(
         exit.write(AppExit::error());
         return;
     }
-    if geometry.memory_coverage.is_none() {
+    if geometry.memory_coverage.is_empty() {
         geometry.schedule_main_detail(&mut budget);
         geometry.schedule_forest_geometry(&mut budget);
     }

@@ -101,18 +101,31 @@ impl MeshStream {
     }
 
     pub(super) fn can_start_mesh(&self, priority: ManagedMeshPriority) -> bool {
+        self.mesh_start_room(priority) > 0
+    }
+
+    pub(super) fn mesh_start_room(&self, priority: ManagedMeshPriority) -> usize {
         if self
             .backing_recovery
             .is_some_and(|lead| self.jobs.contains_key(&lead))
         {
-            return false;
+            return 0;
         }
-        let prepared = self.jobs.values().filter(|job| job.stage.asset_id().is_none()).count();
-        stage_has_room(prepared, priority)
+        let prepared = self
+            .jobs
+            .values()
+            .filter(|job| job.stage.asset_id().is_none())
+            .count();
+        let reserved = usize::from(priority == ManagedMeshPriority::Ordinary);
+        (stage_limit() - reserved).saturating_sub(prepared)
     }
 
     fn can_stage_mesh(&self, priority: ManagedMeshPriority) -> bool {
-        let staged = self.jobs.values().filter(|job| job.stage.asset_id().is_some()).count();
+        let staged = self
+            .jobs
+            .values()
+            .filter(|job| job.stage.asset_id().is_some())
+            .count();
         stage_has_room(staged, priority)
     }
 
@@ -722,23 +735,9 @@ impl MeshStream {
                 account.reserve_staged(bytes, peak, cost.gpu_upload_bytes)
             };
             let Some(lease) = lease else {
-                if cold_main {
-                    self.request_memory_coverage(tier, bytes, peak);
-                }
                 return false;
             };
             self.memory_leases.insert(self.generation + 1, lease);
-            if cold_main {
-                if let Some(lead) = self.memory_coverage.take().filter(|&lead| lead != tier) {
-                    let range = self.mesh_range(lead);
-                    if let Some(peak) = self
-                        .staging_cost(lead, &range, self.shadow.certifies_pair(lead))
-                        .and_then(StagingCost::host_peak_bytes)
-                    {
-                        self.request_memory_coverage(lead, range.bytes, peak);
-                    }
-                }
-            }
             cost.host_retained_bytes
         } else {
             0

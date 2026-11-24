@@ -253,9 +253,6 @@ impl MeshStream {
                 self.ready_deferred = true;
                 break;
             }
-            if self.memory_coverage == Some(tier) {
-                self.clear_memory_coverage();
-            }
         }
         self.ready_deferred |= !self.standby.restore_order.is_empty();
     }
