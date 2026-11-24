@@ -12,9 +12,15 @@ use crate::{
 };
 use bevy::{
     app::AppExit,
-    camera::{CameraUpdateSystems, primitives::Aabb, visibility::VisibilitySystems},
+    camera::{
+        CameraUpdateSystems,
+        primitives::Aabb,
+        visibility::{NoAutoAabb, VisibilitySystems},
+    },
     diagnostic::FrameCount,
     ecs::system::SystemParam,
+    math::Affine3A,
+    pbr::StaticMeshInstances,
     prelude::*,
     transform::TransformSystems,
 };
@@ -37,6 +43,8 @@ struct Fixture {
     point: String,
     spot: String,
     blockers: [String; 2],
+    #[serde(default)]
+    grouped_blockers: Option<[[[f32; 3]; 2]; 2]>,
     caster_size: [f32; 3],
     steps: Vec<Step>,
 }
@@ -107,6 +115,13 @@ impl Fixture {
         if fixture.version != 1
             || fixture.point == fixture.spot
             || fixture.blockers[0] == fixture.blockers[1]
+            || fixture.grouped_blockers.is_some_and(|groups| {
+                groups[0].iter().all(|pose| groups[1].contains(pose))
+                    || groups.iter().any(|poses| {
+                        poses[0] == poses[1]
+                            || poses.iter().any(|p| !Vec3::from_array(*p).is_finite())
+                    })
+            })
             || !fixture
                 .caster_size
                 .iter()
@@ -266,6 +281,18 @@ struct Scene<'w, 's> {
     meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
     placements: Query<'w, 's, (Entity, &'static PlacementIdentity)>,
+    batches: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static StaticMeshInstances,
+            &'static ChildOf,
+            &'static GlobalTransform,
+        ),
+        (With<Mesh3d>, With<NoAutoAabb>),
+    >,
+    parents: Query<'w, 's, &'static ChildOf>,
     points: Query<
         'w,
         's,
@@ -296,6 +323,13 @@ struct Scene<'w, 's> {
         &'static mut Transform,
         (With<DynamicCaster>, Without<PointLight>, Without<SpotLight>),
     >,
+}
+
+fn authored_group(transforms: &[Affine3A], poses: [[f32; 3]; 2]) -> bool {
+    transforms.len() == poses.len()
+        && poses.iter().all(|translation| {
+            transforms.contains(&Affine3A::from_translation(Vec3::from_array(*translation)))
+        })
 }
 
 fn drive(mut commands: Commands, mut route: ResMut<Route>, mut scene: Scene) {
@@ -341,7 +375,30 @@ fn drive(mut commands: Commands, mut route: ResMut<Route>, mut scene: Scene) {
                     .then_some(entity)
             })
         };
-        let [Some(a), Some(b)] = route.fixture.blockers.each_ref().map(|id| placement(id)) else {
+        let grouped = |poses| {
+            let mut matches =
+                scene
+                    .batches
+                    .iter()
+                    .filter_map(|(entity, instances, parent, transform)| {
+                        let parent = parent.parent();
+                        let belongs = parent == room
+                            || scene
+                                .parents
+                                .get(parent)
+                                .is_ok_and(|owner| owner.parent() == room);
+                        (belongs
+                            && transform.affine() == Affine3A::IDENTITY
+                            && authored_group(instances.transforms(), poses))
+                        .then_some(entity)
+                    });
+            matches.next().filter(|_| matches.next().is_none())
+        };
+        let blockers = route.fixture.grouped_blockers.map_or_else(
+            || route.fixture.blockers.each_ref().map(|id| placement(id)),
+            |groups| groups.map(grouped),
+        );
+        let [Some(a), Some(b)] = blockers else {
             return;
         };
         let caster = commands
@@ -362,6 +419,7 @@ fn drive(mut commands: Commands, mut route: ResMut<Route>, mut scene: Scene) {
         route.actors = Some(submission::Owners {
             lights: [point, spot],
             casters: [a, b, caster],
+            grouped: route.fixture.grouped_blockers.is_some(),
         });
         route.segment = Some(now);
         return;
@@ -405,6 +463,18 @@ mod tests {
         let mut schedule = Schedule::default();
         schedule.add_systems((drive, read_receivers));
         schedule.initialize(&mut World::new()).unwrap();
+    }
+
+    #[test]
+    fn local_shadow_motion_matches_two_exact_authored_group_members() {
+        let a = Vec3::new(3., 1., -4.);
+        let b = a + Vec3::Y;
+        let positions = [a.to_array(), b.to_array()];
+        let a = Affine3A::from_translation(a);
+        let b = Affine3A::from_translation(b);
+        assert!(authored_group(&[b, a], positions));
+        assert!(!authored_group(&[a, a], positions));
+        assert!(!authored_group(&[a, b, a], positions));
     }
 
     #[test]

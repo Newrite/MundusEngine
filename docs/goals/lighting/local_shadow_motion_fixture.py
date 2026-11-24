@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 import math
 from pathlib import Path
+import subprocess
 
 from local_spot_fixture import INDEX_KEY, SCENE_KEY, SOURCE, pose, write_json
 
@@ -22,6 +23,7 @@ IDLE = (0.0, 6.1, 1.2)
 STATIC_SIZE = (0.36, 0.36, 0.26)
 DYNAMIC_SIZE = (0.27, 0.33, 0.24)
 PLACEMENT_POLICY = SOURCE.parent / "coastal-packed-placements/settings/packed-placements.json"
+GROUP_MESH = "motion-shadow-blocker"
 
 
 def segment(origin, point, t):
@@ -41,7 +43,53 @@ def light_pose(position, rotation=(0, 0, 0, 1), range_meters=18.0):
     return dict(translation=position, rotation=rotation, range_meters=range_meters)
 
 
-def prepare(root):
+def box_geometry(grid):
+    vertices, indices = [], []
+    for axis in range(3):
+        u, v = (axis + 1) % 3, (axis + 2) % 3
+        for sign in (-1, 1):
+            start = len(vertices)
+            normal = [0, 0, 0]
+            normal[axis] = sign
+            for j in range(grid + 1):
+                for i in range(grid + 1):
+                    position = [0, 0, 0]
+                    position[axis] = sign * STATIC_SIZE[axis] / 2
+                    position[u] = (i / grid - 0.5) * STATIC_SIZE[u]
+                    position[v] = (j / grid - 0.5) * STATIC_SIZE[v]
+                    vertices.append(dict(position=position, normal=normal, uv=[i / grid, j / grid]))
+            for j in range(grid):
+                for i in range(grid):
+                    a = start + j * (grid + 1) + i
+                    b, d = a + 1, a + grid + 1
+                    c = d + 1
+                    indices.extend((a, b, c, a, c, d) if sign > 0 else (a, c, b, a, d, c))
+    return dict(vertices=vertices, indices=indices)
+
+
+def grouped_blockers(root, source, index, scene, cooker):
+    key = f"assets/{GROUP_MESH}.mesh"
+    write_json(root, "blocker-source.json", dict(
+        id=GROUP_MESH, key=key, geometry=box_geometry(4),
+        authored_lods=[dict(geometry=box_geometry(grid), error=error)
+                       for grid, error in ((2, 0.002), (1, 0.01))]))
+    product = root / "blocker-mesh"
+    subprocess.run([str(cooker), "mesh", str(root / "blocker-source.json"), str(product)], check=True)
+    index["meshes"].append(json.loads((product / "mesh.json").read_bytes()))
+    index["base_objects"][1]["geometry"] = dict(kind="mesh", mesh=GROUP_MESH)
+    payload = source / key
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes((product / "payload" / key).read_bytes())
+    groups = []
+    for placement in scene["placements"][1:3]:
+        x, y, z = placement["pose"]["translation"]
+        companion = (x, y + 0.8, z)
+        scene["placements"].append(dict(id=f"{placement['id']}-companion", base="roof", pose=pose(*companion)))
+        groups.append([(x, y, z), companion])
+    return groups
+
+
+def prepare(root, cooker=None):
     root.mkdir(parents=True, exist_ok=False)
     source = root / "authoring"
     index = json.loads((SOURCE / INDEX_KEY).read_text(encoding="utf-8"))
@@ -102,20 +150,28 @@ def prepare(root):
     step("spot-caster-block", [SPOT_DYNAMIC, SPOT_LIT], caster=segment(SPOT, SPOT_DYNAMIC, 0.3))
     step("settled-return", spot_pair)
 
+    groups = grouped_blockers(root, source, index, scene, cooker) if cooker else None
     write_json(source, INDEX_KEY, index)
     write_json(source, scene_key, scene)
     write_json(source, f"local-lights/{SPACE}.json", lights)
     write_json(source, "settings/packed-placements.json",
                json.loads(PLACEMENT_POLICY.read_text(encoding="utf-8")))
-    write_json(root, "motion.json", dict(
+    motion = dict(
         version=1, space=SPACE, point="motion-point", spot="motion-spot",
-        blockers=["point-static", "spot-static"], caster_size=DYNAMIC_SIZE, steps=steps))
-    write_json(root, "viewer.json", dict(
+        blockers=["point-static", "spot-static"], caster_size=DYNAMIC_SIZE, steps=steps)
+    viewer = dict(
         window=dict(resolution=[1280, 720], present_mode="auto_vsync"),
-        exterior_atmosphere=dict(exposure_ev100=2.0), load_delay_ms=0))
+        exterior_atmosphere=dict(exposure_ev100=2.0), load_delay_ms=0)
+    if groups is not None:
+        motion["grouped_blockers"] = groups
+        viewer.update(static_mesh_batch=True, static_mesh_batch_cell_meters=16)
+    write_json(root, "motion.json", motion)
+    write_json(root, "viewer.json", viewer)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    prepare(parser.parse_args().directory)
+    parser.add_argument("--grouped-cooker", type=Path, help="mundus-cook executable for the grouped rigid mesh arm")
+    args = parser.parse_args()
+    prepare(args.directory, args.grouped_cooker)

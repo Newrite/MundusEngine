@@ -24,3 +24,17 @@ python docs/goals/lighting/validate_local_shadow_motion.py "$fixture/motion.json
 Use fresh route output and editor-layer directories. The route writes its observed light poses, caster location, matched receiver depth, queue submission, prepared phase membership and timestamp intervals into `local-shadow-motion.json`. The validator joins each viewport HDR pair by exact request and submitted frame. Each accepted sample needs all six stock point face intervals and the spot slice interval. The prepared rows identify caster membership and projecting matrices. The timestamps show that the corresponding passes reached the GPU. The optical readings establish the visible result on the wall.
 
 The fixed-camera fixture samples 20 holds, including a midpoint for each translation. Its scope is prepared caster membership, GPU pass completion and visible receiver response in this small room.
+
+## Grouped rigid casters
+
+Generate a second fixture with the same motion and optical controls. Pass `--grouped-cooker` when running the generator, then cook and run both modes using the commands above with the second fixture root.
+
+```powershell
+$fixture = 'F:/MundusEngine/local-data/local-shadow-motion-grouped'
+python docs/goals/lighting/local_shadow_motion_fixture.py $fixture --grouped-cooker $cooker
+& $cooker --placement-pages "$fixture/authoring" "$fixture/pack"
+```
+
+The two static blockers now belong to separate opaque rigid groups. Each group has the original optical blocker and a second member above the measured rays. Normal static batching supplies their `NoAutoAabb` bounds and two model rows. The source mesh has authored levels of 192, 48 and 12 triangles with the same box silhouette. The runtime mover remains an ordinary mesh entity.
+
+The grouped verifier matches both authored transforms to one exact group, checks its current prepared backing and requires one recorded direct draw for that group in each stationary receiver's shared shadow view. It correlates the draw with the completed GPU pass for the same view and frame. Its summary includes the adapter preprocessing mode, source index count, submitted index count and instance count. The primitive witness still uses the original generator invocation.

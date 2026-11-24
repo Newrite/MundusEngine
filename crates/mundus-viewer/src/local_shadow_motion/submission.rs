@@ -3,11 +3,17 @@
 use super::Route;
 use bevy::{
     diagnostic::FrameCount,
-    pbr::{LightEntity, Shadow, ShadowView},
+    pbr::{
+        LightEntity, LocalShadowGroupDraw, LocalShadowGroupDrawProbe, RenderMeshInstances, Shadow,
+        ShadowView, StaticMeshInstanceBuffers,
+    },
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
         diagnostic::{DiagnosticsRecorder, RawGpuPassSpans, RawGpuSpans, RenderDiagnosticsPlugin},
+        mesh::{RenderMesh, RenderMeshBufferInfo},
+        render_asset::RenderAssets,
         render_phase::ViewBinnedRenderPhases,
         renderer::{
             PendingCommandBuffers, PendingSubmitBoundary, RenderGraph, RenderGraphSystems,
@@ -29,6 +35,7 @@ pub(super) type Inbox = Arc<Mutex<VecDeque<Submission>>>;
 pub(super) struct Owners {
     pub lights: [Entity; 2],
     pub casters: [Entity; 3],
+    pub grouped: bool,
 }
 
 #[derive(Serialize)]
@@ -40,6 +47,9 @@ pub(super) struct Submission {
     pub timestamp_status: &'static str,
     pub timestamp_period_ns: f32,
     pub omitted_spans: usize,
+    pub preprocessing: &'static str,
+    pub groups: Option<[Option<GroupBacking>; 2]>,
+    pub group_draws: Vec<GroupDraw>,
     pub prepared: Vec<Phase>,
     pub submitted: Vec<Interval>,
 }
@@ -65,6 +75,24 @@ pub(super) struct Interval {
     pub end_tick: u64,
 }
 
+#[derive(Serialize)]
+pub(super) struct GroupBacking {
+    group: u64,
+    mesh: String,
+    source_elements: u32,
+    instances: u32,
+}
+
+#[derive(Serialize)]
+pub(super) struct GroupDraw {
+    frame: u32,
+    view: u64,
+    group: u64,
+    mesh: String,
+    elements: u32,
+    instances: u32,
+}
+
 #[derive(Resource, Default)]
 struct Capture {
     tag: Option<(u64, u32, Owners)>,
@@ -72,6 +100,9 @@ struct Capture {
     before: Option<PendingSubmitBoundary>,
     prepared: Vec<Phase>,
     inbox: Inbox,
+    groups: Option<[Option<GroupBacking>; 2]>,
+    preprocessing: &'static str,
+    group_draws: Arc<Mutex<Vec<LocalShadowGroupDraw>>>,
 }
 
 pub(super) fn install(app: &mut App, inbox: Inbox) {
@@ -103,6 +134,7 @@ pub(super) fn install(app: &mut App, inbox: Inbox) {
 }
 
 fn latch(
+    mut commands: Commands,
     route: Extract<Res<Route>>,
     frame: Extract<Res<FrameCount>>,
     mut capture: ResMut<Capture>,
@@ -117,19 +149,60 @@ fn latch(
         .map(|_| PendingSubmitBoundary::observe(&mut queue, &mut pending));
     capture.before = None;
     capture.prepared.clear();
+    capture.groups = None;
+    capture.group_draws.lock().unwrap().clear();
+    if let Some((_, _, owners)) = capture.tag.filter(|(_, _, owners)| owners.grouped) {
+        let draws = capture.group_draws.clone();
+        commands.insert_resource(LocalShadowGroupDrawProbe::new(
+            [owners.casters[0], owners.casters[1]].map(MainEntity::from),
+            move |draw| {
+                let mut draws = draws.lock().unwrap();
+                if draws.len() < 32 {
+                    draws.push(draw);
+                }
+            },
+        ));
+    } else {
+        commands.remove_resource::<LocalShadowGroupDrawProbe>();
+    }
 }
 
 fn observe(
     mut capture: ResMut<Capture>,
     views: Query<(Entity, &LightEntity, &ExtractedView, &ShadowView)>,
     phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    preprocess: Res<GpuPreprocessingSupport>,
+    meshes: Res<RenderAssets<RenderMesh>>,
+    mesh_instances: Res<RenderMeshInstances>,
+    model_rows: Res<StaticMeshInstanceBuffers>,
 ) {
     let Some((_, _, owners)) = capture.tag else {
         return;
     };
+    capture.preprocessing = match preprocess.max_supported_mode {
+        GpuPreprocessingMode::None => "none",
+        GpuPreprocessingMode::PreprocessingOnly => "preprocessing_only",
+        GpuPreprocessingMode::Culling => "culling",
+    };
+    if owners.grouped {
+        capture.groups = Some(std::array::from_fn(|i| {
+            let entity = owners.casters[i];
+            let main = MainEntity::from(entity);
+            let mesh = mesh_instances.mesh_asset_id(main)?;
+            let RenderMeshBufferInfo::Indexed { count, .. } = meshes.get(mesh)?.buffer_info else {
+                return None;
+            };
+            Some(GroupBacking {
+                group: entity.to_bits(),
+                mesh: format!("{mesh:?}"),
+                source_elements: count,
+                instances: model_rows.instance_count(main, mesh)?,
+            })
+        }));
+    }
     for (entity, kind, view, shadow) in &views {
         let light = view.retained_view_entity.main_entity.id();
-        if !owners.lights.contains(&light) {
+        if !owners.lights.contains(&light) || view.retained_view_entity.auxiliary_entity.is_some() {
             continue;
         }
         let Some(phase) = phases.get(&view.retained_view_entity) else {
@@ -189,6 +262,24 @@ fn submitted(
         PendingSubmitBoundary::snapshot(&queue, &pending),
     );
     let prepared = std::mem::take(&mut capture.prepared);
+    let preprocessing = std::mem::take(&mut capture.preprocessing);
+    let groups = capture.groups.take();
+    let group_draws = capture
+        .group_draws
+        .lock()
+        .unwrap()
+        .drain(..)
+        .filter_map(|row| {
+            (row.frame == frame).then(|| GroupDraw {
+                frame: row.frame,
+                view: row.view.to_bits(),
+                group: row.group.id().to_bits(),
+                mesh: format!("{:?}", row.mesh),
+                elements: row.elements,
+                instances: row.instances,
+            })
+        })
+        .collect();
     let inbox = capture.inbox.clone();
     recorder.observe_submitted_gpu_spans(move |spans| {
         let submitted = local_intervals(&spans, &prepared);
@@ -204,6 +295,9 @@ fn submitted(
             timestamp_status: spans.status,
             timestamp_period_ns: spans.period_ns,
             omitted_spans: spans.omitted,
+            preprocessing,
+            groups,
+            group_draws,
             prepared,
             submitted,
         });

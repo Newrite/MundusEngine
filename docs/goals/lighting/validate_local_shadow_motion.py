@@ -43,6 +43,9 @@ def validate(fixture, receipt, lines, mode):
     records = {}
     previous = None
     owners = {}
+    grouped = fixture.get("grouped_blockers") is not None
+    group_owners = None
+    group_samples = {}
     for stage, spec in zip(stages, specification):
         name = stage["stage"]
         require(name == spec["name"] and stage["receiver_points"] == spec["pair"], f"unexpected stage {name}")
@@ -66,6 +69,35 @@ def validate(fixture, receipt, lines, mode):
         passes = Counter(span["pass"] for span in sub["submitted"] if span["end_tick"] > span["begin_tick"] > 0)
         require(passes == Counter(phase["pass"] for phase in phases.values()),
                 f"{name}: prepared shadow phases lack individual GPU intervals")
+        if grouped:
+            groups = sub.get("groups")
+            require(groups and len(groups) == 2 and all(group and group["instances"] == 2
+                    and group["source_elements"] in (36, 144, 576) for group in groups),
+                    f"{name}: missing two uploaded model rows in an authored group")
+            resolved = [group["group"] for group in groups]
+            if group_owners is None:
+                group_owners = resolved
+            require(resolved == group_owners and len(set(resolved)) == 2,
+                    f"{name}: authored grouped owner changed")
+            require(sub.get("preprocessing"), f"{name}: missing adapter preprocessing mode")
+            physical = sub.get("group_draws", [])
+            views = {phase["view"] for phase in phases.values()}
+            require(all(draw["frame"] == sub["frame"] and draw["view"] in views
+                        and draw["group"] in group_owners and draw["instances"] == 2
+                        and draw["elements"] in (36, 144, 576) for draw in physical),
+                    f"{name}: a grouped draw used unrelated geometry, model rows, view or frame")
+            physical_keys = [(draw["view"], draw["group"]) for draw in physical]
+            require(len(set(physical_keys)) == len(physical_keys), f"{name}: repeated grouped draw in one view")
+            for kind, face, slot in (("point", 4, 0), ("spot", 0, 1)):
+                if name != f"{kind}-stationary":
+                    continue
+                view = phases[(kind, face)]
+                draws = [draw for draw in physical
+                         if draw["view"] == view["view"] and draw["group"] == group_owners[slot]]
+                require(view["queued"][slot] and len(draws) == 1,
+                        f"{name}: stationary receiver lacks its actual grouped shadow draw")
+                group_samples[kind] = dict(preprocessing=sub["preprocessing"], **draws[0],
+                                           source_elements=groups[slot]["source_elements"])
         for kind in ("point", "spot"):
             wanted, actual = spec[kind], applied[kind]
             dot = sum(a * b for a, b in zip(wanted["rotation"], actual["rotation"]))
@@ -122,6 +154,7 @@ def validate(fixture, receipt, lines, mode):
             "spot rotation did not move the cone")
     return {"mode": mode, "stages": len(stages), "receiver_pairs": len(stages),
             "point_passes": 6 * len(stages), "spot_passes": len(stages),
+            "groups": group_samples,
             "scene_linear_rgb": {name: rgb_pairs for name, (rgb_pairs, _) in records.items()}}
 
 
