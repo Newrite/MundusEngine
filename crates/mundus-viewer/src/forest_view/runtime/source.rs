@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bevy::prelude::Entity;
 use mundus_world::hlod::node_packet::{NodeChildMembership, tier::NodeTierSlab};
@@ -144,7 +145,13 @@ pub(super) fn member_rows(tiers: &CurrentForestTiers<'_>, node: HlodNode) -> Opt
 #[derive(Default)]
 pub(super) struct SourceProofs {
     ready: BTreeMap<ProofKey, Arc<Proof>>,
-    building: Option<(ProofKey, Arc<NodeTierSlab>, ForestSourcePartitionBuild)>,
+    paused: BTreeMap<ProofKey, Instant>,
+    building: Option<(
+        ProofKey,
+        Arc<NodeTierSlab>,
+        ForestSourcePartitionBuild,
+        Instant,
+    )>,
 }
 
 struct Proof {
@@ -183,6 +190,9 @@ impl SourceProofs {
         stream: &Stream,
     ) -> SourceProgress {
         use SourceProgress::{Complete, MixedOrUnavailable, Waiting};
+        let now = Instant::now();
+        self.paused
+            .retain(|key, until| requested.contains(key) && *until > now);
         self.ready.retain(|key, proof| {
             requested.contains(key)
                 && tiers
@@ -191,7 +201,7 @@ impl SourceProofs {
                     .is_some_and(|slab| slab.receipt() == proof.slab.receipt())
                 && proof.current(stream, tiers.request)
         });
-        if self.building.as_ref().is_some_and(|(key, slab, _)| {
+        if self.building.as_ref().is_some_and(|(key, slab, _, _)| {
             !requested.contains(key)
                 || tiers
                     .slabs
@@ -200,21 +210,34 @@ impl SourceProofs {
         }) {
             self.building = None;
         }
-        if let Some((_, _, work)) = &mut self.building {
+        if let Some((key, _, work, since)) = &mut self.building {
+            let key = *key;
             return match work.advance(stream, tiers.request, tiers.max_rows) {
-                Ok(ForestSourceStep::More | ForestSourceStep::WaitingForPage(_)) => Waiting,
+                Ok(ForestSourceStep::More) => {
+                    *since = now;
+                    Waiting
+                }
+                Ok(ForestSourceStep::WaitingForPage(_)) => {
+                    if now.duration_since(*since) > Duration::from_millis(250) {
+                        self.pause(key, now);
+                    }
+                    Waiting
+                }
                 Ok(ForestSourceStep::Ready) => {
-                    let (key, slab, work) = self.building.take().expect("advanced source proof");
+                    let (key, slab, work, _) = self.building.take().expect("advanced source proof");
                     let Ok(report) = work.finish(stream, tiers.request) else {
+                        self.pause(key, now);
                         return MixedOrUnavailable;
                     };
                     let Some(partition) = report.partition else {
+                        self.pause(key, now);
                         return MixedOrUnavailable;
                     };
                     if report.census.mixed_draws != 0
                         || slab_mask_rows(&slab, key.mask) != Some(report.census.whole_rows as u64)
                         || report.census.whole_draws == 0
                     {
+                        self.pause(key, now);
                         return MixedOrUnavailable;
                     }
                     SourceProgress::Prepared(CompletedProof {
@@ -225,13 +248,20 @@ impl SourceProofs {
                     })
                 }
                 Ok(ForestSourceStep::NeedsRows(_)) | Err(_) => {
-                    self.building = None;
+                    self.pause(key, now);
                     MixedOrUnavailable
                 }
             };
         }
-        let Some(&key) = requested.iter().find(|key| !self.ready.contains_key(key)) else {
-            return Complete;
+        let Some(&key) = requested
+            .iter()
+            .find(|key| !self.ready.contains_key(key) && !self.paused.contains_key(key))
+        else {
+            return if requested.len() == self.ready.len() {
+                Complete
+            } else {
+                Waiting
+            };
         };
         let Some(slab) = tiers.slabs.get(&key.slab) else {
             return MixedOrUnavailable;
@@ -255,10 +285,16 @@ impl SourceProofs {
             coverage,
             tiers.max_rows,
         ) else {
+            self.pause(key, now);
             return MixedOrUnavailable;
         };
-        self.building = Some((key, slab.clone(), build));
+        self.building = Some((key, slab.clone(), build, now));
         Waiting
+    }
+
+    fn pause(&mut self, key: ProofKey, now: Instant) {
+        self.building = None;
+        self.paused.insert(key, now + Duration::from_secs(1));
     }
 
     pub(super) fn publish(&mut self, completed: CompletedProof, stream: &mut Stream) -> bool {
@@ -269,6 +305,7 @@ impl SourceProofs {
             return false;
         }
         let Some(reservation) = stream.reserve_forest_model_bytes(completed.retained_bytes) else {
+            self.pause(completed.key, Instant::now());
             return false;
         };
         self.ready.insert(
@@ -290,6 +327,13 @@ impl SourceProofs {
         stream: &Stream,
         request: HlodRequest,
     ) -> Option<SourceRoster> {
+        if !shape
+            .requested
+            .iter()
+            .all(|key| self.ready.contains_key(key))
+        {
+            return None;
+        }
         let mut proof = Vec::new();
         let mut stock = BTreeSet::new();
         let mut covered = BTreeSet::new();

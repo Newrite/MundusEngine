@@ -5,6 +5,7 @@ mod source;
 mod transaction;
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
@@ -44,17 +45,39 @@ use crate::{
 
 pub(super) struct Layout {
     pub(super) node: HlodNode,
-    bounds: Option<Bounds>,
+    pub(super) bounds: Option<Bounds>,
     slabs: Vec<Arc<NodeTierSlab>>,
     pub(super) draws: BTreeMap<NodeTierBinding, Draw>,
 }
 
 pub(super) struct Draw {
-    pub(super) mesh: ForestMeshKey,
+    pub(super) mesh: BindingMesh,
     pub(super) material: Material,
     bounds: Bounds,
     rows: u32,
     runs: BTreeMap<(usize, usize), Run>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum BindingMesh {
+    Far(ForestMeshKey),
+    Lower { asset: Arc<str>, level: usize },
+}
+
+impl BindingMesh {
+    pub(super) fn far_key(&self) -> Option<ForestMeshKey> {
+        match self {
+            Self::Far(key) => Some(*key),
+            Self::Lower { .. } => None,
+        }
+    }
+
+    pub(super) fn confirmed<'a>(&self, geometry: &'a MeshStream) -> Option<&'a Handle<Mesh>> {
+        match self {
+            Self::Far(key) => geometry.confirmed_forest_geometry(*key),
+            Self::Lower { asset, level } => geometry.confirmed_asset(asset, *level),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -78,6 +101,76 @@ impl Run {
 }
 
 impl Layout {
+    pub(super) fn leaf(
+        input: &CurrentForestTiers<'_>,
+        node: HlodNode,
+        index: &SceneIndex,
+    ) -> Option<Self> {
+        (node.level() == HlodLevel::Cell128).then_some(())?;
+        let parent = node.parent()?;
+        let slab = input.slabs.get(&parent)?;
+        let packet = slab.packet();
+        if packet.parent() != parent || !packet.matches_request(input.request) {
+            return None;
+        }
+        let ordinal = packet
+            .children()
+            .iter()
+            .position(|child| child.node == node)?;
+        let mut bounds: Option<Bounds> = None;
+        let mut draws = BTreeMap::new();
+        for bucket in packet.buckets() {
+            let span = &bucket.children[ordinal];
+            if span.rows.is_empty() {
+                continue;
+            }
+            let span_bounds = span.bounds?;
+            let rows = span.rows.end.checked_sub(span.rows.start)?;
+            let lod = bucket.mesh_lod;
+            let indices = NonZeroU32::new(bucket.mesh.lods.get(lod)?.indices)?;
+            let material = material_from_bucket(bucket, index)?;
+            let key = NodeTierBinding {
+                mesh: bucket.mesh.id.clone(),
+                variant_lod: lod.try_into().ok()?,
+                mesh_body: bucket.mesh_body.into(),
+                material: bucket.material_fingerprint,
+                indices,
+            };
+            let span = span.rows.start as usize..span.rows.end as usize;
+            let draw = Draw {
+                mesh: BindingMesh::Lower {
+                    asset: Arc::from(bucket.mesh.id.as_str()),
+                    level: lod,
+                },
+                material,
+                bounds: span_bounds,
+                rows,
+                runs: BTreeMap::from([(
+                    (0, span.start),
+                    Run {
+                        slab: 0,
+                        rows: span,
+                        binding_rows: 0..rows,
+                        bounds: span_bounds,
+                    },
+                )]),
+            };
+            if draws.insert(key, draw).is_some() {
+                return None;
+            }
+            bounds = Some(bounds.map_or(span_bounds, |prior| Bounds {
+                min: std::array::from_fn(|axis| prior.min[axis].min(span_bounds.min[axis])),
+                max: std::array::from_fn(|axis| prior.max[axis].max(span_bounds.max[axis])),
+            }));
+        }
+        Some(Self {
+            node,
+            bounds,
+            slabs: vec![slab.clone()],
+            draws,
+        })
+    }
+
     pub(super) fn current(
         input: &CurrentForestTiers<'_>,
         plan: &NodeTierPlan,
@@ -142,7 +235,7 @@ impl Layout {
                     (
                         draw.binding.clone(),
                         Draw {
-                            mesh,
+                            mesh: BindingMesh::Far(mesh),
                             material,
                             bounds: draw.bounds,
                             rows: binding_cursor,
@@ -202,7 +295,7 @@ impl Layout {
                 prior_binding = Some(binding);
                 span_end = None;
                 result.confirmed_mesh_bindings +=
-                    usize::from(geometry.confirmed_forest_geometry(draw.mesh).is_some());
+                    usize::from(draw.mesh.confirmed(geometry).is_some());
             }
             if let Some(end) = span_end
                 && run.binding_rows.start < end
@@ -265,21 +358,22 @@ fn bind_run(
     {
         return None;
     }
+    Some(((key, material_from_bucket(bucket, index)?), rows))
+}
+
+fn material_from_bucket(bucket: &NodePacketBucket, index: &SceneIndex) -> Option<Material> {
+    if matches!(bucket.alpha, BaseAlpha::Blend { .. }) {
+        return None;
+    }
     let texture_slot = match &bucket.texture {
         Some((texture, _)) => Some(*index.2.textures.get(&texture.id)?),
         None => None,
     };
-    Some((
-        (
-            key,
-            Material {
-                color: bucket.color,
-                alpha: bucket.alpha,
-                texture_slot,
-            },
-        ),
-        rows,
-    ))
+    Some(Material {
+        color: bucket.color,
+        alpha: bucket.alpha,
+        texture_slot,
+    })
 }
 
 fn classify(frustum: &Frustum, bounds: Bounds) -> ForestBoundsVisibility {

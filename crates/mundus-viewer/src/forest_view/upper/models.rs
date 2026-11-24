@@ -36,13 +36,11 @@ use mundus_world::{
     hlod::{HlodNode, node_packet::tier::NodeTierBinding},
 };
 
-use crate::{
-    geometry::{MeshStream, forest::ForestMeshKey},
-    stream::Stream,
-    texture::TextureStream,
-};
+use crate::{geometry::MeshStream, stream::Stream, texture::TextureStream};
 
-use super::{Draw, ForestSpatialPrefetch, ForestTierScope, Layout, Material, UpperLayouts};
+use super::{
+    BindingMesh, Draw, ForestSpatialPrefetch, ForestTierScope, Layout, Material, UpperLayouts,
+};
 
 #[derive(Resource, Default)]
 pub(super) struct UpperModels {
@@ -71,7 +69,7 @@ pub(in crate::forest_view) struct ModelAllocation {
     bounds: Bounds,
     range: StaticMeshInstanceRange,
     mesh: Handle<Mesh>,
-    key: ForestMeshKey,
+    binding: BindingMesh,
     material: Handle<StandardMaterial>,
     recipe: Material,
     pub(in crate::forest_view) rows: u32,
@@ -100,7 +98,7 @@ impl ModelAllocation {
         textures: &TextureStream,
         materials: &Assets<StandardMaterial>,
     ) -> Option<ModelImage> {
-        (geometry.confirmed_forest_geometry(self.key)?.id() == self.mesh.id()).then_some(())?;
+        self.mesh_current(geometry).then_some(())?;
         material_image(self.recipe, &self.material, textures, materials)
     }
 
@@ -132,8 +130,26 @@ impl ModelAllocation {
         (range == (0..self.rows) && bytes == self.gpu_bytes).then_some((buffer, bytes))
     }
 
-    pub(in crate::forest_view) fn mesh_key(&self) -> ForestMeshKey {
-        self.key
+    pub(in crate::forest_view) fn mesh_current(&self, geometry: &MeshStream) -> bool {
+        self.binding
+            .confirmed(geometry)
+            .is_some_and(|mesh| mesh.id() == self.mesh.id())
+    }
+
+    pub(in crate::forest_view) fn inside(
+        &self,
+        frustum: &bevy::camera::primitives::Frustum,
+    ) -> bool {
+        frustum.contains_aabb_identity(&Aabb::from_min_max(
+            Vec3::from_array(self.bounds.min),
+            Vec3::from_array(self.bounds.max),
+        ))
+    }
+
+    pub(in crate::forest_view) fn despawn(&self, commands: &mut Commands) {
+        if let Ok(mut storage) = commands.get_entity(self.storage) {
+            storage.despawn();
+        }
     }
 
     pub(in crate::forest_view) fn for_eye(
@@ -251,10 +267,7 @@ pub(super) fn stage(
     models.nodes.retain(|node, staged| {
         if candidates.contains_key(node) {
             staged.bindings.retain(|_, model| {
-                if geometry
-                    .confirmed_forest_geometry(model.key)
-                    .is_some_and(|mesh| mesh.id() == model.mesh.id())
-                {
+                if model.mesh_current(&geometry) {
                     return true;
                 }
                 despawn(model, &mut commands);
@@ -272,7 +285,7 @@ pub(super) fn stage(
     if let Err(error) = geometry.set_upper_forest_geometry_demand(
         candidates
             .values()
-            .flat_map(|layout| layout.draws.values().map(|draw| draw.mesh)),
+            .flat_map(|layout| layout.draws.values().filter_map(|draw| draw.mesh.far_key())),
     ) {
         warn!(%error, "forest upper mesh demand rejected");
         return;
@@ -291,7 +304,7 @@ pub(super) fn stage(
             if staged.bindings.contains_key(identity) {
                 continue;
             }
-            let Some(mesh) = geometry.confirmed_forest_geometry(draw.mesh).cloned() else {
+            let Some(mesh) = draw.mesh.confirmed(&geometry).cloned() else {
                 continue;
             };
             let material = stream.forest_material(
@@ -443,7 +456,7 @@ pub(in crate::forest_view) fn stage_allocation(
         bounds: draw.bounds,
         range,
         mesh,
-        key: draw.mesh,
+        binding: draw.mesh.clone(),
         material,
         recipe: draw.material,
         rows: draw.rows,

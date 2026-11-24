@@ -1,0 +1,236 @@
+//! Normal resident geometry allocations shared by all forest eye representatives.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use bevy::{camera::visibility::RenderLayers, prelude::*, render::renderer::RenderDevice};
+use mundus_world::hlod::{HlodLevel, HlodNode, node_packet::tier::NodeTierBinding};
+
+use crate::{
+    SceneIndex, forest_tier_startup::CurrentForestTiers, geometry::MeshStream, stream::Stream,
+    texture::TextureStream,
+};
+
+use super::super::upper::{
+    Layout,
+    models::{Model, ModelAllocation, ModelImage, material_image, stage_allocation},
+};
+
+#[derive(Default)]
+pub(super) struct Models {
+    nodes: BTreeMap<HlodNode, Node>,
+}
+
+struct Node {
+    layout: Layout,
+    buffers: BTreeMap<NodeTierBinding, Arc<ModelAllocation>>,
+    by_eye: BTreeMap<Entity, Box<[Arc<Model>]>>,
+    ready: Arc<AtomicBool>,
+}
+
+pub(super) struct ModelProbe {
+    pub(super) owners: Box<[(Arc<ModelAllocation>, Option<ModelImage>)]>,
+    pub(super) ready: Arc<AtomicBool>,
+}
+
+impl Models {
+    pub(super) fn resolve_one(
+        &mut self,
+        order: impl IntoIterator<Item = HlodNode>,
+        tiers: &CurrentForestTiers<'_>,
+        geometry: &MeshStream,
+        index: &SceneIndex,
+    ) {
+        if let Some((node, layout)) = order
+            .into_iter()
+            .filter(|node| !self.nodes.contains_key(node))
+            .find_map(|node| {
+                let layout = if node.level() == HlodLevel::Cell128 {
+                    Layout::leaf(tiers, node, index)?
+                } else {
+                    Layout::current(tiers, tiers.plans.get(&node)?, geometry, index)?
+                };
+                (!layout.draws.is_empty()).then_some((node, layout))
+            })
+        {
+            self.nodes.insert(
+                node,
+                Node {
+                    layout,
+                    buffers: BTreeMap::new(),
+                    by_eye: BTreeMap::new(),
+                    ready: Arc::default(),
+                },
+            );
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "runtime uses the same mesh, material and model grants"
+    )]
+    pub(super) fn stage_one(
+        &mut self,
+        order: impl IntoIterator<Item = HlodNode>,
+        room: Entity,
+        geometry: &mut MeshStream,
+        stream: &mut Stream,
+        materials: &mut Assets<StandardMaterial>,
+        textures: &TextureStream,
+        device: &RenderDevice,
+        commands: &mut Commands,
+    ) {
+        if let Err(error) = geometry.set_upper_forest_geometry_demand(
+            self.nodes
+                .values()
+                .flat_map(|node| node.layout.draws.values())
+                .filter_map(|draw| draw.mesh.far_key()),
+        ) {
+            debug!(%error, "forest runtime geometry demand unavailable");
+            return;
+        }
+        for id in order {
+            let Some(node) = self.nodes.get_mut(&id) else {
+                continue;
+            };
+            for (key, draw) in &node.layout.draws {
+                if node.buffers.contains_key(key) {
+                    continue;
+                }
+                let Some(mesh) = draw.mesh.confirmed(geometry).cloned() else {
+                    continue;
+                };
+                let material = stream.forest_material(
+                    draw.material.color,
+                    draw.material.alpha,
+                    draw.material.texture_slot,
+                    materials,
+                );
+                if material_image(draw.material, &material, textures, materials).is_none() {
+                    continue;
+                }
+                let Some(allocation) = stage_allocation(
+                    draw,
+                    &node.layout,
+                    room,
+                    key.indices.get(),
+                    mesh,
+                    material,
+                    true,
+                    stream,
+                    device,
+                    commands,
+                ) else {
+                    return;
+                };
+                node.buffers.insert(key.clone(), allocation);
+                return;
+            }
+        }
+    }
+
+    pub(super) fn ready_for(
+        &mut self,
+        node: HlodNode,
+        eye: Entity,
+        layers: &RenderLayers,
+        frustum: &bevy::camera::primitives::Frustum,
+        commands: &mut Commands,
+    ) -> Option<Box<[Arc<Model>]>> {
+        let staged = self.nodes.get_mut(&node)?;
+        let bounds = staged.layout.bounds?;
+        let aabb = bevy::camera::primitives::Aabb::from_min_max(
+            Vec3::from_array(bounds.min),
+            Vec3::from_array(bounds.max),
+        );
+        // A wider grazing cut remains ordinary pending its exact per-run range plan.
+        if !frustum.contains_aabb_identity(&aabb)
+            || !staged.ready.load(Ordering::Acquire)
+            || staged.buffers.len() != staged.layout.draws.len()
+        {
+            return None;
+        }
+        Some(
+            staged
+                .by_eye
+                .entry(eye)
+                .or_insert_with(|| {
+                    staged
+                        .buffers
+                        .values()
+                        .map(|owner| Arc::new(owner.for_eye(eye, layers, commands)))
+                        .collect()
+                })
+                .clone(),
+        )
+    }
+
+    pub(super) fn probes(
+        &self,
+        geometry: &MeshStream,
+        textures: &TextureStream,
+        materials: &Assets<StandardMaterial>,
+    ) -> Vec<ModelProbe> {
+        self.nodes
+            .values()
+            .filter_map(|node| {
+                if node.buffers.len() != node.layout.draws.len() {
+                    return None;
+                }
+                Some(ModelProbe {
+                    owners: node
+                        .buffers
+                        .values()
+                        .map(|owner| {
+                            (
+                                owner.clone(),
+                                owner.confirmed_image(geometry, textures, materials),
+                            )
+                        })
+                        .collect(),
+                    ready: node.ready.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Keep held and pending nodes, and retain removed allocations to a render
+    /// queue fence. Representatives carry no additional model reservation.
+    pub(super) fn retain(
+        &mut self,
+        keep: &BTreeSet<HlodNode>,
+        geometry: &MeshStream,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
+    ) {
+        self.nodes.retain(|node, model| {
+            if keep.contains(node)
+                && model
+                    .buffers
+                    .values()
+                    .all(|model| model.mesh_current(geometry))
+            {
+                return true;
+            }
+            model.ready.store(false, Ordering::Release);
+            for alias in model.by_eye.values().flat_map(|set| set.iter()) {
+                if let Ok(mut entity) = commands.get_entity(alias.representative) {
+                    entity.despawn();
+                }
+            }
+            retired.extend(
+                std::mem::take(&mut model.buffers)
+                    .into_values()
+                    .inspect(|model| {
+                        model.despawn(commands);
+                    }),
+            );
+            false
+        });
+    }
+}

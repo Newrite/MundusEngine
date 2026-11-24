@@ -2,7 +2,7 @@
 
 pub(crate) mod frontier;
 mod reflection;
-mod runtime;
+pub(crate) mod runtime;
 mod sparse;
 mod upper;
 pub(crate) mod shadow;
@@ -494,7 +494,6 @@ pub(crate) fn install(app: &mut App, steady_deferred: bool) {
         upper::install_evidence(app);
         return;
     }
-    runtime::install(app);
     let use_reflection = app.world().get_resource::<crate::config::ExteriorView>()
         .and_then(|exterior| exterior.water)
         .is_some_and(|water| water.planar_forest_hlod && water.compact_planar.is_none());

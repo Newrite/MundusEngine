@@ -1,5 +1,7 @@
 //! Compose current forest model and stock-range proofs into one eye's whole cut.
 
+mod driver;
+mod models;
 mod source;
 
 use std::{
@@ -9,7 +11,7 @@ use std::{
 };
 
 use bevy::{
-    pbr::{StaticMeshInstanceBuffers, StaticMeshPrimaryPacket},
+    pbr::{StaticMeshInstanceBuffers, StaticMeshPrimaryPacket, StaticMeshPrimarySteady},
     prelude::*,
 };
 use mundus_world::{PlacementPages, hlod::HlodNode};
@@ -27,8 +29,17 @@ use super::{
 pub(super) use source::{CompletedProof, SourceProgress};
 use source::{SourceProofs, SourceRoster, SourceShape};
 
-pub(super) fn install(app: &mut App) {
-    app.init_resource::<ForestRuntime>();
+pub(crate) fn install(app: &mut App) {
+    if app.world().contains_resource::<ForestRuntime>()
+        || app.world().contains_resource::<super::ForestView>()
+        || super::upper::draw_requested()
+    {
+        return;
+    }
+    if bevy::pbr::install_static_mesh_primary_steady(app) {
+        app.init_resource::<ForestRuntime>();
+        driver::install(app);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -79,10 +90,10 @@ impl ForestRuntime {
         let mut requested = BTreeSet::new();
         for frontier in incoming {
             if !same_tiers(frontier.scope(), tiers) {
-                return SourceProgress::MixedOrUnavailable;
+                continue;
             }
             let Some(shape) = SourceShape::current(frontier, tiers) else {
-                return SourceProgress::MixedOrUnavailable;
+                continue;
             };
             requested.extend(shape.requests().iter().copied());
         }
@@ -187,8 +198,9 @@ impl PendingCut {
         &self,
         render_eye: Entity,
         rows: &StaticMeshInstanceBuffers,
+        steady: Option<&StaticMeshPrimarySteady>,
     ) -> Option<SubmittedCut> {
-        let phase_cost = self.cut.submitted(&self.packet, render_eye, rows)?;
+        let phase_cost = self.cut.submitted(&self.packet, render_eye, rows, steady)?;
         Some(SubmittedCut {
             cut: self.cut.clone(),
             generation: self.generation,
@@ -286,6 +298,10 @@ impl PreparedCut {
         self.aliases.iter().map(|model| model.representative)
     }
 
+    pub(super) fn models(&self) -> &[Arc<Model>] {
+        &self.aliases
+    }
+
     pub(super) fn current(&self, stream: &Stream) -> bool {
         let Some(source) = self.source.upgrade() else {
             return false;
@@ -302,10 +318,9 @@ impl PreparedCut {
     /// Source-only selections return no replacement packet. The stable owner
     /// restores its complete original roster through the renderer's stock path.
     pub(super) fn packet(self: &Arc<Self>, generation: NonZeroU64) -> Option<PendingCut> {
-        let packet = StaticMeshPrimaryPacket::with_tier_aliases(
+        let packet = StaticMeshPrimaryPacket::new(
             generation,
             self.roster.covered.iter().copied().map(Into::into),
-            std::iter::empty(),
             self.aliases().map(Into::into),
         )?;
         Some(PendingCut {
@@ -326,6 +341,7 @@ impl PreparedCut {
         packet: &StaticMeshPrimaryPacket,
         render_eye: Entity,
         rows: &StaticMeshInstanceBuffers,
+        steady: Option<&StaticMeshPrimarySteady>,
     ) -> Option<[PhaseCost; 2]> {
         let source = rows.primary_source_receipt(render_eye, packet)?;
         if source.draws != [0; 6] || self.aliases.is_empty() {
@@ -333,7 +349,11 @@ impl PreparedCut {
         }
         let mut observed = [PhaseCost::default(); 2];
         for model in &self.aliases {
-            let proof = rows.partition_receipt(model.representative.into(), render_eye)?;
+            let proof = if let Some(steady) = steady {
+                steady.receipt(render_eye, model.representative.into())?
+            } else {
+                rows.partition_receipt(model.representative.into(), render_eye)?
+            };
             let phase = model.deferred_phase();
             let expected = u64::from(model.rows) * u64::from(model.indices_per_instance);
             if proof.draws.iter().sum::<u32>() != 1
