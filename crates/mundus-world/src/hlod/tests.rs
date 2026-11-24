@@ -11,6 +11,8 @@ use crate::{
     WORLD_FORMAT_VERSION, WorldRepresentation,
 };
 
+use super::donors::geometry::GroupPlacementBases;
+use super::placement_contributions::{LeafPlacementContribution, PlacementShardContributions};
 use super::*;
 
 const MODEL: &str = "assets/tree.mesh";
@@ -144,6 +146,271 @@ fn pack<'a>(
     let packed = root.join(name);
     publish(&Vfs::new(vec![Mount::loose(&loose).unwrap()]), &packed).unwrap();
     Mount::packed(&packed).unwrap()
+}
+
+fn forest_pages(
+    root: &Path,
+    name: &str,
+    world: &Arc<WorldIndex>,
+    rows: Vec<Placement>,
+) -> PlacementPages {
+    let bodies = records(world, scene(rows));
+    let source = Vfs::new(vec![pack(root, name, &bodies)]);
+    PlacementPages::read(&source, world.clone(), SPACE).unwrap()
+}
+
+fn forest_bases(ids: &[&str]) -> GroupPlacementBases {
+    GroupPlacementBases::try_from(ids.iter().map(|&id| id.to_owned()).collect::<BTreeSet<_>>())
+        .unwrap()
+}
+
+fn forest_placement(id: &str, base: &str, [x, z]: [f32; 2]) -> Placement {
+    let mut row = placement(id, base, x);
+    row.pose.translation[2] = z;
+    row
+}
+
+#[test]
+fn forest_shard_partitions_four_signed_quadrants_and_preserves_paired_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut world = world();
+    let trunk = BaseObject {
+        id: "trunk".into(),
+        ..world.base_objects[0].clone()
+    };
+    Arc::make_mut(&mut world).base_objects.push(trunk);
+    let edge = -128_f32;
+    let before = edge.next_down();
+    let mut crown = forest_placement("a-crown", "tree", [before, before]);
+    crown.origin = Some("authored-tree".into());
+    crown.pose.rotation = glam::Quat::from_rotation_y(0.4).to_array();
+    let trunk = Placement {
+        id: "b-trunk".into(),
+        base: "trunk".into(),
+        ..crown.clone()
+    };
+    let mut inspectable = forest_placement("inspectable-tree", "tree", [before, before]);
+    inspectable.marker = Some(PlacementMarker::Inspectable);
+    let rows = vec![
+        forest_placement("at-both-edges", "tree", [edge, edge]),
+        forest_placement("at-x-edge", "tree", [edge, before]),
+        forest_placement("at-z-edge", "tree", [before, edge]),
+        forest_placement("unselected-rock", "rock", [before, before]),
+        inspectable,
+        trunk.clone(),
+        crown.clone(),
+    ];
+    let pages = forest_pages(directory.path(), "four-leaves", &world, rows);
+    let page = &pages.pages()[0];
+    let bases = forest_bases(&["tree", "trunk"]);
+    let mut short = HlodReadBudget::new(page.byte_len() - 1);
+    assert!(matches!(
+        PlacementShardContributions::read(&pages, page.id, &bases, &mut short),
+        Err(WorldError::ReadGrant { .. })
+    ));
+    assert_eq!(short.used_bytes(), 0);
+
+    let mut budget = HlodReadBudget::new(page.byte_len());
+    let partition =
+        PlacementShardContributions::read(&pages, page.id, &bases, &mut budget).unwrap();
+    assert_eq!(budget.used_bytes(), page.byte_len());
+    assert_eq!(partition.provenance().page.cell, [-1, -1]);
+    assert_eq!(
+        partition.provenance().body,
+        pages.page_fingerprint(page.id, 0).unwrap().fingerprint
+    );
+    let leaves = partition.leaves();
+    assert_eq!(
+        leaves
+            .iter()
+            .map(|leaf| leaf.leaf().xz())
+            .collect::<Vec<_>>(),
+        [[-2, -2], [-2, -1], [-1, -2], [-1, -1]]
+    );
+    assert!(
+        leaves
+            .iter()
+            .all(|leaf| leaf.leaf().level() == HlodLevel::Cell128)
+    );
+    assert_eq!(leaves[0].placements(), [crown, trunk]);
+    assert_eq!(leaves[1].placements()[0].id, "at-z-edge");
+    assert_eq!(leaves[2].placements()[0].id, "at-x-edge");
+    assert_eq!(leaves[3].placements()[0].id, "at-both-edges");
+    assert!(
+        pages
+            .placement_bounds(&leaves[0].placements()[0])
+            .unwrap()
+            .max[0]
+            > edge
+    );
+}
+
+#[test]
+fn forest_leaf_key_survives_resharding_and_removes_the_old_member_after_a_move() {
+    let directory = tempfile::tempdir().unwrap();
+    let world = world();
+    let mut rows: Vec<_> = (0..1023)
+        .map(|n| forest_placement(&format!("a-rock-{n:04}"), "rock", [10.0, 10.0]))
+        .collect();
+    rows.push(forest_placement("forest-a", "tree", [128.0, 128.0]));
+    rows.push(forest_placement("forest-b", "tree", [190.0, 150.0]));
+    let original = forest_pages(directory.path(), "original", &world, rows.clone());
+    rows.push(forest_placement("a-rock-added", "rock", [10.0, 10.0]));
+    rows.iter_mut()
+        .find(|row| row.id == "forest-a")
+        .unwrap()
+        .origin = Some("changed-provenance".into());
+    let resharded = forest_pages(directory.path(), "resharded", &world, rows.clone());
+    let bases = forest_bases(&["tree"]);
+    let read = |pages: &PlacementPages| {
+        pages
+            .pages()
+            .iter()
+            .map(|page| {
+                PlacementShardContributions::read(
+                    pages,
+                    page.id,
+                    &bases,
+                    &mut HlodReadBudget::new(page.byte_len()),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = read(&original);
+    let after = read(&resharded);
+    assert_eq!(original.len(), 2);
+    assert_eq!(after.len(), 2);
+    assert_eq!(original[0].leaves()[0].placements()[0].id, "forest-a");
+    assert!(after[0].leaves().is_empty());
+    assert_eq!(after[1].leaves()[0].placements().len(), 2);
+    for (before, after) in original.iter().zip(&after) {
+        assert_ne!(before.provenance(), after.provenance());
+    }
+    let stable = resharded
+        .page_fingerprint(after[0].provenance().page, 0)
+        .unwrap();
+    assert_eq!(stable.fingerprint, after[0].provenance().body);
+    assert_eq!(stable.payload_bytes_read, 0);
+    let merge = |shards: Vec<PlacementShardContributions>| {
+        LeafPlacementContribution::merge(
+            shards
+                .into_iter()
+                .rev()
+                .flat_map(PlacementShardContributions::into_leaves),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let before = merge(original);
+    let after = merge(after);
+    assert!(before.placements()[0].origin.is_none());
+    assert_eq!(
+        after.placements()[0].origin.as_deref(),
+        Some("changed-provenance")
+    );
+    assert_eq!(
+        before.membership_fingerprint(),
+        after.membership_fingerprint()
+    );
+
+    let moved_row = rows.iter_mut().find(|row| row.id == "forest-a").unwrap();
+    moved_row.pose.rotation = glam::Quat::from_rotation_y(0.4).to_array();
+    let rotated = forest_pages(directory.path(), "rotated", &world, rows.clone());
+    let rotated = merge(read(&rotated));
+    assert_eq!(rotated.leaf(), after.leaf());
+    assert_ne!(
+        rotated.membership_fingerprint(),
+        after.membership_fingerprint()
+    );
+
+    rows.iter_mut()
+        .find(|row| row.id == "forest-a")
+        .unwrap()
+        .pose
+        .translation[0] = 128_f32.next_down();
+    let moved = forest_pages(directory.path(), "moved", &world, rows);
+    let mut moved_leaves = read(&moved)
+        .into_iter()
+        .flat_map(PlacementShardContributions::into_leaves);
+    let new_leaf = moved_leaves.next().unwrap();
+    let old_leaf = moved_leaves.next().unwrap();
+    assert!(moved_leaves.next().is_none());
+    assert_eq!(new_leaf.leaf().xz(), [0, 1]);
+    assert_eq!(new_leaf.placements()[0].id, "forest-a");
+    assert_eq!(old_leaf.leaf(), after.leaf());
+    assert_eq!(old_leaf.placements()[0].id, "forest-b");
+    assert_ne!(
+        old_leaf.membership_fingerprint(),
+        after.membership_fingerprint()
+    );
+    assert!(LeafPlacementContribution::merge([new_leaf, old_leaf]).is_err());
+}
+
+#[test]
+fn forest_partition_rejects_duplicate_rows_and_duplicate_leaf_contributions() {
+    let directory = tempfile::tempdir().unwrap();
+    let world = world();
+    let tree = forest_placement("duplicate", "tree", [10.0, 10.0]);
+    let duplicate = forest_pages(
+        directory.path(),
+        "duplicate",
+        &world,
+        vec![tree.clone(), tree.clone()],
+    );
+    let valid = forest_pages(directory.path(), "one-tree", &world, vec![tree]);
+    let bases = forest_bases(&["tree"]);
+    let read = |pages: &PlacementPages| {
+        PlacementShardContributions::read(
+            pages,
+            pages.pages()[0].id,
+            &bases,
+            &mut HlodReadBudget::new(pages.pages()[0].byte_len()),
+        )
+    };
+    assert!(read(&duplicate).is_err());
+    assert!(
+        LeafPlacementContribution::merge(
+            read(&valid)
+                .unwrap()
+                .into_leaves()
+                .into_iter()
+                .chain(read(&valid).unwrap().into_leaves())
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn forest_partition_rejects_an_out_of_shard_pose_even_with_current_body_fingerprint() {
+    let directory = tempfile::tempdir().unwrap();
+    let world = world();
+    let mut bodies = records(
+        &world,
+        scene(vec![forest_placement("tree", "tree", [10.0, 10.0])]),
+    );
+    let index_key = PlacementPages::index_key(&world.id, SPACE);
+    let wire = Vfs::new(vec![pack(directory.path(), "valid", &bodies)]);
+    let original = PlacementPages::read(&wire, world.clone(), SPACE).unwrap();
+    let id = original.pages()[0].id;
+    let page_key = original.page_key(id);
+    let mut body: Value = serde_json::from_slice(&bodies[&page_key]).unwrap();
+    body["placements"][0]["pose"]["translation"][0] = json!(300.0);
+    let body = serde_json::to_vec(&body).unwrap();
+    let mut index: Value = serde_json::from_slice(&bodies[&index_key]).unwrap();
+    index["pages"][0]["payload"]["byte_len"] = json!(body.len());
+    index["pages"][0]["payload"]["digest"] = json!(blake3::hash(&body).to_hex().as_str());
+    bodies.insert(page_key, body);
+    bodies.insert(index_key, serde_json::to_vec(&index).unwrap());
+    let vfs = Vfs::new(vec![pack(directory.path(), "foreign-owner", &bodies)]);
+    let pages = PlacementPages::read(&vfs, world, SPACE).unwrap();
+    let body = pages.page_fingerprint(id, 0).unwrap();
+    let mut budget = HlodReadBudget::new(body.fingerprint.len);
+    assert!(
+        PlacementShardContributions::read(&pages, id, &forest_bases(&["tree"]), &mut budget)
+            .is_err()
+    );
+    assert_eq!(budget.used_bytes(), body.fingerprint.len);
 }
 
 fn plan(
