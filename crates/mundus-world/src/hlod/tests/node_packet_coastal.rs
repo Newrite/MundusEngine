@@ -9,6 +9,9 @@ use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 
 use super::{forest_bases, request};
 use crate::hlod::donors::{DonorRecipe, DonorResolver};
+use crate::hlod::node_packet::codec::{
+    self, NodePacketProof, NodePacketReadGrant, NodePacketSource,
+};
 use crate::hlod::node_packet::{
     NodeChildMembership, NodePacket, NodePacketGrant, NodePacketRecipe,
 };
@@ -72,9 +75,9 @@ fn cooked_coastal_forest_node_packets() {
 
     // The shoreline includes empty east leaves. The interior has four populated
     // leaves and spans two storage shards within the same parent.
-    for (sequence, cell, shard_count, leaf_rows, oak_rows) in [
-        (1, [37, 20], 1, [202, 108, 0, 0], 74),
-        (2, [33, 19], 2, [406, 438, 404, 454], 470),
+    for (sequence, cell, shard_count, leaf_rows, oak_rows, packet_bytes) in [
+        (1, [37, 20], 1, [202, 108, 0, 0], 74, 17_380),
+        (2, [33, 19], 2, [406, 438, 404, 454], 470, 91_362),
     ] {
         let parent = HlodNode::new(HlodLevel::Cell256, cell).unwrap();
         let source_shards = pages
@@ -144,6 +147,41 @@ fn cooked_coastal_forest_node_packets() {
                 .dependencies_are_current(&warm_pages, &warm_resolver, recipe, select_lod)
                 .unwrap()
         );
+        let mut encoded = Vec::new();
+        codec::write(&packet, &mut encoded, packet_bytes).unwrap();
+        assert_eq!(encoded.len() as u64, packet_bytes);
+        let reissued = request(sequence + 100);
+        let reopened = codec::reopen(
+            NodePacketSource {
+                pages: &warm_pages,
+                resolver: &warm_resolver,
+                recipe,
+            },
+            NodePacketProof {
+                parent,
+                shards: packet.shards(),
+                identity: codec::identity(&packet),
+                body: ResourceFingerprint {
+                    len: packet_bytes,
+                    digest: *blake3::hash(&encoded).as_bytes(),
+                },
+            },
+            &encoded,
+            NodePacketReadGrant {
+                product_bytes: packet_bytes,
+                max_rows: row_grant as u32,
+                working_bytes: 1 << 20,
+            },
+            reissued,
+            select_lod,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reopened.members(), packet.members());
+        assert_eq!(reopened.children(), packet.children());
+        assert_eq!(reopened.buckets(), packet.buckets());
+        assert_eq!(reopened.poses(), packet.poses());
+        assert!(reopened.matches_request(reissued));
 
         let pose_bytes = std::mem::size_of_val(packet.poses());
         let member_bytes = std::mem::size_of_val(packet.members())

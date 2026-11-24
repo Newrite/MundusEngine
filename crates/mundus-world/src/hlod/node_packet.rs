@@ -1,5 +1,7 @@
 //! Shared CPU draw data for a 256 m node and its four 128 m leaves.
 
+pub mod codec;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -154,57 +156,15 @@ impl NodePacket {
             .flat_map(LeafPlacementContribution::placements)
             .map(|row| row.base.as_str())
             .collect::<BTreeSet<_>>();
-        let requests = base_ids
+        let (bases, buckets) = resolve_bindings(resolver, recipe, base_ids, &mut select_lod)?
+            .ok_or_else(|| invalid("HLOD node packet has an unsupported or unselected donor"))?;
+        let mut drafts: Vec<_> = buckets
             .into_iter()
-            .map(|base| {
-                let mesh_lod = select_lod(base)
-                    .ok_or_else(|| invalid(format!("missing authored HLOD mesh LOD for {base}")))?;
-                Ok(DonorSelection {
-                    base,
-                    mesh_lod,
-                    texture_first_mip: 0,
-                })
+            .map(|bucket| BucketDraft {
+                bucket,
+                children: Default::default(),
             })
-            .collect::<Result<Vec<_>, WorldError>>()?;
-
-        let mut bases = Vec::new();
-        let mut drafts = Vec::new();
-        let mut bucket_by_key = BTreeMap::new();
-        if !requests.is_empty() {
-            let DonorCoverage::Resolved(donors) =
-                resolver.resolve(recipe.donor, requests, &mut HlodReadBudget::new(0))?
-            else {
-                return Err(invalid("HLOD node packet has an unsupported donor"));
-            };
-            for donor in donors.inputs() {
-                let key = (donor.geometry_fingerprint(), donor.material_fingerprint());
-                let bucket = *bucket_by_key.entry(key).or_insert_with(|| {
-                    let index = drafts.len() as u32;
-                    drafts.push(BucketDraft {
-                        bucket: NodePacketBucket {
-                            mesh: donor.mesh().asset.clone(),
-                            mesh_lod: donor.mesh().level,
-                            mesh_body: donor.mesh().payload.resource,
-                            color: donor.base().color,
-                            alpha: donor.base().alpha,
-                            texture: donor
-                                .texture()
-                                .map(|texture| (texture.asset.clone(), texture.payload.resource)),
-                            material_fingerprint: donor.material_fingerprint(),
-                            parent: empty_span(),
-                            children: std::array::from_fn(|_| empty_span()),
-                        },
-                        children: Default::default(),
-                    });
-                    index
-                });
-                bases.push(NodePacketBase {
-                    id: donor.base().id.clone(),
-                    bucket,
-                    donor_fingerprint: donor.build_fingerprint(),
-                });
-            }
-        }
+            .collect();
 
         for (child, leaf) in leaves.into_iter().enumerate() {
             let Some(leaf) = leaf else { continue };
@@ -316,18 +276,8 @@ impl NodePacket {
             || self.world != pages.source().1.id
             || self.space != pages.space().id
             || &self.authored_bases != recipe.bases
+            || !shards_are_current(pages, self.parent, &self.shards)?
         {
-            return Ok(false);
-        }
-        let mut current = parent_pages(pages, self.parent);
-        for shard in &self.shards {
-            if current.next().map(|page| page.id) != Some(shard.page)
-                || pages.page_fingerprint(shard.page, 0)?.fingerprint != shard.body
-            {
-                return Ok(false);
-            }
-        }
-        if current.next().is_some() {
             return Ok(false);
         }
         let mut roster = Vec::new();
@@ -437,6 +387,81 @@ impl NodePacket {
         }
         Ok(())
     }
+}
+
+fn resolve_bindings<'a>(
+    resolver: &DonorResolver<'_>,
+    recipe: NodePacketRecipe<'_>,
+    bases: impl IntoIterator<Item = &'a str>,
+    mut select_lod: impl FnMut(&str) -> Option<usize>,
+) -> Result<Option<(Vec<NodePacketBase>, Vec<NodePacketBucket>)>, WorldError> {
+    let mut requests = Vec::new();
+    for base in bases {
+        if !recipe.bases.contains(base) {
+            return Ok(None);
+        }
+        let Some(mesh_lod) = select_lod(base) else {
+            return Ok(None);
+        };
+        requests.push(DonorSelection {
+            base,
+            mesh_lod,
+            texture_first_mip: 0,
+        });
+    }
+    let mut bases = Vec::new();
+    let mut buckets = Vec::new();
+    if requests.is_empty() {
+        return Ok(Some((bases, buckets)));
+    }
+    let DonorCoverage::Resolved(donors) =
+        resolver.resolve(recipe.donor, requests, &mut HlodReadBudget::new(0))?
+    else {
+        return Ok(None);
+    };
+    let mut bucket_by_key = BTreeMap::new();
+    for donor in donors.inputs() {
+        let key = (donor.geometry_fingerprint(), donor.material_fingerprint());
+        let bucket = *bucket_by_key.entry(key).or_insert_with(|| {
+            let index = buckets.len() as u32;
+            buckets.push(NodePacketBucket {
+                mesh: donor.mesh().asset.clone(),
+                mesh_lod: donor.mesh().level,
+                mesh_body: donor.mesh().payload.resource,
+                color: donor.base().color,
+                alpha: donor.base().alpha,
+                texture: donor
+                    .texture()
+                    .map(|texture| (texture.asset.clone(), texture.payload.resource)),
+                material_fingerprint: donor.material_fingerprint(),
+                parent: empty_span(),
+                children: std::array::from_fn(|_| empty_span()),
+            });
+            index
+        });
+        bases.push(NodePacketBase {
+            id: donor.base().id.clone(),
+            bucket,
+            donor_fingerprint: donor.build_fingerprint(),
+        });
+    }
+    Ok(Some((bases, buckets)))
+}
+
+fn shards_are_current(
+    pages: &PlacementPages,
+    parent: HlodNode,
+    shards: &[PlacementShardProvenance],
+) -> Result<bool, WorldError> {
+    let mut current = parent_pages(pages, parent);
+    for shard in shards {
+        if current.next().map(|page| page.id) != Some(shard.page)
+            || pages.page_fingerprint(shard.page, 0)?.fingerprint != shard.body
+        {
+            return Ok(false);
+        }
+    }
+    Ok(current.next().is_none())
 }
 
 fn children_of(parent: HlodNode) -> Result<[HlodNode; 4], WorldError> {

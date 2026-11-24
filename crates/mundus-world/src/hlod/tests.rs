@@ -418,6 +418,7 @@ fn forest_partition_rejects_an_out_of_shard_pose_even_with_current_body_fingerpr
 #[test]
 fn forest_node_packet_shares_parent_rows_and_authenticates_empty_children() {
     use super::donors::{DonorRecipe, DonorResolver};
+    use super::node_packet::codec::{self, NodePacketProof, NodePacketReadGrant, NodePacketSource};
     use super::node_packet::{NodeChildMembership, NodePacket, NodePacketGrant, NodePacketRecipe};
     use crate::TextureAsset;
 
@@ -509,6 +510,77 @@ fn forest_node_packet_shares_parent_rows_and_authenticates_empty_children() {
     assert!(opaque.children[0].bounds.unwrap().max[0] > 128.0);
     assert!(opaque.parent.bounds.unwrap().max[0] >= opaque.children[0].bounds.unwrap().max[0]);
     assert!(packet.validate().is_ok());
+
+    let source = NodePacketSource {
+        pages: &pages,
+        resolver: &resolver,
+        recipe,
+    };
+    let grant = NodePacketReadGrant {
+        product_bytes: 8 << 10,
+        max_rows: 8,
+        working_bytes: 16 << 10,
+    };
+    let mut bytes = Vec::new();
+    assert!(codec::write(&packet, &mut bytes, 55).is_err());
+    assert!(bytes.is_empty());
+    codec::write(&packet, &mut bytes, grant.product_bytes).unwrap();
+    let proof = |body: &[u8]| NodePacketProof {
+        parent,
+        shards: packet.shards(),
+        identity: codec::identity(&packet),
+        body: ResourceFingerprint {
+            len: body.len() as u64,
+            digest: *blake3::hash(body).as_bytes(),
+        },
+    };
+    let reopen = |bytes: &[u8], proof, grant| {
+        codec::reopen(source, proof, bytes, grant, request(2), |_| Some(0))
+    };
+    let reopened = reopen(&bytes, proof(&bytes), grant).unwrap().unwrap();
+    assert_eq!(reopened.children(), packet.children());
+    assert_eq!(reopened.buckets(), packet.buckets());
+    assert_eq!(reopened.poses(), packet.poses());
+    assert_eq!(reopened.members(), packet.members());
+    assert!(reopened.matches_request(request(2)));
+    assert!(
+        reopen(
+            &bytes,
+            proof(&bytes),
+            NodePacketReadGrant {
+                max_rows: 4,
+                ..grant
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        reopen(
+            &bytes,
+            proof(&bytes),
+            NodePacketReadGrant {
+                working_bytes: 1,
+                ..grant
+            }
+        )
+        .is_err()
+    );
+    let mut wrong_version = bytes.clone();
+    wrong_version[8..12].copy_from_slice(&0u32.to_le_bytes());
+    assert!(reopen(&wrong_version, proof(&bytes), grant).is_err());
+    assert!(matches!(
+        reopen(&wrong_version, proof(&wrong_version), grant),
+        Err(WorldError::Version { found: 0, .. })
+    ));
+    let mut invalid_spans = bytes;
+    let first_span = 56
+        + packet
+            .bases()
+            .iter()
+            .map(|base| 8 + base.id.len())
+            .sum::<usize>();
+    invalid_spans[first_span..first_span + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(reopen(&invalid_spans, proof(&invalid_spans), grant).is_err());
 
     let mut outside = rows.clone();
     outside.last_mut().unwrap().pose.translation[0] = 273.0;

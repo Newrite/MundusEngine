@@ -6,7 +6,7 @@ use mundus_vfs::ResourceFingerprint;
 
 use super::donors::geometry::GroupPlacementBases;
 use super::{HlodLevel, HlodNode, HlodReadBudget, hash_string};
-use crate::{Placement, PlacementPageId, PlacementPages, WorldError, invalid};
+use crate::{Placement, PlacementPageId, PlacementPages, Pose, WorldError, invalid};
 
 /// Current storage provenance within the supplied world and space.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,24 +133,30 @@ impl LeafPlacementContribution {
     /// Geometry and material dependencies, storage shards and source provenance
     /// have separate fingerprints. Merge a leaf's shards before keying a bake.
     pub fn membership_fingerprint(&self) -> [u8; 32] {
-        let mut hash =
-            blake3::Hasher::new_derive_key("mundus-world:hlod-leaf-placement-membership:v1");
-        for coordinate in self.leaf.xz() {
-            hash.update(&coordinate.to_le_bytes());
-        }
-        hash.update(&(self.placements.len() as u64).to_le_bytes());
-        for placement in &self.placements {
-            hash_string(&mut hash, &placement.id);
-            hash_string(&mut hash, &placement.base);
-            for value in placement
-                .pose
-                .translation
-                .into_iter()
-                .chain(placement.pose.rotation)
-            {
-                hash.update(&value.to_bits().to_le_bytes());
-            }
-        }
-        *hash.finalize().as_bytes()
+        leaf_membership_fingerprint(
+            self.leaf,
+            self.placements
+                .iter()
+                .map(|row| (row.id.as_str(), row.base.as_str(), row.pose)),
+        )
     }
+}
+
+pub(super) fn leaf_membership_fingerprint<'a>(
+    leaf: HlodNode,
+    rows: impl ExactSizeIterator<Item = (&'a str, &'a str, Pose)>,
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("mundus-world:hlod-leaf-placement-membership:v1");
+    for coordinate in leaf.xz() {
+        hash.update(&coordinate.to_le_bytes());
+    }
+    hash.update(&(rows.len() as u64).to_le_bytes());
+    for (id, base, pose) in rows {
+        hash_string(&mut hash, id);
+        hash_string(&mut hash, base);
+        for value in pose.translation.into_iter().chain(pose.rotation) {
+            hash.update(&value.to_bits().to_le_bytes());
+        }
+    }
+    *hash.finalize().as_bytes()
 }
