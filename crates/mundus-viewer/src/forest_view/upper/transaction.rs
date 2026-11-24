@@ -1,6 +1,7 @@
 //! One fully visible, authenticated upper node in the stock primary eye.
 
 use std::{
+    collections::BTreeSet,
     num::NonZeroU64,
     sync::{
         Arc,
@@ -20,8 +21,10 @@ use bevy::{
     },
     prelude::*,
     render::{
-        Extract, ExtractSchedule, Render, RenderApp, RenderSystems, render_resource::PipelineCache,
-        renderer::RenderQueue, sync_world::RenderEntity,
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        render_resource::{BufferId, PipelineCache},
+        renderer::RenderQueue,
+        sync_world::RenderEntity,
     },
 };
 use mundus_world::hlod::HlodNode;
@@ -423,6 +426,7 @@ fn observe(frame: Res<RenderCut>, rows: Res<StaticMeshInstanceBuffers>) {
 
 #[derive(Debug, Default)]
 struct UpperReceipt {
+    buffers: BTreeSet<BufferId>,
     draws: [u32; 6],
     instances: [u64; 6],
     indices: [u64; 6],
@@ -444,6 +448,7 @@ fn alias_receipt(
             || receipt.draws.iter().sum::<u32>() != 1
             || receipt.masks[phase] != 16
             || receipt.index_references[phase] != count
+            || !out.buffers.insert(receipt.model_buffer)
         {
             return None;
         }
