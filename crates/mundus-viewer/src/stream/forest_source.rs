@@ -373,7 +373,7 @@ impl ForestSourcePartitionBuild {
                 .map(|rows| canonical_draw_ranges(rows, &replaced, &by_draw))
                 .transpose()?;
             Some(partition_page(
-                draws, selected, replaced, residual, &buckets, canonical,
+                draws, selected, replaced, residual, &buckets, canonical, false,
             ))
         } else {
             None
@@ -573,19 +573,34 @@ fn partition_page(
     residual: Vec<usize>,
     buckets: &[Option<usize>],
     canonical: Option<Box<[CanonicalDrawRanges]>>,
+    projected: bool,
 ) -> PagePartition {
-    let ordinals: Box<[_]> = (0..selected.len())
-        .filter(|&ordinal| !selected[ordinal])
-        .collect();
-    let subjects = ordinals
-        .iter()
-        .map(|&ordinal| *draws.index.subject(ordinal))
-        .collect();
-    let groups = draws
-        .mesh_groups
-        .iter()
-        .filter_map(|(&slot, group)| {
-            let mut remaining = Vec::new();
+    let kept = (0..selected.len()).filter(|&ordinal| !selected[ordinal]);
+    let ordinals: Box<[_]> = if projected {
+        let mut ordinals = Vec::with_capacity(kept.clone().count());
+        ordinals.extend(kept);
+        ordinals.into_boxed_slice()
+    } else {
+        kept.collect()
+    };
+    let index = if projected {
+        draws.index.project(&ordinals)
+    } else {
+        PlacementIndex::new(
+            ordinals
+                .iter()
+                .map(|&ordinal| *draws.index.subject(ordinal))
+                .collect(),
+        )
+    };
+    let groups = {
+        let mut groups = Vec::with_capacity(draws.mesh_groups.len());
+        for (&slot, group) in &draws.mesh_groups {
+            let mut remaining = if projected {
+                Vec::with_capacity(group.draws.len())
+            } else {
+                Vec::new()
+            };
             let mut spatial_count = 0;
             for (index, &draw) in group.draws.iter().enumerate() {
                 if buckets[draw].is_none() {
@@ -593,17 +608,18 @@ fn partition_page(
                     spatial_count += usize::from(index < group.spatial_count);
                 }
             }
-            (!remaining.is_empty()).then(|| {
-                (
+            if !remaining.is_empty() {
+                groups.push((
                     slot,
                     ForestResidualGroup {
                         draws: remaining.into_boxed_slice(),
                         spatial_count,
                     },
-                )
-            })
-        })
-        .collect();
+                ));
+            }
+        }
+        groups.into_boxed_slice()
+    };
     PagePartition {
         replaced: replaced
             .into_iter()
@@ -613,7 +629,7 @@ fn partition_page(
         residual: ForestPageResidual {
             ordinals,
             draws: residual.into_boxed_slice(),
-            index: PlacementIndex::new(subjects),
+            index,
             groups,
         },
     }
@@ -630,7 +646,7 @@ fn project_page(
         return None;
     }
     let mut buckets = vec![None; draws.assets.len()];
-    let mut replaced = Vec::new();
+    let mut replaced = Vec::with_capacity(whole.replaced.len());
     let mut covered_rows = 0u64;
     for (&(draw, bucket), proof) in whole.replaced.iter().zip(canonical) {
         if draw != proof.draw {
@@ -676,12 +692,40 @@ fn project_page(
     if selected.iter().filter(|&&is_selected| is_selected).count() as u64 != covered_rows {
         return None;
     }
-    let remaining = (0..buckets.len())
-        .filter(|&draw| buckets[draw].is_none())
-        .collect();
+    let mut remaining = Vec::with_capacity(buckets.len() - replaced.len());
+    remaining.extend((0..buckets.len()).filter(|&draw| buckets[draw].is_none()));
     Some(Some(partition_page(
-        draws, selected, replaced, remaining, &buckets, None,
+        draws, selected, replaced, remaining, &buckets, None, true,
     )))
+}
+
+fn page_projection_peak(draws: &PlacementDraws) -> Option<usize> {
+    let grouped = draws
+        .mesh_groups
+        .values()
+        .try_fold(0usize, |count, group| count.checked_add(group.draws.len()))?;
+    // Coverage flags, original ordinals, binding table, replaced/remaining
+    // lists and final replacement pairs. Include both capacities where a Vec
+    // may be copied while converting the projected lists to boxed slices.
+    draws
+        .index
+        .projection_peak_bytes()?
+        .checked_add(
+            draws
+                .index
+                .len()
+                .checked_mul(size_of::<bool>() + size_of::<usize>())?,
+        )?
+        .checked_add(draws.assets.len().checked_mul(
+            size_of::<Option<usize>>() + 3 * size_of::<usize>() + size_of::<(usize, usize)>(),
+        )?)?
+        .checked_add(
+            draws
+                .mesh_groups
+                .len()
+                .checked_mul(2 * size_of::<(usize, ForestResidualGroup)>())?,
+        )?
+        .checked_add(grouped.checked_mul(2 * size_of::<usize>())?)
 }
 
 struct ForestSourcePage {
@@ -746,6 +790,12 @@ pub(crate) struct ForestSourcePartition {
     _projection_reservation: Option<Arc<()>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ForestProjectionRejection {
+    Invalid,
+    Budget(u64),
+}
+
 impl ForestSourcePartition {
     /// Derive a residual from an already authenticated whole-slab draw proof.
     /// Only used for a changed cut. The original published pages and their
@@ -755,48 +805,94 @@ impl ForestSourcePartition {
         stream: &mut Stream,
         packet: &Arc<NodePacket>,
         coverage: ForestSourceCoverage,
-    ) -> Option<Arc<Self>> {
+    ) -> Result<Arc<Self>, ForestProjectionRejection> {
+        use ForestProjectionRejection::{Budget, Invalid};
         if !self.canonical_rows
             || self.coverage != ForestSourceCoverage::Parent
             || !matches!(coverage, ForestSourceCoverage::Children(_))
             || self.packet.as_ptr() != Arc::as_ptr(packet)
         {
-            return None;
+            return Err(Invalid);
         }
-        let published = self.published(stream, packet.request())?;
-        let pages = self
+        let peak = self
+            .projection_peak_bytes(stream, packet.request())
+            .ok_or(Invalid)?;
+        let reservation = stream
+            .reserve_forest_model_bytes(peak)
+            .ok_or(Budget(peak))?;
+        let mut projected = self
+            .build_projection(stream, packet, coverage)
+            .ok_or(Invalid)?;
+        let retained = projected
+            .retained_bytes()
+            .checked_add(Self::PROJECTION_OVERHEAD)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(Invalid)?;
+        stream
+            .settle_forest_model_bytes(&reservation, retained)
+            .ok_or(Invalid)?;
+        projected._projection_reservation = Some(reservation);
+        Ok(Arc::new(projected))
+    }
+
+    // The projected partition, generation, and retained budget lease each
+    // have two Arc reference counts.
+    const PROJECTION_OVERHEAD: usize = size_of::<Self>() + 6 * size_of::<usize>();
+
+    fn projection_peak_bytes(&self, stream: &Stream, request: HlodRequest) -> Option<u64> {
+        let published = self.published(stream, request)?;
+        let base = Self::PROJECTION_OVERHEAD
+            .checked_add(self.owner.space.capacity())?
+            .checked_add(
+                self.pages
+                    .len()
+                    .checked_mul(size_of::<ForestSourcePage>())?,
+            )?;
+        let bytes = self
             .pages
             .iter()
-            .map(|page| {
+            .filter(|page| page.partition.is_some())
+            .try_fold(base, |bytes, page| {
                 let draws = &published.resident.get(&page.id)?.draws;
-                let partition = match &page.partition {
-                    Some(proof) => project_page(draws, packet, proof, coverage)?,
-                    None => None,
-                };
-                Some(ForestSourcePage {
-                    id: page.id,
-                    root: page.root,
-                    partition,
-                })
-            })
-            .collect::<Option<Box<[_]>>>()?;
+                bytes.checked_add(page_projection_peak(draws)?)
+            })?;
+        u64::try_from(bytes).ok()
+    }
+
+    fn build_projection(
+        &self,
+        stream: &Stream,
+        packet: &Arc<NodePacket>,
+        coverage: ForestSourceCoverage,
+    ) -> Option<Self> {
+        let published = self.published(stream, packet.request())?;
+        let mut pages = Vec::with_capacity(self.pages.len());
+        for page in self.pages.iter() {
+            let draws = &published.resident.get(&page.id)?.draws;
+            let partition = match &page.partition {
+                Some(proof) => project_page(draws, packet, proof, coverage)?,
+                None => None,
+            };
+            pages.push(ForestSourcePage {
+                id: page.id,
+                root: page.root,
+                partition,
+            });
+        }
         if pages.iter().all(|page| page.partition.is_none()) {
             return None;
         }
-        let mut projected = Self {
+        Some(Self {
             owner: self.owner.clone(),
             packet: self.packet.clone(),
             generation: Arc::new(()),
             parent: self.parent,
             identity: self.identity,
             coverage,
-            pages,
+            pages: pages.into_boxed_slice(),
             canonical_rows: false,
             _projection_reservation: None,
-        };
-        let bytes = u64::try_from(projected.retained_bytes()).ok()?;
-        projected._projection_reservation = Some(stream.reserve_forest_model_bytes(bytes)?);
-        Some(Arc::new(projected))
+        })
     }
 
     /// Stable packed slots for precisely one complete canonical geometry bucket.
@@ -1066,6 +1162,14 @@ pub(super) struct CurrentForestSource<'a> {
 }
 
 impl<'a> CurrentForestSource<'a> {
+    pub(super) fn replaced_draw_count(&self) -> Option<usize> {
+        self.partition
+            .pages
+            .iter()
+            .filter_map(|page| page.partition.as_ref())
+            .try_fold(0usize, |count, page| count.checked_add(page.replaced.len()))
+    }
+
     pub(super) fn binding_revisions(
         &self,
         stream: &Stream,

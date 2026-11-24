@@ -1690,21 +1690,33 @@ impl Stream {
             })
     }
 
+    fn forest_model_available_bytes(&self) -> u64 {
+        self.static_batch_bytes()
+            .saturating_sub(self.page_work.reserved_static_bytes())
+    }
+
     pub(crate) fn reserve_forest_model_bytes(&mut self, bytes: u64) -> Option<Arc<()>> {
         self.forest_model_reservations
             .retain(|(lifetime, _)| lifetime.strong_count() != 0);
-        if bytes == 0
-            || bytes
-                > self
-                    .static_batch_bytes()
-                    .saturating_sub(self.page_work.reserved_static_bytes())
-        {
+        if bytes == 0 || bytes > self.forest_model_available_bytes() {
             return None;
         }
         let lifetime = Arc::new(());
         self.forest_model_reservations
             .push((Arc::downgrade(&lifetime), bytes));
         Some(lifetime)
+    }
+
+    fn settle_forest_model_bytes(&mut self, lease: &Arc<()>, bytes: u64) -> Option<()> {
+        let (_, charge) = self
+            .forest_model_reservations
+            .iter_mut()
+            .find(|(owner, _)| owner.as_ptr() == Arc::as_ptr(lease))?;
+        if bytes == 0 || bytes > *charge {
+            return None;
+        }
+        *charge = bytes;
+        Some(())
     }
 
     pub(crate) fn forest_material(

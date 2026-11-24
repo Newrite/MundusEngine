@@ -340,6 +340,21 @@ fn partial_projection_reuses_canonical_whole_draws_and_keeps_sibling_placements(
         .partition
         .unwrap();
     let coverage = ForestSourceCoverage::Children([true, false, false, false]);
+    let peak = whole
+        .projection_peak_bytes(fixture.stream(), REQUEST)
+        .unwrap();
+    {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        let original_budget = stream.static_mesh_batch_gpu_bytes;
+        let occupied = original_budget - stream.forest_model_available_bytes();
+        stream.static_mesh_batch_gpu_bytes = occupied + peak - 1;
+        assert!(matches!(
+            whole.project_children(&mut stream, &packet, coverage),
+            Err(ForestProjectionRejection::Budget(required)) if required == peak
+        ));
+        assert_eq!(stream.forest_model_available_bytes(), peak - 1);
+        stream.static_mesh_batch_gpu_bytes = original_budget;
+    }
     let available = fixture.stream().static_batch_bytes();
     let projected = whole
         .project_children(
@@ -348,7 +363,8 @@ fn partial_projection_reuses_canonical_whole_draws_and_keeps_sibling_placements(
             coverage,
         )
         .unwrap();
-    assert!(fixture.stream().static_batch_bytes() < available);
+    let retained = available - fixture.stream().static_batch_bytes();
+    assert!(retained > 0 && retained < peak);
     let original = &fixture.stream().resident[&fixture.source.space().id]
         .pages
         .as_ref()
@@ -416,15 +432,16 @@ fn partial_projection_rejects_a_stock_draw_crossing_two_children() {
         .partition
         .unwrap();
     let coverage = ForestSourceCoverage::Children([true, false, false, false]);
-    assert!(
-        whole
-            .project_children(
-                &mut fixture.app.world_mut().resource_mut::<Stream>(),
-                &packet,
-                coverage,
-            )
-            .is_none()
-    );
+    let available = fixture.stream().forest_model_available_bytes();
+    assert!(matches!(
+        whole.project_children(
+            &mut fixture.app.world_mut().resource_mut::<Stream>(),
+            &packet,
+            coverage,
+        ),
+        Err(ForestProjectionRejection::Invalid)
+    ));
+    assert_eq!(fixture.stream().forest_model_available_bytes(), available);
 }
 
 #[test]
