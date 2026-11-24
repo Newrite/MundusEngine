@@ -213,6 +213,30 @@ impl MeshStream {
         }
     }
 
+    /// Resolve one currently decoded rigid tier against the selected placement's mesh resource.
+    pub(crate) fn cooked_packed_tier(
+        &self,
+        pages: &mundus_world::PlacementPages,
+        id: AssetId<Mesh>,
+        slot: usize,
+    ) -> Option<(usize, CookedMeshBounds)> {
+        let (vfs, index) = pages.source();
+        if !Arc::ptr_eq(index, &self.index)
+            || !self.vfs.is_packed_snapshot()
+            || !vfs.is_packed_snapshot()
+        {
+            return None;
+        }
+        let receipt = self.cooked_bounds.as_ref()?.get(&id)?;
+        if !receipt.is_current() || receipt.0.tier.slot != slot {
+            return None;
+        }
+        let key = &index.meshes.get(slot)?.key;
+        let source = vfs.resource_fingerprint(key, 0).ok()?.fingerprint;
+        (self.vfs.resource_fingerprint(key, 0).ok()?.fingerprint == source)
+            .then(|| (receipt.0.tier.level, receipt.clone()))
+    }
+
     pub(crate) fn cooked_shadow_bounds(
         &self,
     ) -> impl Iterator<Item = (AssetId<Mesh>, CookedMeshBounds)> + '_ {

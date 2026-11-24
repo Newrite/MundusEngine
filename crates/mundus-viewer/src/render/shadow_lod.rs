@@ -19,6 +19,7 @@ mod tile_pages;
 mod tile_payload;
 mod tile_pipeline;
 mod tile_producer;
+mod tile_selected;
 #[allow(dead_code, reason = "the complete live overlay owns receiver-table activation")]
 mod tile_receiver;
 pub(crate) mod tile_restore;
@@ -123,7 +124,9 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
     }
     depth_probe::install(app);
     if let Some(upload) = policy.cooked_upload {
-        if policy.cooked_restore.is_some() {
+        if let Some(target) = policy.selected_opaque_c3.clone() {
+            tile_runtime::install_selected(app, upload, target, policy.cooked_restore.is_some());
+        } else if policy.cooked_restore.is_some() {
             tile_runtime::install_restored_receiver(app, upload);
         } else {
             tile_runtime::install(app, upload);
@@ -454,6 +457,7 @@ type DirectShadow = (
 
 fn prepare(
     c: Res<Candidates>,
+    frame: Res<bevy::diagnostic::FrameCount>,
     mut choices: ResMut<StaticMeshShadowLods>,
     cameras: Query<(Entity, &MainEntity, &ViewLightEntities)>,
     views: Query<(&LightEntity, &ExtractedView), DirectShadow>,
@@ -461,7 +465,7 @@ fn prepare(
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
 ) {
-    choices.begin(None);
+    choices.begin(frame.0, None);
     let Some((main, sun)) = c.camera_sun else {
         return;
     };
@@ -493,7 +497,7 @@ fn prepare(
         else {
             continue;
         };
-        choices.begin(Some(entity));
+        choices.begin(frame.0, Some(entity));
         select_view(&c, &mut choices, entity, texel, &meshes, &allocator);
         break;
     }

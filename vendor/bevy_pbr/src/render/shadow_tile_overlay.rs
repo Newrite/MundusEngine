@@ -49,6 +49,10 @@ use core::{
 };
 use std::time::Instant;
 
+#[path = "warm_opaque_shadow.rs"]
+mod warm_opaque_shadow;
+pub use warm_opaque_shadow::WarmOpaqueShadowDraw;
+
 /// The layer actually addressed by Bevy's directional shadow binding.
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DirectionalShadowLayer {

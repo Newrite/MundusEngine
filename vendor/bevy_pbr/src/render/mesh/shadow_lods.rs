@@ -179,6 +179,7 @@ pub(super) fn compatible_static_mesh(
 #[derive(Resource, Default)]
 pub struct StaticMeshShadowLods {
     primary: ShadowLodView,
+    primary_frame: Option<u32>,
     additional: Option<[ShadowLodView; 3]>,
 }
 
@@ -194,13 +195,18 @@ impl StaticMeshShadowLods {
     }
 
     /// Discard last frame's eligibility, including when a camera or demand disappears.
-    pub fn begin(&mut self, view: Option<Entity>) {
+    pub fn begin(&mut self, frame: u32, view: Option<Entity>) {
+        self.primary_frame = view.map(|_| frame);
         self.primary.reset(view);
         if let Some(slots) = &mut self.additional {
             for slot in slots {
                 slot.reset(None);
             }
         }
+    }
+
+    pub(crate) fn primary_current(&self, view: Entity, frame: u32) -> bool {
+        self.primary_frame == Some(frame) && self.primary.entity == Some(view)
     }
 
     /// Register one of the three optional additional views for this frame.
@@ -321,7 +327,10 @@ mod tests {
             uuid: bevy_asset::uuid::Uuid::from_u128(id),
         });
         let mut lods = StaticMeshShadowLods::default();
-        lods.begin(Some(primary));
+        lods.begin(8, Some(primary));
+        assert!(lods.primary_current(primary, 8));
+        assert!(!lods.primary_current(primary, 9));
+        assert!(!lods.primary_current(mirror_c3, 8));
         for view in [main_c2, mirror_c2, mirror_c3] {
             assert!(lods.add_view(view));
         }
@@ -335,7 +344,8 @@ mod tests {
         assert_eq!(lods.effective_candidate(source), far);
         assert_eq!(lods.candidates(main_c2).next(), Some((source, near)));
         assert_eq!(lods.candidates(unsupported).next(), None);
-        lods.begin(None);
+        lods.begin(9, None);
+        assert!(!lods.primary_current(primary, 9));
         assert!(lods.add_view(mirror_c2));
         assert_eq!(lods.prepared_view(), None);
         assert_eq!(lods.effective_candidate(source), source);

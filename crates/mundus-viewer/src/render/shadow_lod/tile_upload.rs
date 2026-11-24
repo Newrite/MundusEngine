@@ -1,8 +1,9 @@
 //! Stage the fixed cooked caster buffers and complete alpha chains on the render queue.
 
 use super::{
-    tile_arena::{AlphaMipDigests, AlphaUpload, CasterArenaUpload, MeshVariant},
+    tile_arena::{AlphaMipDigests, AlphaUpload, CasterArenaUpload, MeshVariant, raster_variant},
     tile_payload::{ShadowPagePayloads, ShadowPageSource},
+    tile_selected::SelectedOpaqueWriter,
     tile_transfer::{UploadQueue, WriteBudget, alpha_copy},
 };
 use bevy::render::{
@@ -37,6 +38,7 @@ pub(super) struct ArenaAlpha {
 }
 
 pub struct CasterArena {
+    pub(super) selected: Option<std::sync::Arc<SelectedOpaqueWriter>>,
     pub source: ShadowPageSource,
     pub payloads: ShadowPagePayloads,
     pub pages: BTreeMap<PlacementPageId, Range<u32>>,
@@ -51,6 +53,10 @@ pub struct CasterArena {
 impl CasterArena {
     pub(super) fn packet_bytes(&self) -> u64 {
         self.payloads.bytes().saturating_add(self.provenance_bytes)
+    }
+
+    pub(super) fn raster_mesh(&self, slot: usize) -> Option<&ArenaMesh> {
+        self.mesh(raster_variant(&self.source, slot)?)
     }
 
     pub(super) fn mesh(&self, variant: MeshVariant) -> Option<&ArenaMesh> {
@@ -238,6 +244,7 @@ impl ArenaUploader {
             alpha.insert(slot, ArenaAlpha { texture, receipts });
         }
         let arena = CasterArena {
+            selected: plan.selected,
             source: plan.source,
             payloads: plan.payloads,
             pages,

@@ -530,6 +530,8 @@ pub struct StaticShadowLod {
     /// Select the primary C3 mesh candidates before view preparation and shadow queueing.
     #[serde(default)]
     pub primary_c3_lod_before_queue: bool,
+    /// Private proof of one packed opaque writer in the primary C3 layer.
+    pub selected_opaque_c3: Option<SelectedOpaqueC3>,
     /// Also select resident LODs for main-eye C2 and linked planar C2/C3.
     #[serde(default)]
     pub far_cascade_lods: bool,
@@ -563,12 +565,36 @@ pub(crate) struct MainForestDistanceLod {
 }
 
 impl StaticShadowLod {
+    pub fn restore_upload(&self) -> Option<CookedShadowUpload> {
+        let mut full = self.cooked_upload?;
+        if let Some(selected) = &self.selected_opaque_c3 {
+            full.gpu_bytes =
+                NonZeroU32::new(full.gpu_bytes.get().checked_sub(selected.gpu_bytes.get())?)?;
+        }
+        Some(full)
+    }
+
     pub(crate) fn has_paired_mask(&self) -> bool {
         self.paired_mask_indices.is_some()
             || !self.paired_mask_c2_mesh_ids.is_empty()
             || !self.paired_mask_c3_mesh_ids.is_empty()
             || !self.paired_mask_mirror_c3_mesh_ids.is_empty()
     }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedOpaqueC3 {
+    pub page: mundus_world::PlacementPageId,
+    pub mesh: String,
+    pub ordered_pose_hash: String,
+    /// Optional exact primary cascade layout for a stationary native qualification hold.
+    pub clip_from_world_bits: Option<[u32; 16]>,
+    pub offer: bool,
+    /// Withdraw after this many admitted frames for a same-run stock restoration.
+    pub revoke_after: Option<NonZeroU32>,
+    /// Dedicated cap taken out of the configured cooked GPU grant.
+    pub gpu_bytes: NonZeroU32,
 }
 
 /// Opt-in warm-up of the immutable cooked rigid caster arena.
@@ -1102,6 +1128,25 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
+            if let Some(target) = &lod.selected_opaque_c3 {
+                let allowed = lod.cooked_upload.is_some_and(|upload| {
+                    let Some(raster) = upload.raster else {
+                        return false;
+                    };
+                    raster
+                        .receiver
+                        .is_some_and(|receiver| receiver.early_complete_c3)
+                        && target.gpu_bytes < upload.gpu_bytes
+                        && target.gpu_bytes.get() > raster.staging_bytes.get()
+                });
+                if !allowed
+                    || !lod.primary_c3_lod_before_queue
+                    || target.mesh.is_empty()
+                    || blake3::Hash::from_hex(&target.ordered_pose_hash).is_err()
+                {
+                    return Err("selected_opaque_c3 requires a packed writer, early C3 LOD, early receiver and a bounded GPU partition".into());
+                }
+            }
             if lod.cooked_c2_restore.as_ref().is_some_and(|c2| {
                 c2.source.shadow_tail_retention_bytes.is_some()
             }) || lod.cooked_restore.as_ref().is_some_and(|restore| {
@@ -1113,7 +1158,7 @@ impl Overrides {
                 && lod
                     .cooked_restore
                     .as_ref()
-                    .zip(lod.cooked_upload)
+                    .zip(lod.restore_upload())
                     .and_then(|(c3, upload)| c2.partition(c3, upload))
                     .is_none()
             {
