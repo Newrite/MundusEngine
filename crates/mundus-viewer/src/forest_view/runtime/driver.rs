@@ -1079,6 +1079,7 @@ struct RenderTargetCut {
     source: Vec<ForestSourceDraw>,
     reflected: bool,
     raster: Option<grazing::CameraStamp>,
+    visibility: Option<super::cpu_receipt::Cull>,
 }
 
 fn extract(
@@ -1088,9 +1089,18 @@ fn extract(
     textures: Extract<Res<TextureStream>>,
     materials: Extract<Res<Assets<StandardMaterial>>>,
     stream: Extract<Res<Stream>>,
-    eyes: Extract<Query<&RenderEntity, Or<(With<MainEye>, With<PlanarWaterCapture>)>>>,
+    eyes: Extract<
+        Query<
+            (
+                &RenderEntity,
+                Option<&bevy::camera::visibility::CpuVisibilityScopeStats>,
+            ),
+            Or<(With<MainEye>, With<PlanarWaterCapture>)>,
+        >,
+    >,
     application_frame: Extract<Res<FrameCount>>,
     stock_bounds: Extract<Query<(&Aabb, &GlobalTransform)>>,
+    demand: Extract<Option<Res<crate::stream::PlacementDemand>>>,
     queue: Res<RenderQueue>,
 ) {
     frame.probes = driver.models.probes(&geometry, &textures, &materials);
@@ -1109,7 +1119,9 @@ fn extract(
     for state in &driver.eyes {
         let Some(owner) = state.current else { continue };
         let camera = owner.camera;
-        let Ok(eye) = eyes.get(camera) else { continue };
+        let Ok((eye, cull)) = eyes.get(camera) else {
+            continue;
+        };
         let eye = eye.id();
         if !state.roots.values().any(|root| root.installed.is_some()) {
             continue;
@@ -1117,7 +1129,7 @@ fn extract(
         let reflected = owner.link.is_some();
         if reflected {
             let Some(optics) = state.optics else { continue };
-            let Ok(receiver) = eyes.get(optics.link.eye) else {
+            let Ok((receiver, _)) = eyes.get(optics.link.eye) else {
                 continue;
             };
             frame.mirror = Some(RenderMirror {
@@ -1176,6 +1188,13 @@ fn extract(
                 source,
                 reflected,
                 raster: state.raster,
+                visibility: super::cpu_receipt::visibility(
+                    cull,
+                    root.key,
+                    demand
+                        .as_deref()
+                        .and_then(crate::stream::PlacementDemand::footprint_update_frame),
+                ),
             });
         }
     }
@@ -1407,6 +1426,16 @@ fn observe(
         };
         if frame.trace_frames {
             let applied = attached.pending.cut();
+            super::cpu_receipt::observe(
+                applied,
+                &attached.pending.packet,
+                frame.application_frame,
+                target.eye,
+                target.reflected,
+                target.source.len(),
+                steady.work_for(target.eye, &attached.pending.packet),
+                target.visibility.as_ref(),
+            );
             let owners: Vec<_> = applied
                 .models()
                 .iter()
