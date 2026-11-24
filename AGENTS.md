@@ -7,6 +7,23 @@
 - Verify behavior, review the resulting design, and measure performance claims. Keep docs current, remove obsolete code, preserve user changes, and report actual checks.
 - Build production tooling for full-scale data: use bounded parallelism and incremental/resumable processing where useful; measure throughput and memory. Fixtures and batch sizes must not become domain limits. Keep heavy per-item computation in Rust/native code; use scripts for orchestration.
 
+# Architecture and Performance
+
+- Optimize end-to-end performance and frame-time stability against the target workload, not isolated metrics or minimum memory usage. Eliminate unnecessary work before optimizing its execution.
+- Keep shared mechanisms and resource ownership coherent across consumers, including the game and editor. Avoid duplicate caches, repeated computation, uploads, allocations, and full-data scans on frame-critical paths.
+- Treat memory as a performance resource. Separate demand, residency, and validity. Retain valid, reusable resources while memory allows; evict under actual or projected pressure, considering priority, size, reuse, and recreation cost. Respect in-flight work and safe retirement.
+- Base resource limits on device capabilities, available memory, workload, and measured costs. Distinguish hardware/API limits and safety bounds from tunable budgets. Prefer shared pressure management and flexible quotas over isolated hard caps that cause avoidable churn. Do not turn API defaults, test limits, or unused local quotas into engine constraints.
+- Keep correctness and scalability in both the ordinary and fallback paths. Prefer efficient production defaults over narrow optimized exceptions that revert to expensive work. Reuse valid work across views and frames where appropriate.
+- Treat LODs, proxies, and other approximations as intentional quality-performance trade-offs. Evaluate perceptual quality, temporal stability, and performance at the intended distance and use case. Do not require pixel-perfect equivalence unless explicitly specified. Never confuse a permitted approximation with a correctness failure.
+- Design for variable hardware capabilities and arbitrary content scale. Fixed allocation granularity must not become fixed system capacity. Adapt resource usage to runtime budgets and workload.
+
+# Production Integration and Acceptance
+
+- Build general, data-driven mechanisms, not optimizations hardcoded to a test scene, asset list, camera pose, or benchmark route. Fixtures validate architecture; they must not define it.
+- Integrate features into the ordinary production path and validate at representative scale. An isolated proof, opt-in pilot, or successful unit test is not full feature completion. Report incomplete integration explicitly.
+- Use matched, representative measurements to establish causality for performance changes. Investigate material regressions and their causes; weigh measured costs and benefits against the goal instead of rejecting every measurable difference. Do not hide correctness failures or regressions.
+- Keep planning, instrumentation, tests, and reviews proportional to risk. Stop repeating experiments once the evidence is sufficient to make the decision. Prioritize resolving the largest proven bottlenecks and completing the current goal over polishing incidental metrics or expanding scope.
+
 # Data
 
 - Use data-driven design: keep authored data separate from the engine in records accessed through a VFS. Engine code implements behavior and mechanisms; content and configuration belong to data.

@@ -1,0 +1,32 @@
+{
+  "description": "Restore the current AGENTS.md policy after context resets and when starting subagents.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^(resume|clear|compact)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -c \"import pathlib, subprocess, runpy; root = pathlib.Path(subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], encoding='utf-8').strip()); runpy.run_path(str(root / '.codex' / 'hooks' / 'engineering_context.py'), run_name='__main__')\"",
+            "timeout": 5,
+            "additionalContextLimit": 2000,
+            "statusMessage": "Loading MundusEngine engineering policy"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -c \"import pathlib, subprocess, runpy; root = pathlib.Path(subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], encoding='utf-8').strip()); runpy.run_path(str(root / '.codex' / 'hooks' / 'engineering_context.py'), run_name='__main__')\"",
+            "timeout": 5,
+            "additionalContextLimit": 2000,
+            "statusMessage": "Loading MundusEngine engineering policy"
+          }
+        ]
+      }
+    ]
+  }
+}
