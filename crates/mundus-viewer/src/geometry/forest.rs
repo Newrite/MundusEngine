@@ -298,18 +298,18 @@ impl MeshStream {
             .iter()
             .chain(&forest.upper_wanted)
             .copied()
-            .find(|&tier| {
+            .find_map(|tier| {
                 if forest.loaded.contains_key(&tier) || forest.failed.contains(&tier) {
-                    return false;
+                    return None;
                 }
-                let (_, bytes, read) = self.range_size(tier);
-                bytes <= free && read <= self.budgets.read_bytes && self.device_fits(tier)
+                let range = self.mesh_range(tier);
+                (range.bytes <= free
+                    && range.read_bound <= self.budgets.read_bytes
+                    && self.device_fits(tier))
+                .then_some((tier, range))
             });
-        if let Some(tier) = tier {
-            let _ = budget.run(|| {
-                self.start(tier, tier.level, Owner::Forest);
-                Some(())
-            });
+        if let Some((tier, range)) = tier {
+            let _ = budget.run(|| Some(self.start(tier, tier.level, Owner::Forest, range)));
         }
     }
 }
@@ -379,7 +379,7 @@ mod tests {
         stream.set_forest_geometry_demand([key, same_key]).unwrap();
         let mut budget = FrameBudget::new(Duration::MAX, Instant::now);
         stream.schedule_forest_geometry(&mut budget);
-        let expected = stream.range_size(key.tier).1;
+        let expected = stream.mesh_range(key.tier).bytes;
         assert_eq!(stream.reserved(), expected);
         let mut meshes = Assets::default();
         let mut skin = Assets::default();

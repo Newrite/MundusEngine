@@ -474,7 +474,7 @@ impl MeshStream {
             .main_detail
             .wanted
             .values()
-            .filter(|&&(tier, _)| {
+            .filter_map(|&(tier, savings)| {
                 if self.main_detail.failed.get(&tier.slot) == Some(&tier.level)
                     || self.live.contains_key(&tier)
                     || self
@@ -483,21 +483,19 @@ impl MeshStream {
                         .get(&tier.slot)
                         .is_some_and(|s| s.loaded.allocation.tier == tier)
                 {
-                    return false;
+                    return None;
                 }
-                let (_, bytes, read) = self.range_size(tier);
-                bytes <= free
-                    && read <= self.budgets.read_bytes
+                let range = self.mesh_range(tier);
+                (range.bytes <= free
+                    && range.read_bound <= self.budgets.read_bytes
                     && self.device_fits(tier)
-                    && self.wants_main_detail(tier, bytes)
+                    && self.wants_main_detail(tier, range.bytes))
+                .then_some((tier, savings, range))
             })
-            .max_by_key(|&&(tier, savings)| (savings, std::cmp::Reverse(tier.slot)))
-            .copied();
-        if let Some((tier, _)) = next {
-            let admitted = budget.run(|| {
-                self.start(tier, tier.level, Owner::MainDetail);
-                Some(())
-            });
+            .max_by_key(|&(tier, savings, _)| (savings, std::cmp::Reverse(tier.slot)));
+        if let Some((tier, _, range)) = next {
+            let admitted =
+                budget.run(|| Some(self.start(tier, tier.level, Owner::MainDetail, range)));
             self.ready_deferred |= admitted.is_none();
         }
     }
@@ -542,7 +540,7 @@ mod tests {
         let mut stream = stream().with_main_spatial_middle_lod(true);
         let mut meshes = Assets::default();
         let tier = Tier { slot: 0, level: 1 };
-        let bytes = stream.range_size(tier).1;
+        let bytes = stream.mesh_range(tier).bytes;
         stream.retained_budget = bytes;
         stream.demand.get_mut(&0).unwrap().spatial = true;
         let coarse = stream.confirm_test_lod(&mut meshes, 0, 2);
@@ -591,7 +589,7 @@ mod tests {
         let middle = stream.main_detail_lod(0).unwrap();
         assert_eq!(middle.tier.level, 1);
         assert!(middle.ready.is_none());
-        let bytes = stream.range_size(middle.tier).1;
+        let bytes = stream.mesh_range(middle.tier).bytes;
         stream.request_main_detail(middle.tier, 1);
         assert!(stream.wants_main_detail(middle.tier, bytes));
         assert!(!stream.demand[&0].spatial);
@@ -798,7 +796,7 @@ mod tests {
     fn shadow_upload_and_main_middle_use_one_allocation() {
         let (mut stream, mut meshes, tier, coarse, fine) = visible();
         stream.shadow.wanted.insert(0, 1);
-        stream.shadow.budget = stream.range_size(tier).1;
+        stream.shadow.budget = stream.mesh_range(tier).bytes;
         stream.request_main_detail(tier, 102);
         let mesh = meshes.add(Mesh::from(Cuboid::default()));
         let id = mesh.id();
@@ -815,6 +813,7 @@ mod tests {
             },
             wanted: 1,
             stale: false,
+            host_retained_bytes: 0,
             stage: Stage::Uploading {
                 mesh,
                 skin: None,

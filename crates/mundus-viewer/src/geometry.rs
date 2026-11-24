@@ -13,6 +13,7 @@ use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},
     num::NonZeroU64,
+    ops::Range,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -21,6 +22,7 @@ use std::{
 use crate::{
     config::{DEFAULT_MESH_SCHEDULE_BUDGET_US, MeshAttachments},
     frame_budget::FrameBudget,
+    memory::staging::{self, StagingCost},
     stream::{PlacementDemand, Stream},
     texture::Budgets,
 };
@@ -132,6 +134,13 @@ struct DecodedMesh {
     paired_indices: Option<Arc<[u32]>>,
 }
 
+struct MeshRange {
+    range: Range<u64>,
+    resource_len: u64,
+    bytes: u64,
+    read_bound: u64,
+}
+
 enum Stage {
     Reading(Task<(io::Result<DecodedMesh>, u64)>),
     Uploading {
@@ -145,6 +154,7 @@ struct Job {
     allocation: Reservation,
     wanted: usize,
     stale: bool,
+    host_retained_bytes: u64,
     stage: Stage,
 }
 
@@ -792,7 +802,7 @@ impl MeshStream {
             .chain(self.job.iter().map(|j| j.allocation.bytes))
             .sum()
     }
-    fn range_size(&self, tier: Tier) -> (std::ops::Range<u64>, u64, u64) {
+    fn mesh_range(&self, tier: Tier) -> MeshRange {
         let mesh = self.asset(tier.slot);
         let range = mesh.range(tier.level).expect("validated mesh range");
         // Only vertex and index buffers consume the geometry budget. The range and
@@ -800,10 +810,25 @@ impl MeshStream {
         let bytes = mesh
             .geometry_bytes(tier.level)
             .expect("validated mesh geometry");
+        let resource_len = mesh.byte_len().expect("validated mesh size");
         let read_bound =
-            Vfs::range_read_bound(range.clone(), mesh.byte_len().expect("validated mesh size"))
-                .expect("valid range bound");
-        (range, bytes, read_bound)
+            Vfs::range_read_bound(range.clone(), resource_len).expect("valid range bound");
+        MeshRange {
+            range,
+            resource_len,
+            bytes,
+            read_bound,
+        }
+    }
+
+    fn staging_cost(
+        &self,
+        tier: Tier,
+        range: &MeshRange,
+        certify_pair: bool,
+    ) -> Option<StagingCost> {
+        let read = Vfs::range_read_memory_bound(range.range.clone(), range.resource_len)?;
+        staging::mesh(self.asset(tier.slot), tier.level, read, certify_pair)
     }
 
     fn collect(&mut self, projected: &PlacementDemand) -> io::Result<()> {
@@ -870,17 +895,15 @@ impl MeshStream {
                     self.index.meshes[slot].id
                 )));
             }
-            let (_, bytes, read) = self.range_size(Tier {
-                slot,
-                level: self.coarse(slot),
-            });
+            let range = self.mesh_range(coarse);
+            let read = range.read_bound;
             if read > self.budgets.read_bytes {
                 return Err(io::Error::other(format!(
                     "main room mesh {} needs a {read}-byte coarse read, budget {}",
                     self.index.meshes[slot].id, self.budgets.read_bytes
                 )));
             }
-            total += u128::from(bytes);
+            total += u128::from(range.bytes);
         }
         if self.memory.is_none() && total > u128::from(self.budgets.gpu_bytes) {
             return Err(io::Error::other(format!(
@@ -970,12 +993,14 @@ impl MeshStream {
         match &mut job.stage {
             Stage::Reading(task) => {
                 if let Some((result, payload)) = block_on(poll_once(task)) {
-                    if job.stale || result.is_err() {
-                        self.memory_leases.remove(&r.generation);
-                    }
                     if job.stale {
+                        drop(result);
+                        self.memory_leases.remove(&r.generation);
                         self.note("discard_read", tier, Some(r), None, payload, None);
                         return Ok(());
+                    }
+                    if result.is_err() {
+                        self.memory_leases.remove(&r.generation);
                     }
                     let decoded = match result {
                         Ok(mesh) => mesh,
@@ -1031,6 +1056,9 @@ impl MeshStream {
                         && let Some(sources) = &mut self.planar_sources
                     {
                         sources.insert(id);
+                    }
+                    if decoded.skin.is_none() && decoded.paired_indices.is_none() {
+                        job.host_retained_bytes = 0;
                     }
                     if let Some(indices) = decoded.paired_indices {
                         self.shadow.paired_indices.insert(id, indices);
@@ -1089,17 +1117,23 @@ impl MeshStream {
 
     fn schedule_with_budget(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
         if let Some(tier) = self.memory_coverage
-            && (!self.demand.get(&tier.slot).is_some_and(|d| d.main.is_some())
+            && (!self
+                .demand
+                .get(&tier.slot)
+                .is_some_and(|d| d.main.is_some())
                 || self.active(tier.slot).is_some())
         {
-            self.set_memory_coverage(None);
+            self.clear_memory_coverage();
         }
         if self.max_buffer_size.is_none() || self.job.is_some() || !self.retired.is_empty() {
             return;
         }
-        self.set_memory_coverage(None);
+        self.clear_memory_coverage();
         let mut growth_free = self.free_gpu_bytes();
-        let coverage_free = self.memory.as_ref().map_or(growth_free, crate::memory::Account::coverage_free);
+        let coverage_free = self
+            .memory
+            .as_ref()
+            .map_or(growth_free, crate::memory::Account::coverage_free);
         let mut order: Vec<_> = self
             .demand
             .iter()
@@ -1114,17 +1148,29 @@ impl MeshStream {
             let current = self.active(slot).map(|l| l.allocation.tier);
             let coarse = self.coarse(slot);
             let cold_main = current.is_none() && d.main.is_some();
-            let free = if cold_main { coverage_free } else { growth_free };
+            let free = if cold_main {
+                coverage_free
+            } else {
+                growth_free
+            };
             let reclaimable = free + self.retained_bytes + shadow_bytes;
-            if cold_main && let Some(account) = &self.memory {
-                let tier = Tier { slot, level: coarse };
-                let (_, bytes, read) = self.range_size(tier);
-                if bytes > free && bytes <= account.budget()
-                    && read <= self.budgets.read_bytes && self.device_fits(tier)
+            if cold_main && self.memory.is_some() {
+                let tier = Tier {
+                    slot,
+                    level: coarse,
+                };
+                let range = self.mesh_range(tier);
+                if range.bytes > free
+                    && range.read_bound <= self.budgets.read_bytes
+                    && self.device_fits(tier)
                     && self.failed_detail.get(&slot) != Some(&coarse)
                 {
-                    if self.memory_coverage.is_none() {
-                        self.set_memory_coverage(Some((tier, bytes)));
+                    if self.memory_coverage.is_none()
+                        && let Some(peak) = self
+                            .staging_cost(tier, &range, self.shadow.certifies_pair(tier))
+                            .and_then(StagingCost::host_peak_bytes)
+                        && self.request_memory_coverage(tier, range.bytes, peak)
+                    {
                         growth_free = self.free_gpu_bytes();
                     }
                     self.hold(tier);
@@ -1138,10 +1184,12 @@ impl MeshStream {
                 if current.is_some() {
                     break; // All remaining slots already have visible coverage.
                 }
-                let (_, required, _) = self.range_size(Tier {
-                    slot,
-                    level: coarse,
-                });
+                let required = self
+                    .mesh_range(Tier {
+                        slot,
+                        level: coarse,
+                    })
+                    .bytes;
                 if required > free {
                     continue;
                 }
@@ -1163,29 +1211,29 @@ impl MeshStream {
             }
             let best = (wanted..=coarse)
                 .map(|level| Tier { slot, level })
-                .find(|t| {
-                    if self
+                .find_map(|tier| {
+                    let range = self.mesh_range(tier);
+                    let retained = self
                         .retained
                         .get(&slot)
-                        .is_some_and(|r| r.loaded.allocation.tier == *t)
-                    {
-                        return true;
-                    }
-                    let (_, bytes, read) = self.range_size(*t);
-                    bytes <= reclaimable
-                        && read <= self.budgets.read_bytes
-                        && self.device_fits(*t)
-                        && !self.live.contains_key(t)
+                        .is_some_and(|r| r.loaded.allocation.tier == tier);
+                    (retained
+                        || (range.bytes <= reclaimable
+                            && range.read_bound <= self.budgets.read_bytes
+                            && self.device_fits(tier)
+                            && !self.live.contains_key(&tier)))
+                    .then_some((tier, range))
                 });
             if current.is_none() && best.is_none() {
                 // A new room's coarse takes priority over optional detail. The
                 // displaced room can immediately use its pinned coarse handle.
-                let (_, bytes, read) = self.range_size(Tier {
+                let range = self.mesh_range(Tier {
                     slot,
                     level: coarse,
                 });
+                let bytes = range.bytes;
                 if bytes <= self.gpu_limit()
-                    && read <= self.budgets.read_bytes
+                    && range.read_bound <= self.budgets.read_bytes
                     && self.device_fits(Tier {
                         slot,
                         level: coarse,
@@ -1215,20 +1263,20 @@ impl MeshStream {
                     }
                 }
             }
-            let Some(tier) = best
-                .filter(|best| current.is_none_or(|c| c.level < wanted || best.level < c.level))
-            else {
+            let Some((tier, range)) = best.filter(|(tier, _)| {
+                current.is_none_or(|c| c.level < wanted || tier.level < c.level)
+            }) else {
                 // A tight transient budget can fit a better detail after its
                 // predecessor is freed. The pinned coarse covers the gap.
                 if let Some(t) = current.filter(|t| t.level != coarse) {
                     let reclaimed = self.live[&t].allocation.bytes;
                     let end = if t.level < wanted { coarse } else { t.level };
                     let after_release = (wanted..end).find_map(|level| {
-                        let (_, bytes, read) = self.range_size(Tier { slot, level });
-                        (bytes <= reclaimable + reclaimed
-                            && read <= self.budgets.read_bytes
+                        let range = self.mesh_range(Tier { slot, level });
+                        (range.bytes <= reclaimable + reclaimed
+                            && range.read_bound <= self.budgets.read_bytes
                             && self.device_fits(Tier { slot, level }))
-                        .then_some(bytes)
+                        .then_some(range.bytes)
                     });
                     if shadow_bytes > 0
                         && let Some(bytes) = after_release
@@ -1270,17 +1318,22 @@ impl MeshStream {
             {
                 self.transfer_ready(slot, Self::reuse_detail, budget);
             } else {
-                let bytes = self.range_size(tier).1;
-                if bytes > free {
+                if range.bytes > free {
                     if shadow_bytes > 0 {
-                        self.release_shadow_bytes(bytes - free);
+                        self.release_shadow_bytes(range.bytes - free);
                     } else {
-                        self.release_retained_bytes(bytes - free);
+                        self.release_retained_bytes(range.bytes - free);
                     }
-                } else {
-                    self.start(tier, wanted, shadow::Owner::Visible);
+                    return;
                 }
-                return;
+                if self.start(tier, wanted, shadow::Owner::Visible, range) {
+                    return;
+                }
+                self.hold(tier);
+                if cold_main {
+                    waiting_for_coarse = true;
+                    growth_free = self.free_gpu_bytes();
+                }
             }
             if self.ready_deferred || !self.retired.is_empty() {
                 return;
@@ -1289,11 +1342,24 @@ impl MeshStream {
         self.schedule_shadow(growth_free);
     }
 
-    fn set_memory_coverage(&mut self, need: Option<(Tier, u64)>) {
-        if let Some(account) = &self.memory {
-            account.set_coverage_need(need.map(|(_, bytes)| bytes));
+    fn clear_memory_coverage(&mut self) {
+        if self.memory_coverage.take().is_some()
+            && let Some(account) = &self.memory
+        {
+            account.set_staged_coverage_need(None);
         }
-        self.memory_coverage = need.map(|(tier, _)| tier);
+    }
+
+    fn request_memory_coverage(&mut self, tier: Tier, bytes: u64, peak: u64) -> bool {
+        if self.memory_coverage.is_none()
+            && let Some(account) = &self.memory
+            && account.can_request_coverage(bytes, peak)
+        {
+            account.set_staged_coverage_need(Some((bytes, peak)));
+            self.memory_coverage = Some(tier);
+            return true;
+        }
+        false
     }
 
     fn transfer_ready(
@@ -1337,21 +1403,47 @@ impl MeshStream {
         }
     }
 
-    fn start(&mut self, tier: Tier, wanted: usize, owner: shadow::Owner) {
-        let (range, bytes, bound) = self.range_size(tier);
-        if let Some(account) = &self.memory {
+    fn start(
+        &mut self,
+        tier: Tier,
+        wanted: usize,
+        owner: shadow::Owner,
+        mesh_range: MeshRange,
+    ) -> bool {
+        let certify = owner != shadow::Owner::Forest && self.shadow.certifies_pair(tier);
+        let bytes = mesh_range.bytes;
+        let host_retained_bytes = if let Some(account) = &self.memory {
+            let Some((cost, peak)) = self
+                .staging_cost(tier, &mesh_range, certify)
+                .and_then(|cost| Some((cost, cost.host_peak_bytes()?)))
+            else {
+                return false;
+            };
             let cold_main = owner == shadow::Owner::Visible
                 && self.active(tier.slot).is_none()
-                && self.demand.get(&tier.slot).is_some_and(|d| d.main.is_some());
-            let lease = if cold_main { account.reserve_coverage(bytes) } else { account.reserve(bytes) };
+                && self
+                    .demand
+                    .get(&tier.slot)
+                    .is_some_and(|d| d.main.is_some());
+            let lease = if cold_main {
+                account.reserve_coverage_staged(bytes, peak, cost.gpu_upload_bytes)
+            } else {
+                account.reserve_staged(bytes, peak, cost.gpu_upload_bytes)
+            };
             let Some(lease) = lease else {
-                return;
+                if cold_main {
+                    self.request_memory_coverage(tier, bytes, peak);
+                }
+                return false;
             };
             if cold_main {
                 self.memory_coverage = None;
             }
             self.memory_leases.insert(self.generation + 1, lease);
-        }
+            cost.host_retained_bytes
+        } else {
+            0
+        };
         let vfs = self.vfs.clone();
         let index = self.index.clone();
         let forest = (owner == shadow::Owner::Forest).then(|| {
@@ -1362,7 +1454,12 @@ impl MeshStream {
                 .clone()
         });
         let delay = self.delay;
-        let certify = owner != shadow::Owner::Forest && self.shadow.certifies_pair(tier);
+        let MeshRange {
+            range,
+            resource_len,
+            read_bound,
+            ..
+        } = mesh_range;
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
@@ -1375,8 +1472,8 @@ impl MeshStream {
                     &vfs,
                     &asset.key,
                     range,
-                    asset.byte_len().expect("validated mesh size"),
-                    bound,
+                    resource_len,
+                    read_bound,
                 ) {
                     Ok(read) => read,
                     Err(e) => return (Err(e), 0),
@@ -1408,9 +1505,11 @@ impl MeshStream {
             allocation,
             wanted,
             stale: false,
+            host_retained_bytes,
             stage: Stage::Reading(task),
         });
         self.note("request", tier, Some(allocation), None, 0, None);
+        true
     }
 
     pub fn attachments<'a>(
@@ -1468,7 +1567,11 @@ impl MeshStream {
         if self.trace.is_none() {
             return;
         }
-        let (range, _, bound) = self.range_size(tier);
+        let MeshRange {
+            range,
+            read_bound: bound,
+            ..
+        } = self.mesh_range(tier);
         let bytes = range.end - range.start;
         let reserved = self.reserved();
         let generation = allocation.map_or(0, |r| r.generation);
@@ -1706,13 +1809,14 @@ pub fn observe_gpu(
     }
     if let Some(Job {
         allocation,
+        host_retained_bytes,
         stage: Stage::Uploading {
             mesh, ready: false, ..
         },
         ..
     }) = &stream.job
     {
-        let (r, id) = (*allocation, mesh.id());
+        let (r, id, retained) = (*allocation, mesh.id(), *host_retained_bytes);
         if let (Some(render), Some(vertices), Some(indices)) = (
             meshes.get(id),
             allocator.mesh_vertex_slice(&id),
@@ -1751,8 +1855,12 @@ pub fn observe_gpu(
             {
                 *ready = true;
             }
-            if let Some(lease) = stream.memory_leases.get_mut(&r.generation) {
-                lease.confirm();
+            // Pair certificates and skin data have independent owners. Their
+            // payloads may be dropped while the mesh lease is still retiring.
+            if let Some(lease) = stream.memory_leases.get_mut(&r.generation)
+                && let Some(upload) = lease.confirm_upload(retained, 0)
+            {
+                queue.on_submitted_work_done(move || drop(upload));
             }
             stream.note("gpu_ready", r.tier, Some(r), Some(id), 0, None);
         }

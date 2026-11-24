@@ -86,7 +86,7 @@ fn forest_standby_resolves_fine_and_coarse_and_rejects_retired_meshes() {
             stream.confirmed_forest_source_mesh(&packed, 0, id).unwrap();
         assert_eq!(
             (bound_level, handle.id(), bytes),
-            (level, id, stream.range_size(Tier { slot: 0, level }).1,)
+            (level, id, stream.mesh_range(Tier { slot: 0, level }).bytes,)
         );
     }
     let another_cut = Arc::new(Vfs::new(vec![mundus_vfs::Mount::packed(&pack).unwrap()]));
@@ -203,11 +203,12 @@ impl MeshStream {
                 generation: self.generation,
                 origin: shadow::Owner::Visible,
                 owner: shadow::Owner::Visible,
-                bytes: self.range_size(tier).1,
+                bytes: self.mesh_range(tier).bytes,
                 authored_bytes_current: true,
             },
             wanted: self.demand[&slot].level(),
             stale: false,
+            host_retained_bytes: 0,
             stage: Stage::Uploading {
                 mesh,
                 skin: None,
@@ -242,7 +243,7 @@ impl MeshStream {
         level: usize,
     ) {
         let tier = Tier { slot, level };
-        let (_, bytes, _) = self.range_size(tier);
+        let bytes = self.mesh_range(tier).bytes;
         let mesh = assets.add(Mesh::from(Cuboid::default()));
         self.live.insert(
             tier,
@@ -608,7 +609,7 @@ fn standby_cap_is_shared_and_unpublished_spatial_groups_relinquish_their_bytes()
     let mut second = s.index.meshes[0].clone();
     second.id = "second".into();
     Arc::make_mut(&mut s.index).meshes.push(second);
-    let cap = s.range_size(Tier { slot: 0, level: 0 }).1;
+    let cap = s.mesh_range(Tier { slot: 0, level: 0 }).bytes;
     s.retained_budget = cap;
     let mut meshes = Assets::default();
     for slot in 0..2 {
@@ -674,6 +675,21 @@ fn pinned_coarse_covers_tight_detail_downgrade_until_render_release() {
     assert!(s.reserved() <= s.budgets.gpu_bytes);
 }
 
+fn mount_test_tier(s: &mut MeshStream, tier: Tier, read: &MeshRange) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let asset = s.asset(tier.slot);
+    let mut data = vec![0u8; read.resource_len as usize];
+    for i in 0..asset.lods[tier.level].vertices as usize {
+        let offset = read.range.start as usize + i * 32 + 16;
+        data[offset..offset + 4].copy_from_slice(&1f32.to_le_bytes());
+    }
+    fs::write(temp.path().join(&asset.key), data).unwrap();
+    s.vfs = Arc::new(Vfs::new(vec![
+        mundus_vfs::Mount::loose(temp.path()).unwrap(),
+    ]));
+    temp
+}
+
 #[test]
 fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
     IoTaskPool::get_or_init(TaskPool::default);
@@ -682,18 +698,13 @@ fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
     let coarse = s.confirm_test_lod(&mut meshes, 0, 2);
     let fine = s.confirm_test_lod(&mut meshes, 0, 0);
     let tier = Tier { slot: 0, level: 1 };
-    let (range, bytes, bound) = s.range_size(tier);
-    let temp = tempfile::tempdir().unwrap();
-    let asset = &s.index.meshes[0];
-    let mut data = vec![0u8; asset.byte_len().unwrap() as usize];
-    for i in 0..asset.lods[1].vertices as usize {
-        let offset = range.start as usize + i * 32 + 16;
-        data[offset..offset + 4].copy_from_slice(&1f32.to_le_bytes());
-    }
-    fs::write(temp.path().join("test.mesh"), data).unwrap();
-    s.vfs = Arc::new(Vfs::new(vec![
-        mundus_vfs::Mount::loose(temp.path()).unwrap(),
-    ]));
+    let read = s.mesh_range(tier);
+    let _payload = mount_test_tier(&mut s, tier, &read);
+    let MeshRange {
+        bytes,
+        read_bound: bound,
+        ..
+    } = read;
     s.shadow.wanted.insert(0, 1);
     s.shadow.budget = bytes - 1;
     s.shadow.admit = true;
@@ -903,6 +914,40 @@ fn shadow_failures_and_stale_uploads_do_not_control_visible_retries() {
 }
 
 #[test]
+fn rejected_shadow_upload_keeps_its_host_peak_until_renderer_cleanup() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    let (_, account) = crate::memory::install(&mut App::new(), Default::default());
+    let mut stream = stream().with_memory(account.clone());
+    let tier = Tier { slot: 0, level: 1 };
+    let read = stream.mesh_range(tier);
+    let mut meshes = Assets::default();
+    let _payload = mount_test_tier(&mut stream, tier, &read);
+    stream.shadow.wanted.insert(tier.slot, tier.level);
+    let peak = stream
+        .staging_cost(tier, &read, false)
+        .unwrap()
+        .host_peak_bytes()
+        .unwrap();
+    let headroom = account.host_headroom(0, false);
+    assert!(stream.start(tier, tier.level, shadow::Owner::Shadow, read));
+    assert_eq!(account.host_headroom(0, false), headroom - peak);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(&stream.job.as_ref().unwrap().stage, Stage::Reading(_)) {
+        assert!(Instant::now() < deadline);
+        stream.poll(&mut meshes, &mut Assets::default()).unwrap();
+        std::thread::yield_now();
+    }
+    stream.reject_shadow_upload();
+    assert_eq!(account.host_headroom(0, false), headroom - peak);
+    let (allocation, ..) = stream.retired.pop().unwrap();
+    let callback_lease = stream.memory_leases.remove(&allocation.generation).unwrap();
+    assert_eq!(account.host_headroom(0, false), headroom - peak);
+    drop(callback_lease);
+    assert_eq!(account.host_headroom(0, false), headroom);
+}
+
+#[test]
 fn detail_read_failure_keeps_coarse_and_prevents_same_demand_retry() {
     let mut s = stream();
     let mut assets = Assets::<Mesh>::default();
@@ -927,7 +972,11 @@ fn detail_read_failure_keeps_coarse_and_prevents_same_demand_retry() {
 #[test]
 fn main_room_reports_insufficient_coarse_budget_before_reading() {
     let mut s = stream();
-    let (_, bytes, read) = s.range_size(Tier { slot: 0, level: 2 });
+    let MeshRange {
+        bytes,
+        read_bound: read,
+        ..
+    } = s.mesh_range(Tier { slot: 0, level: 2 });
     s.budgets = Budgets {
         gpu_bytes: bytes,
         read_bytes: read,
@@ -964,7 +1013,7 @@ fn device_caps_apply_to_individual_buffers_and_keep_the_pinned_mesh() {
     );
     s.max_buffer_size = Some(vertices);
     assert!(s.device_fits(coarse));
-    assert!(s.range_size(coarse).1 > vertices);
+    assert!(s.mesh_range(coarse).bytes > vertices);
     s.check_main_budget().unwrap();
     let mut assets = Assets::<Mesh>::default();
     publish(&mut s, &mut assets, 2);
@@ -1071,7 +1120,12 @@ fn weighted_admission_separates_rig_reads_from_gpu_geometry_and_rejects_oversize
     let vertex_bytes = u64::from(asset.lods[0].vertices) * 56;
     let gpu = vertex_bytes + u64::from(asset.lods[0].indices) * 4;
     let tier = Tier { slot: 0, level: 0 };
-    let (range, reservation, read_bound) = s.range_size(tier);
+    let MeshRange {
+        range,
+        bytes: reservation,
+        read_bound,
+        ..
+    } = s.mesh_range(tier);
     assert_eq!(range, 0..gpu + 123);
     assert_eq!(reservation, gpu);
     s.budgets = Budgets {

@@ -622,13 +622,16 @@ impl MeshStream {
             {
                 continue;
             }
-            let (_, bytes, read) = self.range_size(tier);
-            if read > self.budgets.read_bytes || !self.device_fits(tier) {
+            let range = self.mesh_range(tier);
+            let bytes = range.bytes;
+            if range.read_bound > self.budgets.read_bytes || !self.device_fits(tier) {
                 continue;
             }
             if bytes <= room {
-                self.start(tier, level, Owner::Shadow);
-                return;
+                if self.start(tier, level, Owner::Shadow, range) {
+                    return;
+                }
+                continue;
             }
             if self.shadow.retain_ready
                 && bytes - room <= *idle_bytes.get_or_insert_with(|| self.idle_shadow_bytes())
@@ -732,7 +735,7 @@ mod tests {
                     let allocation = Reservation {
                         tier,
                         generation: 0,
-                        bytes: stream.range_size(tier).1,
+                        bytes: stream.mesh_range(tier).bytes,
                         origin: Owner::Visible,
                         owner: Owner::Visible,
                         authored_bytes_current: true,
