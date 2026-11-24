@@ -123,7 +123,7 @@ pub struct StaticShadowViewOffer {
     pub seed: StaticShadowSeed,
 }
 
-fn linked_planar_camera(world: &World, primary: Entity, mirror: Entity) -> bool {
+pub(super) fn linked_planar_camera(world: &World, primary: Entity, mirror: Entity) -> bool {
     let Some(link) = world
         .get::<PlanarWaterReceiver>(primary)
         .map(|receiver| receiver.0)
