@@ -21,8 +21,15 @@ use bevy_render::view::RenderVisibleEntities;
 use bevy_render::view::{NoIndirectDrawing, RenderVisibleEntitiesClass, RetainedViewEntity};
 use core::num::NonZeroU64;
 mod asset_watch;
+mod coverage;
 mod cut;
 use bevy_camera::visibility::CpuVisibilityScopes;
+pub use coverage::{
+    StaticMeshCanonicalRows, StaticMeshCanonicalRun, StaticMeshCoverageBasis,
+    StaticMeshCoverageSlab, StaticMeshPromotionCandidate, StaticMeshPromotionCoverage,
+    StaticMeshPromotionPreparation, StaticMeshStockCoverage, StaticMeshStockRoster,
+    StaticMeshSubmittedCover,
+};
 pub use cut::{StaticMeshCutScope, StaticMeshPrimaryCut};
 type Address = (Entity, Option<StaticMeshCutScope>);
 mod lease;
@@ -42,6 +49,7 @@ pub struct StaticMeshPrimaryPacket(Arc<Membership>);
 struct Membership {
     generation: NonZeroU64,
     sources: MainEntityHashSet,
+    canonical_stock: Option<StaticMeshStockRoster>,
     overlap: CpuVisibilitySelection,
     proxy_only: CpuVisibilitySelection,
     recovery: bevy_camera::visibility::CpuVisibilityRecovery,
@@ -179,10 +187,22 @@ impl StaticMeshPrimaryPacket {
             recovery,
             authority: Arc::default(),
             sources: members,
+            canonical_stock: None,
             aliases: aliases.into_boxed_slice(),
             tier_aliases,
             tier_visibility,
         })))
+    }
+
+    /// Attach the original physical-draw to canonical-row mapping at initial
+    /// authoring, before sharing this packet with cameras/render systems.
+    pub fn with_stock_roster(mut self, roster: StaticMeshStockRoster) -> Option<Self> {
+        let p = Arc::get_mut(&mut self.0)?;
+        if !roster.permits(&p.sources) {
+            return None;
+        }
+        p.canonical_stock = Some(roster);
+        Some(self)
     }
 
     /// The owner may extend a newly constructed packet with the lifetime of
@@ -198,6 +218,11 @@ impl StaticMeshPrimaryPacket {
         };
         if old.0.authority.withdrawn.load(Ordering::Acquire)
             || next.generation != old.0.generation
+            || !match (&next.canonical_stock, &old.0.canonical_stock) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same(b),
+                _ => false,
+            }
             || next.sources != old.0.sources
             || !((before.children.is_empty()
                 && !after.children.is_empty()
@@ -353,15 +378,38 @@ struct Current {
 struct EyeState {
     selected: Option<StaticMeshRangeFrontier>,
     leased: Option<StaticMeshRangeFrontier>,
+    stock: DrawCounters,
+    delta: DrawCounters,
+}
+
+#[derive(Default)]
+struct DrawCounters {
     draws: [core::sync::atomic::AtomicU32; 6],
     instances: [AtomicU64; 6],
     indices: [AtomicU64; 6],
+}
+impl DrawCounters {
+    fn observe(&self, i: usize, count: u32, instances: u32) {
+        self.draws[i].fetch_add(1, Ordering::Relaxed);
+        self.instances[i].fetch_add(instances.into(), Ordering::Relaxed);
+        self.indices[i].fetch_add(u64::from(count) * u64::from(instances), Ordering::Relaxed);
+    }
+    fn read(&self) -> StaticMeshSourceReceipt {
+        StaticMeshSourceReceipt {
+            draws: core::array::from_fn(|i| self.draws[i].load(Ordering::Relaxed)),
+            instances: core::array::from_fn(|i| self.instances[i].load(Ordering::Relaxed)),
+            index_references: core::array::from_fn(|i| self.indices[i].load(Ordering::Relaxed)),
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct PrimaryFrame {
     eyes: HashMap<Address, Current>,
     present: std::collections::HashSet<Address>,
+    previews: HashMap<Address, (RetainedViewEntity, StaticMeshPromotionCandidate)>,
+    preview_members: HashMap<(Entity, MainEntity), Address>,
+    preview_stock: HashMap<(Entity, MainEntity), Address>,
     members: EntityHashMap<MainEntityHashMap<Option<StaticMeshCutScope>>>,
     views: HashMap<RetainedViewEntity, Entity>,
     changed: HashMap<RetainedViewEntity, MainEntityHashSet>,
@@ -429,6 +477,65 @@ impl PrimaryFrame {
         }
     }
 
+    fn set_preview(
+        &mut self,
+        address: Address,
+        view: RetainedViewEntity,
+        proposed: Option<&StaticMeshPromotionCandidate>,
+    ) {
+        if self
+            .previews
+            .get(&address)
+            .is_some_and(|(v, p)| *v == view && proposed.is_some_and(|q| p.same(q)))
+        {
+            return;
+        }
+        self.clear_preview(address);
+        if let Some(p) = proposed {
+            for &id in p.aliases() {
+                self.preview_members.insert((address.0, id), address);
+            }
+            for d in p.proposal().delta() {
+                self.preview_stock.insert((address.0, d.draw), address);
+            }
+            self.changed
+                .entry(view)
+                .or_default()
+                .extend(p.proposal().delta().iter().map(|d| d.draw));
+            self.changed
+                .entry(view)
+                .or_default()
+                .extend(p.aliases().iter().copied());
+            self.previews.insert(address, (view, p.clone()));
+        }
+    }
+    fn clear_preview(&mut self, address: Address) {
+        if let Some((view, old)) = self.previews.remove(&address) {
+            for d in old.proposal().delta() {
+                let key = (address.0, d.draw);
+                if self.preview_stock.get(&key) == Some(&address) {
+                    self.preview_stock.remove(&key);
+                }
+            }
+            self.changed
+                .entry(view)
+                .or_default()
+                .extend(old.proposal().delta().iter().map(|d| d.draw));
+            for &id in old.aliases() {
+                let key = (address.0, id);
+                if self.preview_members.get(&key) == Some(&address) {
+                    self.preview_members.remove(&key);
+                }
+            }
+            self.changed
+                .entry(view)
+                .or_default()
+                .extend(old.aliases().iter().copied());
+        }
+    }
+    fn previews_alias(&self, eye: Entity, id: MainEntity) -> bool {
+        self.preview_members.contains_key(&(eye, id))
+    }
     fn changed_members(
         ids: &mut MainEntityHashSet,
         from: &StaticMeshPrimaryPacket,
@@ -451,6 +558,16 @@ impl PrimaryFrame {
     }
 
     fn finish(&mut self) {
+        let stale: Vec<_> = self
+            .previews
+            .keys()
+            .filter(|key| !self.present.contains(*key))
+            .copied()
+            .collect();
+        for key in stale {
+            self.clear_preview(key);
+        }
+
         self.eyes.retain(|eye, old| {
             let present = self.present.contains(eye);
             if !present {
@@ -511,7 +628,10 @@ pub(in crate::render::mesh) fn extract_primary(
             continue;
         }
         let mut add = |packet: &StaticMeshPrimaryPacket,
+                       preview: Option<&StaticMeshPromotionCandidate>,
                        selection: Option<&CpuVisibilitySelection>| {
+            let view = RetainedViewEntity::new(main.into(), None, 0);
+            frame.set_preview(packet.address(eye), view, preview);
             frame.update(Current {
                 eye,
                 view: RetainedViewEntity::new(main.into(), None, 0),
@@ -525,10 +645,10 @@ pub(in crate::render::mesh) fn extract_primary(
         };
         if let (Some(cut), Some(scopes)) = (cut, scopes) {
             for (&key, slot) in &cut.slots {
-                add(&slot.packet, scopes.get(key));
+                add(&slot.packet, slot.preview.as_ref(), scopes.get(key));
             }
         } else if let Some(packet) = packet.filter(|p| p.bind_scope(None)) {
-            add(packet, selection);
+            add(packet, None, selection);
         }
     }
     frame.finish();
@@ -590,10 +710,25 @@ impl StaticMeshPacketPhases<'_, '_> {
         if !current.overlap || !Arc::ptr_eq(&packet.0, &current.packet.0) {
             return None;
         }
+        self.recipes_for(&packet.0.sources, sources)
+    }
+
+    fn recipes_for(
+        &self,
+        expected: &MainEntityHashSet,
+        sources: impl IntoIterator<
+            Item = (
+                MainEntity,
+                Option<AssetId<Mesh>>,
+                AssetId<StandardMaterial>,
+                u32,
+            ),
+        >,
+    ) -> Option<StaticMeshSourceRecipes> {
         let mut seen = MainEntityHashSet::default();
         let mut result = StaticMeshSourceRecipes::default();
         for (id, mesh, material, instances) in sources {
-            if instances == 0 || !packet.0.sources.contains(&id) || !seen.insert(id) {
+            if instances == 0 || !expected.contains(&id) || !seen.insert(id) {
                 return None;
             }
             let Some(material) = self.materials.get(material.untyped()) else {
@@ -655,7 +790,7 @@ impl StaticMeshPacketPhases<'_, '_> {
                 result.deferred_mask += 1;
             }
         }
-        (seen.len() == packet.0.sources.len()).then_some(result)
+        (seen.len() == expected.len()).then_some(result)
     }
 
     /// Revalidate the complete source partition on an inward transition. Culled
@@ -680,6 +815,24 @@ impl StaticMeshPacketPhases<'_, '_> {
         if !current.overlap || !Arc::ptr_eq(&current.packet.0, &packet.0) {
             return None;
         }
+        self.ready_for(current, rows, &packet.0.sources, sources)
+    }
+
+    fn ready_for(
+        &self,
+        current: &Current,
+        rows: &StaticMeshInstanceBuffers,
+        expected: &MainEntityHashSet,
+        sources: impl IntoIterator<
+            Item = (
+                MainEntity,
+                Option<AssetId<Mesh>>,
+                AssetId<StandardMaterial>,
+                u32,
+            ),
+        >,
+    ) -> Option<(usize, usize)> {
+        let eye = current.eye;
         let visible = self.visible.get(eye).ok()?.get::<Mesh3d>()?;
         let mut seen = MainEntityHashSet::default();
         let mut count = 0;
@@ -687,7 +840,7 @@ impl StaticMeshPacketPhases<'_, '_> {
             if visible.entities_gpu_culling.contains_key(&id) {
                 return None;
             }
-            if instances == 0 || !packet.0.sources.contains(&id) || !seen.insert(id) {
+            if instances == 0 || !expected.contains(&id) || !seen.insert(id) {
                 return None;
             }
             if visible
@@ -794,7 +947,7 @@ impl StaticMeshPacketPhases<'_, '_> {
             }
             count += 1;
         }
-        (seen.len() == packet.0.sources.len()).then(|| (count, seen.len() - count))
+        (seen.len() == expected.len()).then(|| (count, seen.len() - count))
     }
 
     fn prepared_alias(
@@ -858,17 +1011,23 @@ impl StaticMeshPacketPhases<'_, '_> {
 
 impl StaticMeshInstanceBuffers {
     pub(super) fn reserves_primary_ranges(&self, eye: Entity, ids: &[MainEntity]) -> bool {
-        ids.iter().any(|id| {
-            self.primary
-                .for_member(eye, *id)
-                .is_some_and(|s| s.packet.0.aliases.binary_search(id).is_ok())
-        })
+        ids.iter().any(|&id| self.primary.previews_alias(eye, id))
+            || ids.iter().any(|id| {
+                self.primary
+                    .for_member(eye, *id)
+                    .is_some_and(|s| s.packet.0.aliases.binary_search(id).is_ok())
+            })
     }
 
     pub(crate) fn primary_source(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
         self.primary
-            .for_view(view, id)
-            .is_some_and(|s| s.packet.0.sources.contains(&id))
+            .views
+            .get(&view)
+            .is_some_and(|&eye| self.primary.preview_stock.contains_key(&(eye, id)))
+            || self
+                .primary
+                .for_view(view, id)
+                .is_some_and(|s| s.packet.0.sources.contains(&id))
     }
 
     /// A named deferred alias supplies all model rows itself. Its phase item
@@ -876,8 +1035,13 @@ impl StaticMeshInstanceBuffers {
     /// preprocessing output, including for other entities sharing its bin.
     pub(crate) fn primary_alias(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
         self.primary
-            .for_view(view, id)
-            .is_some_and(|s| s.packet.0.aliases.binary_search(&id).is_ok())
+            .views
+            .get(&view)
+            .is_some_and(|&eye| self.primary.previews_alias(eye, id))
+            || self
+                .primary
+                .for_view(view, id)
+                .is_some_and(|s| s.packet.0.aliases.binary_search(&id).is_ok())
     }
 
     pub(in crate::render::mesh) fn admitted_deferred_alias<P: PhaseItem>(
@@ -975,6 +1139,11 @@ impl StaticMeshInstanceBuffers {
     }
 
     pub(super) fn primary_blocks<P: PhaseItem>(&self, eye: Option<Entity>, id: MainEntity) -> bool {
+        if eye.is_some_and(|eye| self.primary.previews_alias(eye, id))
+            && stock_planar_lods::static_color_phase::<P>().is_some()
+        {
+            return true;
+        }
         let Some(current) = eye.and_then(|eye| self.primary.for_member(eye, id)) else {
             return false;
         };
@@ -1006,19 +1175,26 @@ impl StaticMeshInstanceBuffers {
         count: u32,
         instances: u32,
     ) {
-        let Some(current) = eye.and_then(|eye| self.primary.for_member(eye, id)) else {
+        let Some(eye) = eye else { return };
+        let delta = self
+            .primary
+            .preview_stock
+            .get(&(eye, id))
+            .and_then(|key| self.primary.eyes.get(key));
+        let counters = if let Some(current) = delta {
+            &current.state.delta
+        } else if let Some(current) = self
+            .primary
+            .for_member(eye, id)
+            .filter(|s| s.packet.0.sources.contains(&id))
+        {
+            &current.state.stock
+        } else {
             return;
         };
-        if !current.packet.0.sources.contains(&id) {
-            return;
+        if let Some(i) = stock_planar_lods::static_color_phase::<P>() {
+            counters.observe(i, count, instances);
         }
-        let Some(i) = stock_planar_lods::static_color_phase::<P>() else {
-            return;
-        };
-        current.state.draws[i].fetch_add(1, Ordering::Relaxed);
-        current.state.instances[i].fetch_add(instances.into(), Ordering::Relaxed);
-        current.state.indices[i]
-            .fetch_add(u64::from(count) * u64::from(instances), Ordering::Relaxed);
     }
 
     pub fn primary_source_receipt(
@@ -1027,13 +1203,26 @@ impl StaticMeshInstanceBuffers {
         packet: &StaticMeshPrimaryPacket,
     ) -> Option<StaticMeshSourceReceipt> {
         let current = self.primary.eyes.get(&packet.address(eye))?;
-        Arc::ptr_eq(&current.packet.0, &packet.0).then(|| StaticMeshSourceReceipt {
-            draws: core::array::from_fn(|i| current.state.draws[i].load(Ordering::Relaxed)),
-            instances: core::array::from_fn(|i| current.state.instances[i].load(Ordering::Relaxed)),
-            index_references: core::array::from_fn(|i| {
-                current.state.indices[i].load(Ordering::Relaxed)
-            }),
-        })
+        Arc::ptr_eq(&current.packet.0, &packet.0).then(|| current.state.stock.read())
+    }
+
+    /// Successful actual ordinary indexed draws for the newly claimed stock
+    /// group, while it still owns physical output during dark preparation.
+    pub fn promotion_stock_receipt(
+        &self,
+        eye: Entity,
+        candidate: &StaticMeshPromotionCandidate,
+    ) -> Option<StaticMeshSourceReceipt> {
+        let address = candidate.proposal().outgoing().packet.address(eye);
+        let (_, p) = self.primary.previews.get(&address)?;
+        p.same(candidate)
+            .then(|| {
+                self.primary
+                    .eyes
+                    .get(&address)
+                    .map(|c| c.state.delta.read())
+            })
+            .flatten()
     }
 }
 

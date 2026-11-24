@@ -21,6 +21,7 @@ pub struct StaticMeshInstanceRange {
     poses: Weak<[Affine3A]>,
     rows: Range<u32>,
     partition: Option<Arc<Partition>>,
+    canonical: Option<StaticMeshCanonicalRows>,
 }
 
 impl StaticMeshInstanceRange {
@@ -43,9 +44,16 @@ impl StaticMeshInstanceRange {
             poses: storage.pose_lifetime(),
             rows,
             partition: None,
+            canonical: None,
         })
     }
 
+    /// Attach the canonical row order recorded in the same gather operation
+    /// that built this model range. Every absolute row must be accounted for.
+    pub fn with_canonical_rows(mut self, rows:StaticMeshCanonicalRows)->Option<Self>{
+        if rows.row_count()!=self.rows.end-self.rows.start{return None}
+        self.canonical=Some(rows);Some(self)
+    }
     /// Borrow the same physical owner and partition for a different direct eye.
     /// Publish the returned representative in that eye's own visibility/phase transaction.
     pub fn for_eye(&self, eye: Entity) -> Self {
@@ -57,6 +65,7 @@ impl StaticMeshInstanceRange {
             poses: self.poses.clone(),
             rows: self.rows.clone(),
             partition: self.partition.clone(),
+            canonical:self.canonical.clone(),
         }
     }
     /// Makes this representative eligible for a packet-wide parent/children choice.
@@ -143,6 +152,7 @@ pub(super) struct Candidate {
     pub(super) ready: Option<Range<u32>>,
     submitted_color: AtomicBool,
     partition: Option<FramePartition>,
+    pub(super) canonical:Option<StaticMeshCanonicalRows>,
 }
 
 impl Candidate {
@@ -451,6 +461,7 @@ pub(in crate::render::mesh) fn extract_ranges(
                 rows: selection.rows.clone(),
                 ready: None,
                 submitted_color: AtomicBool::new(false),
+                canonical:selection.canonical.clone(),
                 partition: selection.partition.clone().map(|source| FramePartition {
                     source,
                     choice: None,

@@ -64,6 +64,7 @@ pub struct CpuVisibilityScopes {
     unclaimed: EntityHashSet,
     initialized: bool,
     selected: BTreeMap<NonZeroU64, CpuVisibilitySelection>,
+    staged: BTreeMap<NonZeroU64, CpuVisibilitySelection>,
     residual: BTreeMap<NonZeroU64, CpuVisibilitySelection>,
 }
 
@@ -77,6 +78,7 @@ impl CpuVisibilityScopes {
         self.footprints.clear();
         self.selected.clear();
         self.residual.clear();
+        self.staged.clear();
     }
     pub fn get(&self, key: NonZeroU64) -> Option<&CpuVisibilitySelection> {
         self.selected.get(&key)
@@ -108,6 +110,24 @@ impl CpuVisibilityScopes {
     pub(super) fn unclaimed(&self) -> impl Iterator<Item = &Entity> {
         self.unclaimed.iter()
     }
+    /// Additional list-only aliases waiting for independent preparation.
+    /// Physical submission remains the renderer owner's responsibility.
+    pub fn set_staged(&mut self, key: NonZeroU64, value: Option<&CpuVisibilitySelection>) {
+        match value {
+            Some(value)
+                if self
+                    .staged
+                    .get(&key)
+                    .is_none_or(|p| !p.same_selection(value)) =>
+            {
+                self.staged.insert(key, value.clone());
+            }
+            None => {
+                self.staged.remove(&key);
+            }
+            _ => {}
+        }
+    }
     /// The independently ordinary portion of a mixed authored footprint.
     pub fn set_residual(&mut self, key: NonZeroU64, value: CpuVisibilitySelection) {
         if value.candidates().is_empty() {
@@ -121,7 +141,10 @@ impl CpuVisibilityScopes {
         }
     }
     pub(super) fn sections(&self) -> impl Iterator<Item = &CpuVisibilitySelection> {
-        self.selected.values().chain(self.residual.values())
+        self.selected
+            .values()
+            .chain(self.residual.values())
+            .chain(self.staged.values())
     }
     /// Hand the section back to the ordinary managed remainder.
     pub fn remove(&mut self, key: NonZeroU64) {
@@ -133,6 +156,7 @@ impl CpuVisibilityScopes {
         }
         self.selected.remove(&key);
         self.residual.remove(&key);
+        self.staged.remove(&key);
     }
 }
 

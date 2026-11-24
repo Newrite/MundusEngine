@@ -19,6 +19,7 @@ pub struct StaticMeshPrimaryCut {
     claimed: MainEntityHashMap<StaticMeshCutScope>,
 }
 pub(super) struct Slot {
+    pub(super) preview: Option<StaticMeshPromotionCandidate>,
     pub(super) packet: StaticMeshPrimaryPacket,
     pub(super) intent: Option<StaticMeshPrimaryIntent>,
     pub(super) residual: CpuVisibilitySelection,
@@ -98,6 +99,11 @@ impl StaticMeshPrimaryCut {
                 .filter(|id| !packet.0.sources.contains(&MainEntity::from(*id))),
         );
         if let Some(old) = old {
+            if let Some(preview) = &old.preview {
+                for id in preview.aliases() {
+                    self.claimed.remove(id);
+                }
+            }
             for alias in &old.packet.0.aliases {
                 self.claimed.remove(alias);
             }
@@ -113,6 +119,7 @@ impl StaticMeshPrimaryCut {
         self.slots.insert(
             key,
             Slot {
+                preview: None,
                 packet,
                 intent: None,
                 complete,
@@ -120,6 +127,55 @@ impl StaticMeshPrimaryCut {
             },
         );
         true
+    }
+
+    /// Prepare a strict superset while the outgoing footprint still emits.
+    /// Delta stock remains ordinary. Only distinct incoming alias bindings
+    /// may be reserved. A rejected proposal leaves any previous one intact.
+    pub fn preview_promotion(
+        &mut self,
+        key: StaticMeshCutScope,
+        proposal: Arc<StaticMeshPromotionCoverage>,
+        aliases: Box<[MainEntity]>,
+    ) -> Option<StaticMeshPromotionCandidate> {
+        let slot = self.slots.get_mut(&key)?;
+        if !Arc::ptr_eq(&proposal.outgoing().packet.0, &slot.packet.0)
+            || slot.packet.0.authority.withdrawn.load(Ordering::Acquire)
+            || proposal.delta().iter().any(|d| {
+                slot.residual
+                    .candidates()
+                    .binary_search(&d.draw.id())
+                    .is_err()
+            })
+        {
+            return None;
+        }
+        let next = StaticMeshPromotionCandidate::new(proposal, aliases)?;
+        if next.aliases().iter().any(|id| {
+            self.claimed.contains_key(id)
+                && slot
+                    .preview
+                    .as_ref()
+                    .is_none_or(|p| p.aliases().binary_search(id).is_err())
+        }) {
+            return None;
+        }
+        if let Some(old) = slot.preview.take() {
+            for id in old.aliases() {
+                self.claimed.remove(id);
+            }
+        }
+        self.claimed
+            .extend(next.aliases().iter().map(|&id| (id, key)));
+        slot.preview = Some(next.clone());
+        Some(next)
+    }
+    pub fn cancel_promotion(&mut self, key: StaticMeshCutScope) {
+        if let Some(p) = self.slots.get_mut(&key).and_then(|s| s.preview.take()) {
+            for id in p.aliases() {
+                self.claimed.remove(id);
+            }
+        }
     }
 
     /// A missing request selects stock overlap for this footprint alone.
@@ -145,6 +201,7 @@ impl StaticMeshPrimaryCut {
     /// managed-stock index restores the original entities even if another
     /// camera continues to own their managed marker.
     pub fn detach(&mut self, key: StaticMeshCutScope, selections: &mut CpuVisibilityScopes) {
+        self.cancel_promotion(key);
         if let Some(old) = self.slots.remove(&key) {
             old.packet.withdraw_steady();
             for &id in old.complete.candidates() {

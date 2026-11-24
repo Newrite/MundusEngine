@@ -344,6 +344,7 @@ fn propose(
                             ),
                         );
                     }
+                    scopes.set_staged(key, slot.preview.as_ref().map(|p| &p.0.selection));
                     scopes.set_footprint(key, &slot.complete);
                     scopes.set_residual(key, slot.residual.clone());
                 }
@@ -888,6 +889,7 @@ fn tier_successor_requires_identical_world_model_inputs() {
 
 #[derive(Clone)]
 struct Bucket {
+    canonical: Option<StaticMeshCanonicalRows>,
     model_space: ModelProperties,
     poses: Arc<[Affine3A]>,
     relative: Range<u32>,
@@ -986,6 +988,7 @@ impl StaticMeshPacketPhases<'_, '_> {
         let relative = parent.start.checked_sub(group.range.start)?
             ..parent.end.checked_sub(group.range.start)?;
         Some(Bucket {
+            canonical: c.canonical.clone(),
             model_space: c.source.model,
             main: id,
             poses: group.poses.clone(),
@@ -1016,7 +1019,7 @@ impl StaticMeshPacketPhases<'_, '_> {
     }
 }
 
-struct Published {
+pub(super) struct Published {
     tier: StaticMeshRangeFrontier,
     packet: StaticMeshPrimaryPacket,
     view: RetainedViewEntity,
@@ -1350,6 +1353,164 @@ impl StaticMeshPrimarySteady {
     ) -> Option<StaticMeshRangeFrontier> {
         self.eyes.get(&packet.address(eye))?.frontier(eye, packet)
     }
+    /// Snapshot one actually submitted frontier in canonical row coordinates.
+    /// Only needed when the view owner constructs a different-coverage
+    /// successor. Does not enumerate covered ordinary draws or retain GPU buffers.
+    pub fn submitted_canonical_cover(
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        rows: &StaticMeshInstanceBuffers,
+    ) -> Option<StaticMeshSubmittedCover> {
+        let state = self.eyes.get(&packet.address(eye))?;
+        if !state.submitted_current(eye, packet, rows) {
+            return None;
+        }
+        let f = state.active.as_ref()?;
+        let basis = f.proof.buckets.first()?.canonical.as_ref()?.basis();
+        let draws = f
+            .proof
+            .buckets
+            .iter()
+            .map(|b| Some((b.material_id, b.canonical.as_ref()?)))
+            .collect::<Option<Vec<_>>>()?;
+        let token = StaticMeshSubmittedCover::from_draws(
+            Arc::downgrade(&f.proof),
+            eye,
+            f.application_frame,
+            f.frontier,
+            packet,
+            basis,
+            draws,
+        )?;
+        packet
+            .0
+            .canonical_stock
+            .as_ref()?
+            .certifies(&token)
+            .then_some(token)
+    }
+
+    /// Validate the receipt against the actual outgoing lease for this eye.
+    /// A completed historical frame alone cannot authorize a new transaction.
+    pub fn promotion_outgoing_current(&self, proposal: &StaticMeshPromotionCoverage) -> bool {
+        let from = proposal.outgoing();
+        let Some(f) = self
+            .eyes
+            .get(&from.packet.address(from.eye))
+            .and_then(|s| s.active.as_ref())
+        else {
+            return false;
+        };
+        f.frontier == from.frontier
+            && from.proof.ptr_eq(&Arc::downgrade(&f.proof))
+            && !from.packet.0.authority.withdrawn.load(Ordering::Acquire)
+    }
+
+    /// Revalidate preparation for the exact dark target. This receipt cannot
+    /// change the selected frontier. Only the newly covered stock is inspected.
+    /// The caller validates current authored asset authority just as for stage().
+    pub fn prepared_promotion(
+        &self,
+        candidate: &StaticMeshPromotionCandidate,
+        rows: &StaticMeshInstanceBuffers,
+        phases: &StaticMeshPacketPhases,
+        stock: impl IntoIterator<
+            Item = (
+                MainEntity,
+                Option<AssetId<Mesh>>,
+                AssetId<StandardMaterial>,
+                u32,
+            ),
+        >,
+    ) -> Option<StaticMeshPromotionPreparation> {
+        let proposal = candidate.proposal();
+        if !self.promotion_outgoing_current(proposal) {
+            return None;
+        }
+        let origin = proposal.outgoing();
+        let address = origin.packet.address(origin.eye);
+        let (view, preview) = rows.primary.previews.get(&address)?;
+        let current = rows.primary.eyes.get(&address)?;
+        if !preview.same(candidate)
+            || current.view != *view
+            || !Arc::ptr_eq(&current.packet.0, &origin.packet.0)
+        {
+            return None;
+        }
+        let bound: Vec<_> = stock
+            .into_iter()
+            .take(proposal.delta().len().checked_add(1)?)
+            .collect();
+        if bound.len() != proposal.delta().len() {
+            return None;
+        }
+        for &(id, _, mat, count) in &bound {
+            let i = proposal
+                .delta()
+                .binary_search_by_key(&id, |d| d.draw)
+                .ok()?;
+            let expected = &proposal.delta()[i];
+            if mat != expected.material || count != expected.rows.row_count() {
+                return None;
+            }
+        }
+        if !phases
+            .recipes_for(&proposal.delta_ids, bound.iter().copied())?
+            .all_deferred()
+        {
+            return None;
+        }
+        let (visible, culled) =
+            phases.ready_for(current, rows, &proposal.delta_ids, bound.iter().copied())?;
+        let state = self.eyes.get(&address)?;
+        let active = state.active.as_ref()?;
+        if active
+            .proof
+            .sample
+            .planar
+            .as_ref()
+            .is_some_and(|p| state.confirmed != Some(p.request.link))
+        {
+            return None;
+        }
+        // In this narrow path all incoming representatives must preserve the
+        // same world model transform, flags and tag as the submitted aliases.
+        let model = active.proof.buckets.first()?.model_space;
+        if active.proof.buckets.iter().any(|b| b.model_space != model) {
+            return None;
+        }
+        let buckets = candidate
+            .aliases()
+            .iter()
+            .map(|&id| phases.lease_bucket(current, rows, id))
+            .collect::<Option<Vec<_>>>()?;
+        if buckets.iter().any(|b| b.model_space != model) {
+            return None;
+        }
+        let actual = buckets
+            .iter()
+            .map(|b| Some((b.material_id, b.canonical.as_ref()?)))
+            .collect::<Option<Vec<_>>>()?;
+        if !proposal.matches(actual) {
+            return None;
+        }
+        let mut indices = 0u64;
+        for b in &buckets {
+            indices = indices.checked_add(
+                u64::from(b.parent.end - b.parent.start)
+                    .checked_mul(u64::from(b.indices.end - b.indices.start))?,
+            )?;
+        }
+        Some(StaticMeshPromotionPreparation {
+            application_frame: active.application_frame,
+            preparing_aliases: buckets.len(),
+            candidate_indices: indices,
+            visible_stock: visible,
+            culled_stock: culled,
+        })
+    }
+
     pub fn is_exclusive(&self, eye: Entity, packet: &StaticMeshPrimaryPacket) -> bool {
         self.frontier(eye, packet).is_some()
     }
@@ -1597,11 +1758,16 @@ impl EyeLease {
         };
         self.work.stage_source_inputs += sources.len();
         if sources.len() != roster.draws.len()
-            || sources.iter().any(|&(id, mesh, mat, _)| {
-                !roster
-                    .draws
-                    .get(&id)
-                    .is_some_and(|&(m, a)| Some(m) == mesh && a == mat)
+            || sources.iter().any(|&(id, mesh, mat, count)| {
+                packet
+                    .0
+                    .canonical_stock
+                    .as_ref()
+                    .is_some_and(|stock| !stock.binding(id, mat, count))
+                    || !roster
+                        .draws
+                        .get(&id)
+                        .is_some_and(|&(m, a)| Some(m) == mesh && a == mat)
             })
             || !phases
                 .source_recipes(eye, packet, rows, sources.iter().copied())
