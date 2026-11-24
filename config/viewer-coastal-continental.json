@@ -56,14 +56,7 @@
   "main_spatial_middle_lod": true,
   "main_spatial_visual_projection": true,
   "main_forest_distance_lod": {
-    "mesh_ids": [
-      "alpine-snag-crown", "alpine-snag-trunk",
-      "coast-spruce-crown", "coast-spruce-trunk",
-      "highland-fir-crown", "highland-fir-trunk",
-      "silver-birch-crown", "silver-birch-trunk",
-      "valley-oak-crown", "valley-oak-trunk",
-      "woody-alder-crown", "woody-alder-trunk"
-    ],
+    "category": "forest-tree",
     "lod1_distance_m": 100,
     "lod2_distance_m": 250
   },
