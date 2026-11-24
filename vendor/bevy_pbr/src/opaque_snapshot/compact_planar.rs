@@ -31,7 +31,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -342,6 +342,88 @@ pub struct CompactPlanarTarget {
     view_bind: BindGroup,
     geometry: Option<BoundGeometry>,
     active: Option<ActiveDonor>,
+    held: Option<HeldContent>,
+}
+
+/// Enables exact reuse of an already submitted compact donor image.
+#[derive(Resource, Default, Debug)]
+pub struct CompactPlanarHeldReuse;
+
+#[derive(PartialEq)]
+struct HeldKey {
+    receiver: CompactPlanarReceiver,
+    plane: u32,
+    view: [u32; 16],
+    projection: [u32; 16],
+    exposure: u32,
+    pipeline: RenderPipelineId,
+}
+
+impl HeldKey {
+    fn new(
+        receiver: &CompactPlanarReceiver,
+        optics: &CompactPlanarOptics,
+        pipeline: RenderPipelineId,
+    ) -> Self {
+        // The writer uses unjittered optics, exposure and immutable geometry.
+        // Water applies its current wave and sampling inputs downstream.
+        Self {
+            receiver: *receiver,
+            plane: receiver.plane_height.to_bits(),
+            view: optics
+                .world_from_view
+                .to_matrix()
+                .to_cols_array()
+                .map(f32::to_bits),
+            projection: optics.clip_from_view.to_cols_array().map(f32::to_bits),
+            exposure: optics.exposure.to_bits(),
+            pipeline,
+        }
+    }
+}
+
+struct HeldContent {
+    key: HeldKey,
+    writer_frame: AtomicU64,
+    complete: Arc<AtomicBool>,
+    reuse_reported: AtomicBool,
+}
+
+impl HeldContent {
+    fn new(key: HeldKey) -> Self {
+        Self {
+            key,
+            writer_frame: AtomicU64::new(0),
+            complete: Arc::new(AtomicBool::new(false)),
+            reuse_reported: AtomicBool::new(false),
+        }
+    }
+
+    fn matching_or_new(old: &mut Option<Self>, key: Option<HeldKey>) {
+        if old.as_ref().map(|content| &content.key) != key.as_ref() {
+            *old = key.map(Self::new);
+        }
+    }
+
+    fn completed_writer(&self) -> Option<u64> {
+        self.complete
+            .load(Ordering::Acquire)
+            .then(|| self.writer_frame.load(Ordering::Acquire) - 1)
+    }
+
+    fn watch_writer(&self, frame: u32, ctx: &mut RenderContext) {
+        // Matching writes in flight run on the same queue with identical
+        // inputs. Keep the first actual writer until the key changes.
+        if self
+            .writer_frame
+            .compare_exchange(0, u64::from(frame) + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let complete = self.complete.clone();
+            ctx.command_encoder()
+                .on_submitted_work_done(move || complete.store(true, Ordering::Release));
+        }
+    }
 }
 
 struct BoundGeometry {
@@ -386,6 +468,7 @@ impl CompactPlanarTarget {
     fn park(&mut self) {
         self.active = None;
         self.geometry = None;
+        self.held = None;
     }
 }
 
@@ -530,6 +613,7 @@ fn prepare(
     previous: Query<Entity, With<CompactPlanarTarget>>,
     requested: Query<Entity, With<CompactPlanarReceiver>>,
     packets: Query<Entity, With<PreparedCompactPlanarDonor>>,
+    reuse_held: Option<Res<CompactPlanarHeldReuse>>,
 ) {
     retiring.release_completed();
     for entity in &requested {
@@ -615,6 +699,9 @@ fn prepare(
             receiver: *receiver,
             pipeline: render_pipeline.clone(),
         };
+        let held = reuse_held
+            .as_ref()
+            .map(|_| HeldKey::new(receiver, &optics, render_pipeline.id()));
         let uniform = optics.uniform(eye, receiver.size, frame.0);
         if let Some(target) = &mut target
             && target
@@ -624,6 +711,7 @@ fn prepare(
         {
             target.uniform.set(uniform);
             target.uniform.write_buffer(&device, &queue);
+            HeldContent::matching_or_new(&mut target.held, held);
             target.active = Some(active);
             continue;
         }
@@ -675,6 +763,7 @@ fn prepare(
             target.uniform.set(uniform);
             target.uniform.write_buffer(&device, &queue);
             target.geometry = Some(geometry);
+            target.held = held.map(HeldContent::new);
             target.active = Some(active);
             continue;
         }
@@ -712,6 +801,7 @@ fn prepare(
             view_bind,
             geometry: Some(geometry),
             active: Some(active),
+            held: held.map(HeldContent::new),
         });
     }
 }
@@ -725,6 +815,17 @@ fn record(
     let Some((active, bound)) = target.current(frame.0, receiver) else {
         return;
     };
+    if let Some((held, writer)) = target
+        .held
+        .as_ref()
+        .and_then(|held| Some((held, held.completed_writer()?)))
+    {
+        if !held.reuse_reported.swap(true, Ordering::Relaxed) {
+            tracing::info!(app_frame = frame.0, writer, eye = receiver.eye.to_bits(),
+                target = ?target.color_texture.id(), "compact held image reused");
+        }
+        return;
+    }
     let diagnostics = ctx.diagnostic_recorder();
     let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("compact planar donor"),
@@ -747,7 +848,7 @@ fn record(
         }),
         ..Default::default()
     });
-    let span = diagnostics.as_deref().map(|recorder| {
+    let mut span = diagnostics.as_deref().map(|recorder| {
         recorder.camera_job(
             &mut pass,
             "compact_planar_donor",
@@ -772,8 +873,13 @@ fn record(
             draw.instances.clone(),
         );
     }
-    if let Some(span) = span {
+    if let Some(span) = span.take() {
         span.end(&mut pass);
+    }
+    drop(span);
+    drop(pass);
+    if let Some(held) = &target.held {
+        held.watch_writer(frame.0, &mut ctx);
     }
 }
 
@@ -797,6 +903,32 @@ mod tests {
             size: UVec2::new(128, 64),
             target_bytes: NonZeroU64::new(128 * 64 * 12).unwrap(),
         }
+    }
+
+    #[test]
+    fn completed_writer_belongs_only_to_identical_donor_inputs() {
+        let mut world = World::new();
+        let eye = world.spawn_empty().id();
+        let room = world.spawn_empty().id();
+        let mut receiver = receiver(eye, room);
+        let optics = CompactPlanarOptics {
+            world_from_view: Transform::IDENTITY,
+            clip_from_view: Mat4::IDENTITY,
+            exposure: 1.0,
+        };
+        let pipeline = RenderPipelineId::new();
+        let mut held = Some(HeldContent::new(HeldKey::new(&receiver, &optics, pipeline)));
+        let prior = held.as_ref().unwrap();
+        prior.writer_frame.store(42, Ordering::Release);
+        let completion = prior.complete.clone();
+        assert_eq!(prior.completed_writer(), None);
+        HeldContent::matching_or_new(&mut held, Some(HeldKey::new(&receiver, &optics, pipeline)));
+        completion.store(true, Ordering::Release);
+        assert_eq!(held.as_ref().unwrap().completed_writer(), Some(41));
+
+        receiver.shade_generation = NonZeroU64::new(2).unwrap();
+        HeldContent::matching_or_new(&mut held, Some(HeldKey::new(&receiver, &optics, pipeline)));
+        assert_eq!(held.unwrap().completed_writer(), None);
     }
 
     #[test]

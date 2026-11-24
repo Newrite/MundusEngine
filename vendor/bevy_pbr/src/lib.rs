@@ -86,9 +86,9 @@ pub use opaque_snapshot::{
 };
 pub use opaque_snapshot::PlanarBinding;
 pub use opaque_snapshot::compact_planar::{
-    CompactPlanarDonorPass, CompactPlanarDraw, CompactPlanarGeometry, CompactPlanarMaterial,
-    CompactPlanarOptics, CompactPlanarReceiver, CompactPlanarTarget, PreparedCompactPlanarDonor,
-    PublishCompactPlanarDonor, install_compact_planar,
+    CompactPlanarDonorPass, CompactPlanarDraw, CompactPlanarGeometry, CompactPlanarHeldReuse,
+    CompactPlanarMaterial, CompactPlanarOptics, CompactPlanarReceiver, CompactPlanarTarget,
+    PreparedCompactPlanarDonor, PublishCompactPlanarDonor, install_compact_planar,
 };
 pub use opaque_snapshot::PlanarSurfaceSource;
 pub use transmission::*;

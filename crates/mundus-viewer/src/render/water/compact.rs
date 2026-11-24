@@ -17,7 +17,7 @@ use bevy::{
     ecs::entity::ContainsEntity,
     light::GlobalAmbientLight,
     pbr::{
-        CompactPlanarGeometry, CompactPlanarOptics, CompactPlanarReceiver,
+        CompactPlanarGeometry, CompactPlanarHeldReuse, CompactPlanarOptics, CompactPlanarReceiver,
         PreparedCompactPlanarDonor, PublishCompactPlanarDonor, WaterEyeTarget,
     },
     prelude::*,
@@ -146,6 +146,9 @@ pub(super) fn install(app: &mut App, policy: CompactPlanarPolicy) {
         );
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(Render, publish_ready.in_set(PublishCompactPlanarDonor));
+        if policy.reuse_held_image {
+            render.init_resource::<CompactPlanarHeldReuse>();
+        }
         if let Some(cached) = cached.filter(|donor| donor.policy == policy.donor_cache) {
             uploader::install(render, Arc::new(cached));
         }

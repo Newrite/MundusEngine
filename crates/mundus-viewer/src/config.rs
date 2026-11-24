@@ -330,6 +330,8 @@ pub(crate) struct CompactPlanarPolicy {
     _version: u32,
     pub resolution_divisor: NonZeroU32,
     pub target_bytes: NonZeroU64,
+    #[serde(default)]
+    pub reuse_held_image: bool,
     pub donor_cache: CompactDonorCache,
 }
 
