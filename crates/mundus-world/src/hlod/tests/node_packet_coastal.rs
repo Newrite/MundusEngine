@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,11 @@ use crate::hlod::node_packet::{
 };
 use crate::hlod::service::{HlodProductService, HlodProductTarget, HlodPublicationGrant};
 use crate::hlod::{HlodLevel, HlodNode, HlodReadBudget};
-use crate::{BaseAlpha, Bounds, Placement, PlacementPages, WORLD_INDEX_KEY, WorldIndex};
+use crate::placement_overrides::{self, PlacementOverride};
+use crate::{
+    BaseAlpha, Bounds, PackedPlacementSource, Placement, PlacementPages, PlacementResolveBudget,
+    WORLD_INDEX_KEY, WorldIndex,
+};
 
 const MOUNTS: [&str; 3] = [
     "target/cooked-placement-pages/coastal-pack",
@@ -37,6 +41,268 @@ const FOREST_BASES: [&str; 12] = [
     "woody-alder-trunk",
 ];
 const MESH_LOD: usize = 2;
+
+#[test]
+#[ignore = "requires the pinned Coastal packs via MUNDUS_COASTAL_INPUTS"]
+fn cooked_coastal_forest_packet_batch_reconciles_packed_mod_pair() {
+    let root = PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
+    let temp = tempfile::tempdir_in(root.join("target")).unwrap();
+    let space = "coastal-highlands";
+    let mounts = MOUNTS.map(|path| Mount::packed(&root.join(path)).unwrap());
+    let vfs = Vfs::new(mounts.clone().into());
+    let placement_source = PackedPlacementSource::load(&vfs, 8 << 20).unwrap();
+    let resolve_grant = PlacementResolveBudget {
+        source_bytes: 256 << 20,
+        metadata_bytes: 64 << 20,
+        staged_bytes: 512 << 20,
+        published_bytes: 512 << 20,
+        max_placements: 1 << 20,
+        max_override_ids: 2,
+    };
+    let placement_store = temp.path().join("placements");
+    let cold = placement_source
+        .resolve_if_current(space, &vfs, &placement_store, resolve_grant, || true)
+        .unwrap();
+    assert!(cold.reads.canonical_scene_bytes > 0);
+    let (assets, world) = cold.pages.source();
+    let baseline_resolver = DonorResolver::new(assets, world);
+    let bases = forest_bases(&FOREST_BASES);
+    let recipe = NodePacketRecipe {
+        donor: DonorRecipe {
+            name: "forest-node-packet",
+            version: 1,
+            profile: "coastal-mod-proof",
+            tier: 2,
+        },
+        bases: &bases,
+    };
+    let baseline = NodePacketSource {
+        pages: &cold.pages,
+        resolver: &baseline_resolver,
+        recipe,
+    };
+    let target = HlodProductTarget {
+        world: world.id.clone(),
+        space: space.into(),
+        profile: "coastal-mod-proof".into(),
+        recipe: [3; 32],
+    };
+    let grant = HlodPublicationGrant {
+        metadata_bytes: 64 << 10,
+        product_bytes: 256 << 10,
+        staged_product_bytes: 1 << 20,
+        write_bytes: 2 << 20,
+    };
+    let read = NodePacketReadGrant {
+        product_bytes: 256 << 10,
+        max_rows: 4096,
+        working_bytes: 2 << 20,
+    };
+    let output = temp.path().join("nodes");
+    let open = || HlodProductService::open_node_packets(&output, target.clone(), grant).unwrap();
+    let select = |_: &str| Some(MESH_LOD);
+    let build = |source: NodePacketSource<'_>, parent, request| {
+        NodePacket::build(
+            source.pages,
+            source.resolver,
+            parent,
+            request,
+            source.recipe,
+            select,
+            NodePacketGrant {
+                shard_reads: &mut HlodReadBudget::new(512 << 10),
+                max_rows: 4096,
+            },
+        )
+    };
+    let nodes =
+        [[32, 19], [33, 19], [37, 20]].map(|xz| HlodNode::new(HlodLevel::Cell256, xz).unwrap());
+    let [west, east, control] = nodes;
+    let store = open();
+    let mut prime = store.prepare_batch(baseline, request(1), nodes).unwrap();
+    prime
+        .advance(3, select, || true, |node| build(baseline, node, request(1)))
+        .unwrap();
+    let initial = prime
+        .finish()
+        .unwrap()
+        .publish_if_current(request(1), || true)
+        .unwrap();
+    assert_eq!(initial.stats.entries.written_entries, 7);
+    let store = open();
+    let mut expected = nodes.map(|node| {
+        store
+            .reopen(baseline, node, request(2), read, select)
+            .unwrap()
+            .unwrap()
+            .members()
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<BTreeSet<_>>()
+    });
+    assert_eq!(expected.each_ref().map(BTreeSet::len), [1302, 1702, 310]);
+
+    let ids = ["tree-113725-crown", "tree-113725-trunk"];
+    let pair = cold
+        .pages
+        .pages()
+        .iter()
+        .filter(|page| page.id.cell == east.xz())
+        .flat_map(|page| cold.pages.read_page(page.id).unwrap())
+        .filter(|placement| ids.contains(&placement.id.as_str()));
+    let overlay = coastal_pair_override(temp.path(), &target, pair, west);
+    for id in ids {
+        assert!(expected[1].remove(id));
+        assert!(expected[0].insert(id.into()));
+    }
+    let modded_vfs = Vfs::new(mounts.into_iter().chain([overlay]).collect());
+    let modded = placement_source
+        .resolve_if_current(space, &modded_vfs, &placement_store, resolve_grant, || true)
+        .unwrap();
+    assert_ne!(modded.authority, cold.authority);
+    assert_eq!(modded.reads.canonical_scene_bytes, 0);
+    assert!(modded.reads.override_bytes > 0 && modded.reads.effective_page_bytes > 0);
+    let (assets, world) = modded.pages.source();
+    let mod_resolver = DonorResolver::new(assets, world);
+    let effective = NodePacketSource {
+        pages: &modded.pages,
+        resolver: &mod_resolver,
+        recipe,
+    };
+    for node in [west, east] {
+        assert!(
+            store
+                .reopen(effective, node, request(3), read, select)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        store
+            .reopen(effective, control, request(3), read, select)
+            .unwrap()
+            .is_some()
+    );
+    let mut batch = store
+        .prepare_batch(effective, request(3), [west, east])
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            batch
+                .advance(
+                    1,
+                    select,
+                    || true,
+                    |node| build(effective, node, request(3))
+                )
+                .unwrap(),
+            1
+        );
+    }
+    let committed = batch
+        .finish()
+        .unwrap()
+        .publish_if_current(request(3), || true)
+        .unwrap();
+    assert_eq!(committed.stats.entries.written_entries, 5);
+
+    // Under the same winning mods even the effective resolver may reopen with no source payload.
+    let warm = placement_source
+        .resolve_if_current(
+            space,
+            &modded_vfs,
+            &placement_store,
+            PlacementResolveBudget {
+                source_bytes: 0,
+                ..resolve_grant
+            },
+            || true,
+        )
+        .unwrap();
+    assert_eq!(warm.authority, modded.authority);
+    assert!(warm.publication.is_none());
+    let (assets, world) = warm.pages.source();
+    let warm_resolver = DonorResolver::new(assets, world);
+    let warm = NodePacketSource {
+        pages: &warm.pages,
+        resolver: &warm_resolver,
+        recipe,
+    };
+    let store = open();
+    let mut unchanged = store.prepare_batch(warm, request(4), nodes).unwrap();
+    unchanged
+        .advance(
+            3,
+            select,
+            || true,
+            |node| {
+                let packet = store.reopen(warm, node, request(4), read, select)?.unwrap();
+                let index = nodes.iter().position(|&parent| parent == node).unwrap();
+                let actual = packet
+                    .members()
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<BTreeSet<_>>();
+                assert!(
+                    actual
+                        .into_iter()
+                        .eq(expected[index].iter().map(String::as_str))
+                );
+                Ok(packet)
+            },
+        )
+        .unwrap();
+    let unchanged = unchanged
+        .finish()
+        .unwrap()
+        .publish_if_current(request(4), || true)
+        .unwrap();
+    assert_eq!(unchanged.entries[2].body, initial.entries[2].body);
+    assert_eq!(unchanged.stats.catalog_bytes, 0);
+    assert_eq!(unchanged.stats.entries.written_bytes, 0);
+    eprintln!(
+        "Coastal packed mod: canonical_bootstrap_bytes={}, mod_bytes={}, effective_shard_bytes={}, \
+         updated_products={}, written_entries={}, catalog_bytes={}, forest_rows={:?}, warm_catalog_bytes=0",
+        cold.reads.canonical_scene_bytes,
+        modded.reads.override_bytes,
+        modded.reads.effective_page_bytes,
+        committed.entries.len(),
+        committed.stats.entries.written_entries,
+        committed.stats.catalog_bytes,
+        expected.each_ref().map(BTreeSet::len),
+    );
+}
+
+fn coastal_pair_override(
+    root: &Path,
+    target: &HlodProductTarget,
+    pair: impl Iterator<Item = Placement>,
+    destination: HlodNode,
+) -> Mount {
+    let loose = root.join("mod-loose");
+    let mut count = 0;
+    for mut placement in pair {
+        placement.pose.translation[0] -= 4.0;
+        let [x, _, z] = placement.pose.translation;
+        assert_eq!(
+            HlodNode::from_world_xz(HlodLevel::Cell256, [x, z]).unwrap(),
+            destination
+        );
+        let key = placement_overrides::key(&target.world, &target.space, &placement.id).unwrap();
+        let id = placement.id.clone();
+        let bytes = PlacementOverride::Put { placement }
+            .into_bytes(&target.world, &target.space, &id)
+            .unwrap();
+        let path = loose.join(key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        count += 1;
+    }
+    assert_eq!(count, 2);
+    let output = root.join("mod-pack");
+    mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&loose).unwrap()]), &output).unwrap();
+    Mount::packed(&output).unwrap()
+}
 
 #[test]
 #[ignore = "requires the pinned Coastal packs via MUNDUS_COASTAL_INPUTS"]
