@@ -27,6 +27,7 @@ struct Ledger {
     host_uploading: AtomicU64,
     host_retained: AtomicU64,
     host_retiring: AtomicU64,
+    host_reclaimable: AtomicU64,
     host_committed: AtomicU64,
     observe_host_activity: AtomicBool,
     host_denied_attempts: AtomicU64,
@@ -75,8 +76,15 @@ pub(crate) struct UploadLease {
 }
 
 enum HostCharge {
-    Pending { peak: u64, upload: u64 },
-    Retained { reserved: u64, committed: u64 },
+    Pending {
+        peak: u64,
+        upload: u64,
+    },
+    Retained {
+        reserved: u64,
+        committed: u64,
+        optional: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -294,24 +302,30 @@ impl Pool {
     }
 
     fn coverage_claim(&self, coverage: &Observations) -> Option<(usize, CoverageNeed)> {
+        self.coverage_after_host_reclaim(coverage, 0)
+    }
+
+    fn coverage_after_host_reclaim(
+        &self,
+        coverage: &Observations,
+        reclaimable: u64,
+    ) -> Option<(usize, CoverageNeed)> {
         let last = coverage.last;
         [1 - last, last].into_iter().find_map(|owner| {
             let need = coverage.needs[owner];
-            self.can_request_coverage(need).then_some((owner, need))
+            self.can_request_coverage(need, reclaimable)
+                .then_some((owner, need))
         })
     }
 
-    fn can_request_coverage(&self, need: CoverageNeed) -> bool {
+    fn can_request_coverage(&self, need: CoverageNeed, reclaimable: u64) -> bool {
         let state = &self.0;
         if need.gpu == 0 || need.gpu > self.limit() {
             return false;
         }
         // Coverage may wait for the admitted worker and upload buffers to
         // drain. Live sidecars still count toward independent host capacity.
-        let live = state
-            .host_retained
-            .load(Relaxed)
-            .saturating_sub(state.host_retiring.load(Relaxed));
+        let live = state.live_host_retained().saturating_sub(reclaimable);
         state
             .host_limit
             .load(Relaxed)
@@ -328,6 +342,12 @@ impl Pool {
 }
 
 impl Ledger {
+    fn live_host_retained(&self) -> u64 {
+        self.host_retained
+            .load(Relaxed)
+            .saturating_sub(self.host_retiring.load(Relaxed))
+    }
+
     fn active_unified_limit(&self, limit: &AtomicU64) -> Option<u64> {
         self.unified.load(Relaxed).then(|| limit.load(Relaxed))
     }
@@ -356,16 +376,12 @@ impl Account {
 
     fn available(&self, protected: CoverageNeed) -> u64 {
         let state = &self.pool.0;
-        let Some(host) = state
+        // Physical host pressure consumes GPU headroom only when the two
+        // domains share RAM. Admission still checks the independent host cap.
+        let host = state
             .host_reserved
             .load(Relaxed)
-            .checked_add(protected.host)
-        else {
-            return 0;
-        };
-        if host > state.host_limit.load(Relaxed) {
-            return 0;
-        }
+            .saturating_add(protected.host);
         let unified = state
             .active_unified_limit(&state.unified_limit)
             .map_or(u64::MAX, |limit| limit.saturating_sub(host));
@@ -439,7 +455,28 @@ impl Account {
     /// Check whether a candidate can request reclaim, including GPU bytes
     /// that may become available on UMA. Final admission checks live charges.
     pub(crate) fn can_request_coverage(&self, gpu: u64, host: u64) -> bool {
-        self.pool.can_request_coverage(CoverageNeed { gpu, host })
+        self.pool.can_request_coverage(
+            CoverageNeed { gpu, host },
+            self.pool.0.host_reclaimable.load(Relaxed),
+        )
+    }
+
+    /// Independent RAM deficit that optional retained payloads can relieve.
+    /// Workers, upload buffers and already retiring sidecars drain on their own.
+    pub(crate) fn host_reclaim_pressure(&self) -> u64 {
+        let state = &self.pool.0;
+        if state.host_reclaimable.load(Relaxed) == 0 {
+            return 0;
+        }
+        let observation = state.observations.lock().unwrap();
+        let reclaimable = state.host_reclaimable.load(Relaxed);
+        let need = self
+            .pool
+            .coverage_after_host_reclaim(&observation, reclaimable)
+            .map_or(0, |(_, need)| need.host);
+        let deficit = (u128::from(state.live_host_retained()) + u128::from(need))
+            .saturating_sub(u128::from(state.host_limit.load(Relaxed)));
+        deficit.min(u128::from(reclaimable)) as u64
     }
 
     pub(crate) fn allowance(&self) -> u64 {
@@ -478,8 +515,14 @@ impl Account {
         let state = &self.pool.0;
         let coverage = state.observations.lock().unwrap();
         let claim = self.pool.coverage_claim(&coverage);
+        let protected = claim.map_or_else(CoverageNeed::default, |(_, need)| need);
+        let host = state
+            .host_limit
+            .load(Relaxed)
+            .checked_sub(state.host_reserved.load(Relaxed));
         state.replacement_source.load(Relaxed) == 0
-            && self.available(claim.map_or_else(CoverageNeed::default, |(_, need)| need)) > 0
+            && host.is_some_and(|free| protected.host <= free)
+            && self.available(protected) > 0
             && self.pressure_for(claim) == 0
     }
 
@@ -635,11 +678,24 @@ impl Lease {
     /// The caller supplies the sidecar reservation and its known backing,
     /// both covered by the admitted peak.
     pub(crate) fn confirm_upload(&mut self, retained: u64, committed: u64) -> Option<UploadLease> {
+        self.confirm_upload_with_optional_host(retained, committed, 0)
+            .0
+    }
+
+    /// Separate an optional CPU payload from the mesh and its GPU reservation.
+    /// The caller holds the host-only lease until it has dropped the final payload owner.
+    pub(crate) fn confirm_upload_with_optional_host(
+        &mut self,
+        retained: u64,
+        committed: u64,
+        optional: u64,
+    ) -> (Option<UploadLease>, Option<Self>) {
         let HostCharge::Pending { peak, upload } = self.host else {
-            return None;
+            return (None, None);
         };
         assert_ne!(self.state, State::Retiring);
         assert!(committed <= retained && retained <= peak - upload);
+        assert!(optional <= retained - committed);
 
         let pool = &self.account.pool;
         let ledger = &pool.0;
@@ -650,15 +706,29 @@ impl Lease {
             .fetch_sub(peak - upload - retained, Relaxed);
         ledger.host_uploading.fetch_add(upload, Relaxed);
         ledger.host_retained.fetch_add(retained, Relaxed);
+        ledger.host_reclaimable.fetch_add(optional, Relaxed);
         ledger.host_committed.fetch_add(committed, Relaxed);
         self.host = HostCharge::Retained {
-            reserved: retained,
+            reserved: retained - optional,
             committed,
+            optional: false,
         };
-        (upload != 0).then(|| UploadLease {
+        let upload = (upload != 0).then(|| UploadLease {
             pool: pool.clone(),
             bytes: upload,
-        })
+        });
+        let optional = (optional != 0).then(|| Self {
+            account: self.account.clone(),
+            bytes: 0,
+            state: State::Resident,
+            replacement: false,
+            host: HostCharge::Retained {
+                reserved: optional,
+                committed: 0,
+                optional: true,
+            },
+        });
+        (upload, optional)
     }
 
     pub(crate) fn retire(&mut self) {
@@ -672,6 +742,7 @@ impl Lease {
         if let HostCharge::Retained {
             reserved,
             committed,
+            optional,
         } = &mut self.host
         {
             // CPU sidecars can drop before the GPU fence. Keep their reserved
@@ -680,6 +751,9 @@ impl Lease {
             ledger.host_committed.fetch_sub(credit, Relaxed);
             observations.host_committed_released += u128::from(credit);
             ledger.host_retiring.fetch_add(*reserved, Relaxed);
+            if *optional {
+                ledger.host_reclaimable.fetch_sub(*reserved, Relaxed);
+            }
         }
         self.state = State::Retiring;
         clear_replacement(ledger, &mut self.replacement);
@@ -725,6 +799,7 @@ impl Drop for Lease {
             HostCharge::Retained {
                 reserved,
                 committed,
+                optional,
             } => {
                 pool.host_reserved.fetch_sub(reserved, Relaxed);
                 pool.host_retained.fetch_sub(reserved, Relaxed);
@@ -732,6 +807,8 @@ impl Drop for Lease {
                 observations.host_committed_released += u128::from(committed);
                 if self.state == State::Retiring {
                     pool.host_retiring.fetch_sub(reserved, Relaxed);
+                } else if optional {
+                    pool.host_reclaimable.fetch_sub(reserved, Relaxed);
                 }
             }
         }
@@ -920,6 +997,65 @@ mod tests {
         pool.set_memory_limits(u64::MAX, u64::MAX, u64::MAX, Some((u64::MAX, u64::MAX)));
         assert!(texture.reserve_staged(u64::MAX, 1, 0).is_none());
         assert_eq!(pool.host_snapshot().unified_limit, Some(u64::MAX));
+    }
+
+    #[test]
+    fn optional_host_reclaim_ignores_transient_bytes_and_impossible_coverage() {
+        let pool = Pool::new(100);
+        pool.set_memory_limits(100, 100, 100, None);
+        let texture = pool.account(Consumer::Texture);
+        let mesh = pool.account(Consumer::Mesh);
+        let mut paired = mesh.reserve_staged(25, 40, 12).unwrap();
+        let (upload, optional) = paired.confirm_upload_with_optional_host(16, 0, 16);
+        let mut optional = optional.unwrap();
+        let mut skin = mesh.reserve_staged(30, 25, 0).unwrap();
+        assert!(skin.confirm_upload(20, 8).is_none());
+        let worker = texture.reserve_staged(5, 20, 0).unwrap();
+        let gpu = pool.snapshot();
+        pool.set_memory_limits(100, 100, 40, None);
+        let host = pool.host_snapshot();
+        assert_eq!((host.reserved, host.retained), (68, 36));
+        assert_eq!(mesh.host_reclaim_pressure(), 0);
+        assert_eq!(mesh.free(), 40);
+        assert!(!mesh.allows_growth());
+
+        assert!(!texture.can_request_coverage(5, 21));
+        texture.set_staged_coverage_need(Some((5, 21)));
+        assert_eq!(mesh.host_reclaim_pressure(), 0);
+        assert!(texture.can_request_coverage(5, 12));
+        texture.set_staged_coverage_need(Some((5, 12)));
+        assert_eq!(mesh.host_reclaim_pressure(), 8);
+        assert_eq!(mesh.pressure(), 0);
+        assert!(texture.reserve_coverage_staged(5, 12, 0).is_none());
+
+        pool.set_memory_limits(100, 100, 30, None);
+        assert!(!texture.can_request_coverage(5, 12));
+        assert_eq!(mesh.host_reclaim_pressure(), 6);
+        optional.retire();
+        assert_eq!(pool.host_snapshot().retiring, 16);
+        assert_eq!(mesh.host_reclaim_pressure(), 0);
+        drop(optional);
+        let after = pool.host_snapshot();
+        assert_eq!(
+            (after.reserved, after.pending, after.uploading),
+            (52, 20, 12)
+        );
+        assert_eq!(
+            (after.retained, after.retiring, after.committed),
+            (20, 0, 8)
+        );
+        let after_gpu = pool.snapshot();
+        assert_eq!(
+            (
+                after_gpu.reserved,
+                after_gpu.pending,
+                after_gpu.retiring,
+                after_gpu.released
+            ),
+            (gpu.reserved, gpu.pending, gpu.retiring, gpu.released)
+        );
+        drop((worker, upload));
+        assert_eq!(pool.host_snapshot().reserved, 20);
     }
 
     #[test]

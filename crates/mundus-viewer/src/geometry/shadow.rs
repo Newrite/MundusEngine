@@ -13,7 +13,8 @@ use bevy::{
 };
 use mundus_world::Bounds;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
+    ops::Bound::{Excluded, Unbounded},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -79,6 +80,10 @@ pub(super) struct Prefetch {
     paired_c3: BTreeSet<usize>,
     paired_mirror_c3: BTreeSet<usize>,
     pub(super) paired_indices: HashMap<AssetId<Mesh>, PairedIndexSource>,
+    // Only confirmed, charged CPU payloads. Generation order visits older sources first.
+    pub(super) paired_host_leases: BTreeMap<u64, (AssetId<Mesh>, crate::memory::Lease)>,
+    paired_host_cursor: Option<u64>,
+    retiring_paired_host: VecDeque<(Arc<[u32]>, crate::memory::Lease)>,
     pub(super) budget: u64,
     error_texels: f32,
     slots: Vec<usize>,
@@ -166,13 +171,86 @@ fn invalidate_modified_shadow_mesh(
 ) {
     for event in events.read() {
         if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
-            meshes.shadow.paired_indices.remove(&id);
+            meshes.revoke_paired_indices(id);
             meshes.revoke_cooked_bounds(id);
         }
     }
 }
 
 impl MeshStream {
+    pub(super) fn revoke_paired_indices(&mut self, id: AssetId<Mesh>) {
+        let Some(source) = self.shadow.paired_indices.remove(&id) else {
+            return;
+        };
+        let Some((_, mut lease)) = self
+            .shadow
+            .paired_host_leases
+            .remove(&source.certificate.generation)
+        else {
+            return;
+        };
+        let mut indices = source.indices.expect("paired host lease owns a payload");
+        if Arc::get_mut(&mut indices).is_some() {
+            drop(indices);
+            drop(lease);
+        } else {
+            lease.retire();
+            self.shadow.retiring_paired_host.push_back((indices, lease));
+        }
+    }
+
+    pub(super) fn reclaim_paired_host(
+        &mut self,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
+    ) {
+        if !self.shadow.retiring_paired_host.is_empty() {
+            let _ = budget.run(|| {
+                let (mut indices, lease) = self.shadow.retiring_paired_host.pop_front()?;
+                if Arc::get_mut(&mut indices).is_some() {
+                    drop(indices);
+                    drop(lease);
+                } else {
+                    self.shadow.retiring_paired_host.push_back((indices, lease));
+                }
+                Some(())
+            });
+        }
+        if self.shadow.paired_host_leases.is_empty()
+            || self
+                .memory
+                .as_ref()
+                .is_none_or(|account| account.host_reclaim_pressure() == 0)
+        {
+            self.shadow.paired_host_cursor = None;
+            return;
+        }
+        let _ = budget.run(|| {
+            let leases = &mut self.shadow.paired_host_leases;
+            let (generation, id) = self
+                .shadow
+                .paired_host_cursor
+                .and_then(|cursor| leases.range((Excluded(cursor), Unbounded)).next())
+                .or_else(|| leases.first_key_value())
+                .map(|(&generation, &(id, _))| (generation, id))?;
+            self.shadow.paired_host_cursor = Some(generation);
+            let source = self
+                .shadow
+                .paired_indices
+                .get_mut(&id)
+                .expect("charged paired source");
+            let indices = source
+                .indices
+                .as_mut()
+                .expect("paired host lease owns a payload");
+            // Exclusive Arc access also rules out a Weak owner retaining the allocation.
+            if Arc::get_mut(indices).is_some() {
+                drop(source.indices.take());
+                drop(leases.remove(&generation));
+            }
+            Some(())
+        });
+    }
+
     pub(super) fn add_decoded_mesh(
         &mut self,
         meshes: &mut Assets<Mesh>,
@@ -726,6 +804,69 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn paired_host_trim_waits_for_exclusive_ownership_and_keeps_the_certified_mesh() {
+        let (mut stream, _assets) = warm(1);
+        let settings = crate::memory::Settings {
+            host_limit_bytes: NonZeroU64::new(48),
+            streaming_limit_bytes: NonZeroU64::new(1024),
+            ..Default::default()
+        };
+        let (texture, mesh) = crate::memory::install(&mut App::new(), settings);
+        stream = stream.with_memory(mesh.clone());
+        let tier = Tier { slot: 0, level: 3 };
+        let loaded = stream.confirmed(tier).unwrap();
+        let (id, generation) = (loaded.mesh.id(), loaded.allocation.generation);
+        let source = pair(generation);
+        let certificate = source.certificate;
+        let render = source.indices.as_ref().unwrap().clone();
+        let weak = Arc::downgrade(&render);
+        stream.shadow.paired_indices.insert(id, source);
+        stream.shadow.paired_tier = Some(tier);
+
+        let mut required = texture.reserve_staged(32, 20, 0).unwrap();
+        assert!(required.confirm_upload(20, 8).is_none());
+        let mut mesh_lease = mesh.reserve_staged(64, 24, 8).unwrap();
+        let (upload, payload) = mesh_lease.confirm_upload_with_optional_host(12, 0, 12);
+        stream
+            .shadow
+            .paired_host_leases
+            .insert(generation, (id, payload.unwrap()));
+        stream.memory_leases.insert(generation, mesh_lease);
+        let host = mesh.host_headroom(0, false);
+        let gpu = mesh.allowance();
+        let reclaim = |stream: &mut MeshStream| {
+            stream.reclaim_paired_host(&mut FrameBudget::new(Duration::MAX, Instant::now));
+        };
+        // Even with queue bytes in flight, the live payloads fit under the cap.
+        reclaim(&mut stream);
+        assert_eq!(mesh.host_headroom(0, false), host);
+        assert!(stream.shadow.paired_indices[&id].indices.is_some());
+
+        assert!(texture.can_request_coverage(4, 20));
+        texture.set_staged_coverage_need(Some((4, 20)));
+        assert_eq!(mesh.host_reclaim_pressure(), 4);
+        reclaim(&mut stream);
+        assert_eq!(mesh.host_headroom(0, false), host);
+        drop(render);
+        reclaim(&mut stream);
+        assert_eq!(mesh.host_headroom(0, false), host);
+        drop(weak);
+        reclaim(&mut stream);
+        assert_eq!(mesh.host_headroom(0, false), host + 12);
+        assert_eq!(mesh.host_reclaim_pressure(), 0);
+        assert!(stream.shadow.paired_indices[&id].indices.is_none());
+        assert_eq!(stream.shadow.paired_indices[&id].certificate, certificate);
+        assert_eq!(stream.paired_shadow_source(), Some(id));
+        assert!(stream.memory_leases.contains_key(&generation));
+        texture.set_staged_coverage_need(None);
+        assert_eq!(mesh.allowance(), gpu);
+        reclaim(&mut stream);
+        assert_eq!(mesh.host_headroom(0, false), host + 12);
+        drop(upload);
+        assert_eq!(mesh.host_headroom(0, false), host + 20);
     }
 
     #[test]

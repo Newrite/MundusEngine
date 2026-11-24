@@ -921,7 +921,7 @@ impl MeshStream {
         }
         self.mark_full_detail_change(r.tier);
         let id = loaded.mesh.id();
-        self.shadow.paired_indices.remove(&id);
+        self.revoke_paired_indices(id);
         self.revoke_cooked_bounds(id);
         self.retired.push((r, id, false));
         self.note(event, r.tier, Some(r), Some(id), 0, None);
@@ -1710,6 +1710,7 @@ pub fn update(
     }
     geometry.reclaim_memory(textures.as_ref().is_some_and(|stream| stream.has_memory_standby()));
     geometry.schedule_with_budget(&mut budget);
+    geometry.reclaim_paired_host(&mut budget);
     let revoked = projected.restore_if_forest_meshes_revoked(&stream, &geometry);
     if revoked.contains(&true) {
         if let Some(cache) = &mut forest {
@@ -1831,13 +1832,21 @@ pub fn observe_gpu(
     if let Some(Job {
         allocation,
         host_retained_bytes,
-        stage: Stage::Uploading {
-            mesh, ready: false, ..
-        },
+        stage:
+            Stage::Uploading {
+                mesh,
+                skin,
+                ready: false,
+            },
         ..
     }) = &stream.job
     {
-        let (r, id, retained) = (*allocation, mesh.id(), *host_retained_bytes);
+        let (r, id) = (*allocation, mesh.id());
+        let retained_skin = if skin.is_some() {
+            *host_retained_bytes
+        } else {
+            0
+        };
         if let (Some(render), Some(vertices), Some(indices)) = (
             meshes.get(id),
             allocator.mesh_vertex_slice(&id),
@@ -1876,12 +1885,27 @@ pub fn observe_gpu(
             {
                 *ready = true;
             }
-            // Pair certificates and skin data have independent owners. Their
-            // payloads may be dropped while the mesh lease is still retiring.
-            if let Some(lease) = stream.memory_leases.get_mut(&r.generation)
-                && let Some(upload) = lease.confirm_upload(retained, 0)
-            {
-                queue.on_submitted_work_done(move || drop(upload));
+            let paired_bytes = stream
+                .shadow
+                .paired_indices
+                .get(&id)
+                .and_then(|source| source.indices.as_deref())
+                .map_or(0, |indices| size_of_val(indices) as u64);
+            if let Some(lease) = stream.memory_leases.get_mut(&r.generation) {
+                let (upload, paired) = lease.confirm_upload_with_optional_host(
+                    retained_skin + paired_bytes,
+                    0,
+                    paired_bytes,
+                );
+                if let Some(upload) = upload {
+                    queue.on_submitted_work_done(move || drop(upload));
+                }
+                if let Some(paired) = paired {
+                    stream
+                        .shadow
+                        .paired_host_leases
+                        .insert(r.generation, (id, paired));
+                }
             }
             stream.note("gpu_ready", r.tier, Some(r), Some(id), 0, None);
         }
