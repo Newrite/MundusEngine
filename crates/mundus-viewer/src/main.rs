@@ -3,6 +3,7 @@ mod config;
 mod dlaa;
 mod editor;
 mod environment;
+mod forest_startup;
 mod frame_budget;
 mod placement_startup;
 mod geometry;
@@ -633,7 +634,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             water.resolve_planar_mesh_lods(&vfs)?;
         }
     }
-    let (index, placements, donor) = if let Some(editor) = &mut author {
+    let (index, placements, donor, forest) = if let Some(editor) = &mut author {
         if let (Some(pack), Some(cache)) = (hlod_editor_base.as_deref(), hlod_cache.as_deref()) {
             let [Source::Loose(source)] = sources.as_slice() else {
                 return Err("--hlod-editor-base requires one loose authoring source".into());
@@ -651,7 +652,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             editor.enable_hlod(recipe, output)?;
             editor.attach_hlod_base(pack, source, vfs.clone())?;
         }
-        (Arc::new(editor.world.index().clone()), None, None)
+        (Arc::new(editor.world.index().clone()), None, None, None)
     } else {
         let base = sources
             .first()
@@ -670,9 +671,16 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .map(|_| render::water::cache::read_recipe(&vfs, hlod_recipe_root.as_deref()))
             .transpose()?;
         let target = recipe.as_ref().map(|recipe| recipe.target()).transpose()?;
+        let forest = mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_optional(&vfs)?
+            .filter(|policy| !policy.startup_parents().is_empty());
+        let forest_room = forest.as_ref().map(|policy| {
+            let target = policy.target();
+            (target.world.as_str(), target.space.as_str())
+        });
         let placements = placement_startup::Startup::prepare(
             vfs.clone(), base, &authored, hlod_cache.as_deref(),
             target.as_ref().map(|t| (t.world.as_str(), t.space.as_str())),
+            forest_room,
         )?;
         if hlod_cache.is_some() && placements.cut.is_none() {
             return Err(
@@ -686,7 +694,16 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         } else {
             None
         };
-        (placements.world.clone(), Some(placements), donor)
+        let forest = forest
+            .map(|policy| {
+                placements
+                    .forest_products
+                    .clone()
+                    .ok_or("missing private forest packet store")
+                    .map(|output| (policy, output))
+            })
+            .transpose()?;
+        (placements.world.clone(), Some(placements), donor, forest)
     };
     if placements
         .as_ref()
@@ -945,6 +962,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     render::scene_probe::install(&mut app, &vfs)?;
     if let Some(placements) = placements {
         placements.install(&mut app)?;
+    }
+    if let Some((policy, output)) = forest {
+        forest_startup::install(&mut app, policy, output)?;
     }
     if let Some(policy) = settings.local_spot_shadows {
         render::local_spot_shadows::install(&mut app, policy);

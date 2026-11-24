@@ -1,5 +1,7 @@
 //! File-backed compact reference cook for current authoritative packed placements.
 
+pub mod forest_packets;
+
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};

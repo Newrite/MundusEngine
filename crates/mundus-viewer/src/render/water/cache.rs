@@ -159,6 +159,7 @@ mod tests {
                 &authored,
                 Some(&output),
                 Some(("coastal-highlands", "coastal-highlands")),
+                None,
             )
             .unwrap();
             let cut = placements.cut.unwrap();
