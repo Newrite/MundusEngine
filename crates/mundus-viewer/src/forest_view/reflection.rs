@@ -543,14 +543,14 @@ fn publish(
     view: DeferredReadiness,
     pipelines: Res<PipelineCache>,
     mirrors: Query<(&PlanarWaterCapture, &ExtractedView)>,
-    receivers: Query<(&PlanarWaterReceiver, &ExtractedView), With<PlanarBinding>>,
+    receivers: Query<(&PlanarWaterReceiver, &ExtractedView, &PlanarBinding)>,
     mut steady: Option<ResMut<StaticMeshPrimarySteady>>,
 ) {
     let Some(target) = &frame.target else { return };
     let Ok((capture, mirror)) = mirrors.get(target.render_eye) else {
         return;
     };
-    let Ok((receiver, eye)) = receivers.single() else {
+    let Ok((receiver, eye, binding)) = receivers.single() else {
         return;
     };
     let request = target.request;
@@ -573,7 +573,7 @@ fn publish(
     let previous = Coverage::load(&target.packet.applied);
     let planar_confirmed = steady
         .as_deref_mut()
-        .is_some_and(|s| s.confirm_planar(render_eye, packet, request.link));
+        .is_some_and(|s| s.confirm_planar(render_eye, packet, request.link, binding));
     if let Some(s) = steady.as_deref_mut()
         && let Some(active) = s.frontier(render_eye, packet)
     {
