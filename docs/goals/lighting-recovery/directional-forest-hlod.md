@@ -16,14 +16,18 @@ reuse the same slab source proofs, mesh and material residency, model
 allocations, and installation budgets. An oversized group remains available
 through its smaller authored branches and through the ordinary renderer.
 
-The direct pass qualifies complete opaque groups. It compares the material
-and canonical placement row coverage, tests the current prepared stock
-items, and requires lower indexed work and fewer physical commands. The
-proxy draws read the shared model allocations. The renderer retains the
+The direct pass qualifies complete material groups independently. It compares
+canonical placement row coverage, tests the current prepared stock items,
+and requires lower indexed work and fewer physical commands. Masked groups
+require the stock StandardMaterial alpha program, matching cutoff, and
+the currently bound resident texture view and sampler. The proxy draws
+read the shared model allocations. The renderer retains the
 current prepared stock phase, so pending geometry, a mismatched caster
 identity, unsupported draw layouts, and revoked proofs use stock in the same
 frame. Queued exact atlas draws own their covered rows first. The forest path
-can only replace complete groups still present in the original phase.
+can only replace complete groups still present in the original phase. A
+refused wider candidate lets smaller authored branches prepare a complete
+replacement while the ordinary pass remains available.
 
 Debug logs include discovery visits by eye, sun and cascade, selection and
 qualification time, source draws checked and omitted, and proxy commands

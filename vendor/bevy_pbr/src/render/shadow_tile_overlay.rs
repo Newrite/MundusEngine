@@ -58,8 +58,8 @@ pub use forest_shadow_packet::{ForestShadowHeld, ForestShadowMember, ForestShado
 #[path = "forest_directional.rs"]
 mod forest_directional;
 pub use forest_directional::{
-    ForestDirectionalCuts, ForestDirectionalGroup, ForestDirectionalModel, ForestDirectionalOffer,
-    ForestDirectionalReceipt,
+    ForestDirectionalAlpha, ForestDirectionalCuts, ForestDirectionalGroup,
+    ForestDirectionalModel, ForestDirectionalOffer, ForestDirectionalReceipt,
 };
 
 /// The layer actually addressed by Bevy's directional shadow binding.

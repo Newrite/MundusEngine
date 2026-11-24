@@ -455,8 +455,6 @@ fn update(
                             models: &driver.models,
                             stream: &input.stream,
                             geometry: &input.geometry,
-                            textures: &input.textures,
-                            materials: &input.materials,
                         },
                     )
                 }
