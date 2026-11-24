@@ -533,6 +533,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         println!(
             "Use --export-shadow-atlas DIR --shadow-atlas-export-staging-bytes N --shadow-atlas-export-storage-bytes N with a packed world and stock shadow consumers. Add --shadow-atlas-export-resident-layers N for a standalone bounded bake, or --terrain-flight-route to export the whole resident atlas."
         );
+        println!(
+            "Set MUNDUS_MEMORY_PRESSURE_SCRIPT to apply staged memory limits during ordinary launches or --terrain-flight-route. Combined stage frame counts use accepted flight steps or observed standing views."
+        );
         return Ok(AppExit::Success);
     };
     if hlod_editor_base.is_some() && (user_dir.is_none() || hlod_cache.is_none()) {
@@ -902,7 +905,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     memory::install_pressure_route(
         &mut app,
         author.is_some(),
-        output.is_some() || capture_spawn.is_some() || lighting_profile_evidence.is_some(),
+        (output.is_some() && flight_route.is_none())
+            || capture_spawn.is_some()
+            || lighting_profile_evidence.is_some()
+            || ray_sun_evidence.is_some(),
+        flight_route.is_some(),
     )?;
     #[cfg(feature = "dlaa")]
     let plugins = if settings.dlaa {

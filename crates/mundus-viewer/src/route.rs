@@ -17,6 +17,10 @@ pub(crate) use large_terrain_edit::{
 };
 use terrain::{Terrain, TerrainProof, TerrainView};
 pub(crate) use terrain_edit::{TerrainEditRoute, record as record_terrain_edit};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use terrain_flight::FlightSegment;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use terrain_flight::{FlightEnd, FlightObservation, FlightProgress};
 pub(crate) use terrain_flight::{
     FlightPitch, FlightProfile, FlightWestHold, RECEIVER_FIXTURE_ENV, TerrainFlightRoute,
     drive as drive_terrain_flight, record as record_terrain_flight,

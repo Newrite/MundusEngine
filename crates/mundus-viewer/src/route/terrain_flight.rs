@@ -380,6 +380,50 @@ enum Phase {
     Standing(StandingHold),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlightEnd {
+    Complete,
+    Failed,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FlightProgress {
+    pub(crate) observation: Option<FlightObservation>,
+    pub(crate) end: Option<FlightEnd>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, serde::Serialize)]
+pub(crate) struct FlightObservation {
+    pub(crate) row: u64,
+    pub(crate) elapsed_ms: f64,
+    #[serde(flatten)]
+    pub(crate) segment: FlightSegment,
+    pub(crate) direction: &'static str,
+    pub(crate) motion: &'static str,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(tag = "segment", rename_all = "snake_case")]
+pub(crate) enum FlightSegment {
+    Startup,
+    Flight { lap: u32, leg: u32 },
+    Standing { hold: u32 },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FlightObservation {
+    pub(crate) fn counts_for_pressure(self) -> bool {
+        match self.segment {
+            FlightSegment::Flight { .. } => self.motion == "accepted",
+            FlightSegment::Standing { .. } => true,
+            FlightSegment::Startup => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StandingHold {
     number: u32,
@@ -472,6 +516,9 @@ pub(crate) struct TerrainFlightRoute {
     receiver_fixture: Option<ReceiverFixture>,
     space: String,
     phase: Phase,
+    end: Option<FlightEnd>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_observation: Option<FlightObservation>,
     legs: u32,
     speed: f32,
     started: Instant,
@@ -619,6 +666,9 @@ impl TerrainFlightRoute {
             receiver_fixture,
             space: space.id.clone(),
             phase: Phase::Startup,
+            end: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_observation: None,
             legs: u32::from(laps.unwrap_or(DEFAULT_LAPS).get()) * 2,
             speed,
             started,
@@ -656,6 +706,14 @@ impl TerrainFlightRoute {
 
     pub(crate) fn recorded_rows(&self) -> u64 {
         self.recorded_rows
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pressure_progress(&self) -> FlightProgress {
+        FlightProgress {
+            observation: self.last_observation,
+            end: self.end,
+        }
     }
 
     pub(crate) fn first_return_row(&self) -> Option<u64> {
@@ -896,6 +954,24 @@ impl TerrainFlightRoute {
             ms(terrain.update_duration()),
         )?;
         self.recorded_rows += 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let segment = match self.phase {
+                Phase::Startup | Phase::FinishingStartupCapture => FlightSegment::Startup,
+                Phase::Flying { leg, .. } => FlightSegment::Flight {
+                    lap: leg.0.div_ceil(2),
+                    leg: leg.0,
+                },
+                Phase::Standing(hold) => FlightSegment::Standing { hold: hold.number },
+            };
+            self.last_observation = Some(FlightObservation {
+                row: self.recorded_rows,
+                elapsed_ms: elapsed,
+                segment,
+                direction,
+                motion: outcome,
+            });
+        }
         Ok((coverage, outcome))
     }
 
@@ -1175,6 +1251,9 @@ pub(crate) fn drive(
     pilot: Res<Pilot>,
     mut motion: ResMut<Motion>,
 ) {
+    if route.end.is_some() {
+        return;
+    }
     let before = pilot.pose;
     let (eye, speed) = match route.phase {
         Phase::Startup | Phase::FinishingStartupCapture => (crate::transform(before), 0.0),
@@ -1211,7 +1290,9 @@ pub(crate) fn sample_guard(
     stream: Res<Stream>,
     terrain: Res<TerrainStream>,
 ) {
-    let sample = route.sample.as_mut().expect("drive sampled motion");
+    let Some(sample) = route.sample.as_mut() else {
+        return;
+    };
     sample.coverage = Coverage::at(&terrain, &pilot.space, sample.proposed.translation.into());
     sample.room_ready = stream.ready(&pilot.space);
 }
@@ -1231,7 +1312,11 @@ pub(crate) fn record(
     mut textures: ResMut<crate::texture::TextureStream>,
     mut exit: MessageWriter<AppExit>,
     mut probe: Option<ResMut<crate::startup_coverage::StartupCoverage>>,
+    #[cfg(not(target_arch = "wasm32"))] pressure: Option<Res<crate::memory::PressureRoute>>,
 ) {
+    if route.end.is_some() {
+        return;
+    }
     let result = if route.space == pilot.space {
         route.update(
             &mut commands,
@@ -1250,9 +1335,15 @@ pub(crate) fn record(
     let flushed = route.flush(&mut terrain, &mut meshes, &mut textures);
     match result.and_then(|_| Ok(flushed?)) {
         Ok(()) => {
+            route.end = Some(FlightEnd::Complete);
+            #[cfg(not(target_arch = "wasm32"))]
+            if pressure.is_some() {
+                return;
+            }
             exit.write(AppExit::Success);
         }
         Err(error) => {
+            route.end = Some(FlightEnd::Failed);
             error!("terrain flight: {error}");
             exit.write(AppExit::error());
         }

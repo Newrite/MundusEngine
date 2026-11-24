@@ -6,6 +6,8 @@ mod physical;
 mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 mod pressure_route;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use pressure_route::PressureRoute;
 pub(crate) mod staging;
 
 use bevy::{
@@ -215,12 +217,15 @@ pub(crate) fn install_pressure_route(
     app: &mut App,
     editor: bool,
     other_route: bool,
+    flight: bool,
 ) -> Result<(), String> {
     let Some(route) = pressure_route::PressureRoute::from_env()? else {
         return Ok(());
     };
     if other_route {
-        return Err("the memory pressure route requires an ordinary game or editor launch".into());
+        return Err(
+            "the memory pressure script requires an ordinary launch or terrain flight".into(),
+        );
     }
     app.world()
         .resource::<Memory>()
@@ -236,52 +241,59 @@ pub(crate) fn install_pressure_route(
         app.add_systems(Startup, || info!("memory mesh growth boot probe armed"));
     }
     let mode = if editor { "editor" } else { "game" };
-    app.insert_resource(route).add_systems(
-        Update,
-        (move |mut route: ResMut<pressure_route::PressureRoute>,
-               mut memory: ResMut<Memory>,
-               pilot: Res<crate::Pilot>,
-               stream: Res<crate::stream::Stream>,
-               cameras: Query<&Camera, With<crate::render::MainEye>>,
-               mut exit: MessageWriter<AppExit>| {
-            if mesh_growth_boot_probe
-                && let Some(additional_buffer_bytes) = memory.pool.test_mesh_growth_denial()
-            {
-                memory.pool.set_test_mesh_growth_limit(None);
-                mesh_growth_boot_probe = false;
-                info!(
-                    additional_buffer_bytes,
-                    "memory mesh growth boot probe opened"
-                );
-            }
-            let ready = stream.ready(&pilot.space)
-                && memory.sample.is_some()
-                && cameras.iter().any(|camera| camera.is_active);
-            let (snapshot, host) = memory.pool.snapshots();
-            let readiness = pressure_route::Readiness {
-                world_ready: ready,
-                mode,
-                room: &pilot.space,
-                translation: pilot.pose.translation,
-                rotation: pilot.pose.rotation,
-            };
-            if let Some(status) = route.step(
-                Instant::now(),
-                readiness,
-                snapshot,
-                host,
-                |gpu_limit, host_limit| {
-                    memory.settings.streaming_limit_bytes = gpu_limit;
-                    memory.settings.host_limit_bytes = host_limit;
-                    memory.apply_limits();
-                    memory.pool.snapshots()
-                },
-            ) {
-                exit.write(status);
-            }
-        })
-        .after(crate::terrain::update),
-    );
+    let step = (move |mut route: ResMut<PressureRoute>,
+                      mut memory: ResMut<Memory>,
+                      pilot: Res<crate::Pilot>,
+                      stream: Res<crate::stream::Stream>,
+                      flight: Option<Res<crate::route::TerrainFlightRoute>>,
+                      cameras: Query<&Camera, With<crate::render::MainEye>>,
+                      mut exit: MessageWriter<AppExit>| {
+        if mesh_growth_boot_probe
+            && let Some(additional_buffer_bytes) = memory.pool.test_mesh_growth_denial()
+        {
+            memory.pool.set_test_mesh_growth_limit(None);
+            mesh_growth_boot_probe = false;
+            info!(
+                additional_buffer_bytes,
+                "memory mesh growth boot probe opened"
+            );
+        }
+        let ready = stream.ready(&pilot.space)
+            && memory.sample.is_some()
+            && cameras.iter().any(|camera| camera.is_active);
+        let (snapshot, host) = memory.pool.snapshots();
+        let readiness = pressure_route::Readiness {
+            world_ready: ready,
+            mode,
+            room: &pilot.space,
+            translation: pilot.pose.translation,
+            rotation: pilot.pose.rotation,
+            flight: flight
+                .as_deref()
+                .map(crate::route::TerrainFlightRoute::pressure_progress),
+        };
+        if let Some(status) = route.step(
+            Instant::now(),
+            readiness,
+            snapshot,
+            host,
+            |gpu_limit, host_limit| {
+                memory.settings.streaming_limit_bytes = gpu_limit;
+                memory.settings.host_limit_bytes = host_limit;
+                memory.apply_limits();
+                memory.pool.snapshots()
+            },
+        ) {
+            exit.write(status);
+        }
+    })
+    .after(crate::terrain::update);
+    let step = if flight {
+        step.after(crate::route::record_terrain_flight)
+    } else {
+        step
+    };
+    app.insert_resource(route).add_systems(Update, step);
     Ok(())
 }
 

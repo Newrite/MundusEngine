@@ -11,6 +11,8 @@ use std::{
 use bevy::{app::AppExit, prelude::*};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::route::{FlightEnd, FlightObservation, FlightProgress};
+
 use super::ledger::{HostActivity, HostSnapshot, PoolSnapshot};
 
 const SCRIPT_ENV: &str = "MUNDUS_MEMORY_PRESSURE_SCRIPT";
@@ -79,21 +81,25 @@ pub(super) struct Readiness<'a> {
     pub room: &'a str,
     pub translation: [f32; 3],
     pub rotation: [f32; 4],
+    #[serde(skip)]
+    pub flight: Option<FlightProgress>,
 }
 
 #[derive(Resource)]
-pub(super) struct PressureRoute {
+pub(crate) struct PressureRoute {
     script: Script,
     started: Instant,
     frame: u64,
     stage: usize,
     ready_frames: u8,
     active: Option<ActiveStage>,
+    last_flight_row: u64,
+    finished: bool,
 }
 
 struct ActiveStage {
     started: Instant,
-    frame: u64,
+    held_frames: u64,
     snapshot: PoolSnapshot,
     host: HostSnapshot,
     host_window: HostWindow,
@@ -119,6 +125,8 @@ impl PressureRoute {
             stage: 0,
             ready_frames: 0,
             active: None,
+            last_flight_row: 0,
+            finished: false,
         }
     }
 
@@ -135,8 +143,69 @@ impl PressureRoute {
             Option<NonZeroU64>,
         ) -> (PoolSnapshot, HostSnapshot),
     ) -> Option<AppExit> {
-        let stage = self.script.stages.get(self.stage)?;
+        let flight_end = readiness.flight.and_then(|flight| flight.end);
+        if self.finished || flight_end == Some(FlightEnd::Failed) {
+            return None;
+        }
         self.frame += 1;
+
+        let eligible = readiness.flight.is_none_or(|flight| {
+            flight.observation.is_some_and(|observation| {
+                let fresh = observation.row > self.last_flight_row;
+                self.last_flight_row = self.last_flight_row.max(observation.row);
+                fresh && observation.counts_for_pressure()
+            })
+        });
+        let stage_result =
+            self.advance_stage(now, readiness, (snapshot, host), eligible, apply_limits);
+        let script_complete = self.stage == self.script.stages.len();
+        let error = stage_result.err().or_else(|| {
+            (flight_end == Some(FlightEnd::Complete) && !script_complete)
+                .then_some("terrain flight finished before memory pressure stages completed")
+        });
+        if let Some(error) = error {
+            let mut marker = self.marker("error", now, readiness, snapshot, host);
+            marker.error = Some(error);
+            if readiness.flight.is_some() {
+                marker.stage = self
+                    .script
+                    .stages
+                    .get(self.stage)
+                    .map(|stage| self.stage_marker(stage));
+            }
+            marker.emit();
+            self.finished = true;
+            return Some(AppExit::error());
+        }
+        if script_complete
+            && (readiness.flight.is_none() || flight_end == Some(FlightEnd::Complete))
+        {
+            self.marker("complete", now, readiness, snapshot, host)
+                .emit();
+            self.finished = true;
+            return Some(AppExit::Success);
+        }
+        None
+    }
+
+    fn advance_stage(
+        &mut self,
+        now: Instant,
+        readiness: Readiness<'_>,
+        (snapshot, host): (PoolSnapshot, HostSnapshot),
+        eligible: bool,
+        apply_limits: impl FnOnce(
+            Option<NonZeroU64>,
+            Option<NonZeroU64>,
+        ) -> (PoolSnapshot, HostSnapshot),
+    ) -> Result<(), &'static str> {
+        let Some(stage) = self.script.stages.get(self.stage) else {
+            return Ok(());
+        };
+        let flight_ended = readiness.flight.is_some_and(|flight| flight.end.is_some());
+        if flight_ended && self.active.is_none() {
+            return Ok(());
+        }
 
         if self.stage == 0 && self.active.is_none() {
             let ready = readiness.world_ready
@@ -148,20 +217,20 @@ impl PressureRoute {
             if now.duration_since(self.started)
                 >= Duration::from_millis(self.script.ready_timeout_ms.get())
             {
-                let mut marker = self.marker("error", now, readiness, snapshot, host);
-                marker.error =
-                    Some("timed out waiting for the ordinary world and both streaming owners");
-                marker.emit();
-                self.stage = self.script.stages.len();
-                return Some(AppExit::error());
+                return Err("timed out waiting for the ordinary world and both streaming owners");
             }
-            if !crate::spawn_capture::settled_for_capture(&mut self.ready_frames, ready) {
-                return None;
+            if !crate::spawn_capture::settled_for_capture(&mut self.ready_frames, ready)
+                || !eligible
+            {
+                return Ok(());
             }
             self.marker("ready", now, readiness, snapshot, host).emit();
         }
 
         let Some(active) = &mut self.active else {
+            if !eligible {
+                return Ok(());
+            }
             let (snapshot, host) =
                 apply_limits(stage.streaming_limit_bytes, stage.host_limit_bytes);
             let mut marker = self.marker("start", now, readiness, snapshot, host);
@@ -171,21 +240,25 @@ impl PressureRoute {
             host_window.observe(host, host.limit);
             self.active = Some(ActiveStage {
                 started: now,
-                frame: self.frame,
+                held_frames: 0,
                 snapshot,
                 host,
                 host_window,
             });
-            return None;
+            return Ok(());
         };
 
         // Compare carried reservations to the limit actually applied at entry.
         active.host_window.observe(host, active.host.limit);
-        let held_frames = self.frame - active.frame;
+        active.held_frames += u64::from(eligible);
+        let held_frames = active.held_frames;
         let held = now.duration_since(active.started);
         let hold_ms = stage.hold_ms.map_or(0, NonZeroU64::get);
-        if held_frames < stage.hold_frames.get() || held < Duration::from_millis(hold_ms) {
-            return None;
+        if !eligible
+            || held_frames < stage.hold_frames.get()
+            || held < Duration::from_millis(hold_ms)
+        {
+            return Ok(());
         }
 
         let delta = Delta::between(active.snapshot, snapshot);
@@ -201,12 +274,7 @@ impl PressureRoute {
         marker.emit();
         self.active = None;
         self.stage += 1;
-        if self.stage == self.script.stages.len() {
-            self.marker("complete", now, readiness, snapshot, host)
-                .emit();
-            return Some(AppExit::Success);
-        }
-        None
+        Ok(())
     }
 
     fn marker<'a>(
@@ -225,6 +293,7 @@ impl PressureRoute {
             host,
             stage: None,
             readiness,
+            flight: readiness.flight.and_then(|flight| flight.observation),
             held_frames: None,
             held_ms: None,
             delta: None,
@@ -256,6 +325,8 @@ struct Marker<'a> {
     stage: Option<StageMarker<'a>>,
     #[serde(flatten)]
     readiness: Readiness<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flight: Option<FlightObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     held_frames: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -344,6 +415,7 @@ impl HostWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route::FlightSegment;
 
     const SCRIPT: &str = r#"{
         "ready_timeout_ms":1000,
@@ -359,6 +431,7 @@ mod tests {
         room: "room",
         translation: [0.0; 3],
         rotation: [0.0, 0.0, 0.0, 1.0],
+        flight: None,
     };
 
     const SNAPSHOT: PoolSnapshot = PoolSnapshot {
@@ -413,6 +486,130 @@ mod tests {
             upload_completed_bytes: 0,
         },
     };
+
+    fn flight_frame(
+        row: u64,
+        segment: FlightSegment,
+        motion: &'static str,
+        end: Option<FlightEnd>,
+    ) -> Readiness<'static> {
+        Readiness {
+            flight: Some(FlightProgress {
+                observation: Some(FlightObservation {
+                    row,
+                    elapsed_ms: row as f64 * 10.0,
+                    segment,
+                    direction: "east",
+                    motion,
+                }),
+                end,
+            }),
+            ..READY
+        }
+    }
+
+    #[test]
+    fn combined_flight_counts_new_accepted_rows_and_waits_for_both_parts() {
+        let started = Instant::now();
+        let at = |ms| started + Duration::from_millis(ms);
+        let mut route = PressureRoute::new(Script::parse(SCRIPT.as_bytes()).unwrap(), started);
+        let no_change = |_, _| panic!("unexpected stage start");
+        for row in 1..=3 {
+            let frame = flight_frame(row, FlightSegment::Startup, "startup", None);
+            assert_eq!(route.step(at(row), frame, SNAPSHOT, HOST, no_change), None);
+        }
+        let moving = FlightSegment::Flight { lap: 1, leg: 1 };
+        let accepted = |row| flight_frame(row, moving, "accepted", None);
+        let started_control = route.step(at(4), accepted(4), SNAPSHOT, HOST, |gpu, host| {
+            assert_eq!((gpu, host), (None, None));
+            (SNAPSHOT, HOST)
+        });
+        assert_eq!(started_control, None);
+        assert_eq!(
+            route.step(at(12), accepted(4), SNAPSHOT, HOST, no_change),
+            None
+        );
+        let held = flight_frame(5, moving, "held", None);
+        assert_eq!(route.step(at(15), held, SNAPSHOT, HOST, no_change), None);
+        assert_eq!(
+            route.step(at(24), accepted(6), SNAPSHOT, HOST, no_change),
+            None
+        );
+        assert_eq!(route.active.as_ref().unwrap().held_frames, 1);
+        assert_eq!(
+            route.step(at(25), accepted(7), SNAPSHOT, HOST, no_change),
+            None
+        );
+        assert_eq!(route.stage, 1);
+        let start_shrink = route.step(at(26), accepted(8), SNAPSHOT, HOST, |gpu, host| {
+            assert_eq!((gpu, host), (NonZeroU64::new(32), None));
+            (SNAPSHOT, HOST)
+        });
+        assert_eq!(start_shrink, None);
+        assert_eq!(
+            route.step(at(27), accepted(9), SNAPSHOT, HOST, no_change),
+            None
+        );
+        assert_eq!(route.stage, route.script.stages.len());
+        let finished = flight_frame(10, moving, "stationary", Some(FlightEnd::Complete));
+        assert_eq!(
+            route.step(at(28), finished, SNAPSHOT, HOST, no_change),
+            Some(AppExit::Success)
+        );
+        assert_eq!(
+            route.step(at(29), finished, SNAPSHOT, HOST, no_change),
+            None
+        );
+
+        let marker =
+            serde_json::to_value(route.marker("end", at(28), finished, SNAPSHOT, HOST)).unwrap();
+        assert_eq!(marker["flight"]["row"], 10);
+        assert_eq!(marker["flight"]["lap"], 1);
+        assert_eq!(marker["flight"]["leg"], 1);
+        assert_eq!(marker["flight"]["motion"], "stationary");
+        let ordinary =
+            serde_json::to_value(route.marker("end", at(28), READY, SNAPSHOT, HOST)).unwrap();
+        assert!(ordinary.get("flight").is_none());
+    }
+
+    #[test]
+    fn standing_flight_must_finish_its_pressure_plan_before_success() {
+        let started = Instant::now();
+        let mut route = PressureRoute::new(Script::parse(SCRIPT.as_bytes()).unwrap(), started);
+        let standing = FlightSegment::Standing { hold: 1 };
+        let at = |row| started + Duration::from_millis(row);
+        let apply = |_, _| (SNAPSHOT, HOST);
+        for row in 1..=4 {
+            let frame = flight_frame(row, standing, "stationary", None);
+            assert_eq!(route.step(at(row), frame, SNAPSHOT, HOST, apply), None);
+        }
+        assert!(route.active.is_some());
+        let finishing = flight_frame(5, standing, "stationary", Some(FlightEnd::Complete));
+        assert_eq!(
+            route.step(at(5), finishing, SNAPSHOT, HOST, apply),
+            Some(AppExit::error())
+        );
+        assert_eq!(route.stage, 0);
+    }
+
+    #[test]
+    fn final_standing_observation_can_complete_the_last_pressure_stage() {
+        let started = Instant::now();
+        let mut script = Script::parse(SCRIPT.as_bytes()).unwrap();
+        script.stages.remove(0);
+        let mut route = PressureRoute::new(script, started);
+        let standing = FlightSegment::Standing { hold: 6 };
+        let apply = |_, _| (SNAPSHOT, HOST);
+        for row in 1..=4 {
+            let frame = flight_frame(row, standing, "stationary", None);
+            assert_eq!(route.step(started, frame, SNAPSHOT, HOST, apply), None);
+        }
+        let last = flight_frame(5, standing, "stationary", Some(FlightEnd::Complete));
+        assert_eq!(
+            route.step(started, last, SNAPSHOT, HOST, apply),
+            Some(AppExit::Success)
+        );
+    }
 
     #[test]
     fn rejects_invalid_stage_plans() {
