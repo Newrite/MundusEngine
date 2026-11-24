@@ -60,6 +60,7 @@ use super::super::{
 use super::{
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope, ForestRuntime,
     PendingCut, PreparedMember, SourceProgress, SubmittedCut,
+    canonical::CanonicalSlabs,
     models::{ModelProbe, Models},
 };
 
@@ -109,6 +110,7 @@ struct Driver {
 struct Root {
     key: StaticMeshCutScope,
     footprint: Option<(Vec<NodeTierSlabReceipt>, ForestFrontierFootprints)>,
+    canonical: Option<Arc<CanonicalSlabs>>,
     incoming: Option<Arc<ForestFrontier<PreparedMember>>>,
     installed: Option<Arc<Attachment>>,
 }
@@ -291,13 +293,14 @@ fn update(
             for node in roots {
                 if !driver.roots.contains_key(&node) {
                     let Some(key) = next_serial(&mut driver.generation) else { return };
-                    driver.roots.insert(node, Root { key, footprint: None, incoming: None, installed: None });
+                    driver.roots.insert(node, Root { key, footprint: None, canonical: None, incoming: None, installed: None });
                 }
                 let root = driver.roots.get_mut(&node).unwrap();
                 root.resolve(camera, node, &tiers);
             }
             for root in driver.roots.values_mut() {
                 let Some((_, footprint)) = &root.footprint else { continue };
+                let Some(basis) = &root.canonical else { continue };
                 let previous = owner.applied(footprint.scope());
                 let choice = footprint.select(
                     pose.translation().to_array(),
@@ -311,7 +314,7 @@ fn update(
                         let token = match member.kind {
                             ForestFrontierKind::Source => PreparedMember::Source,
                             ForestFrontierKind::Proxy => PreparedMember::Proxy(
-                                driver.models.ready_for(member.node, camera, &layers, frustum, &mut commands)?,
+                                driver.models.ready_for(member.node, camera, basis, &layers, frustum, &mut commands)?,
                             ),
                         };
                         Some(ForestFrontierReady { scope, member, token: Arc::new(token) })
@@ -341,7 +344,9 @@ fn update(
             }
             demand.sort_unstable();
             demand.dedup();
-            driver.models.resolve_one(demand.iter().map(|&(_, node)| node), &tiers, &input.geometry, &input.index);
+            driver.models.resolve_one(demand.iter().filter_map(|&(_, node)| {
+                Some((node, driver.roots.get(&stable_root(node))?.canonical.as_ref()?.clone()))
+            }), &tiers, &input.geometry, &input.index);
             let requested = driver.roots.values()
                 .filter_map(|root| root.incoming.as_deref());
             if let SourceProgress::Prepared(proof) = owner.prepare_sources(requested, &tiers, &input.stream) {
@@ -349,7 +354,8 @@ fn update(
             }
             for root in driver.roots.values_mut().filter(|root| root.installed.is_none()) {
                         let Some(incoming) = root.incoming.clone() else { continue };
-                        let Some(prepared) = owner.compose(incoming, &tiers, &input.stream).map(Arc::new) else { continue };
+                        let Some(basis) = &root.canonical else { continue };
+                        let Some(prepared) = owner.compose(incoming, &tiers, basis, &input.stream).map(Arc::new) else { continue };
                         let Some(generation) = next_serial(&mut driver.generation) else { return };
                         let Some(pending) = prepared.packet(generation) else { continue };
                         if !cut.install_partial(root.key, CpuVisibilitySelection::new(prepared.stock().iter().copied()), pending.packet.clone()) {
@@ -436,6 +442,11 @@ impl Root {
         self.footprint = ForestFrontierFootprints::from_tiers(eye, node, tiers)
             .ok()
             .map(|footprint| (stamp, footprint));
+        self.canonical = self
+            .footprint
+            .as_ref()
+            .and_then(|(_, footprint)| CanonicalSlabs::current(footprint.scope(), tiers))
+            .map(Arc::new);
         self.incoming = None;
     }
 }
@@ -593,7 +604,7 @@ fn observe(
         let attached = &target.attachment;
         if !attached.acknowledged.load(Ordering::Acquire)
             && steady.submitted_current(target.eye, &attached.pending.packet, &rows)
-            && let Some(proof) = attached.pending.observe(target.eye, &rows, Some(&steady))
+            && let Some(proof) = attached.pending.observe(target.eye, &rows, &steady)
         {
             *attached.report.lock().unwrap() = Some(proof);
             attached.acknowledged.store(true, Ordering::Release);

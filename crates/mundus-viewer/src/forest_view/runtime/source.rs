@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bevy::prelude::Entity;
+use bevy::{
+    pbr::{StaticMeshStockCoverage, StaticMeshStockRoster},
+    prelude::Entity,
+};
 use mundus_world::hlod::node_packet::{NodeChildMembership, tier::NodeTierSlab};
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 
@@ -17,7 +20,10 @@ use crate::stream::{
     },
 };
 
-use super::{ForestFrontier, ForestFrontierEntry, ForestFrontierKind, PreparedMember};
+use super::{
+    ForestFrontier, ForestFrontierEntry, ForestFrontierKind, PreparedMember,
+    canonical::CanonicalSlabs,
+};
 
 const ALL_LEAVES: u8 = 0b1111;
 
@@ -288,7 +294,7 @@ impl SourceProofs {
             self.pause(key, now);
             return MixedOrUnavailable;
         };
-        self.building = Some((key, slab.clone(), build, now));
+        self.building = Some((key, slab.clone(), build.with_canonical_rows(), now));
         Waiting
     }
 
@@ -398,5 +404,42 @@ impl SourceRoster {
             out.extend(proof.partition.replaced_draws(stream, request)?);
         }
         (out.len() == self.covered.len()).then_some(out)
+    }
+
+    pub(super) fn canonical_stock(
+        &self,
+        basis: &CanonicalSlabs,
+        stream: &Stream,
+        request: HlodRequest,
+    ) -> Option<StaticMeshStockRoster> {
+        StaticMeshStockRoster::new(self.coverage(basis, stream, request, |_| true)?)
+    }
+
+    pub(super) fn coverage(
+        &self,
+        basis: &CanonicalSlabs,
+        stream: &Stream,
+        request: HlodRequest,
+        select: impl Fn(Entity) -> bool,
+    ) -> Option<Box<[StaticMeshStockCoverage]>> {
+        let mut result = Vec::new();
+        for proof in &self.selected {
+            for draw in proof.partition.canonical_draws(stream, request)? {
+                if select(draw.entity) {
+                    let rows = basis.rows(
+                        draw.rows
+                            .iter()
+                            .cloned()
+                            .map(|rows| (proof.slab.receipt(), rows)),
+                    )?;
+                    result.push(StaticMeshStockCoverage {
+                        draw: draw.entity.into(),
+                        material: draw.material,
+                        rows,
+                    });
+                }
+            }
+        }
+        Some(result.into_boxed_slice())
     }
 }

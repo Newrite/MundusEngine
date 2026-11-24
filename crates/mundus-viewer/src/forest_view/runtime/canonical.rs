@@ -2,6 +2,10 @@
 
 use std::{num::NonZeroU32, ops::Range};
 
+use bevy::pbr::{
+    StaticMeshCanonicalRows, StaticMeshCanonicalRun, StaticMeshCoverageBasis,
+    StaticMeshCoverageSlab,
+};
 use mundus_world::hlod::{HlodLevel, HlodNode, node_packet::tier::NodeTierSlabReceipt};
 
 use crate::forest_tier_startup::CurrentForestTiers;
@@ -18,6 +22,7 @@ pub(super) struct CanonicalSlab {
 /// table identity depends on the authored source and layout, never the eye.
 pub(super) struct CanonicalSlabs {
     slabs: Box<[CanonicalSlab]>,
+    basis: StaticMeshCoverageBasis,
 }
 
 impl CanonicalSlabs {
@@ -58,16 +63,42 @@ impl CanonicalSlabs {
         {
             return None;
         }
+        let basis = StaticMeshCoverageBasis::new(
+            slabs
+                .iter()
+                .map(|slab| StaticMeshCoverageSlab {
+                    identity: slab.identity,
+                    rows: slab.rows,
+                })
+                .collect(),
+        )?;
         Some(Self {
             slabs: slabs.into_boxed_slice(),
+            basis,
         })
     }
 
-    pub(super) fn table(&self) -> &[CanonicalSlab] {
-        &self.slabs
+    pub(super) fn same_basis(&self, other: &Self) -> bool {
+        self.basis.same_basis(&other.basis)
     }
 
-    pub(super) fn address(&self, slab: &NodeTierSlabReceipt, rows: &Range<u32>) -> Option<u32> {
+    pub(super) fn rows<'a>(
+        &self,
+        ranges: impl IntoIterator<Item = (&'a NodeTierSlabReceipt, Range<u32>)>,
+    ) -> Option<StaticMeshCanonicalRows> {
+        let runs = ranges
+            .into_iter()
+            .map(|(slab, rows)| {
+                Some(StaticMeshCanonicalRun {
+                    slab: self.address(slab, &rows)?,
+                    rows,
+                })
+            })
+            .collect::<Option<Box<[_]>>>()?;
+        StaticMeshCanonicalRows::new(&self.basis, runs)
+    }
+
+    fn address(&self, slab: &NodeTierSlabReceipt, rows: &Range<u32>) -> Option<u32> {
         if rows.is_empty() || rows.end > slab.rows {
             return None;
         }

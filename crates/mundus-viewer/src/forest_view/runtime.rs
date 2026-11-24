@@ -12,7 +12,10 @@ use std::{
 };
 
 use bevy::{
-    pbr::{StaticMeshInstanceBuffers, StaticMeshPrimaryPacket, StaticMeshPrimarySteady},
+    pbr::{
+        StaticMeshInstanceBuffers, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
+        StaticMeshStockRoster, StaticMeshSubmittedCover,
+    },
     prelude::*,
 };
 use mundus_world::{PlacementPages, hlod::HlodNode};
@@ -27,6 +30,7 @@ use super::{
     frontier::{ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope},
     upper::models::Model,
 };
+use canonical::CanonicalSlabs;
 pub(super) use source::{CompletedProof, SourceProgress};
 use source::{SourceProofs, SourceRoster, SourceShape};
 
@@ -105,6 +109,7 @@ impl ForestRuntime {
         &self,
         incoming: Arc<ForestFrontier<PreparedMember>>,
         tiers: &CurrentForestTiers<'_>,
+        basis: &CanonicalSlabs,
         stream: &Stream,
     ) -> Option<PreparedCut> {
         if !same_tiers(incoming.scope(), tiers) {
@@ -112,7 +117,8 @@ impl ForestRuntime {
         }
         let shape = SourceShape::current(&incoming, tiers)?;
         let roster = self.source.roster(&shape, stream, tiers.request)?;
-        PreparedCut::compose(incoming, tiers, roster)
+        let stock_witness = roster.canonical_stock(basis, stream, tiers.request)?;
+        PreparedCut::compose(incoming, tiers, roster, stock_witness)
     }
 
     pub(super) fn admit_source(&mut self, completed: CompletedProof, stream: &mut Stream) -> bool {
@@ -174,6 +180,7 @@ pub(super) struct PreparedCut {
     frontier: Arc<ForestFrontier<PreparedMember>>,
     source: Weak<PlacementPages>,
     roster: SourceRoster,
+    stock_witness: StaticMeshStockRoster,
     aliases: Box<[Arc<Model>]>,
     cost: [PhaseCost; 2],
 }
@@ -188,6 +195,7 @@ pub(super) struct SubmittedCut {
     cut: Arc<PreparedCut>,
     generation: NonZeroU64,
     pub(super) phase_cost: [PhaseCost; 2],
+    pub(super) canonical: StaticMeshSubmittedCover,
 }
 
 impl PendingCut {
@@ -199,13 +207,15 @@ impl PendingCut {
         &self,
         render_eye: Entity,
         rows: &StaticMeshInstanceBuffers,
-        steady: Option<&StaticMeshPrimarySteady>,
+        steady: &StaticMeshPrimarySteady,
     ) -> Option<SubmittedCut> {
         let phase_cost = self.cut.submitted(&self.packet, render_eye, rows, steady)?;
+        let canonical = steady.submitted_canonical_cover(render_eye, &self.packet, rows)?;
         Some(SubmittedCut {
             cut: self.cut.clone(),
             generation: self.generation,
             phase_cost,
+            canonical,
         })
     }
 }
@@ -233,6 +243,7 @@ impl PreparedCut {
         frontier: Arc<ForestFrontier<PreparedMember>>,
         tiers: &CurrentForestTiers<'_>,
         roster: SourceRoster,
+        stock_witness: StaticMeshStockRoster,
     ) -> Option<Self> {
         let mut aliases = Vec::new();
         let mut entities = BTreeSet::new();
@@ -274,6 +285,7 @@ impl PreparedCut {
             frontier,
             source: Arc::downgrade(tiers.source),
             roster,
+            stock_witness,
             aliases: aliases.into_boxed_slice(),
             cost,
         })
@@ -323,7 +335,8 @@ impl PreparedCut {
             generation,
             self.roster.covered.iter().copied().map(Into::into),
             self.aliases().map(Into::into),
-        )?;
+        )?
+        .with_stock_roster(self.stock_witness.clone())?;
         Some(PendingCut {
             cut: self.clone(),
             generation,
@@ -342,7 +355,7 @@ impl PreparedCut {
         packet: &StaticMeshPrimaryPacket,
         render_eye: Entity,
         rows: &StaticMeshInstanceBuffers,
-        steady: Option<&StaticMeshPrimarySteady>,
+        steady: &StaticMeshPrimarySteady,
     ) -> Option<[PhaseCost; 2]> {
         let source = rows.primary_source_receipt(render_eye, packet)?;
         if source.draws != [0; 6] || self.aliases.is_empty() {
@@ -350,11 +363,7 @@ impl PreparedCut {
         }
         let mut observed = [PhaseCost::default(); 2];
         for model in &self.aliases {
-            let proof = if let Some(steady) = steady {
-                steady.receipt(render_eye, model.representative.into())?
-            } else {
-                rows.partition_receipt(model.representative.into(), render_eye)?
-            };
+            let proof = steady.receipt(render_eye, model.representative.into())?;
             let phase = model.deferred_phase();
             let expected = u64::from(model.rows) * u64::from(model.indices_per_instance);
             if proof.draws.iter().sum::<u32>() != 1

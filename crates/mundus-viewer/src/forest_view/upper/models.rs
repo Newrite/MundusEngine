@@ -17,8 +17,8 @@ use bevy::{
     material::OpaqueRendererMethod,
     math::Affine3A,
     pbr::{
-        PrepareStaticMeshInstances, StaticMeshInstanceBuffers, StaticMeshInstanceRange,
-        StaticMeshInstances,
+        PrepareStaticMeshInstances, StaticMeshCanonicalRows, StaticMeshInstanceBuffers,
+        StaticMeshInstanceRange, StaticMeshInstances,
     },
     prelude::*,
     render::{
@@ -373,6 +373,7 @@ fn stage_binding(
         mesh,
         material,
         super::draw_requested(),
+        None,
         stream,
         device,
         commands,
@@ -392,6 +393,7 @@ pub(in crate::forest_view) fn stage_allocation(
     mesh: Handle<Mesh>,
     material: Handle<StandardMaterial>,
     parent_only: bool,
+    canonical: Option<StaticMeshCanonicalRows>,
     stream: &mut Stream,
     device: &RenderDevice,
     commands: &mut Commands,
@@ -430,7 +432,11 @@ pub(in crate::forest_view) fn stage_allocation(
         mesh.id(),
         material.id(),
         0..draw.rows,
-    ) else {
+    )
+    .and_then(|range| match canonical {
+        Some(rows) => range.with_canonical_rows(rows),
+        None => Some(range),
+    }) else {
         commands.entity(storage).despawn();
         return None;
     };

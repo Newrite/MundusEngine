@@ -20,6 +20,7 @@ use super::super::upper::{
     Layout,
     models::{Model, ModelAllocation, ModelImage, material_image, stage_allocation},
 };
+use super::canonical::CanonicalSlabs;
 
 #[derive(Default)]
 pub(super) struct Models {
@@ -28,6 +29,7 @@ pub(super) struct Models {
 
 struct Node {
     layout: Layout,
+    basis: Arc<CanonicalSlabs>,
     buffers: BTreeMap<NodeTierBinding, Arc<ModelAllocation>>,
     by_eye: BTreeMap<Entity, Box<[Arc<Model>]>>,
     ready: Arc<AtomicBool>,
@@ -41,27 +43,28 @@ pub(super) struct ModelProbe {
 impl Models {
     pub(super) fn resolve_one(
         &mut self,
-        order: impl IntoIterator<Item = HlodNode>,
+        order: impl IntoIterator<Item = (HlodNode, Arc<CanonicalSlabs>)>,
         tiers: &CurrentForestTiers<'_>,
         geometry: &MeshStream,
         index: &SceneIndex,
     ) {
-        if let Some((node, layout)) = order
+        if let Some((node, layout, basis)) = order
             .into_iter()
-            .filter(|node| !self.nodes.contains_key(node))
-            .find_map(|node| {
+            .filter(|(node, _)| !self.nodes.contains_key(node))
+            .find_map(|(node, basis)| {
                 let layout = if node.level() == HlodLevel::Cell128 {
                     Layout::leaf(tiers, node, index)?
                 } else {
                     Layout::current(tiers, tiers.plans.get(&node)?, geometry, index)?
                 };
-                (!layout.draws.is_empty()).then_some((node, layout))
+                (!layout.draws.is_empty()).then_some((node, layout, basis))
             })
         {
             self.nodes.insert(
                 node,
                 Node {
                     layout,
+                    basis,
                     buffers: BTreeMap::new(),
                     by_eye: BTreeMap::new(),
                     ready: Arc::default(),
@@ -114,6 +117,9 @@ impl Models {
                 if material_image(draw.material, &material, textures, materials).is_none() {
                     continue;
                 }
+                let Some(canonical) = node.basis.rows(node.layout.canonical_runs(draw)) else {
+                    continue;
+                };
                 let Some(allocation) = stage_allocation(
                     draw,
                     &node.layout,
@@ -122,6 +128,7 @@ impl Models {
                     mesh,
                     material,
                     true,
+                    Some(canonical),
                     stream,
                     device,
                     commands,
@@ -138,6 +145,7 @@ impl Models {
         &mut self,
         node: HlodNode,
         eye: Entity,
+        basis: &CanonicalSlabs,
         layers: &RenderLayers,
         frustum: &bevy::camera::primitives::Frustum,
         commands: &mut Commands,
@@ -149,7 +157,8 @@ impl Models {
             Vec3::from_array(bounds.max),
         );
         // A wider grazing cut remains ordinary pending its exact per-run range plan.
-        if !frustum.contains_aabb_identity(&aabb)
+        if !staged.basis.same_basis(basis)
+            || !frustum.contains_aabb_identity(&aabb)
             || !staged.ready.load(Ordering::Acquire)
             || staged.buffers.len() != staged.layout.draws.len()
         {
