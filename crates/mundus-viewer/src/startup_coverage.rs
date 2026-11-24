@@ -1,3 +1,6 @@
+mod material_witness;
+pub(crate) use material_witness::MaterialWitness;
+
 use std::{
     any::TypeId,
     collections::{BTreeMap, HashMap},
@@ -51,6 +54,7 @@ struct Request {
     generation: u64,
     bindings: Vec<Binding>,
     groups: Arc<[StaticGroup]>,
+    witness: Option<material_witness::Draw>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -119,6 +123,7 @@ struct Acknowledgement {
     render_frame: u32,
     materials: HashMap<MaterialSlot, (AssetId<Image>, TextureId)>,
     groups: usize,
+    witness_ready: bool,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -181,6 +186,8 @@ struct Report {
     rejected_target_readbacks: usize,
     current: Option<Sample>,
     coarse: Option<Sample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    material_witness: Option<material_witness::Sample>,
 }
 
 #[derive(Resource)]
@@ -191,10 +198,24 @@ pub(crate) struct StartupCoverage {
     ack: Option<Acknowledgement>,
     done: bool,
     shot: Option<Arc<ShotTicket>>,
+    witness: Option<MaterialWitness>,
+    witness_generation: u64,
 }
 
 impl StartupCoverage {
+    pub(crate) fn is_material_witness(&self) -> bool {
+        self.witness.is_some()
+    }
+
+    pub(crate) fn witness_captured(&self) -> bool {
+        self.is_material_witness() && self.done
+    }
+
     pub(crate) fn target_generation(&self) -> Option<u64> {
+        if self.is_material_witness() {
+            let sample = self.report.material_witness.as_ref()?;
+            return sample.ready.then_some(sample.generation?);
+        }
         self.report
             .current
             .as_ref()
@@ -226,8 +247,11 @@ impl StartupCoverage {
         }
         self.report.target_ready_ms = Some(ms);
         self.report.target_ready_generation = self.target_generation();
-        self.report.target_ready_render_frame =
-            self.report.current.as_ref().and_then(|s| s.render_frame);
+        self.report.target_ready_render_frame = if self.is_material_witness() {
+            self.report.material_witness.as_ref().and_then(|s| s.render_frame)
+        } else {
+            self.report.current.as_ref().and_then(|s| s.render_frame)
+        };
         self.save()?;
         Ok(true)
     }
@@ -237,13 +261,15 @@ impl StartupCoverage {
         ms: f64,
         route_frame: u64,
     ) -> io::Result<Arc<ShotTicket>> {
-        let current = self.report.current.as_ref().expect("target evaluated");
-        let ticket = Arc::new(ShotTicket::new(
-            entity,
-            current.generation,
-            route_frame,
-            current.resolution,
-        ));
+        let generation = self
+            .target_generation()
+            .ok_or_else(|| io::Error::other("target not ready"))?;
+        let resolution = if let Some(witness) = &self.report.material_witness {
+            witness.resolution
+        } else {
+            self.report.current.as_ref().expect("target evaluated").resolution
+        };
+        let ticket = Arc::new(ShotTicket::new(entity, generation, route_frame, resolution));
         self.shot = Some(ticket.clone());
         self.report.status = "awaiting_target_readback";
         self.report.target_capture_requested_ms = Some(ms);
@@ -272,7 +298,8 @@ impl StartupCoverage {
     }
 }
 
-pub(crate) fn install(app: &mut App, path: PathBuf) {
+pub(crate) fn install(app: &mut App, path: PathBuf, witness: Option<MaterialWitness>) {
+    let scoped = witness.is_some();
     app.insert_resource(StartupCoverage {
         path,
         report: Report::default(),
@@ -280,19 +307,40 @@ pub(crate) fn install(app: &mut App, path: PathBuf) {
         ack: None,
         done: false,
         shot: None,
-    })
-    .add_systems(
-        Update,
-        sample
-            .after(crate::terrain::update)
-            .before(crate::route::record_terrain_flight)
-            .run_if(|p: Res<StartupCoverage>| !p.done),
-    );
+        witness,
+        witness_generation: 0,
+    });
+    let pending = |p: Res<StartupCoverage>| !p.done;
+    if scoped {
+        app.add_systems(
+            Update,
+            material_witness::sample
+                .after(crate::terrain::update)
+                .before(crate::route::record_terrain_flight)
+                .run_if(pending),
+        );
+    } else {
+        app.add_systems(
+            Update,
+            sample
+                .after(crate::terrain::update)
+                .before(crate::route::record_terrain_flight)
+                .run_if(pending),
+        );
+    }
     let render = app.sub_app_mut(RenderApp);
     render
         .init_resource::<RenderProof>()
-        .add_systems(ExtractSchedule, transfer)
-        .add_systems(
+        .add_systems(ExtractSchedule, transfer);
+    if scoped {
+        render.add_systems(
+            Render,
+            material_witness::confirm
+                .after(RenderSystems::PrepareBindGroups)
+                .before(RenderSystems::Render),
+        );
+    } else {
+        render.add_systems(
             Render,
             (
                 observe_extracted
@@ -303,6 +351,7 @@ pub(crate) fn install(app: &mut App, path: PathBuf) {
                     .before(RenderSystems::Render),
             ),
         );
+    }
 }
 
 #[expect(
@@ -405,6 +454,7 @@ fn sample(
             generation,
             groups,
             bindings,
+            witness: None,
         }));
     }
     let query = probe
@@ -566,6 +616,7 @@ fn confirm(
         render_frame: frame.0,
         materials,
         groups,
+        witness_ready: false,
     });
 }
 

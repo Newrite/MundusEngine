@@ -1228,7 +1228,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }
     if let Some(route) = flight_route {
         if settings.startup_coverage {
-            startup_coverage::install(&mut app, route.startup_coverage_path());
+            startup_coverage::install(
+                &mut app,
+                route.startup_coverage_path(),
+                route.material_witness().cloned(),
+            );
+        } else if route.material_witness().is_some() {
+            return Err("receiver material_witness requires profiling.startup_coverage".into());
         }
         app.insert_resource(route).add_systems(
             Update,

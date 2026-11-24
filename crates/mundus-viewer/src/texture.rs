@@ -606,19 +606,26 @@ impl TextureStream {
     }
 
     pub(crate) fn startup_main_targets(&self) -> impl Iterator<Item = StartupMip<'_>> {
-        self.demands.iter().filter_map(|(&slot, demand)| {
-            let required = demand.main?;
-            let allocation = self
-                .resident
-                .get(&slot)
-                .map(|a| (a.tier.mip, a.image.id(), a.gpu));
-            Some(StartupMip {
-                slot,
-                id: &self.metadata[slot].asset.id,
-                required,
-                allocation,
-                budget_hold: self.blocked.contains_key(&slot),
-            })
+        self.demands
+            .iter()
+            .filter_map(|(&slot, demand)| self.startup_target(slot, demand.main?))
+    }
+
+    pub(crate) fn startup_main_target(&self, slot: usize) -> Option<StartupMip<'_>> {
+        self.startup_target(slot, self.demands.get(&slot)?.main?)
+    }
+
+    fn startup_target(&self, slot: usize, required: u32) -> Option<StartupMip<'_>> {
+        let allocation = self
+            .resident
+            .get(&slot)
+            .map(|a| (a.tier.mip, a.image.id(), a.gpu));
+        Some(StartupMip {
+            slot,
+            id: &self.metadata.get(slot)?.asset.id,
+            required,
+            allocation,
+            budget_hold: self.blocked.contains_key(&slot),
         })
     }
 

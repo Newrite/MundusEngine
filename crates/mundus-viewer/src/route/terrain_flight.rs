@@ -46,6 +46,8 @@ pub(crate) struct ReceiverFixture {
     eye: [f32; 3],
     pub(crate) receiver: [f32; 3],
     pub(crate) control: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    material_witness: Option<crate::startup_coverage::MaterialWitness>,
 }
 
 impl ReceiverFixture {
@@ -68,6 +70,11 @@ impl ReceiverFixture {
             return Err(
                 "C3 receiver fixture needs distinct finite points and a nonvertical eye".into(),
             );
+        }
+        if let Some(witness) = &fixture.material_witness
+            && witness.placement.is_empty()
+        {
+            return Err("material witness requires a placement ID".into());
         }
         Ok(fixture)
     }
@@ -688,6 +695,10 @@ impl TerrainFlightRoute {
         })
     }
 
+    pub(crate) fn material_witness(&self) -> Option<&crate::startup_coverage::MaterialWitness> {
+        self.receiver_fixture.as_ref()?.material_witness.as_ref()
+    }
+
     pub(crate) fn startup_coverage_path(&self) -> PathBuf {
         self.directory.join("startup_coverage.json")
     }
@@ -1024,6 +1035,9 @@ impl TerrainFlightRoute {
             )
             .into());
         }
+        if probe.as_ref().is_some_and(|probe| probe.witness_captured()) {
+            return Ok(self.screenshot_save.is_none());
+        }
         let x = camera.translation.x;
         if matches!(self.phase, Phase::Startup)
             && let Some(probe) = probe.as_deref_mut()
@@ -1032,12 +1046,13 @@ impl TerrainFlightRoute {
                 return Err("startup coverage camera moved before target readback".into());
             }
             let now = self.started.elapsed();
-            if room_ready && coverage.ready() && probe.first_target_ready(ms(now))? {
+            let scoped = probe.is_material_witness();
+            let capture_gate = coverage.ready() && (scoped || room_ready);
+            if capture_gate && probe.first_target_ready(ms(now))? {
                 self.event("target_ready", now, None, camera.translation, UVec2::ZERO)?;
             }
             if let Some((ticket, entity, image, elapsed)) = self.target_image.take() {
-                if room_ready
-                    && coverage.ready()
+                if capture_gate
                     && let Some(receipt) =
                         ticket.accepted(entity, probe.target_generation(), image.size())
                 {
@@ -1045,14 +1060,17 @@ impl TerrainFlightRoute {
                     self.save_image(image, &self.directory.join("startup-target.png"));
                     probe.target_readback(ms(elapsed), receipt.clone())?;
                     self.event("target_readback", elapsed, None, camera.translation, size)?;
-                    self.start_after_capture(camera.translation)?;
+                    if scoped {
+                        self.last_progress = Instant::now();
+                    } else {
+                        self.start_after_capture(camera.translation)?;
+                    }
                     return Ok(false);
                 }
                 probe.invalidated()?;
             }
-            if probe.coarse_captured() {
-                if room_ready
-                    && coverage.ready()
+            if scoped || probe.coarse_captured() {
+                if capture_gate
                     && !self.capture_pending
                     && self.screenshot_save.is_none()
                     && probe.target_generation().is_some()
@@ -1374,6 +1392,23 @@ mod tests {
             dimensions: [1025; 2],
         };
         (space, layout)
+    }
+
+    #[test]
+    fn coastal_material_fixture_selects_one_opaque_witness_page() {
+        let mut space = corpus().0;
+        space.id = "coastal-highlands".into();
+        space.bounds = Bounds {
+            min: [-30000.0, -240.0, -30000.0],
+            max: [40240.0, 2080.0, 40240.0],
+        };
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/goals/unified-residency/coastal-v8-material-witness.json");
+        let fixture = ReceiverFixture::read(&fixture, &space).unwrap();
+        let witness = fixture.material_witness.as_ref().unwrap();
+        assert_eq!(witness.placement, "streaming-prop-000410");
+        assert_eq!(witness.page, mundus_world::PlacementPageId { cell: [7, 22], shard: 0 });
+        assert_eq!(fixture.camera().translation.to_array(), fixture.eye);
     }
 
     #[test]

@@ -1364,6 +1364,27 @@ impl Stream {
                     .position(|p| p.record.id == id)?,
             ))
         })?;
+        Self::bound_mesh_placement(draws, index)
+    }
+
+    /// Resolve from one specified resident page. The fixture's placement ID
+    /// and physical draw still have to match the current installed source.
+    pub(crate) fn bound_mesh_placement_in_page(
+        &self,
+        space: &str,
+        page: PlacementPageId,
+        id: &str,
+    ) -> Option<BoundPlacement<'_>> {
+        let room = self.resident.get(space)?;
+        if room.revision != room.requested_revision {
+            return None;
+        }
+        let draws = &room.pages.as_ref()?.resident.get(&page)?.draws;
+        let index = draws.mesh_placements.iter().position(|p| p.record.id == id)?;
+        Self::bound_mesh_placement(draws, index)
+    }
+
+    fn bound_mesh_placement(draws: &PlacementDraws, index: usize) -> Option<BoundPlacement<'_>> {
         let p = &draws.mesh_placements[index];
         let (entity, mesh, material) = draws.assets[p.draw];
         let batches = &draws.static_draws;
