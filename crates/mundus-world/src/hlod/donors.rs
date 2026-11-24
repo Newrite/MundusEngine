@@ -263,7 +263,7 @@ struct Selected<'a> {
     texture: Option<(&'a TextureAsset, TextureLayout, MipTail)>,
 }
 
-fn recipe_fingerprint(
+pub(super) fn recipe_fingerprint(
     domain: &'static str,
     value: &impl Serialize,
 ) -> Result<[u8; 32], WorldError> {
