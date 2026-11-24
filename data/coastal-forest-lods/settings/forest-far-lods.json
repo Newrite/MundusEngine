@@ -1,20 +1,20 @@
 {
-  "version": 1,
+  "version": 2,
   "world": "coastal-highlands",
   "profile": "forest-far",
   "assets": [
     {"base": "alpine-snag-crown", "components": [6, 4, 3]},
-    {"base": "alpine-snag-trunk", "components": [8, 5, 2]},
+    {"base": "alpine-snag-trunk", "opaque_128_components": 12, "components": [8, 5, 2]},
     {"base": "coast-spruce-crown", "components": [18, 12, 6]},
-    {"base": "coast-spruce-trunk", "components": [8, 5, 2]},
+    {"base": "coast-spruce-trunk", "opaque_128_components": 12, "components": [8, 5, 2]},
     {"base": "highland-fir-crown", "components": [18, 12, 6]},
-    {"base": "highland-fir-trunk", "components": [7, 4, 2]},
+    {"base": "highland-fir-trunk", "opaque_128_components": 9, "components": [7, 4, 2]},
     {"base": "silver-birch-crown", "components": [21, 13, 7]},
-    {"base": "silver-birch-trunk", "components": [6, 4, 2]},
+    {"base": "silver-birch-trunk", "opaque_128_components": 8, "components": [6, 4, 2]},
     {"base": "valley-oak-crown", "components": [21, 13, 7]},
-    {"base": "valley-oak-trunk", "components": [6, 4, 2]},
+    {"base": "valley-oak-trunk", "opaque_128_components": 8, "components": [6, 4, 2]},
     {"base": "woody-alder-crown", "components": [21, 13, 7]},
-    {"base": "woody-alder-trunk", "components": [6, 4, 2]}
+    {"base": "woody-alder-trunk", "opaque_128_components": 8, "components": [6, 4, 2]}
   ],
   "limits": {
     "max_assets": 64,

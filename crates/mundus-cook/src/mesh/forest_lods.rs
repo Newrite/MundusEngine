@@ -16,10 +16,9 @@ use mundus_vfs::{DeltaPublication, Mount, ResourceFingerprint, Vfs};
 use mundus_world::hlod::HlodReadBudget;
 use mundus_world::hlod::donors::{DonorCoverage, DonorResolver, DonorSelection, ResolvedDonor};
 use mundus_world::hlod::forest_geometry::{
-    FAR_FOREST_LEVELS, FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, FOREST_SOURCE_LOD,
-    ForestGeometryAsset, ForestGeometryFingerprint, ForestGeometryLevel, ForestGeometryLimits,
-    ForestGeometryManifest, ForestGeometryRecipe, ForestGeometrySelection, ForestGeometryTexture,
-    forest_donor_recipe,
+    FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, FOREST_SOURCE_LOD, ForestGeometryAsset,
+    ForestGeometryFingerprint, ForestGeometryLevel, ForestGeometryLimits, ForestGeometryManifest,
+    ForestGeometryRecipe, ForestGeometrySelection, ForestGeometryTexture, forest_donor_recipe,
 };
 use mundus_world::{
     BaseAlpha, MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex,
@@ -220,6 +219,15 @@ fn build_asset(
 ) -> Result<(ForestGeometryAsset, Vec<u8>), Box<dyn Error>> {
     let source = donor.mesh();
     let source_triangles = (source.lod.indices / 3) as usize;
+    if selection.opaque_128_components.is_some()
+        && !matches!(donor.base().alpha, BaseAlpha::Opaque {})
+    {
+        return Err(format!(
+            "{} needs an opaque material for Cell128 geometry",
+            donor.base().id
+        )
+        .into());
+    }
     if source_triangles > limits.max_triangles_per_asset.get() {
         return Err(format!("{} exceeds the source triangle grant", donor.base().id).into());
     }
@@ -262,8 +270,12 @@ fn build_asset(
         _ => return Err("forest LOD mesh needs opaque or textured masked material".into()),
     };
     let components = components(&detail, mask.is_some())?;
-    let counts = selection.components.map(|count| count.get());
-    if components.len() > limits.max_components_per_asset.get() || counts[0] >= components.len() {
+    let max_retained = selection
+        .opaque_128_components
+        .unwrap_or(selection.components[0])
+        .get();
+    if components.len() > limits.max_components_per_asset.get() || max_retained >= components.len()
+    {
         return Err(format!(
             "{} has invalid component coverage or exceeded its component grant",
             donor.base().id
@@ -280,21 +292,21 @@ fn build_asset(
         &components,
         mask.as_ref(),
         stem,
-        counts[0],
+        max_retained,
         limits.analysis_bytes_per_asset.get(),
     )?;
+    let level_count = selection.levels().count();
     let mut mesh = MeshAsset {
         id: format!("{profile}-{}-far", donor.base().id),
         key: format!("{namespace}/{}.mesh", donor.base().id),
         bounds: source.asset.bounds,
         skin: None,
-        lods: Vec::with_capacity(FAR_FOREST_LEVELS.len()),
+        lods: Vec::with_capacity(level_count),
     };
-    let mut levels = Vec::with_capacity(FAR_FOREST_LEVELS.len());
+    let mut levels = Vec::with_capacity(level_count);
     let mut payload = Vec::new();
     let mut previous_bound: f32 = 0.0;
-    for (variant_lod, (cell_meters, count)) in FAR_FOREST_LEVELS.into_iter().zip(counts).enumerate()
-    {
+    for (variant_lod, (cell, authored_lod, count)) in selection.levels().enumerate() {
         let indices = analysis.order[..count]
             .iter()
             .flat_map(|&index| components[index].iter().copied())
@@ -311,8 +323,8 @@ fn build_asset(
         charge(&mut remaining.staged, level_bytes, &mesh.key)?;
         write_geometry(&mut payload, &geometry)?;
         levels.push(ForestGeometryLevel {
-            cell_meters: cell_meters.width_meters(),
-            authored_lod: variant_lod + FOREST_SOURCE_LOD + 1,
+            cell_meters: cell.width_meters(),
+            authored_lod,
             variant_lod,
             components: count,
             triangles: geometry.indices.len() / 3,
@@ -348,9 +360,7 @@ fn build_asset(
             }),
             mesh,
             mesh_body: fingerprint(&payload),
-            levels: levels
-                .try_into()
-                .map_err(|_| "invalid forest LOD tier count")?,
+            levels,
         },
         payload,
     ))

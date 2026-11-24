@@ -20,10 +20,12 @@ use bevy::{
     render::view::NoIndirectDrawing,
     window::WindowRef,
 };
+use mundus_vfs::ResourceFingerprint;
 use mundus_world::{
     BaseAlpha, Bounds, PlacementPages, Pose,
     hlod::{
         HlodLevel, HlodNode,
+        forest_geometry::ForestGeometryVariant,
         node_packet::{
             NodePacket, NodePacketBucket,
             tier::{NodeTierBinding, NodeTierPayload, NodeTierPlan, NodeTierRun, NodeTierSlab},
@@ -123,6 +125,7 @@ impl Layout {
     pub(super) fn leaf(
         input: &CurrentForestTiers<'_>,
         node: HlodNode,
+        geometry: &MeshStream,
         index: &SceneIndex,
     ) -> Option<Self> {
         (node.level() == HlodLevel::Cell128).then_some(())?;
@@ -138,29 +141,49 @@ impl Layout {
             .position(|child| child.node == node)?;
         let mut bounds: Option<Bounds> = None;
         let mut draws = BTreeMap::new();
-        for bucket in packet.buckets() {
+        for (bucket_index, bucket) in packet.buckets().iter().enumerate() {
             let span = &bucket.children[ordinal];
             if span.rows.is_empty() {
                 continue;
             }
             let span_bounds = span.bounds?;
             let rows = span.rows.end.checked_sub(span.rows.start)?;
-            let lod = bucket.mesh_lod;
-            let indices = NonZeroU32::new(bucket.mesh.lods.get(lod)?.indices)?;
             let material = material_from_bucket(bucket, index)?;
+            let (mesh, lod, mesh_body, binding_mesh) = if let Some((key, variant)) =
+                opaque_leaf_variant(
+                    packet,
+                    bucket,
+                    bucket_index,
+                    input.geometry_manifest,
+                    geometry,
+                ) {
+                (
+                    &variant.asset.mesh,
+                    variant.level.variant_lod,
+                    variant.asset.mesh_body.resource(),
+                    BindingMesh::Far(key),
+                )
+            } else {
+                (
+                    &bucket.mesh,
+                    bucket.mesh_lod,
+                    bucket.mesh_body,
+                    BindingMesh::Lower {
+                        asset: Arc::from(bucket.mesh.id.as_str()),
+                        level: bucket.mesh_lod,
+                    },
+                )
+            };
             let key = NodeTierBinding {
-                mesh: bucket.mesh.id.clone(),
+                mesh: mesh.id.clone(),
                 variant_lod: lod.try_into().ok()?,
-                mesh_body: bucket.mesh_body.into(),
+                mesh_body: mesh_body.into(),
                 material: bucket.material_fingerprint,
-                indices,
+                indices: NonZeroU32::new(mesh.lods.get(lod)?.indices)?,
             };
             let span = span.rows.start as usize..span.rows.end as usize;
             let draw = Draw {
-                mesh: BindingMesh::Lower {
-                    asset: Arc::from(bucket.mesh.id.as_str()),
-                    level: lod,
-                },
+                mesh: binding_mesh,
                 material,
                 bounds: span_bounds,
                 rows,
@@ -334,6 +357,32 @@ impl Layout {
         result.visible_rows = cost.rows;
         (valid && result.opaque_indices + result.mask_indices == cost.indices).then_some(result)
     }
+}
+
+fn opaque_leaf_variant<'a>(
+    packet: &NodePacket,
+    bucket: &NodePacketBucket,
+    bucket_index: usize,
+    manifest: ResourceFingerprint,
+    geometry: &'a MeshStream,
+) -> Option<(ForestMeshKey, ForestGeometryVariant<'a>)> {
+    if !matches!(bucket.alpha, BaseAlpha::Opaque {})
+        || geometry.forest_geometry_manifest() != Some(manifest)
+    {
+        return None;
+    }
+    let mut bases = packet
+        .bases()
+        .iter()
+        .filter(|base| base.bucket as usize == bucket_index);
+    let (key, variant) = geometry.forest_geometry_variant(&bases.next()?.id, HlodLevel::Cell128)?;
+    (variant.asset.matches_bucket(bucket)
+        && bases.all(|base| {
+            geometry
+                .forest_geometry_variant(&base.id, HlodLevel::Cell128)
+                .is_some_and(|(other, _)| other == key)
+        }))
+    .then_some((key, variant))
 }
 
 fn lower_bucket<'a>(packet: &'a NodePacket, rows: &Range<usize>) -> Option<&'a NodePacketBucket> {
