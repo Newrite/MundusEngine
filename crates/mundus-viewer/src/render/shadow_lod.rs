@@ -41,7 +41,7 @@ use bevy::{
     pbr::{
         ExtractedDirectionalLight, LightEntity, PlanarBinding, PlanarShadowFootprints,
         PlanarWaterCapture, PlanarWaterReceiver, ShadowOverlayView, ShadowView,
-        StaticMeshShadowLods, StaticShadowCasterScales, ViewLightEntities, ViewShadowBindings,
+        StaticMeshShadowLods, ViewLightEntities, ViewShadowBindings,
     },
     prelude::*,
     render::{
@@ -147,7 +147,6 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
                 .add_systems(ExtractSchedule, retain_used.before(extract));
         }
         app.sub_app_mut(RenderApp)
-            .init_resource::<StaticShadowCasterScales>()
             .add_systems(Render, prepare_far.in_set(SelectPrimaryShadowLod));
     } else {
         app.sub_app_mut(RenderApp)
@@ -245,7 +244,10 @@ fn extract(
     c.paired_certificates
         .extend(meshes.paired_index_certificates());
     c.paired_gpu_bytes = meshes.paired_gpu_bytes();
-    if c.policy.independent_resident_lods {
+    if c.policy.independent_resident_lods
+        && c.policy.retain_ready_tiers
+        && c.policy.prefetch_gpu_bytes > 0
+    {
         c.room = c
             .camera_sun
             .and_then(|(eye, _)| stream.ready_shadow_room(&pilot.space, eye));
@@ -500,41 +502,6 @@ fn select(
     }
 }
 
-// The target error is measured against the authored reference. A low sun magnifies
-// a vertical error on level receivers. The group scale also bounds nonuniform poses.
-fn choose_resident(
-    levels: &[(usize, AssetId<Mesh>, f32)],
-    source: AssetId<Mesh>,
-    texel: f32,
-    elevation: f32,
-    budget: f32,
-    scale: f64,
-    mut ready: impl FnMut(AssetId<Mesh>) -> bool,
-) -> Option<AssetId<Mesh>> {
-    if !texel.is_finite()
-        || texel <= 0.
-        || !elevation.is_finite()
-        || !scale.is_finite()
-        || scale <= 0.
-    {
-        return None;
-    }
-    let limit = f64::from(texel) * f64::from(elevation.clamp(0., 1.)) * f64::from(budget);
-    let fits = |error: f32| error.is_finite() && error >= 0. && f64::from(error) * scale <= limit;
-    // If every resident tier exceeds the requested tolerance, use the finest
-    // compatible resident tier through the same draw path.
-    let preferred = levels
-        .iter()
-        .filter(|(_, _, error)| fits(*error))
-        .chain(levels.iter().rev().filter(|(_, _, error)| !fits(*error)));
-    for &(_, target, _) in preferred {
-        if target == source || ready(target) {
-            return Some(target);
-        }
-    }
-    None
-}
-
 type DirectShadow = (
     With<ShadowView>,
     With<NoIndirectDrawing>,
@@ -555,7 +522,7 @@ fn prepare(
     let Some((main, sun)) = c.camera_sun else {
         return;
     };
-    if c.assets.is_empty() && c.resident.is_empty() {
+    if c.assets.is_empty() {
         return;
     }
     let Some((owner, _, assigned)) = cameras.iter().find(|(_, id, _)| id.id() == main) else {
@@ -584,16 +551,7 @@ fn prepare(
             continue;
         };
         choices.begin(frame.0, Some(entity));
-        select_view(
-            &c,
-            &mut choices,
-            entity,
-            texel,
-            1.,
-            None,
-            &meshes,
-            &allocator,
-        );
+        select_view(&c, &mut choices, entity, texel, &meshes, &allocator);
         break;
     }
 }
@@ -652,7 +610,7 @@ fn prepare_far(
         let Some((main, sun)) = c.camera_sun else {
             return;
         };
-        if c.assets.is_empty() && c.resident.is_empty() {
+        if c.assets.is_empty() {
             return;
         }
         let Some(main_view) = cameras
@@ -698,16 +656,7 @@ fn prepare_far(
             } else if !choices.add_view(view) {
                 return;
             }
-            select_view(
-                c,
-                choices,
-                view,
-                texel,
-                (light.transform.rotation() * Vec3::NEG_Z).y.abs(),
-                world.get_resource::<StaticShadowCasterScales>(),
-                meshes,
-                allocator,
-            );
+            select_view(c, choices, view, texel, meshes, allocator);
         };
         if independent {
             let mut primary = far_cascades(world, main_view, sun, 3..=3);
@@ -767,58 +716,31 @@ fn select_view(
     choices: &mut StaticMeshShadowLods,
     view: Entity,
     texel: f32,
-    elevation: f32,
-    scales: Option<&StaticShadowCasterScales>,
     meshes: &RenderAssets<RenderMesh>,
     allocator: &MeshAllocator,
 ) {
-    if c.policy.independent_resident_lods {
-        if let Some(scales) = scales {
-            for asset in &c.resident {
-                // A visual/source rebind may move groups between handles of the
-                // same authored family. Its physical scale bound stays the same.
-                let scale = asset
-                    .levels
-                    .iter()
-                    .filter_map(|(_, id, _)| scales.get(*id))
-                    .fold(0.0, f64::max);
-                for &(_, source, _) in &asset.levels {
-                    if scales.get(source).is_some()
-                        && StaticMeshShadowLods::resident_geometry_ready(source, meshes, allocator)
-                    {
-                        let chosen = choose_resident(
-                            &asset.levels,
-                            source,
-                            texel,
-                            elevation,
-                            c.policy.max_error_texels,
-                            scale,
-                            |target| {
-                                choices.try_insert_resident(view, source, target, meshes, allocator)
-                            },
-                        );
-                        if c.policy.retain_ready_tiers
-                            && c.policy.prefetch_gpu_bytes > 0
-                            && let Some(target) = chosen
-                        {
-                            choices.watch_resident_use(target);
-                        }
-                    }
-                }
-            }
-        }
-        return;
-    }
+    // Broad directional choices use the same proven coarser-only map for
+    // every admitted view. Per-group refinement needs a separate proof.
     let capture_frame = c
         .capture_frame
         .filter(|_| choices.prepared_view() == Some(view));
+    let watch = c.policy.independent_resident_lods
+        && c.policy.retain_ready_tiers
+        && c.policy.prefetch_gpu_bytes > 0;
+    let mut attempted = 0;
+    let mut admitted = 0;
     for (i, levels) in &c.assets {
         select(
             levels,
             texel,
             c.policy.max_error_texels,
             |source, target| {
+                attempted += 1;
                 let accepted = choices.try_insert(view, source, target, meshes, allocator);
+                admitted += usize::from(accepted);
+                if accepted && watch {
+                    choices.watch_resident_use(target);
+                }
                 if accepted && let Some(frame) = capture_frame {
                     let error = |id| {
                         levels
@@ -839,6 +761,15 @@ fn select_view(
                 }
                 accepted
             },
+        );
+    }
+    if let Some(frame) = c.capture_frame {
+        info!(
+            frame,
+            ?view,
+            attempted,
+            admitted,
+            "directional shadow coarse candidate map"
         );
     }
 }
@@ -996,25 +927,25 @@ mod tests {
     }
 
     #[test]
-    fn independent_shadow_chooses_finer_at_low_sun_and_survives_a_missing_tier() {
+    fn broad_shadow_map_keeps_the_source_if_no_ready_coarser_tier_fits() {
         let [coarse, mid, fine] = [1, 2, 3].map(|i| AssetId::Uuid {
             uuid: bevy::asset::uuid::Uuid::from_u128(i),
         });
-        let levels = [(2, coarse, 1.5), (1, mid, 0.4), (0, fine, 0.)];
-        let choose = |source, elevation, scale, missing| {
-            choose_resident(&levels, source, 4., elevation, 0.5, scale, |id| {
-                Some(id) != missing
-            })
-        };
-        for source in [fine, mid, coarse] {
-            assert_eq!(choose(source, 1., 1., None), Some(coarse));
-            assert_eq!(choose(source, 0.25, 1., None), Some(mid));
-            assert_eq!(choose(source, 0.087, 1., None), Some(fine));
-        }
-        assert_eq!(choose(coarse, 0.25, 2., None), Some(fine));
-        assert_eq!(choose(coarse, 0.087, 1., Some(fine)), Some(mid));
-        assert_eq!(choose(fine, 1., 1., Some(coarse)), Some(mid));
-        assert_eq!(choose(coarse, 1., f64::INFINITY, None), None);
+        let levels = [Some((coarse, 1.5)), Some((mid, 0.4)), Some((fine, 0.))];
+        select(&levels, 0.125, 0.5, |_, _| {
+            panic!("a tight tolerance does not promote a ready finer source")
+        });
+        let mut accepted = Vec::new();
+        select(&levels, 4., 0.5, |source, target| {
+            assert_ne!(source, coarse);
+            assert_ne!(target, fine);
+            if target == coarse {
+                return false;
+            }
+            accepted.push((source, target));
+            true
+        });
+        assert_eq!(accepted, [(fine, mid)]);
     }
 
     #[test]
