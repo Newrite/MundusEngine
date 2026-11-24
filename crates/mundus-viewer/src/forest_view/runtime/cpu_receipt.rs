@@ -7,9 +7,13 @@ use bevy::{
         CpuVisibilityScopeSection, CpuVisibilityScopeStats, CpuVisibilitySelectionStats,
         VisibilitySystems,
     },
-    pbr::{PlanarWaterCapture, StaticMeshPrimaryPacket, StaticMeshPrimaryWork},
+    pbr::{
+        PlanarWaterCapture, PlanarWaterLink, StaticMeshPrimaryPacket, StaticMeshPrimaryWork,
+        StaticMeshSourceReceipt,
+    },
     prelude::*,
 };
+use mundus_world::hlod::HlodNode;
 use serde::Serialize;
 
 use crate::{
@@ -143,18 +147,7 @@ pub(super) fn observe(
     if !receipts::contains(scope.root, footprint) && !receipts::contains(footprint, scope.root) {
         return;
     }
-    let proxy_tiles = cut
-        .frontier()
-        .entries()
-        .iter()
-        .filter_map(|entry| match entry {
-            ForestFrontierEntry::Drawable(draw)
-                if draw.member.kind == ForestFrontierKind::Proxy =>
-            {
-                Some(draw.member.node)
-            }
-            _ => None,
-        });
+    let proxy_tiles = proxy_tiles(cut);
     let proxy_tiles_within_footprint = proxy_tiles
         .clone()
         .all(|tile| receipts::contains(footprint, tile));
@@ -176,4 +169,130 @@ pub(super) fn observe(
         full_eye_recheck: work.full_eye_recheck,
         visibility,
     });
+}
+
+fn proxy_tiles(cut: &PreparedCut) -> impl Iterator<Item = HlodNode> + Clone + '_ {
+    cut.frontier()
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            ForestFrontierEntry::Drawable(draw)
+                if draw.member.kind == ForestFrontierKind::Proxy =>
+            {
+                Some(draw.member.node)
+            }
+            _ => None,
+        })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StockControl {
+    footprint: HlodNode,
+    reflected: bool,
+}
+
+impl StockControl {
+    pub(super) fn requested() -> Option<Self> {
+        let value = std::env::var("MUNDUS_FOREST_FOOTPRINT_STOCK_ONLY").ok()?;
+        let footprint = receipts::requested();
+        match (value.as_str(), footprint) {
+            ("main", Some(footprint)) => Some(Self {
+                footprint,
+                reflected: false,
+            }),
+            ("reflected", Some(footprint)) => Some(Self {
+                footprint,
+                reflected: true,
+            }),
+            _ => {
+                warn!(%value, "MUNDUS_FOREST_FOOTPRINT_STOCK_ONLY expects main/reflected and a selected CPU footprint");
+                None
+            }
+        }
+    }
+
+    pub(super) fn covers(self, cut: &PreparedCut, reflected: bool) -> bool {
+        let mut tiles = proxy_tiles(cut).peekable();
+        self.reflected == reflected
+            && tiles.peek().is_some()
+            && tiles.all(|tile| receipts::contains(self.footprint, tile))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the scoped physical stock submission"
+    )]
+    pub(super) fn observe(
+        self,
+        cut: &PreparedCut,
+        packet: &StaticMeshPrimaryPacket,
+        app_frame: u32,
+        render_eye: Entity,
+        source_inputs: usize,
+        (prepared, culled): (usize, usize),
+        stock: StaticMeshSourceReceipt,
+        link: Option<PlanarWaterLink>,
+        visibility: Option<&Cull>,
+    ) {
+        // No representative offer was issued. The source roster must match
+        // the prepared direct draws and the physical deferred-only totals.
+        if self.reflected != link.is_some()
+            || prepared == 0
+            || prepared.checked_add(culled) != Some(source_inputs)
+            || stock.draws[0..2]
+                .iter()
+                .chain(&stock.draws[4..6])
+                .any(|&draws| draws != 0)
+            || usize::try_from(u64::from(stock.draws[2]) + u64::from(stock.draws[3])).ok()
+                != Some(prepared)
+        {
+            return;
+        }
+        let scope = cut.scope();
+        let cost = cut.color_cost();
+        receipts::emit(Stock {
+            stage: "scoped_stock",
+            app_frame,
+            camera: scope.eye.to_bits(),
+            render_eye: render_eye.to_bits(),
+            view: if self.reflected { "reflected" } else { "main" },
+            receiver: link.map(|link| link.eye.to_bits()),
+            link_generation: link.map(|link| link.revision),
+            footprint: self.footprint.into(),
+            scope_root: scope.root.into(),
+            packet: packet.generation().get(),
+            proxy_tiles: proxy_tiles(cut).map(Node::from).collect(),
+            source_inputs,
+            culled,
+            stock_draws: stock.draws,
+            stock_instances: stock.instances,
+            stock_indices: stock.index_references,
+            planned_proxy_draws: cost.map(|phase| phase.commands),
+            planned_proxy_indices: cost.map(|phase| phase.indices),
+            visibility,
+        });
+    }
+}
+
+#[derive(Serialize)]
+struct Stock<'a> {
+    stage: &'static str,
+    app_frame: u32,
+    camera: u64,
+    render_eye: u64,
+    view: &'static str,
+    receiver: Option<u64>,
+    link_generation: Option<u64>,
+    footprint: Node,
+    scope_root: Node,
+    packet: u64,
+    proxy_tiles: Vec<Node>,
+    source_inputs: usize,
+    culled: usize,
+    stock_draws: [u32; 6],
+    stock_instances: [u64; 6],
+    stock_indices: [u64; 6],
+    planned_proxy_draws: [u32; 2],
+    planned_proxy_indices: [u64; 2],
+    visibility: Option<&'a Cull>,
 }

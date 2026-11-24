@@ -319,7 +319,7 @@ def cpu_receipts(path):
                 try:
                     row = json.loads(payload)
                     uint(row["app_frame"])
-                    require(row["stage"] in {"update", "demand", "binding", "render_admission", "visibility"},
+                    require(row["stage"] in {"update", "demand", "binding", "render_admission", "visibility", "scoped_stock"},
                             f"unexpected CPU stage: {row['stage']!r}")
                 except (KeyError, TypeError, ValueError) as error:
                     raise ValueError(f"{path}:{line_number}: {error}") from error

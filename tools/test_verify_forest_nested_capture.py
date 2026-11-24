@@ -94,5 +94,15 @@ class NestedCapture(unittest.TestCase):
                          [{"stage": "demand", "app_frame": 40, "selected_subjects": 7}])
 
 
+    def test_scoped_stock_control_preserves_physical_phase_counters(self):
+        path = self.path / "viewer.stderr.log"
+        stock = {"stage": "scoped_stock", "app_frame": 40, "camera": 88,
+                 "render_eye": 160, "stock_draws": [0, 0, 20, 14, 0, 0],
+                 "stock_indices": [0, 0, 24000, 10000, 0, 0]}
+        path.write_text("INFO viewer: forest footprint CPU receipt json=" + json.dumps(stock) + "\n",
+                        encoding="utf-8")
+        self.assertEqual(list(verifier.cpu_receipts(path)), [stock])
+
+
 if __name__ == "__main__":
     unittest.main()

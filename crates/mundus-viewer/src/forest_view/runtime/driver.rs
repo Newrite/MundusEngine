@@ -114,6 +114,7 @@ struct Driver {
     retired: Mutex<Vec<Arc<ModelAllocation>>>,
     generation: u64,
     trace_frames: bool,
+    stock_control: Option<super::cpu_receipt::StockControl>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -195,6 +196,7 @@ enum StockGate {
     GrazingStockSample,
     GrazingStockRejected,
     GrazingViewChanged,
+    StockControl,
     AliasPhasePending,
     OfferPending,
     Offered,
@@ -217,6 +219,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
     crate::geometry::install_authored_mesh_tracking(app);
     app.insert_resource(Driver {
         trace_frames: trace,
+        stock_control: super::cpu_receipt::StockControl::requested(),
         ..default()
     })
     .add_systems(
@@ -1080,6 +1083,12 @@ struct RenderTargetCut {
     reflected: bool,
     raster: Option<grazing::CameraStamp>,
     visibility: Option<super::cpu_receipt::Cull>,
+    stock_control: Option<StockControlFrame>,
+}
+
+struct StockControlFrame {
+    scope: super::cpu_receipt::StockControl,
+    prepared: Mutex<Option<(usize, usize)>>,
 }
 
 fn extract(
@@ -1195,6 +1204,13 @@ fn extract(
                         .as_deref()
                         .and_then(crate::stream::PlacementDemand::footprint_update_frame),
                 ),
+                stock_control: driver
+                    .stock_control
+                    .filter(|control| control.covers(candidate, reflected))
+                    .map(|scope| StockControlFrame {
+                        scope,
+                        prepared: Mutex::default(),
+                    }),
             });
         }
     }
@@ -1317,6 +1333,11 @@ fn publish(
             attachment.report_stock_gate(StockGate::Recipes(recipes));
             continue;
         }
+        if let Some(control) = &target.stock_control {
+            *control.prepared.lock().unwrap() = phases.source_ready(eye, packet, &rows, inputs());
+            attachment.report_stock_gate(StockGate::StockControl);
+            continue;
+        }
         if let Some(grazing) = &attachment.grazing {
             let mut work = Vec::new();
             let Some(stock) =
@@ -1397,6 +1418,29 @@ fn observe(
     }
     for target in &frame.targets {
         let attached = &target.attachment;
+        if let Some(control) = &target.stock_control {
+            let packet = &attached.pending.packet;
+            if let Some(prepared) = *control.prepared.lock().unwrap()
+                && let Some(stock) = rows.primary_source_receipt(target.eye, packet)
+            {
+                control.scope.observe(
+                    attached.pending.cut(),
+                    packet,
+                    frame.application_frame,
+                    target.eye,
+                    target.source.len(),
+                    prepared,
+                    stock,
+                    frame
+                        .mirror
+                        .as_ref()
+                        .filter(|_| target.reflected)
+                        .map(|mirror| mirror.optics.link),
+                    target.visibility.as_ref(),
+                );
+            }
+            continue;
+        }
         if let Some(proof) = &attached.grazing {
             proof.observe(
                 frame.application_frame,
