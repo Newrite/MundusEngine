@@ -402,6 +402,7 @@ pub(crate) struct FlightObservation {
     pub(crate) segment: FlightSegment,
     pub(crate) direction: &'static str,
     pub(crate) motion: &'static str,
+    pub(crate) distance_meters: f32,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -417,7 +418,7 @@ pub(crate) enum FlightSegment {
 impl FlightObservation {
     pub(crate) fn counts_for_pressure(self) -> bool {
         match self.segment {
-            FlightSegment::Flight { .. } => self.motion == "accepted",
+            FlightSegment::Flight { .. } => self.motion == "accepted" && self.distance_meters > 0.0,
             FlightSegment::Standing { .. } => true,
             FlightSegment::Startup => false,
         }
@@ -970,6 +971,8 @@ impl TerrainFlightRoute {
                 segment,
                 direction,
                 motion: outcome,
+                distance_meters: Vec3::from_array(sample.before.translation)
+                    .distance(Vec3::from_array(actual.translation)),
             });
         }
         Ok((coverage, outcome))

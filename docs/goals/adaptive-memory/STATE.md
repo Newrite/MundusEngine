@@ -54,7 +54,7 @@ The previously measured C2 restore used `c2_resident_layers = 256` and `atlas_by
 
 Set `MUNDUS_MEMORY_PRESSURE_SCRIPT` for a native `--terrain-flight-route` run to apply the existing script's stages to the actual traversal. The moving profiles count accepted position changes toward `hold_frames`. Standing profiles count observations of the requested hold pose. Startup, held movement, and repeated observations of the same flight row consume no stage frames. `hold_ms` still specifies a minimum wall duration after the stage applies its limits.
 
-The `memory pressure route` markers include a `flight` record with the one-based row in `flight.csv`, route elapsed time, motion outcome, direction, and active lap/leg or standing hold. Each start marker names the observation after which its new limits were applied. A combined run succeeds after the pressure plan and the flight both complete. It fails with the remaining stage named when the flight finishes before enough eligible observations. Fit the stage durations to the selected flight or snap-turn profile.
+The `memory pressure route` markers include a `flight` record with the one-based row in `flight.csv`, route elapsed time, motion outcome, distance traveled in that observation, direction, and active lap/leg or standing hold. Each start marker names the observation after which its new limits were applied. A combined run succeeds after the pressure plan and the flight both complete. It fails with the remaining stage named when the flight finishes before enough eligible observations. Fit the stage durations to the selected flight or snap-turn profile.
 
 ## Resource Residency integration
 

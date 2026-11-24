@@ -501,6 +501,7 @@ mod tests {
                     segment,
                     direction: "east",
                     motion,
+                    distance_meters: if motion == "accepted" { 1.0 } else { 0.0 },
                 }),
                 end,
             }),
@@ -531,27 +532,37 @@ mod tests {
         );
         let held = flight_frame(5, moving, "held", None);
         assert_eq!(route.step(at(15), held, SNAPSHOT, HOST, no_change), None);
+        let mut rotated = accepted(6);
+        rotated
+            .flight
+            .as_mut()
+            .unwrap()
+            .observation
+            .as_mut()
+            .unwrap()
+            .distance_meters = 0.0;
+        assert_eq!(route.step(at(16), rotated, SNAPSHOT, HOST, no_change), None);
         assert_eq!(
-            route.step(at(24), accepted(6), SNAPSHOT, HOST, no_change),
+            route.step(at(24), accepted(7), SNAPSHOT, HOST, no_change),
             None
         );
         assert_eq!(route.active.as_ref().unwrap().held_frames, 1);
         assert_eq!(
-            route.step(at(25), accepted(7), SNAPSHOT, HOST, no_change),
+            route.step(at(25), accepted(8), SNAPSHOT, HOST, no_change),
             None
         );
         assert_eq!(route.stage, 1);
-        let start_shrink = route.step(at(26), accepted(8), SNAPSHOT, HOST, |gpu, host| {
+        let start_shrink = route.step(at(26), accepted(9), SNAPSHOT, HOST, |gpu, host| {
             assert_eq!((gpu, host), (NonZeroU64::new(32), None));
             (SNAPSHOT, HOST)
         });
         assert_eq!(start_shrink, None);
         assert_eq!(
-            route.step(at(27), accepted(9), SNAPSHOT, HOST, no_change),
+            route.step(at(27), accepted(10), SNAPSHOT, HOST, no_change),
             None
         );
         assert_eq!(route.stage, route.script.stages.len());
-        let finished = flight_frame(10, moving, "stationary", Some(FlightEnd::Complete));
+        let finished = flight_frame(11, moving, "stationary", Some(FlightEnd::Complete));
         assert_eq!(
             route.step(at(28), finished, SNAPSHOT, HOST, no_change),
             Some(AppExit::Success)
@@ -563,10 +574,11 @@ mod tests {
 
         let marker =
             serde_json::to_value(route.marker("end", at(28), finished, SNAPSHOT, HOST)).unwrap();
-        assert_eq!(marker["flight"]["row"], 10);
+        assert_eq!(marker["flight"]["row"], 11);
         assert_eq!(marker["flight"]["lap"], 1);
         assert_eq!(marker["flight"]["leg"], 1);
         assert_eq!(marker["flight"]["motion"], "stationary");
+        assert_eq!(marker["flight"]["distance_meters"], 0.0);
         let ordinary =
             serde_json::to_value(route.marker("end", at(28), READY, SNAPSHOT, HOST)).unwrap();
         assert!(ordinary.get("flight").is_none());
