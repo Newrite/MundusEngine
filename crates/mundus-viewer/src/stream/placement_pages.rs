@@ -1187,6 +1187,44 @@ fn publish_page(
     true
 }
 
+/// Supply the native instance capacity without creating a GPU for the CPU fixture.
+#[cfg(test)]
+pub(super) fn publish_test_page(
+    world: &mut World,
+    space: &str,
+    id: PlacementPageId,
+    capacity: u32,
+) -> bool {
+    let stream = world.resource::<Stream>();
+    let (generation, source) = stream.placement_page_source(space).unwrap();
+    let index = world.resource::<SceneIndex>();
+    let placements =
+        PreparedPlacements::new(source.read_page(id).unwrap(), &index.0, &index.2, false).unwrap();
+    let batches = batches::BatchPlan::build(
+        &placements,
+        &index.0,
+        &index.2,
+        source.space().bounds.min,
+        stream.static_mesh_batch_cell_meters,
+        capacity,
+        stream.static_batch_bytes(),
+    );
+    let input = PublishPage {
+        request: PageRequest {
+            space: space.into(),
+            generation,
+            id,
+        },
+        reserved: Reservation::default(),
+        prepared: PreparedPage {
+            source: Arc::downgrade(source),
+            placements,
+            batches,
+        },
+    };
+    world.run_system_cached_with(publish_page, input).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
