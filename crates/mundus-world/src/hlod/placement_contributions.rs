@@ -95,6 +95,10 @@ impl LeafPlacementContribution {
         &self.placements
     }
 
+    pub(super) fn into_placements(self) -> Vec<Placement> {
+        self.placements
+    }
+
     /// Reassemble contributions to one leaf from the same current world and space.
     pub fn merge(
         contributions: impl IntoIterator<Item = Self>,

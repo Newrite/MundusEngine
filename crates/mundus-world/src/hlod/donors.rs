@@ -83,6 +83,13 @@ impl<'a> DonorResolver<'a> {
         }
     }
 
+    pub(super) fn matches_packed_placements(&self, pages: &crate::PlacementPages) -> bool {
+        let (vfs, world) = pages.source();
+        self.vfs.is_packed_snapshot()
+            && std::ptr::eq(self.vfs, vfs)
+            && std::ptr::eq(self.world, world.as_ref())
+    }
+
     pub fn resolve<'request>(
         &self,
         recipe: DonorRecipe<'_>,

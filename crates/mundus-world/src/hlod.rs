@@ -18,6 +18,7 @@ use crate::{
 pub mod cache;
 pub mod donors;
 mod node;
+pub mod node_packet;
 pub mod placement_contributions;
 pub mod selection;
 pub mod service;

@@ -413,6 +413,196 @@ fn forest_partition_rejects_an_out_of_shard_pose_even_with_current_body_fingerpr
     assert_eq!(budget.used_bytes(), body.fingerprint.len);
 }
 
+#[test]
+fn forest_node_packet_shares_parent_rows_and_authenticates_empty_children() {
+    use super::donors::{DonorRecipe, DonorResolver};
+    use super::node_packet::{NodeChildMembership, NodePacket, NodePacketGrant, NodePacketRecipe};
+    use crate::TextureAsset;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut world = world();
+    let index = Arc::make_mut(&mut world);
+    index.textures.push(TextureAsset {
+        id: "canopy".into(),
+        key: "canopy.rgba8".into(),
+        width: 1,
+        height: 1,
+    });
+    let crown = BaseObject {
+        id: "crown".into(),
+        alpha: BaseAlpha::Mask { cutoff: 0.6 },
+        base_color_texture: Some("canopy".into()),
+        ..index.base_objects[0].clone()
+    };
+    index.base_objects.push(crown.clone());
+    index.base_objects.push(BaseObject {
+        id: "crown-variant".into(),
+        ..crown
+    });
+    let rows = vec![
+        forest_placement("a-trunk", "tree", [127.875, 10.0]),
+        forest_placement("z-crown", "crown", [10.0, 10.0]),
+        forest_placement("a-crown", "crown-variant", [20.0, 120.0]),
+        forest_placement("second-child-crown", "crown-variant", [20.0, 128.0]),
+        forest_placement("far-trunk", "tree", [128.0, 128.0]),
+        forest_placement("outside-parent", "tree", [272.0, 20.0]),
+    ];
+    let snapshot = |name, rows, alpha| {
+        let mut bodies = records(&world, scene(rows));
+        bodies.insert(MODEL.into(), model(0.25));
+        bodies.insert("canopy.rgba8".into(), vec![20, 40, 60, alpha]);
+        let source = Vfs::new(vec![pack(directory.path(), name, &bodies)]);
+        PlacementPages::read(&source, world.clone(), SPACE).unwrap()
+    };
+    let pages = snapshot("node-rows", rows.clone(), 128);
+    let (vfs, world) = pages.source();
+    let resolver = DonorResolver::new(vfs, world);
+    let bases = forest_bases(&["crown", "crown-variant", "tree"]);
+    let recipe = NodePacketRecipe {
+        donor: DonorRecipe {
+            name: "node-packet",
+            version: 1,
+            profile: "test",
+            tier: 0,
+        },
+        bases: &bases,
+    };
+    let parent = HlodNode::new(HlodLevel::Cell256, [0, 0]).unwrap();
+    let mut budget = HlodReadBudget::new(pages.pages()[0].byte_len());
+    let packet = NodePacket::build(
+        &pages,
+        &resolver,
+        parent,
+        request(1),
+        recipe,
+        |_| Some(0),
+        NodePacketGrant {
+            shard_reads: &mut budget,
+            max_rows: 5,
+        },
+    )
+    .unwrap();
+    assert_eq!(budget.used_bytes(), pages.pages()[0].byte_len());
+    assert_eq!(packet.parent(), parent);
+    assert!(packet.matches_request(request(1)));
+    assert!(!packet.matches_request(request(2)));
+    assert_eq!(packet.shards().len(), 1);
+    assert_eq!(packet.buckets().len(), 2);
+    assert_eq!(packet.poses().len(), 5);
+    assert_eq!(packet.members().len(), 5);
+    assert_eq!(packet.bases().len(), 3);
+    assert_eq!(packet.bases()[0].bucket, packet.bases()[1].bucket);
+    assert_eq!(packet.children()[2].node.xz(), [1, 0]);
+    assert_eq!(packet.children()[2].membership, NodeChildMembership::Empty);
+    let crown = &packet.buckets()[packet.bases()[0].bucket as usize];
+    assert_eq!(crown.alpha, BaseAlpha::Mask { cutoff: 0.6 });
+    assert_eq!(crown.texture.as_ref().unwrap().0.id, "canopy");
+    assert_eq!(crown.parent.rows.end - crown.parent.rows.start, 3);
+    let first = crown.children[0].rows.start as usize;
+    assert_eq!(packet.members()[first].id, "a-crown");
+    assert_eq!(packet.members()[first + 1].id, "z-crown");
+    assert_eq!(packet.poses()[first].translation[2], 120.0);
+    assert_eq!(crown.children[0].rows.end, crown.children[1].rows.start);
+    let opaque = &packet.buckets()[packet.bases()[2].bucket as usize];
+    assert!(opaque.children[0].bounds.unwrap().max[0] > 128.0);
+    assert!(opaque.parent.bounds.unwrap().max[0] >= opaque.children[0].bounds.unwrap().max[0]);
+    assert!(packet.validate().is_ok());
+
+    let mut outside = rows.clone();
+    outside.last_mut().unwrap().pose.translation[0] = 273.0;
+    let current = |pages: &PlacementPages| {
+        let (vfs, world) = pages.source();
+        packet
+            .dependencies_are_current(pages, &DonorResolver::new(vfs, world), recipe, |_| Some(0))
+            .unwrap()
+    };
+    assert!(current(&snapshot("outside-change", outside, 128)));
+    assert!(!current(&snapshot("material-change", rows.clone(), 99)));
+    let mut moved = rows;
+    moved[0].pose.translation[0] = 128.0;
+    assert!(!current(&snapshot("local-move", moved, 128)));
+    assert!(
+        NodePacket::build(
+            &pages,
+            &resolver,
+            parent,
+            request(1),
+            recipe,
+            |_| Some(0),
+            NodePacketGrant {
+                shard_reads: &mut HlodReadBudget::new(1 << 20),
+                max_rows: 4
+            }
+        )
+        .is_err()
+    );
+    let empty = HlodNode::new(HlodLevel::Cell256, [-1, 0]).unwrap();
+    let empty = NodePacket::build(
+        &pages,
+        &resolver,
+        empty,
+        request(1),
+        recipe,
+        |_| panic!("empty node has no donors"),
+        NodePacketGrant {
+            shard_reads: &mut HlodReadBudget::new(0),
+            max_rows: 0,
+        },
+    )
+    .unwrap();
+    assert!(empty.shards().is_empty() && empty.poses().is_empty());
+    assert!(
+        empty
+            .children()
+            .iter()
+            .all(|child| child.membership == NodeChildMembership::Empty)
+    );
+}
+
+#[test]
+fn forest_node_packet_rejects_duplicate_ids_across_shards_and_quadrants() {
+    use super::donors::{DonorRecipe, DonorResolver};
+    use super::node_packet::{NodePacket, NodePacketGrant, NodePacketRecipe};
+
+    let directory = tempfile::tempdir().unwrap();
+    let world = world();
+    let mut rows: Vec<_> = (0..1023)
+        .map(|index| forest_placement(&format!("rock-{index:04}"), "rock", [10.0, 10.0]))
+        .collect();
+    rows.push(forest_placement("same-tree", "tree", [10.0, 10.0]));
+    rows.push(forest_placement("same-tree", "tree", [10.0, 130.0]));
+    let mut bodies = records(&world, scene(rows));
+    bodies.insert(MODEL.into(), model(0.25));
+    let source = Vfs::new(vec![pack(directory.path(), "duplicates", &bodies)]);
+    let pages = PlacementPages::read(&source, world, SPACE).unwrap();
+    let (vfs, world) = pages.source();
+    let resolver = DonorResolver::new(vfs, world);
+    let bases = forest_bases(&["tree"]);
+    let result = NodePacket::build(
+        &pages,
+        &resolver,
+        HlodNode::new(HlodLevel::Cell256, [0, 0]).unwrap(),
+        request(1),
+        NodePacketRecipe {
+            donor: DonorRecipe {
+                name: "node-packet",
+                version: 1,
+                profile: "test",
+                tier: 0,
+            },
+            bases: &bases,
+        },
+        |_| Some(0),
+        NodePacketGrant {
+            shard_reads: &mut HlodReadBudget::new(1 << 20),
+            max_rows: 2,
+        },
+    );
+    assert!(
+        matches!(result, Err(WorldError::Invalid(message)) if message.contains("duplicate or foreign placement same-tree"))
+    );
+}
+
 fn plan(
     world: &Arc<WorldIndex>,
     mounts: Vec<Mount>,
