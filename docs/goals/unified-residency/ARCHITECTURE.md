@@ -20,7 +20,9 @@ The current and attempted camera cuts determine packed placement demand. The cut
 
 The ordinary editor uses the same page scheduler and renderer confirmation. The editable scene retains its original placement order and owns the source rows. Workers snapshot only the admitted authored page. An edit refits its page bounds and updates the existing grouped draw. Deferred picks validate the page owner and ordinal. Cooked products and packed shadow and ray certificates still use their authenticated packed sources.
 
-Mesh reads and decodes can continue while prior uploads await render acknowledgment. Texture streaming has separate read and acknowledgment windows. Publication checks the exact generation and renderer identity. Draw selection continues to apply the relevant view and asset policy when additional LODs or mips are resident.
+Mesh reads and decodes can continue while prior uploads await render acknowledgment. Texture streaming has separate read and acknowledgment windows. When a cold main-view cut needs memory, the mesh scheduler protects a group of exact pending coarse tiers. The available preparation slots and shared GPU and host limits bound the group. Each actual read admits its own staging and backing charges. Lost demand, standby reuse and successful admission remove the corresponding claim. The shared policy retains inter-owner coverage arbitration and queue-fenced reclamation.
+
+Publication checks the exact generation and renderer identity. Draw selection continues to apply the relevant view and asset policy when additional LODs or mips are resident. Published spatial detail and explicitly prefetched shadow tiers keep their current view roles while needed. Both use the same mesh account as other resident tiers. They can reuse an existing confirmed handle without a new reservation and withdraw valid displaced tiers into common dormant storage.
 
 Private placement packs keep independently addressable canonical and effective keys. For identical cold payloads both entries reference one physical packed range. An override can replace the effective entry in a later transaction without rewriting the canonical payload.
 
