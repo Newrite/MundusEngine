@@ -12,6 +12,7 @@ pub(crate) mod platform;
 pub(crate) mod resources;
 mod shadows;
 pub(crate) mod view;
+pub(crate) mod view_memory;
 
 use bevy::app::{App, Plugin, PostUpdate};
 use bevy::core_pipeline::core_3d::Opaque3d;
@@ -59,6 +60,7 @@ impl Plugin for GrassRenderPlugin {
             .add_systems(
                 RenderStartup,
                 (
+                    view::reset_views,
                     resources::init_shared,
                     (
                         bevy_glue::init_pipelines
@@ -78,7 +80,15 @@ impl Plugin for GrassRenderPlugin {
                 Render,
                 (
                     bevy_glue::queue_grass.in_set(RenderSystems::Queue),
-                    (resources::prepare_shared, view::prepare_views)
+                    (
+                        resources::prepare_shared,
+                        (
+                            view::reclaim_views,
+                            view::prepare_views,
+                            view_memory::fence_retired_views,
+                        )
+                            .chain(),
+                    )
                         .in_set(RenderSystems::PrepareResources),
                     (
                         resources::prepare_shared_bind_groups,

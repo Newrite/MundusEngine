@@ -8,7 +8,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use bevy_grass::{
-    GrassStats, GrassSystems,
+    GrassStats, GrassSystems, GrassViewAllocation, set_grass_view_budget,
     prelude::{
         FarGrassPlugin, GrassField, GrassFieldOverrides, GrassGround, GrassPlugin, GrassSettings,
         GrassStyle,
@@ -16,7 +16,10 @@ use bevy_grass::{
 };
 use mundus_world::{GrassPatch, GrassPatchIndex, TerrainLayout, TerrainPage};
 
-use crate::config::TerrainGrass;
+use crate::{
+    config::TerrainGrass,
+    memory::{BackingKind, Consumer, Lease, Memory},
+};
 
 const SUBDIVISIONS: u32 = 4;
 const FAR_FOOTPRINT_HALF_METERS: f32 = 16.0;
@@ -49,8 +52,26 @@ pub(crate) fn install(
         },
         FarGrassPlugin,
     ));
+    let account = app.world().resource::<Memory>()
+        .account(Consumer::Vegetation, BackingKind::Dedicated);
+    let reserve = account.clone();
+    set_grass_view_budget(
+        app,
+        move |bytes| reserve.reserve(bytes).map(|lease| Box::new(lease) as _),
+        move || account.pressure(),
+    );
     if evidence {
         app.add_systems(PostUpdate, record_gpu_stats.after(GrassSystems::Rebuild));
+    }
+}
+
+impl GrassViewAllocation for Lease {
+    fn confirm(&mut self) {
+        self.confirm_upload(0, 0);
+    }
+
+    fn retire(&mut self) {
+        Lease::retire(self);
     }
 }
 

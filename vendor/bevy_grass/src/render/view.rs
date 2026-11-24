@@ -18,6 +18,7 @@ use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::view::ExtractedView;
 
 use super::resources::{ExtractedGrass, GrassLayouts, GrassShared};
+use super::view_memory::{ViewMemory, ViewReservation};
 use crate::GrassSettings;
 use crate::api::{GrassCamera, NoGrass};
 use crate::fields::{has_unsupported_layer, layer_mask};
@@ -124,6 +125,7 @@ pub(crate) struct GrassViewBuffers {
     /// Entries in `visible`.
     max_slices: u32,
     warned: bool,
+    reservation: Option<ViewReservation>,
 }
 
 /// A view's bind groups.
@@ -140,13 +142,38 @@ pub(crate) struct GrassViewBindGroups {
 }
 
 impl GrassViewBuffers {
-    fn new(device: &RenderDevice, settings: &GrassSettings) -> Self {
+    fn new(
+        device: &RenderDevice,
+        settings: &GrassSettings,
+        memory: Option<&ViewMemory>,
+    ) -> Option<Self> {
         let capacities = [
             settings.instance_capacity,
             settings.instance_capacity / 2,
             settings.instance_capacity / 2,
         ];
         let total: u32 = capacities.iter().sum();
+        let visible = u64::from(settings.max_chunk_slices) * 16;
+        let counters = 16;
+        let dispatch = 12;
+        let instances = u64::from(total) * INSTANCE_BYTES;
+        let draw_args = 3 * DRAW_ARGS_SIZE;
+        let trample = (trample::TEXELS * trample::TEXELS) as u64 * 4;
+        let interactors = u64::from(settings.max_interactors) * 48;
+        let readback = 16;
+        let bytes = visible
+            + counters
+            + dispatch
+            + instances
+            + draw_args
+            + trample
+            + interactors
+            + readback
+            + ViewUniformData::min_size().get();
+        let reservation = match memory {
+            Some(memory) => Some(memory.reserve(bytes)?),
+            None => None,
+        };
         let buffer = |label: &'static str, size: u64, usage: BufferUsages| {
             device.create_buffer(&BufferDescriptor {
                 label: Some(label),
@@ -155,27 +182,27 @@ impl GrassViewBuffers {
                 mapped_at_creation: false,
             })
         };
-        Self {
+        Some(Self {
             uniform: UniformBuffer::default(),
             visible: buffer(
                 "grass_visible_chunks",
                 // A `VisibleChunk`: one slice of a visible chunk, 16 bytes.
-                u64::from(settings.max_chunk_slices) * 16,
+                visible,
                 BufferUsages::STORAGE,
             ),
             counters: buffer(
                 "grass_counters",
-                16,
+                counters,
                 BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
             ),
             dispatch: buffer(
                 "grass_dispatch",
-                12,
+                dispatch,
                 BufferUsages::STORAGE | BufferUsages::INDIRECT,
             ),
             instances: buffer(
                 "grass_instances",
-                u64::from(total) * INSTANCE_BYTES,
+                instances,
                 // The GPU readback test copies instances out.
                 if cfg!(test) {
                     BufferUsages::STORAGE | BufferUsages::COPY_SRC
@@ -185,7 +212,7 @@ impl GrassViewBuffers {
             ),
             draw_args: buffer(
                 "grass_draw_args",
-                3 * DRAW_ARGS_SIZE,
+                draw_args,
                 // The GPU readback test copies the arguments out.
                 if cfg!(test) {
                     BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_SRC
@@ -194,14 +221,10 @@ impl GrassViewBuffers {
                 },
             ),
             // Zeroed on creation: nothing is flattened yet.
-            trample: buffer(
-                "grass_trample",
-                (trample::TEXELS * trample::TEXELS) as u64 * 4,
-                BufferUsages::STORAGE,
-            ),
+            trample: buffer("grass_trample", trample, BufferUsages::STORAGE),
             interactors: buffer(
                 "grass_interactors",
-                u64::from(settings.max_interactors) * 48,
+                interactors,
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
             ),
             interactor_count: 0,
@@ -209,7 +232,7 @@ impl GrassViewBuffers {
             trample_cell: settings.trample_cell_size,
             readback: buffer(
                 "grass_readback",
-                16,
+                readback,
                 BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             ),
             readback_state: Arc::new(AtomicU8::new(READBACK_IDLE)),
@@ -220,7 +243,8 @@ impl GrassViewBuffers {
             max_interactors: settings.max_interactors,
             max_slices: settings.max_chunk_slices,
             warned: false,
-        }
+            reservation,
+        })
     }
 
     /// Whether these buffers have the room `settings` ask for. When a game
@@ -300,6 +324,7 @@ pub(crate) struct PrepareViews<'w, 's> {
     extracted: Res<'w, ExtractedGrass>,
     device: Res<'w, RenderDevice>,
     queue: Res<'w, RenderQueue>,
+    memory: Option<Res<'w, ViewMemory>>,
 }
 
 /// Creates buffers for new grass views and writes every view's uniform.
@@ -313,24 +338,35 @@ pub(crate) fn prepare_views(
         extracted,
         device,
         queue,
+        memory,
     }: PrepareViews,
 ) {
     // A camera that is gone stops counting in the stats.
     for entity in gone.read() {
         readings.forget(entity);
     }
+    if memory.is_some() && extracted.frame.chunk_count == 0 {
+        return;
+    }
     for (entity, view, layers, camera, buffers) in &mut views {
-        // New views, and views whose capacity the game changed, get fresh
-        // buffers; the bind groups that held the old ones go with them.
-        let Some(mut buffers) = buffers.filter(|buffers| buffers.fits(&extracted.settings)) else {
-            commands.entity(entity).insert((
-                GrassViewBuffers::new(&device, &extracted.settings),
-                GrassViewBindGroups::default(),
-            ));
+        if buffers
+            .as_ref()
+            .is_none_or(|buffers| !buffers.fits(&extracted.settings))
+            && let Some(new) =
+                GrassViewBuffers::new(&device, &extracted.settings, memory.as_deref())
+        {
+            commands
+                .entity(entity)
+                .insert((new, GrassViewBindGroups::default()));
             continue;
-        };
+        }
+        let Some(mut buffers) = buffers else { continue };
         // The resource's settings, with this camera's own over them.
-        let settings = &extracted.settings.for_camera(camera);
+        let mut settings = extracted.settings.for_camera(camera);
+        // While a settings resize awaits admission, the current allocation is usable.
+        settings.max_interactors = buffers.max_interactors;
+        settings.max_chunk_slices = buffers.max_slices;
+        let settings = &settings;
         let offset = reach::distance_offset(
             camera,
             view.world_from_view.translation(),
@@ -366,9 +402,53 @@ pub(crate) fn prepare_views(
         );
         buffers.uniform.set(data);
         buffers.uniform.write_buffer(&device, &queue);
+        if let Some(reservation) = &mut buffers.reservation {
+            reservation.confirm();
+        }
         buffers.readback_interval = settings.readback_interval;
         buffers.frames_since_readback += 1;
         check_readback(&mut buffers, entity, &readings);
+    }
+}
+
+/// Release dormant views first and retain other buffers while headroom suffices.
+pub(super) fn reclaim_views(
+    mut commands: Commands,
+    memory: Option<Res<ViewMemory>>,
+    extracted: Res<ExtractedGrass>,
+    views: Query<(Entity, &GrassViewBuffers, Has<ExtractedView>, Has<NoGrass>)>,
+) {
+    let Some(memory) = memory else { return };
+    let mut deficit = memory.pressure();
+    if deficit == 0 {
+        return;
+    }
+    let mut candidates: Vec<_> = views
+        .iter()
+        .filter_map(|(entity, buffers, camera, disabled)| {
+            let in_use = extracted.frame.chunk_count > 0 && camera && !disabled;
+            Some((in_use, buffers.reservation.as_ref()?.bytes, entity))
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|&(in_use, bytes, entity)| {
+        (in_use, std::cmp::Reverse(bytes), entity)
+    });
+    for (_, bytes, entity) in candidates {
+        commands
+            .entity(entity)
+            .remove::<(GrassViewBuffers, GrassViewBindGroups)>();
+        deficit = deficit.saturating_sub(bytes);
+        if deficit == 0 {
+            break;
+        }
+    }
+}
+
+pub(super) fn reset_views(mut commands: Commands, views: Query<Entity, With<GrassViewBuffers>>) {
+    for entity in &views {
+        commands
+            .entity(entity)
+            .remove::<(GrassViewBuffers, GrassViewBindGroups)>();
     }
 }
 

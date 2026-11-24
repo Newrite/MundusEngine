@@ -11,9 +11,11 @@ use bevy::render::render_resource::{
     CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor, PipelineCache,
 };
 use bevy::render::renderer::RenderContext;
+use bevy::render::view::ExtractedView;
 
 use super::resources::{GrassLayouts, GrassShaders, GrassShared, GrassSharedBindGroups};
 use super::view::{GrassViewBindGroups, GrassViewBuffers};
+use crate::api::NoGrass;
 use crate::trample;
 
 /// A compute pipeline: one entry point in `trample.wesl` or `generate.wesl`.
@@ -102,9 +104,18 @@ pub(crate) fn run_generate(
     pipeline_cache: Res<PipelineCache>,
     shared: Res<GrassShared>,
     shared_groups: Res<GrassSharedBindGroups>,
-    mut views: Query<(&mut GrassViewBuffers, &GrassViewBindGroups)>,
+    mut views: Query<
+        (&mut GrassViewBuffers, &GrassViewBindGroups),
+        (With<ExtractedView>, Without<NoGrass>),
+    >,
     witness: Option<ResMut<super::disjoint::Submission>>,
 ) {
+    if shared.chunk_count == 0 {
+        if let Some(mut witness) = witness {
+            witness.all_views_generated = true;
+        }
+        return;
+    }
     let get = |pass: ComputePass| pipeline_cache.get_compute_pipeline(pipelines.0[pass as usize]);
     let (
         Some(trample_decay),
@@ -168,10 +179,8 @@ pub(crate) fn run_generate(
             });
             pass.set_bind_group(0, shared_group, &[]);
             pass.set_bind_group(1, generate_group, &[]);
-            if shared.chunk_count > 0 {
-                pass.set_pipeline(cull);
-                pass.dispatch_workgroups(shared.chunk_count.div_ceil(64), 1, 1);
-            }
+            pass.set_pipeline(cull);
+            pass.dispatch_workgroups(shared.chunk_count.div_ceil(64), 1, 1);
             pass.set_pipeline(size_dispatch);
             pass.set_bind_group(1, args_group, &[]);
             pass.set_bind_group(2, dispatch_group, &[]);

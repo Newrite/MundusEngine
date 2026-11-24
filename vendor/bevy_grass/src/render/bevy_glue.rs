@@ -603,14 +603,13 @@ pub(crate) fn queue_grass(
     mut phases: GrassPhases,
     views: Query<CameraItems>,
     light_views: Query<(&ExtractedView, &LightEntity)>,
-    shared: Res<GrassShared>,
     extracted: Res<ExtractedGrass>,
 ) {
     let draw_main = phases.opaque_draws.read().id::<DrawGrassMain>();
     let draw_prepass = phases.prepass_draws.read().id::<DrawGrassPrepass>();
     let draw_deferred = phases.deferred_draws.read().id::<DrawGrassPrepass>();
     let draw_shadow = phases.shadow_draws.read().id::<DrawGrassShadow>();
-    let has_grass = shared.chunk_count > 0;
+    let has_grass = extracted.frame.chunk_count > 0;
     let features = extracted.tables.features;
     let deferred_default = deferred_by_default(&pipelines.renderer_method);
     let triangles = MeshPipelineKey::from_primitive_topology_and_strip_index(
