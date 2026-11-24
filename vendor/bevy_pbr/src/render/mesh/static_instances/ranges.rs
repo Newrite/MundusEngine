@@ -268,7 +268,14 @@ impl RetiredPages {
     pub(super) fn collect(&mut self, bytes: &mut u64) {
         self.0.retain(|(buffer, done)| {
             if done.load(Ordering::Acquire) {
-                *bytes -= buffer.size();
+                let owned_bytes = buffer.size();
+                *bytes -= owned_bytes;
+                tracing::debug!(
+                    target: "mundus_static_pages",
+                    event = "retire_release",
+                    page = ?buffer.id(),
+                    owned_bytes,
+                );
                 false
             } else {
                 true
