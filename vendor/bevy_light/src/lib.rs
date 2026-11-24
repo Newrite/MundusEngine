@@ -62,6 +62,7 @@ pub use directional_light::{
     DirectionalLightTexture, SunDisk,
 };
 pub mod directional_shadow_candidates;
+pub mod shadow_spatial;
 use directional_shadow_candidates::{DirectionalShadowScopeVisibility, DirectionalShadowView};
 mod rect_light;
 pub use rect_light::RectLight;
@@ -169,6 +170,16 @@ impl Plugin for LightPlugin {
         app.init_resource::<GlobalAmbientLight>()
             .init_resource::<DirectionalLightShadowMap>()
             .init_resource::<PointLightShadowMap>()
+            .init_resource::<shadow_spatial::ShadowCasterCuts>()
+            .init_resource::<directional_shadow_candidates::DirectionalShadowCandidateScopes>()
+            .configure_sets(
+                PostUpdate,
+                shadow_spatial::PrepareShadowCasterCuts
+                    .after(VisibilitySystems::CalculateBounds)
+                    .after(TransformSystems::Propagate)
+                    .after(SimulationLightSystems::UpdateLightFrusta)
+                    .before(SimulationLightSystems::CheckLightVisibility),
+            )
             .init_asset::<ScatteringMedium>()
             .register_required_components::<Camera3d, Clusters>()
             .configure_sets(
