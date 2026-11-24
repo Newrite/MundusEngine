@@ -670,7 +670,7 @@ fn select_eye(
             .or_else(|| owner.applied(footprint.scope()).map(|cut| cut.frontier()));
         let choice = footprint.select_with_ordinary(
             view.position.to_array(),
-            bands,
+            *bands,
             previous,
             |ready| match &*ready.token {
                 PreparedMember::Source => true,
