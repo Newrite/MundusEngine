@@ -1269,32 +1269,48 @@ impl Stream {
     fn release_room(&mut self, name: &str, room: Resident, commands: &mut Commands) {
         self.skin_installs.release(name);
         for page in room.draw_sets() {
-            if let Some(trace) = &mut self.draw_lod_trace
-                && !page.static_draws.lods.is_empty()
-            {
-                trace.releases.push((name.to_owned(), page.root));
-            }
-            page.log_batches("release", name);
-            if page.pose_bytes != 0 {
-                let draws: Vec<_> = page
-                    .mesh_groups
-                    .values()
-                    .filter_map(|g| Some(&g.draws[..g.installed_skins?]))
-                    .flatten()
-                    .map(|&i| page.assets[i].0)
-                    .collect();
-                if !draws.is_empty() {
-                    self.retiring_skins.push(RetiringSkins {
-                        bytes: page.pose_bytes,
-                        draws,
-                    });
-                }
-            }
-            if let Some(root) = page.skinned_root {
-                commands.entity(root).despawn();
-            }
+            self.release_draw_set(name, page, commands);
         }
         commands.entity(room.root).despawn();
+    }
+
+    fn release_placement_page(
+        &mut self,
+        name: &str,
+        id: PlacementPageId,
+        draws: &PlacementDraws,
+        commands: &mut Commands,
+    ) {
+        self.skin_installs.release_page(name, id);
+        self.release_draw_set(name, draws, commands);
+        commands.entity(draws.root).despawn();
+    }
+
+    fn release_draw_set(&mut self, name: &str, page: &PlacementDraws, commands: &mut Commands) {
+        if let Some(trace) = &mut self.draw_lod_trace
+            && !page.static_draws.lods.is_empty()
+        {
+            trace.releases.push((name.to_owned(), page.root));
+        }
+        page.log_batches("release", name);
+        if page.pose_bytes != 0 {
+            let draws: Vec<_> = page
+                .mesh_groups
+                .values()
+                .filter_map(|g| Some(&g.draws[..g.installed_skins?]))
+                .flatten()
+                .map(|&i| page.assets[i].0)
+                .collect();
+            if !draws.is_empty() {
+                self.retiring_skins.push(RetiringSkins {
+                    bytes: page.pose_bytes,
+                    draws,
+                });
+            }
+        }
+        if let Some(root) = page.skinned_root {
+            commands.entity(root).despawn();
+        }
     }
 
     fn acknowledge_skin_release(&mut self, registered: impl Fn(Entity) -> bool) {
@@ -2620,7 +2636,7 @@ pub fn gpu_readiness(
                         }
                     }
                     if shadow_became_ready {
-                        pages.note_shadow_ready();
+                        pages.advance_shadow_revision();
                     }
                     let ready_view = match room.preparation {
                         Preparation::Ready(view) if pages.ready() => Some(view),
@@ -2795,6 +2811,12 @@ pub fn stream_spaces(
             },
         );
     }
+    placement_pages::reclaim_model_page(
+        &mut stream,
+        &pilot.space,
+        mapped.map(|(name, _)| name),
+        &mut commands,
+    );
     let page_allowance = stream.placement_page_apply_budget;
     let page_allowance =
         crate::frame_budget::repay_frame_debt(&mut stream.page_apply_debt, page_allowance);

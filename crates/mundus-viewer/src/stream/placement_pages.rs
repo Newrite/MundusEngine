@@ -3,7 +3,9 @@ mod coverage;
 pub(in crate::stream) use coverage::ViewSettings;
 use mundus_world::Pose;
 use std::{
+    cmp::Reverse,
     collections::{HashSet, VecDeque},
+    ops::Bound::{Excluded, Unbounded},
     sync::{
         OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -12,6 +14,8 @@ use std::{
 
 use crate::frame_budget::FrameBudget;
 use mundus_world::{Bounds, PlacementPage};
+
+const MODEL_RECLAIM_PROBES_PER_ROOM: usize = 8;
 
 /// Host allocation held only for the opt-in packed C3 source.
 #[derive(Resource)]
@@ -462,6 +466,7 @@ pub(super) struct PageRoom {
     pub announced_view: Option<RoomView>,
     shadow_revision: Arc<AtomicU64>,
     demand: Option<PageDemand>,
+    reclaim_cursor: Option<PlacementPageId>,
 }
 
 struct PageDemand {
@@ -627,7 +632,7 @@ impl PageWork {
 }
 
 impl PageRoom {
-    pub(super) fn note_shadow_ready(&self) {
+    pub(super) fn advance_shadow_revision(&self) {
         self.shadow_revision.fetch_add(1, Ordering::Release);
     }
 
@@ -653,6 +658,7 @@ impl PageRoom {
             announced_view: None,
             shadow_revision: Arc::new(AtomicU64::new(0)),
             demand: None,
+            reclaim_cursor: None,
         }
     }
 
@@ -716,6 +722,42 @@ impl PageRoom {
         });
     }
 
+    fn model_reclaim_candidate(&mut self, pressure: u64) -> Option<(PlacementPageId, u64)> {
+        let demand = self.demand.as_ref()?;
+        if demand.settings.all {
+            return None;
+        }
+        let mut best = None;
+        for _ in 0..self.resident.len().min(MODEL_RECLAIM_PROBES_PER_ROOM) {
+            let (&id, page) = self
+                .reclaim_cursor
+                .and_then(|id| self.resident.range((Excluded(id), Unbounded)).next())
+                .or_else(|| self.resident.first_key_value())?;
+            self.reclaim_cursor = Some(id);
+            let bytes = page.draws.static_draws.reserved_bytes;
+            if bytes == 0 || !page.preparation.ready() || page.draws.ray_watch.pending() {
+                continue;
+            }
+            let Ok(index) = self
+                .source
+                .pages()
+                .binary_search_by_key(&id, |page| page.id)
+            else {
+                continue;
+            };
+            if demand.required.binary_search(&index).is_ok()
+                || demand.approaching.binary_search(&index).is_ok()
+            {
+                continue;
+            }
+            if best.is_none_or(|(_, old)| reclaim_fit(bytes, pressure) > reclaim_fit(old, pressure))
+            {
+                best = Some((id, bytes));
+            }
+        }
+        best
+    }
+
     fn prepared(&self, index: usize) -> bool {
         self.resident
             .get(&self.source.pages()[index].id)
@@ -770,6 +812,71 @@ impl PageRoom {
                     .then_some(page)
             })
     }
+}
+
+fn reclaim_fit(bytes: u64, pressure: u64) -> (u64, Reverse<u64>) {
+    (bytes.min(pressure), Reverse(bytes))
+}
+
+/// Cut evaluation runs first. Only the current main room and the portal
+/// whose mapped eye was evaluated this update can supply a victim.
+pub(super) fn reclaim_model_page(
+    stream: &mut Stream,
+    main: &str,
+    portal: Option<&str>,
+    commands: &mut Commands,
+) {
+    if stream.require_all_placement_pages {
+        return;
+    }
+    let spaces = || std::iter::once(main).chain(portal.filter(|&space| space != main));
+    if !spaces().any(|space| stream.placement_page_source(space).is_some()) {
+        return;
+    }
+    let Some(budget) = &stream.model_page_budget else {
+        return;
+    };
+    let pressure = budget.pressure();
+    if pressure == 0 {
+        return;
+    }
+    let mut best = None;
+    for space in spaces() {
+        let Some(pages) = stream
+            .resident
+            .get_mut(space)
+            .and_then(|room| room.pages.as_mut())
+        else {
+            continue;
+        };
+        if let Some((id, bytes)) = pages.model_reclaim_candidate(pressure)
+            && best
+                .is_none_or(|(_, _, old)| reclaim_fit(bytes, pressure) > reclaim_fit(old, pressure))
+        {
+            best = Some((space, id, bytes));
+        }
+    }
+    let Some((space, id, bytes)) = best else {
+        return;
+    };
+    let room = stream
+        .resident
+        .get_mut(space)
+        .expect("evaluated resident room");
+    let generation = room.root;
+    let pages = room.pages.as_mut().expect("evaluated packed page room");
+    let cut = pages.demand.as_ref().expect("evaluated placement cut");
+    let (current_pages, attempted_pages) = (cut.required.len(), cut.approaching.len());
+    let page = pages.resident.remove(&id).expect("selected resident page");
+    pages.advance_shadow_revision();
+    stream.release_placement_page(space, id, &page.draws, commands);
+    stream.placement_revision += 1;
+    info!(
+        %space, ?id, ?generation, root = ?page.draws.root,
+        current_pages, attempted_pages, model_bytes = bytes, pressure_bytes = pressure,
+        reason = "shared_model_pressure",
+        "placement page detached"
+    );
 }
 
 pub(super) fn read_room(
@@ -1205,7 +1312,7 @@ fn publish_page(
         return false;
     };
     // The current source must see a new owner before its stock draws are ready.
-    pages.note_shadow_ready();
+    pages.advance_shadow_revision();
     let shadow_owner = proof_budget
         .is_some()
         .then(|| CookedShadowLease(pages.shadow_revision.clone()));
@@ -1270,6 +1377,279 @@ pub(super) fn publish_test_page(
 mod tests {
     use super::*;
     use bevy::tasks::TaskPool;
+
+    #[test]
+    fn model_pressure_detaches_only_an_outside_page_and_dispatches_it_again_on_demand() {
+        use super::super::placement_page_tests::{cooked_viewer_placements, until};
+        use crate::skin::InstallStep;
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::render::dedicated_memory::{DedicatedGpuBudget, DedicatedGpuLease};
+
+        struct TestModelLease;
+        impl DedicatedGpuLease for TestModelLease {
+            fn confirm(&mut self) {}
+            fn retire(&mut self) {}
+        }
+
+        let (_fixture, mut app, space) =
+            cooked_viewer_placements("sculpture-east", None, |_, template| {
+                [0.0, 5000.0, 10000.0]
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(page, x)| {
+                        (0..2).map(move |member| mundus_world::Placement {
+                            id: format!("pressure-sculpture-{page}-{member}"),
+                            pose: Pose {
+                                translation: [x + member as f32, 1.0, 3.0],
+                                ..Pose::IDENTITY
+                            },
+                            ..template.clone()
+                        })
+                    })
+                    .collect()
+            });
+        let pressure = Arc::new(AtomicU64::new(0));
+        {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            stream.static_mesh_batch_gpu_bytes = 1 << 20;
+            let observed = pressure.clone();
+            stream.model_page_budget = Some(Arc::new(DedicatedGpuBudget::new(
+                |_| Some(Box::new(TestModelLease)),
+                move || observed.load(Ordering::Relaxed),
+            )));
+        }
+        until(&mut app, |world| {
+            world
+                .resource::<Stream>()
+                .placement_page_source(&space)
+                .is_some()
+        });
+        let (room_root, source) = {
+            let stream = app.world().resource::<Stream>();
+            let (owner, source) = stream.placement_page_source(&space).unwrap();
+            (owner, source.clone())
+        };
+        let [near, approaching, dormant]: [PlacementPageId; 3] = source
+            .pages()
+            .iter()
+            .map(|page| page.id)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        for id in [near, approaching, dormant] {
+            assert!(publish_test_page(app.world_mut(), &space, id, 64));
+        }
+        let (retired_root, shadow_revision, placement_revision) = {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            stream.mark_test_view_ready(&space);
+            let placement_revision = stream.placement_revision;
+            let room = stream.resident.get_mut(&space).unwrap();
+            let pages = room.pages.as_mut().unwrap();
+            for page in pages.resident.values_mut() {
+                assert_ne!(page.draws.static_draws.reserved_bytes, 0);
+                page.preparation = room.preparation;
+            }
+            (
+                pages.resident[&dormant].draws.root,
+                pages.shadow_revision.load(Ordering::Acquire),
+                placement_revision,
+            )
+        };
+
+        app.world_mut().run_system_once(stream_spaces).unwrap();
+        assert!(
+            app.world().get_entity(retired_root).is_ok(),
+            "warm with headroom"
+        );
+        pressure.store(1, Ordering::Relaxed);
+        {
+            app.world_mut()
+                .resource_mut::<Stream>()
+                .require_all_placement_pages = true;
+            app.world_mut().run_system_once(stream_spaces).unwrap();
+            assert!(
+                app.world().get_entity(retired_root).is_ok(),
+                "all-world proof owns the page"
+            );
+        }
+        let attempt = Pose {
+            translation: [5000.0, 1.0, 3.0],
+            ..Pose::IDENTITY
+        };
+        {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            stream.require_all_placement_pages = false;
+            stream.request_placement_step((&space, attempt), None);
+            let owner: Arc<str> = space.as_str().into();
+            stream
+                .skin_installs
+                .admit(&owner, Some(near), [0].into_iter());
+            stream
+                .skin_installs
+                .admit(&owner, Some(dormant), [0].into_iter());
+            // A not-yet-confirmed page may still be preparing raster coverage.
+            let page = stream
+                .resident
+                .get_mut(&space)
+                .unwrap()
+                .pages
+                .as_mut()
+                .unwrap()
+                .resident
+                .get_mut(&dormant)
+                .unwrap();
+            page.preparation = Preparation::Unassigned;
+        }
+        app.world_mut().run_system_once(stream_spaces).unwrap();
+        assert!(
+            app.world().get_entity(retired_root).is_ok(),
+            "pending page kept"
+        );
+        {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            stream.request_placement_step((&space, attempt), None);
+            let room = stream.resident.get_mut(&space).unwrap();
+            room.pages
+                .as_mut()
+                .unwrap()
+                .resident
+                .get_mut(&dormant)
+                .unwrap()
+                .preparation = room.preparation;
+        }
+        app.world_mut().run_system_once(stream_spaces).unwrap();
+        assert!(app.world().get_entity(retired_root).is_err());
+        {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            let room = &stream.resident[&space];
+            let pages = room.pages.as_ref().unwrap();
+            assert_eq!(room.root, room_root);
+            assert!(Arc::ptr_eq(&pages.source, &source));
+            assert!(pages.resident.contains_key(&near));
+            assert!(pages.resident.contains_key(&approaching));
+            assert!(!pages.resident.contains_key(&dormant));
+            assert!(pages.ready() && pages.covered_pose(attempt));
+            assert!(pages.shadow_revision.load(Ordering::Acquire) > shadow_revision);
+            assert_eq!(stream.placement_revision, placement_revision + 1);
+            let mut pending = Vec::new();
+            stream.skin_installs.run(
+                &mut FrameBudget::new(Duration::MAX, Instant::now),
+                |_, id, _| {
+                    pending.push(id);
+                    InstallStep::Finished
+                },
+            );
+            assert_eq!(pending, [Some(near)]);
+            assert!(stream.page_work.is_empty());
+            stream.request_placement_step(
+                (
+                    &space,
+                    Pose {
+                        translation: [10000.0, 1.0, 3.0],
+                        ..Pose::IDENTITY
+                    },
+                ),
+                None,
+            );
+        }
+        pressure.store(0, Ordering::Relaxed);
+        app.world_mut().run_system_once(stream_spaces).unwrap();
+        assert!(
+            app.world()
+                .resource::<Stream>()
+                .page_work
+                .reading(room_root)
+        );
+        until(&mut app, |world| {
+            world.resource::<Stream>().resident[&space]
+                .pages
+                .as_ref()
+                .unwrap()
+                .resident
+                .contains_key(&dormant)
+        });
+        let stream = app.world().resource::<Stream>();
+        assert_ne!(
+            stream.resident[&space].pages.as_ref().unwrap().resident[&dormant]
+                .draws
+                .root,
+            retired_root
+        );
+    }
+
+    #[test]
+    fn model_reclaim_cursor_reaches_pages_after_one_probe_window() {
+        use super::super::placement_page_tests::{cooked_viewer_placements, until};
+
+        let (_fixture, mut app, space) =
+            cooked_viewer_placements("basin-orb", None, |_, template| {
+                (0..(MODEL_RECLAIM_PROBES_PER_ROOM + 2))
+                    .map(|cell| mundus_world::Placement {
+                        id: format!("pressure-orb-{cell}"),
+                        pose: Pose {
+                            translation: [512.0 * cell as f32, 1.0, 3.0],
+                            ..Pose::IDENTITY
+                        },
+                        ..template.clone()
+                    })
+                    .collect()
+            });
+        until(&mut app, |world| {
+            world
+                .resource::<Stream>()
+                .placement_page_source(&space)
+                .is_some()
+        });
+        let ids = {
+            let stream = app.world().resource::<Stream>();
+            stream
+                .placement_page_source(&space)
+                .unwrap()
+                .1
+                .pages()
+                .iter()
+                .map(|page| page.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids.len(), MODEL_RECLAIM_PROBES_PER_ROOM + 2);
+        for &id in &ids {
+            assert!(publish_test_page(app.world_mut(), &space, id, 0));
+        }
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        stream.mark_test_view_ready(&space);
+        let room = stream.resident.get_mut(&space).unwrap();
+        let pages = room.pages.as_mut().unwrap();
+        pages.demand(
+            Pose::IDENTITY,
+            None,
+            ViewSettings {
+                aspect: 1.0,
+                far: 100.0,
+                mirror_height: None,
+                sun: None,
+                proposed_sun: None,
+                shadow_map_size: 2048,
+                all: false,
+            },
+        );
+        for page in pages.resident.values_mut() {
+            page.preparation = room.preparation;
+        }
+        let victim = *ids.last().unwrap();
+        pages
+            .resident
+            .get_mut(&victim)
+            .unwrap()
+            .draws
+            .static_draws
+            .reserved_bytes = 1;
+        assert_eq!(pages.model_reclaim_candidate(1), None);
+        assert_eq!(
+            pages.reclaim_cursor,
+            Some(ids[MODEL_RECLAIM_PROBES_PER_ROOM - 1])
+        );
+        assert_eq!(pages.model_reclaim_candidate(1), Some((victim, 1)));
+    }
 
     #[test]
     fn packed_shadow_certificate_reservation_survives_view_reassignment() {
