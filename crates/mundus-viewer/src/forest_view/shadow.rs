@@ -20,6 +20,7 @@ struct Trial {
     attempted: Weak<()>,
     frame: Option<Offer>,
     source_checks: usize,
+    reused_target: bool,
     admitted: u32,
     gate: (&'static str, Option<MainEntity>),
     previous: Option<(
@@ -39,6 +40,31 @@ struct HeldTrial {
     status: &'static str,
     failed_member: Option<MainEntity>,
     qualified: bool,
+    retry: StockRetry,
+}
+
+#[derive(Default)]
+struct StockRetry {
+    last_failure: Option<u32>,
+    delay: u32,
+}
+impl StockRetry {
+    fn failed(&mut self, frame: u32) {
+        self.last_failure = Some(frame);
+        self.delay = (self.delay * 2).clamp(2, 64);
+    }
+    fn due(&self, frame: u32) -> bool {
+        self.last_failure
+            .is_some_and(|last| frame.wrapping_sub(last) >= self.delay)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum HeldPreparation {
+    Full,
+    StockChanged,
+    TargetChanged,
+    Reused,
 }
 
 impl HeldTrial {
@@ -48,6 +74,7 @@ impl HeldTrial {
         view: &ShadowOverlayView,
         roster: &Arc<ForestShadowRoster>,
         packet: &ForestShadowPacket,
+        preparation: HeldPreparation,
     ) {
         self.stock_sample = false;
         self.qualified = false;
@@ -59,10 +86,35 @@ impl HeldTrial {
                 status: "awaiting consecutive held layout",
                 ..Default::default()
             };
+            if let Some(member) = roster.first_without_static_rows() {
+                self.attempted = true;
+                self.status = "stock singleton has no independent static model";
+                self.failed_member = Some(member);
+            }
             return;
         }
         self.key.as_mut().unwrap().0 = view.clone();
-        if !self.attempted {
+        match preparation {
+            HeldPreparation::Reused => {
+                self.qualified = true;
+                self.status = "fenced packet prepared from current independent stock restore";
+                return;
+            }
+            HeldPreparation::StockChanged => {
+                self.physical = None;
+                self.standby = None;
+                self.attempted = false;
+                self.status = "stock restore dependencies changed";
+                return;
+            }
+            HeldPreparation::TargetChanged => {
+                self.physical = None;
+                self.status = "awaiting physical receipt for changed target";
+                return;
+            }
+            HeldPreparation::Full => {}
+        }
+        if !self.attempted || self.retry.due(view.frame) {
             self.stock_sample = true;
             self.attempted = true;
             self.status = "capturing complete original stock bins";
@@ -175,6 +227,7 @@ pub(crate) fn install(app: &mut App, policy: ForestShadowPacketPolicy) -> Result
             attempted: Weak::new(),
             frame: None,
             source_checks: 0,
+            reused_target: false,
             previous: None,
             admitted: 0,
             gate: ("awaiting packet", None),
@@ -434,6 +487,7 @@ fn choose(world: &mut World) {
         None,
     );
     let mut selected_view = None;
+    let mut preparation = HeldPreparation::Full;
     let ready = (|| {
         let trial = world.resource::<Trial>();
         let offer = trial.frame.as_ref()?;
@@ -462,6 +516,30 @@ fn choose(world: &mut World) {
         if eligible.next().is_some() {
             return None;
         }
+        if trial.policy.held_visibility_replay
+            && let Some(held) = &trial.held
+            && let (Some(standby), Some(physical)) = (&held.standby, &held.physical)
+            && physical.completed()
+        {
+            if let Some(restore) = standby.restore(world, &view, &offer.coverage) {
+                if let Some(packet) = physical.prepare_from_restore(
+                    world,
+                    &restore,
+                    offer.storage,
+                    offer.target,
+                    &offer.poses,
+                    &offer.ranges,
+                ) {
+                    selected_view = Some(view);
+                    preparation = HeldPreparation::Reused;
+                    gate = ("fenced carrier and one current stock restore", None);
+                    return Some(packet);
+                }
+                preparation = HeldPreparation::TargetChanged;
+            } else {
+                preparation = HeldPreparation::StockChanged;
+            }
+        }
         let mut packet = ForestShadowPacket::prepare(
             world,
             view.clone(),
@@ -481,6 +559,7 @@ fn choose(world: &mut World) {
     let offer = world.resource_scope(|world, mut trial: Mut<Trial>| {
         let trial = &mut *trial;
         trial.gate = gate;
+        trial.reused_target = preparation == HeldPreparation::Reused;
         let offer = trial.policy.offer
             && trial
                 .policy
@@ -489,7 +568,7 @@ fn choose(world: &mut World) {
         if let Some(held) = &mut trial.held {
             if let (Some(view), Some(packet), Some(frame)) = (&selected_view, &ready, &trial.frame)
             {
-                held.select(world, view, &frame.coverage, packet);
+                held.select(world, view, &frame.coverage, packet, preparation);
                 return offer && !held.stock_sample;
             }
             *held = HeldTrial::default();
@@ -517,6 +596,11 @@ fn observe_held(
                 let mut gate = ("stock capture", None);
                 held.standby = ForestShadowStandby::capture(world, view, roster, &mut gate);
                 (held.status, held.failed_member) = gate;
+                if held.standby.is_some() {
+                    held.retry = StockRetry::default();
+                } else {
+                    held.retry.failed(view.frame);
+                }
             }
             if !packet.current_held_pass(world) {
                 if held.physical.is_some() {
@@ -545,6 +629,10 @@ fn observe_held(
             info!(
                 frame = world.resource::<FrameCount>().0,
                 ?status,
+                retry_after = held
+                    .retry
+                    .last_failure
+                    .map(|f| f.wrapping_add(held.retry.delay)),
                 previsibility_omissions = 0u32,
                 "forest C3 held standby qualification"
             );
@@ -566,6 +654,7 @@ fn observe(
     if trial.policy.held_visibility_replay {
         debug!(target:"forest_shadow_visibility", render_frame=frame.0,
             extraction_source_checks=trial.source_checks,
+            reused_target=trial.reused_target,
             omitted_queue_bins=state.map(|w|w.omitted_source_bins),
             physical_packet_draws=state.map(|w|w.indexed_draws),
             "forest C3 extraction and queue");
@@ -611,6 +700,23 @@ fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_stock_capture_retries_across_wrap_at_a_bounded_rate() {
+        let mut retry = StockRetry::default();
+        assert!(!retry.due(0));
+        retry.failed(u32::MAX);
+        assert!(!retry.due(0));
+        assert!(retry.due(1));
+        let mut frame = 1u32;
+        for delay in [4, 8, 16, 32, 64, 64, 64] {
+            retry.failed(frame);
+            assert!(!retry.due(frame.wrapping_add(delay - 1)));
+            frame = frame.wrapping_add(delay);
+            assert!(retry.due(frame));
+        }
+        assert!(!StockRetry::default().due(frame));
+    }
 
     #[test]
     fn complete_pose_multiset_still_requires_each_source_owner() {

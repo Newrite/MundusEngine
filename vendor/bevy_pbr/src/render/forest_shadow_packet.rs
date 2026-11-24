@@ -36,6 +36,14 @@ pub struct ForestShadowRoster {
     visibility_ids: std::sync::OnceLock<Arc<[Entity]>>,
 }
 impl ForestShadowRoster {
+    /// A stock singleton has no static instance storage for independent replay.
+    pub fn first_without_static_rows(&self) -> Option<MainEntity> {
+        self.members
+            .iter()
+            .find(|m| m.poses.is_none())
+            .map(|m| m.main)
+    }
+
     pub fn new(mut members: Vec<ForestShadowMember>, expected_rows: usize) -> Option<Self> {
         let carrier = members.iter().position(|m| m.poses.is_some())?;
         members.swap(0, carrier);
@@ -77,6 +85,7 @@ impl ForestShadowRoster {
 struct Draw {
     view: ShadowOverlayView,
     storage: MainEntity,
+    target: OpaqueShadowSource,
     carrier: MainEntity,
     cached: CachedRenderPipelineId,
     covered: Arc<CoveredShadowCasters>,
@@ -294,6 +303,7 @@ impl ForestShadowPacket {
             draw: Some(Arc::new(Draw {
                 view,
                 storage,
+                target,
                 carrier,
                 cached,
                 covered: roster.others.clone(),
