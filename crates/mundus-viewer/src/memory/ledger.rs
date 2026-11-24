@@ -8,7 +8,7 @@ pub(super) struct Pool(Arc<Ledger>);
 
 #[derive(Default)]
 struct Ledger {
-    observations: Mutex<Coverage>,
+    observations: Mutex<Observations>,
     limit: AtomicU64,
     hard_limit: AtomicU64,
     reserved: AtomicU64,
@@ -31,9 +31,11 @@ struct Ledger {
 }
 
 #[derive(Default)]
-struct Coverage {
+struct Observations {
     needs: [CoverageNeed; 2],
     last: usize,
+    gpu_committed_released: u128,
+    host_committed_released: u128,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -115,6 +117,14 @@ pub(crate) struct HostSnapshot {
     pub(crate) committed: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct NativeSampleBasis {
+    pub(super) gpu_committed: u64,
+    pub(super) host_committed: u64,
+    pub(super) gpu_released: u128,
+    pub(super) host_released: u128,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Pending,
@@ -189,6 +199,19 @@ impl Pool {
         self.0.host_committed.load(Relaxed)
     }
 
+    /// Capture committed backing and cumulative releases together. A later
+    /// observation can discount anything released during sampling, even if
+    /// new allocations bring the committed byte totals back to the same values.
+    pub(super) fn native_sample_basis(&self) -> NativeSampleBasis {
+        let observations = self.0.observations.lock().unwrap();
+        NativeSampleBasis {
+            gpu_committed: self.committed(),
+            host_committed: self.host_committed(),
+            gpu_released: observations.gpu_committed_released,
+            host_released: observations.host_committed_released,
+        }
+    }
+
     pub(super) fn host_snapshot(&self) -> HostSnapshot {
         let state = &self.0;
         let _observation = state.observations.lock().unwrap();
@@ -231,7 +254,7 @@ impl Pool {
         }
     }
 
-    fn coverage_claim(&self, coverage: &Coverage) -> Option<(usize, CoverageNeed)> {
+    fn coverage_claim(&self, coverage: &Observations) -> Option<(usize, CoverageNeed)> {
         let last = coverage.last;
         [1 - last, last].into_iter().find_map(|owner| {
             let need = coverage.needs[owner];
@@ -576,13 +599,22 @@ impl Lease {
     pub(crate) fn retire(&mut self) {
         debug_assert_ne!(self.state, State::Retiring);
         let ledger = &self.account.pool.0;
-        let _observation = ledger.observations.lock().unwrap();
+        let mut observations = ledger.observations.lock().unwrap();
         // A rejected GPU allocation can still own memory. Preserve its host
         // charge through retirement even when preparation wasn't verified.
         confirm(ledger, self.account.consumer, &mut self.state, self.bytes);
         ledger.retiring.fetch_add(self.bytes, Relaxed);
-        if let HostCharge::Retained { reserved, .. } = self.host {
-            ledger.host_retiring.fetch_add(reserved, Relaxed);
+        if let HostCharge::Retained {
+            reserved,
+            committed,
+        } = &mut self.host
+        {
+            // CPU sidecars can drop before the GPU fence. Keep their reserved
+            // charge through retirement while withdrawing native sample credit.
+            let credit = std::mem::take(committed);
+            ledger.host_committed.fetch_sub(credit, Relaxed);
+            observations.host_committed_released += u128::from(credit);
+            ledger.host_retiring.fetch_add(*reserved, Relaxed);
         }
         self.state = State::Retiring;
         clear_replacement(ledger, &mut self.replacement);
@@ -616,7 +648,7 @@ fn clear_replacement(ledger: &Ledger, replacement: &mut bool) {
 impl Drop for Lease {
     fn drop(&mut self) {
         let pool = &self.account.pool.0;
-        let _observation = pool.observations.lock().unwrap();
+        let mut observations = pool.observations.lock().unwrap();
         pool.streams[self.account.consumer as usize].fetch_sub(self.bytes, Relaxed);
         // Publish the released capacity before clearing the reclaim already in
         // flight, so a concurrent pressure check cannot over-evict.
@@ -632,6 +664,7 @@ impl Drop for Lease {
                 pool.host_reserved.fetch_sub(reserved, Relaxed);
                 pool.host_retained.fetch_sub(reserved, Relaxed);
                 pool.host_committed.fetch_sub(committed, Relaxed);
+                observations.host_committed_released += u128::from(committed);
                 if self.state == State::Retiring {
                     pool.host_retiring.fetch_sub(reserved, Relaxed);
                 }
@@ -646,6 +679,9 @@ impl Drop for Lease {
                 pool.retiring.fetch_sub(self.bytes, Relaxed);
                 pool.released.fetch_add(self.bytes, Relaxed);
             }
+        }
+        if self.state != State::Pending {
+            observations.gpu_committed_released += u128::from(self.bytes);
         }
         clear_replacement(pool, &mut self.replacement);
     }
@@ -776,7 +812,7 @@ mod tests {
         let tail = texture.reserve_staged(1, 32, 16).unwrap();
         lod.retire();
         assert_eq!(pool.host_snapshot().retiring, 8);
-        assert_eq!(pool.host_committed(), 6);
+        assert_eq!(pool.host_committed(), 0);
         drop(lod); // The residency fence releases the CPU sidecar charge.
         assert_eq!(pool.host_committed(), 0);
         assert_eq!(pool.host_snapshot().reserved, 32);
@@ -878,5 +914,40 @@ mod tests {
         assert_eq!(texture.replacement_headroom(), 10);
         assert_eq!(pool.committed(), 80);
         assert_eq!(pool.snapshot().replacements, 0);
+    }
+
+    #[test]
+    fn native_basis_distinguishes_turnover_from_surviving_committed_bytes() {
+        let pool = Pool::new(100);
+        let mesh = pool.account(Consumer::Mesh);
+        let texture = pool.account(Consumer::Texture);
+        let mut previous = mesh.reserve_staged(80, 30, 10).unwrap();
+        let upload = previous.confirm_upload(15, 12).unwrap();
+        let start = pool.native_sample_basis();
+        assert_eq!((start.gpu_committed, start.host_committed), (80, 12));
+        assert_eq!((start.gpu_released, start.host_released), (0, 0));
+
+        let pending = texture.reserve_staged(20, 10, 5).unwrap();
+        drop(pending);
+        drop(upload);
+        assert_eq!(pool.native_sample_basis(), start);
+
+        previous.retire();
+        let retiring = pool.native_sample_basis();
+        assert_eq!((retiring.gpu_committed, retiring.host_committed), (80, 0));
+        assert_eq!((retiring.gpu_released, retiring.host_released), (0, 12));
+        assert_eq!(pool.host_snapshot().retained, 15);
+        drop(previous);
+
+        let mut replacement = mesh.reserve_staged(80, 30, 10).unwrap();
+        let upload = replacement.confirm_upload(15, 12).unwrap();
+        let receipt = pool.native_sample_basis();
+        assert_eq!((receipt.gpu_committed, receipt.host_committed), (80, 12));
+        assert_eq!((receipt.gpu_released, receipt.host_released), (80, 12));
+        drop(upload);
+        drop(replacement);
+        let released = pool.native_sample_basis();
+        assert_eq!((released.gpu_committed, released.host_committed), (0, 0));
+        assert_eq!((released.gpu_released, released.host_released), (160, 24));
     }
 }
