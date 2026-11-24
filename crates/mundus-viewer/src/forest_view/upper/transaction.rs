@@ -189,8 +189,13 @@ fn update(
     }
     owner.wants_proxy = previous
         .is_some_and(|(_, projected, applied)| projected.enter || (applied && projected.stay));
+    let applied = previous
+        .filter(|(_, _, applied)| *applied)
+        .map(|(layout, _, _)| layout.node);
     let Some((target, _)) = candidates()
-        .filter(|(_, projected)| projected.enter)
+        .filter(|(layout, projected)| {
+            projected.enter || (applied == Some(layout.node) && projected.stay)
+        })
         .max_by_key(|(layout, _)| (layout.node.level().width_meters(), layout.node))
     else {
         if owner.installed.is_none() {
