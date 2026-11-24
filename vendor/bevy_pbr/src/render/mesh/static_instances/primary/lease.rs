@@ -425,7 +425,29 @@ fn guard(main: &mut World, render: &mut World) {
 }
 
 #[derive(Clone)]
+// Equal local pose storage and row intervals only imply equal world-space
+// coverage under the same model transform, uniform flags and authored tag.
+fn same_model_cover<K: PartialEq>(a: &[(K, ModelProperties)], b: &[(K, ModelProperties)]) -> bool {
+    a == b
+}
+
+#[cfg(test)]
+#[test]
+fn tier_successor_requires_identical_world_model_inputs() {
+    let model = ModelProperties { transform: Affine3A::IDENTITY, flags: 0, tag: None };
+    let rows = [(0..8, model)];
+    assert!(same_model_cover(&rows, &rows));
+    for changed in [
+        ModelProperties {transform: Affine3A::from_translation(Vec3::X), ..model},
+        ModelProperties {flags: 1, ..model},
+        ModelProperties {tag: Some(1), ..model},
+    ] {
+        assert!(!same_model_cover(&rows, &[(0..8, changed)]));
+    }
+}
+
 struct Bucket {
+    model_space: ModelProperties,
     poses: Arc<[Affine3A]>,
     relative: Range<u32>,
     main: MainEntity,
@@ -523,6 +545,7 @@ impl StaticMeshPacketPhases<'_, '_> {
         let relative = parent.start.checked_sub(group.range.start)?
             ..parent.end.checked_sub(group.range.start)?;
         Some(Bucket {
+            model_space: c.source.model,
             main: id,
             poses: group.poses.clone(),
             relative,
@@ -628,25 +651,18 @@ impl Published {
     // Matching a count alone cannot distinguish two equally-sized forests.
     fn same_cover(&self, other: &Self) -> bool {
         let cover = |p: &Self| {
-            let mut spans: Vec<_> = p
-                .buckets
-                .iter()
-                .map(|b| {
-                    (
-                        b.poses.as_ptr() as usize,
-                        b.material_id,
-                        b.relative.start,
-                        b.relative.end,
-                    )
-                })
-                .collect();
-            spans.sort_unstable();
+            let mut spans: Vec<_> = p.buckets.iter().map(|b| {
+                ((b.poses.as_ptr() as usize, b.material_id, b.relative.start, b.relative.end),
+                 b.model_space)
+            }).collect();
+            spans.sort_unstable_by_key(|(span, _)| *span);
             spans
         };
         let a = cover(self);
-        !a.windows(2)
-            .any(|s| s[0].0 == s[1].0 && s[0].1 == s[1].1 && s[0].3 > s[1].2)
-            && a == cover(other)
+        !a.windows(2).any(|s| {
+            let (l, r) = (s[0].0, s[1].0);
+            l.0 == r.0 && l.1 == r.1 && l.3 > r.2
+        }) && same_model_cover(&a, &cover(other))
     }
 
     fn valid_successor(&self, other: &Self) -> bool {
