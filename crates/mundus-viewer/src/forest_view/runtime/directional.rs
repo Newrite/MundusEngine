@@ -1,5 +1,7 @@
 //! Independently choose whole directional groups from the shared forest bank.
 
+pub(super) mod visibility;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

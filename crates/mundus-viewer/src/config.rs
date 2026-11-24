@@ -447,6 +447,9 @@ pub struct ExteriorShadows {
 pub(crate) struct DirectionalForestHlod {
     /// Maximum original stock draws checked in each physical cascade per frame.
     pub(crate) max_source_draws: NonZeroU32,
+    /// Reuse positive stock intersections for unchanged prepared caster groups.
+    #[serde(default)]
+    pub(crate) visibility_replay: bool,
 }
 
 impl Default for ExteriorShadows {
