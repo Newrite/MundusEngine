@@ -253,7 +253,7 @@ fn run_deferred_prepass_system(
     }
     let mut render_pass = ctx.begin_tracked_render_pass(descriptor);
     // Statistics queries cannot nest. The proof run is separate from pass timing.
-    let pass_span = probe
+    let mut pass_span = probe
         .is_none()
         .then(|| diagnostics.pass_span(&mut render_pass, label));
 
@@ -292,9 +292,10 @@ fn run_deferred_prepass_system(
     if probe.is_some() {
         render_pass.end_pipeline_statistics_query();
     }
-    if let Some(span) = pass_span {
+    if let Some(span) = pass_span.take() {
         span.end(&mut render_pass);
     }
+    drop(pass_span);
     drop(render_pass);
 
     // After rendering to the view depth texture, copy it to the prepass depth texture
