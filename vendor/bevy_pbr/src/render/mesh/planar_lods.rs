@@ -115,7 +115,7 @@ impl PlanarMeshLods {
         to: usize,
         poses: Weak<[Affine3A]>,
     ) {
-        if from < to && source != target {
+        if from != to && source != target {
             self.choices.insert(
                 entity.into(),
                 PlanarChoice {
@@ -162,8 +162,14 @@ impl PlanarChoice {
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
     ) -> Option<u32> {
-        self.checked_target(meshes, allocator, |source, target| target < source)
-            .map(|(_, source)| source)
+        self.checked_target(meshes, allocator, |source, target| {
+            if self.levels.1 > self.levels.0 {
+                target < source
+            } else {
+                target > source
+            }
+        })
+        .map(|(_, source)| source)
     }
 
     pub(super) fn compatible_target<'a>(

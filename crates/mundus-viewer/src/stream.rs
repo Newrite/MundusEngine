@@ -863,12 +863,12 @@ impl Stream {
         let Some(room) = self.resident.get(space) else {
             return;
         };
-        let Some(cooked) = geometry.planar_sources.as_ref() else {
-            return;
-        };
         for draws in room.draw_sets() {
             for (&slot, group) in &draws.mesh_groups {
-                let tiers = geometry.spatial_lods(slot);
+                let leases = geometry.planar_lod_leases(slot);
+                if leases.iter().filter(|lease| lease.is_some()).count() < 2 {
+                    continue;
+                }
                 for &draw in &group.draws[..group.spatial_count] {
                     let (entity, Some(source), material) = draws.assets[draw] else {
                         continue;
@@ -887,7 +887,7 @@ impl Stream {
                         continue;
                     };
                     if let Some((from, to, target)) =
-                        tiers.planar_choice(source, scale * poses.max_scale, cooked)
+                        geometry.planar_lod_choice(slot, leases, source, scale * poses.max_scale)
                     {
                         choices.insert(
                             entity,

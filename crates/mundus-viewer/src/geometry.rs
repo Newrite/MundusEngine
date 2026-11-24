@@ -102,30 +102,9 @@ pub(crate) struct SpatialLods {
 }
 
 pub(crate) type RigidShadowLevels = [Option<(AssetId<Mesh>, f32)>; 4];
+pub(crate) type PlanarLodLeases = [Option<(usize, AssetId<Mesh>)>; 4];
 
 impl SpatialLods {
-    pub(crate) fn planar_choice(
-        &self,
-        source: AssetId<Mesh>,
-        pixels_per_meter: f64,
-        cooked: &std::collections::HashSet<AssetId<Mesh>>,
-    ) -> Option<(usize, usize, AssetId<Mesh>)> {
-        let (source_tier, _, source_error) = self
-            .levels
-            .iter()
-            .flatten()
-            .find(|(_, id, _)| *id == source)?;
-        if !pixels_per_meter.is_finite() || pixels_per_meter <= 0.0 || !cooked.contains(&source) {
-            return None;
-        }
-        self.levels.iter().flatten().find_map(|&(tier, id, error)| {
-            (tier.level > source_tier.level
-                && cooked.contains(&id)
-                && (f64::from(*source_error) + f64::from(error)) * pixels_per_meter <= 1.0)
-                .then_some((source_tier.level, tier.level, id))
-        })
-    }
-
     pub fn handles(&self) -> [Option<AssetId<Mesh>>; 3] {
         self.levels.map(|level| level.map(|(_, handle, _)| handle))
     }
@@ -537,14 +516,56 @@ impl MeshStream {
         Some((tier, self.confirmed_handle(tier)))
     }
 
-    pub(crate) fn planar_tier_signature(&self) -> Vec<(usize, [Option<AssetId<Mesh>>; 3])> {
+    pub(crate) fn planar_lod_leases(&self, slot: usize) -> PlanarLodLeases {
+        let Some(cooked) = self.planar_sources.as_ref() else {
+            return [None; 4];
+        };
+        if self.index.meshes[slot].skin.is_some() {
+            return [None; 4];
+        }
+        let coarse = Tier {
+            slot,
+            level: self.coarse(slot),
+        };
+        [
+            self.live.get(&coarse),
+            self.active(slot)
+                .filter(|lease| lease.allocation.tier != coarse),
+            self.retained.get(&slot).map(|detail| &detail.loaded),
+            self.shadow.confirmed(slot),
+        ]
+        .map(|entry| {
+            let lease = entry?;
+            let id = lease.mesh.id();
+            (lease.allocation.authored_bytes_current && cooked.contains(&id))
+                .then_some((lease.allocation.tier.level, id))
+        })
+    }
+
+    pub(crate) fn planar_lod_choice(
+        &self,
+        slot: usize,
+        leases: PlanarLodLeases,
+        source: AssetId<Mesh>,
+        pixels_per_meter: f64,
+    ) -> Option<(usize, usize, AssetId<Mesh>)> {
+        if !pixels_per_meter.is_finite() || pixels_per_meter <= 0.0 {
+            return None;
+        }
+        let candidates = leases.into_iter().flatten();
+        let (from, _) = candidates.clone().find(|&(_, id)| id == source)?;
+        let lods = &self.index.meshes[slot].lods;
+        // Every authored error is measured from LOD0. Choose relative to that
+        // common mesh, independently of the current shared draw assignment.
+        let (to, target) = visual_tier::select(candidates, |level| {
+            f64::from(lods[level].error) * pixels_per_meter <= 1.0
+        })?;
+        (from != to && source != target).then_some((from, to, target))
+    }
+
+    pub(crate) fn planar_tier_signature(&self) -> Vec<(usize, PlanarLodLeases)> {
         self.main_slots()
-            .map(|slot| {
-                let levels = self.spatial_lods(slot).handles().map(|id| {
-                    id.filter(|id| self.planar_sources.as_ref().is_some_and(|s| s.contains(id)))
-                });
-                (slot, levels)
-            })
+            .map(|slot| (slot, self.planar_lod_leases(slot)))
             .collect()
     }
 
@@ -660,7 +681,7 @@ impl MeshStream {
                     && projected.spatial_meshes.contains(&slot),
                 ..default()
             };
-            for (main, size) in [(true, pixels.main), (false, pixels.portal)] {
+            for (main, size) in [(true, pixels.main_room()), (false, pixels.portal)] {
                 if let Some(size) = size {
                     next.add(
                         main,
