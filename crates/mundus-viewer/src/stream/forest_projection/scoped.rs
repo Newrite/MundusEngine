@@ -7,7 +7,7 @@ use std::{
 
 use mundus_world::hlod::{HlodLevel, HlodNode};
 
-use crate::forest_view::frontier::ForestFrontierScope;
+use crate::forest_view::{frontier::ForestFrontierScope, runtime::PreparedCut};
 
 use super::*;
 
@@ -17,6 +17,7 @@ pub(crate) struct ScopedForestCut<'a> {
     pub scope: ForestFrontierScope,
     pub packet: &'a StaticMeshPrimaryPacket,
     pub completed_frame: u32,
+    pub backing: &'a Arc<PreparedCut>,
 }
 
 /// Common source and room identity for one physical view's replacement set.
@@ -95,6 +96,7 @@ struct ProjectedRoot {
     scope: ForestFrontierScope,
     packet: StaticMeshPrimaryPacket,
     completed_frame: u32,
+    backing: Weak<PreparedCut>,
     source_eye: Entity,
     space: String,
     sections: BTreeMap<HlodNode, ProjectedSection>,
@@ -237,6 +239,11 @@ impl ScopedForestProjectionCache {
             || !recent_submission(inputs.frame, cut.completed_frame)
             || cut.packet.completed_frontier()
                 != Some((cut.completed_frame, StaticMeshRangeFrontier::Parent))
+            || !cut.backing.proxy_bindings_current(
+                inputs.geometry,
+                inputs.textures,
+                inputs.materials,
+            )
         {
             return None;
         }
@@ -293,6 +300,7 @@ impl ScopedForestProjectionCache {
             scope,
             packet: cut.packet.clone(),
             completed_frame: cut.completed_frame,
+            backing: Arc::downgrade(cut.backing),
             source_eye: view.source_eye,
             space: view.space.to_owned(),
             sections: retained,
@@ -419,9 +427,12 @@ impl ScopedForestProjectionCache {
         materials: &Assets<StandardMaterial>,
     ) -> [bool; 2] {
         self.revoke_where(|root| {
-            !root.backing_is_current(stream, geometry, |standby| {
-                standby.is_current(stream, geometry, textures, materials)
-            })
+            !root.backing_is_current(
+                stream,
+                geometry,
+                |cut| cut.proxy_bindings_current(geometry, textures, materials),
+                |standby| standby.is_current(stream, geometry, textures, materials),
+            )
         })
     }
 
@@ -432,9 +443,12 @@ impl ScopedForestProjectionCache {
         geometry: &MeshStream,
     ) -> [bool; 2] {
         self.revoke_where(|root| {
-            !root.backing_is_current(stream, geometry, |standby| {
-                standby.meshes_are_current(stream, geometry)
-            })
+            !root.backing_is_current(
+                stream,
+                geometry,
+                |cut| cut.proxy_meshes_current(geometry),
+                |standby| standby.meshes_are_current(stream, geometry),
+            )
         })
     }
 
@@ -577,6 +591,7 @@ impl ScopedForestProjection {
 impl ProjectedRoot {
     fn current(&self, stream: &Stream) -> bool {
         valid_room(stream, &self.space, self.scope, self.source_eye)
+            && self.backing.strong_count() != 0
             && self
                 .packet
                 .completed_frontier()
@@ -593,10 +608,12 @@ impl ProjectedRoot {
         &self,
         stream: &Stream,
         geometry: &MeshStream,
+        proxy: impl Fn(&PreparedCut) -> bool,
         backing: impl Fn(&ForestSourceStandby) -> bool,
     ) -> bool {
         self.current(stream)
             && geometry.forest_geometry_manifest() == Some(self.scope.tier.geometry_manifest)
+            && self.backing.upgrade().is_some_and(|cut| proxy(&cut))
             && self.sections.values().all(|section| {
                 let attempt = &section.attempt;
                 attempt

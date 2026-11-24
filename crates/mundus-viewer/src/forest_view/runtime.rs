@@ -28,7 +28,9 @@ use mundus_world::{PlacementPages, hlod::HlodNode};
 use crate::{
     forest_spatial::ForestTierScope,
     forest_tier_startup::CurrentForestTiers,
+    geometry::MeshStream,
     stream::{Stream, forest_source::ForestSourceDraw},
+    texture::TextureStream,
 };
 
 use super::{
@@ -94,6 +96,10 @@ pub(crate) struct ActiveForestCut {
 
 impl ActiveForestCut {
     pub(crate) fn cut(&self) -> &PreparedCut {
+        &self.cut
+    }
+
+    fn cut_handle(&self) -> &Arc<PreparedCut> {
         &self.cut
     }
 
@@ -392,6 +398,25 @@ impl PreparedCut {
     ) -> impl Iterator<Item = crate::stream::forest_projection::scoped::ScopedForestSection<'_>>
     {
         self.roster.source_sections()
+    }
+
+    pub(crate) fn proxy_meshes_current(&self, geometry: &MeshStream) -> bool {
+        self.aliases
+            .iter()
+            .all(|model| model.mesh_current(geometry))
+    }
+
+    pub(crate) fn proxy_bindings_current(
+        &self,
+        geometry: &MeshStream,
+        textures: &TextureStream,
+        materials: &Assets<StandardMaterial>,
+    ) -> bool {
+        self.aliases.iter().all(|model| {
+            model
+                .confirmed_image(geometry, textures, materials)
+                .is_some()
+        })
     }
 
     /// Source-only selections return no replacement packet. The stable owner
