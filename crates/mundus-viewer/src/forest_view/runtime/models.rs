@@ -255,6 +255,21 @@ impl Models {
             .collect()
     }
 
+    /// Removing one eye's representatives leaves the buffer owner and other
+    /// eyes intact.
+    pub(super) fn release_eye(&mut self, eye: Entity, commands: &mut Commands) {
+        for node in self.nodes.values_mut() {
+            let Some(aliases) = node.by_eye.remove(&eye) else {
+                continue;
+            };
+            for alias in aliases.iter() {
+                if let Ok(mut entity) = commands.get_entity(alias.representative) {
+                    entity.despawn();
+                }
+            }
+        }
+    }
+
     /// Keep held and pending nodes, and retain removed allocations to a render
     /// queue fence. Representatives carry no additional model reservation.
     pub(super) fn retain(

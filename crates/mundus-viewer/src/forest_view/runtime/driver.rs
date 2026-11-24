@@ -1,4 +1,4 @@
-//! Attach independently certified live forest roots to the ordinary direct eye.
+//! Attach independently certified forest roots using one shared source and model bank.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,8 +11,8 @@ use std::{
 
 use bevy::{
     camera::{
-        RenderTarget,
-        primitives::Frustum,
+        CameraUpdateSystems, RenderTarget,
+        primitives::{Aabb, Frustum},
         visibility::{
             CpuVisibilityScopes, CpuVisibilitySelection, ManagedVisibilityCandidate,
             VisibilitySystems,
@@ -22,6 +22,7 @@ use bevy::{
     diagnostic::FrameCount,
     ecs::system::SystemParam,
     pbr::{
+        PlanarBinding, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
         PrepareStaticMeshInstances, RequestStaticMeshPrimary, StaticMeshCutScope,
         StaticMeshInstanceBuffers, StaticMeshPacketPhases, StaticMeshPrimaryCut,
         StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
@@ -32,14 +33,17 @@ use bevy::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         mesh::{RenderMesh, allocator::MeshAllocator},
         render_asset::RenderAssets,
+        render_resource::PipelineCache,
         renderer::{RenderDevice, RenderQueue},
         sync_world::RenderEntity,
         texture::GpuImage,
-        view::NoIndirectDrawing,
+        view::{ExtractedView, NoIndirectDrawing},
     },
     window::WindowRef,
 };
-use mundus_world::hlod::{HlodNode, node_packet::tier::NodeTierSlabReceipt};
+use mundus_world::hlod::{
+    HlodNode, node_packet::tier::NodeTierSlabReceipt, selection::HlodDistanceBands,
+};
 
 use crate::{
     Pilot, SceneIndex,
@@ -54,6 +58,7 @@ use crate::{
 use super::super::{
     frontier::{
         ForestFrontierDecision, ForestFrontierFootprints, ForestFrontierReady, ForestPreparation,
+        ForestPreparationIntent,
     },
     upper::models::ModelAllocation,
 };
@@ -61,6 +66,7 @@ use super::{
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope, ForestRuntime,
     PendingCut, PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
+    mirror,
     models::{GeometryGate, ModelProbe, Models},
     promotion::{ExtractedPreview, Preview},
 };
@@ -101,12 +107,57 @@ struct MainInputs<'w, 's> {
 
 #[derive(Resource, Default)]
 struct Driver {
-    current: Option<(Entity, ForestTierScope)>,
-    roots: BTreeMap<HlodNode, Root>,
+    scope: Option<ForestTierScope>,
+    eyes: [EyeRoots; 2],
+    canonical: BTreeMap<HlodNode, CanonicalRoot>,
     models: Models,
     retired: Mutex<Vec<Arc<ModelAllocation>>>,
     generation: u64,
-    trace: bool,
+    trace_frames: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct EyeOwner {
+    camera: Entity,
+    scope: ForestTierScope,
+    link: Option<PlanarWaterLink>,
+}
+
+#[derive(Default)]
+struct EyeRoots {
+    current: Option<EyeOwner>,
+    optics: Option<mirror::Optics>,
+    roots: BTreeMap<HlodNode, Root>,
+}
+
+struct CanonicalRoot {
+    stamp: Vec<NodeTierSlabReceipt>,
+    basis: Arc<CanonicalSlabs>,
+}
+
+struct CameraView<'w> {
+    camera: Entity,
+    optics: Option<mirror::Optics>,
+    position: Vec3,
+    frustum: Frustum,
+    cut: Option<Mut<'w, StaticMeshPrimaryCut>>,
+    selections: Option<Mut<'w, CpuVisibilityScopes>>,
+}
+
+struct ResidentBindings<'a> {
+    stream: &'a Stream,
+    geometry: &'a MeshStream,
+    textures: &'a TextureStream,
+    materials: &'a Assets<StandardMaterial>,
+}
+
+impl CameraView<'_> {
+    fn intent(&self, packet: &StaticMeshPrimaryPacket, frame: u32) -> StaticMeshPrimaryIntent {
+        self.optics.map_or_else(
+            || StaticMeshPrimaryIntent::new(packet, frame, StaticMeshRangeFrontier::Parent),
+            |optics| optics.intent(packet, frame),
+        )
+    }
 }
 
 struct Root {
@@ -132,6 +183,7 @@ struct Attachment {
 #[derive(Debug, PartialEq, Eq)]
 enum StockGate {
     ViewPending,
+    MirrorBindingPending,
     StockBindingsPending,
     Recipes(Option<StaticMeshSourceRecipes>),
     StockPhasePending,
@@ -155,12 +207,13 @@ impl Attachment {
 
 pub(super) fn install(app: &mut App, trace: bool) {
     app.insert_resource(Driver {
-        trace,
-        ..Default::default()
+        trace_frames: trace,
+        ..default()
     })
     .add_systems(
         PostUpdate,
         update
+            .after(CameraUpdateSystems)
             .after(VisibilitySystems::UpdateFrusta)
             .before(VisibilitySystems::VisibilityPropagate)
             .in_set(RequestStaticMeshPrimary),
@@ -171,7 +224,11 @@ pub(super) fn install(app: &mut App, trace: bool) {
         .add_systems(
             Render,
             (
-                (probe_models, publish, prepare_previews)
+                (
+                    probe_models,
+                    publish.after(bevy::pbr::deferred::prepare_deferred_lighting_pipelines),
+                    prepare_previews,
+                )
                     .chain()
                     .after(PrepareStaticMeshInstances)
                     .in_set(RenderSystems::PrepareBindGroups),
@@ -184,6 +241,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
 
 fn update(
     mut input: MainInputs,
+    mut mirrors: mirror::Cameras,
     mut owner: ResMut<ForestRuntime>,
     mut driver: ResMut<Driver>,
     mut commands: Commands,
@@ -193,322 +251,218 @@ fn update(
         .startup
         .request_scope(&input.stream)
         .filter(|scope| scope.source.space().id == input.pilot.space);
-    let view = input
-        .eye
-        .single_mut()
-        .ok()
-        .filter(|(_, camera, target, _, _, _, _)| {
-            camera.is_active && matches!(target, RenderTarget::Window(WindowRef::Primary))
+    let scope = selected.as_ref().and_then(|source| {
+        Some(ForestTierScope {
+            room: source.room,
+            authority: source.authority,
+            request: source.request,
+            geometry_manifest: input.geometry.forest_geometry_manifest()?,
+        })
+    });
+    let bindings = ResidentBindings {
+        stream: &input.stream,
+        geometry: &input.geometry,
+        textures: &input.textures,
+        materials: &input.materials,
+    };
+    let main = input.eye.single_mut().ok().and_then(
+        |(camera, view, target, pose, frustum, cut, selections)| {
+            (view.is_active && matches!(target, RenderTarget::Window(WindowRef::Primary)))
+                .then_some(CameraView {
+                    camera,
+                    optics: None,
+                    position: pose.translation(),
+                    frustum: *frustum,
+                    cut,
+                    selections,
+                })
+        },
+    );
+    let reflected = match (main.as_ref(), scope) {
+        (Some(main), Some(scope)) => mirrors.current(main.camera, scope.room),
+        _ => None,
+    }
+    .map(|view| CameraView {
+        camera: view.optics.link.mirror,
+        optics: Some(view.optics),
+        position: view.position,
+        frustum: view.frustum,
+        cut: view.cut,
+        selections: view.selections,
+    });
+    let mut views = [main, reflected];
+    for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
+        let next = view.as_ref().zip(scope).map(|(view, scope)| EyeOwner {
+            camera: view.camera,
+            scope,
+            link: view.optics.map(|optics| optics.link),
         });
-    let current = view
-        .as_ref()
-        .zip(selected.as_ref())
-        .and_then(|(view, source)| {
-            Some((
-                view.0,
-                ForestTierScope {
-                    room: source.room,
-                    authority: source.authority,
-                    request: source.request,
-                    geometry_manifest: input.geometry.forest_geometry_manifest()?,
-                },
-            ))
-        });
-    if driver.current != current {
-        if let Some((old, _)) = driver.current
-            && let Ok(mut camera) = commands.get_entity(old)
-        {
-            camera.remove::<(StaticMeshPrimaryCut, CpuVisibilityScopes)>();
+        if eye.current != next {
+            eye.retire(&mut owner, &mut driver.models, &mut commands);
+            eye.current = next;
+            *view = None;
         }
-        for root in std::mem::take(&mut driver.roots).into_values() {
-            if let Some(attachment) = root.installed {
-                attachment.pending.packet.withdraw_steady();
-                owner.retire(attachment.pending.cut().scope());
-            }
-        }
+        eye.optics = view.as_ref().and_then(|view| view.optics);
+    }
+    if driver.scope != scope {
+        driver.canonical.clear();
         driver.models.retain(
             &BTreeSet::new(),
             &input.geometry,
             &mut commands,
             driver.retired.get_mut().unwrap(),
         );
-        driver.current = current;
-        if current.is_none() {
-            let _ = input.geometry.set_upper_forest_geometry_demand([]);
-            return;
-        }
-        // Remove the old policy before adding the new immutable scope.
-        return;
+        driver.scope = scope;
     }
-    let (Some((camera, scope)), Some((_, _, _, pose, frustum, cut, selections))) = (current, view)
-    else {
+    let (Some(scope), Some(source)) = (scope, selected.as_ref()) else {
+        let _ = input.geometry.set_upper_forest_geometry_demand([]);
         return;
     };
     let next_window = input.startup.current_window(&input.stream);
-    // Start allocations and transactions only from live discovery windows.
-    // The legacy proof path keeps its own independent installer.
-    if next_window.is_none() && driver.roots.is_empty() {
-        return;
-    }
-    let (Some(mut cut), Some(mut selections)) = (cut, selections) else {
-        commands
-            .entity(camera)
-            .insert(StaticMeshPrimaryCut::default());
-        return;
-    };
     let Some(bands) = input.startup.request_distance_bands(&input.stream) else {
         return;
     };
-    let space = &selected
-        .as_ref()
-        .expect("validated published room")
-        .source
-        .space()
-        .id;
+    let space = &source.source.space().id;
     let layers = input.stream.layers(space);
-
-    let is_model_current = |model: &ModelAllocation| {
-        model.inside(frustum)
-            && model
-                .confirmed_image(&input.geometry, &input.textures, &input.materials)
-                .is_some()
-    };
-    for root in driver.roots.values_mut() {
-        let Some(installed) = root.installed.as_ref() else {
-            continue;
-        };
-        if !installed.pending.cut().current(&input.stream)
-            || !installed
-                .pending
-                .cut()
-                .models()
-                .iter()
-                .all(|model| is_model_current(model))
-        {
-            detach(root, &mut cut, &mut selections, &mut owner, &mut commands);
+    let frame = input.frame.0;
+    for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
+        let Some(current) = view else { continue };
+        if eye.current.is_none() || (next_window.is_none() && eye.roots.is_empty()) {
+            *view = None;
             continue;
         }
-        if owner.applied(installed.pending.cut().scope()).is_some()
-            && !installed.exclusive.load(Ordering::Acquire)
-        {
-            owner.retire(installed.pending.cut().scope());
-            owner.nominate(&installed.pending);
-            installed.acknowledged.store(false, Ordering::Release);
-            root.submitted = None;
-            if let Some(preview) = root.preview.take() {
-                preview.withdraw(&mut cut, root.key, &mut commands);
-            }
+        if current.cut.is_none() || current.selections.is_none() {
+            commands
+                .entity(current.camera)
+                .insert(StaticMeshPrimaryCut::default());
+            *view = None;
+            continue;
         }
-        if let Some(receipt) = installed.report.lock().unwrap().take() {
-            let phase_cost = receipt.phase_cost;
-            let canonical = receipt.canonical.clone();
-            if owner.apply(receipt, &input.stream) {
-                root.submitted = Some(canonical);
-                info!(?camera, root = ?installed.pending.cut().scope().root, ?phase_cost,
-                    residual = installed.pending.cut().residual().len(),
-                    "forest runtime whole cut physically applied");
-            }
-        }
-        cut.request(
-            root.key,
-            Some(StaticMeshPrimaryIntent::new(
-                &installed.pending.packet,
-                input.frame.0,
-                StaticMeshRangeFrontier::Parent,
-            )),
-        );
-        if let Some(preview) = root.preview.as_ref() {
-            if preview.target.current(&input.stream)
-                && preview
-                    .target
-                    .models()
-                    .iter()
-                    .all(|model| is_model_current(model))
-            {
-                preview.request(&mut cut, root.key, input.frame.0);
-            } else if let Some(preview) = root.preview.take() {
-                preview.withdraw(&mut cut, root.key, &mut commands);
-            }
-        }
+        refresh_eye(eye, current, &mut owner, &bindings, frame, &mut commands);
     }
 
-    let mut demand = Vec::new();
-    let mut keep = BTreeSet::new();
+    let mut demand = [Vec::new(), Vec::new()];
+    let mut stages = Vec::new();
     let mut completed = None;
+    let frozen_roots: BTreeSet<_> = driver
+        .eyes
+        .iter()
+        .flat_map(|eye| &eye.roots)
+        .filter(|(_, root)| root.installed.is_some())
+        .map(|(&node, _)| node)
+        .collect();
     if let Some(window) = &next_window {
-        let roots: BTreeSet<_> = window.roots().iter().copied().map(stable_root).collect();
-        driver
-            .roots
-            .retain(|node, root| roots.contains(node) || root.installed.is_some());
+        let visible: BTreeSet<_> = window.roots().iter().copied().map(stable_root).collect();
         let _ = window.with_current(&input.stream, |tiers| {
             if tiers.space != space {
                 return;
             }
-            for node in roots {
-                if !driver.roots.contains_key(&node) {
-                    let Some(key) = next_serial(&mut driver.generation) else { return };
-                    driver.roots.insert(node, Root {
-                        key, footprint: None, canonical: None, incoming: None,
-                        installed: None, submitted: None, preview: None, geometry_gates: BTreeMap::new(),
-                        declared_stock: BTreeSet::new(),
-                    });
-                }
-                let root = driver.roots.get_mut(&node).unwrap();
-                if root.resolve(camera, node, &tiers, driver.trace) {
-                    driver.models.discard_foreign_root(
-                        node, root.canonical.as_deref(), &input.geometry, &mut commands,
-                        driver.retired.get_mut().unwrap(),
-                    );
-                }
-            }
-            for root in driver.roots.values_mut() {
-                let Some((_, footprint)) = &root.footprint else { continue };
-                let Some(basis) = &root.canonical else { continue };
-                let previous = root.preview.as_ref()
-                    .filter(|preview| preview.submitted_frame().is_some())
-                    .map(|preview| preview.target.frontier())
-                    .or_else(|| owner.applied(footprint.scope()).map(|cut| cut.frontier()));
-                let choice = footprint.select_with_ordinary(
-                    pose.translation().to_array(),
-                    bands,
-                    previous,
-                    |ready| match &*ready.token {
-                        PreparedMember::Source => true,
-                        PreparedMember::Proxy(models) => models.iter().all(|model| is_model_current(model)),
-                    },
-                    |scope, member| {
-                        let token = match member.kind {
-                            ForestFrontierKind::Source => PreparedMember::Source,
-                            ForestFrontierKind::Proxy => {
-                                if driver.trace {
-                                    let state = driver.models.gate(member.node, basis, frustum);
-                                    if root.geometry_gates.insert(member.node, state) != Some(state) {
-                                        info!(?camera, root = ?scope.root, node = ?member.node, ?state,
-                                            "forest runtime model preparation gate");
-                                    }
-                                }
-                                PreparedMember::Proxy(
-                                    driver.models.ready_for(member.node, camera, basis, &layers, frustum, &mut commands)?,
-                                )
-                            }
-                        };
-                        Some(ForestFrontierReady { scope, member, token: Arc::new(token) })
-                    },
+            for (index, (eye, view)) in driver.eyes.iter_mut().zip(&mut views).enumerate() {
+                let Some(view) = view else { continue };
+                eye.resolve(
+                    view.camera,
+                    &visible,
+                    &tiers,
+                    &mut driver.canonical,
+                    &mut driver.generation,
+                    &frozen_roots,
+                    &mut driver.models,
+                    &input.geometry,
+                    &mut commands,
+                    driver.retired.get_mut().unwrap(),
+                    driver.trace_frames,
                 );
-                let Ok(choice) = choice else { continue };
-                demand.extend(choice.demand.into_iter().filter(|item| item.preparation == ForestPreparation::Proxy)
-                    .map(|item| (item.intent, item.node)));
-                if let ForestFrontierDecision::Apply(next) = choice.decision {
-                    let has_proxy = next.entries().iter().any(|entry| matches!(entry,
-                        ForestFrontierEntry::Drawable(draw) if draw.member.kind == ForestFrontierKind::Proxy
-                    ));
-                    if has_proxy {
-                        let same_preview = root.preview.as_ref().is_some_and(|preview| {
-                            preview.target.frontier().same_proxies(&next)
-                                && preview.target.current(&input.stream)
-                                && preview.target.models().iter().all(|model| is_model_current(model))
-                        });
-                        if !same_preview {
-                            if let Some(preview) = root.preview.take() {
-                                preview.withdraw(&mut cut, root.key, &mut commands);
-                            }
-                            let incumbent = root.installed.as_ref().is_some_and(|old| {
-                                old.pending.cut().frontier().same_proxies(&next)
-                            });
-                            root.incoming = (!incumbent).then(|| Arc::new(next));
-                        }
-                    } else if let Some(old) = &root.installed {
-                        // Covered original allocations stay resident. If the
-                        // current source cannot restore, keep this outgoing cut.
-                        if old.pending.cut().source_inputs(&input.stream)
-                            .is_some_and(|draws| draws.iter().all(|draw| draw.mesh.is_some()))
-                        {
-                            detach(root, &mut cut, &mut selections, &mut owner, &mut commands);
-                        }
-                    } else {
-                        root.incoming = None;
-                    }
-                } else {
-                    root.incoming = None;
-                    if root.preview.as_ref().is_some_and(|preview| preview.submitted_frame().is_none()) {
-                        if let Some(preview) = root.preview.take() {
-                            preview.withdraw(&mut cut, root.key, &mut commands);
-                        }
-                    }
-                }
+                select_eye(
+                    eye,
+                    view,
+                    &bands,
+                    &layers,
+                    &mut owner,
+                    &bindings,
+                    &mut driver.models,
+                    &mut demand[index],
+                    &mut commands,
+                    driver.trace_frames,
+                );
             }
-            demand.sort_unstable();
-            demand.dedup();
-            driver.models.resolve_one(demand.iter().filter_map(|&(_, node)| {
-                Some((node, driver.roots.get(&stable_root(node))?.canonical.as_ref()?.clone()))
-            }), &tiers, &input.geometry, &input.index);
-            let requested = driver.roots.values()
+            // A current main request precedes a current mirror request. Both
+            // take precedence over speculative requests in either view.
+            let mut ordered = demand[0]
+                .iter()
+                .map(|&(intent, node)| (intent, 0, node))
+                .chain(demand[1].iter().map(|&(intent, node)| (intent, 1, node)))
+                .collect::<Vec<_>>();
+            ordered.sort_unstable();
+            let mut seen = BTreeSet::new();
+            stages.extend(
+                ordered
+                    .into_iter()
+                    .filter_map(|(_, _, node)| seen.insert(node).then_some(node)),
+            );
+            driver.models.resolve_one(
+                stages.iter().filter_map(|&node| {
+                    Some((
+                        node,
+                        driver.canonical.get(&stable_root(node))?.basis.clone(),
+                    ))
+                }),
+                &tiers,
+                &input.geometry,
+                &input.index,
+            );
+            let requested = driver
+                .eyes
+                .iter()
+                .flat_map(|eye| eye.roots.values())
                 .filter_map(|root| root.incoming.as_deref());
-            if let SourceProgress::Prepared(proof) = owner.prepare_sources(requested, &tiers, &input.stream) {
+            if let SourceProgress::Prepared(proof) =
+                owner.prepare_sources(requested, &tiers, &input.stream)
+            {
                 completed = Some(proof);
             }
-            for root in driver.roots.values_mut() {
-                        let Some(incoming) = root.incoming.clone() else { continue };
-                        let Some(basis) = &root.canonical else { continue };
-                        let Some(prepared) = owner.compose(incoming, &tiers, basis, &input.stream).map(Arc::new) else { continue };
-                        if let Some(outgoing) = &root.installed {
-                            if let Some(submitted) = &root.submitted
-                                && let Some(preview) = Preview::install(
-                                    &mut cut, root.key, outgoing.pending.cut(), submitted, prepared,
-                                    &mut root.declared_stock, &mut commands,
-                                )
-                            {
-                                root.preview = Some(Arc::new(preview));
-                                root.preview.as_ref().unwrap().request(&mut cut, root.key, input.frame.0);
-                                root.incoming = None;
-                                break;
-                            }
-                            continue;
-                        }
-                        let Some(generation) = next_serial(&mut driver.generation) else { return };
-                        let Some(pending) = prepared.packet(generation) else { continue };
-                        if !cut.install_partial(root.key, CpuVisibilitySelection::new(prepared.stock().iter().copied()), pending.packet.clone()) {
-                            continue;
-                        }
-                        for &source in prepared.stock() {
-                            commands.entity(source).insert(ManagedVisibilityCandidate);
-                        }
-                        for alias in prepared.aliases() {
-                            commands.entity(alias).insert(Visibility::Visible);
-                        }
-                        cut.request(root.key, Some(StaticMeshPrimaryIntent::new(&pending.packet, input.frame.0, StaticMeshRangeFrontier::Parent)));
-                        owner.nominate(&pending);
-                        root.declared_stock = prepared.stock().iter().copied().collect();
-                        root.incoming = None;
-                        root.installed = Some(Arc::new(Attachment {
-                            pending, exclusive: AtomicBool::new(false), acknowledged: AtomicBool::new(false),
-                            report: Mutex::new(None),
-                            stock_gate: driver.trace.then(Mutex::default),
-                        }));
-                        // At most one new physical scope per main update.
-                        break;
+            for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
+                let Some(view) = view else { continue };
+                if install_one(
+                    eye,
+                    view,
+                    &tiers,
+                    &mut owner,
+                    &input.stream,
+                    frame,
+                    &mut driver.generation,
+                    &mut commands,
+                    driver.trace_frames,
+                ) {
+                    break;
+                }
             }
         });
     }
     if let Some(proof) = completed {
         owner.admit_source(proof, &mut input.stream);
     }
-    keep.extend(demand.iter().map(|&(_, node)| node));
-    for root in driver.roots.values() {
-        if let Some(attached) = &root.installed {
-            keep.extend(
-                attached
-                    .pending
-                    .cut()
-                    .models()
-                    .iter()
-                    .map(|model| model.node),
-            );
-        }
-        if let Some(preview) = &root.preview {
-            keep.extend(preview.target.models().iter().map(|model| model.node));
-        }
-    }
+    let keep = stages
+        .iter()
+        .copied()
+        .chain(
+            driver
+                .eyes
+                .iter()
+                .flat_map(|eye| eye.roots.values())
+                .flat_map(|root| {
+                    root.installed
+                        .as_ref()
+                        .map(|cut| cut.pending.cut().models())
+                        .into_iter()
+                        .chain(root.preview.as_ref().map(|preview| preview.target.models()))
+                })
+                .flatten()
+                .map(|model| model.node),
+        )
+        .collect();
+    driver
+        .canonical
+        .retain(|node, _| driver.eyes.iter().any(|eye| eye.roots.contains_key(node)));
     driver.models.retain(
         &keep,
         &input.geometry,
@@ -516,7 +470,7 @@ fn update(
         driver.retired.get_mut().unwrap(),
     );
     driver.models.stage_one(
-        demand.into_iter().map(|(_, node)| node),
+        stages,
         scope.room,
         &mut input.geometry,
         &mut input.stream,
@@ -527,12 +481,384 @@ fn update(
     );
 }
 
+impl EyeRoots {
+    fn retire(&mut self, owner: &mut ForestRuntime, models: &mut Models, commands: &mut Commands) {
+        if let Some(old) = self.current {
+            if let Ok(mut camera) = commands.get_entity(old.camera) {
+                camera.remove::<(StaticMeshPrimaryCut, CpuVisibilityScopes)>();
+            }
+            models.release_eye(old.camera, commands);
+        }
+        for root in std::mem::take(&mut self.roots).into_values() {
+            if let Some(attachment) = root.installed {
+                attachment.pending.packet.withdraw_steady();
+                owner.retire(attachment.pending.cut().scope());
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an eye's roots and the shared model and canonical banks"
+    )]
+    fn resolve(
+        &mut self,
+        camera: Entity,
+        visible: &BTreeSet<HlodNode>,
+        tiers: &CurrentForestTiers<'_>,
+        canonical: &mut BTreeMap<HlodNode, CanonicalRoot>,
+        generation: &mut u64,
+        frozen_roots: &BTreeSet<HlodNode>,
+        models: &mut Models,
+        geometry: &MeshStream,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
+        trace: bool,
+    ) {
+        self.roots
+            .retain(|node, root| visible.contains(node) || root.installed.is_some());
+        for &node in visible {
+            let root = match self.roots.entry(node) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let Some(key) = next_serial(generation) else {
+                        return;
+                    };
+                    entry.insert(Root {
+                        key,
+                        footprint: None,
+                        canonical: None,
+                        incoming: None,
+                        installed: None,
+                        submitted: None,
+                        preview: None,
+                        geometry_gates: BTreeMap::new(),
+                        declared_stock: BTreeSet::new(),
+                    })
+                }
+            };
+            if root.resolve(
+                camera,
+                node,
+                tiers,
+                canonical,
+                frozen_roots.contains(&node),
+                trace,
+            ) {
+                models.discard_foreign_root(
+                    node,
+                    root.canonical.as_deref(),
+                    geometry,
+                    commands,
+                    retired,
+                );
+            }
+        }
+    }
+}
+
+fn model_current(
+    model: &ModelAllocation,
+    frustum: &Frustum,
+    bindings: &ResidentBindings<'_>,
+) -> bool {
+    model.inside(frustum)
+        && model
+            .confirmed_image(bindings.geometry, bindings.textures, bindings.materials)
+            .is_some()
+}
+
+fn refresh_eye(
+    eye: &mut EyeRoots,
+    view: &mut CameraView,
+    owner: &mut ForestRuntime,
+    bindings: &ResidentBindings<'_>,
+    frame: u32,
+    commands: &mut Commands,
+) {
+    for root in eye.roots.values_mut() {
+        let Some(installed) = root.installed.as_ref() else {
+            continue;
+        };
+        if !installed.pending.cut().current(bindings.stream)
+            || !installed
+                .pending
+                .cut()
+                .models()
+                .iter()
+                .all(|model| model_current(model, &view.frustum, bindings))
+        {
+            detach(
+                root,
+                view.cut.as_mut().unwrap(),
+                view.selections.as_mut().unwrap(),
+                owner,
+                commands,
+            );
+            continue;
+        }
+        if owner.applied(installed.pending.cut().scope()).is_some()
+            && !installed.exclusive.load(Ordering::Acquire)
+        {
+            owner.retire(installed.pending.cut().scope());
+            owner.nominate(&installed.pending);
+            installed.acknowledged.store(false, Ordering::Release);
+            root.submitted = None;
+            if let Some(preview) = root.preview.take() {
+                preview.withdraw(view.cut.as_mut().unwrap(), root.key, commands);
+            }
+        }
+        if let Some(receipt) = installed.report.lock().unwrap().take() {
+            let phase_cost = receipt.phase_cost;
+            let canonical = receipt.canonical.clone();
+            if owner.apply(receipt, bindings.stream) {
+                root.submitted = Some(canonical);
+                info!(camera = ?view.camera, root = ?installed.pending.cut().scope().root, ?phase_cost,
+                    residual = installed.pending.cut().residual().len(), reflected = view.optics.is_some(),
+                    "forest runtime whole cut physically applied");
+            }
+        }
+        let request = view.intent(&installed.pending.packet, frame);
+        let cut = view.cut.as_mut().unwrap();
+        cut.request(root.key, Some(request));
+        if let Some(preview) = root.preview.as_ref() {
+            if preview.target.current(bindings.stream)
+                && preview
+                    .target
+                    .models()
+                    .iter()
+                    .all(|model| model_current(model, &view.frustum, bindings))
+            {
+                preview.request(cut, root.key, frame);
+            } else if let Some(preview) = root.preview.take() {
+                preview.withdraw(cut, root.key, commands);
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one eye's independent frontier from the shared bank"
+)]
+fn select_eye(
+    eye: &mut EyeRoots,
+    view: &mut CameraView,
+    bands: &HlodDistanceBands,
+    layers: &bevy::camera::visibility::RenderLayers,
+    owner: &mut ForestRuntime,
+    bindings: &ResidentBindings<'_>,
+    models: &mut Models,
+    demand: &mut Vec<(ForestPreparationIntent, HlodNode)>,
+    commands: &mut Commands,
+    trace: bool,
+) {
+    for root in eye.roots.values_mut() {
+        // Pending coverage must be nominated from this frame's own view.
+        root.incoming = None;
+        let Some((_, footprint)) = &root.footprint else {
+            continue;
+        };
+        let Some(basis) = &root.canonical else {
+            continue;
+        };
+        let previous = root
+            .preview
+            .as_ref()
+            .filter(|preview| preview.submitted_frame().is_some())
+            .map(|preview| preview.target.frontier())
+            .or_else(|| owner.applied(footprint.scope()).map(|cut| cut.frontier()));
+        let choice = footprint.select_with_ordinary(
+            view.position.to_array(),
+            bands,
+            previous,
+            |ready| match &*ready.token {
+                PreparedMember::Source => true,
+                PreparedMember::Proxy(models) => models
+                    .iter()
+                    .all(|model| model_current(model, &view.frustum, bindings)),
+            },
+            |scope, member| {
+                let token = match member.kind {
+                    ForestFrontierKind::Source => PreparedMember::Source,
+                    ForestFrontierKind::Proxy => {
+                        if trace {
+                            let state = models.gate(member.node, basis, &view.frustum);
+                            if root.geometry_gates.insert(member.node, state) != Some(state) {
+                                info!(camera = ?view.camera, root = ?scope.root, node = ?member.node,
+                                    ?state, "forest runtime model preparation gate");
+                            }
+                        }
+                        PreparedMember::Proxy(models.ready_for(
+                            member.node, view.camera, basis, layers, &view.frustum, commands,
+                        )?)
+                    }
+                };
+                Some(ForestFrontierReady {
+                    scope,
+                    member,
+                    token: Arc::new(token),
+                })
+            },
+        );
+        let Ok(choice) = choice else { continue };
+        demand.extend(
+            choice
+                .demand
+                .into_iter()
+                .filter(|item| item.preparation == ForestPreparation::Proxy)
+                .filter(|item| {
+                    view.optics.is_none()
+                        || item.bounds.is_some_and(|b| {
+                            view.frustum.contains_aabb_identity(&Aabb::from_min_max(
+                                Vec3::from_array(b.min),
+                                Vec3::from_array(b.max),
+                            ))
+                        })
+                })
+                .map(|item| (item.intent, item.node)),
+        );
+        if let ForestFrontierDecision::Apply(next) = choice.decision {
+            let has_proxy = next.entries().iter().any(|entry| matches!(entry,
+                ForestFrontierEntry::Drawable(draw) if draw.member.kind == ForestFrontierKind::Proxy
+            ));
+            if has_proxy {
+                let same_preview = root.preview.as_ref().is_some_and(|preview| {
+                    preview.target.frontier().same_proxies(&next)
+                        && preview.target.current(bindings.stream)
+                        && preview
+                            .target
+                            .models()
+                            .iter()
+                            .all(|model| model_current(model, &view.frustum, bindings))
+                });
+                if !same_preview {
+                    if let Some(preview) = root.preview.take() {
+                        preview.withdraw(view.cut.as_mut().unwrap(), root.key, commands);
+                    }
+                    let incumbent = root
+                        .installed
+                        .as_ref()
+                        .is_some_and(|old| old.pending.cut().frontier().same_proxies(&next));
+                    root.incoming = (!incumbent).then(|| Arc::new(next));
+                }
+            } else if let Some(old) = &root.installed {
+                if old
+                    .pending
+                    .cut()
+                    .source_inputs(bindings.stream)
+                    .is_some_and(|draws| draws.iter().all(|draw| draw.mesh.is_some()))
+                {
+                    detach(
+                        root,
+                        view.cut.as_mut().unwrap(),
+                        view.selections.as_mut().unwrap(),
+                        owner,
+                        commands,
+                    );
+                }
+            }
+        } else if root
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.submitted_frame().is_none())
+            && let Some(preview) = root.preview.take()
+        {
+            preview.withdraw(view.cut.as_mut().unwrap(), root.key, commands);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one newly eligible scope under the existing total installation budget"
+)]
+fn install_one(
+    eye: &mut EyeRoots,
+    view: &mut CameraView,
+    tiers: &CurrentForestTiers<'_>,
+    owner: &mut ForestRuntime,
+    stream: &Stream,
+    frame: u32,
+    generation: &mut u64,
+    commands: &mut Commands,
+    trace: bool,
+) -> bool {
+    for root in eye.roots.values_mut() {
+        let Some(incoming) = root.incoming.clone() else {
+            continue;
+        };
+        let Some(basis) = &root.canonical else {
+            continue;
+        };
+        let Some(prepared) = owner.compose(incoming, tiers, basis, stream).map(Arc::new) else {
+            continue;
+        };
+        if let Some(outgoing) = &root.installed {
+            let cut = view.cut.as_mut().unwrap();
+            if let Some(submitted) = &root.submitted
+                && let Some(preview) = Preview::install(
+                    cut,
+                    root.key,
+                    outgoing.pending.cut(),
+                    submitted,
+                    prepared,
+                    &mut root.declared_stock,
+                    commands,
+                )
+            {
+                preview.request(cut, root.key, frame);
+                root.preview = Some(Arc::new(preview));
+                root.incoming = None;
+                return true;
+            }
+            continue;
+        }
+        let Some(generation) = next_serial(generation) else {
+            return false;
+        };
+        let Some(pending) = prepared.packet(generation) else {
+            continue;
+        };
+        let request = view.intent(&pending.packet, frame);
+        let cut = view.cut.as_mut().unwrap();
+        if !cut.install_partial(
+            root.key,
+            CpuVisibilitySelection::new(prepared.stock().iter().copied()),
+            pending.packet.clone(),
+        ) {
+            continue;
+        }
+        for &source in prepared.stock() {
+            commands.entity(source).insert(ManagedVisibilityCandidate);
+        }
+        for alias in prepared.aliases() {
+            commands.entity(alias).insert(Visibility::Visible);
+        }
+        cut.request(root.key, Some(request));
+        owner.nominate(&pending);
+        root.declared_stock = prepared.stock().iter().copied().collect();
+        root.incoming = None;
+        root.installed = Some(Arc::new(Attachment {
+            pending,
+            exclusive: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            report: Mutex::new(None),
+            stock_gate: trace.then(Mutex::default),
+        }));
+        return true;
+    }
+    false
+}
+
 impl Root {
     fn resolve(
         &mut self,
         eye: Entity,
         node: HlodNode,
         tiers: &CurrentForestTiers<'_>,
+        canonical: &mut BTreeMap<HlodNode, CanonicalRoot>,
+        frozen: bool,
         trace: bool,
     ) -> bool {
         let mut stamp = Vec::new();
@@ -548,6 +874,7 @@ impl Root {
             .as_ref()
             .is_some_and(|(prior, _)| *prior == stamp)
         {
+            self.canonical = canonical.get(&node).map(|shared| shared.basis.clone());
             return false;
         }
         // Keep an authenticated complete snapshot if another view's pending
@@ -557,6 +884,7 @@ impl Root {
             .as_ref()
             .is_some_and(|(prior, _)| prior.len() > stamp.len())
         {
+            self.canonical = canonical.get(&node).map(|shared| shared.basis.clone());
             return false;
         }
         if trace {
@@ -568,16 +896,30 @@ impl Root {
             .ok()
             .map(|footprint| (stamp, footprint));
         self.incoming = None;
-        if self.installed.is_some() {
-            // Physical ranges and their stock roster still share the exact old
-            // basis. Admitting rows from a wider table is a new transaction.
+        if let Some(shared) = canonical.get(&node)
+            && (frozen
+                || self.footprint.as_ref().is_some_and(|(stamp, _)| {
+                    shared.stamp == *stamp || shared.stamp.len() > stamp.len()
+                }))
+        {
+            // A bound range in either eye pins this same room/root row table.
+            self.canonical = Some(shared.basis.clone());
             return false;
         }
-        self.canonical = self
-            .footprint
-            .as_ref()
-            .and_then(|(_, footprint)| CanonicalSlabs::current(footprint.scope(), tiers))
-            .map(Arc::new);
+        self.canonical = self.footprint.as_ref().and_then(|(stamp, footprint)| {
+            let basis = Arc::new(CanonicalSlabs::current(footprint.scope(), tiers)?);
+            canonical.insert(
+                node,
+                CanonicalRoot {
+                    stamp: stamp.clone(),
+                    basis: basis.clone(),
+                },
+            );
+            Some(basis)
+        });
+        if self.canonical.is_none() {
+            canonical.remove(&node);
+        }
         true
     }
 }
@@ -625,9 +967,29 @@ fn detach(
 struct Extracted {
     probes: Vec<ModelProbe>,
     targets: Vec<RenderTargetCut>,
-    previews: Vec<ExtractedPreview>,
-    app_frame: u32,
-    trace: bool,
+    previews: Vec<RenderPreview>,
+    mirror: Option<RenderMirror>,
+    application_frame: u32,
+    trace_frames: bool,
+}
+
+struct RenderPreview {
+    preview: ExtractedPreview,
+    mirror_owner: Option<Arc<Attachment>>,
+}
+
+impl RenderPreview {
+    fn view_current(&self) -> bool {
+        self.mirror_owner
+            .as_ref()
+            .is_none_or(|owner| owner.exclusive.load(Ordering::Acquire))
+    }
+}
+
+struct RenderMirror {
+    optics: mirror::Optics,
+    eye: Entity,
+    receiver: Entity,
 }
 
 struct RenderTargetCut {
@@ -635,6 +997,7 @@ struct RenderTargetCut {
     eye: Entity,
     attachment: Arc<Attachment>,
     source: Vec<ForestSourceDraw>,
+    reflected: bool,
 }
 
 fn extract(
@@ -644,50 +1007,71 @@ fn extract(
     textures: Extract<Res<TextureStream>>,
     materials: Extract<Res<Assets<StandardMaterial>>>,
     stream: Extract<Res<Stream>>,
-    eyes: Extract<Query<&RenderEntity, With<MainEye>>>,
-    app_frame: Extract<Res<FrameCount>>,
+    eyes: Extract<Query<&RenderEntity, Or<(With<MainEye>, With<PlanarWaterCapture>)>>>,
+    application_frame: Extract<Res<FrameCount>>,
     queue: Res<RenderQueue>,
 ) {
     frame.probes = driver.models.probes(&geometry, &textures, &materials);
-    frame.app_frame = app_frame.0;
-    frame.trace = driver.trace;
     frame.targets.clear();
     frame.previews.clear();
+    frame.mirror = None;
+    frame.application_frame = application_frame.0;
+    frame.trace_frames = driver.trace_frames;
     let retired = std::mem::take(&mut *driver.retired.lock().unwrap());
     if !retired.is_empty() {
         queue.on_submitted_work_done(move || drop(retired));
     }
-    let Some((camera, _)) = driver.current else {
-        return;
-    };
-    let Ok(eye) = eyes.get(camera) else { return };
-    frame
-        .previews
-        .extend(driver.roots.values().filter_map(|root| {
-            root.preview
-                .as_ref()?
-                .extract(&stream, &geometry, &textures, &materials)
-        }));
-    for attachment in driver
-        .roots
-        .values()
-        .filter_map(|root| root.installed.as_ref())
-    {
-        let candidate = attachment.pending.cut();
-        if !candidate.current(&stream) {
+    for state in &driver.eyes {
+        let Some(owner) = state.current else { continue };
+        let camera = owner.camera;
+        let Ok(eye) = eyes.get(camera) else { continue };
+        let eye = eye.id();
+        if !state.roots.values().any(|root| root.installed.is_some()) {
             continue;
         }
-        let source = if attachment.exclusive.load(Ordering::Acquire) {
-            Vec::new()
-        } else {
-            candidate.source_inputs(&stream).unwrap_or_default()
-        };
-        frame.targets.push(RenderTargetCut {
-            camera,
-            eye: eye.id(),
-            attachment: attachment.clone(),
-            source,
-        });
+        let reflected = owner.link.is_some();
+        if reflected {
+            let Some(optics) = state.optics else { continue };
+            let Ok(receiver) = eyes.get(optics.link.eye) else {
+                continue;
+            };
+            frame.mirror = Some(RenderMirror {
+                optics,
+                eye,
+                receiver: receiver.id(),
+            });
+        }
+        for root in state.roots.values() {
+            let Some(attachment) = &root.installed else {
+                continue;
+            };
+            let candidate = attachment.pending.cut();
+            if !candidate.current(&stream) {
+                continue;
+            }
+            if let Some(preview) = root
+                .preview
+                .as_ref()
+                .and_then(|preview| preview.extract(&stream, &geometry, &textures, &materials))
+            {
+                frame.previews.push(RenderPreview {
+                    preview,
+                    mirror_owner: reflected.then(|| attachment.clone()),
+                });
+            }
+            let source = if attachment.exclusive.load(Ordering::Acquire) {
+                Vec::new()
+            } else {
+                candidate.source_inputs(&stream).unwrap_or_default()
+            };
+            frame.targets.push(RenderTargetCut {
+                camera,
+                eye,
+                attachment: attachment.clone(),
+                source,
+                reflected,
+            });
+        }
     }
 }
 
@@ -700,8 +1084,12 @@ fn prepare_previews(
     allocator: Res<MeshAllocator>,
     images: Res<RenderAssets<GpuImage>>,
 ) {
-    for preview in &mut frame.previews {
-        preview.prepare(&mut steady, &rows, &phases, &meshes, &allocator, &images);
+    for entry in &mut frame.previews {
+        if entry.view_current() {
+            entry
+                .preview
+                .prepare(&mut steady, &rows, &phases, &meshes, &allocator, &images);
+        }
     }
 }
 
@@ -727,21 +1115,47 @@ fn publish(
     mut rows: ResMut<StaticMeshInstanceBuffers>,
     phases: StaticMeshPacketPhases,
     deferred: DeferredReadiness,
+    pipelines: Res<PipelineCache>,
+    mirrors: Query<(&PlanarWaterCapture, &ExtractedView)>,
+    receivers: Query<(&PlanarWaterReceiver, &ExtractedView, &PlanarBinding)>,
     mut steady: ResMut<StaticMeshPrimarySteady>,
 ) {
+    let mirror = frame.mirror.as_ref().and_then(|current| {
+        let camera = current.optics.link.mirror;
+        if !deferred.geometry_view_ready(current.eye, camera)
+            || deferred.view_ready(camera, &pipelines) != Ok(true)
+        {
+            return None;
+        }
+        let binding = current.optics.binding(
+            mirrors.get(current.eye).ok()?,
+            receivers.get(current.receiver).ok()?,
+        )?;
+        Some((current, binding))
+    });
     for target in &frame.targets {
         let attachment = &target.attachment;
         let packet = &attachment.pending.packet;
         let eye = target.eye;
         let view_ready = deferred.geometry_view_ready(eye, target.camera);
-        let exclusive = view_ready && steady.is_exclusive(eye, packet);
+        let ready = view_ready
+            && (!target.reflected
+                || mirror.is_some_and(|(current, binding)| {
+                    current.eye == eye
+                        && steady.confirm_planar(eye, packet, current.optics.link, binding)
+                }));
+        let exclusive = ready && steady.is_exclusive(eye, packet);
         attachment.exclusive.store(exclusive, Ordering::Release);
         if exclusive {
             attachment.report_stock_gate(StockGate::Exclusive);
             continue;
         }
-        if !view_ready {
-            attachment.report_stock_gate(StockGate::ViewPending);
+        if !ready {
+            attachment.report_stock_gate(if view_ready {
+                StockGate::MirrorBindingPending
+            } else {
+                StockGate::ViewPending
+            });
             continue;
         }
         if target.source.is_empty() {
@@ -784,26 +1198,62 @@ fn observe(
     steady: Res<StaticMeshPrimarySteady>,
     rows: Res<StaticMeshInstanceBuffers>,
 ) {
-    for preview in &frame.previews {
-        preview.observe(&steady, &rows);
+    for entry in &frame.previews {
+        if entry.view_current() {
+            entry.preview.observe(&steady, &rows);
+        }
     }
     for target in &frame.targets {
         let attached = &target.attachment;
-        if frame.trace {
+        if frame.trace_frames {
             let packet = &attached.pending.packet;
             let scope = attached.pending.cut().scope();
             let work = steady.work_for(target.eye, packet);
             let source = rows.primary_source_receipt(target.eye, packet);
-            info!(app_frame = frame.app_frame, camera = ?target.camera, eye = ?target.eye,
+            info!(app_frame = frame.application_frame, camera = ?target.camera, eye = ?target.eye,
                 root = ?scope.root, exclusive = steady.is_exclusive(target.eye, packet),
                 extracted_source_inputs = target.source.len(), ?work,
                 physical_source_draws = ?source.map(|receipt| receipt.draws),
-                "forest runtime scoped source work");
+                reflected = target.reflected, "forest runtime scoped source work");
         }
-        if !attached.acknowledged.load(Ordering::Acquire)
-            && steady.submitted_current(target.eye, &attached.pending.packet, &rows)
-            && let Some(proof) = attached.pending.observe(target.eye, &rows, &steady)
+        let acknowledged = attached.acknowledged.load(Ordering::Acquire);
+        if (!frame.trace_frames && acknowledged)
+            || (target.reflected && !attached.exclusive.load(Ordering::Acquire))
+            || !steady.submitted_current(target.eye, &attached.pending.packet, &rows)
         {
+            continue;
+        }
+        let Some(proof) = attached.pending.observe(target.eye, &rows, &steady) else {
+            continue;
+        };
+        if frame.trace_frames {
+            let applied = attached.pending.cut();
+            let owners: Vec<_> = applied
+                .models()
+                .iter()
+                .filter_map(|model| {
+                    let receipt = steady.receipt(target.eye, model.representative.into())?;
+                    Some((
+                        model.node,
+                        receipt.model_buffer,
+                        receipt.model_writes,
+                        receipt.model_bytes_written,
+                    ))
+                })
+                .collect();
+            let link = frame
+                .mirror
+                .as_ref()
+                .filter(|_| target.reflected)
+                .map(|mirror| mirror.optics.link);
+            info!(app_frame = frame.application_frame, camera = target.camera.to_bits(),
+                eye = target.eye.to_bits(), reflected = target.reflected,
+                receiver = ?link.map(|link| link.eye.to_bits()), link_generation = ?link.map(|link| link.revision),
+                root = ?applied.scope().root, packet = attached.pending.packet.generation().get(),
+                phase_cost = ?proof.phase_cost, source_inputs = target.source.len(), ?owners,
+                "forest runtime scoped color submitted");
+        }
+        if !acknowledged {
             *attached.report.lock().unwrap() = Some(proof);
             attached.acknowledged.store(true, Ordering::Release);
         }

@@ -2,6 +2,7 @@
 
 mod canonical;
 mod driver;
+mod mirror;
 mod models;
 mod promotion;
 mod source;
