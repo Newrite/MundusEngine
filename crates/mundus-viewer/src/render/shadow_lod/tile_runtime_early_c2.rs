@@ -20,20 +20,26 @@ use std::{
 pub(super) fn offer(
     world: &mut World,
     c3: Result<Offer, &'static str>,
+    selected: Option<Result<StaticShadowViewOffer, &'static str>>,
 ) -> Result<bool, &'static str> {
-    let c2 = world.resource_scope(|world, mut early: Mut<Early>| {
-        world.resource_scope(|world, mut c2: Mut<C2Restore>| prepare(world, &mut early, &mut c2.0))
+    let c2 = world.contains_resource::<C2Restore>().then(|| {
+        world.resource_scope(|world, mut early: Mut<Early>| {
+            world.resource_scope(|world, mut c2: Mut<C2Restore>| {
+                prepare(world, &mut early, &mut c2.0)
+            })
+        })
     });
     let mut views = Vec::with_capacity(3);
     let mut primary = None;
-    let c3_status = c3.and_then(|(generation, camera, seed, mirror)| {
+    let mut c3_status = c3.and_then(|(generation, camera, seed, mirror)| {
         if !validate_static_shadow_c3_pair(world, generation, camera, &seed, mirror.as_ref()) {
             return Err("current physical shadow owner refused the atlas");
         }
         primary = Some(camera);
         let main_view = seed.view.view;
         let mirror_view = mirror.as_ref().map(|(_, seed)| seed.view.view);
-        for (camera, seed) in [Some((camera, seed)), mirror].into_iter().flatten() {
+        let main = selected.is_none().then_some((camera, seed));
+        for (camera, seed) in [main, mirror].into_iter().flatten() {
             views.push(StaticShadowViewOffer {
                 camera,
                 generation,
@@ -42,25 +48,42 @@ pub(super) fn offer(
         }
         Ok((main_view, mirror_view))
     });
-    let c2_status = c2.and_then(|candidate| {
-        if primary.is_some_and(|camera| camera != candidate.camera) {
-            return Err("current C2 and C3 primary cameras disagree");
-        }
-        primary = Some(candidate.camera);
-        let view = candidate.seed.view.view;
-        views.push(candidate);
-        Ok(view)
+    if let Some(selected) = selected {
+        let mirror = c3_status.as_ref().ok().and_then(|(_, mirror)| *mirror);
+        c3_status = selected.and_then(|candidate| {
+            if primary.is_some_and(|camera| camera != candidate.camera) {
+                return Err("selected and restored C3 eyes disagree");
+            }
+            primary = Some(candidate.camera);
+            let view = candidate.seed.view.view;
+            views.push(candidate);
+            Ok((view, mirror))
+        });
+    }
+    let c2_status = c2.map(|result| {
+        result.and_then(|candidate| {
+            if primary.is_some_and(|camera| camera != candidate.camera) {
+                return Err("current C2 and C3 primary cameras disagree");
+            }
+            primary = Some(candidate.camera);
+            let view = candidate.seed.view.view;
+            views.push(candidate);
+            Ok(view)
+        })
     });
     let accepted = primary.map_or_else(Vec::new, |camera| {
         offer_static_shadow_depths(world, camera, views)
     });
-    let c2_status = c2_status.and_then(|view| {
-        accepted
-            .contains(&view)
-            .then_some(())
-            .ok_or("current physical primary C2 view refused the atlas")
-    });
-    report(world, c2_status);
+    if let Some(result) = c2_status {
+        let c2_status = result.and_then(|view| {
+            accepted
+                .contains(&view)
+                .then_some(())
+                .ok_or("current physical primary C2 view refused the atlas")
+        });
+        report(world, c2_status);
+    }
+    super::selected::record_admission(world, &accepted);
     c3_status.and_then(|(main, mirror)| {
         (accepted.contains(&main) && mirror.is_none_or(|mirror| accepted.contains(&mirror)))
             .then_some(mirror.is_some())

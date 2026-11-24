@@ -729,7 +729,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         ),
     };
     let cooked_restore = settings.static_shadow_lod.as_ref().and_then(|policy| {
-        let (c3, upload) = policy.cooked_restore.clone().zip(policy.cooked_upload)?;
+        let (c3, upload) = policy.cooked_restore.clone().zip(policy.restore_upload())?;
         Some((c3, upload, policy.cooked_c2_restore.clone()))
     });
     if cooked_restore.is_some()

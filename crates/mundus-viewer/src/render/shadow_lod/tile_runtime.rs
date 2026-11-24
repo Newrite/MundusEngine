@@ -45,11 +45,43 @@ mod early;
 mod optics;
 
 pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
-    app.insert_resource(Build::new(settings))
+    install_lane(app, settings, false);
+    if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver) {
+        if receiver.early_complete_c3 {
+            install_early_receiver(app, settings, receiver, false);
+        } else {
+            optics::install(app.sub_app_mut(RenderApp), receiver);
+        }
+    }
+}
+
+pub(super) fn install_selected(
+    app: &mut App,
+    mut settings: CookedShadowUpload,
+    target: crate::config::SelectedOpaqueC3,
+    restored: bool,
+) {
+    let receiver = settings
+        .raster
+        .and_then(|r| r.receiver)
+        .expect("validated early receiver");
+    let mut legacy = settings;
+    legacy.gpu_bytes = std::num::NonZeroU32::new(settings.gpu_bytes.get() - target.gpu_bytes.get())
+        .expect("validated selected partition");
+    settings.gpu_bytes = target.gpu_bytes;
+    crate::geometry::shadow::enable_cooked_bounds(app);
+    install_lane(app, settings, true);
+    install_early_receiver(app, legacy, receiver, restored);
+    early::install_selected(app.sub_app_mut(RenderApp), target);
+}
+
+fn install_lane(app: &mut App, settings: CookedShadowUpload, selected: bool) {
+    app.insert_resource(Build::new(settings, selected))
         .add_systems(Update, prepare_scene);
     app.sub_app_mut(RenderApp)
         .insert_resource(Upload {
             settings,
+            selected,
             wanted: None,
             pending: None,
             resident: None,
@@ -76,13 +108,6 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
     if settings.raster.is_some() {
         app.sub_app_mut(RenderApp)
             .add_systems(Core3d, private_raster.before(Core3dSystems::MainPass));
-    }
-    if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver) {
-        if receiver.early_complete_c3 {
-            install_early_receiver(app, settings, receiver, false);
-        } else {
-            optics::install(app.sub_app_mut(RenderApp), receiver);
-        }
     }
 }
 
@@ -128,6 +153,7 @@ impl PartialEq for Scene {
 
 #[derive(Resource)]
 struct Build {
+    selected: bool,
     settings: CookedShadowUpload,
     wanted: Option<Scene>,
     attempted: Option<Scene>,
@@ -140,9 +166,10 @@ struct Build {
 }
 
 impl Build {
-    fn new(settings: CookedShadowUpload) -> Self {
+    fn new(settings: CookedShadowUpload, selected: bool) -> Self {
         Self {
             settings,
+            selected,
             wanted: None,
             attempted: None,
             job: None,
@@ -253,6 +280,9 @@ fn prepare_scene(
             }
         }
     }
+    if build.selected {
+        return;
+    }
     let Some(wanted) = build.wanted.clone() else {
         return;
     };
@@ -300,6 +330,7 @@ fn prepare_scene(
 
 #[derive(Resource)]
 struct Upload {
+    selected: bool,
     settings: CookedShadowUpload,
     wanted: Option<Scene>,
     pending: Option<ArenaUploader>,
@@ -315,9 +346,33 @@ struct Upload {
     attempted_raster: bool,
 }
 
+impl Upload {
+    fn retire(&mut self, queue: &RenderQueue) {
+        if self.pending.is_some() || self.resident.is_some() {
+            let ready = Arc::new(AtomicBool::new(false));
+            let done = ready.clone();
+            self.retiring = Some(Retired {
+                _pending: self.pending.take(),
+                _resident: self.resident.take(),
+                _producer: self.producer.take(),
+                ready,
+            });
+            queue.on_submitted_work_done(move || {
+                done.store(true, Ordering::Release);
+            });
+        }
+        self.projected_rays = None;
+        self.attempted_raster = false;
+    }
+}
+
 /// Opt-in sparse depth replay can borrow the same complete, published arena.
 pub(super) fn mask_fixture_arena(world: &World) -> Option<&CasterArena> {
-    world.get_resource::<Upload>()?.resident.as_ref()
+    world
+        .get_resource::<Upload>()?
+        .resident
+        .as_ref()
+        .filter(|arena| arena.selected.is_none())
 }
 
 struct Retired {
@@ -342,19 +397,7 @@ fn extract(
         upload.retiring = None;
     }
     if upload.wanted != build.wanted {
-        if upload.pending.is_some() || upload.resident.is_some() {
-            let ready = Arc::new(AtomicBool::new(false));
-            let done = ready.clone();
-            upload.retiring = Some(Retired {
-                _pending: upload.pending.take(),
-                _resident: upload.resident.take(),
-                _producer: upload.producer.take(),
-                ready,
-            });
-            queue.on_submitted_work_done(move || {
-                done.store(true, Ordering::Release);
-            });
-        }
+        upload.retire(&queue);
         upload.wanted = build.wanted.clone();
         upload.projected_rays = None;
         upload.reported_coverage = None;
@@ -498,8 +541,16 @@ fn private_raster(
         let started = Instant::now();
         let layers = export.as_ref().and_then(|export| export.resident_layers());
         let readback = export.as_ref().map_or(0, |export| export.readback_bytes());
+        let resolve = if lane.selected {
+            policy.receiver.map_or(0, |r| {
+                super::tile_restore::early_receiver_buffer_bytes(r.table_bytes.get())
+            })
+        } else {
+            0
+        };
         lane.producer = u64::from(lane.settings.gpu_bytes.get())
             .checked_sub(readback)
+            .and_then(|available| available.checked_sub(resolve))
             .and_then(|available| {
                 PackedTileProducer::new(
                     &device,

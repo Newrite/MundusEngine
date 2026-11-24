@@ -281,6 +281,34 @@ impl PackedTileProducer {
         Some((depth.clone(), table))
     }
 
+    pub(super) fn selected_receiver(
+        &mut self,
+        arena: &CasterArena,
+        writer: &Arc<SelectedOpaqueWriter>,
+        footprint: &ReceiverFootprint<'_>,
+        submission: u64,
+        table_bytes: usize,
+    ) -> Option<(bevy::render::render_resource::TextureView, ReceiverTable)> {
+        let (expected, identity) = self.selected.as_ref()?;
+        if !self.complete()
+            || !Arc::ptr_eq(expected, writer)
+            || !Arc::ptr_eq(arena.selected.as_ref()?, writer)
+            || !Arc::ptr_eq(identity, arena.source.identity())
+            || !arena.source.owns(&arena.payloads)
+            || !writer.assets_current()
+        {
+            return None;
+        }
+        let (view, table) = self.atlas.receiver(
+            footprint,
+            3,
+            arena.payloads.coverage(),
+            submission,
+            table_bytes,
+        )?;
+        Some((view.clone(), table))
+    }
+
     pub(super) fn complete(&self) -> bool {
         self.export_ready.is_none() && self.reported && self.denied == 0
     }

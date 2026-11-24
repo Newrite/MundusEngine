@@ -53,6 +53,9 @@ use std::{
 mod authority;
 #[path = "tile_runtime_early_c2.rs"]
 mod c2;
+#[path = "tile_runtime_selected.rs"]
+mod selected;
+pub(super) use selected::install_selected;
 
 use authority::{Authority, ProofFailure, Writer, Writers};
 
@@ -185,7 +188,7 @@ struct SourceInputs<'w> {
 
 impl SourceInputs<'_> {
     fn writer_source(&self) -> Option<WriterSource<'_>> {
-        if let Some(upload) = &self.live {
+        if let Some(upload) = self.live.as_ref().filter(|u| !u.selected) {
             let scene = upload.wanted.as_ref()?;
             let arena = upload.resident.as_ref().filter(|arena| {
                 arena.selected.is_none()
@@ -635,19 +638,25 @@ fn choose(world: &mut World) {
     if !withdraw_static_shadow_depth(world) {
         return;
     }
+    let selected_start = world
+        .contains_resource::<selected::Selected>()
+        .then(Instant::now);
     let outcome = world.resource_scope(|world, mut early: Mut<Early>| {
-        if world.contains_resource::<Upload>() {
+        if world.get_resource::<Upload>().is_some_and(|u| !u.selected) {
             world.resource_scope(|world, mut upload: Mut<Upload>| {
                 prepare(world, &mut early, DepthSource::Live(&mut upload))
             })
-        } else {
+        } else if world.contains_resource::<Restore>() {
             world.resource_scope(|world, mut restore: Mut<Restore>| {
                 prepare(world, &mut early, DepthSource::Restored(&mut restore))
             })
+        } else {
+            Err("whole-source atlas is disabled")
         }
     });
-    let result = if world.contains_resource::<C2Restore>() {
-        c2::offer(world, outcome)
+    let selected = selected_start.map(|started| selected::offer(world, started));
+    let result = if selected.is_some() || world.contains_resource::<C2Restore>() {
+        c2::offer(world, outcome, selected)
     } else {
         match outcome {
             Ok((generation, camera, seed, mirror)) => {
