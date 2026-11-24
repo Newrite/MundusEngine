@@ -4,6 +4,8 @@ The optional packed `settings/forest-node-packets.json` version 1 record selects
 
 The game uses the same sealed placement source for the worker and ordinary room streaming. The worker verifies a warm packet or cooks a missing packet in the private store. It publishes changed parents together. The game reports `forest CPU node packets ready` after the room has mounted the exact accepted source. Ordinary rendering continues through the existing path.
 
+The optional `deferred_singletons_parent` field selects one signed 256 m parent from `startup_parents`. With `static_mesh_batch_deferred` enabled, stock placement publication uses its shared deferred PBR material for unmarked, rigid opaque and alpha-masked mesh singletons in that parent's sealed pages whose base is in `bases`. The stock mesh, pose, opacity parameters, room layers and shadow ownership continue to come from the same placement. Keep this field equal in both arms when comparing source ownership with optional `main_view` packet replacement. A pair with and without this field and with `main_view` absent isolates the source raster change for main, mirror and shadow comparisons.
+
 ## Coastal smoke
 
 Run the viewer built from this source. Use a fresh private cache path for the cold run, keep that path for the warm and mod runs, and close each viewer after its readiness line.

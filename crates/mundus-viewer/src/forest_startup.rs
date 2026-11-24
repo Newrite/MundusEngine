@@ -123,6 +123,15 @@ pub(crate) fn install(
         });
     let retain = main.as_ref().map(|main| main.view.parent);
     let render_main = main.is_some();
+    if let Some(parent) = policy.deferred_singletons_parent() {
+        app.world_mut()
+            .resource_mut::<Stream>()
+            .configure_forest_deferred_singletons(
+                &pages,
+                parent,
+                policy.placement_bases().clone(),
+            )?;
+    }
     let request = HlodRequest {
         source_generation: 1,
         sequence: 1,

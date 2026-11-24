@@ -52,6 +52,7 @@ use bevy::{
 use bevy_water::water::material::StandardWaterMaterial;
 pub(crate) use demand::{PlacementDemand, update_placement_demand};
 use mundus_vfs::Vfs;
+use mundus_world::hlod::{HlodNode, donors::geometry::GroupPlacementBases};
 use mundus_world::{
     BaseAlpha, BaseGeometry, LoadedAuthoringScene, Placement, PlacementPageId, PlacementPages,
     Primitive, SpaceScene, Sun,
@@ -509,6 +510,7 @@ pub struct Stream {
     pub(crate) static_mesh_batch_spatial_lod: bool,
     pub(crate) planar_lods: bool,
     pub(crate) static_mesh_batch_deferred: bool,
+    forest_deferred_singletons: Option<ForestDeferredSingletons>,
     draw_lod_trace: Option<DrawLodTrace>,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
@@ -540,6 +542,13 @@ struct EffectivePlacementSource {
     pages: Arc<PlacementPages>,
     authority: [u8; 32],
     legacy_index_matches: bool,
+}
+
+struct ForestDeferredSingletons {
+    space: String,
+    parent: HlodNode,
+    source: Weak<PlacementPages>,
+    bases: Arc<GroupPlacementBases>,
 }
 
 impl EffectivePlacementSource {
@@ -751,6 +760,7 @@ impl Stream {
             static_mesh_batch_spatial_lod: false,
             planar_lods: false,
             static_mesh_batch_deferred: false,
+            forest_deferred_singletons: None,
             draw_lod_trace: None,
             skin_settings: default(),
             skin_seconds: 0.0,
@@ -1626,6 +1636,35 @@ impl Stream {
             assets,
         )
     }
+
+    pub(crate) fn configure_forest_deferred_singletons(
+        &mut self,
+        source: &Arc<PlacementPages>,
+        parent: HlodNode,
+        bases: GroupPlacementBases,
+    ) -> Result<(), String> {
+        if !self.static_mesh_batch_deferred {
+            return Err("deferred forest singletons require static_mesh_batch_deferred".into());
+        }
+        self.forest_deferred_singletons = Some(ForestDeferredSingletons {
+            space: source.space().id.clone(),
+            parent,
+            source: Arc::downgrade(source),
+            bases: Arc::new(bases),
+        });
+        Ok(())
+    }
+
+    fn forest_singleton_bases(
+        &self,
+        space: &str,
+        page: PlacementPageId,
+        source: &Weak<PlacementPages>,
+    ) -> Option<Arc<GroupPlacementBases>> {
+        let scope = self.forest_deferred_singletons.as_ref()?;
+        (scope.space == space && scope.parent.xz() == page.cell && scope.source.ptr_eq(source))
+            .then(|| scope.bases.clone())
+    }
 }
 
 fn bind_draw_geometry(
@@ -2483,6 +2522,7 @@ pub fn stream_spaces(
                             stream.static_mesh_batch_spatial_lod,
                             stream.planar_lods,
                             stream.static_mesh_batch_deferred,
+                            None,
                             &mut commands,
                             &mut stream.placement_assets,
                             &mut meshes,
@@ -2746,6 +2786,7 @@ fn spawn_placements(
     spatial_lod: bool,
     planar_lods: bool,
     deferred: bool,
+    forest_singletons: Option<&GroupPlacementBases>,
     commands: &mut Commands,
     shared: &mut PlacementAssets,
     meshes: &mut Assets<Mesh>,
@@ -2765,6 +2806,7 @@ fn spawn_placements(
     let mut material_pairs = std::collections::HashSet::new();
     let mut mesh_groups = BTreeMap::<usize, MeshGroup>::new();
     let mut placements = Vec::new();
+    let mut deferred_singletons = 0;
     let mut static_draws = StaticDraws {
         reserved_bytes: batches.reserved_bytes,
         ..default()
@@ -2875,7 +2917,21 @@ fn spawn_placements(
         } else {
             let base_slot = index.2.bases[&p.base];
             let base = &index.0.base_objects[base_slot];
-            let mat = shared.material(base.color, base.alpha, subject.texture, false, materials);
+            let forest_deferred = deferred
+                && forest_singletons.is_some_and(|bases| bases.contains(&p.base))
+                && p.marker.is_none()
+                && subject
+                    .mesh
+                    .is_some_and(|slot| index.0.meshes[slot].skin.is_none())
+                && matches!(base.alpha, BaseAlpha::Opaque {} | BaseAlpha::Mask { .. });
+            deferred_singletons += usize::from(forest_deferred);
+            let mat = shared.material(
+                base.color,
+                base.alpha,
+                subject.texture,
+                forest_deferred,
+                materials,
+            );
             let material = mat.id();
             let skin_bounds = skinned_bounds
                 .next_if(|(i, _)| *i == ordinal)
@@ -2979,6 +3035,12 @@ fn spawn_placements(
         }
     }
     debug_assert!(skinned_bounds.next().is_none());
+    if deferred_singletons != 0 {
+        info!(
+            space = name,
+            deferred_singletons, "forest deferred source singletons published"
+        );
+    }
     let texture_slots = texture_bindings
         .iter()
         .map(|b| b.slot)

@@ -37,6 +37,7 @@ struct Record {
     mesh_lod: u32,
     startup_parents: Vec<[i128; 2]>,
     main_view: Option<MainViewRecord>,
+    deferred_singletons_parent: Option<[i128; 2]>,
     limits: Limits,
 }
 
@@ -74,6 +75,7 @@ pub struct ForestPacketPolicy {
     mesh_lod: u32,
     startup_parents: Vec<HlodNode>,
     main_view: Option<(HlodNode, String)>,
+    deferred_singletons_parent: Option<HlodNode>,
     limits: Limits,
 }
 
@@ -160,6 +162,25 @@ impl ForestPacketPolicy {
                 Ok((parent, record.distance_bands))
             })
             .transpose()?;
+        let deferred_singletons_parent = record
+            .deferred_singletons_parent
+            .map(|cell| {
+                let parent = HlodNode::new(HlodLevel::Cell256, cell)?;
+                if startup_parents.binary_search(&parent).is_err() {
+                    return Err(invalid(
+                        "deferred forest singletons parent is outside the startup scope",
+                    ));
+                }
+                Ok(parent)
+            })
+            .transpose()?;
+        if let (Some((main, _)), Some(singletons)) = (&main_view, deferred_singletons_parent)
+            && *main != singletons
+        {
+            return Err(invalid(
+                "deferred forest singletons must share the main-view parent",
+            ));
+        }
         let recipe = keyed(
             "mundus-cook:forest-node-packets:v1",
             &(record.version, codec::FORMAT_VERSION, record.mesh_lod),
@@ -175,6 +196,7 @@ impl ForestPacketPolicy {
             mesh_lod: record.mesh_lod,
             startup_parents,
             main_view,
+            deferred_singletons_parent,
             limits: record.limits,
         })
     }
@@ -206,6 +228,10 @@ impl ForestPacketPolicy {
 
     pub fn placement_bases(&self) -> &GroupPlacementBases {
         &self.bases
+    }
+
+    pub fn deferred_singletons_parent(&self) -> Option<HlodNode> {
+        self.deferred_singletons_parent
     }
 
     pub fn includes_base(&self, base: &str) -> bool {
@@ -489,6 +515,16 @@ mod tests {
         record["main_view"]["distance_bands"] = serde_json::json!("../distance-bands.json");
         assert!(parse(&record).is_err());
         record["main_view"] = serde_json::Value::Null;
+        record["deferred_singletons_parent"] = serde_json::json!([2, 1]);
+        let source_only = parse(&record).unwrap();
+        assert_eq!(
+            source_only.deferred_singletons_parent().unwrap().xz(),
+            [2, 1]
+        );
+        assert_eq!(source_only.target(), original.target());
+        record["deferred_singletons_parent"] = serde_json::json!([3, 1]);
+        assert!(parse(&record).is_err());
+        record["deferred_singletons_parent"] = serde_json::Value::Null;
         record["startup_parents"] = serde_json::json!([[2, 1], [2, 1]]);
         assert!(parse(&record).is_err());
         record["version"] = serde_json::json!(0);
