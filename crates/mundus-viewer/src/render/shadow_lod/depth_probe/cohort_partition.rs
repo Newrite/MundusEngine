@@ -50,7 +50,7 @@ struct Member {
 
 struct Roster {
     row: u64,
-    effective: AssetId<Mesh>,
+    effective: HashSet<AssetId<Mesh>>,
     members: HashMap<MainEntity, Member>,
 }
 
@@ -85,13 +85,16 @@ impl Partition {
         row: u64,
         keys: &HashMap<Entity, (AssetId<Mesh>, String)>,
     ) {
-        self.roster = self.resolve(main, row, keys);
-        if self.roster.is_none() {
-            error!(
-                row,
-                "C3 cohort partition identities differ from the current authored draw"
-            );
-        }
+        self.roster = match self.resolve(main, row, keys) {
+            Ok(roster) => Some(roster),
+            Err(reason) => {
+                error!(
+                    row,
+                    reason, "C3 cohort partition identities differ from the current authored draw"
+                );
+                None
+            }
+        };
     }
 
     fn resolve(
@@ -99,10 +102,18 @@ impl Partition {
         main: &MainWorld,
         row: u64,
         keys: &HashMap<Entity, (AssetId<Mesh>, String)>,
-    ) -> Option<Roster> {
-        let effective = main
+    ) -> Result<Roster, &'static str> {
+        let effective: HashSet<_> = main
             .resource::<MeshStream>()
-            .handle(&self.record.mesh, self.record.effective_level)?;
+            .shadow_capture_tiers()
+            .filter(|(_, _, level, asset)| {
+                *level == self.record.effective_level && asset.id == self.record.mesh
+            })
+            .map(|(mesh, _, _, _)| mesh)
+            .collect();
+        if effective.is_empty() {
+            return Err("the authored tier has no current shadow mesh");
+        }
         let mut required: HashMap<_, _> = self
             .record
             .groups
@@ -110,15 +121,18 @@ impl Partition {
             .map(|g| (g.stock_key.as_str(), g))
             .collect();
         if required.len() != self.record.groups.len() {
-            return None;
+            return Err("the authored roster contains duplicate stock keys");
         }
         let mut members = HashMap::new();
         for (&entity, (mesh, key)) in keys {
             let Some(group) = required.get(key.as_str()) else {
                 continue;
             };
-            let models = main.get::<StaticMeshInstances>(entity)?;
-            let count = u32::try_from(models.transforms().len()).ok()?;
+            let models = main
+                .get::<StaticMeshInstances>(entity)
+                .ok_or("a stock mesh key no longer has rigid instances")?;
+            let count = u32::try_from(models.transforms().len())
+                .map_err(|_| "the rigid instance count is out of range")?;
             let mut hash = blake3::Hasher::new();
             for pose in models.transforms() {
                 for value in pose.to_cols_array() {
@@ -127,9 +141,12 @@ impl Partition {
             }
             let pose_hash = hash.finalize().to_hex().to_string();
             if pose_hash != group.ordered_pose_hash || count != group.instances {
-                return None;
+                return Err("the current rigid instance poses differ");
             }
-            let material = main.get::<MeshMaterial3d<StandardMaterial>>(entity)?.id();
+            let material = main
+                .get::<MeshMaterial3d<StandardMaterial>>(entity)
+                .ok_or("a stock mesh key has no standard material")?
+                .id();
             let render = main
                 .get::<RenderEntity>(entity)
                 .map_or(Entity::PLACEHOLDER, RenderEntity::id);
@@ -150,9 +167,14 @@ impl Partition {
         }
         // Detect both missing keys and distinct entities that claimed the same key.
         for member in members.values() {
-            required.remove(member.stock_key.as_str())?;
+            required
+                .remove(member.stock_key.as_str())
+                .ok_or("multiple current entities claim one stock key")?;
         }
-        required.is_empty().then_some(Roster {
+        if !required.is_empty() {
+            return Err("the current stock keys do not cover the authored roster");
+        }
+        Ok(Roster {
             row,
             effective,
             members,
@@ -270,7 +292,7 @@ impl Partition {
                         let Some(draw) = stock.opaque(item, member.source) else {
                             return ControlFlow::Break(());
                         };
-                        if draw.effective_mesh != roster.effective
+                        if !roster.effective.contains(&draw.effective_mesh)
                             || draw.indices.len() != self.record.indices_per_instance
                             || draw.instances.len() != member.source.members as usize
                         {
