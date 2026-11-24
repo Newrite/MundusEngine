@@ -27,6 +27,7 @@
 //! so users only need to explicitly add it if they wish to override
 //! the default value of [`Visibility::Inherited`].
 
+mod candidates;
 mod range;
 mod render_layers;
 
@@ -39,6 +40,7 @@ use bevy_mesh::skinning::{
     entity_aabb_from_skinned_mesh_bounds, SkinnedMesh, SkinnedMeshInverseBindposes,
 };
 use derive_more::derive::{Deref, DerefMut};
+pub use candidates::*;
 pub use range::*;
 pub use render_layers::*;
 
@@ -736,6 +738,19 @@ fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoC
     });
 }
 
+type CpuVisibilityItem = (
+    Entity,
+    &'static InheritedVisibility,
+    &'static mut ViewVisibility,
+    Option<&'static VisibilityClass>,
+    Option<&'static RenderLayers>,
+    Option<&'static Aabb>,
+    Option<&'static Sphere>,
+    &'static GlobalTransform,
+    Has<NoFrustumCulling>,
+    Has<VisibilityRange>,
+);
+
 /// System updating the visibility of entities, other than those that have opted
 /// out of CPU culling, each frame.
 ///
@@ -754,38 +769,51 @@ pub fn check_visibility_cpu_culling(
         Option<&RenderLayers>,
         &Camera,
         Has<NoCpuCulling>,
+        Option<&CpuVisibilitySelection>,
+        Option<&mut CpuVisibilitySelectionStats>,
     )>,
-    mut visible_aabb_query: Query<
-        (
-            Entity,
-            &InheritedVisibility,
-            &mut ViewVisibility,
-            Option<&VisibilityClass>,
-            Option<&RenderLayers>,
-            Option<&Aabb>,
-            Option<&Sphere>,
-            &GlobalTransform,
-            Has<NoFrustumCulling>,
-            Has<VisibilityRange>,
-        ),
-        Without<NoCpuCulling>,
-    >,
+    mut candidates: ParamSet<(
+        Query<CpuVisibilityItem, (Without<NoCpuCulling>, Without<ListedVisibilityCandidate>)>,
+        Query<
+            CpuVisibilityItem,
+            (
+                Without<NoCpuCulling>,
+                Without<ManagedVisibilityCandidate>,
+                Without<ListedVisibilityCandidate>,
+            ),
+        >,
+        Query<
+            (CpuVisibilityItem, Has<ListedVisibilityCandidate>),
+            (Without<NoCpuCulling>, With<ManagedVisibilityCandidate>),
+        >,
+    )>,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
 
-    for (view, mut visible_entities, frustum, maybe_view_mask, camera, no_cpu_culling_camera) in
-        &mut view_query
+    for (
+        view,
+        mut visible_entities,
+        frustum,
+        maybe_view_mask,
+        camera,
+        no_cpu_culling_camera,
+        selection,
+        mut stats,
+    ) in &mut view_query
     {
+        let mut visits = CpuVisibilitySelectionStats::default();
         if !camera.is_active {
+            if let Some(stats) = stats.as_mut() {
+                stats.set_if_neq(visits);
+            }
             continue;
         }
 
         let view_mask = maybe_view_mask.unwrap_or_default();
-
-        visible_aabb_query.par_iter_mut().for_each_init(
-            || thread_queues.borrow_local_mut(),
-            |queue, query_item| {
+        let check =
+            |queue: &mut TypeIdHashMap<Vec<Entity>>,
+             query_item: bevy_ecs::query::QueryItem<'_, '_, CpuVisibilityItem>| {
                 let (
                     entity,
                     inherited_visibility,
@@ -855,8 +883,37 @@ pub fn check_visibility_cpu_culling(
                         queue.entry(*visibility_class_id).or_default().push(entity);
                     }
                 }
-            },
-        );
+            };
+
+        if let Some(selection) = selection {
+            candidates.p1().par_iter_mut().for_each_init(
+                || thread_queues.borrow_local_mut(),
+                |queue, item| check(queue, item),
+            );
+            let mut managed = candidates.p2();
+            let mut queue = thread_queues.borrow_local_mut();
+            visits.requested = selection.candidates().len();
+            for &entity in selection.candidates() {
+                if let Ok((item, listed_only)) = managed.get_mut(entity) {
+                    if stats.is_some() {
+                        if listed_only {
+                            visits.list_only_visits += 1;
+                        } else {
+                            visits.source_visits += 1;
+                        }
+                    }
+                    check(&mut queue, item);
+                }
+            }
+        } else {
+            candidates.p0().par_iter_mut().for_each_init(
+                || thread_queues.borrow_local_mut(),
+                |queue, item| check(queue, item),
+            );
+        }
+        if let Some(mut stats) = stats {
+            stats.set_if_neq(visits);
+        }
 
         visible_entities.clear_all();
 
