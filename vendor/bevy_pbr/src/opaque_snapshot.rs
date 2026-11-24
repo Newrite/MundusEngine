@@ -21,23 +21,28 @@ use bevy_core_pipeline::{
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::{entity::ContainsEntity, prelude::*};
 use bevy_image::Image;
+use bevy_log::trace;
 use bevy_math::{Mat4, UVec2, Vec3, Vec4Swizzles};
 use bevy_render::{
     Render, RenderApp, RenderStartup, RenderSystems,
     camera::ExtractedCamera,
+    dedicated_memory::{DedicatedGpuBudget, DedicatedGpuReservation},
     diagnostic::RecordDiagnostics,
     extract_component::{ExtractComponent, ExtractComponentPlugin},
     render_phase::ViewBinnedRenderPhases,
     render_resource::{binding_types::*, *},
-    renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, ViewQuery},
+    renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue, ViewQuery},
     view::{
         ExtractedView, Msaa, ViewDepthStencilTexture, ViewTarget, ViewUniform, ViewUniformOffset,
         ViewUniforms, prepare_view_uniforms,
     },
 };
+use std::collections::VecDeque;
 
-/// Attach to an HDR camera with sampleable single-sample depth. A space revision
-/// change releases its old snapshot. The pass overwrites every texel every frame.
+/// Attach to an HDR camera with sampleable single-sample depth.
+///
+/// The pass overwrites the export every frame. A new room revision invalidates
+/// temporal samples and can reuse compatible export backing.
 #[derive(Component, Clone, Copy, ExtractComponent)]
 #[extract_app(RenderApp)]
 pub struct OpaqueSnapshot {
@@ -95,6 +100,25 @@ pub struct PlanarBinding {
 /// Installs the opt-in half-resolution opaque color/depth pass.
 pub struct OpaqueSnapshotPlugin;
 
+/// Use the host's GPU budget for opaque exports and temporal backing.
+pub fn set_reflection_export_budget(app: &mut App, budget: DedicatedGpuBudget) {
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.insert_resource(ReflectionMemory(budget));
+    }
+}
+
+#[derive(Resource)]
+pub(super) struct ReflectionMemory(DedicatedGpuBudget);
+
+impl ReflectionMemory {
+    fn reserve(memory: Option<&Self>, bytes: u64) -> Option<Option<DedicatedGpuReservation>> {
+        match memory {
+            Some(memory) => Some(Some(memory.0.reserve(bytes)?)),
+            None => Some(None),
+        }
+    }
+}
+
 impl Plugin for OpaqueSnapshotPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "opaque_snapshot.wesl");
@@ -113,21 +137,22 @@ impl Plugin for OpaqueSnapshotPlugin {
                 .init_resource::<PlanarShadowFootprints>()
                 .init_resource::<planar_donors::Donors>()
                 .init_resource::<planar_donors::DonorRequests>()
+                .init_resource::<ParkedSnapshots>()
                 .add_systems(bevy_render::ExtractSchedule, planar_donors::extract)
                 .add_systems(bevy_render::ExtractSchedule, planar_shadows::extract_transmission)
                 .add_systems(Render, planar_shadows::prepare
                     .after(bevy_render::material_bind_groups::prepare_material_bind_groups)
                     .in_set(RenderSystems::PrepareBindGroups))
-                .add_systems(RenderStartup, init)
+                .add_systems(RenderStartup, (reset_snapshots, init))
                 .add_systems(
                     Render,
-                    prepare
+                    (reclaim_snapshots, prepare).chain()
                         .after(prepare_core_3d_depth_textures)
                         .in_set(RenderSystems::PrepareResources),
                 )
                 .add_systems(
                     Render,
-                    history::prepare
+                    (history::prepare, fence_retired_snapshots).chain()
                         .after(prepare)
                         .in_set(RenderSystems::PrepareResources),
                 )
@@ -163,6 +188,19 @@ pub struct SnapshotTexture {
     revision: u64,
     divisor: u32,
     history: Option<history::History>,
+    allocation: Option<DedicatedGpuReservation>,
+}
+
+impl Drop for SnapshotTexture {
+    fn drop(&mut self) {
+        if let Some(allocation) = &mut self.allocation {
+            let texture = self.texture.clone();
+            allocation.destroy_after_use(move || {
+                trace!(texture = ?texture.id(), "release reflection export at queue completion");
+                texture.destroy();
+            });
+        }
+    }
 }
 
 impl SnapshotTexture {
@@ -258,17 +296,93 @@ fn init(
     });
 }
 
+#[derive(Resource, Default)]
+struct ParkedSnapshots(VecDeque<SnapshotTexture>);
+
+fn park_snapshot(commands: &mut Commands, entity: Entity, managed: bool) {
+    if !managed {
+        commands.entity(entity).remove::<SnapshotTexture>();
+        return;
+    }
+    commands.queue(move |world: &mut World| {
+        let Some(mut snapshot) = world
+            .get_entity_mut(entity)
+            .ok()
+            .and_then(|mut view| view.take::<SnapshotTexture>())
+        else {
+            return;
+        };
+        snapshot.history = None;
+        trace!(texture = ?snapshot.texture.id(), "park reflection export");
+        world.resource_mut::<ParkedSnapshots>().0.push_back(snapshot);
+    });
+}
+
+fn reset_snapshots(
+    mut commands: Commands,
+    mut parked: ResMut<ParkedSnapshots>,
+    views: Query<Entity, With<SnapshotTexture>>,
+) {
+    parked.0.clear();
+    for entity in &views {
+        commands.entity(entity).remove::<SnapshotTexture>();
+    }
+}
+
+fn reclaim_snapshots(
+    mut commands: Commands,
+    memory: Option<Res<ReflectionMemory>>,
+    mut parked: ResMut<ParkedSnapshots>,
+    mut views: Query<(Entity, &mut SnapshotTexture)>,
+) {
+    let Some(memory) = memory else { return };
+    if memory.0.pressure() == 0 {
+        return;
+    }
+    while let Some(snapshot) = parked.0.pop_front() {
+        drop(snapshot);
+        if memory.0.pressure() == 0 {
+            return;
+        }
+    }
+    // Temporal data can yield without withdrawing current-frame reflections.
+    for (_, mut snapshot) in &mut views {
+        snapshot.history = None;
+        if memory.0.pressure() == 0 {
+            return;
+        }
+    }
+    let mut remaining = memory.0.pressure();
+    for (entity, snapshot) in &views {
+        if let Some(allocation) = &snapshot.allocation {
+            commands.entity(entity).remove::<SnapshotTexture>();
+            remaining = remaining.saturating_sub(allocation.bytes());
+            if remaining == 0 {
+                return;
+            }
+        }
+    }
+}
+
+fn fence_retired_snapshots(memory: Option<Res<ReflectionMemory>>, queue: Res<RenderQueue>) {
+    if let Some(memory) = memory {
+        memory.0.fence_retired(&queue);
+    }
+}
+
 fn prepare(
     mut commands: Commands,
     device: Res<RenderDevice>,
-    views: Query<(
+    memory: Option<Res<ReflectionMemory>>,
+    mut parked: ResMut<ParkedSnapshots>,
+    mut views: Query<(
         Entity,
         Option<&OpaqueSnapshot>,
         Option<&PlanarWaterCapture>,
         &ViewTarget,
         &ViewDepthStencilTexture,
         &Msaa,
-        Option<&SnapshotTexture>,
+        Option<&mut SnapshotTexture>,
     )>,
     removed: Query<
         Entity,
@@ -280,15 +394,15 @@ fn prepare(
     >,
 ) {
     for entity in &removed {
-        commands.entity(entity).remove::<SnapshotTexture>();
+        park_snapshot(&mut commands, entity, memory.is_some());
     }
-    for (entity, settings, mirror, target, depth, msaa, previous) in &views {
+    for (entity, settings, mirror, target, depth, msaa, mut previous) in &mut views {
         let (revision, divisor) = match (settings, mirror) {
             (Some(s), None) => (s.space_revision, 2),
             (None, Some(m)) => (m.0.revision, 1),
             _ => {
                 if previous.is_some() {
-                    commands.entity(entity).remove::<SnapshotTexture>();
+                    park_snapshot(&mut commands, entity, memory.is_some());
                 }
                 continue;
             }
@@ -303,7 +417,7 @@ fn prepare(
             || depth.sample_count() != 1
         {
             if previous.is_some() {
-                commands.entity(entity).remove::<SnapshotTexture>();
+                park_snapshot(&mut commands, entity, memory.is_some());
             }
             continue;
         }
@@ -312,11 +426,34 @@ fn prepare(
             height: color.height().div_ceil(divisor),
             depth_or_array_layers: 1,
         };
-        if previous.is_some_and(|old| {
-            old.texture.size() == size && old.revision == revision && old.divisor == divisor
-        }) {
+        if let Some(old) = previous.as_deref_mut()
+            && old.texture.size() == size
+            && old.divisor == divisor
+        {
+            if old.revision != revision {
+                old.revision = revision;
+                old.history = None;
+            }
             continue;
         }
+        if previous.is_some() {
+            park_snapshot(&mut commands, entity, memory.is_some());
+        }
+        if let Some(index) = parked
+            .0
+            .iter()
+            .rposition(|snapshot| snapshot.texture.size() == size && snapshot.divisor == divisor)
+            && let Some(mut snapshot) = parked.0.remove(index)
+        {
+            snapshot.revision = revision;
+            trace!(texture = ?snapshot.texture.id(), "reuse reflection export");
+            commands.entity(entity).insert(snapshot);
+            continue;
+        }
+        let Some(mut allocation) = ReflectionMemory::reserve(memory.as_deref(), snapshot_bytes(size))
+        else {
+            continue;
+        };
         let label = if mirror.is_some() {
             "mundus.lighting/reflection/planar_export"
         } else {
@@ -324,14 +461,23 @@ fn prepare(
         };
         let texture = snapshot_texture(&device, size, label);
         let view = texture.create_view(&TextureViewDescriptor::default());
+        if let Some(allocation) = &mut allocation {
+            allocation.confirm();
+            trace!(texture = ?texture.id(), bytes = allocation.bytes(), "admit reflection export");
+        }
         commands.entity(entity).insert(SnapshotTexture {
             texture,
             view,
             revision,
             divisor,
             history: None,
+            allocation,
         });
     }
+}
+
+fn snapshot_bytes(size: Extent3d) -> u64 {
+    u64::from(size.width) * u64::from(size.height) * 8
 }
 
 fn snapshot_texture(device: &RenderDevice, size: Extent3d, label: &'static str) -> Texture {

@@ -10,6 +10,7 @@ use bevy::ecs::prelude::*;
 use bevy::ecs::system::SystemParam;
 use bevy::log::{debug, warn};
 use bevy::math::{IVec2, IVec4, Mat4, UVec4, Vec3, Vec4};
+use bevy::render::dedicated_memory::DedicatedGpuReservation;
 use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, Buffer, BufferDescriptor, BufferUsages, MapMode, PipelineCache,
     ShaderType, UniformBuffer,
@@ -18,7 +19,7 @@ use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::view::ExtractedView;
 
 use super::resources::{ExtractedGrass, GrassLayouts, GrassShared};
-use super::view_memory::{ViewMemory, ViewReservation};
+use super::view_memory::ViewMemory;
 use crate::GrassSettings;
 use crate::api::{GrassCamera, NoGrass};
 use crate::fields::{has_unsupported_layer, layer_mask};
@@ -125,7 +126,7 @@ pub(crate) struct GrassViewBuffers {
     /// Entries in `visible`.
     max_slices: u32,
     warned: bool,
-    reservation: Option<ViewReservation>,
+    reservation: Option<DedicatedGpuReservation>,
 }
 
 /// A view's bind groups.
@@ -171,7 +172,7 @@ impl GrassViewBuffers {
             + readback
             + ViewUniformData::min_size().get();
         let reservation = match memory {
-            Some(memory) => Some(memory.reserve(bytes)?),
+            Some(memory) => Some(memory.0.reserve(bytes)?),
             None => None,
         };
         let buffer = |label: &'static str, size: u64, usage: BufferUsages| {
@@ -419,7 +420,7 @@ pub(super) fn reclaim_views(
     views: Query<(Entity, &GrassViewBuffers, Has<ExtractedView>, Has<NoGrass>)>,
 ) {
     let Some(memory) = memory else { return };
-    let mut deficit = memory.pressure();
+    let mut deficit = memory.0.pressure();
     if deficit == 0 {
         return;
     }
@@ -427,7 +428,7 @@ pub(super) fn reclaim_views(
         .iter()
         .filter_map(|(entity, buffers, camera, disabled)| {
             let in_use = extracted.frame.chunk_count > 0 && camera && !disabled;
-            Some((in_use, buffers.reservation.as_ref()?.bytes, entity))
+            Some((in_use, buffers.reservation.as_ref()?.bytes(), entity))
         })
         .collect();
     candidates.sort_unstable_by_key(|&(in_use, bytes, entity)| {

@@ -14,6 +14,7 @@ use bevy::{
     prelude::*,
     render::{
         ExtractSchedule, MainWorld, RenderApp,
+        dedicated_memory::{DedicatedGpuBudget, DedicatedGpuLease},
         mesh::allocator::{
             ManagedMeshPriority, ManagedMeshUpload, ManagedMeshUploadBudget, MeshAllocator,
             MeshGrowthReservation,
@@ -32,6 +33,24 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+pub(crate) fn dedicated_render_budget(account: Account) -> DedicatedGpuBudget {
+    let reserve = account.clone();
+    DedicatedGpuBudget::new(
+        move |bytes| reserve.reserve(bytes).map(|lease| Box::new(lease) as _),
+        move || account.pressure(),
+    )
+}
+
+impl DedicatedGpuLease for Lease {
+    fn confirm(&mut self) {
+        self.confirm_upload(0, 0);
+    }
+
+    fn retire(&mut self) {
+        Lease::retire(self);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]

@@ -69,6 +69,7 @@ pub mod occlusion_culling;
 pub mod pipelined_rendering;
 pub mod render_asset;
 pub mod render_phase;
+pub mod dedicated_memory;
 pub mod render_resource;
 pub mod renderer;
 pub mod settings;

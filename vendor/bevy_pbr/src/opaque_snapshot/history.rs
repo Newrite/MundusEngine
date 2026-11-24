@@ -27,8 +27,7 @@ impl SsrHistoryBudget {
     fn admits(self, size: Extent3d) -> bool {
         let pixels = u64::from(size.width) * u64::from(size.height);
         self.estimated_ns_per_pixel > 0
-            && pixels
-                .saturating_mul(8)
+            && snapshot_bytes(size)
                 .saturating_add(ViewUniform::min_size().get())
                 <= self.max_bytes
             && pixels
@@ -68,6 +67,21 @@ pub(super) struct History {
     stamp: Stamp,
     pub(super) usable: bool,
     encoded: AtomicU8,
+    allocation: Option<DedicatedGpuReservation>,
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+        if let Some(allocation) = &mut self.allocation {
+            let texture = self.other.clone();
+            let uniform = self.uniform.clone();
+            allocation.destroy_after_use(move || {
+                trace!(texture = ?texture.id(), "release reflection history at queue completion");
+                texture.destroy();
+                uniform.destroy();
+            });
+        }
+    }
 }
 
 impl History {
@@ -96,6 +110,7 @@ pub(super) fn prepare(
         With<OpaqueSnapshot>,
     >,
     device: Res<RenderDevice>,
+    memory: Option<Res<ReflectionMemory>>,
     images: Res<RenderAssets<GpuImage>>,
     frame: Res<FrameCount>,
     cache: Res<PipelineCache>,
@@ -140,6 +155,10 @@ pub(super) fn prepare(
             std::mem::swap(texture, &mut old.other);
             std::mem::swap(view, &mut old.view);
         } else {
+            let bytes = snapshot_bytes(size) + ViewUniform::min_size().get();
+            let Some(mut allocation) = ReflectionMemory::reserve(memory.as_deref(), bytes) else {
+                continue;
+            };
             pipeline
                 .temporal
                 .get_or_init(|| cache.queue_render_pipeline(pipeline.temporal_descriptor.clone()));
@@ -150,6 +169,10 @@ pub(super) fn prepare(
                 usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
                 mapped_at_creation: false,
             });
+            if let Some(allocation) = &mut allocation {
+                allocation.confirm();
+                trace!(texture = ?other.id(), bytes = allocation.bytes(), "admit reflection history");
+            }
             *history = Some(History {
                 view: other.create_view(&TextureViewDescriptor::default()),
                 other,
@@ -157,6 +180,7 @@ pub(super) fn prepare(
                 stamp,
                 usable: false,
                 encoded: AtomicU8::new(0),
+                allocation,
             });
         }
     }

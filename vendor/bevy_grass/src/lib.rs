@@ -84,7 +84,7 @@ pub use far::{FarGrass, FarGrassMaterial, FarGrassPlugin, FarGrassUniform};
 pub use physics::{GrassColliderBounds, GrassColliderSystems, GrassInteractorFromCollider};
 pub use render::disjoint::{GrassAbsence, GrassDisjointness, GrassDisjointnessPlugin, GrassGeneration};
 pub use render::platform::GrassSupport;
-pub use render::view_memory::{GrassViewAllocation, set_grass_view_budget};
+pub use render::view_memory::set_grass_view_budget;
 pub use settings::{GrassQuality, GrassSettings, GrassShadows};
 pub use stats::{GpuStats, GrassDiagnostics, GrassStats, TableStats};
 pub use style_file::{GrassStyleFileError, GrassStyleFilePlugin, GrassStyleLoader};

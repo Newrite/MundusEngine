@@ -273,6 +273,16 @@ mod view_lods;
 
 pub(crate) fn install(app: &mut App, water: ExteriorWater) {
     app.add_plugins(OpaqueSnapshotPlugin);
+    if water.screen_reflections || water.planar_height_meters.is_some() {
+        let account = app
+            .world()
+            .resource::<Memory>()
+            .account(Consumer::Reflection, BackingKind::Dedicated);
+        bevy::pbr::set_reflection_export_budget(
+            app,
+            crate::memory::dedicated_render_budget(account),
+        );
+    }
     if water.screen_reflections {
         app.add_systems(Update, screen.after(crate::terrain::update));
     }
