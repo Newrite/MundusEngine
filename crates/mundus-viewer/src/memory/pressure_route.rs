@@ -1,0 +1,395 @@
+//! Opt-in acceptance route for the ordinary native streaming runtime.
+
+use std::{
+    collections::HashSet,
+    env, fs,
+    num::NonZeroU64,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use bevy::{app::AppExit, prelude::*};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use super::PoolSnapshot;
+
+const SCRIPT_ENV: &str = "MUNDUS_MEMORY_PRESSURE_SCRIPT";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Script {
+    ready_timeout_ms: NonZeroU64,
+    stages: Vec<Stage>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stage {
+    name: String,
+    phase: Phase,
+    #[serde(deserialize_with = "deserialize_limit")]
+    streaming_limit_bytes: Option<NonZeroU64>,
+    hold_frames: NonZeroU64,
+    hold_ms: Option<NonZeroU64>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Baseline,
+    Pressure,
+    Recovery,
+}
+
+fn deserialize_limit<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<NonZeroU64>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+impl Script {
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let script: Self = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        if script.stages.is_empty() {
+            return Err("at least one pressure route stage is required".into());
+        }
+        let mut names = HashSet::new();
+        for (index, stage) in script.stages.iter().enumerate() {
+            if stage.name.trim().is_empty() || !names.insert(stage.name.as_str()) {
+                return Err(format!("stage {index} must have a unique nonblank name"));
+            }
+            if matches!(stage.phase, Phase::Pressure) && stage.streaming_limit_bytes.is_none() {
+                return Err(format!("pressure stage {index} requires a streaming limit"));
+            }
+        }
+        Ok(script)
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct Readiness<'a> {
+    pub world_ready: bool,
+    pub mode: &'static str,
+    pub room: &'a str,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+}
+
+#[derive(Resource)]
+pub(super) struct PressureRoute {
+    script: Script,
+    started: Instant,
+    frame: u64,
+    stage: usize,
+    ready_frames: u8,
+    active: Option<ActiveStage>,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveStage {
+    started: Instant,
+    frame: u64,
+    snapshot: PoolSnapshot,
+}
+
+impl PressureRoute {
+    pub(super) fn from_env() -> Result<Option<Self>, String> {
+        let Some(path) = env::var_os(SCRIPT_ENV).map(PathBuf::from) else {
+            return Ok(None);
+        };
+        let bytes =
+            fs::read(&path).map_err(|error| format!("{SCRIPT_ENV} {}: {error}", path.display()))?;
+        let script = Script::parse(&bytes)
+            .map_err(|error| format!("{SCRIPT_ENV} {}: {error}", path.display()))?;
+        Ok(Some(Self::new(script, Instant::now())))
+    }
+
+    fn new(script: Script, started: Instant) -> Self {
+        Self {
+            script,
+            started,
+            frame: 0,
+            stage: 0,
+            ready_frames: 0,
+            active: None,
+        }
+    }
+
+    /// Observe after the streaming systems, then change the policy for the next Update.
+    /// The callback returns a snapshot with the newly applied limit.
+    pub(super) fn step(
+        &mut self,
+        now: Instant,
+        readiness: Readiness<'_>,
+        snapshot: PoolSnapshot,
+        apply_limit: impl FnOnce(Option<NonZeroU64>) -> PoolSnapshot,
+    ) -> Option<AppExit> {
+        let stage = self.script.stages.get(self.stage)?;
+        self.frame += 1;
+
+        if self.stage == 0 && self.active.is_none() {
+            let ready = readiness.world_ready
+                && snapshot.texture > 0
+                && snapshot.mesh > 0
+                && snapshot.texture_confirmed > 0
+                && snapshot.mesh_confirmed > 0
+                && snapshot.reserved > snapshot.pending.saturating_add(snapshot.retiring);
+            if now.duration_since(self.started)
+                >= Duration::from_millis(self.script.ready_timeout_ms.get())
+            {
+                let mut marker = self.marker("error", now, readiness, snapshot);
+                marker.error =
+                    Some("timed out waiting for the ordinary world and both streaming owners");
+                marker.emit();
+                self.stage = self.script.stages.len();
+                return Some(AppExit::error());
+            }
+            if !crate::spawn_capture::settled_for_capture(&mut self.ready_frames, ready) {
+                return None;
+            }
+            self.marker("ready", now, readiness, snapshot).emit();
+        }
+
+        let Some(active) = self.active else {
+            let snapshot = apply_limit(stage.streaming_limit_bytes);
+            let mut marker = self.marker("start", now, readiness, snapshot);
+            marker.stage = Some(self.stage_marker(stage));
+            marker.emit();
+            self.active = Some(ActiveStage {
+                started: now,
+                frame: self.frame,
+                snapshot,
+            });
+            return None;
+        };
+
+        let held_frames = self.frame - active.frame;
+        let held = now.duration_since(active.started);
+        let hold_ms = stage.hold_ms.map_or(0, NonZeroU64::get);
+        if held_frames < stage.hold_frames.get() || held < Duration::from_millis(hold_ms) {
+            return None;
+        }
+
+        let mut marker = self.marker("end", now, readiness, snapshot);
+        marker.stage = Some(self.stage_marker(stage));
+        marker.held_frames = Some(held_frames);
+        marker.held_ms = Some(held.as_millis());
+        marker.delta = Some(Delta::between(active.snapshot, snapshot));
+        marker.emit();
+        self.active = None;
+        self.stage += 1;
+        if self.stage == self.script.stages.len() {
+            self.marker("complete", now, readiness, snapshot).emit();
+            return Some(AppExit::Success);
+        }
+        None
+    }
+
+    fn marker<'a>(
+        &self,
+        event: &'static str,
+        now: Instant,
+        readiness: Readiness<'a>,
+        snapshot: PoolSnapshot,
+    ) -> Marker<'a> {
+        Marker {
+            event,
+            frame: self.frame,
+            elapsed_ms: now.duration_since(self.started).as_millis(),
+            snapshot,
+            stage: None,
+            readiness,
+            held_frames: None,
+            held_ms: None,
+            delta: None,
+            error: None,
+        }
+    }
+
+    fn stage_marker<'a>(&self, stage: &'a Stage) -> StageMarker<'a> {
+        StageMarker {
+            stage: self.stage,
+            name: &stage.name,
+            phase: stage.phase,
+            requested: stage.streaming_limit_bytes,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Marker<'a> {
+    event: &'static str,
+    frame: u64,
+    elapsed_ms: u128,
+    #[serde(flatten)]
+    snapshot: PoolSnapshot,
+    #[serde(flatten)]
+    stage: Option<StageMarker<'a>>,
+    #[serde(flatten)]
+    readiness: Readiness<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held_frames: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta: Option<Delta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'static str>,
+}
+
+impl Marker<'_> {
+    fn emit(&self) {
+        let json = serde_json::to_string(self).expect("pressure route marker is serializable");
+        info!("memory pressure route {json}");
+    }
+}
+
+#[derive(Serialize)]
+struct StageMarker<'a> {
+    stage: usize,
+    name: &'a str,
+    phase: Phase,
+    requested: Option<NonZeroU64>,
+}
+
+#[derive(Serialize)]
+struct Delta {
+    released: u64,
+    replacements: u64,
+    confirmed: u64,
+    texture_confirmed: u64,
+    mesh_confirmed: u64,
+}
+
+impl Delta {
+    fn between(start: PoolSnapshot, end: PoolSnapshot) -> Self {
+        Self {
+            released: end.released.saturating_sub(start.released),
+            replacements: end.replacements.saturating_sub(start.replacements),
+            confirmed: end.confirmed.saturating_sub(start.confirmed),
+            texture_confirmed: end
+                .texture_confirmed
+                .saturating_sub(start.texture_confirmed),
+            mesh_confirmed: end.mesh_confirmed.saturating_sub(start.mesh_confirmed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCRIPT: &str = r#"{
+        "ready_timeout_ms":1000,
+        "stages":[
+            {"name":"control","phase":"baseline","streaming_limit_bytes":null,"hold_frames":2,"hold_ms":20},
+            {"name":"shrink","phase":"pressure","streaming_limit_bytes":32,"hold_frames":1}
+        ]
+    }"#;
+
+    const READY: Readiness<'static> = Readiness {
+        world_ready: true,
+        mode: "game",
+        room: "room",
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+
+    const SNAPSHOT: PoolSnapshot = PoolSnapshot {
+        limit: 100,
+        hard_limit: 100,
+        reserved: 80,
+        pending: 0,
+        retiring: 0,
+        released: 0,
+        replacements: 0,
+        texture: 40,
+        mesh: 40,
+        texture_coverage_need: 0,
+        mesh_coverage_need: 0,
+        confirmed: 80,
+        texture_confirmed: 40,
+        mesh_confirmed: 40,
+    };
+
+    #[test]
+    fn rejects_invalid_stage_plans() {
+        for (old, new) in [
+            (r#""name":"shrink""#, r#""name":"control""#),
+            (r#""name":"shrink""#, r#""name":" ""#),
+            (r#""hold_frames":1"#, r#""hold_frames":0"#),
+            (
+                r#""streaming_limit_bytes":32"#,
+                r#""streaming_limit_bytes":null"#,
+            ),
+            (r#""streaming_limit_bytes":null,"#, ""),
+            (r#""hold_frames":1"#, r#""hold_frames":1,"unknown":true"#),
+        ] {
+            assert!(Script::parse(SCRIPT.replace(old, new).as_bytes()).is_err());
+        }
+        assert!(Script::parse(br#"{"ready_timeout_ms":1000,"stages":[]}"#).is_err());
+    }
+
+    #[test]
+    fn applies_each_cap_after_readiness_and_observes_both_hold_minima() {
+        let started = Instant::now();
+        let mut route = PressureRoute::new(Script::parse(SCRIPT.as_bytes()).unwrap(), started);
+        let at = |ms| started + Duration::from_millis(ms);
+        let no_change = |_| panic!("unexpected cap application");
+
+        for ms in 0..3 {
+            assert_eq!(route.step(at(ms), READY, SNAPSHOT, no_change), None);
+        }
+        assert_eq!(
+            route.step(at(3), READY, SNAPSHOT, |limit| {
+                assert_eq!(limit, None);
+                SNAPSHOT
+            }),
+            None
+        );
+        assert_eq!(route.step(at(4), READY, SNAPSHOT, no_change), None);
+        assert_eq!(route.step(at(5), READY, SNAPSHOT, no_change), None);
+        assert_eq!(route.stage, 0);
+        assert_eq!(route.step(at(23), READY, SNAPSHOT, no_change), None);
+        assert_eq!(route.stage, 1);
+
+        let capped = PoolSnapshot {
+            limit: 32,
+            hard_limit: 32,
+            ..SNAPSHOT
+        };
+        assert_eq!(
+            route.step(at(24), READY, SNAPSHOT, |limit| {
+                assert_eq!(limit, NonZeroU64::new(32));
+                capped
+            }),
+            None
+        );
+        assert_eq!(
+            route.step(at(25), READY, capped, no_change),
+            Some(AppExit::Success)
+        );
+        assert_eq!(route.step(at(26), READY, capped, no_change), None);
+    }
+
+    #[test]
+    fn never_applies_a_cap_if_one_stream_has_only_pending_reservations() {
+        let started = Instant::now();
+        let mut route = PressureRoute::new(Script::parse(SCRIPT.as_bytes()).unwrap(), started);
+        let pending = PoolSnapshot {
+            pending: 40,
+            confirmed: 40,
+            mesh_confirmed: 0,
+            ..SNAPSHOT
+        };
+        let no_change = |_| panic!("unexpected cap application");
+        for _ in 0..4 {
+            assert_eq!(route.step(started, READY, pending, no_change), None);
+        }
+        let deadline = started + Duration::from_millis(1000);
+        assert_eq!(
+            route.step(deadline, READY, pending, no_change),
+            Some(AppExit::error())
+        );
+    }
+}
