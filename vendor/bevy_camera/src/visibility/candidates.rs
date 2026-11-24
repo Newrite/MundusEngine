@@ -602,15 +602,22 @@ impl CpuVisibilitySelectionStats {
 /// Each list has its own work even when a camera owns several lists or roots.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CpuVisibilityScopeSection {
+    /// The current list selected by the representation owner.
     Selected,
+    /// Ordinary candidates inside the scope that remain independent.
     Residual,
+    /// Additional representatives still being prepared.
     Staged,
 }
 
+/// Executed direct candidate checks for one declared list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CpuVisibilityScopeVisit {
+    /// The owner's retained scope key.
     pub key: NonZeroU64,
+    /// Which list supplied the candidate IDs.
     pub section: CpuVisibilityScopeSection,
+    /// ID requests and resolved source and representative visits.
     pub stats: CpuVisibilitySelectionStats,
 }
 
@@ -624,6 +631,7 @@ pub struct CpuVisibilityScopeStats {
 }
 
 impl CpuVisibilityScopeStats {
+    /// Keyed lists in the order they were checked.
     pub fn sections(&self) -> &[CpuVisibilityScopeVisit] {
         &self.sections
     }
