@@ -6,20 +6,6 @@ use std::{
     path::Path,
 };
 
-pub(super) struct PlanarPoses {
-    pub identity: std::sync::Weak<[bevy::math::Affine3A]>,
-    pub max_scale: f64,
-}
-
-impl PlanarPoses {
-    pub fn new(instances: &bevy::pbr::StaticMeshInstances) -> Self {
-        Self {
-            identity: instances.pose_lifetime(),
-            max_scale: instances.max_scale(),
-        }
-    }
-}
-
 pub(super) struct SpatialDraw {
     pub bounds: [Vec3; 2],
     pub widths: Vec3,
@@ -28,7 +14,6 @@ pub(super) struct SpatialDraw {
     pub main_pixels: u32,
     pub main_forest_lod: u8,
     pub members: Vec<usize>,
-    pub poses: std::sync::Weak<[bevy::math::Affine3A]>,
     pub main_detail: Option<AssetId<Mesh>>,
 }
 
@@ -37,7 +22,6 @@ impl SpatialDraw {
         bounds: Aabb,
         widths: Vec3,
         count: u32,
-        poses: std::sync::Weak<[bevy::math::Affine3A]>,
     ) -> Self {
         let center = Vec3::from(bounds.center);
         let half = Vec3::from(bounds.half_extents);
@@ -52,7 +36,6 @@ impl SpatialDraw {
             main_pixels: 0,
             main_forest_lod: 0,
             members: Vec::with_capacity(count as usize),
-            poses,
             main_detail: None,
         }
     }

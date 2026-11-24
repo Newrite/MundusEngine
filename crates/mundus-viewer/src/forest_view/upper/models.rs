@@ -106,6 +106,10 @@ impl ModelAllocation {
         image: ModelImage,
     ) -> Option<ForestDirectionalModel> {
         let canonical = self.range.canonical_rows()?.clone();
+        let poses = self.range.pose_lifetime();
+        if !poses.ptr_eq(&storage.pose_lifetime()) {
+            return None;
+        }
         let alpha = match (self.recipe.alpha, image) {
             (BaseAlpha::Opaque {}, _) => ForestDirectionalAlpha::Opaque,
             (BaseAlpha::Mask { cutoff }, ModelImage::Texture(image, texture)) =>
@@ -120,7 +124,7 @@ impl ModelAllocation {
                     material: self.material.id(),
                     members: self.rows,
                 },
-                poses: storage.pose_lifetime(),
+                poses: poses.clone(),
                 canonical,
                 alpha,
             }

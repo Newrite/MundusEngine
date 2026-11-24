@@ -66,12 +66,14 @@ pub(crate) struct ForestSourceInput<'a> {
     pub bases: &'a GroupPlacementBases,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ForestSourceDraw {
     pub entity: Entity,
     pub mesh: Option<AssetId<Mesh>>,
     pub material: AssetId<StandardMaterial>,
     pub instances: u32,
+    pub(crate) poses: Option<Weak<[bevy::math::Affine3A]>>,
+    pub(crate) mesh_slot: Option<usize>,
     pub(super) bucket: usize,
 }
 
@@ -948,6 +950,8 @@ impl ForestSourcePartition {
             material,
             bucket,
             instances: draw_instances(draws, address.draw),
+            poses: draws.static_draws.poses(address.draw).cloned(),
+            mesh_slot: draws.static_draws.mesh_slot(address.draw),
         })
     }
 
@@ -971,6 +975,8 @@ impl ForestSourcePartition {
                         mesh,
                         material,
                         instances: draw_instances(draws, draw),
+                        poses: draws.static_draws.poses(draw).cloned(),
+                        mesh_slot: draws.static_draws.mesh_slot(draw),
                         bucket,
                     }
                 })

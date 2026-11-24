@@ -228,6 +228,11 @@ impl StaticMeshShadowLods {
         self.primary_frame == Some(frame) && self.primary.entity == Some(view)
     }
 
+    pub(crate) fn has_receiver_refinement(&self, view: Entity, frame: u32) -> bool {
+        self.primary_current(view, frame)
+            && self.primary.groups.as_ref().is_some_and(|groups| !groups.is_empty())
+    }
+
     /// The early selector sealed this exact view in this frame, including a source fallback.
     pub fn current_candidate(
         &self,
