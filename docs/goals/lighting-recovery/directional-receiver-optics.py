@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import re
+import runpy
 
 import numpy as np
 
@@ -273,18 +274,54 @@ def projected_taps(clip, planes, points, depth_guard, radius):
     return results
 
 
+def stock_preflight(arm, band):
+    capture = runpy.run_path(str(Path(__file__).with_name("directional-resident-qualify.py")))["capture"]
+    sample = capture(arm)
+    summary = sample["summary"]
+    require(not sample["config"]["static_shadow_lod"].get("near_receiver_refinement"),
+            "stock preflight expects the refinement record absent")
+    require(abs(summary["sun_elevation_degrees"] - 5) < 0.001, "stock transform is not at five degrees")
+    low, high = band
+    c2, c3 = summary["split_far_m"]
+    require(c2 < low < high < c3, "preflight interval must be strictly C3-only")
+    path = arm / "receiver-fixture.json"
+    require(write_digest(path) == summary["fixture_sha256"], "stock preflight fixture fingerprint mismatch")
+    fixture = load_fixture(path)
+    samples = submitted_pair(arm, summary)
+    camera, _, _, _ = matched_camera(summary["pose"], (3440, 1440))
+    clip = np.asarray(summary["clip"]).reshape((4, 4), order="F")
+    checks = {}
+    for role in ("receiver", "control"):
+        world = np.array(samples[role]["world"])
+        delta = float(np.linalg.norm(world - fixture[role]))
+        depth = float(np.dot(world - camera[:3, 3], -camera[:3, 2]))
+        u, v, z, _ = clip @ np.r_[world, 1.]
+        checks[role] = {
+            "world_error_m": delta, "view_depth_m": depth, "under_c3_interval": low < depth < high,
+            "unbiased_c3_texel": [float(1024 * (1 + u)), float(1024 * (1 - v))],
+            "unbiased_c3_reverse_z": float(z),
+        }
+    hit = all(row["world_error_m"] <= 5 and row["under_c3_interval"] for row in checks.values())
+    return {"status": "stock_authored_surfaces_verified" if hit else "stock_missed_authored_surfaces",
+            "flight_row": summary["flight_row"], "physical_epoch": summary["epoch"], "camera_pose": summary["pose"],
+            "receiver_span_m": band, "samples": samples, "checks": checks}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="matched native low-sun West qualification root")
+    parser.add_argument("root", type=Path, help="root containing the native A, B and A2 capture arms")
+    parser.add_argument("--stock-preflight", nargs=2, metavar=("NEAR_M", "FAR_M"), type=float,
+                        help="prove actual stock surface depth in A before launching B and A2")
     args = parser.parse_args()
+    output = args.root / ("receiver-preflight.json" if args.stock_preflight else "receiver-reprojection.json")
     try:
-        report = compare(args.root)
+        report = stock_preflight(args.root / "A", args.stock_preflight) if args.stock_preflight else compare(args.root)
     except (OSError, ValueError, KeyError, IndexError) as error:
         report = {"status": "not_confirmed", "error": str(error)}
-    output = args.root / "receiver-reprojection.json"
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"{report['status']} ({output})")
-    return report["status"] == "not_confirmed"
+    return (report["status"] != "stock_authored_surfaces_verified" if args.stock_preflight
+            else report["status"] == "not_confirmed")
 
 
 if __name__ == "__main__":
