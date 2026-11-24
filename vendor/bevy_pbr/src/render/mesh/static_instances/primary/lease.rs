@@ -1682,6 +1682,26 @@ impl StaticMeshPrimarySteady {
     pub fn receipt(&self, eye: Entity, id: MainEntity) -> Option<StaticMeshRangeReceipt> {
         self.active(eye, id)?.receipt(id)
     }
+    /// Traverse only current physical leased draws, using the promotion in place of its incumbent.
+    pub fn physical_indexed_draw_receipts(
+        &self,
+        eye: Entity,
+    ) -> impl Iterator<Item = (MainEntity, u32, StaticMeshRangeReceipt)> + '_ {
+        self.eyes
+            .iter()
+            .filter(move |(key, _)| key.0 == eye)
+            .filter_map(|(_, state)| state.effective())
+            .flat_map(|active| {
+                active.proof.buckets.iter().filter_map(move |bucket| {
+                    let receipt = active.receipt(bucket.main)?;
+                    receipt.draws.iter().any(|&count| count != 0).then_some((
+                        bucket.main,
+                        bucket.indices.end - bucket.indices.start,
+                        receipt,
+                    ))
+                })
+            })
+    }
     pub fn submitted_current(
         &self,
         eye: Entity,

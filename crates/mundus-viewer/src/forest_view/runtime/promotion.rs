@@ -159,6 +159,10 @@ pub(super) struct ExtractedPreview {
 }
 
 impl ExtractedPreview {
+    pub(super) fn cut(&self) -> &PreparedCut {
+        &self.target.target
+    }
+
     pub(super) fn prepare(
         &mut self,
         steady: &mut StaticMeshPrimarySteady,

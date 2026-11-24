@@ -3,7 +3,7 @@
 mod canonical;
 mod cpu_receipt;
 mod directional;
-mod driver;
+pub(crate) mod driver;
 mod grazing;
 mod mirror;
 mod models;

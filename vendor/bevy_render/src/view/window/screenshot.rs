@@ -131,6 +131,13 @@ struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
 #[derive(Resource, Deref, DerefMut, Default)]
 struct RenderScreenshotsPrepared(EntityHashMap<ScreenshotPreparedState>);
 
+/// Whether this main-world request owns a screenshot attachment for this render frame.
+pub fn screenshot_is_prepared(world: &World, request: Entity) -> bool {
+    world
+        .get_resource::<RenderScreenshotsPrepared>()
+        .is_some_and(|prepared| prepared.contains_key(&request))
+}
+
 #[derive(Resource, Deref, DerefMut)]
 struct RenderScreenshotsSender(Sender<(Entity, Image)>);
 

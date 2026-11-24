@@ -1,4 +1,5 @@
 mod fixture;
+mod panorama;
 pub(crate) use fixture::Fixture;
 
 use std::{
@@ -97,6 +98,9 @@ pub(crate) fn install(
             .add_systems(Update, fixture::drive_motion.before(crate::portal::advance));
     }
     let complete = Arc::new(AtomicBool::new(false));
+    if !capture_ao && std::env::var("MUNDUS_FOREST_PANORAMA_CENSUS").as_deref() == Ok("1") {
+        panorama::install(app);
+    }
     let ambient_occlusion = capture_ao.then(|| {
         let mut readback = ScreenSpaceAmbientOcclusionReadback::default();
         if std::env::var("MUNDUS_CAPTURE_AO_GUIDES").as_deref() == Ok("1") {
@@ -132,6 +136,7 @@ struct CaptureStreams<'w> {
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
     fixture: Option<ResMut<'w, fixture::Run>>,
     viewport: Option<ResMut<'w, crate::render::viewport_depth::ViewportDepth>>,
+    panorama: Option<Res<'w, panorama::Panorama>>,
 }
 
 fn request_capture(
@@ -197,6 +202,7 @@ fn request_capture(
         diagnostics,
         mut fixture,
         mut viewport,
+        panorama,
     } = streams;
     let wait_for_terrain = capture.wait_for_terrain;
     let ray_ready = capture.ray_ready(ray.as_deref())
@@ -298,13 +304,26 @@ fn request_capture(
         }
         return;
     }
-    commands.spawn(Screenshot::primary_window()).observe(
+    let mut screenshot = commands.spawn(Screenshot::primary_window());
+    let panorama = panorama.as_deref().cloned();
+    let request = screenshot.id();
+    if let Some(census) = &panorama {
+        census.request(request, eye);
+    }
+    screenshot.observe(
         move |mut screenshot: On<ScreenshotCaptured>,
               mut capture: ResMut<SpawnCapture>,
               mut exit: MessageWriter<AppExit>| {
             let image = std::mem::take(&mut screenshot.image);
             match capture.receive(image) {
                 Ok(true) => {
+                    if let Some(census) = &panorama
+                        && let Err(error) = census.save(screenshot.entity, &capture.path)
+                    {
+                        error!("spawn capture forest census failed: {error}");
+                        exit.write(AppExit::error());
+                        return;
+                    }
                     info!("spawn capture receipt mesh_frame={frame}");
                     info!("spawn capture saved: {}", capture.path.display());
                     exit.write(AppExit::Success);

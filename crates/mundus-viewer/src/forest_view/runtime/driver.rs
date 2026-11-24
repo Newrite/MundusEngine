@@ -1113,7 +1113,7 @@ fn detach(
 }
 
 #[derive(Resource, Default)]
-struct Extracted {
+pub(crate) struct Extracted {
     probes: Vec<ModelProbe>,
     targets: Vec<RenderTargetCut>,
     previews: Vec<RenderPreview>,
@@ -1157,6 +1157,34 @@ struct RenderTargetCut {
 struct StockControlFrame {
     scope: super::cpu_receipt::StockControl,
     prepared: Mutex<Option<(usize, usize)>>,
+}
+
+impl Extracted {
+    /// One owner per representative, across both the incumbent and dark/wide preview.
+    pub(crate) fn panorama_aliases(
+        &self,
+        camera: Entity,
+        eye: Entity,
+        app_frame: u32,
+    ) -> Option<BTreeMap<Entity, (HlodNode, u32)>> {
+        if self.application_frame != app_frame {
+            return None;
+        }
+        let cuts = self.targets.iter()
+            .filter(|target| target.camera == camera && target.eye == eye && !target.reflected)
+            .map(|target| target.attachment.pending.cut().as_ref())
+            .chain(self.previews.iter()
+                .filter(|entry| entry.preview.cut().scope().eye == camera)
+                .map(|entry| entry.preview.cut()));
+        let mut aliases = BTreeMap::new();
+        for model in cuts.flat_map(|cut| cut.models().iter()) {
+            let label = (model.node, model.indices_per_instance);
+            if aliases.insert(model.representative, label).is_some_and(|prior| prior != label) {
+                return None;
+            }
+        }
+        Some(aliases)
+    }
 }
 
 fn extract(

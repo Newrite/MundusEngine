@@ -3,7 +3,9 @@ mod shadow_lods;
 mod paired_cards;
 mod masked_shadow;
 mod planar_lods;
+mod indexed_color_draws;
 mod stock_planar_lods;
+pub use indexed_color_draws::{IndexedColorDraw, IndexedColorDraws};
 pub use planar_lods::PlanarMeshLods;
 pub use planar_lods::{
     MainViewMeshLod, MainViewMeshLodCamera, MainViewSingletonLod, install_main_view_mesh_lods,
@@ -4936,7 +4938,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
                     pipelines,
                 )
             },
-            |_, _, _| {},
+            |_, _, _, _, _, _| {},
         )
     }
 }
@@ -4996,6 +4998,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         MeshGeometryParams,
         Option<SRes<StockPlanarLods>>,
         SRes<RenderMaterialInstances>,
+        Option<SRes<IndexedColorDraws>>,
     );
     type ViewQuery = (
         Entity,
@@ -5009,7 +5012,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         item: &P,
         (view, preprocess, main_eye, direct): ROQueryItem<Self::ViewQuery>,
         item_query: Option<Option<&'w MainViewMeshLod>>,
-        (params, stock, materials): SystemParamItem<'w, '_, Self::Param>,
+        (params, stock, materials, census): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let phase = stock.as_deref().and_then(|stock| stock.phase::<P>(view));
@@ -5046,9 +5049,23 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                 };
                 Self::color_geometry_override(source, main, planar, meshes, allocator)
             },
-            |mesh, count, instances| {
-                if let Some(phase) = phase {
+            |source, mesh, count, instances, planar_range, rendered| {
+                if planar_range && let Some(phase) = phase {
                     phase.record(choice, mesh, count, instances);
+                }
+                if let Some(census) = census.as_deref()
+                    && census.eye() == Some(view)
+                    && let Some(phase) = stock_planar_lods::static_color_phase::<P>()
+                {
+                    census.record(IndexedColorDraw {
+                        representative: item.main_entity(),
+                        source,
+                        mesh,
+                        phase,
+                        count,
+                        instances,
+                        triangle_list: rendered.primitive_topology() == PrimitiveTopology::TriangleList,
+                    });
                 }
             },
         )
@@ -5097,7 +5114,7 @@ impl DrawMesh {
             &'w MeshAllocator,
             &'w PipelineCache,
         ) -> Option<ShadowDrawGeometry<'w>>,
-        submitted_static: impl FnOnce(AssetId<Mesh>, u32, u32),
+        mut submitted: impl FnMut(AssetId<Mesh>, AssetId<Mesh>, u32, u32, bool, &'w RenderMesh),
     ) -> RenderCommandResult {
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if
@@ -5155,6 +5172,7 @@ impl DrawMesh {
                     return false;
                 }
                 static_instances.record_partition_draw::<P>(item.main_entity(), bit, instances, count);
+                submitted(mesh_asset_id, geometry.id, count, instances, false, geometry.mesh);
                 true
             };
             let ok = match frontier {
@@ -5182,7 +5200,7 @@ impl DrawMesh {
                         mesh = ?geometry.id, first = instances.start, end = instances.end,
                         index_count = count, "submitted static indexed range");
                 }
-                submitted_static(geometry.id, count, instances.end - instances.start);
+                submitted(mesh_asset_id, geometry.id, count, instances.end - instances.start, true, geometry.mesh);
             }
             return RenderCommandResult::Success;
         }
@@ -5224,6 +5242,7 @@ impl DrawMesh {
                             batch_range.clone(),
                         );
                         static_instances.observe_primary::<P>(range_eye, item.main_entity(), *count, batch_range.end - batch_range.start);
+                        submitted(mesh_asset_id, geometry.id, *count, batch_range.end - batch_range.start, false, geometry.mesh);
                     }
                     PhaseItemExtraIndex::IndirectParametersIndex {
                         range: indirect_parameters_range,
