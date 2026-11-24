@@ -4,7 +4,7 @@ use crate::{
     check_node, invalid, validate_key,
 };
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufWriter, Write},
     path::{Component, Path, PathBuf},
@@ -18,6 +18,7 @@ const SHARD_TARGET: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub struct PublishStats {
     pub reused_entries: usize,
+    /// Logical entries written, including aliases of a written range.
     pub written_entries: usize,
     /// Bytes streamed into candidate shards, excluding catalog metadata.
     pub written_bytes: u64,
@@ -349,13 +350,16 @@ pub struct DeltaPublication<'a> {
     pub expected_marker: Option<ResourceFingerprint>,
     pub changed: &'a [&'a str],
     pub removed: &'a [&'a str],
+    /// Each (key, source key) names a second catalog entry for a payload
+    /// written by this delta. The source key must be in `changed`.
+    pub aliases: &'a [(&'a str, &'a str)],
     /// Includes candidate shard bytes and the complete new catalog encoding.
     pub max_written_bytes: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct DeltaPublishStats {
-    /// Reuse counts retained catalog entries. Written bytes count every staged payload.
+    /// Reuse counts retained catalog entries. Written bytes count physical payloads.
     pub entries: PublishStats,
     pub removed_entries: usize,
     pub catalog_bytes: u64,
@@ -478,15 +482,34 @@ fn write_delta(
     current: Current<'_>,
 ) -> io::Result<DeltaPublishStats> {
     validate_key(delta.marker)?;
-    let mut keys = BTreeSet::new();
-    for &key in delta.changed.iter().chain(delta.removed) {
+    let mut keys = BTreeMap::new();
+    let staged_or_removed = delta
+        .changed
+        .iter()
+        .chain(delta.removed)
+        .map(|&key| (key, None));
+    let aliases = delta
+        .aliases
+        .iter()
+        .map(|&(key, source)| (key, Some(source)));
+    for (key, source) in staged_or_removed.chain(aliases) {
         validate_key(key)?;
-        if !keys.insert(key) {
+        if keys.insert(key, source).is_some() {
             return Err(argument("duplicate or conflicting delta key"));
         }
     }
     if !keys.is_empty() && !delta.changed.contains(&delta.marker) {
         return Err(argument("a delta must replace its manifest marker"));
+    }
+    for &key in delta.removed {
+        keys.remove(key);
+    }
+    if delta
+        .aliases
+        .iter()
+        .any(|&(_, source)| keys.get(source) != Some(&None))
+    {
+        return Err(argument("delta alias needs a staged source key"));
     }
     let (output, _lock, previous) = open_for_publish(staged, output, current)?;
     current.check()?;
@@ -505,19 +528,18 @@ fn write_delta(
     }
     for &key in delta.removed {
         stats.removed_entries += usize::from(next.remove(key).is_some());
-        keys.remove(key);
     }
     // The remaining keys are replacements in stable packing order.
-    for &key in &keys {
+    for &key in keys.keys() {
         next.remove(key);
     }
     stats.entries.reused_entries = next.len();
 
-    for &key in &keys {
+    for &key in keys.keys() {
         let prefix = format!("{key}/");
         if key
             .match_indices('/')
-            .any(|(i, _)| next.contains_key(&key[..i]) || keys.contains(&key[..i]))
+            .any(|(i, _)| next.contains_key(&key[..i]) || keys.contains_key(&key[..i]))
             || next
                 .range(prefix.clone()..)
                 .next()
@@ -527,7 +549,10 @@ fn write_delta(
         }
     }
     let mut pending = None;
-    for key in keys {
+    for (key, source) in keys {
+        if source.is_some() {
+            continue;
+        }
         current.check()?;
         let mut input = staged.locate(key)?;
         if input.len > delta.max_written_bytes - stats.entries.written_bytes {
@@ -545,6 +570,14 @@ fn write_delta(
     }
     if let Some(shard) = pending {
         shard.finish(&output, &mut next, &mut stats.entries, mode)?;
+    }
+    for &(key, source) in delta.aliases {
+        let entry = next
+            .get(source)
+            .expect("staged alias source was written")
+            .clone();
+        next.insert(key.to_owned(), entry);
+        stats.entries.written_entries += 1;
     }
     if mode == Publication::Strict
         && next.get(delta.marker).map(entry_fingerprint) == delta.expected_marker
@@ -610,6 +643,7 @@ mod tests {
                         expected_marker: Some(expected_marker),
                         changed: &[marker],
                         removed: &[],
+                        aliases: &[],
                         max_written_bytes: 1 << 20,
                     },
                     || {

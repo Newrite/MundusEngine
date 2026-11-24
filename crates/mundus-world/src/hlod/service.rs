@@ -587,6 +587,7 @@ impl HlodBuild {
             expected_marker: service.predecessor.map(Into::into),
             changed: &changed,
             removed: &removed,
+            aliases: &[],
             max_written_bytes: service.grant.write_bytes,
         };
         let stats = publish_staged_delta(stage.as_ref(), &service.output, delta, current)?;

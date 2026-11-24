@@ -164,6 +164,7 @@ pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Bo
             expected_marker: None,
             changed: &changed,
             removed: &[],
+            aliases: &[],
             max_written_bytes: recipe.limits.write_bytes.get(),
         },
     )?;

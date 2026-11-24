@@ -393,6 +393,7 @@ impl PreparedNodePacketBatch {
                 expected_marker: self.predecessor.map(Into::into),
                 changed: &changed,
                 removed: &[],
+                aliases: &[],
                 max_written_bytes: self.write_bytes,
             },
             Some(&current),

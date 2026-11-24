@@ -614,6 +614,7 @@ impl Resolution<'_> {
         let stage = tempfile::tempdir().map_err(|e| resource_io("placement seed stage", e))?;
         let mut left = self.budget.staged_bytes;
         let mut keys = Vec::new();
+        let mut aliases = Vec::new();
         let mut buckets = BTreeMap::<u8, BTreeMap<String, PlacementPageId>>::new();
         let mut put = |key: &str, bytes: &[u8]| -> io::Result<()> {
             stage_bytes(stage.path(), key, bytes, &mut left).map_err(io::Error::other)?;
@@ -627,30 +628,36 @@ impl Resolution<'_> {
         let has_cooked_bodies = self.has_cooked_bodies();
         let index_resource = index_key(&self.prefix);
         let environment_resource = environment_key(&self.prefix);
+        let unmodified = effective_scene.is_none();
         write_located_pages(
             scene,
             world,
             self.space,
             &geometry,
             &mut |key, bytes| {
-                if effective_scene.is_none() {
-                    put(key, bytes)?;
-                    if key == index_resource {
-                        index = Some(fingerprint(bytes).into());
-                    }
-                }
                 if key == environment_resource {
                     environment = Some(fingerprint(bytes));
+                    if unmodified {
+                        put(key, bytes)?;
+                    }
                     return Ok(());
                 }
                 if key == index_resource {
                     base_index = Some(fingerprint(bytes).into());
+                    if unmodified {
+                        index = base_index;
+                    }
                     if has_cooked_bodies {
                         canonical_index =
                             Some(decode::<PageIndex>(bytes).map_err(io::Error::other)?);
                     }
                 }
-                put(&canonical_key(&self.prefix, key), bytes)
+                let canonical = canonical_key(&self.prefix, key);
+                put(&canonical, bytes)?;
+                if unmodified {
+                    aliases.push((key.to_owned(), canonical));
+                }
+                Ok(())
             },
             |p, id| {
                 buckets
@@ -718,7 +725,11 @@ impl Resolution<'_> {
                 .max_placements
                 .saturating_mul(2)
                 .saturating_add(261);
-            let keys_kept: BTreeSet<_> = keys.iter().map(String::as_str).collect();
+            let keys_kept: BTreeSet<_> = keys
+                .iter()
+                .map(String::as_str)
+                .chain(aliases.iter().map(|(key, _)| key.as_str()))
+                .collect();
             let removed = previous
                 .previous
                 .packed_directory_keys(&self.prefix, max_keys)
@@ -732,11 +743,16 @@ impl Resolution<'_> {
         };
         let changed: Vec<_> = keys.iter().map(String::as_str).collect();
         let removed: Vec<_> = removed.iter().map(String::as_str).collect();
+        let aliases: Vec<_> = aliases
+            .iter()
+            .map(|(key, source)| (key.as_str(), source.as_str()))
+            .collect();
         let delta = DeltaPublication {
             marker: &key,
             expected_marker,
             changed: &changed,
             removed: &removed,
+            aliases: &aliases,
             max_written_bytes: self.budget.published_bytes,
         };
         if !current.is_current() {

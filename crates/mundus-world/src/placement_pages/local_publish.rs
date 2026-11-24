@@ -369,6 +369,7 @@ impl Store {
                     expected_marker: self.marker,
                     changed: &changed.iter().map(String::as_str).collect::<Vec<_>>(),
                     removed: &removed.iter().map(String::as_str).collect::<Vec<_>>(),
+                    aliases: &[],
                     max_written_bytes: budget.published_bytes,
                 },
             )

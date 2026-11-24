@@ -14,6 +14,7 @@ fn patch<'a>(
         expected_marker,
         changed,
         removed,
+        aliases: &[],
         max_written_bytes,
     }
 }
@@ -24,6 +25,63 @@ fn snapshot(path: &Path) -> io::Result<Vfs> {
 
 fn marker(vfs: &Vfs) -> io::Result<Option<ResourceFingerprint>> {
     Ok(Some(vfs.resource_fingerprint(MARKER, 0)?.fingerprint))
+}
+
+#[test]
+fn delta_aliases_share_written_bytes_and_allow_independent_replacement() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let staged = root.path().join("source");
+    let output = root.path().join("derived");
+    fs::create_dir(&staged)?;
+    let source = Vfs::new(vec![Mount::loose(&staged)?]);
+    let payload = b"canonical placement body";
+    fs::write(staged.join(MARKER), b"g0")?;
+    fs::write(staged.join("canonical"), payload)?;
+    let first = publish_delta(
+        &source,
+        &output,
+        DeltaPublication {
+            aliases: &[("effective", "canonical")],
+            ..patch(None, &[MARKER, "canonical"], &[], 4096)
+        },
+    )?;
+    assert_eq!(first.entries.written_entries, 3);
+    assert_eq!(first.entries.written_bytes, payload.len() as u64 + 2);
+    let old = snapshot(&output)?;
+    assert_eq!(old.read("effective")?, payload);
+    assert_eq!(
+        old.resource_fingerprint("effective", 0)?.fingerprint,
+        old.resource_fingerprint("canonical", 0)?.fingerprint,
+    );
+
+    fs::write(staged.join(MARKER), b"g1")?;
+    fs::write(staged.join("effective"), b"replacement")?;
+    for aliases in [
+        [("other", "canonical")], // An alias cannot refer to a retained key.
+        [("effective/child", "effective")], // The normal namespace rules apply.
+    ] {
+        let failure = publish_delta(
+            &source,
+            &output,
+            DeltaPublication {
+                aliases: &aliases,
+                ..patch(marker(&old)?, &[MARKER, "effective"], &[], 4096)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(marker(&snapshot(&output)?)?, marker(&old)?);
+    }
+    publish_delta(
+        &source,
+        &output,
+        patch(marker(&old)?, &[MARKER, "effective"], &[], 4096),
+    )?;
+    let new = snapshot(&output)?;
+    assert_eq!(new.read("canonical")?, payload);
+    assert_eq!(new.read("effective")?, b"replacement");
+    assert_eq!(old.read("effective")?, payload);
+    Ok(())
 }
 
 #[test]

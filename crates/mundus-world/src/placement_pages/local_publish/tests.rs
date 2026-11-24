@@ -533,7 +533,37 @@ fn persistent_pages_cold_from_ordinary_source_and_warm_local_mod_restoration() {
     let base = source
         .resolve("coast", &assets, &root, limits(1 << 21), || true)
         .unwrap();
-    assert!(base.reads.canonical_scene_bytes > 0 && base.publication.is_some());
+    assert!(base.reads.canonical_scene_bytes > 0);
+    let stats = base.publication.as_ref().unwrap();
+    let logical_bytes: u64 = base
+        .pages
+        .bodies
+        .keys()
+        .unwrap()
+        .iter()
+        .map(|key| base.pages.bodies.resource_len(key).unwrap())
+        .sum();
+    let shared_bytes = base.pages.index_fingerprint().len
+        + base
+            .pages
+            .pages()
+            .iter()
+            .map(PlacementPage::byte_len)
+            .sum::<u64>();
+    assert_eq!(stats.entries.written_bytes + shared_bytes, logical_bytes);
+    let mut exact_grant = limits(1 << 21);
+    exact_grant.staged_bytes = stats.entries.written_bytes;
+    exact_grant.published_bytes = stats.entries.written_bytes + stats.catalog_bytes;
+    let independently_seeded = source
+        .resolve(
+            "coast",
+            &assets,
+            &temp.path().join("tight-cache"),
+            exact_grant,
+            || true,
+        )
+        .unwrap();
+    assert_eq!(independently_seeded.authority, base.authority);
     assert_eq!(
         base.pages.read_metadata().unwrap().water_surfaces,
         scene.water_surfaces
@@ -543,6 +573,10 @@ fn persistent_pages_cold_from_ordinary_source_and_warm_local_mod_restoration() {
         .resolve("coast", &assets, &root, limits(0), || true)
         .unwrap();
     assert_eq!(warm.authority, base.authority);
+    assert_eq!(
+        warm.pages.index_fingerprint(),
+        base.pages.index_fingerprint()
+    );
     assert!(warm.publication.is_none() && warm.reads.metadata_bytes > 0);
 
     let lower = mod_mount(
@@ -732,6 +766,7 @@ fn persistent_pages_private_repair_reauthenticates_mods_and_loses_stale_cas() {
             expected_marker: Some(old.resource_fingerprint(&state, 0).unwrap().fingerprint),
             changed: &[&state, &obsolete, unrelated],
             removed: &[],
+            aliases: &[],
             max_written_bytes: 1 << 20,
         },
     )
