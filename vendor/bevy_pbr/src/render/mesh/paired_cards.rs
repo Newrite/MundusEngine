@@ -23,12 +23,37 @@ struct Variant {
     accepts_uv0: bool,
 }
 
+/// Provenance of one immutable alternate index stream, within its source mesh ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairedIndexCertificate {
+    /// Allocation generation that supplied the validated source geometry.
+    pub generation: u64,
+    /// Number of indices in the alternate stream.
+    pub count: u32,
+    /// Digest of the little-endian index stream.
+    pub digest: [u8; 32],
+}
+
+impl PairedIndexCertificate {
+    fn bytes(self) -> u64 {
+        u64::from(self.count) * size_of::<u32>() as u64
+    }
+}
+
+/// A current certificate with optional upload input.
+pub struct PairedIndexSource {
+    /// Identity retained by an already uploaded GPU index buffer.
+    pub certificate: PairedIndexCertificate,
+    /// Available CPU indices for uploading a missing buffer.
+    pub indices: Option<Arc<[u32]>>,
+}
+
 /// Prepared inputs for one direct directional shadow view.
 pub struct PairedShadowView<'a> {
     /// Physical shadow view owned by the current main camera or linked mirror.
     pub entity: Entity,
-    /// Exact index streams keyed by the effective resident mesh.
-    pub sources: &'a HashMap<AssetId<Mesh>, Arc<[u32]>>,
+    /// Effective meshes selected in this view, with sources supplied separately.
+    pub sources: &'a HashSet<AssetId<Mesh>>,
     /// Stock pipeline descriptors used by the matching phase bins.
     pub pipelines: &'a HashSet<CachedRenderPipelineId>,
 }
@@ -40,38 +65,49 @@ struct DirectCards {
 }
 
 struct IndexAllocation {
-    source: Arc<[u32]>,
+    certificate: PairedIndexCertificate,
     buffer: Buffer,
-    count: u32,
 }
 
 #[derive(Default)]
 struct IndexBudget {
-    required: HashMap<AssetId<Mesh>, (Arc<[u32]>, u32)>,
+    required: HashMap<AssetId<Mesh>, PairedIndexCertificate>,
     free: u64,
 }
 
 impl IndexBudget {
-    fn require(&mut self, id: AssetId<Mesh>, source: &Arc<[u32]>, limit: u64) -> bool {
-        if let Some((required, _)) = self.required.get(&id) {
-            return Arc::ptr_eq(required, source);
+    fn require(
+        &mut self,
+        id: AssetId<Mesh>,
+        source: &PairedIndexSource,
+        cached: Option<PairedIndexCertificate>,
+        limit: u64,
+    ) -> bool {
+        let certificate = source.certificate;
+        if let Some(&required) = self.required.get(&id) {
+            return required == certificate;
         }
-        let Ok(count) = u32::try_from(source.len()) else {
-            return false;
-        };
-        let bytes = u64::from(count) * 4;
-        if bytes == 0 || bytes > limit || !self.reserve(bytes) {
+        let bytes = certificate.bytes();
+        if bytes == 0
+            || bytes > limit
+            || (cached != Some(certificate)
+                && source
+                    .indices
+                    .as_ref()
+                    .is_none_or(|indices| indices.len() != certificate.count as usize))
+            || !self.reserve(bytes)
+        {
             return false;
         }
-        self.required.insert(id, (Arc::clone(source), count));
+        self.required.insert(id, certificate);
         true
     }
 
-    fn keep_cached(&mut self, id: AssetId<Mesh>, source: &Arc<[u32]>) -> bool {
-        if let Some((required, _)) = self.required.get(&id) {
-            Arc::ptr_eq(required, source)
+    fn keep_cached(&mut self, id: AssetId<Mesh>, certificate: PairedIndexCertificate) -> bool {
+        if let Some(&required) = self.required.get(&id) {
+            required == certificate
         } else {
-            self.reserve(core::mem::size_of_val(source.as_ref()) as u64)
+            self.reserve(certificate.bytes())
         }
     }
 
@@ -158,7 +194,7 @@ impl PairedShadowCards {
     /// Reset draw eligibility and retire allocations without a current resident certificate.
     pub fn begin(
         &mut self,
-        resident: impl Fn(AssetId<Mesh>, &Arc<[u32]>) -> bool,
+        resident: impl Fn(AssetId<Mesh>, PairedIndexCertificate) -> bool,
         frame: Option<u64>,
     ) {
         self.primary = None;
@@ -166,7 +202,8 @@ impl PairedShadowCards {
             cards.view = None;
             cards.counts.clear();
         }
-        self.indices.retain(|id, old| resident(*id, &old.source));
+        self.indices
+            .retain(|id, old| resident(*id, old.certificate));
         self.measure = frame;
         if frame.is_some() {
             self.counts = Measurement::default();
@@ -189,24 +226,33 @@ impl PairedShadowCards {
     /// order. Keep idle resident buffers in the space left by current draws.
     pub fn prepare_cascades(
         &mut self,
-        primary: Option<&(AssetId<Mesh>, Arc<[u32]>)>,
+        primary: Option<AssetId<Mesh>>,
         views: [Option<PairedShadowView<'_>>; 3],
+        sources: &HashMap<AssetId<Mesh>, PairedIndexSource>,
         (cache, device): (&PipelineCache, &RenderDevice),
         max_bytes: u64,
     ) {
         let budget = &mut self.index_budget;
         budget.free = max_bytes;
         let limit = device.limits().max_buffer_size;
+        let admit = |budget: &mut IndexBudget, id| {
+            sources.get(&id).is_some_and(|source| {
+                let cached = self
+                    .indices
+                    .get(&id)
+                    .map(|allocation| allocation.certificate);
+                budget.require(id, source, cached, limit)
+            })
+        };
         if let Some((_, staged)) = self.primary
-            && !primary
-                .is_some_and(|(id, indices)| *id == staged && budget.require(*id, indices, limit))
+            && (primary != Some(staged) || !admit(budget, staged))
         {
             self.primary = None;
         }
         for (scope, view) in views.iter().enumerate() {
             let Some(view) = view else { continue };
-            for (&id, indices) in view.sources {
-                if budget.require(id, indices, limit) {
+            for &id in view.sources {
+                if admit(budget, id) {
                     self.direct[scope].counts.insert(id, Measurement::default());
                 }
             }
@@ -215,18 +261,21 @@ impl PairedShadowCards {
             }
         }
         self.indices
-            .retain(|id, old| budget.keep_cached(*id, &old.source));
-        for (id, (source, count)) in budget.required.drain() {
+            .retain(|id, old| budget.keep_cached(*id, old.certificate));
+        for (id, certificate) in budget.required.drain() {
             self.indices.entry(id).or_insert_with(|| {
+                let indices = sources[&id]
+                    .indices
+                    .as_deref()
+                    .expect("admitted upload input");
                 let buffer = device.create_buffer_with_data(&BufferInitDescriptor {
                     label: Some("paired rigid shadow card indices"),
-                    contents: bytemuck::cast_slice(source.as_ref()),
+                    contents: bytemuck::cast_slice(indices),
                     usage: BufferUsages::INDEX,
                 });
                 IndexAllocation {
-                    source,
+                    certificate,
                     buffer,
-                    count,
                 }
             });
         }
@@ -350,7 +399,7 @@ impl PairedShadowCards {
                         counts.draws.load(Ordering::Relaxed),
                         counts.triangles.load(Ordering::Relaxed),
                         counts.ns.load(Ordering::Relaxed),
-                        u64::from(allocation.count) * 4,
+                        allocation.certificate.bytes(),
                     ))
                 })
             })
@@ -397,7 +446,7 @@ impl PairedShadowCards {
         let cached = variant.cached;
         Some(CardDraw {
             indices: &allocation.buffer,
-            count: allocation.count,
+            count: allocation.certificate.count,
             stock: item.batch_set_key.pipeline,
             cached,
             pipeline: cache.get_render_pipeline(cached)?,
@@ -486,19 +535,51 @@ mod tests {
         let id = |n| AssetId::Uuid {
             uuid: bevy_asset::uuid::Uuid::from_u128(n),
         };
-        let current = Arc::<[u32]>::from([0, 1, 2]);
-        let stale = Arc::<[u32]>::from([0, 2, 1]);
+        let certificate = PairedIndexCertificate {
+            generation: 2,
+            count: 3,
+            digest: [1; 32],
+        };
+        let mut current = PairedIndexSource {
+            certificate,
+            indices: Some(Arc::from([0, 1, 2])),
+        };
+        let stale = PairedIndexSource {
+            certificate: PairedIndexCertificate {
+                generation: 1,
+                ..certificate
+            },
+            indices: Some(Arc::from([0, 1, 2])),
+        };
+        let payload = Arc::downgrade(current.indices.as_ref().unwrap());
         let mut budget = IndexBudget {
             required: HashMap::default(),
             free: 24,
         };
-        assert!(budget.require(id(1), &current, 24));
-        assert!(budget.require(id(1), &current, 24));
-        assert!(!budget.require(id(1), &stale, 24));
-        assert!(!budget.keep_cached(id(1), &stale));
-        assert!(budget.keep_cached(id(2), &current));
-        assert!(budget.keep_cached(id(1), &current));
-        assert!(!budget.keep_cached(id(3), &current));
+        assert!(budget.require(id(1), &current, None, 24));
+        assert!(budget.require(id(1), &current, None, 24));
+        assert!(!budget.require(id(1), &stale, None, 24));
+        assert!(!budget.keep_cached(id(1), stale.certificate));
+        assert!(budget.keep_cached(id(2), certificate));
+        assert!(budget.keep_cached(id(1), certificate));
+        assert!(!budget.keep_cached(id(3), certificate));
         assert_eq!(budget.free, 0);
+
+        drop(current.indices.take());
+        assert!(
+            payload.upgrade().is_none(),
+            "the GPU budget must not retain upload input"
+        );
+        budget.required.clear();
+        budget.free = 24;
+        assert!(!budget.require(id(1), &current, None, 24));
+        assert!(!budget.require(id(1), &current, Some(stale.certificate), 24));
+        let changed_bytes = PairedIndexCertificate {
+            digest: [2; 32],
+            ..certificate
+        };
+        assert!(!budget.require(id(1), &current, Some(changed_bytes), 24));
+        assert!(budget.require(id(1), &current, Some(certificate), 24));
+        assert_eq!(budget.free, 12);
     }
 }

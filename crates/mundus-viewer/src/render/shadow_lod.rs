@@ -33,7 +33,7 @@ use super::Surface;
 use crate::{
     Pilot,
     config::StaticShadowLod,
-    geometry::{MeshStream, RigidShadowLevels, shadow::PairedIndices},
+    geometry::{MeshStream, RigidShadowLevels},
     stream::Stream,
 };
 use bevy::{
@@ -56,7 +56,7 @@ use bevy::{
     },
 };
 use bevy::{
-    pbr::{PairedShadowCards, PairedShadowView, Shadow},
+    pbr::{PairedIndexSource, PairedShadowCards, PairedShadowView, Shadow},
     platform::collections::{HashMap, HashSet},
     render::{
         render_phase::ViewBinnedRenderPhases,
@@ -64,7 +64,7 @@ use bevy::{
         renderer::RenderDevice,
     },
 };
-use std::{any::TypeId, sync::Arc};
+use std::any::TypeId;
 
 #[derive(Resource)]
 struct Candidates {
@@ -73,11 +73,11 @@ struct Candidates {
     assets: Vec<(usize, RigidShadowLevels)>,
     resident: Vec<ResidentAsset>,
     capture_frame: Option<u64>,
-    paired: Option<PairedIndices>,
-    paired_c2: HashMap<AssetId<Mesh>, Arc<[u32]>>,
-    paired_c3: HashMap<AssetId<Mesh>, Arc<[u32]>>,
-    paired_mirror_c3: HashMap<AssetId<Mesh>, Arc<[u32]>>,
-    paired_certificates: HashMap<AssetId<Mesh>, Arc<[u32]>>,
+    paired: Option<AssetId<Mesh>>,
+    paired_c2: HashSet<AssetId<Mesh>>,
+    paired_c3: HashSet<AssetId<Mesh>>,
+    paired_mirror_c3: HashSet<AssetId<Mesh>>,
+    paired_sources: HashMap<AssetId<Mesh>, PairedIndexSource>,
     paired_gpu_bytes: u64,
 }
 
@@ -89,7 +89,7 @@ struct ResidentAsset {
 
 #[derive(Default)]
 struct PairedBins {
-    sources: HashMap<AssetId<Mesh>, Arc<[u32]>>,
+    sources: HashSet<AssetId<Mesh>>,
     replacements: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
     pipelines: HashSet<CachedRenderPipelineId>,
 }
@@ -200,10 +200,10 @@ pub(crate) fn install(
             camera_sun: None,
             capture_frame: None,
             paired: None,
-            paired_c2: HashMap::default(),
-            paired_c3: HashMap::default(),
-            paired_mirror_c3: HashMap::default(),
-            paired_certificates: HashMap::default(),
+            paired_c2: HashSet::default(),
+            paired_c3: HashSet::default(),
+            paired_mirror_c3: HashSet::default(),
+            paired_sources: HashMap::default(),
             paired_gpu_bytes: 0,
         })
         .init_resource::<StaticMeshShadowLods>()
@@ -229,16 +229,14 @@ fn extract(
         .as_ref()
         .and_then(|s| Some((s.main_camera, stream.exterior_sun(&pilot.space)?)));
     c.paired = if c.camera_sun.is_some() && c.policy.paired_mask_indices.is_some() {
-        meshes.paired_shadow_indices()
+        meshes.paired_shadow_source()
     } else {
         None
     };
     c.paired_c2.clear();
     c.paired_c3.clear();
     c.paired_mirror_c3.clear();
-    c.paired_certificates.clear();
-    c.paired_certificates
-        .extend(meshes.paired_index_certificates());
+    c.paired_sources.clear();
     c.paired_gpu_bytes = meshes.paired_gpu_bytes();
     if c.policy.check_cooked_source_geometry() || refinement.is_some() {
         c.resident
@@ -256,10 +254,10 @@ fn extract(
         );
     }
     if c.camera_sun.is_some() {
-        c.paired_c2.extend(meshes.paired_c2_shadow_indices());
-        c.paired_c3.extend(meshes.paired_c3_shadow_indices());
+        c.paired_c2.extend(meshes.paired_c2_shadow_sources());
+        c.paired_c3.extend(meshes.paired_c3_shadow_sources());
         c.paired_mirror_c3
-            .extend(meshes.paired_mirror_c3_shadow_indices());
+            .extend(meshes.paired_mirror_c3_shadow_sources());
         c.assets.extend(
             c.policy
                 .mesh_ids
@@ -268,21 +266,36 @@ fn extract(
                 .filter_map(|(i, id)| Some((i, meshes.rigid_shadow_levels(id)?))),
         );
     }
+    c.paired_sources
+        .extend(meshes.paired_index_sources().map(|(id, source)| {
+            let needed = c.paired == Some(id)
+                || c.paired_c2.contains(&id)
+                || c.paired_c3.contains(&id)
+                || c.paired_mirror_c3.contains(&id);
+            (
+                id,
+                PairedIndexSource {
+                    certificate: source.certificate,
+                    indices: needed.then(|| source.indices.clone()).flatten(),
+                },
+            )
+        }));
 }
 
 fn stage_primary_cards(world: &World, c: &Candidates, cards: &mut PairedShadowCards) {
     let choices = world.resource::<StaticMeshShadowLods>();
+    let source = c
+        .paired
+        .and_then(|id| Some((id, c.paired_sources.get(&id)?.certificate.count)));
     if let Some(frame) = c.capture_frame {
         info!(
             "c3_card_source frame={frame} owner={:?} view={:?} source_indices={:?}",
             c.camera_sun,
             choices.prepared_view(),
-            c.paired
-                .as_ref()
-                .map(|(source, indices)| (source, indices.len()))
+            source
         );
     }
-    let Some((source, indices)) = &c.paired else {
+    let Some((source, count)) = source else {
         return;
     };
     let Some(entity) = choices.prepared_view() else {
@@ -299,29 +312,24 @@ fn stage_primary_cards(world: &World, c: &Candidates, cards: &mut PairedShadowCa
         return;
     };
     let meshes = world.resource::<RenderAssets<RenderMesh>>();
-    if !paired_render_mesh(meshes.get(*source), indices.len()) {
+    if !paired_render_mesh(meshes.get(source), count) {
         return;
     }
     let pipelines = phase.unbatchable_meshes.keys().filter_map(|(batch, bin)| {
         (bin.asset_id.type_id() == TypeId::of::<Mesh>()
-            && choices.effective_candidate(bin.asset_id.typed::<Mesh>()) == *source)
+            && choices.effective_candidate(bin.asset_id.typed::<Mesh>()) == source)
             .then_some(batch.pipeline)
     });
-    cards.prepare_primary(
-        entity,
-        *source,
-        pipelines,
-        world.resource::<PipelineCache>(),
-    );
+    cards.prepare_primary(entity, source, pipelines, world.resource::<PipelineCache>());
 }
 
-fn paired_render_mesh(mesh: Option<&RenderMesh>, index_count: usize) -> bool {
+fn paired_render_mesh(mesh: Option<&RenderMesh>, index_count: u32) -> bool {
     mesh.is_some_and(|mesh| {
         !mesh.has_morph_targets()
             && !mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
             && !mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
             && mesh.layout.0.get_attribute_compression().is_empty()
-            && matches!(mesh.buffer_info, bevy::render::mesh::RenderMeshBufferInfo::Indexed{count,index_format:bevy::render::render_resource::IndexFormat::Uint32} if u64::from(count)==index_count as u64*2)
+            && matches!(mesh.buffer_info, bevy::render::mesh::RenderMeshBufferInfo::Indexed{count,index_format:bevy::render::render_resource::IndexFormat::Uint32} if u64::from(count)==u64::from(index_count)*2)
     })
 }
 
@@ -339,10 +347,10 @@ fn prepare_paired(
     world.resource_scope(|world, mut cards: Mut<PairedShadowCards>| {
         let c = world.resource::<Candidates>();
         cards.begin(
-            |id, source| {
-                c.paired_certificates
+            |id, certificate| {
+                c.paired_sources
                     .get(&id)
-                    .is_some_and(|indices| Arc::ptr_eq(indices, source))
+                    .is_some_and(|source| source.certificate == certificate)
             },
             c.capture_frame,
         );
@@ -375,7 +383,7 @@ fn prepare_paired(
                     continue;
                 };
                 let cascade = view.retained_view_entity.subview_index;
-                let (slot, indices) = if mirror {
+                let (slot, wanted) = if mirror {
                     (2, &c.paired_mirror_c3)
                 } else if cascade == 2 {
                     (0, &c.paired_c2)
@@ -384,7 +392,7 @@ fn prepare_paired(
                 } else {
                     continue;
                 };
-                if indices.is_empty()
+                if wanted.is_empty()
                     || world
                         .get::<MipBias>(entity)
                         .is_some_and(|bias| bias.0 != 0.)
@@ -410,17 +418,20 @@ fn prepare_paired(
                     if Some(id) == legacy {
                         continue;
                     }
-                    let Some(indices) = indices.get(&id) else {
+                    if !wanted.contains(&id) {
                         continue;
-                    };
-                    if !bins.sources.contains_key(&id) {
-                        if !paired_render_mesh(meshes.get(id), indices.len())
+                    }
+                    if !bins.sources.contains(&id) {
+                        let Some(source) = c.paired_sources.get(&id) else {
+                            continue;
+                        };
+                        if !paired_render_mesh(meshes.get(id), source.certificate.count)
                             || allocator.mesh_vertex_slice(&id).is_none()
                             || allocator.mesh_index_slice(&id).is_none()
                         {
                             continue;
                         }
-                        bins.sources.insert(id, indices.clone());
+                        bins.sources.insert(id);
                     }
                     bins.pipelines.insert(batch.pipeline);
                 }
@@ -428,7 +439,7 @@ fn prepare_paired(
             }
         }
         cards.prepare_cascades(
-            c.paired.as_ref(),
+            c.paired,
             core::array::from_fn(|slot| {
                 Some(PairedShadowView {
                     entity: prepared[slot]?,
@@ -436,12 +447,16 @@ fn prepare_paired(
                     pipelines: &bins[slot].pipelines,
                 })
             }),
+            &c.paired_sources,
             (
                 world.resource::<PipelineCache>(),
                 world.resource::<RenderDevice>(),
             ),
             c.paired_gpu_bytes,
         );
+        // The GPU cache retains only certificates. Drop upload inputs at the end
+        // of this prepare pass so they cannot pin an optional CPU payload.
+        world.resource_mut::<Candidates>().paired_sources.clear();
     });
 }
 

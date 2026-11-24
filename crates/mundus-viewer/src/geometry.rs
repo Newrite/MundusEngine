@@ -30,7 +30,7 @@ use bevy::{
     app::AppExit,
     asset::{AssetEvent, RenderAssetUsages},
     mesh::{Indices, VertexAttributeValues, skinning::SkinnedMeshInverseBindposes},
-    pbr::MAX_JOINTS,
+    pbr::{MAX_JOINTS, PairedIndexCertificate, PairedIndexSource},
     prelude::*,
     render::{
         MainWorld,
@@ -131,7 +131,7 @@ pub(crate) struct PreparedSkin {
 struct DecodedMesh {
     mesh: Mesh,
     skin: Option<(PreparedSkinRig, SkinnedMeshInverseBindposes)>,
-    paired_indices: Option<Arc<[u32]>>,
+    paired_indices: Option<(Arc<[u32]>, blake3::Hash)>,
 }
 
 struct MeshRange {
@@ -1060,8 +1060,20 @@ impl MeshStream {
                     if decoded.skin.is_none() && decoded.paired_indices.is_none() {
                         job.host_retained_bytes = 0;
                     }
-                    if let Some(indices) = decoded.paired_indices {
-                        self.shadow.paired_indices.insert(id, indices);
+                    if let Some((indices, digest)) = decoded.paired_indices {
+                        let certificate = PairedIndexCertificate {
+                            generation: r.generation,
+                            count: u32::try_from(indices.len())
+                                .expect("paired index count bounded by the original"),
+                            digest: *digest.as_bytes(),
+                        };
+                        self.shadow.paired_indices.insert(
+                            id,
+                            PairedIndexSource {
+                                certificate,
+                                indices: Some(indices),
+                            },
+                        );
                     }
                     job.stage = Stage::Uploading {
                         mesh: handle,
@@ -1488,7 +1500,13 @@ impl MeshStream {
                 .decode_lod(tier.level, &read.bytes)
                 .map_err(io::Error::other);
             let mesh = geometry.and_then(|geometry| {
-                let indices = certify.then(|| paired_cards::indices(&geometry)).flatten();
+                let indices = certify
+                    .then(|| paired_cards::indices(&geometry))
+                    .flatten()
+                    .map(|indices| {
+                        let digest = paired_cards::index_digest(&indices);
+                        (indices, digest)
+                    });
                 let mut mesh = render_mesh(geometry)?;
                 mesh.paired_indices = indices;
                 Ok(mesh)

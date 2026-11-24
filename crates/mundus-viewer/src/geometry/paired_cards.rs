@@ -48,7 +48,11 @@ pub(crate) fn indices(geometry: &MeshGeometry) -> Option<Arc<[u32]>> {
 
 pub(crate) fn index_digest(indices: &[u32]) -> blake3::Hash {
     let mut digest = blake3::Hasher::new();
-    for index in indices {
+    let (blocks, tail) = indices.as_chunks::<256>();
+    for block in blocks {
+        digest.update(block.map(u32::to_le_bytes).as_flattened());
+    }
+    for index in tail {
         digest.update(&index.to_le_bytes());
     }
     digest.finalize()
@@ -79,6 +83,16 @@ mod tests {
             indices: vec![0, 1, 2, 4, 3, 5],
             skin: None,
         }
+    }
+
+    #[test]
+    fn batches_preserve_the_little_endian_index_digest() {
+        let indices = (0_u32..777).collect::<Vec<_>>();
+        let bytes = indices
+            .iter()
+            .flat_map(|index| index.to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(index_digest(&indices), blake3::hash(&bytes));
     }
 
     #[test]

@@ -210,12 +210,20 @@ fn extract_standing(
     if let Some(masks) = masks.as_deref_mut()
         && let Some(owner) = c.camera_sun
     {
+        let paired = c.paired.and_then(|id| {
+            let certificate = c.paired_sources.get(&id)?.certificate;
+            Some((
+                id,
+                certificate.count,
+                blake3::Hash::from_bytes(certificate.digest),
+            ))
+        });
         masks.extract(
             row,
             mesh_frame,
             owner,
             &main,
-            c.paired.clone(),
+            paired,
             groups
                 .iter()
                 .filter_map(|(entity, _, group, _, mesh, _)| Some((entity, group?, mesh.id()))),

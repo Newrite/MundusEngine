@@ -29,7 +29,6 @@ use std::{
     io::{BufWriter, Write},
     ops::Range,
     path::PathBuf,
-    sync::Arc,
 };
 
 #[derive(Resource)]
@@ -46,7 +45,7 @@ struct Pending {
     owner: (Entity, Entity),
     tails: HashMap<AssetId<Image>, (String, ResidentShadowTail)>,
     meshes: HashMap<AssetId<Mesh>, MeshSource>,
-    paired: Option<(AssetId<Mesh>, Arc<[u32]>)>,
+    paired: Option<(AssetId<Mesh>, u32, blake3::Hash)>,
     cooked: Option<d32::CookedGroups>,
     stock_only: bool,
     camera: Option<Transform>,
@@ -70,7 +69,7 @@ impl Capture {
         mesh_frame: u64,
         owner: (Entity, Entity),
         main: &MainWorld,
-        paired: Option<(AssetId<Mesh>, Arc<[u32]>)>,
+        paired: Option<(AssetId<Mesh>, u32, blake3::Hash)>,
         groups: impl Iterator<Item = (Entity, &'a StaticMeshInstances, AssetId<Mesh>)>,
     ) {
         let meshes = main
@@ -205,8 +204,7 @@ fn capture(world: &mut World) {
         let written = || -> std::io::Result<()> {
             let mut out = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&path)?);
             writeln!(out, "flight_row={row} mesh_frame={mesh_frame} producer={view:?} bound_draws={total} variants={}", receipts.len())?;
-            let paired_digest = paired
-                .map(|(_, indices)| crate::geometry::paired_cards::index_digest(&indices));
+            let paired_digest = paired.map(|(_, _, digest)| digest);
             for receipt in receipts {
                 let tail = &receipt.tail;
                 let mesh = &receipt.mesh;
@@ -268,11 +266,11 @@ fn inspect(world: &World, pending: &Pending) -> Option<Inspected> {
                 let mesh = pending.meshes.get(&draw.effective_mesh)?;
                 let paired = draw.selected_pipeline != draw.stock_pipeline;
                 let expected_indices = if paired {
-                    let (id, indices) = pending.paired.as_ref()?;
-                    if *id != draw.effective_mesh || draw.indices.start != 0 {
+                    let (id, count, _) = pending.paired?;
+                    if id != draw.effective_mesh || draw.indices.start != 0 {
                         return None;
                     }
-                    indices.len()
+                    count as usize
                 } else {
                     mesh.indices as usize
                 };

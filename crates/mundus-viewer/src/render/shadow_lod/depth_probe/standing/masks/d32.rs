@@ -692,14 +692,11 @@ fn packed_mesh<'a>(
         return Err("packed mesh and resolved index range differ");
     }
     let expected_pair = if receipt.paired {
-        let (id, indices) = pending
-            .paired
-            .as_ref()
-            .ok_or("paired index source missing")?;
-        if *id != receipt.draw.effective_mesh {
+        let (id, _, digest) = pending.paired.ok_or("paired index source missing")?;
+        if id != receipt.draw.effective_mesh {
             return Err("paired indices no longer belong to the stock draw");
         }
-        Some(crate::geometry::paired_cards::index_digest(indices))
+        Some(digest)
     } else {
         None
     };

@@ -13,7 +13,9 @@ pub use stock_planar_lods::{
 };
 pub use masked_shadow::PreparedMaskedShadowDraw;
 pub(crate) use masked_shadow::supported_raster as supported_shadow_raster;
-pub use paired_cards::{PairedShadowCards, PairedShadowView};
+pub use paired_cards::{
+    PairedIndexCertificate, PairedIndexSource, PairedShadowCards, PairedShadowView,
+};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use shadow_lods::compatible_static_layout;
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
