@@ -1,0 +1,27 @@
+{
+  "version": 2,
+  "cell_128": {
+    "enter_meters": 250,
+    "exit_meters": 225,
+    "prefetch_enter_meters": 235,
+    "prefetch_exit_meters": 235
+  },
+  "cell_256": {
+    "enter_meters": 600,
+    "exit_meters": 550,
+    "prefetch_enter_meters": 575,
+    "prefetch_exit_meters": 575
+  },
+  "cell_512": {
+    "enter_meters": 1500,
+    "exit_meters": 1400,
+    "prefetch_enter_meters": 1450,
+    "prefetch_exit_meters": 1450
+  },
+  "cell_1024": {
+    "enter_meters": 4000,
+    "exit_meters": 3700,
+    "prefetch_enter_meters": 3850,
+    "prefetch_exit_meters": 3850
+  }
+}

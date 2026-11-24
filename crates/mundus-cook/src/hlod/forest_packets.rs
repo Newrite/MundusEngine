@@ -11,6 +11,7 @@ use mundus_world::hlod::donors::{DonorRecipe, DonorResolver};
 use mundus_world::hlod::node_packet::codec::{
     self, NodePacketIdentity, NodePacketReadGrant, NodePacketSource,
 };
+use mundus_world::hlod::node_packet::tier::NodeTierSlab;
 use mundus_world::hlod::node_packet::{NodePacket, NodePacketGrant, NodePacketRecipe};
 use mundus_world::hlod::selection::HlodDistanceBands;
 use mundus_world::hlod::service::node_packet::NodePacketStore;
@@ -316,7 +317,7 @@ pub struct ForestPacketReport {
 /// One decoder-admitted packet, with its full working allowance reserved as
 /// a conservative retained charge. Other verified startup nodes are summaries.
 pub struct RetainedForestPacket {
-    pub packet: Arc<NodePacket>,
+    pub slab: Arc<NodeTierSlab>,
     pub charged_bytes: u64,
 }
 
@@ -398,17 +399,21 @@ pub fn reconcile_with_retention(
             .chain(retain);
         for parent in ordered {
             require_current(&current)?;
-            match store.reopen(source, parent, request, read, select)? {
-                Some(packet) => {
-                    result.nodes.push(summarize(&packet));
-                    if Some(parent) == retain {
+            if Some(parent) == retain {
+                match store.reopen_tier_slab(source, parent, request, read, select)? {
+                    Some(slab) => {
+                        result.nodes.push(summarize(slab.packet()));
                         result.retained = Some(RetainedForestPacket {
-                            packet: Arc::new(packet),
+                            slab: Arc::new(slab),
                             charged_bytes: read.working_bytes,
                         });
                     }
+                    None => result.missed.push(parent),
                 }
-                None => result.missed.push(parent),
+            } else if let Some(packet) = store.reopen(source, parent, request, read, select)? {
+                result.nodes.push(summarize(&packet));
+            } else {
+                result.missed.push(parent);
             }
         }
         if retain.is_some() {
@@ -672,7 +677,10 @@ mod tests {
         let mut cold = retained(1);
         assert_eq!(cold.hits, 0);
         assert!(cold.publication.is_some());
-        assert_eq!(cold.retained.take().unwrap().packet.parent(), main.parent);
+        assert_eq!(
+            cold.retained.take().unwrap().slab.packet().parent(),
+            main.parent
+        );
         let warm = retained(2);
         assert_eq!(warm.hits, 2);
         assert_eq!(warm.placement_payload_bytes, 0);
@@ -680,11 +688,41 @@ mod tests {
         assert_eq!(warm.nodes, cold.nodes);
         let retained = warm.retained.unwrap();
         assert_eq!(retained.charged_bytes, policy.limits.working_bytes.get());
-        assert_eq!(retained.packet.parent(), main.parent);
-        assert!(retained.packet.matches_request(request(2)));
-        assert_eq!(retained.packet.members()[0].id, "sculpture-west");
-        assert!(retained.packet.buckets()[0].parent.bounds.is_some());
-        assert_eq!(codec::identity(&retained.packet), warm.nodes[0].identity);
+        assert_eq!(retained.slab.packet().parent(), main.parent);
+        assert!(retained.slab.packet().matches_request(request(2)));
+        assert_eq!(retained.slab.packet().members()[0].id, "sculpture-west");
+        assert!(retained.slab.packet().buckets()[0].parent.bounds.is_some());
+        assert_eq!(
+            codec::identity(retained.slab.packet()),
+            warm.nodes[0].identity
+        );
+        let (assets, world) = pages.source();
+        let resolver = DonorResolver::new(assets, world);
+        let source = NodePacketSource {
+            pages: &pages,
+            resolver: &resolver,
+            recipe: policy.node_packet_recipe(),
+        };
+        let store = HlodProductService::open_node_packets(
+            &output,
+            policy.target().clone(),
+            policy.publication_grant(),
+        )
+        .unwrap();
+        assert!(
+            store
+                .retained_tier_slab_is_current(source, &retained.slab, request(2))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .retained_tier_slab_is_current(source, &retained.slab, request(3))
+                .unwrap()
+        );
+        assert!(std::ptr::eq(
+            retained.slab.packet(),
+            retained.slab.packet_arc().as_ref()
+        ));
         let stats = reconcile(
             &pages,
             &policy,

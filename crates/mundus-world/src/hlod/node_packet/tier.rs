@@ -74,7 +74,7 @@ pub struct NodeTierDraw {
 /// This v1 lower packet was reopened against the current source and exact body.
 /// The caller can share it across all levels and views with an Arc.
 pub struct NodeTierSlab {
-    packet: NodePacket,
+    packet: Arc<NodePacket>,
     receipt: NodeTierSlabReceipt,
 }
 
@@ -86,10 +86,17 @@ impl NodeTierSlab {
             membership: codec::identity(&packet).placements,
             layout: layout.into(),
         };
-        Self { packet, receipt }
+        Self {
+            packet: Arc::new(packet),
+            receipt,
+        }
     }
 
     pub fn packet(&self) -> &NodePacket {
+        &self.packet
+    }
+
+    pub fn packet_arc(&self) -> &Arc<NodePacket> {
         &self.packet
     }
 

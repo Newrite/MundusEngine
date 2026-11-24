@@ -12,12 +12,14 @@ use mundus_cook::hlod::forest_packets::{self, ForestPacketPolicy};
 use mundus_cook::hlod::forest_tiers::{ForestTierPolicy, ForestTierProgress, ForestTierWork};
 use mundus_vfs::{ResourceFingerprint, Vfs};
 use mundus_world::hlod::donors::DonorResolver;
+use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
 use mundus_world::hlod::service::HlodProductService;
 use mundus_world::hlod::{HlodNode, HlodRequest};
 use mundus_world::{PlacementPages, WorldError, WorldIndex};
 
+use crate::forest_spatial::{ForestSpatialIndex, ForestSpatialTiers, ForestTierScope};
 use crate::forest_startup::ForestStartup;
 use crate::stream::{self, Stream};
 
@@ -49,13 +51,16 @@ enum TierState {
 
 struct ReadyTiers {
     request: HlodRequest,
+    lower: Arc<ForestPacketPolicy>,
     geometry_manifest: ResourceFingerprint,
+    spatial: Option<ForestSpatialIndex>,
     plans: BTreeMap<HlodNode, NodeTierPlan>,
     slabs: BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     slab_working_bytes: u64,
     warm_tiers: usize,
     planned_rows: u64,
     cold_slabs: usize,
+    shared_slabs: usize,
     source_placement_bytes: u64,
     written_tier_bytes: u64,
 }
@@ -67,11 +72,14 @@ pub(crate) struct CurrentForestTiers<'a> {
     pub(crate) space: &'a str,
     pub(crate) room: Entity,
     pub(crate) source: &'a Arc<PlacementPages>,
+    pub(crate) bases: &'a GroupPlacementBases,
+    pub(crate) max_rows: usize,
     pub(crate) authority: [u8; 32],
     pub(crate) request: HlodRequest,
     pub(crate) vfs: &'a Arc<Vfs>,
     pub(crate) world: &'a Arc<WorldIndex>,
     pub(crate) geometry_manifest: ResourceFingerprint,
+    pub(crate) spatial: Option<ForestSpatialTiers<'a>>,
     pub(crate) plans: &'a BTreeMap<HlodNode, NodeTierPlan>,
     pub(crate) slabs: &'a BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     pub(crate) slab_working_bytes: u64,
@@ -106,11 +114,24 @@ impl ForestTierStartup {
             space: &self.space,
             room,
             source: &self.pages,
+            bases: ready.lower.placement_bases(),
+            max_rows: ready.lower.node_packet_read_grant().max_rows as usize,
             authority: self.authority,
             request: self.request,
             vfs: &self.vfs,
             world: self.pages.source().1,
             geometry_manifest: ready.geometry_manifest,
+            spatial: ready.spatial.as_ref().map(|index| {
+                index.current(
+                    ForestTierScope {
+                        room,
+                        authority: self.authority,
+                        request: self.request,
+                        geometry_manifest: ready.geometry_manifest,
+                    },
+                    &ready.plans,
+                )
+            }),
             plans: &ready.plans,
             slabs: &ready.slabs,
             slab_working_bytes: ready.slab_working_bytes,
@@ -175,7 +196,7 @@ fn poll(
 
     if matches!(owner.state, TierState::Pending(_)) {
         // The ordinary startup may be writing canonical slabs to this same store.
-        if lower.is_some_and(|owner| owner.worker_pending()) {
+        if lower.as_ref().is_some_and(|owner| owner.worker_pending()) {
             return;
         }
         if let TierState::Pending(job) = std::mem::replace(&mut owner.state, TierState::Unavailable)
@@ -183,9 +204,13 @@ fn poll(
             let pages = owner.pages.clone();
             let request = owner.request;
             let current = owner.current.clone();
+            let shared = lower
+                .and_then(|lower| lower.shared_slab(&pages, owner.authority, request).cloned());
             owner.state = TierState::Working(AsyncComputeTaskPool::get().spawn(async move {
-                prepare_tiers(&pages, &job, request, || current.load(Ordering::Acquire))
-                    .map_err(|error| error.to_string())
+                prepare_tiers(&pages, &job, request, shared.as_ref(), || {
+                    current.load(Ordering::Acquire)
+                })
+                .map_err(|error| error.to_string())
             }));
         }
     }
@@ -221,10 +246,13 @@ fn poll(
                 placement_space = %current.source.space().id,
                 geometry_manifest = ?current.geometry_manifest,
                 tiers = current.plans.len(),
+                spatial_bands = current.spatial.is_some(),
                 slabs = current.slabs.len(),
                 slab_working_bytes = current.slab_working_bytes,
                 warm_tiers = ready.warm_tiers,
                 cold_slabs = ready.cold_slabs,
+                shared_slabs = ready.shared_slabs,
+                lower_row_grant = current.max_rows,
                 planned_rows = ready.planned_rows,
                 source_placement_bytes = ready.source_placement_bytes,
                 written_tier_bytes = ready.written_tier_bytes,
@@ -239,6 +267,7 @@ fn prepare_tiers(
     pages: &PlacementPages,
     job: &TierJob,
     request: HlodRequest,
+    shared: Option<&Arc<NodeTierSlab>>,
     current: impl Fn() -> bool,
 ) -> Result<Option<ReadyTiers>, WorldError> {
     if !current() {
@@ -266,6 +295,7 @@ fn prepare_tiers(
         work.required_slabs(),
         &job.output,
         request,
+        shared,
         &current,
     )?
     else {
@@ -295,15 +325,19 @@ fn prepare_tiers(
     }
     drop(store);
     let report = work.publish(open, &current, &current)?;
+    let spatial = ForestSpatialIndex::read(assets, report.request, &report.plans, &slabs.by_node)?;
     Ok(Some(ReadyTiers {
         request: report.request,
+        lower: job.lower.clone(),
         geometry_manifest: report.geometry.fingerprint(),
+        spatial,
         plans: report.plans,
         slabs: slabs.by_node,
         slab_working_bytes: slabs.working_bytes,
         warm_tiers: report.warm,
         planned_rows: report.planned_rows,
         cold_slabs: slabs.cold_count,
+        shared_slabs: slabs.shared_count,
         source_placement_bytes: slabs.source_placement_bytes,
         written_tier_bytes: report
             .publication
@@ -316,6 +350,7 @@ struct Slabs {
     by_node: BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     working_bytes: u64,
     cold_count: usize,
+    shared_count: usize,
     source_placement_bytes: u64,
 }
 
@@ -325,6 +360,7 @@ fn open_slabs(
     nodes: &[HlodNode],
     output: &Path,
     request: HlodRequest,
+    shared: Option<&Arc<NodeTierSlab>>,
     current: impl Fn() -> bool,
 ) -> Result<Option<Slabs>, WorldError> {
     let read = lower.node_packet_read_grant();
@@ -345,12 +381,20 @@ fn open_slabs(
         by_node: BTreeMap::new(),
         working_bytes,
         cold_count: 0,
+        shared_count: 0,
         source_placement_bytes: 0,
     };
     let mut store = open()?;
     for &node in nodes {
         if !current() {
             return Ok(None);
+        }
+        if let Some(shared) = shared.filter(|slab| slab.packet().parent() == node)
+            && store.retained_tier_slab_is_current(source, shared, request)?
+        {
+            slabs.by_node.insert(node, shared.clone());
+            slabs.shared_count += 1;
+            continue;
         }
         let slab = match store.reopen_tier_slab(source, node, request, read, select)? {
             Some(slab) => slab,

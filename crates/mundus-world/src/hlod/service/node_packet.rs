@@ -146,6 +146,22 @@ impl NodePacketStore {
             .map(|(packet, layout)| NodeTierSlab::reopened(packet, layout)))
     }
 
+    /// Check the current store's exact layout receipt for a previously verified
+    /// slab of the same pinned source and request, without decoding poses again.
+    pub fn retained_tier_slab_is_current(
+        &self,
+        source: NodePacketSource<'_>,
+        slab: &NodeTierSlab,
+        request: HlodRequest,
+    ) -> Result<bool, WorldError> {
+        self.require_source(source)?;
+        if !slab.packet().matches_request(request) {
+            return Ok(false);
+        }
+        let mut read_metadata = self.grant.metadata_bytes;
+        self.tier_slab_is_current(source, slab.receipt(), &mut read_metadata)
+    }
+
     fn reopen_with_layout(
         &self,
         source: NodePacketSource<'_>,

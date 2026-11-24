@@ -16,6 +16,7 @@ use mundus_world::hlod::HlodRequest;
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::hlod::forest_geometry::ForestGeometry;
 use mundus_world::hlod::node_packet::NodePacket;
+use mundus_world::hlod::node_packet::tier::NodeTierSlab;
 use mundus_world::hlod::selection::HlodDistanceBands;
 
 use crate::{
@@ -64,6 +65,26 @@ impl ForestStartup {
         self.worker.is_some()
     }
 
+    /// CPU-tier preparation can share this verified slab before room mounting
+    /// when both workers have the same selected source and request.
+    pub(crate) fn shared_slab(
+        &self,
+        pages: &Arc<PlacementPages>,
+        authority: [u8; 32],
+        request: HlodRequest,
+    ) -> Option<&Arc<NodeTierSlab>> {
+        let report = self.report.as_ref()?;
+        if !self.current.load(Ordering::Acquire)
+            || !Arc::ptr_eq(pages, &self.pages)
+            || authority != self.authority
+            || request != self.request
+            || report.request != request
+        {
+            return None;
+        }
+        Some(&report.retained.as_ref()?.slab)
+    }
+
     fn selected_source_is_current(&self, stream: &Stream) -> bool {
         stream
             .selected_placement_source(&self.space)
@@ -87,8 +108,8 @@ impl ForestStartup {
             || !self.selected_source_is_current(stream)
             || stream.mounted_placement_authority(&self.space) != Some(self.authority)
             || report.request != self.request
-            || !retained.packet.matches_request(self.request)
-            || retained.packet.parent() != main.view.parent
+            || !retained.slab.packet().matches_request(self.request)
+            || retained.slab.packet().parent() != main.view.parent
         {
             return None;
         }
@@ -97,7 +118,7 @@ impl ForestStartup {
             source: &self.pages,
             authority: self.authority,
             request: self.request,
-            packet: &retained.packet,
+            packet: retained.slab.packet_arc(),
             bases: &main.bases,
             distance_bands: &main.view.distance_bands,
             distinct_parent: main.view.parent_geometry.is_some(),
