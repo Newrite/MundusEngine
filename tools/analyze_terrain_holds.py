@@ -158,6 +158,8 @@ def replay(flight, terrain, origin, width, counts, retention_bytes=0):
             require((len(core), len(core) - len(missing)) ==
                     (int(row["proposed_required"]), int(row["proposed_confirmed"])),
                     f"row {i}: proposed coverage differs from pre-update replay")
+            placement_ready = all(row.get(key, "true") == "true" for key in
+                                  ("turn_ready_before", "placement_ready_before"))
             if row["guard"] == "held":
                 for cell in missing:
                     pending = pages.pending.get(cell, {})
@@ -165,12 +167,15 @@ def replay(flight, terrain, origin, width, counts, retention_bytes=0):
                     blockers.append({"page": cell, "pending": dict(pending)})
                 if retention:
                     retention.guard(int(row["leg"]), blockers)
-                require(missing or row["room_ready_before"] == "false", f"row {i}: unexplained hold")
+                require(missing or row["room_ready_before"] == "false" or not placement_ready,
+                        f"row {i}: unexplained hold")
                 holds.append({"flight_row": i, "leg": int(row["leg"]), "room_ready_before": row["room_ready_before"],
+                              "placement_ready": placement_ready,
                               "interval_ms": float(row["frame_interval_ms"]), "missing": blockers})
             elif row["guard"] == "accepted":
                 accepted_early_rows += bool(early)
-                require(not missing and row["room_ready_before"] == "true", f"row {i}: accepted without coverage")
+                require(not missing and row["room_ready_before"] == "true" and placement_ready,
+                        f"row {i}: accepted without coverage")
         while event is not None and int(event["frame"]) <= i:
             frame = int(event["frame"])
             require(frame == i, f"row {i}: unordered terrain frame {frame}")
