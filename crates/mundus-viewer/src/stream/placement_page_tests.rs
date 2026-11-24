@@ -155,6 +155,14 @@ pub(super) fn cooked_viewer_placements(
     scene.terrain = None;
     scene.water_surfaces.clear();
     scene.grass_patches.clear();
+    let write = |key: &str, bytes: &[u8]| -> std::io::Result<()> {
+        if key != scene_key {
+            let path = scratch.path().join(key);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, bytes)?;
+        }
+        Ok(())
+    };
     CookOptions {
         placement_pages: true,
     }
@@ -164,15 +172,11 @@ pub(super) fn cooked_viewer_placements(
             key if key == scene_key => Ok(serde_json::to_vec(&scene).unwrap()),
             key => source.read(key),
         },
-        |key, bytes| {
-            if key != scene_key {
-                let path = scratch.path().join(key);
-                fs::create_dir_all(path.parent().unwrap())?;
-                fs::write(path, bytes)?;
-            }
-            Ok(())
+        &write,
+        |key, len| {
+            let payload = source.read_range_exact_measured(key, 0..len, len)?;
+            write(key, &payload.bytes)
         },
-        |_, _| Ok(()),
     )
     .unwrap();
     let vfs = Arc::new(Vfs::new(vec![Mount::loose(scratch.path()).unwrap()]));
