@@ -9,12 +9,11 @@ use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 
 use super::{forest_bases, request};
 use crate::hlod::donors::{DonorRecipe, DonorResolver};
-use crate::hlod::node_packet::codec::{
-    self, NodePacketProof, NodePacketReadGrant, NodePacketSource,
-};
+use crate::hlod::node_packet::codec::{NodePacketReadGrant, NodePacketSource};
 use crate::hlod::node_packet::{
     NodeChildMembership, NodePacket, NodePacketGrant, NodePacketRecipe,
 };
+use crate::hlod::service::{HlodProductService, HlodProductTarget, HlodPublicationGrant};
 use crate::hlod::{HlodLevel, HlodNode, HlodReadBudget};
 use crate::{BaseAlpha, Bounds, Placement, PlacementPages, WORLD_INDEX_KEY, WorldIndex};
 
@@ -72,6 +71,22 @@ fn cooked_coastal_forest_node_packets() {
     let warm_pages = coastal_catalogs_without_bodies(temporary.path(), roots, world.clone());
     let (warm_vfs, warm_world) = warm_pages.source();
     let warm_resolver = DonorResolver::new(warm_vfs, warm_world);
+    let output = temporary.path().join("derived-packets");
+    let target = HlodProductTarget {
+        world: world.id.clone(),
+        space: pages.space().id.clone(),
+        profile: "coastal-proof".into(),
+        recipe: [2; 32],
+    };
+    let publication_grant = HlodPublicationGrant {
+        metadata_bytes: 16 << 10,
+        product_bytes: 128 << 10,
+        staged_product_bytes: 128 << 10,
+        write_bytes: 256 << 10,
+    };
+    let open = || {
+        HlodProductService::open_node_packets(&output, target.clone(), publication_grant).unwrap()
+    };
 
     // The shoreline includes empty east leaves. The interior has four populated
     // leaves and spans two storage shards within the same parent.
@@ -147,36 +162,40 @@ fn cooked_coastal_forest_node_packets() {
                 .dependencies_are_current(&warm_pages, &warm_resolver, recipe, select_lod)
                 .unwrap()
         );
-        let mut encoded = Vec::new();
-        codec::write(&packet, &mut encoded, packet_bytes).unwrap();
-        assert_eq!(encoded.len() as u64, packet_bytes);
-        let reissued = request(sequence + 100);
-        let reopened = codec::reopen(
-            NodePacketSource {
-                pages: &warm_pages,
-                resolver: &warm_resolver,
-                recipe,
-            },
-            NodePacketProof {
-                parent,
-                shards: packet.shards(),
-                identity: codec::identity(&packet),
-                body: ResourceFingerprint {
-                    len: packet_bytes,
-                    digest: *blake3::hash(&encoded).as_bytes(),
+        let published = open()
+            .publish_if_current(
+                NodePacketSource {
+                    pages: &pages,
+                    resolver: &resolver,
+                    recipe,
                 },
-            },
-            &encoded,
-            NodePacketReadGrant {
-                product_bytes: packet_bytes,
-                max_rows: row_grant as u32,
-                working_bytes: 1 << 20,
-            },
-            reissued,
-            select_lod,
-        )
-        .unwrap()
-        .unwrap();
+                &packet,
+                fence,
+                select_lod,
+                || true,
+            )
+            .unwrap();
+        assert_eq!(published.body.len, packet_bytes);
+        assert_eq!(published.stats.entries.written_entries, 2);
+        let reissued = request(sequence + 100);
+        let reopened = open()
+            .reopen(
+                NodePacketSource {
+                    pages: &warm_pages,
+                    resolver: &warm_resolver,
+                    recipe,
+                },
+                parent,
+                reissued,
+                NodePacketReadGrant {
+                    product_bytes: packet_bytes,
+                    max_rows: row_grant as u32,
+                    working_bytes: 1 << 20,
+                },
+                select_lod,
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(reopened.members(), packet.members());
         assert_eq!(reopened.children(), packet.children());
         assert_eq!(reopened.buckets(), packet.buckets());
@@ -193,7 +212,7 @@ fn cooked_coastal_forest_node_packets() {
         eprintln!(
             "Coastal parent {cell:?}: shards={shard_count}, placement_payload_bytes={shard_bytes}, \
              source_rows={row_grant}, forest_rows={}, buckets={}, leaves={leaf_rows:?}, \
-             build_elapsed={build_elapsed:?}, estimated_pose_bytes={pose_bytes}, \
+             build_elapsed={build_elapsed:?}, derived_packet_bytes={packet_bytes}, estimated_pose_bytes={pose_bytes}, \
              estimated_member_bytes={member_bytes}, warm_payload_bytes=0",
             packet.poses().len(),
             packet.buckets().len(),

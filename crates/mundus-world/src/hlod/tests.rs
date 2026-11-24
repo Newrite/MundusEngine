@@ -677,6 +677,182 @@ fn forest_node_packet_rejects_duplicate_ids_across_shards_and_quadrants() {
     );
 }
 
+#[test]
+fn forest_node_packet_store_publishes_local_receipts_and_preserves_unchanged_rows() {
+    use super::donors::{DonorRecipe, DonorResolver};
+    use super::node_packet::codec::{NodePacketReadGrant, NodePacketSource};
+    use super::node_packet::{NodePacket, NodePacketGrant, NodePacketRecipe};
+    use super::service::node_packet::NodePacketStore;
+    use super::service::{HlodProductService, HlodProductTarget, HlodPublicationGrant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("node-packets");
+    let world = world();
+    let target = HlodProductTarget {
+        world: world.id.clone(),
+        space: SPACE.into(),
+        profile: "node-packets".into(),
+        recipe: [1; 32],
+    };
+    let grant = HlodPublicationGrant {
+        metadata_bytes: 16 << 10,
+        product_bytes: 16 << 10,
+        staged_product_bytes: 16 << 10,
+        write_bytes: 64 << 10,
+    };
+    let open = || HlodProductService::open_node_packets(&output, target.clone(), grant).unwrap();
+    let rows = vec![
+        forest_placement("west-tree", "tree", [20.0, 20.0]),
+        forest_placement("east-tree", "tree", [340.0, 20.0]),
+        forest_placement("unselected-rock", "rock", [30.0, 20.0]),
+    ];
+    let snapshot = |name, rows, model_height| {
+        let mut bodies = records(&world, scene(rows));
+        bodies.insert(MODEL.into(), model(model_height));
+        let vfs = Vfs::new(vec![pack(directory.path(), name, &bodies)]);
+        PlacementPages::read(&vfs, world.clone(), SPACE).unwrap()
+    };
+    let bases = forest_bases(&["tree"]);
+    let recipe = NodePacketRecipe {
+        donor: DonorRecipe {
+            name: "node-packets",
+            version: 1,
+            profile: "test",
+            tier: 0,
+        },
+        bases: &bases,
+    };
+    let select_lod = |_: &str| Some(0);
+    let build = |pages: &PlacementPages, parent, fence| {
+        let (vfs, world) = pages.source();
+        NodePacket::build(
+            pages,
+            &DonorResolver::new(vfs, world),
+            parent,
+            fence,
+            recipe,
+            select_lod,
+            NodePacketGrant {
+                shard_reads: &mut HlodReadBudget::new(16 << 10),
+                max_rows: 8,
+            },
+        )
+        .unwrap()
+    };
+    let publish = |store: &NodePacketStore, pages: &PlacementPages, packet: &NodePacket, fence| {
+        let (vfs, world) = pages.source();
+        store.publish_if_current(
+            NodePacketSource {
+                pages,
+                resolver: &DonorResolver::new(vfs, world),
+                recipe,
+            },
+            packet,
+            fence,
+            select_lod,
+            || true,
+        )
+    };
+    let reopen = |store: &NodePacketStore, pages: &PlacementPages, parent, fence| {
+        let (vfs, world) = pages.source();
+        store
+            .reopen(
+                NodePacketSource {
+                    pages,
+                    resolver: &DonorResolver::new(vfs, world),
+                    recipe,
+                },
+                parent,
+                fence,
+                NodePacketReadGrant {
+                    product_bytes: 16 << 10,
+                    max_rows: 8,
+                    working_bytes: 32 << 10,
+                },
+                select_lod,
+            )
+            .unwrap()
+    };
+    let west = HlodNode::new(HlodLevel::Cell256, [0, 0]).unwrap();
+    let east = HlodNode::new(HlodLevel::Cell256, [1, 0]).unwrap();
+    let baseline = snapshot("baseline", rows.clone(), 0.25);
+    let empty = open();
+    assert!(reopen(&empty, &baseline, west, request(1)).is_none());
+    let west_packet = build(&baseline, west, request(1));
+    let west_body = publish(&empty, &baseline, &west_packet, request(1)).unwrap();
+    assert!(!west_body.reused_body);
+    assert_eq!(west_body.stats.entries.written_entries, 2);
+    assert!(publish(&empty, &baseline, &west_packet, request(1)).is_err());
+    let east_packet = build(&baseline, east, request(2));
+    publish(&empty, &baseline, &east_packet, request(2)).unwrap();
+    let warm = open();
+    let west_reopened = reopen(&warm, &baseline, west, request(3)).unwrap();
+    assert!(west_reopened.matches_request(request(3)));
+    assert_eq!(west_reopened.members(), west_packet.members());
+    assert_eq!(west_reopened.children(), west_packet.children());
+
+    let mut edit = rows.clone();
+    edit[2].pose.translation[0] = 40.0;
+    let edited = snapshot("local-unselected-edit", edit, 0.25);
+    assert!(reopen(&warm, &edited, west, request(4)).is_none());
+    assert!(reopen(&warm, &edited, east, request(4)).is_some());
+    let current = build(&edited, west, request(4));
+    assert!(publish(&warm, &edited, &current, request(3)).is_err());
+    let (vfs, world) = edited.source();
+    let checks = std::cell::Cell::new(0);
+    assert!(
+        warm.publish_if_current(
+            NodePacketSource {
+                pages: &edited,
+                resolver: &DonorResolver::new(vfs, world),
+                recipe,
+            },
+            &current,
+            request(4),
+            select_lod,
+            || {
+                let calls = checks.get();
+                checks.set(calls + 1);
+                calls == 0
+            },
+        )
+        .is_err()
+    );
+    assert!(reopen(&open(), &baseline, west, request(4)).is_some());
+    let refreshed = publish(&warm, &edited, &current, request(4)).unwrap();
+    assert!(refreshed.reused_body);
+    assert_eq!(refreshed.stats.entries.written_entries, 1);
+    assert_eq!(refreshed.identity, west_body.identity);
+    assert_eq!(refreshed.body, west_body.body);
+    assert!(publish(&warm, &edited, &current, request(4)).is_err());
+    let refreshed_store = open();
+    assert!(reopen(&refreshed_store, &edited, west, request(5)).is_some());
+    assert!(reopen(&refreshed_store, &baseline, west, request(5)).is_none());
+
+    let changed_asset = snapshot("changed-donor", rows.clone(), 0.5);
+    assert!(reopen(&refreshed_store, &changed_asset, east, request(6)).is_none());
+    let new_east = build(&changed_asset, east, request(6));
+    let changed = publish(&refreshed_store, &changed_asset, &new_east, request(6)).unwrap();
+    assert!(!changed.reused_body);
+    assert_ne!(changed.identity.donors, west_body.identity.donors);
+    assert!(reopen(&open(), &changed_asset, east, request(7)).is_some());
+
+    let mut moved = rows;
+    moved[0].pose.translation[0] = 320.0;
+    let moved = snapshot("moved-between-parents", moved, 0.5);
+    let latest = open();
+    assert!(reopen(&latest, &moved, west, request(7)).is_none());
+    assert!(reopen(&latest, &moved, east, request(7)).is_none());
+    let west_empty = build(&moved, west, request(7));
+    publish(&latest, &moved, &west_empty, request(7)).unwrap();
+    assert!(
+        reopen(&open(), &moved, west, request(8))
+            .unwrap()
+            .members()
+            .is_empty()
+    );
+}
+
 fn plan(
     world: &Arc<WorldIndex>,
     mounts: Vec<Mount>,

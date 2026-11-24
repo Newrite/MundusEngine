@@ -1,4 +1,9 @@
 //! Versioned CPU node packets. Source proof and live request fences stay out of the body.
+//!
+//! Little-endian v1 stores a 56-byte header, used base IDs with their bucket indices,
+//! four ordered counts and occupied AABBs per bucket, then one stable ID/base/pose list.
+//! Byte length is 56 + (8 + ID bytes) per base + (16 + 24 per occupied child) per bucket
+//! + (36 + ID bytes) per row. The signed address implies the four children.
 
 use std::io::Write;
 
@@ -168,6 +173,18 @@ pub fn reopen(
     if !placements_are_current(source, proof.parent, proof.shards)? {
         return Ok(None);
     }
+    reopen_current(source, proof, bytes, grant, request, select_lod)
+}
+
+/// Call only after establishing the exact parent shard proof against this source.
+pub(crate) fn reopen_current(
+    source: NodePacketSource<'_>,
+    proof: NodePacketProof<'_>,
+    bytes: &[u8],
+    grant: NodePacketReadGrant,
+    request: HlodRequest,
+    select_lod: impl FnMut(&str) -> Option<usize>,
+) -> Result<Option<NodePacket>, WorldError> {
     let len = bytes.len() as u64;
     if len > grant.product_bytes || len != proof.body.len {
         return Err(invalid(
