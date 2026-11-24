@@ -2,7 +2,8 @@ use super::Allocation;
 use crate::config::texture_retention::TextureRetention;
 use bevy::prelude::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::Duration,
 };
 
@@ -93,4 +94,58 @@ pub(super) struct HeldTextures {
     pub(super) slots: Vec<(usize, Hold)>,
     pub(super) bytes: u64,
     pub(super) nonterminal: usize,
+}
+
+type TextureTier = (usize, u32);
+type ReclaimOrder = (u64, Reverse<u64>, TextureTier);
+
+/// Valid unbound tails. These own the original GPU lease while they are reusable.
+#[derive(Default)]
+pub(super) struct StandbyTextures {
+    tiers: BTreeMap<TextureTier, (ReclaimOrder, Allocation)>,
+    reclaim: BTreeSet<ReclaimOrder>,
+    images: HashMap<AssetId<Image>, TextureTier>,
+    pub(super) bytes: u64,
+}
+
+impl StandbyTextures {
+    pub(super) fn contains(&self, slot: usize, mip: u32) -> bool {
+        self.tiers.contains_key(&(slot, mip))
+    }
+
+    pub(super) fn first_mip(&self, slot: usize) -> Option<u32> {
+        self.tiers
+            .range((slot, 0)..=(slot, u32::MAX))
+            .next()
+            .map(|(&(_, mip), _)| mip)
+    }
+
+    pub(super) fn insert(&mut self, allocation: Allocation, frame: u64) -> Option<Allocation> {
+        let key = (allocation.tier.slot, allocation.tier.mip);
+        let previous = self.remove(key.0, key.1);
+        let age = (frame, Reverse(allocation.tier.bytes), key);
+        self.reclaim.insert(age);
+        self.images.insert(allocation.image.id(), key);
+        self.bytes += allocation.tier.bytes;
+        self.tiers.insert(key, (age, allocation));
+        previous
+    }
+
+    pub(super) fn remove(&mut self, slot: usize, mip: u32) -> Option<Allocation> {
+        let (age, allocation) = self.tiers.remove(&(slot, mip))?;
+        self.reclaim.remove(&age);
+        self.images.remove(&allocation.image.id());
+        self.bytes -= allocation.tier.bytes;
+        Some(allocation)
+    }
+
+    pub(super) fn remove_image(&mut self, id: AssetId<Image>) -> Option<Allocation> {
+        let &(slot, mip) = self.images.get(&id)?;
+        self.remove(slot, mip)
+    }
+
+    pub(super) fn reclaim(&mut self) -> Option<Allocation> {
+        let &(_, _, (slot, mip)) = self.reclaim.first()?;
+        self.remove(slot, mip)
+    }
 }

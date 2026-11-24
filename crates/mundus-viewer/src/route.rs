@@ -676,8 +676,12 @@ pub fn drive(
                 Step::TextureApproach if r.frames >= 8 && textures.settled() => {
                     r.next(Step::TextureHide);
                 }
-                Step::TextureHide if r.frames >= 2 && textures.released(slot) => {
-                    r.next(Step::TextureRequest)
+                Step::TextureHide => {
+                    // The route needs a genuinely cold read to exercise cancellation.
+                    textures.discard_standby(slot);
+                    if r.frames >= 2 && textures.released(slot) {
+                        r.next(Step::TextureRequest);
+                    }
                 }
                 Step::TextureRequest => r.next(Step::TextureCancel),
                 Step::TextureCancel if r.frames >= 2 && textures.settled() => {

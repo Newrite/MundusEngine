@@ -15,7 +15,10 @@ use std::{
     io::{self, BufWriter, Write},
     num::NonZeroU64,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -51,7 +54,7 @@ use crate::{
     },
 };
 use pressure::{PressureReplacement, PressureScan};
-use retention::{HeldTextures, Hold, RetentionFrame, RoomTextures};
+use retention::{HeldTextures, Hold, RetentionFrame, RoomTextures, StandbyTextures};
 pub(crate) use tail::ResidentShadowTail;
 #[cfg(feature = "tracy")]
 use trace_file::TraceFile;
@@ -298,12 +301,10 @@ impl<T> Job<T> {
                 Some(replacement) => {
                     !replacement.is_current(demand_room, demand, resident.get(&self.tier.slot))
                 }
-                None => {
-                    under_pressure
-                        && resident
-                            .get(&self.tier.slot)
-                            .is_some_and(|a| self.tier.bytes > a.tier.bytes)
-                }
+                None => resident.get(&self.tier.slot).is_some_and(|a| {
+                    (a.authored_bytes_current && a.tier.mip == self.tier.mip)
+                        || (under_pressure && self.tier.bytes > a.tier.bytes)
+                }),
             };
     }
 }
@@ -327,6 +328,18 @@ struct Retired {
     unused_extracted: bool,
 }
 
+struct ReleaseFence {
+    slots: Vec<usize>,
+    bytes: u64,
+    done: Arc<AtomicBool>,
+}
+
+impl ReleaseFence {
+    fn pending(&self) -> bool {
+        !self.done.load(Ordering::Acquire)
+    }
+}
+
 // An Update unbind reaches AssetTracking in the next PreUpdate. RenderAssets
 // removes the image after extraction, so the following Extract can observe it.
 const ORDINARY_PRESSURE_ACK_FRAMES: u64 = 2;
@@ -338,6 +351,9 @@ enum Retire {
     StaleUpload,
     OrdinaryPressure,
     ShadowPressure,
+    StandbyPressure,
+    StandbyDiscard,
+    StandbyInvalid,
 }
 
 impl Retire {
@@ -348,6 +364,9 @@ impl Retire {
             Self::StaleUpload => "discard_gpu",
             Self::OrdinaryPressure => "texture_release_pressure",
             Self::ShadowPressure => "shadow_tail_release_pressure",
+            Self::StandbyPressure => "texture_standby_release_pressure",
+            Self::StandbyDiscard => "texture_standby_discard",
+            Self::StandbyInvalid => "texture_standby_invalid",
         }
     }
 }
@@ -410,12 +429,16 @@ pub struct TextureStream {
     demands: BTreeMap<usize, Demand>,
     demand_room: Option<(Entity, u64)>,
     resident: BTreeMap<usize, Allocation>,
+    standby: StandbyTextures,
+    reuse: BTreeSet<usize>,
+    pressure_deferred_reuse: BTreeSet<usize>,
     bindings: MaterialBindings,
     pub(crate) shadow_tail_retention: Option<ShadowTailRetention>,
     idle_shadow_tails: IdleShadowTails,
     room_textures: RoomTextures,
     held_textures: HeldTextures,
     retired: Vec<Retired>,
+    release_fences: Vec<ReleaseFence>,
     read: Option<Job<Task<io::Result<TailRead>>>>,
     upload: Option<Job<Upload>>,
     pressure_scan: PressureScan,
@@ -464,12 +487,16 @@ impl TextureStream {
             demands: default(),
             demand_room: None,
             resident: default(),
+            standby: default(),
+            reuse: default(),
+            pressure_deferred_reuse: default(),
             bindings: default(),
             shadow_tail_retention: None,
             idle_shadow_tails: default(),
             room_textures: default(),
             held_textures: default(),
             retired: default(),
+            release_fences: default(),
             read: None,
             upload: None,
             pressure_scan: default(),
@@ -516,7 +543,9 @@ impl TextureStream {
     }
 
     pub(crate) fn has_memory_standby(&self) -> bool {
-        self.held_textures.bytes != 0 || self.idle_shadow_tails.bytes != 0
+        self.standby.bytes != 0
+            || self.held_textures.bytes != 0
+            || self.idle_shadow_tails.bytes != 0
     }
 
     /// Allocations that can still become this slot's sampled mip tail.
@@ -542,6 +571,9 @@ impl TextureStream {
     }
 
     fn taint_authored_image(&mut self, id: AssetId<Image>) {
+        if let Some(standby) = self.standby.remove_image(id) {
+            self.retire(standby, Retire::StandbyInvalid);
+        }
         if let Some(upload) = &mut self.upload
             && upload.stage.image.id() == id
         {
@@ -581,9 +613,28 @@ impl TextureStream {
     pub fn released(&self, slot: usize) -> bool {
         !self.demands.contains_key(&slot)
             && !self.resident.contains_key(&slot)
+            && self.standby.first_mip(slot).is_none()
             && !self.retired.iter().any(|a| a.tier.slot == slot)
+            && !self
+                .release_fences
+                .iter()
+                .any(|fence| fence.pending() && fence.slots.contains(&slot))
             && !self.read.as_ref().is_some_and(|j| j.tier.slot == slot)
             && !self.upload.as_ref().is_some_and(|j| j.tier.slot == slot)
+    }
+
+    /// Request retirement of already unbound representations of one authored texture.
+    /// `released` also waits for the queue to acknowledge the retirement.
+    pub(crate) fn discard_standby(&mut self, slot: usize) {
+        while let Some(mip) = self.standby.first_mip(slot) {
+            let old = self
+                .standby
+                .remove(slot, mip)
+                .expect("indexed standby tail");
+            self.retire(old, Retire::StandbyDiscard);
+        }
+        self.reuse.remove(&slot);
+        self.pressure_deferred_reuse.remove(&slot);
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
@@ -636,7 +687,14 @@ impl TextureStream {
             .chain(self.retired.iter().map(|a| a.tier.bytes))
             .chain(self.read.iter().map(|j| j.tier.bytes))
             .chain(self.upload.iter().map(|j| j.tier.bytes))
-            .sum()
+            .chain(
+                self.release_fences
+                    .iter()
+                    .filter(|fence| fence.pending())
+                    .map(|fence| fence.bytes),
+            )
+            .sum::<u64>()
+            + self.standby.bytes
     }
 
     fn note(
@@ -747,6 +805,12 @@ impl TextureStream {
         }
         for (slot, mip) in changes {
             self.blocked.remove(&slot);
+            self.pressure_deferred_reuse.remove(&slot);
+            if mip.is_some_and(|mip| self.standby.contains(slot, mip)) {
+                self.reuse.insert(slot);
+            } else {
+                self.reuse.remove(&slot);
+            }
             let gpu = self.resident.get(&slot).map(|a| a.gpu);
             self.note("demand", slot, mip, 0, gpu);
         }
@@ -764,7 +828,10 @@ impl TextureStream {
             lease.retire();
         }
         let (slot, mip) = (tier.slot, tier.mip);
-        if !matches!(reason, Retire::StaleUpload) {
+        if matches!(
+            reason,
+            Retire::Evict | Retire::Superseded | Retire::OrdinaryPressure | Retire::ShadowPressure
+        ) {
             self.bindings.dirty.insert(slot);
         }
         self.retired.push(Retired {
@@ -772,11 +839,72 @@ impl TextureStream {
             tier,
             image: image.id(),
             gpu,
-            ordinary_pressure_frame: matches!(reason, Retire::OrdinaryPressure)
-                .then_some(self.frame),
+            ordinary_pressure_frame: matches!(
+                reason,
+                Retire::OrdinaryPressure | Retire::StandbyPressure
+            )
+            .then_some(self.frame),
             unused_extracted: false,
         });
         self.note(reason.event(), slot, Some(mip), 0, Some(gpu));
+    }
+
+    fn park_or_retire(&mut self, old: Allocation, reason: Retire, can_keep: bool) {
+        if !can_keep || old.memory.is_none() || !old.authored_bytes_current {
+            self.retire(old, reason);
+            return;
+        }
+        let (slot, mip, gpu) = (old.tier.slot, old.tier.mip, old.gpu);
+        self.bindings.dirty.insert(slot);
+        if let Some(replaced) = self.standby.insert(old, self.frame) {
+            self.retire(replaced, Retire::StandbyDiscard);
+        }
+        self.note("texture_standby", slot, Some(mip), 0, Some(gpu));
+    }
+
+    // This path uses an already confirmed image and does not consume an I/O or
+    // upload slot. Only the exact selected mip can become the draw's binding.
+    fn promote_reusable(&mut self) {
+        if self.reuse.is_empty() && self.pressure_deferred_reuse.is_empty() {
+            return;
+        }
+        let under_pressure = self.memory.as_ref().is_some_and(|a| a.pressure() > 0);
+        if !under_pressure {
+            self.reuse.append(&mut self.pressure_deferred_reuse);
+        }
+        while let Some(slot) = self.reuse.pop_first() {
+            let Some(mip) = self.demands.get(&slot).and_then(|d| d.requested()) else {
+                continue;
+            };
+            if !self.standby.contains(slot, mip) {
+                continue;
+            }
+            if let Some(current) = self.resident.get(&slot) {
+                if current.tier.mip == mip {
+                    continue;
+                }
+                if under_pressure {
+                    self.pressure_deferred_reuse.insert(slot);
+                    continue;
+                }
+            }
+            self.activate_standby(slot, mip);
+        }
+    }
+
+    fn activate_standby(&mut self, slot: usize, mip: u32) -> bool {
+        let Some(image) = self.standby.remove(slot, mip) else {
+            return false;
+        };
+        let gpu = image.gpu;
+        if let Some(old) = self.resident.insert(slot, image) {
+            self.park_or_retire(old, Retire::Superseded, true);
+        }
+        self.bindings.dirty.insert(slot);
+        self.pressure_scan.rescan();
+        self.blocked.remove(&slot);
+        self.note("texture_reuse", slot, Some(mip), 0, Some(gpu));
+        true
     }
 
     fn evict_unrequested(
@@ -867,9 +995,10 @@ impl TextureStream {
             }
         }
         self.held_textures = held;
+        let can_keep = !gone.is_empty() && self.memory.as_ref().is_some_and(|a| a.pressure() == 0);
         for slot in gone {
             let old = self.resident.remove(&slot).expect("resident slot");
-            self.retire(old, Retire::Evict);
+            self.park_or_retire(old, Retire::Evict, can_keep);
         }
     }
 
@@ -899,7 +1028,9 @@ impl TextureStream {
         if pressure == 0 {
             return;
         }
-        if let Some((slot, _)) = self.held_textures.slots.pop() {
+        if let Some(old) = self.standby.reclaim() {
+            self.retire(old, Retire::StandbyPressure);
+        } else if let Some((slot, _)) = self.held_textures.slots.pop() {
             let old = self.resident.remove(&slot).expect("resident held texture");
             self.held_textures.bytes -= old.tier.bytes;
             self.held_textures.nonterminal -= usize::from(!old.tier.terminal);
@@ -920,7 +1051,22 @@ impl TextureStream {
         mut other_nonterminal: usize,
         pending_can_downgrade: bool,
     ) {
+        // The shared budget bounds residency. Bound only the retirement work
+        // performed per update when a large incoming tail needs headroom.
+        const STANDBY_RETIREMENTS_PER_UPDATE: usize = 8;
+        let mut retired_standby = 0;
         while !capacity.fits(payload, terminal) {
+            if self.standby.bytes != 0 {
+                if retired_standby == STANDBY_RETIREMENTS_PER_UPDATE {
+                    break;
+                }
+                let old = self.standby.reclaim().expect("charged standby tail");
+                capacity.transient_free += old.tier.bytes;
+                capacity.steady_free += old.tier.bytes;
+                self.retire(old, Retire::StandbyPressure);
+                retired_standby += 1;
+                continue;
+            }
             let Some((slot, _)) = self.held_textures.slots.pop() else {
                 self.release_idle_shadow_tails();
                 break;
@@ -984,7 +1130,11 @@ impl TextureStream {
                     None => "bind",
                 };
                 if let Some(old) = old {
-                    self.retire(old, Retire::Superseded);
+                    self.park_or_retire(
+                        old,
+                        Retire::Superseded,
+                        job.replacement.is_none() && !under_pressure,
+                    );
                 }
                 if job.replacement.is_some() {
                     self.resident
@@ -1079,7 +1229,7 @@ impl TextureStream {
         if !allows_growth && transient_free < MIN_TERMINAL_BYTES {
             return;
         }
-        let reclaiming: u64 = if self.room_textures.has_owner() {
+        let reclaiming: u64 = if self.room_textures.has_owner() || self.memory.is_some() {
             self.retired
                 .iter()
                 .filter(|tail| {
@@ -1092,7 +1242,8 @@ impl TextureStream {
         } else {
             0
         };
-        let resident_bytes: u64 = self.resident.values().map(|a| a.tier.bytes).sum();
+        let resident_bytes =
+            self.resident.values().map(|a| a.tier.bytes).sum::<u64>() + self.standby.bytes;
         // Either the current image or its pending replacement may survive (the
         // latter can still go stale). Preserve terminal headroom in both cases.
         let pending_growth = self.upload.as_ref().map_or(0, |j| {
@@ -1158,7 +1309,8 @@ impl TextureStream {
                 self.admission_limits(),
                 purpose,
             );
-            let idle_bytes = self.idle_shadow_tails.bytes + self.held_textures.bytes;
+            let idle_bytes =
+                self.idle_shadow_tails.bytes + self.held_textures.bytes + self.standby.bytes;
             let idle_nonterminal =
                 self.idle_shadow_tails.nonterminal + self.held_textures.nonterminal;
             if (idle_bytes > 0 || reclaiming > 0)
@@ -1219,6 +1371,9 @@ impl TextureStream {
                 continue;
             }
             let selected = selected.expect("admissible tier");
+            if self.activate_standby(slot, selected.mip) {
+                return;
+            }
             let memory = if let Some(account) = &self.memory {
                 let staged = selected
                     .staging
@@ -1271,7 +1426,11 @@ impl TextureStream {
         let layout = self.metadata[slot].layout;
         let limits = self.admission_limits();
         let minimum = limits.tails(layout, layout.mip_count() - 1).next()?;
-        limits.stage(layout, minimum, StagingPurpose::Coverage)
+        if self.standby.contains(slot, minimum.mip) {
+            Some(minimum)
+        } else {
+            limits.stage(layout, minimum, StagingPurpose::Coverage)
+        }
     }
 
     fn request_minimum_coverage(
@@ -1280,6 +1439,9 @@ impl TextureStream {
         demand: Demand,
         minimum: Admission,
     ) -> bool {
+        if self.activate_standby(slot, minimum.mip) {
+            return true;
+        }
         let account = self.memory.as_ref().expect("managed coverage");
         let staged = minimum
             .staging
@@ -1484,11 +1646,12 @@ pub fn update(
         exit.write(AppExit::error());
         return;
     }
+    textures.promote_reusable();
     if retention.enabled() {
         textures.mark_current_textures(time.elapsed());
     }
     textures.reclaim_memory();
-    if textures.idle_shadow_tails.bytes != 0 || textures.held_textures.bytes != 0 {
+    if textures.has_memory_standby() {
         // Under pressure the camera may release held tails. Clear their
         // material handles in this update so the normal GPU fences can drain.
         textures.schedule();
@@ -1571,6 +1734,7 @@ pub fn observe_gpu(
         textures.note(event, slot, Some(mip), 0, Some(id));
     }
     // Retired IDs have all been observed as live GpuImages before entering this list.
+    textures.release_fences.retain(ReleaseFence::pending);
     let mut released = Vec::new();
     for i in (0..textures.retired.len()).rev() {
         let old = &mut textures.retired[i];
@@ -1579,19 +1743,34 @@ pub fn observe_gpu(
         let may_release = old.memory.is_none() || old.unused_extracted;
         old.unused_extracted |= extracted.removed.contains(&old.image);
         if may_release && images.get(old.image).is_none() {
-            let old = textures.retired.swap_remove(i);
-            released.extend(old.memory);
-            textures.note(
-                "gpu_release",
-                old.tier.slot,
-                Some(old.tier.mip),
-                0,
-                Some(old.gpu),
-            );
+            released.push(textures.retired.swap_remove(i));
         }
     }
-    if completed_upload.is_some() || !released.is_empty() {
-        queue.on_submitted_work_done(move || drop((completed_upload, released)));
+    let acknowledged = (!released.is_empty()).then(|| {
+        let done = Arc::new(AtomicBool::new(false));
+        textures.release_fences.push(ReleaseFence {
+            slots: released.iter().map(|tail| tail.tier.slot).collect(),
+            bytes: released.iter().map(|tail| tail.tier.bytes).sum(),
+            done: done.clone(),
+        });
+        for tail in &released {
+            textures.note(
+                "gpu_release",
+                tail.tier.slot,
+                Some(tail.tier.mip),
+                0,
+                Some(tail.gpu),
+            );
+        }
+        done
+    });
+    if completed_upload.is_some() || acknowledged.is_some() {
+        queue.on_submitted_work_done(move || {
+            drop((completed_upload, released));
+            if let Some(done) = acknowledged {
+                done.store(true, Ordering::Release);
+            }
+        });
     }
     if invalid_descriptor {
         error!("GPU texture descriptor differs from requested mip tail");

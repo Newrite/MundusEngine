@@ -399,6 +399,239 @@ fn observe_upload(textures: &mut TextureStream) {
 }
 
 #[test]
+fn managed_standby_rebinds_exact_typed_tails_without_new_io_or_memory() {
+    let (_dir, textures) = scheduler_with_formats(
+        false,
+        512,
+        &[
+            (TextureFormat::BaseColorSrgb, 0),
+            (TextureFormat::NormalXy, 1),
+            (TextureFormat::MetallicRoughness, 1),
+            (TextureFormat::BaseColorSrgb, 0),
+        ],
+    );
+    let (account, _) = crate::memory::install(&mut App::new(), Default::default());
+    let mut textures = textures.with_memory(account.clone());
+    textures.demands.remove(&3);
+    let mut images = Assets::default();
+    for _ in 0..3 {
+        confirm_next_texture(&mut textures, &mut images);
+    }
+    let color = textures.confirmed_tail(0).unwrap();
+    let normal = textures.confirmed_tail(1).unwrap();
+    let metallic_roughness = textures.confirmed_tail(2).unwrap();
+    let mut stream = Stream::new(textures.vfs.clone(), Duration::ZERO);
+    let mut materials = Assets::<StandardMaterial>::default();
+    let material = stream.forest_material(
+        [1.0; 3],
+        mundus_world::BaseAlpha::default(),
+        MaterialTextures::new([Some(0), Some(1), Some(2)]),
+        &textures,
+        &mut materials,
+    );
+
+    let mut projected = PlacementDemand::default();
+    for (slot, pixels) in [(0, 4), (1, 4), (2, 2)] {
+        projected.textures.entry(slot).or_default().main = Some(pixels);
+    }
+    textures.apply_placement_demand(&projected, None);
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images).unwrap();
+    assert_eq!(textures.confirmed_tail(1), Some(normal));
+    observe_upload(&mut textures);
+    textures.poll_jobs(&mut images).unwrap();
+    let fine = textures.confirmed_tail(1).unwrap();
+    assert_eq!(fine.2, 0);
+    assert_ne!(fine.0, normal.0);
+    assert!(textures.standby.contains(1, 1));
+    assert_eq!(textures.standby.bytes, 10);
+    assert_eq!(textures.reserved(), 84 + 42 + 10 + 20);
+
+    projected.textures.entry(3).or_default().main = Some(4);
+    textures.apply_placement_demand(&projected, None);
+    textures.schedule();
+    assert_eq!(textures.read.as_ref().unwrap().tier.slot, 3);
+    let charge = (
+        textures.reserved(),
+        account.free(),
+        account.host_headroom(0, false),
+    );
+
+    projected.textures.entry(1).or_default().main = Some(2);
+    textures.apply_placement_demand(&projected, None);
+    textures.promote_reusable();
+    textures.bind(&mut stream, "room", &mut materials);
+    assert_eq!(textures.confirmed_tail(1), Some(normal));
+    assert!(textures.standby.contains(1, 0));
+    assert_eq!(textures.read.as_ref().unwrap().tier.slot, 3);
+    assert!(textures.upload.is_none());
+    assert_eq!(
+        charge,
+        (
+            textures.reserved(),
+            account.free(),
+            account.host_headroom(0, false)
+        )
+    );
+    assert_eq!(
+        materials
+            .get(&material)
+            .unwrap()
+            .normal_map_texture
+            .as_ref()
+            .unwrap()
+            .id(),
+        normal.0
+    );
+
+    projected.textures.remove(&1);
+    projected.textures.remove(&2);
+    textures.apply_placement_demand(&projected, None);
+    textures.evict_unrequested(None, None);
+    textures.bind(&mut stream, "room", &mut materials);
+    assert_eq!(textures.active_images(1), [None, None]);
+    assert_eq!(textures.confirmed_tail(2), None);
+    assert!(!textures.released(1) && !textures.released(2));
+    let m = materials.get(&material).unwrap();
+    assert_eq!(m.base_color_texture.as_ref().unwrap().id(), color.0);
+    assert!(m.normal_map_texture.is_none() && m.metallic_roughness_texture.is_none());
+    assert_eq!((m.metallic, m.perceptual_roughness), (0.0, 0.85));
+
+    projected.textures.entry(1).or_default().main = Some(2);
+    projected.textures.entry(2).or_default().main = Some(4); // Only mip 1 is cached.
+    textures.apply_placement_demand(&projected, None);
+    textures.promote_reusable();
+    assert_eq!(textures.confirmed_tail(1), Some(normal));
+    assert_eq!(textures.confirmed_tail(2), None);
+    projected.textures.entry(2).or_default().main = Some(2);
+    textures.apply_placement_demand(&projected, None);
+    textures.promote_reusable();
+    textures.bind(&mut stream, "room", &mut materials);
+    let m = materials.get(&material).unwrap();
+    assert_eq!(m.base_color_texture.as_ref().unwrap().id(), color.0);
+    assert_eq!(m.normal_map_texture.as_ref().unwrap().id(), normal.0);
+    assert_eq!(
+        m.metallic_roughness_texture.as_ref().unwrap().id(),
+        metallic_roughness.0
+    );
+    assert_eq!((m.metallic, m.perceptual_roughness), (1.0, 1.0));
+    assert_eq!(textures.shadow_tails().count(), 1);
+    assert_eq!(
+        charge,
+        (
+            textures.reserved(),
+            account.free(),
+            account.host_headroom(0, false)
+        )
+    );
+    assert_eq!(textures.read.as_ref().unwrap().tier.slot, 3);
+    assert!(textures.upload.is_none() && textures.retired.is_empty());
+}
+
+#[test]
+fn standby_reclaim_preserves_the_lease_until_queue_completion() {
+    let (_dir, textures) = scheduler(false, 300, &[0, 1]);
+    let (texture, mesh) = crate::memory::install(
+        &mut App::new(),
+        crate::memory::Settings {
+            fallback_streaming_bytes: NonZeroU64::new(400).unwrap(),
+            streaming_limit_bytes: NonZeroU64::new(300),
+            ..Default::default()
+        },
+    );
+    let mut textures = textures.with_memory(texture.clone());
+    let mut images = Assets::default();
+    for _ in 0..2 {
+        confirm_next_texture(&mut textures, &mut images);
+    }
+    textures.demands.clear();
+    textures.evict_unrequested(None, None);
+    assert_eq!(textures.standby.bytes, 104);
+    assert_eq!(textures.reserved(), 104);
+    mesh.set_staged_coverage_need(Some((220, 0)));
+    assert!(texture.pressure() > 0);
+    textures.reclaim_memory();
+    assert_eq!(textures.standby.bytes, 20);
+    assert_eq!(textures.reserved(), 104);
+    let retiring = textures.retired.pop().unwrap();
+    assert_eq!((retiring.tier.slot, retiring.tier.bytes), (0, 84));
+
+    let fence = Arc::new(AtomicBool::new(false));
+    textures.release_fences.push(ReleaseFence {
+        slots: vec![0],
+        bytes: 84,
+        done: fence.clone(),
+    });
+    assert_eq!(textures.reserved(), 104);
+    assert!(!textures.released(0));
+    assert!(mesh.reserve_coverage_staged(220, 0, 0).is_none());
+    drop(retiring);
+    fence.store(true, Ordering::Release);
+    assert_eq!(textures.reserved(), 20);
+    assert!(textures.released(0) && !textures.released(1));
+    assert!(mesh.reserve_coverage_staged(220, 0, 0).is_some());
+
+    textures.discard_standby(1);
+    assert!(!textures.released(1));
+    textures.retired.clear();
+    assert!(textures.released(1));
+}
+
+#[test]
+fn an_admitted_fallback_reuses_only_its_exact_cached_mip() {
+    let (_dir, textures) = scheduler(false, 192, &[1]);
+    let (account, _) = crate::memory::install(&mut App::new(), Default::default());
+    let mut textures = textures.with_memory(account);
+    let mut images = Assets::default();
+    confirm_next_texture(&mut textures, &mut images);
+    let coarse = textures.confirmed_tail(0).unwrap();
+    textures.demands.clear();
+    textures.evict_unrequested(None, None);
+    let mut projected = PlacementDemand::default();
+    projected.textures.entry(0).or_default().main = Some(4);
+    textures.apply_placement_demand(&projected, None);
+    textures.promote_reusable();
+    assert!(textures.confirmed_tail(0).is_none());
+    textures.device_dimension = 2;
+    textures.schedule();
+    assert_eq!(textures.confirmed_tail(0), Some(coarse));
+    assert!(textures.read.is_none() && textures.upload.is_none());
+    assert_eq!(textures.reserved(), 20);
+}
+
+#[test]
+fn modifying_an_unbound_image_revokes_exact_reuse() {
+    let (_dir, textures) = scheduler(true, 192, &[1]);
+    let (account, _) = crate::memory::install(&mut App::new(), Default::default());
+    let mut textures = textures.with_memory(account);
+    let mut images = Assets::default();
+    confirm_next_texture(&mut textures, &mut images);
+    let old = textures.confirmed_tail(0).unwrap().0;
+    textures.demands.clear();
+    textures.evict_unrequested(None, None);
+    assert!(textures.standby.contains(0, 1));
+
+    let mut app = App::new();
+    app.insert_resource(textures)
+        .add_message::<AssetEvent<Image>>()
+        .add_systems(Update, track_authored_image_changes);
+    app.world_mut()
+        .write_message(AssetEvent::Modified { id: old });
+    app.update();
+    let mut textures = app.world_mut().resource_mut::<TextureStream>();
+    assert!(!textures.standby.contains(0, 1));
+    assert_eq!(textures.retired[0].image, old);
+    let mut projected = PlacementDemand::default();
+    projected.textures.entry(0).or_default().main = Some(2);
+    textures.apply_placement_demand(&projected, None);
+    textures.promote_reusable();
+    assert_eq!(textures.confirmed_tail(0), None);
+    confirm_next_texture(&mut textures, &mut images);
+    assert_ne!(textures.confirmed_tail(0).unwrap().0, old);
+}
+
+#[test]
 fn host_staging_limits_the_selected_tail_until_the_upload_fence() {
     let (_dir, textures) = scheduler(false, 300, &[0; 2]);
     let (account, _) = crate::memory::install(
