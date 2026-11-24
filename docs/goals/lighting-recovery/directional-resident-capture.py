@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -22,9 +23,19 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--run-pin", type=Path, help="execute only when a verified binary.json is supplied")
     parser.add_argument("--five-degrees", action="store_true")
+    parser.add_argument("--receiver-depth-m", type=float, nargs=2, metavar=("NEAR", "FAR"),
+                        help="qualify bounded main C3 refinement, applied in B only")
+    parser.add_argument("--max-groups", type=int, default=64)
+    parser.add_argument("--max-added-index-references", type=int, default=1_000_000)
     parser.add_argument("--category-pack", type=Path, required=True,
                         help="published single-record pack of data/coastal-lod-categories")
     args = parser.parse_args()
+    if args.receiver_depth_m:
+        near, far = args.receiver_depth_m
+        if not (args.five_degrees and 0 < near < far and math.isfinite(far)):
+            parser.error("--receiver-depth-m requires positive increasing depths and --five-degrees")
+        if not (0 < args.max_groups <= 2**32 - 1 and 0 < args.max_added_index_references <= 2**64 - 1):
+            parser.error("receiver caps need positive group and index budgets")
     repo = Path(__file__).resolve().parents[3]
     baseline = args.recovery / "selected-oak-cohort/composed-09eb-optics/A1"
     previous = read(baseline / "launch.json")
@@ -41,8 +52,15 @@ def main():
     output = args.output.resolve()
     for name in ("profiling", "dlaa", "exterior_water"):
         config[name] = previous_config[name]
-    config["static_shadow_lod"].update(primary_c3_lod_before_queue=True, far_cascade_lods=True,
-                                       independent_resident_lods=args.arm == "B")
+    shadow = config["static_shadow_lod"]
+    shadow.update(primary_c3_lod_before_queue=True, far_cascade_lods=True,
+                  independent_resident_lods=bool(args.receiver_depth_m) or args.arm == "B")
+    if args.receiver_depth_m and args.arm == "B":
+        shadow["near_receiver_refinement"] = {
+            "receiver_depth_m": args.receiver_depth_m,
+            "max_groups": args.max_groups,
+            "max_added_index_references": args.max_added_index_references,
+        }
     argv = list(previous["args"])
     argv[argv.index("--config") + 1] = str(output / "config.json")
     argv[argv.index("--terrain-flight-route") + 1] = str(output / "route")
