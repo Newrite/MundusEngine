@@ -33,6 +33,12 @@ struct Membership {
     sources: MainEntityHashSet,
     overlap: CpuVisibilitySelection,
     aliases: Box<[MainEntity]>,
+    tier_aliases: Option<TierAliases>,
+}
+
+struct TierAliases {
+    children: Box<[MainEntity]>,
+    parent: Box<[MainEntity]>,
 }
 
 impl StaticMeshPrimaryPacket {
@@ -42,13 +48,46 @@ impl StaticMeshPrimaryPacket {
         sources: impl IntoIterator<Item = MainEntity>,
         aliases: impl IntoIterator<Item = MainEntity>,
     ) -> Option<Self> {
+        Self::new_inner(generation, sources, Vec::from_iter(aliases), None)
+    }
+
+    /// Distinct material/model bindings for the two frontiers of one exact source.
+    /// An empty frontier is unavailable. A ready frontier does not need the other
+    /// one to have completed preparation. Only one frontier can emit per frame.
+    pub fn with_tier_aliases(
+        generation: NonZeroU64,
+        sources: impl IntoIterator<Item = MainEntity>,
+        children: impl IntoIterator<Item = MainEntity>,
+        parent: impl IntoIterator<Item = MainEntity>,
+    ) -> Option<Self> {
+        let mut children = Vec::from_iter(children);
+        let mut parent = Vec::from_iter(parent);
+        children.sort_unstable();
+        parent.sort_unstable();
+        let aliases = children.iter().chain(&parent).copied().collect();
+        Self::new_inner(
+            generation,
+            sources,
+            aliases,
+            Some(TierAliases {
+                children: children.into_boxed_slice(),
+                parent: parent.into_boxed_slice(),
+            }),
+        )
+    }
+
+    fn new_inner(
+        generation: NonZeroU64,
+        sources: impl IntoIterator<Item = MainEntity>,
+        mut aliases: Vec<MainEntity>,
+        tier_aliases: Option<TierAliases>,
+    ) -> Option<Self> {
         let mut members = MainEntityHashSet::default();
         for entity in sources {
             if !members.insert(entity) {
                 return None;
             }
         }
-        let mut aliases = Vec::from_iter(aliases);
         aliases.sort_unstable();
         if members.is_empty()
             || aliases.is_empty()
@@ -64,7 +103,17 @@ impl StaticMeshPrimaryPacket {
             ),
             sources: members,
             aliases: aliases.into_boxed_slice(),
+            tier_aliases,
         })))
+    }
+
+    fn frontier_aliases(&self, frontier: StaticMeshRangeFrontier) -> Option<&[MainEntity]> {
+        let aliases: &[MainEntity] = match (&self.0.tier_aliases, frontier) {
+            (None, _) => &self.0.aliases,
+            (Some(tiers), StaticMeshRangeFrontier::Children) => &tiers.children,
+            (Some(tiers), StaticMeshRangeFrontier::Parent) => &tiers.parent,
+        };
+        (!aliases.is_empty()).then_some(aliases)
     }
 
     /// Complete admission list used when both outgoing and incoming representations
@@ -577,13 +626,14 @@ impl StaticMeshInstanceBuffers {
         let Some(eye) = eye else {
             return false;
         };
-        self.primary.selected.is_some()
-            && self
-                .primary
-                .current
-                .as_ref()
-                .is_some_and(|s| s.eye == eye && s.packet.0.aliases.binary_search(&id).is_ok())
-            && matches!(stock_planar_lods::static_color_phase::<P>(), Some(2 | 3))
+        self.primary.selected.is_some_and(|frontier| {
+            self.primary.current.as_ref().is_some_and(|s| {
+                s.eye == eye
+                    && s.packet
+                        .frontier_aliases(frontier)
+                        .is_some_and(|aliases| aliases.binary_search(&id).is_ok())
+            })
+        }) && matches!(stock_planar_lods::static_color_phase::<P>(), Some(2 | 3))
             && self
                 .ranges
                 .get(&id)
@@ -633,21 +683,20 @@ impl StaticMeshInstanceBuffers {
         frontier: StaticMeshRangeFrontier,
         phases: &StaticMeshPacketPhases,
     ) -> bool {
+        let Some(aliases) = packet.frontier_aliases(frontier) else {
+            return false;
+        };
         if self.primary.selected.is_some()
             || !self.primary.current.as_ref().is_some_and(|s| {
                 s.eye == eye
                     && s.overlap
                     && Arc::ptr_eq(&s.packet.0, &packet.0)
-                    && packet
-                        .0
-                        .aliases
-                        .iter()
-                        .all(|id| phases.prepared_alias(s, self, *id))
+                    && aliases.iter().all(|id| phases.prepared_alias(s, self, *id))
             })
         {
             return false;
         }
-        if !self.set_range_frontier(eye, &packet.0.aliases, frontier) {
+        if !self.set_range_frontier(eye, aliases, frontier) {
             return false;
         }
         self.primary.selected = Some(frontier);
@@ -661,11 +710,16 @@ impl StaticMeshInstanceBuffers {
         if Some(current.eye) != eye || stock_planar_lods::static_color_phase::<P>().is_none() {
             return false;
         }
-        if self.primary.selected.is_some() {
-            current.packet.0.sources.contains(&id)
-        } else {
-            current.packet.0.aliases.binary_search(&id).is_ok()
-        }
+        let Some(frontier) = self.primary.selected else {
+            return current.packet.0.aliases.binary_search(&id).is_ok();
+        };
+        current.packet.0.sources.contains(&id)
+            || (current.packet.0.tier_aliases.is_some()
+                && current.packet.0.aliases.binary_search(&id).is_ok()
+                && current
+                    .packet
+                    .frontier_aliases(frontier)
+                    .is_none_or(|aliases| aliases.binary_search(&id).is_err()))
     }
 
     pub(in crate::render::mesh) fn observe_primary<P: PhaseItem>(
@@ -727,6 +781,52 @@ mod tests {
         recipe.pending = 0;
         recipe.unsupported = 1;
         assert!(!recipe.all_deferred());
+    }
+
+    #[test]
+    fn distinct_tier_membership_spans_are_exclusive_and_can_warm_independently() {
+        let mut world = World::new();
+        let eye = world.spawn_empty().id();
+        let source = MainEntity::from(world.spawn_empty().id());
+        let children = MainEntity::from(world.spawn_empty().id());
+        let parent = MainEntity::from(world.spawn_empty().id());
+        let generation = NonZeroU64::MIN;
+        use StaticMeshRangeFrontier::{Children, Parent};
+
+        let cold = StaticMeshPrimaryPacket::with_tier_aliases(generation, [source], [children], [])
+            .unwrap();
+        assert_eq!(cold.frontier_aliases(Children), Some([children].as_slice()));
+        assert_eq!(cold.frontier_aliases(Parent), None);
+        assert!(
+            StaticMeshPrimaryPacket::with_tier_aliases(
+                generation,
+                [source],
+                [children],
+                [children]
+            )
+            .is_none()
+        );
+        let warm =
+            StaticMeshPrimaryPacket::with_tier_aliases(generation, [source], [children], [parent])
+                .unwrap();
+        let mut buffers = StaticMeshInstanceBuffers::default();
+        buffers.primary.current = Some(Current {
+            view: RetainedViewEntity::new(eye.into(), None, 0),
+            eye,
+            packet: warm,
+            overlap: true,
+        });
+        assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), source));
+        assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), children));
+        assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), parent));
+        buffers.primary.selected = Some(Children);
+        assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), source));
+        assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), children));
+        assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), parent));
+        buffers.primary.selected = Some(Parent);
+        assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), source));
+        assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), children));
+        assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), parent));
     }
 
     #[test]
