@@ -905,15 +905,31 @@ mod tests {
 
     #[test]
     fn directional_scan_keeps_casters_before_the_light_near_plane() {
+        use bevy::shape::{HalfSpace, ViewFrustum};
+
         let light = GlobalTransform::from(
             Transform::IDENTITY.looking_to(Vec3::new(0.0, -0.087, -1.0), Vec3::Y),
         );
-        let projection = OrthographicProjection {
-            near: 1.0,
-            far: 100.0,
-            ..OrthographicProjection::default_3d()
-        };
-        let frustum = projection.compute_frustum(&light);
+        // Use explicit inward-facing boundaries to exercise the named near
+        // plane independently of Bevy's orthographic clip extraction.
+        let frustum = Frustum(ViewFrustum {
+            half_spaces: [
+                Vec3::X.extend(1.0),
+                Vec3::NEG_X.extend(1.0),
+                Vec3::Y.extend(1.0),
+                Vec3::NEG_Y.extend(1.0),
+                Vec3::NEG_Z.extend(-1.0),
+                Vec3::Z.extend(100.0),
+            ]
+            .map(|plane| {
+                HalfSpace::new(
+                    light
+                        .affine()
+                        .transform_vector3(plane.truncate())
+                        .extend(plane.w),
+                )
+            }),
+        });
         let camera = Entity::from_raw_u32(1).unwrap();
         let color = View::new(
             Eye::Main {
@@ -942,6 +958,8 @@ mod tests {
         };
         assert!(!color.visible(bounds_at(5.0)));
         assert!(shadow.visible(bounds_at(5.0)));
+        assert!(color.visible(bounds_at(-10.0)));
+        assert!(shadow.visible(bounds_at(-10.0)));
         assert!(!shadow.visible(bounds_at(-105.0)));
     }
 
