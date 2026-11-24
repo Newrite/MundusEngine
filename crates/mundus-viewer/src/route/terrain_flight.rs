@@ -440,6 +440,24 @@ struct StandingHold {
 }
 
 impl StandingHold {
+    fn observe_pose(
+        self,
+        expected: Pose,
+        sample: &MotionSample,
+        actual: Pose,
+    ) -> Result<bool, &'static str> {
+        if sample.proposed == expected && sample.before.translation == expected.translation {
+            if actual == expected && (actual == sample.before || sample.allowed()) {
+                return Ok(true);
+            }
+            if self.start.is_none() && actual == sample.before && !sample.allowed() {
+                // Keep the old confirmed direction while the attempted cut loads.
+                return Ok(false);
+            }
+        }
+        Err("standing camera did not render its requested fixed pose")
+    }
+
     fn boundary(&mut self, observed: Instant, duration: Duration) -> Option<&'static str> {
         match self.start {
             None => {
@@ -1145,8 +1163,8 @@ impl TerrainFlightRoute {
                     return Err("standing camera lost its confirmed terrain coverage".into());
                 }
                 let expected = pose(self.standing_camera(hold.direction));
-                if actual != expected || sample.before.translation != expected.translation {
-                    return Err("standing camera did not render its requested fixed pose".into());
+                if !hold.observe_pose(expected, &sample, actual)? {
+                    return Ok(false);
                 }
                 let observed = self.last_frame.expect("recorded this flight row");
                 let duration = self
@@ -1437,6 +1455,42 @@ mod tests {
         sample.placement_ready = true;
         assert!(sample.allowed());
         assert_eq!(sample.outcome(phase, proposed), "accepted");
+    }
+
+    #[test]
+    fn standing_turn_start_waits_for_the_confirmed_placement_cut() {
+        let before = Pose::IDENTITY;
+        let proposed = Pose {
+            rotation: Quat::from_rotation_y(1.0).to_array(),
+            ..before
+        };
+        let mut sample = MotionSample {
+            before,
+            proposed,
+            coverage: Coverage {
+                required: 9,
+                confirmed: 9,
+            },
+            room_ready: true,
+            turn_ready: false,
+            placement_ready: false,
+            delta: Duration::from_millis(16),
+            speed: 0.,
+        };
+        let mut hold = FlightProfile::SnapTurn.hold(2).unwrap();
+        let phase = Phase::Standing(hold);
+        assert_eq!(sample.outcome(phase, before), "held");
+        assert_eq!(hold.observe_pose(proposed, &sample, before), Ok(false));
+        assert!(hold.observe_pose(proposed, &sample, proposed).is_err());
+        assert!(hold.start.is_none());
+
+        sample.turn_ready = true;
+        sample.placement_ready = true;
+        assert!(hold.observe_pose(proposed, &sample, before).is_err());
+        assert_eq!(hold.observe_pose(proposed, &sample, proposed), Ok(true));
+        assert_eq!(hold.boundary(Instant::now(), STANDING_HOLD), Some("hold_started"));
+        sample.turn_ready = false;
+        assert!(hold.observe_pose(proposed, &sample, before).is_err());
     }
 
     fn corpus() -> (Space, TerrainLayout) {
