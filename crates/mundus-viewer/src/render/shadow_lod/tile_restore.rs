@@ -264,17 +264,26 @@ impl ShadowMemory {
 /// A resolve bind group can outlive the atlas it sampled. Destroy the texture
 /// explicitly when commands submitted on its creating queue have completed.
 struct DepthArray {
+    lane: &'static str,
+    bytes: u64,
     texture: Texture,
     lease: Lease,
     queue: RenderQueue,
 }
 
 impl DepthArray {
-    fn retire(mut self) {
+    fn retire(mut self, frame: Option<u32>, reason: &'static str, projected_debt: u64) {
+        let texture = self.texture.id();
+        let lane = self.lane;
+        let bytes = self.bytes;
         self.lease.retire();
+        info!(target: "mundus_shadow_residency", event = "retire", lane, ?texture, bytes,
+            retiring_after_frame = ?frame, reason, projected_debt, "restored shadow array");
         self.queue.on_submitted_work_done(move || {
             self.texture.destroy();
             drop(self.lease);
+            info!(target: "mundus_shadow_residency", event = "release", lane, ?texture, bytes,
+                retiring_after_frame = ?frame, "restored shadow array");
         });
     }
 }
@@ -674,6 +683,7 @@ fn restore(
 // This system also runs when the owning eye has left. By this point every
 // producer and receiver in this frame has submitted its command buffer.
 fn retire_arrays(
+    frame: Res<FrameCount>,
     memory: Res<ShadowMemory>,
     mut c3: ResMut<Restore>,
     mut c2: Option<ResMut<C2Restore>>,
@@ -681,9 +691,9 @@ fn retire_arrays(
     // The finer companion depends on C3. Retiring its backing may satisfy the
     // entire deficit, in which case all receivers keep the shared C3 source.
     if let Some(c2) = c2.as_mut() {
-        c2.0.retire_under_pressure(&memory.0);
+        c2.0.retire_under_pressure(&memory.0, frame.0);
     }
-    c3.retire_under_pressure(&memory.0);
+    c3.retire_under_pressure(&memory.0, frame.0);
 }
 
 fn reset_device(mut c3: ResMut<Restore>, mut c2: Option<ResMut<C2Restore>>) {
@@ -730,9 +740,9 @@ impl Restore {
         })
     }
 
-    fn retire_storage(&mut self) {
+    fn retire_storage(&mut self, frame: Option<u32>, reason: &'static str, projected_debt: u64) {
         if let Some(storage) = self.storage.take() {
-            storage.retire();
+            storage.retire(frame, reason, projected_debt);
         }
     }
 
@@ -740,19 +750,22 @@ impl Restore {
         if !matches!(self.phase, Phase::Failed) {
             self.phase = Phase::Waiting;
         }
-        self.retire_storage();
+        self.retire_storage(None, "device_reset", 0);
         self.c2_views = [None, None];
     }
 
-    fn retire_under_pressure(&mut self, account: &Account) {
+    fn retire_under_pressure(&mut self, account: &Account, frame: u32) {
         if self.storage.is_none() {
             return;
         }
         if matches!(self.phase, Phase::Failed) {
-            self.retire_storage();
-        } else if account.pressure() != 0 {
-            self.phase = Phase::Waiting;
-            self.retire_storage();
+            self.retire_storage(Some(frame), "failed", 0);
+        } else {
+            let debt = account.pressure();
+            if debt != 0 {
+                self.phase = Phase::Waiting;
+                self.retire_storage(Some(frame), "pressure", debt);
+            }
         }
     }
 
@@ -854,12 +867,12 @@ impl Restore {
             }
             Phase::Planning(mut task) => {
                 if let Some(plan) = block_on(poll_once(&mut task)) {
-                    self.admit(ctx, queue, memory, plan?)?
+                    self.admit(ctx, queue, memory, plan?, app_frame)?
                 } else {
                     Phase::Planning(task)
                 }
             }
-            Phase::Admitting(plan) => self.admit(ctx, queue, memory, plan)?,
+            Phase::Admitting(plan) => self.admit(ctx, queue, memory, plan, app_frame)?,
             Phase::C2(mut working) => {
                 if working.step(
                     ctx,
@@ -915,13 +928,24 @@ impl Restore {
         queue: &RenderQueue,
         memory: &ShadowMemory,
         plan: Plan,
+        app_frame: u32,
     ) -> Status<Phase> {
         let Some(mut lease) = memory.reserve(plan.layout) else {
             return Ok(Phase::Admitting(plan));
         };
         let atlas = plan.allocate(ctx, queue)?;
         lease.confirm_upload(0, 0);
+        let lane = if self.config.c2_resident_layers.is_some() {
+            "c2"
+        } else {
+            "c3"
+        };
+        let bytes = plan.layout.bytes();
+        info!(target: "mundus_shadow_residency", event = "confirm", lane,
+            texture = ?atlas.texture_id(), bytes, app_frame, "restored shadow array");
         self.storage = Some(DepthArray {
+            lane,
+            bytes,
             texture: atlas.texture().clone(),
             lease,
             queue: queue.clone(),
