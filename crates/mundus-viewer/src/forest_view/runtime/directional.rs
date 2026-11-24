@@ -414,9 +414,9 @@ fn capture(
                 .flatten()
         })
         .collect::<Option<Box<[_]>>>()?;
-    Some(Arc::new(ForestDirectionalGroup {
+    Some(Arc::new(ForestDirectionalGroup::new(
         sources,
-        roster: group.stock.clone(),
+        &group.stock,
         models,
-    }))
+    )?))
 }

@@ -1370,6 +1370,28 @@ where
         bin: BPI::BinKey,
         main: MainEntity,
     ) -> bool {
+        self.has_prepared_direct_unbatchable_member(batch, bin, main, None)
+    }
+
+    /// Verify the exact current entity pair in its complete direct bin
+    /// without resolving its per-item GPU preprocessing ordinal.
+    pub fn has_prepared_direct_unbatchable_pair(
+        &self,
+        batch: BPI::BatchSetKey,
+        bin: BPI::BinKey,
+        main: MainEntity,
+        render: Entity,
+    ) -> bool {
+        self.has_prepared_direct_unbatchable_member(batch, bin, main, Some(render))
+    }
+
+    fn has_prepared_direct_unbatchable_member(
+        &self,
+        batch: BPI::BatchSetKey,
+        bin: BPI::BinKey,
+        main: MainEntity,
+        render: Option<Entity>,
+    ) -> bool {
         let Some(group) = self.unbatchable_meshes.get(&(batch, bin)) else { return false; };
         let UnbatchableBinnedEntityIndexSet::Sparse {
             instance_range,
@@ -1377,7 +1399,7 @@ where
         } = &group.buffer_indices else { return false; };
         instance_range.end.checked_sub(instance_range.start).is_some_and(|len|
             u32::try_from(group.entities.len()) == Ok(len) && len != 0)
-            && group.entities.contains_key(&main)
+            && group.entities.get(&main).is_some_and(|current| render.is_none_or(|render| *current == render))
     }
 
     /// Resolve a prepared unbatchable item in its stock direct bin. Sparse direct bins

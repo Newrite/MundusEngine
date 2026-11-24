@@ -39,9 +39,34 @@ pub struct ForestDirectionalOffer {
 }
 
 pub struct ForestDirectionalGroup {
-    pub sources: Box<[ForestShadowMember]>,
-    pub roster: StaticMeshStockRoster,
-    pub models: Box<[ForestDirectionalModel]>,
+    sources: Box<[ForestShadowMember]>,
+    models: Box<[ForestDirectionalModel]>,
+}
+
+impl ForestDirectionalGroup {
+    /// Validate placement equivalence once per complete extracted group before
+    /// any of its physical views test prepared GPU bindings.
+    pub fn new(
+        sources: Box<[ForestShadowMember]>,
+        roster: &StaticMeshStockRoster,
+        models: Box<[ForestDirectionalModel]>,
+    ) -> Option<Self> {
+        if models.is_empty() || sources.len() <= models.len() {
+            return None;
+        }
+        let ids: MainEntityHashSet = sources.iter().map(|member| member.main).collect();
+        (ids.len() == sources.len()
+            && roster.permits(&ids)
+            && roster.matches_rows(
+                models
+                    .iter()
+                    .map(|model| (model.source.material, &model.canonical)),
+            )
+            && sources.iter().all(|member| {
+                roster.binding(member.main, member.source.material, member.source.members)
+            }))
+        .then_some(Self { sources, models })
+    }
 }
 
 #[derive(Default)]
@@ -89,15 +114,17 @@ impl ForestDirectionalCuts {
         {
             return None;
         }
-        let camera = stamp.retained.auxiliary_entity?;
+        let retained = stamp.retained;
+        let camera = retained.auxiliary_entity?;
+        let clip = stamp.clip_from_world;
         let mut offers = self
             .offers
             .iter()
-            .filter(|offer| {
+            .filter(move |offer| {
                 offer.eye == camera
-                    && offer.sun == stamp.retained.main_entity
-                    && offer.cascade == stamp.retained.subview_index
-                    && offer.clip_from_world == stamp.clip_from_world
+                    && offer.sun == retained.main_entity
+                    && offer.cascade == retained.subview_index
+                    && offer.clip_from_world == clip
             })
             .peekable();
         offers.peek()?;
@@ -138,23 +165,14 @@ impl ForestDirectionalCuts {
         for offer in offers {
             candidates += 1;
             let group = &*offer.group;
-            if group.models.is_empty()
-                || group.sources.len() <= group.models.len()
-                || self.max_source_draws - prepared.checks < group.sources.len()
-            {
+            if self.max_source_draws - prepared.checks < group.sources.len() {
                 continue;
             }
             prepared.checks += group.sources.len();
-            let ids: MainEntityHashSet = group.sources.iter().map(|member| member.main).collect();
-            if ids.len() != group.sources.len()
-                || !group.roster.permits(&ids)
-                || ids.iter().any(|id| prepared.covered.contains_key(id))
-                || !group.roster.matches_rows(
-                    group
-                        .models
-                        .iter()
-                        .map(|model| (model.source.material, &model.canonical)),
-                )
+            if group
+                .sources
+                .iter()
+                .any(|member| prepared.covered.contains_key(&member.main))
             {
                 continue;
             }
@@ -163,11 +181,7 @@ impl ForestDirectionalCuts {
                 .iter()
                 .map(|member| {
                     let poses = member.poses.as_ref()?;
-                    if !group.roster.binding(
-                        member.main,
-                        member.source.material,
-                        member.source.members,
-                    ) || !visible.entity_pair_is_visible(member.render, member.main)
+                    if !visible.entity_pair_is_visible(member.render, member.main)
                         || stock.source(member.main, poses)? != member.source
                     {
                         return None;
@@ -181,12 +195,23 @@ impl ForestDirectionalCuts {
                     else {
                         return None;
                     };
-                    let item = phase.prepared_direct_unbatchable(
-                        batch,
-                        bin,
+                    if !phase.has_prepared_direct_unbatchable_pair(
+                        batch.clone(),
+                        bin.clone(),
                         member.main,
                         member.render,
-                    )?;
+                    ) {
+                        return None;
+                    }
+                    // The resolved static model buffer owns its actual instance
+                    // range. This inspection does not use the sparse-bin ordinal.
+                    let item = Shadow {
+                        batch_set_key: batch,
+                        bin_key: bin,
+                        representative_entity: (member.render, member.main),
+                        batch_range: 0..1,
+                        extra_index: PhaseItemExtraIndex::None,
+                    };
                     let physical = stock.opaque(&item, member.source)?;
                     Some((item, physical))
                 })
