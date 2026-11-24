@@ -1,0 +1,274 @@
+//! Per-parent derived receipts and atomic packet publication.
+//!
+//! A target's publication marker fences every writer. A bounded batch updates
+//! all staged parent receipts and packets in one replacement of the pack catalog.
+
+mod batch;
+
+pub use batch::{
+    NodePacketBatch, PreparedNodePacketBatch, PublishedNodePacketBatch, PublishedNodePacketEntry,
+};
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use mundus_vfs::{DeltaPublishStats, Mount, ResourceFingerprint, Vfs};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Body, HlodProductService, HlodProductTarget, HlodPublicationGrant, fingerprint, open_derived,
+};
+use crate::hlod::node_packet::NodePacket;
+use crate::hlod::node_packet::codec::{
+    self, NodePacketIdentity, NodePacketProof, NodePacketReadGrant, NodePacketSource,
+};
+use crate::hlod::placement_contributions::PlacementShardProvenance;
+use crate::hlod::{HlodLevel, HlodNode, HlodRequest};
+use crate::{PlacementPageId, Record, WorldError, decode, invalid, resource_io};
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NodeManifest {
+    version: u32,
+    target: HlodProductTarget,
+    parent: [i128; 2],
+    selection: [u8; 32],
+    identity: NodePacketIdentity,
+    shards: Vec<Shard>,
+    body: Body,
+}
+
+impl Record for NodeManifest {
+    const CURRENT_VERSION: u32 = 1;
+    const NAME: &'static str = "HLOD node packet receipt";
+
+    fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Shard {
+    id: u64,
+    body: Body,
+}
+
+/// An immutable snapshot of a private derived pack. Reopen this store after publishing
+/// or losing publication's compare-and-swap. Open authored sources separately.
+pub struct NodePacketStore {
+    output: PathBuf,
+    derived: Vfs,
+    target: HlodProductTarget,
+    prefix: String,
+    grant: HlodPublicationGrant,
+}
+
+pub struct PublishedNodePacket {
+    /// The caller rechecks this request before accepting a packet for live selection.
+    pub request: HlodRequest,
+    pub identity: NodePacketIdentity,
+    pub body: ResourceFingerprint,
+    pub reused_body: bool,
+    pub stats: DeltaPublishStats,
+}
+
+impl HlodProductService {
+    /// Open the derived store without a full placement ingestion or manifest scan.
+    pub fn open_node_packets(
+        output: &Path,
+        target: HlodProductTarget,
+        grant: HlodPublicationGrant,
+    ) -> Result<NodePacketStore, WorldError> {
+        NodePacketStore::open_with(output, target, grant, Mount::packed)
+    }
+
+    pub fn open_node_packets_if_current(
+        output: &Path,
+        target: HlodProductTarget,
+        grant: HlodPublicationGrant,
+        current: impl Fn() -> bool,
+    ) -> Result<NodePacketStore, WorldError> {
+        NodePacketStore::open_with(output, target, grant, |path| {
+            Mount::packed_if_current(path, current)
+        })
+    }
+}
+
+impl NodePacketStore {
+    fn open_with(
+        output: &Path,
+        target: HlodProductTarget,
+        grant: HlodPublicationGrant,
+        open_mount: impl FnOnce(&Path) -> io::Result<Mount>,
+    ) -> Result<Self, WorldError> {
+        let prefix = format!("{}/node-packets/256", target.prefix()?);
+        let derived = open_derived(output, open_mount)?;
+        Ok(Self {
+            output: output.into(),
+            derived,
+            target,
+            prefix,
+            grant,
+        })
+    }
+
+    /// Read one parent receipt and, if its shard proof is current, one bounded product.
+    /// The resulting packet binds the caller's live request to that immutable source.
+    pub fn reopen(
+        &self,
+        source: NodePacketSource<'_>,
+        parent: HlodNode,
+        request: HlodRequest,
+        mut grant: NodePacketReadGrant,
+        select_lod: impl FnMut(&str) -> Option<usize>,
+    ) -> Result<Option<NodePacket>, WorldError> {
+        self.require_source(source)?;
+        let (marker, product) = self.keys(parent)?;
+        let Some((_, manifest)) = self.manifest(&marker, parent, self.grant.metadata_bytes)? else {
+            return Ok(None);
+        };
+        if manifest.target != self.target {
+            return Ok(None);
+        }
+        let shards: Vec<_> = manifest
+            .shards
+            .iter()
+            .map(|shard| PlacementShardProvenance {
+                page: PlacementPageId {
+                    cell: parent.xz(),
+                    shard: shard.id,
+                },
+                body: shard.body.into(),
+            })
+            .collect();
+        if !codec::placement_inputs_are_current(source, parent, &shards, manifest.selection)? {
+            return Ok(None);
+        }
+        grant.product_bytes = grant.product_bytes.min(self.grant.product_bytes);
+        let read = read_body(
+            &self.derived,
+            &product,
+            manifest.body,
+            grant.product_bytes.min(grant.working_bytes),
+        )?;
+        codec::reopen_current(
+            source,
+            NodePacketProof {
+                parent,
+                shards: &shards,
+                selection: manifest.selection,
+                identity: manifest.identity,
+                body: manifest.body.into(),
+            },
+            &read,
+            grant,
+            request,
+            select_lod,
+        )
+    }
+
+    /// Stage exactly one current packet and its authority receipt. A source shard edit
+    /// with unchanged selected rows and donors replaces only the receipt.
+    pub fn publish_if_current(
+        &self,
+        source: NodePacketSource<'_>,
+        packet: &NodePacket,
+        request: HlodRequest,
+        select_lod: impl FnMut(&str) -> Option<usize>,
+        current: impl Fn() -> bool,
+    ) -> Result<PublishedNodePacket, WorldError> {
+        let mut batch = self.prepare_batch(source, request, [packet.parent()])?;
+        batch.stage_next(packet, select_lod, &current)?;
+        let mut published = batch.finish()?.publish_if_current(request, current)?;
+        let entry = published
+            .entries
+            .pop()
+            .expect("one requested parent committed");
+        Ok(PublishedNodePacket {
+            request,
+            identity: entry.identity,
+            body: entry.body,
+            reused_body: entry.reused_body,
+            stats: published.stats,
+        })
+    }
+
+    fn require_source(&self, source: NodePacketSource<'_>) -> Result<(), WorldError> {
+        if source.pages.source().1.id != self.target.world
+            || source.pages.space().id != self.target.space
+        {
+            return Err(invalid(
+                "HLOD node packet source belongs to a different world or space",
+            ));
+        }
+        Ok(())
+    }
+
+    fn keys(&self, parent: HlodNode) -> Result<(String, String), WorldError> {
+        if parent.level() != HlodLevel::Cell256 {
+            return Err(invalid("HLOD node packet store requires a 256 m parent"));
+        }
+        let [x, z] = parent.xz();
+        let key = format!("{}/{x}/{z}", self.prefix);
+        Ok((format!("{key}/receipt.json"), format!("{key}/packet.bin")))
+    }
+
+    fn manifest(
+        &self,
+        key: &str,
+        parent: HlodNode,
+        max_bytes: u64,
+    ) -> Result<Option<(Body, NodeManifest)>, WorldError> {
+        let Some((body, manifest)) = read_receipt::<NodeManifest>(&self.derived, key, max_bytes)?
+        else {
+            return Ok(None);
+        };
+        if !manifest.target.same_owner(&self.target)
+            || manifest.parent != parent.xz()
+            || manifest.body.len == 0
+            || manifest.shards.iter().any(|shard| shard.body.len == 0)
+            || !manifest
+                .shards
+                .windows(2)
+                .all(|pair| pair[0].id < pair[1].id)
+        {
+            return Err(invalid("invalid HLOD node packet receipt"));
+        }
+        Ok(Some((body, manifest)))
+    }
+}
+
+fn read_receipt<R: Record>(
+    derived: &Vfs,
+    key: &str,
+    max_bytes: u64,
+) -> Result<Option<(Body, R)>, WorldError> {
+    let Some(body) = fingerprint(derived, key)? else {
+        return Ok(None);
+    };
+    let bytes = read_body(derived, key, body, max_bytes)?;
+    if Body::of(&bytes) != body {
+        return Err(invalid("HLOD node packet receipt body digest mismatch"));
+    }
+    Ok(Some((body, decode(&bytes)?)))
+}
+
+fn read_body(derived: &Vfs, key: &str, body: Body, max_bytes: u64) -> Result<Vec<u8>, WorldError> {
+    if body.len > max_bytes || body.len > isize::MAX as u64 {
+        return Err(WorldError::ReadGrant {
+            key: key.into(),
+            required_bytes: body.len,
+            available_bytes: max_bytes.min(isize::MAX as u64),
+        });
+    }
+    if fingerprint(derived, key)? != Some(body) {
+        return Err(invalid(
+            "HLOD node packet disagrees with its catalog receipt",
+        ));
+    }
+    let read = derived
+        .read_range_exact_measured(key, 0..body.len, body.len)
+        .map_err(|error| resource_io(key, error))?;
+    Ok(read.bytes)
+}

@@ -83,6 +83,13 @@ impl<'a> DonorResolver<'a> {
         }
     }
 
+    pub(super) fn matches_packed_placements(&self, pages: &crate::PlacementPages) -> bool {
+        let (vfs, world) = pages.source();
+        self.vfs.is_packed_snapshot()
+            && std::ptr::eq(self.vfs, vfs)
+            && std::ptr::eq(self.world, world.as_ref())
+    }
+
     pub fn resolve<'request>(
         &self,
         recipe: DonorRecipe<'_>,
@@ -256,7 +263,7 @@ struct Selected<'a> {
     texture: Option<(&'a TextureAsset, TextureLayout, MipTail)>,
 }
 
-fn recipe_fingerprint(
+pub(super) fn recipe_fingerprint(
     domain: &'static str,
     value: &impl Serialize,
 ) -> Result<[u8; 32], WorldError> {

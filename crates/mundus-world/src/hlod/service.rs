@@ -1,5 +1,7 @@
 //! Reconcile current placement inputs and publish native HLOD products into a derived pack.
 
+pub mod node_packet;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -188,11 +190,7 @@ impl HlodProductService {
         let prefix = target.prefix()?;
         let marker = format!("{prefix}/manifest.json");
         let cache_key = format!("{prefix}/placements.bin");
-        let derived = match open_mount(output) {
-            Ok(mount) => Vfs::new(vec![mount]),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vfs::new(vec![]),
-            Err(error) => return Err(resource_io(&output.display().to_string(), error)),
-        };
+        let derived = open_derived(output, open_mount)?;
         let predecessor = fingerprint(&derived, &marker)?;
         let mut cache = None;
         let mut prior = None;
@@ -376,6 +374,17 @@ impl HlodProductService {
             staged_product_bytes: 0,
             reused,
         })
+    }
+}
+
+fn open_derived(
+    output: &Path,
+    open_mount: impl FnOnce(&Path) -> io::Result<Mount>,
+) -> Result<Vfs, WorldError> {
+    match open_mount(output) {
+        Ok(mount) => Ok(Vfs::new(vec![mount])),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vfs::new(vec![])),
+        Err(error) => Err(resource_io(&output.display().to_string(), error)),
     }
 }
 
@@ -571,12 +580,6 @@ impl HlodBuild {
             changed.push(service.marker.clone());
         }
 
-        let staged = match &stage {
-            Some(stage) => Vfs::new(vec![
-                Mount::loose(stage.path()).map_err(|error| resource_io(&service.marker, error))?,
-            ]),
-            None => Vfs::new(vec![]),
-        };
         let changed: Vec<_> = changed.iter().map(String::as_str).collect();
         let removed: Vec<_> = removed.iter().map(String::as_str).collect();
         let delta = DeltaPublication {
@@ -586,11 +589,7 @@ impl HlodBuild {
             removed: &removed,
             max_written_bytes: service.grant.write_bytes,
         };
-        let stats = match current {
-            Some(current) => publish_delta_if_current(&staged, &service.output, delta, current),
-            None => publish_delta(&staged, &service.output, delta),
-        }
-        .map_err(|error| resource_io(&service.marker, error))?;
+        let stats = publish_staged_delta(stage.as_ref(), &service.output, delta, current)?;
         Ok(HlodPublished {
             index,
             products: manifest.products,
@@ -599,6 +598,26 @@ impl HlodBuild {
             stats,
         })
     }
+}
+
+fn publish_staged_delta(
+    stage: Option<&TempDir>,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+    current: Option<&dyn Fn() -> bool>,
+) -> Result<DeltaPublishStats, WorldError> {
+    let marker = delta.marker;
+    let staged = match stage {
+        Some(stage) => Vfs::new(vec![
+            Mount::loose(stage.path()).map_err(|error| resource_io(marker, error))?,
+        ]),
+        None => Vfs::new(vec![]),
+    };
+    match current {
+        Some(current) => publish_delta_if_current(&staged, output, delta, current),
+        None => publish_delta(&staged, output, delta),
+    }
+    .map_err(|error| resource_io(marker, error))
 }
 
 pub struct HlodPublished {
