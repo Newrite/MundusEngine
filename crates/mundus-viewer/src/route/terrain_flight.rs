@@ -205,6 +205,7 @@ impl FlightProfile {
             pitch,
             altitude: None,
             sweep_rise: None,
+            span: None,
             west_hold: None,
         }
     }
@@ -216,6 +217,7 @@ pub(crate) struct FlightCamera {
     pitch: FlightPitch,
     altitude: Option<f32>,
     sweep_rise: Option<f32>,
+    span: Option<f64>,
     west_hold: Option<FlightWestHold>,
 }
 
@@ -235,6 +237,11 @@ impl FlightCamera {
     pub(crate) fn with_height(mut self, altitude: Option<f32>, sweep_rise: Option<f32>) -> Self {
         self.altitude = altitude;
         self.sweep_rise = sweep_rise;
+        self
+    }
+
+    pub(crate) fn with_span(mut self, span: Option<f64>) -> Self {
+        self.span = span;
         self
     }
 }
@@ -308,13 +315,31 @@ impl FlightPath {
                 "--flight-sweep-rise must be positive, finite and fit below the room ceiling",
             );
         }
-        let west = Vec3::new(first.x, y, first.y);
-        let east = Vec3::new(last.x, y, last.y);
+        let mut west = Vec3::new(first.x, y, first.y);
+        let mut east = Vec3::new(last.x, y, last.y);
         if !space.bounds.contains(west.to_array())
             || !space.bounds.contains(east.to_array())
             || west.x >= east.x
         {
             return Err(INVALID_PATH);
+        }
+        if let Some(span) = camera.span {
+            const INVALID_SPAN: &str =
+                "--flight-span-meters must span at least one terrain page and fit within the full flight route";
+            if camera.profile.is_standing() {
+                return Err("--flight-span-meters requires a moving flight profile");
+            }
+            let (start, end) = (f64::from(west.x), f64::from(east.x));
+            let page_width = f64::from(page_width);
+            if !(page_width..=end - start).contains(&span) {
+                return Err(INVALID_SPAN);
+            }
+            let middle = f64::midpoint(start, end);
+            west.x = (middle - span * 0.5) as f32;
+            east.x = (middle + span * 0.5) as f32;
+            if f64::from(east.x) - f64::from(west.x) < page_width {
+                return Err(INVALID_SPAN);
+            }
         }
 
         Ok(Self {
@@ -613,7 +638,13 @@ impl TerrainFlightRoute {
         let mut setup = serde_json::json!({
             "pitch_degrees": camera.pitch.degrees,
             "layout_prepare_ms": layout_prepare_ms,
+            "west_endpoint": path.west.to_array(),
+            "east_endpoint": [path.east, path.west.y, path.west.z],
+            "span_meters": f64::from(path.east) - f64::from(path.west.x),
         });
+        if let Some(span) = camera.span {
+            setup["requested_span_meters"] = serde_json::json!(span);
+        }
         let profile_name = match camera.profile {
             FlightProfile::Straight => None,
             FlightProfile::Sweep => Some("sweep"),
@@ -1626,6 +1657,37 @@ mod tests {
     }
 
     #[test]
+    fn cropped_flight_stays_centered_inside_the_full_path() {
+        let (space, layout) = corpus();
+        let camera = FlightProfile::Sweep.with_pitch(None);
+        let full = FlightPath::new(&space, layout, camera).unwrap();
+        let read = |span| FlightPath::new(&space, layout, camera.with_span(Some(span)));
+        for (span, west, east) in [(8., 252., 260.), (128., 192., 320.), (456., 28., 484.)] {
+            let path = read(span).unwrap();
+            assert_eq!(path.west, Vec3::new(west, full.west.y, full.west.z));
+            assert_eq!(path.east, east);
+            assert_eq!(path.midpoint(), full.midpoint());
+            assert_eq!(path.max_step, full.max_step);
+            assert_eq!(path.sweep_top, full.sweep_top);
+            assert_eq!(
+                path.step(west, Leg(1), false, f32::MAX, camera).translation.x,
+                west + path.max_step,
+            );
+            assert_eq!(
+                path.step(east, Leg(2), false, f32::MAX, camera).translation.x,
+                east - path.max_step,
+            );
+            assert_eq!(path.endpoint(Leg(1)), east);
+            assert_eq!(path.endpoint(Leg(2)), west);
+        }
+        for span in [-1., 0., 7.99, 456.001, f64::NAN, f64::INFINITY] {
+            assert!(read(span).is_err());
+        }
+        let standing = FlightProfile::ValleyStill.with_pitch(None).with_span(Some(128.));
+        assert!(FlightPath::new(&space, layout, standing).is_err());
+    }
+
+    #[test]
     fn flight_steps_are_capped_and_stop_at_the_readback_and_leg_end() {
         let path = FlightPath {
             west: Vec3::ZERO,
@@ -1812,7 +1874,8 @@ mod tests {
                 "sweep-height",
                 FlightProfile::Sweep
                     .with_pitch(None)
-                    .with_height(Some(-12.), Some(30.)),
+                    .with_height(Some(-12.), Some(30.))
+                    .with_span(Some(112.)),
                 -12.0,
                 Some("sweep"),
                 Some(-12.),
@@ -1827,6 +1890,25 @@ mod tests {
                 serde_json::from_slice(&fs::read(output.join("flight_setup.json")).unwrap())
                     .unwrap();
             assert_eq!(setup["pitch_degrees"].as_f64(), Some(expected_pitch));
+            let (west, east, span) = if camera.span.is_some() {
+                (200., 312., 112.)
+            } else {
+                (28., 484., 456.)
+            };
+            let altitude = height.unwrap_or(14.);
+            assert_eq!(
+                setup["west_endpoint"],
+                serde_json::json!([west, altitude, 260.]),
+            );
+            assert_eq!(
+                setup["east_endpoint"],
+                serde_json::json!([east, altitude, 260.]),
+            );
+            assert_eq!(setup["span_meters"], serde_json::json!(span));
+            assert_eq!(
+                setup.get("requested_span_meters").and_then(serde_json::Value::as_f64),
+                camera.span,
+            );
             assert_eq!(
                 setup.get("profile").and_then(serde_json::Value::as_str),
                 profile
