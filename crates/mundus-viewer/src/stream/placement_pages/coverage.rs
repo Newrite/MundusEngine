@@ -1,0 +1,353 @@
+//! Conservative demand over cooked world-space page bounds. A missing caster
+//! can be behind the camera: only reject it when no point on its light ray
+//! can reach the receiver frustum.
+use bevy::{math::DVec3, prelude::*};
+use mundus_world::{Bounds, PlacementPage, Pose};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::stream) struct ViewSettings {
+    pub aspect: f32,
+    pub far: f32,
+    pub mirror_height: Option<f32>,
+    pub sun: Option<([f32; 3], f32)>,
+    pub proposed_sun: Option<[f32; 3]>,
+    pub shadow_map_size: usize,
+    pub all: bool,
+}
+
+struct Frustum {
+    eye: DVec3,
+    planes: [(DVec3, f64); 6],
+}
+
+impl Frustum {
+    fn new(eye: Transform, aspect: f32, far: f32) -> Self {
+        let forward = (*eye.forward()).as_dvec3();
+        let right = (*eye.right()).as_dvec3();
+        let up = (*eye.up()).as_dvec3();
+        let slope_y = f64::from((PerspectiveProjection::default().fov * 0.5).tan());
+        let slope_x = slope_y * f64::from(aspect);
+        // Include the near plane and its neighborhood for motion, portal and
+        // oblique reflection views. False positives only widen page demand.
+        Self {
+            eye: eye.translation.as_dvec3(),
+            planes: [
+                (forward, 0.),
+                (-forward, f64::from(far)),
+                (forward * slope_x + right, 0.),
+                (forward * slope_x - right, 0.),
+                (forward * slope_y + up, 0.),
+                (forward * slope_y - up, 0.),
+            ],
+        }
+    }
+
+    fn reaches(&self, bounds: Bounds, direction: DVec3, margin: f64) -> bool {
+        let low = DVec3::from_array(bounds.min.map(f64::from));
+        let high = DVec3::from_array(bounds.max.map(f64::from));
+        let center = low.midpoint(high) - self.eye;
+        let half = (high - low) * 0.5;
+        let pad =
+            margin + 32. * f64::from(f32::EPSILON) * (center.abs() + half).max_element().max(1.);
+        let mut enter: f64 = 0.;
+        let mut leave = f64::INFINITY;
+        for (normal, offset) in self.planes {
+            let support = normal.dot(center) + normal.abs().dot(half + DVec3::splat(pad)) + offset;
+            let travel = normal.dot(direction);
+            if travel > 0. {
+                enter = enter.max(-support / travel);
+            } else if travel < 0. {
+                leave = leave.min(-support / travel);
+            } else if support < 0. {
+                return false;
+            }
+            if enter > leave {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct Eye {
+    color: Frustum,
+    shadow: Option<DirectionalReceivers>,
+}
+
+struct DirectionalReceivers {
+    view: Frustum,
+    rays: DVec3,
+    proposed_rays: Option<DVec3>,
+    margin: f64,
+}
+
+impl DirectionalReceivers {
+    fn needs_caster(&self, bounds: Bounds) -> bool {
+        self.view.reaches(bounds, self.rays, self.margin)
+            || self
+                .proposed_rays
+                .is_some_and(|rays| self.view.reaches(bounds, rays, self.margin))
+    }
+}
+
+pub(super) struct Volume {
+    eyes: Vec<Eye>,
+    spots: Vec<Bounds>,
+    all: bool,
+}
+
+impl Volume {
+    pub(super) fn new(pose: Pose, settings: ViewSettings, spots: &[Bounds]) -> Self {
+        let camera = crate::transform(pose);
+        let make = |eye| {
+            let color = Frustum::new(eye, settings.aspect, settings.far);
+            let shadow = settings.sun.map(|(rays, distance)| {
+                let far = distance.min(settings.far);
+                let slope_y = f64::from((PerspectiveProjection::default().fov * 0.5).tan());
+                let span = f64::from(far) * (1. + 2. * slope_y * (1. + f64::from(settings.aspect)));
+                // Cover cascade stabilization, the normal bias, and the stock
+                // shadow filter footprint at the most distant split.
+                let margin = 16. * span / settings.shadow_map_size.max(1) as f64;
+                DirectionalReceivers {
+                    view: Frustum::new(eye, settings.aspect, far),
+                    rays: DVec3::from_array(rays.map(f64::from)),
+                    proposed_rays: settings
+                        .proposed_sun
+                        .filter(|next| *next != rays)
+                        .map(|next| DVec3::from_array(next.map(f64::from))),
+                    margin,
+                }
+            });
+            Eye { color, shadow }
+        };
+        let mut eyes = vec![make(camera)];
+        if let Some(height) = settings.mirror_height {
+            let projection = PerspectiveProjection {
+                near: crate::portal::MAIN_NEAR,
+                far: settings.far,
+                aspect_ratio: settings.aspect,
+                ..default()
+            };
+            if let Some((mirror, _)) = bevy_water::horizontal_mirror(camera, &projection, height) {
+                eyes.push(make(mirror));
+            }
+        }
+        let spots = spots
+            .iter()
+            .copied()
+            .filter(|spot| {
+                eyes.iter()
+                    .any(|eye| eye.color.reaches(*spot, DVec3::ZERO, 0.))
+            })
+            .collect();
+        Self {
+            eyes,
+            spots,
+            all: settings.all,
+        }
+    }
+
+    fn includes(&self, bounds: Bounds) -> bool {
+        self.all
+            || self.eyes.iter().any(|eye| {
+                eye.color.reaches(bounds, DVec3::ZERO, 0.)
+                    || eye
+                        .shadow
+                        .as_ref()
+                        .is_some_and(|receiver| receiver.needs_caster(bounds))
+            })
+            || self.spots.iter().any(|spot| {
+                (0..3).all(|i| spot.max[i] >= bounds.min[i] && spot.min[i] <= bounds.max[i])
+            })
+    }
+}
+
+struct Node {
+    bounds: Bounds,
+    range: std::ops::Range<usize>,
+    children: Option<[usize; 2]>,
+}
+
+/// Catalog descriptors are already ordered by spatial cell, then shard.
+/// Keep that order and enclose actual geometry, including cell-crossing bounds.
+pub(super) struct Index(Vec<Node>);
+
+impl Index {
+    pub(super) fn new(pages: &[PlacementPage]) -> Self {
+        let mut tree = Self(Vec::new());
+        if !pages.is_empty() {
+            tree.build(pages, 0..pages.len());
+        }
+        tree
+    }
+
+    fn build(&mut self, pages: &[PlacementPage], range: std::ops::Range<usize>) -> usize {
+        let slot = self.0.len();
+        let mut bounds = pages[range.start].bounds;
+        self.0.push(Node {
+            bounds,
+            range: range.clone(),
+            children: None,
+        });
+        let children = if range.len() > 8 {
+            let mid = range.start + range.len() / 2;
+            let children = [
+                self.build(pages, range.start..mid),
+                self.build(pages, mid..range.end),
+            ];
+            bounds = union(self.0[children[0]].bounds, self.0[children[1]].bounds);
+            Some(children)
+        } else {
+            for page in &pages[range.start + 1..range.end] {
+                bounds = union(bounds, page.bounds);
+            }
+            None
+        };
+        self.0[slot].bounds = bounds;
+        self.0[slot].children = children;
+        slot
+    }
+
+    pub(super) fn visit(
+        &self,
+        pages: &[PlacementPage],
+        volume: &Volume,
+        mut visit: impl FnMut(usize) -> bool,
+    ) -> bool {
+        fn walk(
+            tree: &Index,
+            slot: usize,
+            pages: &[PlacementPage],
+            volume: &Volume,
+            visit: &mut impl FnMut(usize) -> bool,
+        ) -> bool {
+            let node = &tree.0[slot];
+            if !volume.includes(node.bounds) {
+                return true;
+            }
+            if let Some([left, right]) = node.children {
+                walk(tree, left, pages, volume, visit) && walk(tree, right, pages, volume, visit)
+            } else {
+                node.range
+                    .clone()
+                    .all(|index| !volume.includes(pages[index].bounds) || visit(index))
+            }
+        }
+        self.0.is_empty() || walk(self, 0, pages, volume, &mut visit)
+    }
+}
+
+fn union(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        min: std::array::from_fn(|i| a.min[i].min(b.min[i])),
+        max: std::array::from_fn(|i| a.max[i].max(b.max[i])),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> ViewSettings {
+        ViewSettings {
+            far: 18_000.,
+            aspect: 1.,
+            shadow_map_size: 2048,
+            mirror_height: None,
+            sun: None,
+            proposed_sun: None,
+            all: false,
+        }
+    }
+
+    fn cube(center: [f32; 3]) -> Bounds {
+        Bounds {
+            min: center.map(|v| v - 1.),
+            max: center.map(|v| v + 1.),
+        }
+    }
+
+    #[test]
+    fn a_sunlit_receiver_requires_its_offscreen_upstream_caster() {
+        let color = Volume::new(Pose::IDENTITY, settings(), &[]);
+        let lit = Volume::new(
+            Pose::IDENTITY,
+            ViewSettings {
+                sun: Some(([-1., 0., 0.], 100.)),
+                ..settings()
+            },
+            &[],
+        );
+        let upstream = cube([2048., 0., -40.]);
+        assert!(!color.includes(upstream));
+        assert!(lit.includes(upstream));
+        assert!(!lit.includes(cube([-2048., 0., -40.])));
+        let edit = Volume::new(
+            Pose::IDENTITY,
+            ViewSettings {
+                sun: Some(([-1., 0., 0.], 100.)),
+                proposed_sun: Some([1., 0., 0.]),
+                ..settings()
+            },
+            &[],
+        );
+        assert!(edit.includes(upstream) && edit.includes(cube([-2048., 0., -40.])));
+        assert!(!lit.includes(cube([2048., 0., 40.])));
+        assert!(!lit.includes(cube([2048., 0., -300.])));
+        assert!(lit.includes(Bounds {
+            min: [-500., -2., -44.],
+            max: [-1., 2., -38.]
+        }));
+    }
+
+    #[test]
+    fn promoted_pose_and_reflection_preserve_distinct_color_coverage() {
+        let ordinary = Volume::new(Pose::IDENTITY, settings(), &[]);
+        let witness = cube([0., 0., 350.]);
+        assert!(!ordinary.includes(witness));
+        let turned = Pose {
+            rotation: Quat::from_rotation_y(std::f32::consts::PI).to_array(),
+            ..Pose::IDENTITY
+        };
+        assert!(Volume::new(turned, settings(), &[]).includes(witness));
+        let camera = Pose {
+            translation: [0., 10., 0.],
+            rotation: Quat::from_rotation_x(-0.55).to_array(),
+        };
+        let above_water = cube([0., 42., -80.]);
+        assert!(!Volume::new(camera, settings(), &[]).includes(above_water));
+        assert!(
+            Volume::new(
+                camera,
+                ViewSettings {
+                    mirror_height: Some(0.),
+                    ..settings()
+                },
+                &[]
+            )
+            .includes(above_water)
+        );
+        assert!(
+            Volume::new(
+                Pose::IDENTITY,
+                ViewSettings {
+                    all: true,
+                    ..settings()
+                },
+                &[]
+            )
+            .includes(witness)
+        );
+    }
+
+    #[test]
+    fn shadowed_spot_reaching_the_view_keeps_its_offscreen_source() {
+        let spot = Bounds {
+            min: [-1., -10., -60.],
+            max: [101., 10., -30.],
+        };
+        let upstream = cube([85., 0., -45.]);
+        assert!(!Volume::new(Pose::IDENTITY, settings(), &[]).includes(upstream));
+        assert!(Volume::new(Pose::IDENTITY, settings(), &[spot]).includes(upstream));
+    }
+}

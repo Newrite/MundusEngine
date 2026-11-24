@@ -919,6 +919,12 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         plugins.disable::<bevy::anti_alias::dlss::DlssInitPlugin>()
     };
     let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
+    // Offline atlas export and certified cooked restores qualify the complete caster domain.
+    stream.require_all_placement_pages = shadow_atlas_export.is_some()
+        || settings
+            .static_shadow_lod
+            .as_ref()
+            .is_some_and(|policy| policy.cooked_upload.is_some());
     stream.static_mesh_batch_gpu_bytes = settings.static_mesh_batch_gpu_bytes;
     stream.static_mesh_batch_cell_meters = settings.static_mesh_batch_cell_meters;
     stream.static_mesh_batch_spatial_lod = settings.static_mesh_batch_spatial_lod;

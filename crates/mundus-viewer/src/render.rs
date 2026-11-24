@@ -471,10 +471,9 @@ pub fn update_views(
     let origin = frame.translation.extend(
         if active
             && stream.ready(&c.target.space)
-            && surface
-                .terrain_eye
-                .as_ref()
-                .is_some_and(|(space, eye)| stream.covered_at(&terrain, space, *eye))
+            && mapped.is_some_and(|(candidate, eye)| {
+                stream.covered_pose(&terrain, &candidate.target.space, crate::pose(eye))
+            })
         {
             1.
         } else {

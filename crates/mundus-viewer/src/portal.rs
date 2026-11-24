@@ -180,6 +180,9 @@ pub fn fly(
         return;
     }
     let mut eye = transform(pilot.pose);
+    if let Some(pending) = motion.0 {
+        eye.rotation = pending.rotation;
+    }
     if buttons.pressed(MouseButton::Right)
         && !gui
             .as_ref()
@@ -229,7 +232,16 @@ pub fn advance(
     let Some(mut eye) = motion.0.take() else {
         return;
     };
-    pilot.pose.rotation = eye.rotation.to_array();
+    let turn = Pose {
+        rotation: eye.rotation.to_array(),
+        ..pilot.pose
+    };
+    if turn.rotation != pilot.pose.rotation && !stream.placements_cover_pose(&pilot.space, turn) {
+        stream.request_placement_step((&pilot.space, turn), None);
+        motion.0 = Some(eye);
+        return;
+    }
+    pilot.pose.rotation = turn.rotation;
     if !stream.ready(&pilot.space) {
         return;
     }
@@ -269,19 +281,18 @@ pub fn advance(
             hit.destination_space,
             Vec3::from_array(destination.translation),
         ));
-        stream.request_placement_step((&pilot.space, intersection), exit_demand);
+        stream.request_placement_step(
+            (&pilot.space, at_frame),
+            (inside_opening && pilot.open).then_some((hit.destination_space, destination)),
+        );
         terrain.request_steps((&pilot.space, intersection), exit_demand, None);
-        if !stream.covered_at(&terrain, &pilot.space, intersection) {
+        if !stream.covered_pose(&terrain, &pilot.space, at_frame) {
             return;
         }
         if inside_opening
             && pilot.open
             && stream.ready(hit.destination_space)
-            && stream.covered_at(
-                &terrain,
-                hit.destination_space,
-                destination.translation.into(),
-            )
+            && stream.covered_pose(&terrain, hit.destination_space, destination)
         {
             info!(
                 "cross {} -> {} via {}",
@@ -293,7 +304,14 @@ pub fn advance(
         } else if let Some((endpoint, _)) = portal.endpoints(&pilot.space) {
             let inward = Quat::from_array(endpoint.pose.rotation) * Vec3::Z;
             let held = intersection + HOLD_DISTANCE * inward;
-            if stream.covered_at(&terrain, &pilot.space, held) {
+            if stream.covered_pose(
+                &terrain,
+                &pilot.space,
+                Pose {
+                    translation: held.to_array(),
+                    ..proposed
+                },
+            ) {
                 pilot.pose = Pose {
                     translation: held.to_array(),
                     ..proposed
@@ -303,9 +321,9 @@ pub fn advance(
         }
     } else {
         let delta = eye.translation.xz() - Vec3::from_array(previous).xz();
-        stream.request_placement_step((&pilot.space, eye.translation), None);
+        stream.request_placement_step((&pilot.space, proposed), None);
         terrain.request_steps((&pilot.space, eye.translation), None, Some(delta));
-        if stream.covered_at(&terrain, &pilot.space, eye.translation) {
+        if stream.covered_pose(&terrain, &pilot.space, proposed) {
             pilot.pose = proposed;
         }
     }

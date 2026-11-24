@@ -1,4 +1,7 @@
 use super::*;
+mod coverage;
+pub(in crate::stream) use coverage::ViewSettings;
+use mundus_world::Pose;
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -444,11 +447,15 @@ impl Drop for RayDrawWatch {
 }
 
 pub(super) struct PreparedPageSource {
+    index: coverage::Index,
     source: Arc<PlacementPages>,
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
 }
 
 pub(super) struct PageRoom {
+    index: coverage::Index,
+    spots: Vec<Bounds>,
+    pub(super) sun: Option<Sun>,
     pub source: Arc<PlacementPages>,
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
     pub resident: BTreeMap<PlacementPageId, PageDraws>,
@@ -458,13 +465,13 @@ pub(super) struct PageRoom {
 }
 
 struct PageDemand {
-    eye: Vec3,
-    attempted: Option<Vec3>,
-    radius: f64,
-    all: bool,
+    pose: Pose,
+    attempted: Option<Pose>,
+    settings: ViewSettings,
+    required: Vec<usize>,
+    approaching: Vec<usize>,
+    ranked: Vec<usize>,
 }
-
-type RankedPage<'a> = (bool, f64, &'a PlacementPage);
 
 pub(super) struct PageDraws {
     pub draws: PlacementDraws,
@@ -624,8 +631,22 @@ impl PageRoom {
         self.shadow_revision.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn new(prepared: PreparedPageSource) -> Self {
+    pub(super) fn new(
+        prepared: PreparedPageSource,
+        lights: &[mundus_world::AuthoredSpotLight],
+    ) -> Self {
+        let spots = lights
+            .iter()
+            .filter(|light| light.shadows)
+            .map(|light| Bounds {
+                min: light.position.map(|p| p - light.range_meters),
+                max: light.position.map(|p| p + light.range_meters),
+            })
+            .collect();
         Self {
+            sun: prepared.source.sun(),
+            index: prepared.index,
+            spots,
             source: prepared.source,
             environment: prepared.environment,
             resident: BTreeMap::new(),
@@ -639,100 +660,114 @@ impl PageRoom {
         self.resident.values().map(|page| &page.draws)
     }
 
-    pub(super) fn demand(
-        &mut self,
-        eye: Vec3,
-        attempted: Option<Vec3>,
-        far: f32,
-        aspect: f32,
-        all: bool,
-    ) {
-        let vertical = f64::from((PerspectiveProjection::default().fov * 0.5).tan());
-        let radius =
-            f64::from(far) * (1.0 + vertical * vertical * (1.0 + f64::from(aspect).powi(2))).sqrt();
+    pub(super) fn demand(&mut self, pose: Pose, attempted: Option<Pose>, settings: ViewSettings) {
+        let attempted = attempted.filter(|p| *p != pose);
+        if self
+            .demand
+            .as_ref()
+            .is_some_and(|d| d.pose == pose && d.attempted == attempted && d.settings == settings)
+        {
+            return;
+        }
+        let select = |pose| {
+            let mut indices = Vec::new();
+            let volume = coverage::Volume::new(pose, settings, &self.spots);
+            self.index.visit(self.source.pages(), &volume, |i| {
+                indices.push(i);
+                true
+            });
+            indices
+        };
+        let required = select(pose);
+        let approaching = attempted.map(select).unwrap_or_default();
+        let distance = |index: usize, eye: Vec3| {
+            let b = self.source.pages()[index].bounds;
+            let eye = eye.as_dvec3();
+            eye.distance_squared(eye.clamp(
+                Vec3::from_array(b.min).as_dvec3(),
+                Vec3::from_array(b.max).as_dvec3(),
+            ))
+        };
+        let mut ranked = required.clone();
+        let active_eye = Vec3::from_array(pose.translation);
+        ranked.sort_by_cached_key(|&i| (distance(i, active_eye).to_bits(), i));
+        if let Some(next) = attempted {
+            let eye = Vec3::from_array(next.translation);
+            let first = ranked.len();
+            ranked.extend(
+                approaching
+                    .iter()
+                    .copied()
+                    .filter(|i| required.binary_search(i).is_err()),
+            );
+            ranked[first..].sort_by_cached_key(|&i| (distance(i, eye).to_bits(), i));
+        }
+        if self.demand.is_none() {
+            info!(space = %self.source.space().id, required_pages = required.len(), catalog_pages = self.source.pages().len(),
+                "initial placement page coverage");
+        }
         self.demand = Some(PageDemand {
-            eye,
+            pose,
             attempted,
-            radius,
-            all,
+            settings,
+            required,
+            approaching,
+            ranked,
         });
+    }
+
+    fn prepared(&self, index: usize) -> bool {
+        self.resident
+            .get(&self.source.pages()[index].id)
+            .is_some_and(|p| p.preparation.ready())
     }
 
     pub(super) fn ready(&self) -> bool {
         self.demand
             .as_ref()
-            .is_some_and(|demand| self.covered_at(demand.eye))
+            .is_some_and(|d| d.required.iter().all(|&i| self.prepared(i)))
     }
 
-    pub(super) fn covered_at(&self, eye: Vec3) -> bool {
-        let Some(demand) = &self.demand else {
+    /// Keep the active light until both its casters and a proposed direction's
+    /// casters are prepared at the current pose. Photometric edits need no new pages.
+    pub(super) fn sun_prepared(&self, direction: [f32; 3]) -> bool {
+        self.sun.is_none_or(|sun| sun.direction == direction)
+            || self.demand.as_ref().is_some_and(|d| {
+                d.settings.sun.is_none()
+                    || (d.settings.proposed_sun == Some(direction) && self.ready())
+            })
+    }
+
+    pub(super) fn covered_pose(&self, pose: Pose) -> bool {
+        let Some(d) = &self.demand else {
             return false;
         };
-        if demand.all {
-            return self.resident.len() == self.source.pages().len()
-                && self.resident.values().all(|page| page.preparation.ready());
+        if d.pose == pose {
+            return self.ready();
         }
-        self.source.pages().iter().all(|page| {
-            !demand.required(eye, page.bounds)
-                || self
-                    .resident
-                    .get(&page.id)
-                    .is_some_and(|resident| resident.preparation.ready())
-        })
+        if d.attempted == Some(pose) {
+            return d.approaching.iter().all(|&i| self.prepared(i));
+        }
+        self.index.visit(
+            self.source.pages(),
+            &coverage::Volume::new(pose, d.settings, &self.spots),
+            |i| self.prepared(i),
+        )
     }
 
-    fn candidates(&self, work: &PageWork, generation: Entity) -> Vec<RankedPage<'_>> {
-        let Some(demand) = self.demand.as_ref() else {
-            return Vec::new();
-        };
-        if self.resident.len() == self.source.pages().len() {
-            return Vec::new();
-        }
+    fn candidates<'a>(
+        &'a self,
+        work: &PageWork,
+        generation: Entity,
+    ) -> impl Iterator<Item = &'a PlacementPage> + use<'a> {
         let queued = work.queued_ids(generation);
-        let mut ranked: Vec<_> = self
-            .source
-            .pages()
+        self.demand
             .iter()
-            .filter_map(|page| {
-                if self.resident.contains_key(&page.id) || queued.contains(&page.id) {
-                    return None;
-                }
-                let required = demand.required(demand.eye, page.bounds);
-                if !required
-                    && demand
-                        .attempted
-                        .is_none_or(|eye| !demand.required(eye, page.bounds))
-                {
-                    return None;
-                }
-                let eye = if required {
-                    demand.eye
-                } else {
-                    demand.attempted?
-                }
-                .as_dvec3();
-                let min = Vec3::from_array(page.bounds.min).as_dvec3();
-                let max = Vec3::from_array(page.bounds.max).as_dvec3();
-                Some((!required, eye.distance_squared(eye.clamp(min, max)), page))
-            })
-            .collect();
-        ranked.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.total_cmp(&b.1))
-                .then_with(|| a.2.id.cmp(&b.2.id))
-        });
-        ranked
-    }
-}
-
-impl PageDemand {
-    // Ignoring orientation conservatively includes the whole perspective
-    // envelope during turns, plus any geometry crossing storage-cell boundaries.
-    fn required(&self, eye: Vec3, bounds: Bounds) -> bool {
-        self.all
-            || [0, 2].into_iter().all(|axis| {
-                f64::from(bounds.min[axis]) - f64::from(eye[axis]) <= self.radius
-                    && f64::from(eye[axis]) - f64::from(bounds.max[axis]) <= self.radius
+            .flat_map(|d| &d.ranked)
+            .filter_map(move |&i| {
+                let page = &self.source.pages()[i];
+                (!self.resident.contains_key(&page.id) && !queued.contains(&page.id))
+                    .then_some(page)
             })
     }
 }
@@ -788,6 +823,7 @@ fn prepare_page_room(
     }
     let mut room = prepare(metadata, space.bounds, false, world, slots)?;
     room.page_source = Some(PreparedPageSource {
+        index: coverage::Index::new(pages.pages()),
         source: pages,
         environment,
     });
@@ -841,7 +877,7 @@ pub(super) fn schedule(
         let Some(bounds) = index.space(space).map(|space| space.bounds) else {
             continue;
         };
-        for (_, _, page) in pages.candidates(&stream.page_work, generation) {
+        for page in pages.candidates(&stream.page_work, generation) {
             let read_bytes = page.byte_len();
             if !can_read(reserved.read_bytes, read_bytes, read_budget) {
                 // Retain the oldest distance priority until it can be funded.

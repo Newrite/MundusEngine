@@ -102,7 +102,7 @@ pub(super) fn cooked_viewer_material(
     cooked_viewer_placements(template_id, texture, |_, template| {
         [
             ("near-orb", 0.0),
-            ("near-west-orb", -5.0),
+            ("near-west-orb", -2.0),
             ("far-orb", 5000.0),
             ("abandoned-orb", 10000.0),
         ]
@@ -228,7 +228,16 @@ fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
             page.preparation = room.preparation;
         }
         assert!(stream.ready(&space));
-        stream.request_placement_step((&space, Vec3::new(5000.0, 1.0, 3.0)), None);
+        stream.request_placement_step(
+            (
+                &space,
+                Pose {
+                    translation: [5000.0, 1.0, 3.0],
+                    ..Pose::IDENTITY
+                },
+            ),
+            None,
+        );
     }
 
     until(&mut app, |world| {
@@ -241,7 +250,16 @@ fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
     {
         let mut stream = app.world_mut().resource_mut::<Stream>();
         assert_eq!(stream.resident[&space].root, generation);
-        stream.request_placement_step((&space, Vec3::new(10000.0, 1.0, 3.0)), None);
+        stream.request_placement_step(
+            (
+                &space,
+                Pose {
+                    translation: [10000.0, 1.0, 3.0],
+                    ..Pose::IDENTITY
+                },
+            ),
+            None,
+        );
     }
     app.world_mut().run_system_once(stream_spaces).unwrap();
     assert!(
@@ -260,12 +278,56 @@ fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
     );
 }
 
+#[test]
+fn rotating_the_camera_only_admits_the_new_cut_after_its_draws_are_prepared() {
+    let (_scratch, mut app, space) = cooked_viewer("basin-orb");
+    app.insert_resource(ExteriorView {
+        camera_far_meters: Some(18_000.),
+        ..default()
+    });
+    until(&mut app, |world| placement_ids(world).len() == 2);
+    let current = app.world().resource::<Pilot>().pose;
+    let turned = Pose {
+        rotation: Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2).to_array(),
+        ..current
+    };
+    {
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        stream.mark_test_view_ready(&space);
+        let room = stream.resident.get_mut(&space).unwrap();
+        for page in room.pages.as_mut().unwrap().resident.values_mut() {
+            page.preparation = room.preparation;
+        }
+        assert!(stream.ready(&space));
+        assert!(!stream.placements_cover_pose(&space, turned));
+        stream.request_placement_step((&space, turned), None);
+    }
+    until(&mut app, |world| placement_ids(world).len() == 4);
+    let mut stream = app.world_mut().resource_mut::<Stream>();
+    assert!(stream.ready(&space));
+    assert!(!stream.placements_cover_pose(&space, turned));
+    let room = stream.resident.get_mut(&space).unwrap();
+    for page in room.pages.as_mut().unwrap().resident.values_mut() {
+        page.preparation = room.preparation;
+    }
+    assert!(stream.placements_cover_pose(&space, turned));
+}
+
 pub(crate) fn cooked_ray_pages() -> (tempfile::TempDir, App, String) {
     let (scratch, mut app, space) = cooked_viewer("basin-orb");
     until(&mut app, |w| placement_ids(w).len() == 2);
     app.world_mut()
         .resource_mut::<Stream>()
-        .request_placement_step((&space, Vec3::new(5000., 1., 3.)), None);
+        .request_placement_step(
+            (
+                &space,
+                Pose {
+                    translation: [5000., 1., 3.],
+                    ..Pose::IDENTITY
+                },
+            ),
+            None,
+        );
     until(&mut app, |w| placement_ids(w).len() == 3);
     let mut stream = app.world_mut().resource_mut::<Stream>();
     stream.mark_test_view_ready(&space);

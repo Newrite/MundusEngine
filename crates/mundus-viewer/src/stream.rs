@@ -95,7 +95,11 @@ type TerrainChanges = (
     BTreeSet<[u32; 2]>,
     Vec<mundus_world::TerrainSampleChange>,
 );
-type PlacementEyes = (String, Vec3, Option<(String, Vec3)>);
+type PlacementEyes = (
+    String,
+    mundus_world::Pose,
+    Option<(String, mundus_world::Pose)>,
+);
 
 struct PreparedPlacements {
     ray: Option<Arc<crate::rtgi::authored::Manifest>>,
@@ -536,6 +540,7 @@ pub struct Stream {
     pub(crate) placement_page_jobs: usize,
     pub(crate) placement_page_read_bytes: u64,
     page_apply_debt: Duration,
+    pub(crate) require_all_placement_pages: bool,
     placement_step: Option<PlacementEyes>,
     placement_assets: PlacementAssets,
     resident: BTreeMap<String, Resident>,
@@ -803,6 +808,7 @@ impl Stream {
             page_apply_debt: Duration::ZERO,
             placement_page_jobs: crate::config::DEFAULT_PLACEMENT_PAGE_JOBS,
             placement_page_read_bytes: crate::config::DEFAULT_PLACEMENT_PAGE_READ_BYTES.get(),
+            require_all_placement_pages: false,
             placement_step: None,
             placement_assets: default(),
             resident: BTreeMap::new(),
@@ -1622,23 +1628,34 @@ impl Stream {
             .coverage_ready = covered;
     }
 
-    pub(crate) fn covered_at(
+    pub(crate) fn covered_pose(
         &self,
         terrain: &crate::terrain::TerrainStream,
         space: &str,
-        eye: Vec3,
+        pose: mundus_world::Pose,
     ) -> bool {
         self.resident.get(space).is_some_and(|r| {
             r.revision == r.requested_revision
-                && (r.terrain.is_none() || terrain.covered_at(space, r.root, eye))
-                && r.pages.as_ref().is_none_or(|pages| pages.covered_at(eye))
+                && (r.terrain.is_none()
+                    || terrain.covered_at(space, r.root, pose.translation.into()))
+                && r.pages
+                    .as_ref()
+                    .is_none_or(|pages| pages.covered_pose(pose))
+        })
+    }
+
+    pub(crate) fn placements_cover_pose(&self, space: &str, pose: mundus_world::Pose) -> bool {
+        self.resident.get(space).is_none_or(|room| {
+            room.pages
+                .as_ref()
+                .is_none_or(|pages| pages.covered_pose(pose))
         })
     }
 
     pub(crate) fn request_placement_step(
         &mut self,
-        main: (&str, Vec3),
-        portal: Option<(&str, Vec3)>,
+        main: (&str, mundus_world::Pose),
+        portal: Option<(&str, mundus_world::Pose)>,
     ) {
         if self
             .resident
@@ -2301,8 +2318,20 @@ pub(crate) fn apply_sun_edits(
         let Ok((pose, light)) = lights.get_mut(entity) else {
             continue;
         };
+        if room
+            .pages
+            .as_ref()
+            .is_some_and(|pages| !pages.sun_prepared(sun.direction))
+        {
+            continue;
+        }
         let started = Instant::now();
         room.pending_sun = None;
+        if let Some(pages) = &mut room.pages
+            && let Some(current) = &mut pages.sun
+        {
+            current.direction = sun.direction;
+        }
         pose.map_unchanged(|pose| &mut pose.rotation)
             .set_if_neq(environment::sun_transform(&sun).rotation);
         light
@@ -2587,6 +2616,7 @@ pub fn stream_spaces(
     mut water_materials: ResMut<Assets<StandardWaterMaterial>>,
     exterior: Option<Res<ExteriorView>>,
     local_spot_shadows: Option<Res<crate::config::LocalSpotShadows>>,
+    shadow_map: Option<Res<bevy::light::DirectionalLightShadowMap>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut grass: Option<crate::grass::GrassAssets>,
@@ -2602,7 +2632,7 @@ pub fn stream_spaces(
     let mapped = candidate.as_ref().and_then(|c| {
         Some((
             c.target.space.as_str(),
-            Vec3::from_array(c.portal.map_pose(&pilot.space, pilot.pose)?.translation),
+            c.portal.map_pose(&pilot.space, pilot.pose)?,
         ))
     });
     let exterior = exterior.as_deref().copied().unwrap_or_default();
@@ -2658,16 +2688,26 @@ pub fn stream_spaces(
     });
     let attempt = stream.placement_step.take();
     let shadow_override = controls.as_ref().and_then(|c| c.shadow_override);
+    let all = stream.require_all_placement_pages;
+    // The renderer can clamp the authored shadow map size to the device limit.
+    let shadow_map_size = shadow_map
+        .as_ref()
+        .map_or_else(
+            || bevy::light::DirectionalLightShadowMap::default().size,
+            |map| map.size,
+        )
+        .min(
+            device
+                .as_ref()
+                .map_or(usize::MAX, |d| d.limits().max_texture_dimension_2d as usize),
+        );
     for (name, room) in &mut stream.resident {
         let Some(pages) = &mut room.pages else {
             continue;
         };
         let main = name == &pilot.space;
         let (eye, far) = if main {
-            (
-                Vec3::from_array(pilot.pose.translation),
-                exterior.main_far(),
-            )
+            (pilot.pose, exterior.main_far())
         } else if let Some((_, eye)) = mapped.filter(|(target, _)| *target == name) {
             (
                 eye,
@@ -2688,11 +2728,27 @@ pub fn stream_spaces(
                     .map(|(_, eye)| *eye)
             }
         });
-        let shadows = pages
-            .source
-            .sun()
-            .is_some_and(|sun| shadow_override.unwrap_or(sun.shadows));
-        pages.demand(eye, attempted, far, aspect, shadows);
+        let sun = pages
+            .sun
+            .filter(|sun| shadow_override.unwrap_or(sun.shadows))
+            .map(|sun| (sun.direction, sun.shadow_distance));
+        // A portal destination can become the main eye on this very step.
+        let mirror_height = exterior.water.and_then(|water| {
+            water.planar_height_meters.filter(|_| !room.water_draws.is_empty())
+        });
+        pages.demand(
+            eye,
+            attempted,
+            placement_pages::ViewSettings {
+                far,
+                aspect,
+                sun,
+                all,
+                mirror_height,
+                proposed_sun: room.pending_sun.map(|next| next.direction),
+                shadow_map_size,
+            },
+        );
     }
     let page_allowance = stream.placement_page_apply_budget;
     let page_allowance =
@@ -2913,7 +2969,9 @@ pub fn stream_spaces(
                             terrain_revision: 0,
                             preparation: Preparation::default(),
                             placements,
-                            pages: room.page_source.map(PageRoom::new),
+                            pages: room
+                                .page_source
+                                .map(|source| PageRoom::new(source, &room.local_lights)),
                         };
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
                             stream.release_room(&load.space, previous, &mut commands);
