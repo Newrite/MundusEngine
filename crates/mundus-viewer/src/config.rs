@@ -596,6 +596,9 @@ pub struct ForestShadowPacketPolicy {
     pub max_source_draws: NonZeroU32,
     pub max_rows: NonZeroU32,
     pub offer: bool,
+    /// Capture independent stock commands and qualify a held direct C3 packet.
+    #[serde(default)]
+    pub held_stock_standby: bool,
     /// Native restore control, counted only after physical indexed packet draws.
     pub revoke_after: Option<NonZeroU32>,
 }

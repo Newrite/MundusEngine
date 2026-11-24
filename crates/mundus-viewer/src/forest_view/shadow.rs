@@ -5,8 +5,8 @@ use crate::stream::forest_source::{ForestShadowAddress, shadow_pose_stamp};
 use bevy::camera::visibility::VisibilityRange;
 use bevy::mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy::pbr::{
-    ForestShadowMember, ForestShadowPacket, ForestShadowRoster, OpaqueShadowSource,
-    ShadowOverlayView, ViewLightEntities,
+    ForestShadowHeld, ForestShadowMember, ForestShadowPacket, ForestShadowRoster,
+    ForestShadowStandby, OpaqueShadowSource, ShadowOverlayView, ViewLightEntities,
 };
 use bevy::render::{MainWorld, sync_world::MainEntity};
 use std::{ops::Range, sync::Weak};
@@ -14,6 +14,7 @@ use std::{ops::Range, sync::Weak};
 #[derive(Resource)]
 struct Trial {
     policy: ForestShadowPacketPolicy,
+    held: Option<HeldTrial>,
     layout: Option<Layout>,
     attempted: Weak<()>,
     frame: Option<Offer>,
@@ -24,6 +25,74 @@ struct Trial {
         usize,
         Option<bevy::pbr::ForestShadowWork>,
     )>,
+}
+
+#[derive(Default)]
+struct HeldTrial {
+    key: Option<(ShadowOverlayView, Arc<ForestShadowRoster>)>,
+    attempted: bool,
+    stock_sample: bool,
+    standby: Option<ForestShadowStandby>,
+    physical: Option<ForestShadowHeld>,
+    status: &'static str,
+    failed_member: Option<MainEntity>,
+}
+
+impl HeldTrial {
+    fn select(
+        &mut self,
+        world: &World,
+        view: &ShadowOverlayView,
+        roster: &Arc<ForestShadowRoster>,
+        packet: &ForestShadowPacket,
+    ) {
+        self.stock_sample = false;
+        if !self.key.as_ref().is_some_and(|(v, r)| {
+            v.same_layout(view) && Arc::ptr_eq(r, roster) && v.frame.wrapping_add(1) == view.frame
+        }) {
+            *self = Self {
+                key: Some((view.clone(), roster.clone())),
+                status: "awaiting consecutive held layout",
+                ..Default::default()
+            };
+            return;
+        }
+        self.key.as_mut().unwrap().0 = view.clone();
+        if !self.attempted {
+            self.stock_sample = true;
+            self.attempted = true;
+            self.status = "capturing complete original stock bins";
+        } else if let Some(standby) = &self.standby {
+            match standby.restore(world, view, roster) {
+                Some(restore)
+                    if self
+                        .physical
+                        .as_ref()
+                        .is_some_and(|last| last.matches_inputs(packet, &restore)) =>
+                {
+                    self.status = if self
+                        .physical
+                        .as_ref()
+                        .is_some_and(ForestShadowHeld::completed)
+                    {
+                        "current fenced held packet and independent stock restore"
+                    } else {
+                        "awaiting prior physical packet submission fence"
+                    };
+                }
+                Some(_) => {
+                    self.physical = None;
+                    self.status = "awaiting identical physically issued predecessor";
+                }
+                None => {
+                    self.standby = None;
+                    self.physical = None;
+                    self.attempted = false;
+                    self.status = "stock restore dependencies changed";
+                }
+            }
+        }
+    }
 }
 
 struct Layout {
@@ -79,9 +148,18 @@ pub(crate) fn install(app: &mut App, policy: ForestShadowPacketPolicy) -> Result
         warn!("forest shadow packet unavailable without a mounted shared forest packet");
         return Ok(());
     }
-    app.sub_app_mut(RenderApp)
+    let held = policy.held_stock_standby;
+    let render = app.sub_app_mut(RenderApp);
+    if held {
+        render.add_systems(
+            Render,
+            observe_held.after(RenderSystems::Render).before(observe),
+        );
+    }
+    render
         .insert_resource(Trial {
             policy,
+            held: held.then(HeldTrial::default),
             layout: None,
             attempted: Weak::new(),
             frame: None,
@@ -334,6 +412,7 @@ fn choose(world: &mut World) {
         "awaiting current source, coverage band and shared tier",
         None,
     );
+    let mut selected_view = None;
     let ready = (|| {
         let trial = world.resource::<Trial>();
         let offer = trial.frame.as_ref()?;
@@ -362,29 +441,95 @@ fn choose(world: &mut World) {
         if eligible.next().is_some() {
             return None;
         }
-        ForestShadowPacket::prepare(
+        let mut packet = ForestShadowPacket::prepare(
             world,
-            view,
+            view.clone(),
             &offer.coverage,
             offer.storage,
             offer.target,
             &offer.poses,
             &offer.ranges,
             &mut gate,
-        )
+        )?;
+        if trial.held.is_some() {
+            packet.observe_hold_inputs(world);
+        }
+        selected_view = Some(view);
+        Some(packet)
     })();
-    let mut trial = world.resource_mut::<Trial>();
-    trial.gate = gate;
-    let offer = trial.policy.offer
-        && trial
-            .policy
-            .revoke_after
-            .is_none_or(|n| trial.admitted < n.get());
+    let offer = world.resource_scope(|world, mut trial: Mut<Trial>| {
+        let trial = &mut *trial;
+        trial.gate = gate;
+        let offer = trial.policy.offer
+            && trial
+                .policy
+                .revoke_after
+                .is_none_or(|n| trial.admitted < n.get());
+        if let Some(held) = &mut trial.held {
+            if let (Some(view), Some(packet), Some(frame)) = (&selected_view, &ready, &trial.frame)
+            {
+                held.select(world, view, &frame.coverage, packet);
+                return offer && !held.stock_sample;
+            }
+            *held = HeldTrial::default();
+        }
+        offer
+    });
     let mut current = world.resource_mut::<ForestShadowPacket>();
     match ready {
         Some(packet) if offer => *current = packet,
         _ => current.withdraw(),
     }
+}
+
+fn observe_held(
+    world: &mut World,
+    mut last: Local<Option<(&'static str, Option<MainEntity>, bool)>>,
+) {
+    world.resource_scope(|world, mut trial: Mut<Trial>| {
+        let Some(held) = trial.held.as_mut() else {
+            return;
+        };
+        let packet = world.resource::<ForestShadowPacket>();
+        if let Some((view, roster)) = &held.key {
+            if held.stock_sample {
+                let mut gate = ("stock capture", None);
+                held.standby = ForestShadowStandby::capture(world, view, roster, &mut gate);
+                (held.status, held.failed_member) = gate;
+            }
+            if !packet.current_held_pass(world) {
+                if held.physical.is_some() {
+                    if packet.receipt().is_none() {
+                        let mut gate = ("stock restoration", None);
+                        let restored = ForestShadowStandby::capture(world, view, roster, &mut gate);
+                        if restored.is_some() {
+                            held.status =
+                                "withdrawn and all original stock bins prepared this frame";
+                            held.failed_member = None;
+                        } else {
+                            (held.status, held.failed_member) = gate;
+                        }
+                        held.standby = restored;
+                    } else {
+                        held.status = "current physical pass or preparation inputs changed";
+                    }
+                }
+                held.physical = None;
+            } else if held.standby.is_some() && held.physical.is_none() {
+                held.physical = ForestShadowHeld::capture(world, packet);
+            }
+        }
+        let status = (held.status, held.failed_member, held.physical.is_some());
+        if *last != Some(status) {
+            info!(
+                frame = world.resource::<FrameCount>().0,
+                ?status,
+                previsibility_omissions = 0u32,
+                "forest C3 held standby qualification"
+            );
+            *last = Some(status);
+        }
+    });
 }
 
 fn observe(

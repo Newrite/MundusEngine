@@ -142,11 +142,7 @@ impl WarmOpaqueShadowDraw {
     /// Return the current stock source on a subsequent frame with matching queue eligibility,
     /// model, material, geometry and primary cascade layout.
     pub fn current(&self, world: &World, view: &ShadowOverlayView) -> Option<OpaqueShadowSource> {
-        let same_layout = ShadowOverlayView {
-            frame: view.frame,
-            ..self.view.clone()
-        };
-        if self.view.frame == view.frame || same_layout != *view {
+        if self.view.frame == view.frame || !self.view.same_layout(view) {
             return None;
         }
         let entity = self.draw.entity;

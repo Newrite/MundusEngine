@@ -54,7 +54,7 @@ mod warm_opaque_shadow;
 pub use warm_opaque_shadow::WarmOpaqueShadowDraw;
 #[path = "forest_shadow_packet.rs"]
 mod forest_shadow_packet;
-pub use forest_shadow_packet::{ForestShadowMember, ForestShadowPacket, ForestShadowRoster, ForestShadowWork};
+pub use forest_shadow_packet::{ForestShadowHeld, ForestShadowMember, ForestShadowPacket, ForestShadowRestore, ForestShadowRoster, ForestShadowStandby, ForestShadowWork};
 
 /// The layer actually addressed by Bevy's directional shadow binding.
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +87,11 @@ pub struct ShadowOverlayView {
 }
 
 impl ShadowOverlayView {
+    /// Same physical cascade, attachment, light, clip and biases, across frame numbers.
+    pub fn same_layout(&self, other: &Self) -> bool {
+        Self { frame: other.frame, ..self.clone() } == *other
+    }
+
     /// Snapshot the stock layout after `prepare_lights` in `CreateViews`.
     /// A snapshot alone does not establish that the phase can be replayed.
     pub fn current(world: &World, view: Entity) -> Option<Self> {

@@ -3577,6 +3577,13 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if let Err(err) = &result {
         error!("Error encountered while rendering the shadow phase {err:?}");
     }
+    if result.is_ok() && clear && !IS_LATE && !occlusion_culling
+        && extracted_light_view.retained_view_entity.subview_index == 3
+        && matches!(footprint, Footprint::Full)
+        && let Some(packet) = world.get_resource::<crate::ForestShadowPacket>()
+    {
+        packet.finish_full_pass(view_light_entity, world.resource::<FrameCount>().0);
+    }
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
     drop(render_pass);
     if let (Some(candidate), Some(items), Some(commands)) = (retention, &observed_items, &counts) {

@@ -13,8 +13,12 @@ use bevy_render::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
+
+#[path = "forest_shadow_hold.rs"]
+mod hold;
+pub use hold::{ForestShadowHeld, ForestShadowRestore, ForestShadowStandby};
 
 /// A complete current stock group, including an ordinary singleton when poses is absent.
 pub struct ForestShadowMember {
@@ -59,6 +63,7 @@ impl ForestShadowRoster {
 
 struct Draw {
     view: ShadowOverlayView,
+    storage: MainEntity,
     carrier: MainEntity,
     cached: CachedRenderPipelineId,
     covered: Arc<CoveredShadowCasters>,
@@ -70,6 +75,7 @@ struct Draw {
     indices: Range<u32>,
     ranges: Vec<Range<u32>>,
     issued: AtomicU32,
+    completed_pass: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,14 +89,16 @@ pub struct ForestShadowWork {
 /// Approximate mesh geometry has its own receipt and never claims exact static atlas depth.
 #[derive(Resource, Default)]
 pub struct ForestShadowPacket {
-    draw: Option<Draw>,
+    draw: Option<Arc<Draw>>,
     committed: bool,
+    held_inputs: Option<hold::Inputs>,
 }
 
 impl ForestShadowPacket {
     pub fn withdraw(&mut self) {
         self.draw = None;
         self.committed = false;
+        self.held_inputs = None;
     }
 
     /// Resolve every source against this cascade's ordinary queue. The caller
@@ -270,8 +278,9 @@ impl ForestShadowPacket {
         let (carrier, cached) = carrier?;
         *gate = ("ready", None);
         Some(Self {
-            draw: Some(Draw {
+            draw: Some(Arc::new(Draw {
                 view,
+                storage,
                 carrier,
                 cached,
                 covered: roster.others.clone(),
@@ -283,8 +292,10 @@ impl ForestShadowPacket {
                 indices: index.range.start..end,
                 ranges,
                 issued: Default::default(),
-            }),
+                completed_pass: Default::default(),
+            })),
             committed: false,
+            held_inputs: None,
         })
     }
 
@@ -336,6 +347,14 @@ impl ForestShadowPacket {
                 .draw
                 .as_ref()
                 .is_some_and(|draw| draw.view.view == view && draw.view.frame == frame)
+    }
+
+    pub(in crate::render) fn finish_full_pass(&self, view: Entity, frame: u32) {
+        if self.replaces_stock(view, frame) {
+            if let Some(draw) = &self.draw {
+                draw.completed_pass.store(true, Ordering::Release);
+            }
+        }
     }
 
     pub fn carrier(&self) -> Option<(Entity, MainEntity, BufferId, BindGroupId)> {
