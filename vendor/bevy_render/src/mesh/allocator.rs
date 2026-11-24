@@ -96,6 +96,8 @@ struct ManagedMeshRequest {
     cancel: bool,
 }
 
+const MANAGED_MESH_TRACE: &str = "bevy_render::mesh::allocator::managed";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ManagedMeshAttempt {
     budget_revision: u64,
@@ -186,9 +188,22 @@ impl ManagedMeshUpload {
             .map(|index| extracted.extracted.remove(index).1);
         extracted.added.remove(&request.id);
         let modified = extracted.modified.remove(&request.id);
-        if request.cancel || modified || extracted.removed.contains(&request.id) {
+        let unused = extracted.removed.contains(&request.id);
+        if request.cancel || modified || unused {
             // Unused is still forwarded for normal RenderAsset cleanup.
-            self.status = Some(ManagedMeshUploadStatus::Canceled);
+            if self.status != Some(ManagedMeshUploadStatus::Canceled) {
+                self.status = Some(ManagedMeshUploadStatus::Canceled);
+                tracing::trace!(
+                    target: MANAGED_MESH_TRACE,
+                    asset = ?request.id,
+                    priority = ?request.priority,
+                    operation = "canceled",
+                    requested = request.cancel,
+                    modified,
+                    unused,
+                    "managed mesh allocation"
+                );
+            }
             self.denied = None;
             return None;
         }
@@ -485,6 +500,26 @@ fn managed_buffer_fits(byte_len: u64, device_limit: u64) -> bool {
         .is_some_and(|buffer_bytes| buffer_bytes <= device_limit)
 }
 
+fn trace_managed_mesh_result(
+    request: ManagedMeshRequest,
+    operation: &str,
+    [created_before_ordinary, created_before_managed]: [u128; 2],
+    granted_buffer_bytes: u64,
+    allocator: &MeshAllocator,
+) {
+    tracing::trace!(
+        target: MANAGED_MESH_TRACE,
+        asset = ?request.id,
+        priority = ?request.priority,
+        operation,
+        granted_buffer_bytes,
+        created_before_ordinary = %created_before_ordinary,
+        created_before_managed = %created_before_managed,
+        created_after_managed = %allocator.memory_usage().created_buffer_bytes,
+        "managed mesh allocation"
+    );
+}
+
 impl FromWorld for MeshAllocator {
     fn from_world(world: &mut World) -> Self {
         // Note whether we're on WebGL 2. In this case, we must give every
@@ -528,6 +563,10 @@ pub fn allocate_and_free_meshes(
     let candidate = managed
         .as_mut()
         .and_then(|gate| gate.take_candidate(&mut extracted_meshes, &mut waiting));
+    let trace_attempt =
+        candidate.is_some() && tracing::enabled!(target: MANAGED_MESH_TRACE, tracing::Level::TRACE);
+    let created_before_ordinary = (trace_attempt && !extracted_meshes.extracted.is_empty())
+        .then(|| mesh_allocator.memory_usage().created_buffer_bytes);
     let ordinary_changed = !extracted_meshes.extracted.is_empty()
         || !extracted_meshes.removed.is_empty()
         || !extracted_meshes.modified.is_empty()
@@ -567,6 +606,13 @@ pub fn allocate_and_free_meshes(
         waiting.defer_before_prepare(request.id, mesh);
         return;
     };
+    let created_before_managed = trace_attempt.then(|| {
+        let after_ordinary = mesh_allocator.memory_usage().created_buffer_bytes;
+        [
+            created_before_ordinary.unwrap_or(after_ordinary),
+            after_ordinary,
+        ]
+    });
 
     let limits = render_device.limits();
     let requests = MeshAllocator::mesh_requests(
@@ -583,9 +629,13 @@ pub fn allocate_and_free_meshes(
     {
         warn!("Managed mesh {:?} has an invalid buffer size", request.id);
         gate.status = Some(ManagedMeshUploadStatus::Rejected);
+        if let Some(backing) = created_before_managed {
+            trace_managed_mesh_result(request, "rejected", backing, 0, &mesh_allocator);
+        }
         return;
     }
     let mut growth = None;
+    let mut granted_buffer_bytes = 0;
     let mut stage = mesh_allocator.stage_allocation();
     let max_slab_size = mesh_allocator_settings
         .max_slab_size
@@ -598,15 +648,33 @@ pub fn allocate_and_free_meshes(
     };
     let result = stage.try_allocate_group(&requests, &settings, |bytes| {
         growth = gate.budget.reserve_growth(bytes, request.priority);
-        growth.is_some()
+        let admitted = growth.is_some();
+        if trace_attempt {
+            if admitted {
+                granted_buffer_bytes = bytes;
+            }
+            tracing::trace!(
+                target: MANAGED_MESH_TRACE,
+                asset = ?request.id,
+                priority = ?request.priority,
+                operation = "growth_offer",
+                additional_buffer_bytes = bytes,
+                admitted,
+                "managed mesh allocation"
+            );
+        }
+        admitted
     });
-    match result {
+    let operation = match result {
         Ok(()) => {
             stage.commit(&render_device, &render_queue);
             mesh_allocator.copy_mesh_data(&request.id, &mesh, &render_device, &render_queue);
-            if let Some(reservation) = growth {
+            let operation = if let Some(reservation) = growth {
                 reservation.commit();
-            }
+                "allocated"
+            } else {
+                "backed_reuse"
+            };
             gate.observe_backing(&mesh_allocator, true, false);
             if !ordinary_changed {
                 mesh_allocator.content_generation =
@@ -615,21 +683,35 @@ pub fn allocate_and_free_meshes(
             mesh_allocator.allocation_generation =
                 mesh_allocator.allocation_generation.wrapping_add(1);
             gate.publish_allocated(request.id, mesh, &mut extracted_meshes);
+            operation
         }
         Err(SlabGroupError::Deferred {
             additional_buffer_bytes,
         }) => {
+            drop(stage);
             waiting.defer_before_prepare(request.id, mesh);
             gate.status = Some(ManagedMeshUploadStatus::Deferred {
                 additional_buffer_bytes,
             });
             gate.denied = Some(attempt);
+            "deferred"
         }
         Err(error) => {
+            drop(stage);
             warn!("Cannot allocate managed mesh {:?}: {:?}", request.id, error);
             gate.status = Some(ManagedMeshUploadStatus::Rejected);
             gate.denied = None;
+            "rejected"
         }
+    };
+    if let Some(backing) = created_before_managed {
+        trace_managed_mesh_result(
+            request,
+            operation,
+            backing,
+            granted_buffer_bytes,
+            &mesh_allocator,
+        );
     }
 }
 
