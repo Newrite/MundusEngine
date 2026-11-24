@@ -35,6 +35,7 @@ use crate::{
     stream::Stream,
 };
 use bevy::{
+    app::SubApp,
     ecs::query::QueryState,
     pbr::{
         ExtractedDirectionalLight, LightEntity, PlanarBinding, PlanarShadowFootprints,
@@ -87,7 +88,36 @@ struct PairedBins {
 #[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
 pub(super) struct PrepareShadowLods;
 
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
+struct SelectPrimaryShadowLod;
+
+fn configure_lod_schedule(render: &mut SubApp, before_queue: bool) {
+    // Far views, paired cards and diagnostics depend on late model and material preparation.
+    render.configure_sets(
+        Render,
+        PrepareShadowLods
+            .after(RenderSystems::Prepare)
+            .before(RenderSystems::Render),
+    );
+    if before_queue {
+        // The primary selector only reads extracted light views and prepared mesh allocations.
+        // Early receivers and stock draws see the same current primary candidate map.
+        render.configure_sets(
+            Render,
+            SelectPrimaryShadowLod
+                .after(RenderSystems::Specialize)
+                .before(RenderSystems::PrepareViews),
+        );
+    } else {
+        render.configure_sets(Render, SelectPrimaryShadowLod.in_set(PrepareShadowLods));
+    }
+}
+
 pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: bool) {
+    configure_lod_schedule(
+        app.sub_app_mut(RenderApp),
+        policy.primary_c3_lod_before_queue,
+    );
     if terrain_omission {
         depth_probe::install_terrain_omission(app);
     }
@@ -105,8 +135,7 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
             Render,
             prepare_far
                 .in_set(PrepareShadowLods)
-                .after(prepare)
-                .before(RenderSystems::Render),
+                .after(SelectPrimaryShadowLod),
         );
     }
     if policy.has_paired_mask() {
@@ -140,13 +169,7 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: 
         })
         .init_resource::<StaticMeshShadowLods>()
         .add_systems(ExtractSchedule, extract)
-        .add_systems(
-            Render,
-            prepare
-                .in_set(PrepareShadowLods)
-                .after(RenderSystems::Prepare)
-                .before(RenderSystems::Render),
-        );
+        .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
 }
 
 fn extract(
@@ -653,6 +676,53 @@ fn owns_cascade(id: RetainedViewEntity, camera: Entity, sun: Entity) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_c3_can_precede_queue_while_far_and_paired_consumers_stay_late() {
+        #[derive(Resource, Default)]
+        struct Order(Vec<&'static str>);
+        let mark = |name: &'static str| move |mut order: ResMut<Order>| order.0.push(name);
+        for before_queue in [false, true] {
+            for far_views in [false, true] {
+                let mut render = SubApp::new();
+                render.add_schedule(Render::base_schedule());
+                configure_lod_schedule(&mut render, before_queue);
+                render.init_resource::<Order>().add_systems(
+                    Render,
+                    (
+                        mark("primary").in_set(SelectPrimaryShadowLod),
+                        mark("specialize").in_set(RenderSystems::Specialize),
+                        mark("receiver").in_set(RenderSystems::PrepareViews),
+                        mark("queue").in_set(RenderSystems::QueueMeshes),
+                        mark("model").in_set(RenderSystems::PrepareBindGroups),
+                        mark("paired")
+                            .after(PrepareShadowLods)
+                            .before(RenderSystems::Render),
+                    ),
+                );
+                if far_views {
+                    render.add_systems(
+                        Render,
+                        mark("far")
+                            .in_set(PrepareShadowLods)
+                            .after(SelectPrimaryShadowLod),
+                    );
+                }
+                render.world_mut().run_schedule(Render);
+                let mut expected = if before_queue {
+                    vec!["specialize", "primary", "receiver", "queue", "model"]
+                } else {
+                    vec!["specialize", "receiver", "queue", "model", "primary"]
+                };
+                if far_views {
+                    expected.push("far");
+                }
+                expected.push("paired");
+                assert_eq!(render.world().resource::<Order>().0, expected);
+            }
+        }
+    }
+
     #[test]
     fn paired_selection_excludes_other_cascades_portal_camera_and_another_sun() {
         let mut world = World::new();

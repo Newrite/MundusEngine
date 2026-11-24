@@ -527,6 +527,9 @@ pub(crate) fn c3_terrain_omission_enabled(
 pub struct StaticShadowLod {
     pub mesh_ids: Vec<String>,
     pub max_error_texels: f32,
+    /// Select the primary C3 mesh candidates before view preparation and shadow queueing.
+    #[serde(default)]
+    pub primary_c3_lod_before_queue: bool,
     /// Also select resident LODs for main-eye C2 and linked planar C2/C3.
     #[serde(default)]
     pub far_cascade_lods: bool,
@@ -1742,6 +1745,7 @@ mod tests {
                 .unwrap();
         assert_eq!(policy.mesh_ids, ["foliage"]);
         assert_eq!(policy.max_error_texels, 0.5);
+        assert!(!policy.primary_c3_lod_before_queue);
         assert!(!policy.far_cascade_lods);
         assert!(
             parse(r#"{"static_shadow_lod":{"mesh_ids":["foliage"],"max_error_texels":0.5,"far_cascade_lods":true}}"#)
