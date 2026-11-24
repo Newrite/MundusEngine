@@ -8,11 +8,7 @@ use bevy::{
     diagnostic::FrameCount,
     pbr::{ShadowOverlayView, ViewLightEntities, ViewShadowBindings, linked_planar_shadow_camera},
     prelude::*,
-    render::{
-        camera::ExtractedCamera,
-        renderer::{RenderContext, RenderQueue},
-        view::ExtractedView,
-    },
+    render::{camera::ExtractedCamera, renderer::RenderContext, view::ExtractedView},
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use mundus_vfs::Vfs;
@@ -245,8 +241,7 @@ impl BodyReadBudget {
 }
 
 impl WorkingSet {
-    pub(super) fn new(ctx: &RenderContext, queue: &RenderQueue, plan: Plan) -> Status<Self> {
-        let atlas = plan.allocate(ctx, queue)?;
+    pub(super) fn new(ctx: &RenderContext, plan: Plan, atlas: StaticTileAtlas) -> Status<Self> {
         let write = DepthWrite::new(ctx.render_device().wgpu_device(), plan.layout.side());
         info!(
             catalog_tiles = plan.atlas_record.tile_count(),

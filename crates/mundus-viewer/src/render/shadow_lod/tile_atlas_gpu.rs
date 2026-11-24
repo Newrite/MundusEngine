@@ -230,6 +230,10 @@ impl StaticTileAtlas {
         })
     }
 
+    pub(super) fn texture(&self) -> &Texture {
+        &self.texture
+    }
+
     pub fn texture_id(&self) -> TextureId {
         self.texture.id()
     }

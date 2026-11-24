@@ -263,10 +263,11 @@ pub(crate) enum Consumer {
     Mesh,
     Reflection,
     Terrain,
+    Shadow,
 }
 
 impl Consumer {
-    const ALL: [Self; 4] = [Self::Texture, Self::Mesh, Self::Reflection, Self::Terrain];
+    const ALL: [Self; 5] = [Self::Texture, Self::Mesh, Self::Reflection, Self::Terrain, Self::Shadow];
 }
 
 #[derive(Clone, Copy)]

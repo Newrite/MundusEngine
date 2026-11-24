@@ -14,6 +14,7 @@ use crate::{
     config::{
         CookedShadowC2Restore, CookedShadowRestore, CookedShadowRestoreMode, CookedShadowUpload,
     },
+    memory::{Account, BackingKind, Consumer, Lease, Memory},
     stream::Stream,
 };
 use bevy::{
@@ -22,9 +23,9 @@ use bevy::{
     pbr::ExtractedDirectionalLight,
     prelude::*,
     render::{
-        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
         diagnostic::RawGpuPassSpans,
-        render_resource::{TextureId, TextureView},
+        render_resource::{Texture, TextureId, TextureView},
         renderer::{RenderContext, RenderGraph, RenderGraphSystems, RenderQueue, ViewQuery},
         sync_world::MainEntity,
         view::ExtractedView,
@@ -149,12 +150,24 @@ pub(crate) fn install(
     let working_set = config.c2_resident_layers.is_some() || c2_restore.is_some();
     let primary = Restore::new(config, primary_upload, input, index, resume_on_return)?;
     let primary_outcome = primary.outcome.clone();
+    let account = app
+        .world()
+        .resource::<Memory>()
+        .account(Consumer::Shadow, BackingKind::Dedicated);
     let render = app.sub_app_mut(RenderApp);
     if primary.shadow_tail_retention_bytes().is_some() {
         super::tile_runtime::install_shadow_tail_requests(render);
     }
     render
+        .insert_resource(ShadowMemory(account))
         .insert_resource(primary)
+        .add_systems(RenderStartup, reset_device)
+        .add_systems(
+            Render,
+            retire_arrays
+                .after(RenderSystems::Render)
+                .before(RenderSystems::Cleanup),
+        )
         .add_systems(ExtractSchedule, extract_owner.in_set(RestoreOwnerExtract))
         .add_systems(Core3d, restore.before(Core3dSystems::MainPass));
     let c2_outcome = c2_restore.map(|restore| {
@@ -236,7 +249,39 @@ impl SessionRoom {
 }
 
 #[derive(Resource)]
+struct ShadowMemory(Account);
+
+impl ShadowMemory {
+    fn reserve(&self, layout: AtlasLayout) -> Option<Lease> {
+        if self.0.allows_growth() {
+            self.0.reserve(layout.bytes())
+        } else {
+            None
+        }
+    }
+}
+
+/// A resolve bind group can outlive the atlas it sampled. Destroy the texture
+/// explicitly when commands submitted on its creating queue have completed.
+struct DepthArray {
+    texture: Texture,
+    lease: Lease,
+    queue: RenderQueue,
+}
+
+impl DepthArray {
+    fn retire(mut self) {
+        self.lease.retire();
+        self.queue.on_submitted_work_done(move || {
+            self.texture.destroy();
+            drop(self.lease);
+        });
+    }
+}
+
+#[derive(Resource)]
 pub(super) struct Restore {
+    storage: Option<DepthArray>,
     config: CookedShadowRestore,
     upload: CookedShadowUpload,
     derived: Vfs,
@@ -258,6 +303,7 @@ pub(super) struct C2Restore(pub(super) Restore);
 enum Phase {
     Waiting,
     Planning(Task<IoResult<Plan>>),
+    Admitting(Plan),
     Filling(Fill),
     C2(c2::WorkingSet),
     Ready {
@@ -543,6 +589,7 @@ fn restore(
     diagnostics: Option<Res<RawGpuPassSpans>>,
     mut state: ResMut<Restore>,
     mut c2: Option<ResMut<C2Restore>>,
+    memory: Res<ShadowMemory>,
     mut ctx: RenderContext,
 ) {
     let view = view.into_inner().retained_view_entity;
@@ -579,7 +626,15 @@ fn restore(
         return;
     }
     let capture = diagnostics.is_some();
-    if let Err(error) = state.step(&mut ctx, &queue, owner.clone(), light, frame.0, capture) {
+    if let Err(error) = state.step(
+        &mut ctx,
+        &queue,
+        &memory,
+        owner.clone(),
+        light,
+        frame.0,
+        capture,
+    ) {
         state.fail(error.to_string());
     }
     // Start C2 after the C3 staging and body read have settled. The lanes
@@ -592,8 +647,8 @@ fn restore(
         if let Phase::Ready { atlas_bytes, .. } = &state.phase
             && !matches!(c2.phase, Phase::Failed)
         {
-            let allocating = matches!(c2.phase, Phase::Planning(_));
-            if let Err(error) = c2.step(&mut ctx, &queue, owner, light, frame.0, capture) {
+            let allocating = matches!(c2.phase, Phase::Planning(_) | Phase::Admitting(_));
+            if let Err(error) = c2.step(&mut ctx, &queue, &memory, owner, light, frame.0, capture) {
                 c2.fail(error.to_string());
             } else if allocating && let Phase::C2(working) = &c2.phase {
                 let c2_atlas_bytes = working.plan.layout.bytes();
@@ -607,9 +662,34 @@ fn restore(
                     "composed packed shadow physical ownership"
                 );
             }
-        } else if c2.pin.is_some() && !matches!(c2.phase, Phase::Failed) {
+        } else if matches!(state.phase, Phase::Failed)
+            && c2.pin.is_some()
+            && !matches!(c2.phase, Phase::Failed)
+        {
             c2.fail("the shared authored shadow source was withdrawn".to_owned());
         }
+    }
+}
+
+// This system also runs when the owning eye has left. By this point every
+// producer and receiver in this frame has submitted its command buffer.
+fn retire_arrays(
+    memory: Res<ShadowMemory>,
+    mut c3: ResMut<Restore>,
+    mut c2: Option<ResMut<C2Restore>>,
+) {
+    // The finer companion depends on C3. Retiring its backing may satisfy the
+    // entire deficit, in which case all receivers keep the shared C3 source.
+    if let Some(c2) = c2.as_mut() {
+        c2.0.retire_under_pressure(&memory.0);
+    }
+    c3.retire_under_pressure(&memory.0);
+}
+
+fn reset_device(mut c3: ResMut<Restore>, mut c2: Option<ResMut<C2Restore>>) {
+    c3.reset_device();
+    if let Some(c2) = c2.as_mut() {
+        c2.0.reset_device();
     }
 }
 
@@ -633,6 +713,7 @@ impl Restore {
             return Err("shadow atlas restore pack mixes authored and derived keys".into());
         }
         Ok(Self {
+            storage: None,
             config,
             upload,
             derived,
@@ -647,6 +728,32 @@ impl Restore {
             phase: Phase::Waiting,
             outcome: Outcome::default(),
         })
+    }
+
+    fn retire_storage(&mut self) {
+        if let Some(storage) = self.storage.take() {
+            storage.retire();
+        }
+    }
+
+    fn reset_device(&mut self) {
+        if !matches!(self.phase, Phase::Failed) {
+            self.phase = Phase::Waiting;
+        }
+        self.retire_storage();
+        self.c2_views = [None, None];
+    }
+
+    fn retire_under_pressure(&mut self, account: &Account) {
+        if self.storage.is_none() {
+            return;
+        }
+        if matches!(self.phase, Phase::Failed) {
+            self.retire_storage();
+        } else if account.pressure() != 0 {
+            self.phase = Phase::Waiting;
+            self.retire_storage();
+        }
     }
 
     fn set_owner(&mut self, owner: Option<Owner>) {
@@ -693,6 +800,7 @@ impl Restore {
         &mut self,
         ctx: &mut RenderContext,
         queue: &RenderQueue,
+        memory: &ShadowMemory,
         owner: Owner,
         light: &ExtractedDirectionalLight,
         app_frame: u32,
@@ -704,6 +812,7 @@ impl Restore {
         }
         let phase = std::mem::replace(&mut self.phase, Phase::Failed);
         self.phase = match phase {
+            Phase::Waiting if !memory.0.allows_growth() => Phase::Waiting,
             Phase::Waiting => {
                 let grid = Arc::new(TileGrid::new(
                     current.rays.map(|bits| f64::from(f32::from_bits(bits))),
@@ -745,16 +854,12 @@ impl Restore {
             }
             Phase::Planning(mut task) => {
                 if let Some(plan) = block_on(poll_once(&mut task)) {
-                    let plan = plan?;
-                    if self.config.c2_resident_layers.is_some() {
-                        Phase::C2(c2::WorkingSet::new(ctx, queue, plan)?)
-                    } else {
-                        Phase::Filling(Fill::new(ctx, queue, plan)?)
-                    }
+                    self.admit(ctx, queue, memory, plan?)?
                 } else {
                     Phase::Planning(task)
                 }
             }
+            Phase::Admitting(plan) => self.admit(ctx, queue, memory, plan)?,
             Phase::C2(mut working) => {
                 if working.step(
                     ctx,
@@ -802,6 +907,30 @@ impl Restore {
             ready => ready,
         };
         Ok(())
+    }
+
+    fn admit(
+        &mut self,
+        ctx: &RenderContext,
+        queue: &RenderQueue,
+        memory: &ShadowMemory,
+        plan: Plan,
+    ) -> Status<Phase> {
+        let Some(mut lease) = memory.reserve(plan.layout) else {
+            return Ok(Phase::Admitting(plan));
+        };
+        let atlas = plan.allocate(ctx, queue)?;
+        lease.confirm_upload(0, 0);
+        self.storage = Some(DepthArray {
+            texture: atlas.texture().clone(),
+            lease,
+            queue: queue.clone(),
+        });
+        if self.config.c2_resident_layers.is_some() {
+            Ok(Phase::C2(c2::WorkingSet::new(ctx, plan, atlas)?))
+        } else {
+            Ok(Phase::Filling(Fill::new(ctx, plan, atlas)?))
+        }
     }
 }
 
@@ -1109,8 +1238,7 @@ struct RestoreWork {
 }
 
 impl Fill {
-    fn new(ctx: &RenderContext, queue: &RenderQueue, plan: Plan) -> Status<Self> {
-        let atlas = plan.allocate(ctx, queue)?;
+    fn new(ctx: &RenderContext, plan: Plan, atlas: StaticTileAtlas) -> Status<Self> {
         let readback = if plan.mode == CookedShadowRestoreMode::VerifyBitwise {
             let map_grant =
                 NonZeroU64::new(plan.layer_bytes * 2).ok_or("invalid restore readback size")?;
@@ -1419,6 +1547,7 @@ mod tests {
             "upload_write_bytes":256,"upload_write_bound_us":10,"upload_in_flight_bytes":1024,"upload_budget_us":10
         })).unwrap();
         let mut restore = Restore {
+            storage: None,
             config,
             upload,
             derived: Vfs::new(Vec::new()),
@@ -1460,6 +1589,44 @@ mod tests {
         restore.set_owner(None);
         restore.set_owner(Some(reopened));
         assert!(restore.owner.is_none() && matches!(restore.phase, Phase::Failed));
+    }
+
+    #[test]
+    fn physical_array_grants_preserve_stock_headroom_and_wait_for_the_fence() {
+        use super::{AtlasLayout, ShadowMemory};
+        use crate::memory::{self, BackingKind, Consumer, Memory};
+        let mut app = bevy::app::App::new();
+        let (texture, _) = memory::install(&mut app, Default::default());
+        let shadow = ShadowMemory(
+            app.world()
+                .resource::<Memory>()
+                .account(Consumer::Shadow, BackingKind::Dedicated),
+        );
+        let c3 = AtlasLayout::new(128, 3, 12, u64::MAX).unwrap();
+        let c2 = AtlasLayout::new(128, 3, 5, u64::MAX).unwrap();
+        let free = texture.free();
+        let mut coarse = shadow.reserve(c3).unwrap();
+        coarse.confirm_upload(0, 0);
+        let occupied = texture.reserve(texture.free() - c2.bytes() + 1).unwrap();
+        assert!(shadow.reserve(c2).is_none());
+        drop(occupied);
+        let mut fine = shadow.reserve(c2).unwrap();
+        fine.confirm_upload(0, 0);
+        assert_eq!(texture.free(), free - c3.bytes() - c2.bytes());
+
+        // One more byte of required coverage selects the entire optional C2
+        // array. The retire mark covers the deficit, but grants still wait
+        // for its submitted reader and writer fence.
+        let need = texture.free() + 1;
+        texture.set_coverage_need(Some(need));
+        assert_eq!(shadow.0.pressure(), 1);
+        fine.retire();
+        assert_eq!(shadow.0.pressure(), 0);
+        assert!(texture.reserve_coverage(need).is_none());
+        drop(fine);
+        assert!(texture.reserve_coverage(need).is_some());
+        assert_eq!(texture.free(), free - c3.bytes());
+        drop(coarse);
     }
 
     #[test]

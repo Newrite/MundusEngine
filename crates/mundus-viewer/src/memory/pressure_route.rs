@@ -381,6 +381,7 @@ mod tests {
             owner(super::super::Consumer::Mesh, 40),
             owner(super::super::Consumer::Reflection, 0),
             owner(super::super::Consumer::Terrain, 0),
+            owner(super::super::Consumer::Shadow, 0),
         ],
     };
 
