@@ -21,16 +21,17 @@ class PressureEvidenceTests(unittest.TestCase):
         self.route.write_text(json.dumps(dict(ready_timeout_ms=1000, stages=self.stages)), encoding="utf-8")
 
     def write_log(self, mode, transform=lambda events: None, placements=50):
-        def event(kind, frame, limit, texture, mesh, released, replacements, confirmed, **fields):
+        def event(kind, frame, limit, texture, mesh, released, replacements, confirmed, retiring, **fields):
             return dict.fromkeys(METRICS, 0) | dict(
                 event=kind, mode=mode, room="room", translation=[1, 2, 3], rotation=[0, 0, 0, 1],
                 world_ready=True, frame=frame, elapsed_ms=frame * 10, limit=limit, hard_limit=200,
                 texture=texture, mesh=mesh, reserved=texture + mesh, released=released,
                 replacements=replacements, confirmed=confirmed, texture_confirmed=confirmed - 40, mesh_confirmed=40,
+                retiring=retiring,
             ) | fields
 
-        states = [(60, 40, 0, 0, 100), (60, 40, 0, 0, 100), (45, 25, 50, 1, 120),
-                  (60, 40, 50, 1, 150), (40, 20, 110, 1, 170), (60, 40, 110, 1, 210)]
+        states = [(60, 40, 0, 0, 100, 0), (60, 40, 0, 0, 100, 5), (45, 25, 50, 1, 120, 2),
+                  (60, 40, 53, 1, 150, 0), (40, 20, 113, 1, 170, 0), (60, 40, 113, 1, 210, 0)]
         events = [event("ready", 0, 150, *states[0])]
         for index, stage in enumerate(self.stages):
             fields = dict(stage=index, name=stage["name"], phase=stage["phase"],
@@ -62,6 +63,8 @@ class PressureEvidenceTests(unittest.TestCase):
         self.assertTrue(result["verified"], result["findings"])
         constrained = result["runs"]["editor"]["stages"][1]
         self.assertEqual(constrained["released_after_fence_bytes"], 50)
+        self.assertEqual(constrained["minimum_newly_retired_bytes_released"], 45)
+        self.assertEqual(constrained["end"]["retiring"], 2)
         self.assertEqual(constrained["replacement_count"], 1)
 
     def test_rejects_unexercised_or_unmatched_evidence(self):
@@ -69,9 +72,12 @@ class PressureEvidenceTests(unittest.TestCase):
         cases = [
             (lambda events: events.pop(), 50, "event sequence"),
             (lambda events: events[3].update(reserved=70, texture=45, mesh=25), 50, "no outstanding pressure"),
-            (lambda events: events[4].update(retiring=1), 50, "retirement did not drain"),
+            (lambda events: events[4].update(retiring=71), 50, "do not reconcile with reservations"),
+            (lambda events: events[4].update(reserved=71, texture=46), 50, "end still exceeds the admission target"),
+            (lambda events: events[5].update(retiring=0), 50, "retiring bytes disappeared"),
             (lambda events: events[4].update(limit=60, texture=35, reserved=60), 50, "requested cap did not bind"),
-            (lambda events: events[6].update(texture=45, mesh=25, reserved=70), 50, "no confirmed live residency"),
+            (lambda events: events[6].update(texture=45, mesh=25, reserved=70, pending=2),
+             50, "no confirmed live residency"),
             (lambda events: events[6].update(translation=[2, 2, 3]), 50, "camera or room changed"),
             (lambda events: None, 0, "populated mesh placements"),
             (lambda events: None, 51, "differ in placements"),
@@ -82,6 +88,29 @@ class PressureEvidenceTests(unittest.TestCase):
                 result = pressure_report(self.route, game, editor)
                 self.assertFalse(result["verified"])
                 self.assertIn(expected, " ".join(result["findings"]))
+
+    def test_rejects_fenced_release_shortfall_during_recovery(self):
+        def carry_retirement_into_next_window(events):
+            for index in (4, 5, 6, 7):
+                events[index]["retiring"] = 4
+
+        result = pressure_report(self.route, self.write_log("game"),
+                                 self.write_log("editor", carry_retirement_into_next_window))
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["findings"], [
+            "editor: stage-2: fenced releases did not cover the opening retirement bytes within the stage window",
+        ])
+
+    def test_rejects_pressure_with_only_enough_release_for_opening_retirement(self):
+        def release_only_opening_retirement(events):
+            events[4]["delta"]["released"] = 5
+            for event in events[4:]:
+                event["released"] -= 45
+
+        result = pressure_report(self.route, self.write_log("game"),
+                                 self.write_log("editor", release_only_opening_retirement))
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["findings"], ["editor: stage-1: no new fenced release during pressure"])
 
     def test_rejects_pressure_without_a_replacement_witness(self):
         def remove_replacements(events):

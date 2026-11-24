@@ -2,8 +2,8 @@
 """Verify matching native game/editor memory routes or a separate spawn capture.
 
 Pressure route inputs are the original route JSON and one complete native log
-per mode. Preserve log ordering if collecting both stdout and stderr. Launches,
-capture review, and driver heap measurements are outside this verifier.
+per mode. Preserve log ordering if collecting both stdout and stderr. Retirement
+counters measure aggregate fenced lease releases through each stage window.
 """
 
 import argparse
@@ -177,6 +177,9 @@ def check_snapshot(event, previous):
     if previous is not None:
         require(all(event[key] >= previous[key] for key in (*CUMULATIVE, "frame", "elapsed_ms")),
                 "frame/clock or cumulative counters regressed")
+        released = event["released"] - previous["released"]
+        require(event["retiring"] + released >= previous["retiring"],
+                "retiring bytes disappeared without a matching fenced release")
 
 
 def verify_span(start, end, plan, index):
@@ -205,7 +208,9 @@ def verify_span(start, end, plan, index):
     return {"stage": index, "name": name, "phase": phase, "requested": cap, "held_frames": frames, "held_ms": ms,
             "start": {key: start[key] for key in METRICS} | {"live": live(start)},
             "end": {key: end[key] for key in METRICS} | {"live": live(end)},
-            "released_after_fence_bytes": delta["released"], "replacement_count": delta["replacements"],
+            "released_after_fence_bytes": delta["released"],
+            "minimum_newly_retired_bytes_released": max(0, delta["released"] - start["retiring"]),
+            "replacement_count": delta["replacements"],
             "confirmed_bytes": delta["confirmed"], "texture_confirmed_bytes": delta["texture_confirmed"],
             "mesh_confirmed_bytes": delta["mesh_confirmed"]}
 
@@ -215,14 +220,15 @@ def stage_findings(stage, previous):
     start, end = stage["start"], stage["end"]
     checks = [
         (end["reserved"] <= end["limit"], "end still exceeds the admission target"),
-        (end["retiring"] == 0, "retirement did not drain within the stage window"),
+        (stage["released_after_fence_bytes"] >= start["retiring"],
+         "fenced releases did not cover the opening retirement bytes within the stage window"),
     ]
     if phase == "pressure":
         checks += [
             (start["limit"] == end["limit"] == stage["requested"], "requested cap did not bind the admission target"),
             (start["limit"] < previous["end"]["limit"], "admission target did not shrink"),
             (start["reserved"] > start["limit"], "no outstanding pressure at start"),
-            (stage["released_after_fence_bytes"] > start["retiring"], "no new fenced release during pressure"),
+            (stage["minimum_newly_retired_bytes_released"] > 0, "no new fenced release during pressure"),
         ]
     elif phase == "recovery":
         checks += [
