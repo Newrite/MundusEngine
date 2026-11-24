@@ -149,21 +149,29 @@ impl SpatialDraw {
         widths: Vec3,
         count: u32,
     ) -> Self {
-        let center = Vec3::from(bounds.center);
-        let half = Vec3::from(bounds.half_extents);
-        Self {
-            bounds: [
-                Vec3::from_array((center - half).to_array().map(f32::next_down)),
-                Vec3::from_array((center + half).to_array().map(f32::next_up)),
-            ],
-            widths,
-            diameter: widths.as_dvec3().length(),
+        let mut draw = Self {
+            bounds: [Vec3::ZERO; 2],
+            widths: Vec3::ZERO,
+            diameter: 0.0,
             pixels: 0,
             main_pixels: 0,
             main_forest_lod: 0,
             members: Vec::with_capacity(count as usize),
             main_detail: None,
-        }
+        };
+        draw.update_bounds(bounds, widths);
+        draw
+    }
+
+    pub(super) fn update_bounds(&mut self, bounds: Aabb, widths: Vec3) {
+        let center = Vec3::from(bounds.center);
+        let half = Vec3::from(bounds.half_extents);
+        self.bounds = [
+            Vec3::from_array((center - half).to_array().map(f32::next_down)),
+            Vec3::from_array((center + half).to_array().map(f32::next_up)),
+        ];
+        self.widths = widths;
+        self.diameter = widths.as_dvec3().length();
     }
 }
 

@@ -692,6 +692,77 @@ fn mount_test_tier(s: &mut MeshStream, tier: Tier, read: &MeshRange) -> tempfile
 }
 
 #[test]
+fn cold_coverage_uses_spare_headroom_while_an_unrelated_mesh_retires() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    let limit = 1024;
+    let (_, account) = crate::memory::install(
+        &mut App::new(),
+        crate::memory::Settings {
+            streaming_limit_bytes: NonZeroU64::new(limit),
+            ..Default::default()
+        },
+    );
+    let mut s = stream().with_memory(account.clone());
+    let mut assets = Assets::default();
+    let coarse = s.confirm_test_lod(&mut assets, 0, 2);
+    let fine = s.confirm_test_lod(&mut assets, 0, 0);
+    let detail = Tier { slot: 0, level: 0 };
+    let allocation = s.live[&detail].allocation;
+    let mut lease = account.reserve_staged(allocation.bytes, 0, 0).unwrap();
+    lease.confirm();
+    s.memory_leases.insert(allocation.generation, lease);
+    s.fall_back(detail);
+
+    let mut asset = s.index.meshes[0].clone();
+    asset.id = "cold".into();
+    Arc::make_mut(&mut s.index).meshes.push(asset);
+    s.demand.insert(
+        1,
+        Demand {
+            main: Some(2),
+            ..default()
+        },
+    );
+    let cold = Tier { slot: 1, level: 2 };
+    let read = s.mesh_range(cold);
+    let _payload = mount_test_tier(&mut s, cold, &read);
+    let previous_generation = s.generation;
+    s.schedule();
+
+    let job = s.job.as_ref().unwrap();
+    assert_eq!(job.allocation.tier, cold);
+    assert_eq!(job.admission_priority, ManagedMeshPriority::Coverage);
+    assert_eq!(s.selected(0).unwrap().1.id(), coarse);
+    assert_eq!(s.retired.len(), 1);
+    assert_eq!(s.retired[0].1, fine);
+    assert!(s.memory_leases.contains_key(&allocation.generation));
+    assert_eq!(
+        account.coverage_free(),
+        limit - allocation.bytes - job.allocation.bytes
+    );
+
+    let generation = s.generation;
+    let mut inverse_bindposes = Assets::default();
+    s.poll_started_coverage(generation, &mut assets, &mut inverse_bindposes)
+        .unwrap();
+    assert!(matches!(s.job.as_ref().unwrap().stage, Stage::Reading(_)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(s.job.as_ref().unwrap().stage, Stage::Reading(_)) {
+        assert!(Instant::now() < deadline);
+        s.poll_started_coverage(previous_generation, &mut assets, &mut inverse_bindposes)
+            .unwrap();
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        s.job.as_ref().unwrap().stage,
+        Stage::Uploading {
+            state: UploadState::Waiting,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
     IoTaskPool::get_or_init(TaskPool::default);
     let mut s = stream();

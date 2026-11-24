@@ -83,6 +83,11 @@ pub(crate) use placement_pages::{
 use placement_pages::{PageRoom, PageWork};
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
+
+fn terrain_preview_layer(room_layer: usize) -> usize {
+    room_layer + ROOM_LAYERS.len()
+}
+
 type TerrainChanges = (
     u64,
     BTreeSet<[u32; 2]>,
@@ -272,6 +277,7 @@ struct Resident {
     terrain_draws: BTreeMap<Entity, RenderDrawAsset>,
     water_draws: Vec<RenderDrawAsset>,
     coverage_ready: bool,
+    terrain_display: TerrainDisplay,
     sun: Option<Entity>,
     pending_sun: Option<Sun>,
     sun_revision: u64,
@@ -286,8 +292,17 @@ struct Resident {
     pages: Option<PageRoom>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TerrainDisplay {
+    #[default]
+    Waiting,
+    Prepared,
+    Visible,
+}
+
 struct PlacementDraws {
     authored_ray: Option<Arc<crate::rtgi::authored::Manifest>>,
+    authoring_layout: Option<Arc<authoring::DrawLayout>>,
     ray_watch: placement_pages::RayDrawWatch,
     pose_bytes: u64,
     static_draws: StaticDraws,
@@ -345,6 +360,7 @@ impl PlacementDraws {
     fn empty(root: Entity) -> Self {
         Self {
             authored_ray: None,
+            authoring_layout: None,
             ray_watch: default(),
             pose_bytes: 0,
             static_draws: default(),
@@ -501,7 +517,7 @@ struct LoadResult {
 )]
 enum LoadedRoom {
     Admission(PreparedRoom, Option<Box<LoadedAuthoringScene>>),
-    Refresh(PreparedPlacements),
+    Refresh(authoring::PoseRefresh),
 }
 
 #[derive(Resource)]
@@ -1632,6 +1648,7 @@ impl Stream {
                 terrain_draws: default(),
                 water_draws: default(),
                 coverage_ready: false,
+                terrain_display: TerrainDisplay::Waiting,
                 ray_spot: None,
                 sun: None,
                 root,
@@ -1660,6 +1677,50 @@ impl Stream {
         self.resident
             .get(space)
             .map_or_else(RenderLayers::none, |room| RenderLayers::layer(room.layer))
+    }
+
+    pub(crate) fn main_display_layers(
+        &mut self,
+        space: &str,
+        terrain: &crate::terrain::TerrainStream,
+        commands: &mut Commands,
+    ) -> RenderLayers {
+        let Some(room) = self.resident.get_mut(space) else {
+            return RenderLayers::none();
+        };
+        let layers = RenderLayers::layer(room.layer);
+        if room.terrain.is_none() {
+            return layers;
+        }
+        match room.terrain_display {
+            TerrainDisplay::Waiting => {
+                if terrain.initial_cover_available(space, room.root) {
+                    RenderLayers::layer(terrain_preview_layer(room.layer))
+                } else {
+                    RenderLayers::none()
+                }
+            }
+            TerrainDisplay::Prepared => {
+                for entity in room.terrain_draws.keys().copied().chain(room.sun) {
+                    commands.entity(entity).insert(layers.clone());
+                }
+                room.terrain_display = TerrainDisplay::Visible;
+                info!(space, "main view revealed with initial terrain cover");
+                layers
+            }
+            TerrainDisplay::Visible => layers,
+        }
+    }
+
+    pub(crate) fn terrain_layers(&self, space: &str) -> RenderLayers {
+        self.resident.get(space).map_or_else(RenderLayers::none, |room| {
+            let layers = RenderLayers::layer(room.layer);
+            if room.terrain_display == TerrainDisplay::Visible {
+                layers
+            } else {
+                layers.with(terrain_preview_layer(room.layer))
+            }
+        })
     }
 
     fn layer_for_publish(&self, space: &str) -> Option<usize> {
@@ -2352,8 +2413,23 @@ pub fn gpu_readiness(
                     shadow_preparation = Some((view, batches));
                     Ok::<_, String>(batches)
                 };
-                if let Some(view) = room.preparation.check()
+                let current_view = room.preparation.check();
+                if let Some(view) = current_view
+                    && view.camera == main
+                    && room.terrain.is_some()
+                    && room.terrain_display == TerrainDisplay::Waiting
+                    && world.resource::<crate::terrain::TerrainStream>()
+                        .initial_cover_available(name, room.root)
+                    && !room.terrain_draws.is_empty()
+                    && room.terrain_draws.values().copied()
+                        .try_fold(true, |ok, draw| Ok::<_, String>(ok & render_ready(view, draw)?))?
+                {
+                    room.terrain_display = TerrainDisplay::Prepared;
+                }
+                if let Some(view) = current_view
                     && room.covered()
+                    && (view.camera != main || room.terrain.is_none()
+                        || room.terrain_display == TerrainDisplay::Visible)
                     && let Some(shadow_batches) = shadows_for(view)?
                     && placement_ready(view, &room.placements)?
                     && room.terrain_draws.values().copied().chain(room.water_draws.iter().copied())
@@ -2639,6 +2715,11 @@ pub fn stream_spaces(
                             return;
                         };
                         let layers = RenderLayers::layer(layer);
+                        let light_layers = if room.terrain.is_some() {
+                            layers.clone().with(terrain_preview_layer(layer))
+                        } else {
+                            layers.clone()
+                        };
                         if let Some(a) = authoring
                             && !editor
                                 .as_deref_mut()
@@ -2670,7 +2751,7 @@ pub fn stream_spaces(
                                         parent
                                             .spawn((
                                                 environment::sunlight(sun, exterior),
-                                                layers.clone(),
+                                                light_layers.clone(),
                                             ))
                                             .id(),
                                     );
@@ -2760,6 +2841,7 @@ pub fn stream_spaces(
                             terrain_draws: default(),
                             water_draws,
                             coverage_ready: false,
+                            terrain_display: TerrainDisplay::Waiting,
                             sun: sun_entity,
                             ray_spot,
                             root,
@@ -2878,12 +2960,7 @@ pub fn stream_spaces(
         if let Some(scene) = e.world.scene(name) {
             Some(authoring::EditorInput::Resident(
                 scene.placements.clone(),
-                stream.resident.get(name).and_then(|r| {
-                    r.placements
-                        .authored_ray
-                        .as_ref()
-                        .map(|ray| ray.context.clone())
-                }),
+                stream.resident.get(name).map(|room| room.placements.authoring_snapshot()),
             ))
         } else {
             match e.world.begin_scene_load(name) {
@@ -2903,12 +2980,11 @@ pub fn stream_spaces(
     let index = Arc::clone(&index.0);
     // There is a single room admission worker. Its budget cannot shrink before
     // publication: other rooms may only leave while this request is in flight.
-    let bytes =
-        if input.is_none() && index.representation == mundus_world::WorldRepresentation::Cooked {
-            stream.static_batch_bytes()
-        } else {
-            0
-        };
+    let bytes = if input.is_some() || index.representation == mundus_world::WorldRepresentation::Cooked {
+        stream.static_batch_bytes()
+    } else {
+        0
+    };
     let capacity = if bytes > 0 {
         device.as_deref().map_or(0, StaticMeshInstances::capacity)
     } else {
@@ -2961,7 +3037,10 @@ pub fn stream_spaces(
                     Some(room) => Ok(room),
                     None => read_runtime(&vfs, &space, &index, &slots, ray_environment.as_ref()),
                 })
-                .map(|mut room| {
+                .map(|room| LoadedRoom::Admission(room, None))
+            };
+            let result = result.and_then(|mut loaded| {
+                if let LoadedRoom::Admission(room, _) = &mut loaded {
                     room.static_batches = batches::BatchPlan::build(
                         &room.placements,
                         &index,
@@ -2974,11 +3053,6 @@ pub fn stream_spaces(
                             forest_leaves: None,
                         },
                     );
-                    LoadedRoom::Admission(room, None)
-                })
-            };
-            let result = result.and_then(|mut loaded| {
-                if let LoadedRoom::Admission(room, _) = &mut loaded {
                     room.local_lights =
                         mundus_world::LocalLights::read(&space, |key| vfs.read(key))
                             .map_err(|error| error.to_string())?
@@ -3035,6 +3109,8 @@ fn spawn_placements(
     let mut material_pairs = std::collections::HashSet::new();
     let mut mesh_groups = BTreeMap::<usize, MeshGroup>::new();
     let mut placements = Vec::new();
+    let authoring_layout = (prepared.index.is_pickable() && !batches.groups.is_empty())
+        .then(|| Arc::new(authoring::DrawLayout::new(&batches)));
     let mut deferred_singletons = 0;
     let mut static_draws = StaticDraws {
         reserved_bytes: batches.reserved_bytes,
@@ -3280,6 +3356,7 @@ fn spawn_placements(
         .collect();
     PlacementDraws {
         authored_ray: prepared.ray,
+        authoring_layout,
         ray_watch: default(),
         pose_bytes: prepared.pose_bytes as u64, // already admitted against a u64 budget
         static_draws,
@@ -3864,6 +3941,7 @@ mod tests {
             terrain_draws: default(),
             water_draws: default(),
             coverage_ready: false,
+            terrain_display: TerrainDisplay::Waiting,
             root,
             layer,
             revision: 0,

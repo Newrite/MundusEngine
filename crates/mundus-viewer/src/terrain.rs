@@ -688,6 +688,14 @@ impl TerrainStream {
         ))
     }
 
+    pub(crate) fn initial_cover_available(&self, space: &str, root: Entity) -> bool {
+        self.rooms.get(space).is_some_and(|room| {
+            room.root == root
+                && room.covered()
+                && self.overview.initial_cover_available(space, room)
+        })
+    }
+
     pub(crate) fn startup_coverage(&self, space: &str, held_eye: Vec3) -> StartupTerrainCoverage {
         let Some(room) = self.rooms.get(space) else {
             return StartupTerrainCoverage::default();
@@ -1367,7 +1375,6 @@ impl TerrainStream {
     ) -> io::Result<()> {
         let r = a.request.clone();
         let room = self.rooms.get_mut(&r.space).expect("current room");
-        let layers = stream.layers(&r.space);
         let buffer = &a.buffers.surface;
         let id = buffer.material.id();
         let counts = a.buffers.counts;
@@ -1380,7 +1387,7 @@ impl TerrainStream {
                         ChildOf(room.root),
                         buffer.draw(),
                         Transform::IDENTITY,
-                        layers.clone(),
+                        stream.terrain_layers(&r.space),
                     ))
                     .id();
                 if stream.bind_coarse(&r.space, entity, buffer.geometry.handle.id(), id.untyped()) {
@@ -1416,7 +1423,7 @@ impl TerrainStream {
                             Visibility::Inherited,
                         ))
                         .id();
-                    commands.run_system_cached_with(spawn_grass, (grass, parent, layers));
+                    commands.run_system_cached_with(spawn_grass, (grass, parent, stream.layers(&r.space)));
                     parent
                 });
                 let replaced = p.fine.replace(Fine {

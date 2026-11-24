@@ -286,7 +286,7 @@ impl MeshStream {
         &mut self,
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
     ) {
-        if self.job.is_some() || !self.retired.is_empty() || self.ready_deferred {
+        if self.job.is_some() || self.ready_deferred {
             return;
         }
         let Some(forest) = self.forest.as_ref() else {

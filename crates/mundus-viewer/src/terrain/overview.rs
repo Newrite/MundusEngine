@@ -448,6 +448,17 @@ impl Overview {
         status
     }
 
+    pub(super) fn initial_cover_available(&self, space: &str, room: &Room) -> bool {
+        if !room.source.local() || self.ledger.budget.gpu_bytes == 0 {
+            return true;
+        }
+        self.rooms.get(space).is_some_and(|(root, cut)| {
+            *root == room.root
+                && (!cut.active.is_empty()
+                    || cut.proposal.as_ref().is_none_or(|p| !p.admitted && p.held_at.is_some()))
+        })
+    }
+
     pub(super) fn new(budget: Budgets, dir: Option<&Path>) -> io::Result<Self> {
         let trace = dir.map(|dir| -> io::Result<_> {
             let mut out = BufWriter::new(File::create(dir.join("terrain_overview.csv"))?);
@@ -597,6 +608,9 @@ impl Overview {
                     .eye
                     .filter(|_| room.allowed)
                     .map(|eye| room.source.center(eye));
+                // The main eye waits for initial terrain cover before displaying the
+                // room, while the room's GPU readiness needs that eye's pipelines.
+                let bootstrap = room.main && center.is_some() && !room.failed;
                 let continuing = match self.rooms.get_mut(space) {
                     Some((_, cut)) => {
                         let continuing = cut.observe_motion(room, frame, editor.is_none());
@@ -607,7 +621,7 @@ impl Overview {
                         }
                         Some(continuing)
                     }
-                    None if !room.ready || center.is_none() => continue,
+                    None if !(room.ready || bootstrap) || center.is_none() => continue,
                     None => None,
                 };
                 let mut cut = self
@@ -646,10 +660,11 @@ impl Overview {
                     cut.published_generation = None;
                     cut.driver = None;
                 }
-                if room.ready {
+                let can_publish = room.ready || (bootstrap && cut.active.is_empty());
+                if can_publish {
                     self.advance(space, room, &mut cut, vfs, delay, editor)?;
                 }
-                if room.ready && cut.complete() {
+                if can_publish && cut.complete() {
                     let proposal = cut.proposal.take().unwrap();
                     for key in cut.active.difference(&proposal.keys) {
                         let mut a = cut.assets.remove(key).unwrap();
@@ -1052,7 +1067,9 @@ impl Overview {
                     .map_or(&draw.coarse, |f| &f.allocation)
                     .buffers
                     .surface;
-                commands.entity(draw.entity).insert(Visibility::Inherited);
+                commands
+                    .entity(draw.entity)
+                    .insert((Visibility::Inherited, stream.terrain_layers(space)));
                 if stream.bind_coarse(
                     space,
                     draw.entity,
@@ -1079,7 +1096,7 @@ impl Overview {
                             ChildOf(room.root),
                             a.buffer.draw(),
                             Transform::IDENTITY,
-                            stream.layers(space),
+                            stream.terrain_layers(space),
                         ))
                         .id();
                     if stream.bind_coarse(

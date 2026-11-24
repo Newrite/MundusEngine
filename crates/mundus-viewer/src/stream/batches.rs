@@ -43,7 +43,7 @@ pub(super) enum BatchGeometry {
 }
 
 impl BatchGeometry {
-    fn local_bounds(self, world: &WorldIndex) -> Bounds {
+    pub(super) fn local_bounds(self, world: &WorldIndex) -> Bounds {
         match self {
             Self::Mesh(slot) => world.meshes[slot].bounds,
             Self::Primitive(slot) => {
@@ -214,7 +214,7 @@ impl BatchPlan {
 
 // Bound the same affine rows that the renderer uploads. For each coordinate the
 // absolute sum bounds rounding in the three f32 products and three additions.
-fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<(Aabb, Vec3)> {
+pub(super) fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<(Aabb, Vec3)> {
     let mut low = DVec3::splat(f64::INFINITY);
     let mut high = -low;
     let mut widths = DVec3::ZERO;

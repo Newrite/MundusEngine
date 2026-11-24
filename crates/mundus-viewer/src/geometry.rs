@@ -1266,6 +1266,22 @@ impl MeshStream {
         Ok(())
     }
 
+    fn poll_started_coverage(
+        &mut self,
+        previous_generation: u64,
+        meshes: &mut Assets<Mesh>,
+        inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+    ) -> io::Result<()> {
+        if self.job.as_ref().is_some_and(|job| {
+            job.allocation.generation != previous_generation
+                && job.admission_priority == ManagedMeshPriority::Coverage
+                && matches!(job.stage, Stage::Reading(_))
+        }) {
+            return self.poll(meshes, inverse_bindposes);
+        }
+        Ok(())
+    }
+
     fn hold(&mut self, tier: Tier) {
         if self.held.insert(tier.slot, tier.level) != Some(tier.level) {
             self.note("budget_hold", tier, None, None, 0, None);
@@ -1282,7 +1298,9 @@ impl MeshStream {
         {
             self.clear_memory_coverage();
         }
-        if self.max_buffer_size.is_none() || self.job.is_some() || !self.retired.is_empty() {
+        // Retiring allocations remain charged through the renderer fence. New
+        // work can use independent headroom while those allocations drain.
+        if self.max_buffer_size.is_none() || self.job.is_some() {
             return;
         }
         self.clear_memory_coverage();
@@ -1400,6 +1418,13 @@ impl MeshStream {
                     })
                 {
                     waiting_for_coarse = true;
+                    if !self.retired.is_empty() {
+                        self.hold(Tier {
+                            slot,
+                            level: coarse,
+                        });
+                        continue;
+                    }
                     if self.release_forest_bytes(bytes.saturating_sub(free)) {
                         return;
                     }
@@ -1428,7 +1453,9 @@ impl MeshStream {
             }) else {
                 // A tight transient budget can fit a better detail after its
                 // predecessor is freed. The pinned coarse covers the gap.
-                if let Some(t) = current.filter(|t| t.level != coarse) {
+                if self.retired.is_empty()
+                    && let Some(t) = current.filter(|t| t.level != coarse)
+                {
                     let reclaimed = self.live[&t].allocation.bytes;
                     let end = if t.level < wanted { coarse } else { t.level };
                     let after_release = (wanted..end).find_map(|level| {
@@ -1480,6 +1507,10 @@ impl MeshStream {
                 self.transfer_ready(slot, Self::reuse_detail, budget);
             } else {
                 if range.bytes > free {
+                    if !self.retired.is_empty() {
+                        self.hold(tier);
+                        continue;
+                    }
                     self.held.remove(&slot);
                     if shadow_bytes > 0 {
                         self.release_shadow_bytes(range.bytes - free);
@@ -1498,7 +1529,7 @@ impl MeshStream {
                     growth_free = self.free_gpu_bytes();
                 }
             }
-            if self.ready_deferred || !self.retired.is_empty() {
+            if self.ready_deferred {
                 return;
             }
         }
@@ -1865,7 +1896,12 @@ pub fn update(
         exit.write(AppExit::error());
         return;
     }
-    geometry.reclaim_memory(textures.as_ref().is_some_and(|stream| stream.has_memory_standby()));
+    geometry.reclaim_memory(
+        textures
+            .as_ref()
+            .is_some_and(|stream| stream.has_memory_standby()),
+    );
+    let previous_generation = geometry.generation;
     geometry.schedule_with_budget(&mut budget);
     geometry.reclaim_paired_host(&mut budget);
     let revoked = projected.restore_if_forest_meshes_revoked(&stream, &geometry);
@@ -1916,6 +1952,15 @@ pub fn update(
     if geometry.memory_coverage.is_none() {
         geometry.schedule_main_detail(&mut budget);
         geometry.schedule_forest_geometry(&mut budget);
+    }
+    // Small cold reads can finish during binding and reach this frame's extract.
+    // The single upload slot and its reservation still belong to the same job.
+    if let Err(err) =
+        geometry.poll_started_coverage(previous_generation, &mut meshes, &mut inverse_bindposes)
+    {
+        error!("mesh streaming: {err}");
+        exit.write(AppExit::error());
+        return;
     }
     if let Some(err) = geometry.trace_error.take() {
         error!("mesh trace: {err}");

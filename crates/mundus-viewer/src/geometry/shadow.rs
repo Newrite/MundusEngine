@@ -720,7 +720,8 @@ impl MeshStream {
                 self.start(tier, level, Owner::Shadow, range);
                 return;
             }
-            if self.shadow.retain_ready
+            if self.retired.is_empty()
+                && self.shadow.retain_ready
                 && bytes - room <= *idle_bytes.get_or_insert_with(|| self.idle_shadow_bytes())
             {
                 self.release_shadow_bytes(bytes - room);

@@ -137,6 +137,17 @@ impl StaticMeshInstances {
         &self.poses
     }
 
+    /// Replace the validated transforms without reallocating the group's range
+    /// in its model buffer. Returns false if the instance count changed.
+    #[must_use]
+    pub fn replace_transforms(&mut self, replacement: Self) -> bool {
+        if self.poses.len() != replacement.poses.len() {
+            return false;
+        }
+        self.poses = replacement.poses;
+        true
+    }
+
     /// Upper bound on local distance amplification by any model in this group.
     pub fn max_scale(&self) -> f64 {
         self.poses.iter().map(scale_bound).fold(0.0, f64::max)

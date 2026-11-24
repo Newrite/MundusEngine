@@ -1,13 +1,21 @@
-use super::{Load, LoadedRoom, PlacementIdentity, PreparedPlacements, Resident, Stream, prepare};
+use super::{
+    Load, LoadedRoom, PlacementDraws, PlacementIdentity, Preparation, PreparedPlacements, Resident,
+    Stream, batches, prepare,
+};
 use crate::{ModelSlots, editor::Editor, transform};
-use bevy::prelude::{AppExit, Commands, MessageWriter, error};
+use bevy::{
+    camera::{primitives::Aabb, visibility::NoFrustumCulling},
+    math::Affine3A,
+    pbr::StaticMeshInstances,
+    prelude::{AppExit, Commands, EntityWorldMut, MessageWriter, Vec3, error},
+};
 use mundus_vfs::Vfs;
 use mundus_world::{AuthoringSceneRequest, Bounds, Placement, SpaceScene, WorldIndex};
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 #[cfg(test)]
@@ -15,7 +23,106 @@ pub(super) mod tests;
 
 pub(super) enum EditorInput {
     Load(AuthoringSceneRequest),
-    Resident(Vec<Placement>, Option<Arc<crate::rtgi::authored::Context>>),
+    Resident(Vec<Placement>, Option<DrawSnapshot>),
+}
+
+// Picking and edits keep authored ordinals even when several placements share a draw.
+pub(super) struct DrawLayout {
+    direct: Vec<usize>,
+    groups: Vec<(batches::BatchGeometry, Vec<usize>)>,
+}
+
+impl DrawLayout {
+    pub(super) fn new(plan: &batches::BatchPlan) -> Self {
+        let mut groups: Vec<_> = plan
+            .groups
+            .iter()
+            .map(|batch| (batch.geometry, Vec::with_capacity(batch.count as usize)))
+            .collect();
+        let mut direct = Vec::new();
+        for (ordinal, batch) in plan.by_ordinal.iter().enumerate() {
+            if let Some(batch) = batch {
+                groups[*batch].1.push(ordinal);
+            } else {
+                direct.push(ordinal);
+            }
+        }
+        Self { direct, groups }
+    }
+}
+
+pub(super) struct DrawSnapshot {
+    layout: Option<Arc<DrawLayout>>,
+    poses: Vec<Weak<[Affine3A]>>,
+    ray: Option<Arc<crate::rtgi::authored::Context>>,
+}
+
+impl PlacementDraws {
+    pub(super) fn authoring_snapshot(&self) -> DrawSnapshot {
+        DrawSnapshot {
+            layout: self.authoring_layout.clone(),
+            poses: self.static_draws.poses.clone(),
+            ray: self.authored_ray.as_ref().map(|ray| ray.context.clone()),
+        }
+    }
+}
+
+pub(super) struct PoseRefresh {
+    placements: PreparedPlacements,
+    batches: Vec<BatchRefresh>,
+}
+
+struct BatchRefresh {
+    batch: usize,
+    instances: StaticMeshInstances,
+    bounds: Aabb,
+    widths: Vec3,
+}
+
+impl DrawSnapshot {
+    fn refresh_batches(&self, records: &[Placement], world: &WorldIndex) -> Vec<BatchRefresh> {
+        let Some(layout) = &self.layout else {
+            return Vec::new();
+        };
+        layout
+            .groups
+            .iter()
+            .zip(&self.poses)
+            .enumerate()
+            .filter_map(|(batch, ((geometry, members), previous))| {
+                let pose = |ordinal: usize| transform(records[ordinal].pose).compute_affine();
+                if previous.upgrade().is_some_and(|previous| {
+                    members
+                        .iter()
+                        .copied()
+                        .map(pose)
+                        .eq(previous.iter().copied())
+                }) {
+                    return None;
+                }
+                let poses: Arc<[_]> = members.iter().copied().map(pose).collect();
+                // Rigid authored poses are valid instance transforms. For an extreme
+                // coordinate where a tighter group box overflows, keep it conservative.
+                let (bounds, widths) = batches::union_bounds(&poses, geometry.local_bounds(world))
+                    .unwrap_or_else(|| {
+                        let extent = Vec3::splat(f32::MAX);
+                        (
+                            Aabb {
+                                center: Vec3::ZERO.into(),
+                                half_extents: extent.into(),
+                            },
+                            extent,
+                        )
+                    });
+                Some(BatchRefresh {
+                    batch,
+                    bounds,
+                    widths,
+                    instances: StaticMeshInstances::new(poses).expect("validated rigid poses"),
+                })
+            })
+            .collect()
+    }
 }
 
 impl EditorInput {
@@ -65,8 +172,15 @@ impl EditorInput {
             }
             Self::Resident(placements, previous) => {
                 let mut prepared = PreparedPlacements::new(placements, index, slots, true)?;
-                prepared.ray = previous.and_then(|context| prepared.ray_manifest(context, slots));
-                Ok(LoadedRoom::Refresh(prepared))
+                let batches = previous.as_ref().map_or_else(Vec::new, |snapshot| {
+                    snapshot.refresh_batches(&prepared.records, index)
+                });
+                prepared.ray =
+                    previous.and_then(|snapshot| prepared.ray_manifest(snapshot.ray?, slots));
+                Ok(LoadedRoom::Refresh(PoseRefresh {
+                    placements: prepared,
+                    batches,
+                }))
             }
         }
     }
@@ -94,30 +208,92 @@ impl PreparedPlacements {
 pub(super) fn apply_poses(
     room: &mut Resident,
     space: &str,
-    updates: PreparedPlacements,
+    refresh: PoseRefresh,
     commands: &mut Commands,
 ) {
+    let warm_edited_batches = !refresh.batches.is_empty()
+        && match room.preparation {
+            Preparation::Unassigned => false,
+            Preparation::AwaitExtraction(view)
+            | Preparation::Checking(view)
+            | Preparation::Ready(view) => room.preparation.assign(view, true),
+        };
     let room = &mut room.placements;
-    // Authoring rooms publish one direct draw per ordinal after their non-placement draws.
-    debug_assert!(room.static_draws.counts.is_empty());
-    let start = room.assets.len() - updates.records.len();
-    let mut meshes = room.mesh_placements.iter_mut();
+    let PoseRefresh {
+        placements: updates,
+        batches,
+    } = refresh;
+    for update in batches {
+        let draw = room.static_draws.start + update.batch;
+        let entity = room.assets[draw].0;
+        room.static_draws.poses[update.batch] = update.instances.pose_lifetime();
+        if let Some(scale) = room.static_draws.planar_scales.get_mut(update.batch) {
+            *scale = update.instances.max_scale();
+        }
+        if let Some(lod) = room.static_draws.lod_mut(draw) {
+            lod.update_bounds(update.bounds, update.widths);
+            if lod.main_detail.take().is_some() {
+                commands
+                    .entity(entity)
+                    .remove::<bevy::pbr::MainViewMeshLod>();
+            }
+            let slot = room.static_draws.mesh_slots[update.batch].expect("spatial mesh batch");
+            let group = room
+                .mesh_groups
+                .get_mut(&slot)
+                .expect("published mesh group");
+            group.view_revision = None;
+            group.main_view_revision = None;
+            group.available_meshes = [None; 3];
+        }
+        commands
+            .entity(entity)
+            .queue(move |mut draw: EntityWorldMut| {
+                let mut instances = draw
+                    .get_mut::<StaticMeshInstances>()
+                    .expect("current static authoring draw");
+                assert!(instances.replace_transforms(update.instances));
+                draw.insert(update.bounds);
+                if warm_edited_batches {
+                    draw.insert(NoFrustumCulling);
+                }
+            });
+    }
+    let direct_start = room.static_draws.start + room.static_draws.counts.len();
+    let mut direct = room.assets[direct_start..].iter();
+    let mut ordinals = room
+        .authoring_layout
+        .as_ref()
+        .map(|layout| layout.direct.iter().copied().peekable());
+    let mut meshes = room.mesh_placements.iter_mut().peekable();
     let mut skinned_bounds = updates.skinned_bounds.into_iter().peekable();
     let space: Arc<str> = space.into();
-    for (ordinal, ((entity, _, _), record)) in
-        room.assets[start..].iter().zip(updates.records).enumerate()
-    {
-        let mut draw = commands.entity(*entity);
+    for (ordinal, record) in updates.records.into_iter().enumerate() {
+        let mesh = meshes.next_if(|placement| placement.ordinal == ordinal);
+        let is_direct = ordinals
+            .as_mut()
+            .is_none_or(|ordinals| ordinals.next_if_eq(&ordinal).is_some());
+        let entity = is_direct.then(|| direct.next().expect("authoring draw").0);
+        if mesh
+            .as_ref()
+            .is_some_and(|mesh| mesh.record.pose == record.pose)
+        {
+            // Consume the parallel skinned-bounds entry even for an unchanged pose.
+            skinned_bounds.next_if(|(i, _)| *i == ordinal);
+            continue;
+        }
+        let record = Arc::new(record);
+        if let Some(mesh) = mesh {
+            mesh.record = record.clone();
+        }
+        let Some(entity) = entity else { continue };
+        let mut draw = commands.entity(entity);
         let pose = if let Some((_, bounds)) = skinned_bounds.next_if(|(i, _)| *i == ordinal) {
             draw.insert(bounds);
             crate::skin::placed_transform(record.pose)
         } else {
             transform(record.pose)
         };
-        let record = Arc::new(record);
-        if updates.index.subject(ordinal).mesh.is_some() {
-            meshes.next().expect("resident mesh placement").record = record.clone();
-        }
         draw.insert((
             pose,
             PlacementIdentity {
@@ -126,6 +302,7 @@ pub(super) fn apply_poses(
             },
         ));
     }
+    room.ray_watch.invalidate();
     room.authored_ray = updates.ray;
     room.index = updates.index;
 }

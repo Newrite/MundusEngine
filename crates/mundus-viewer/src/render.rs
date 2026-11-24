@@ -387,7 +387,11 @@ pub fn update_views(
 ) {
     let (main_transform, main_layers) = &mut *main;
     main_transform.set_if_neq(transform(pilot.pose));
-    main_layers.set_if_neq(stream.layers(&pilot.space).with(0));
+    main_layers.set_if_neq(
+        stream
+            .main_display_layers(&pilot.space, &terrain, &mut commands)
+            .with(0),
+    );
     let aspect = portal::aspect(&window);
     let (camera, rtt_transform, projection, rtt_layers, render_target) = &mut *rtt;
     let candidate = portal::candidate(&index, &pilot, aspect);

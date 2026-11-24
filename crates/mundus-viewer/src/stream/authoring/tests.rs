@@ -3,6 +3,67 @@ use crate::{Source, open_inputs};
 use std::{fs, path::Path, time::Instant};
 
 #[test]
+fn authored_pose_edit_rebuilds_only_the_affected_static_instance_group() {
+    use super::{DrawLayout, DrawSnapshot};
+    use mundus_world::{Pose, WorldIndex};
+
+    let world = WorldIndex::from_bytes(include_bytes!(
+        "../../../../../data/portal-lab/world/portal-lab/index.json"
+    ))
+    .unwrap();
+    let index = SceneIndex::new(Arc::new(world));
+    let records = [1.0, 2.0, 130.0, 131.0]
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, x)| Placement {
+            id: format!("tree-{ordinal}"),
+            base: "sculpture".into(),
+            marker: None,
+            origin: None,
+            pose: Pose {
+                translation: [x, 0.0, 0.0],
+                ..Pose::IDENTITY
+            },
+        })
+        .collect();
+    let mut prepared = PreparedPlacements::new(records, &index.0, &index.2, true).unwrap();
+    let mut plan = batches::BatchPlan::build(
+        &prepared,
+        &index.0,
+        &index.2,
+        batches::BatchSettings {
+            origin: [0.0; 3],
+            cell_meters: NonZeroU32::new(128).unwrap(),
+            capacity: 256,
+            static_bytes: 1 << 20,
+            forest_leaves: None,
+        },
+    );
+    assert_eq!(plan.groups.len(), 2);
+    let snapshot = DrawSnapshot {
+        layout: Some(Arc::new(DrawLayout::new(&plan))),
+        poses: plan.groups.iter().map(|group| group.instances.pose_lifetime()).collect(),
+        ray: None,
+    };
+    assert!(snapshot.refresh_batches(&prepared.records, &index.0).is_empty());
+
+    prepared.records[1].pose.translation[0] = 260.0;
+    let mut updates = snapshot.refresh_batches(&prepared.records, &index.0);
+    assert_eq!(updates.len(), 1);
+    let edited = updates.pop().unwrap();
+    assert_eq!(edited.batch, plan.by_ordinal[1].unwrap());
+    assert_eq!(edited.instances.transforms()[0].translation.x, 1.0);
+    assert_eq!(edited.instances.transforms()[1].translation.x, 260.0);
+    assert!(edited.bounds.center.x + edited.bounds.half_extents.x >= 260.0);
+    let original = &mut plan.groups[edited.batch].instances;
+    assert_eq!(original.instance_range(), 0..2);
+    assert_eq!(original.page_instance_count(), 4);
+    assert!(original.replace_transforms(edited.instances));
+    assert_eq!(original.instance_range(), 0..2);
+    assert_eq!(original.page_instance_count(), 4);
+}
+
+#[test]
 fn authored_sun_updates_the_live_light_without_replacing_placement_draws() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let user = tempfile::tempdir().unwrap();

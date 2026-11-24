@@ -235,6 +235,26 @@ fn next_reads_overlap_unacknowledged_uploads_and_wait_when_both_stages_are_full(
 }
 
 #[test]
+fn initial_main_cover_publishes_before_full_view_readiness() {
+    let mut f = fixture_grid(8, 1);
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.ready = false;
+    let root = room.root;
+    assert!(!f.terrain.initial_cover_available("yard", root));
+
+    until(&mut f, true, |o| {
+        o.rooms["yard"].1.published_generation == Some(1)
+    });
+    assert!(!f.terrain.initial_cover_available("yard", root));
+
+    f.upload(1, 0, true);
+    f.poll();
+    assert!(f.terrain.initial_cover_available("yard", root));
+    assert!(!f.terrain.initial_cover_available("yard", Entity::PLACEHOLDER));
+    assert!(!f.terrain.rooms["yard"].ready);
+}
+
+#[test]
 fn startup_requires_the_held_eye_cut_and_its_confirmed_exclusive_draw_owners() {
     let mut f = fixture_grid(8, 1);
     f.upload(1, 0, true);
