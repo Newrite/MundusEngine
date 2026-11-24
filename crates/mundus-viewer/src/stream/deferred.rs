@@ -88,22 +88,78 @@ impl DeferredReadiness<'_, '_> {
                 asset_id: mesh.into(),
             },
         );
-        // Every eligible placement batch has NoAutomaticBatching. Confirm the
-        // entity in its current view's exact mesh/material bin after LOD swaps.
-        let members = match material.properties.render_phase_type {
+        // Stock singletons and explicit placement batches can use different
+        // queue types. Both must have the exact mesh/material bin in this view.
+        let queued = match material.properties.render_phase_type {
             RenderPhaseType::Opaque => self
                 .opaque
                 .get(&view)
-                .and_then(|phase| phase.unbatchable_meshes.get(&bin)),
+                .is_some_and(|phase| phase.has_queued_mesh(entity, &bin.0, &bin.1)),
             RenderPhaseType::AlphaMask => self
                 .masked
                 .get(&view)
-                .and_then(|phase| phase.unbatchable_meshes.get(&bin)),
-            _ => None,
+                .is_some_and(|phase| phase.has_queued_mesh(entity, &bin.0, &bin.1)),
+            _ => false,
         };
-        Ok(
-            members.is_some_and(|members| members.entities.contains_key(&entity))
-                && pipeline_ready(cache, pipeline)?,
-        )
+        Ok(queued && pipeline_ready(cache, pipeline)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::render::{
+        batching::gpu_preprocessing::GpuPreprocessingMode,
+        render_phase::{BinnedRenderPhaseType, DrawFunctionId, InputUniformIndex},
+    };
+
+    #[test]
+    fn deferred_readiness_accepts_stock_mesh_bins() {
+        let mut world = World::new();
+        let camera = MainEntity::from(world.spawn_empty().id());
+        let draw = world.spawn_empty().id();
+        let entity = MainEntity::from(draw);
+        let view = RetainedViewEntity::new(camera, None, 0);
+        let mut phases = ViewBinnedRenderPhases::<AlphaMask3dDeferred>::default();
+        phases.prepare_for_new_frame(view, GpuPreprocessingMode::Culling);
+        let phase = phases.get_mut(&view).unwrap();
+        let batch = OpaqueNoLightmap3dBatchSetKey {
+            draw_function: DrawFunctionId(0),
+            pipeline: CachedRenderPipelineId::INVALID,
+            material_bind_group_index: Some(0),
+            slabs: default(),
+        };
+        let mut other_batch = batch.clone();
+        other_batch.material_bind_group_index = Some(1);
+        let meshes = Assets::<Mesh>::default();
+        let mesh = meshes.reserve_handle();
+        let other_mesh = meshes.reserve_handle();
+        let bin = OpaqueNoLightmap3dBinKey {
+            asset_id: mesh.id().into(),
+        };
+        let other_bin = OpaqueNoLightmap3dBinKey {
+            asset_id: other_mesh.id().into(),
+        };
+
+        for (phase_type, expected) in [
+            (BinnedRenderPhaseType::BatchableMesh, true),
+            (BinnedRenderPhaseType::MultidrawableMesh, true),
+            (BinnedRenderPhaseType::UnbatchableMesh, true),
+            (BinnedRenderPhaseType::NonMesh, false),
+        ] {
+            phase.add(
+                batch.clone(),
+                bin.clone(),
+                (draw, entity),
+                InputUniformIndex(0),
+                phase_type,
+            );
+            assert_eq!(phase.has_queued_mesh(entity, &batch, &bin), expected);
+            assert!(!phase.has_queued_mesh(entity, &other_batch, &bin));
+            assert!(!phase.has_queued_mesh(entity, &batch, &other_bin));
+            assert!(!phase.has_queued_mesh(camera, &batch, &bin));
+            phase.remove(entity);
+            assert!(!phase.has_queued_mesh(entity, &batch, &bin));
+        }
     }
 }
