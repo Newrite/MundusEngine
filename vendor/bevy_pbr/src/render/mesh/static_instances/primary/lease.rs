@@ -424,7 +424,6 @@ fn guard(main: &mut World, render: &mut World) {
     });
 }
 
-#[derive(Clone)]
 // Equal local pose storage and row intervals only imply equal world-space
 // coverage under the same model transform, uniform flags and authored tag.
 fn same_model_cover<K: PartialEq>(a: &[(K, ModelProperties)], b: &[(K, ModelProperties)]) -> bool {
@@ -446,6 +445,7 @@ fn tier_successor_requires_identical_world_model_inputs() {
     }
 }
 
+#[derive(Clone)]
 struct Bucket {
     model_space: ModelProperties,
     poses: Arc<[Affine3A]>,
