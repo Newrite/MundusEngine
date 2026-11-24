@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use bevy::tasks::TaskPool;
 use mundus_cook::source_provenance::{AuthoringProvenance, KEY as PROVENANCE_KEY};
 use mundus_vfs::Mount;
+use mundus_world::hlod::{HlodLevel, HlodNode};
 use mundus_world::{CookOptions, WORLD_INDEX_KEY, WorldIndex};
 use serde_json::Value;
 
@@ -222,6 +223,15 @@ fn undo_supersedes_source_backed_move_while_placement_catalog_is_locked() {
 
 #[test]
 fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
+    forest_editor_reconcile_round_trip(true);
+}
+
+#[test]
+fn seedless_forest_editor_reuses_game_demand_and_reconciles_only_edited_cells() {
+    forest_editor_reconcile_round_trip(false);
+}
+
+fn forest_editor_reconcile_round_trip(startup_seeds: bool) {
     const SPACE: &str = "courtyard";
     const ID: &str = "sculpture-west";
     let directory = tempfile::tempdir().unwrap();
@@ -244,7 +254,7 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
         "profile": "forest-editor-proof",
         "bases": ["sculpture"],
         "mesh_lod": 2,
-        "startup_parents": [[-1, 0], [-1, -1]],
+        "startup_parents": if startup_seeds { serde_json::json!([[-1, 0], [-1, -1]]) } else { serde_json::json!([]) },
         "limits": {
             "metadata_bytes": 65536, "product_bytes": 262144,
             "staged_product_bytes": 1048576, "write_bytes": 2097152,
@@ -310,11 +320,21 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
     assert!(
         crate::placement_startup::forest_product_store(&raw, &cooked, &[&raw, &cooked]).is_err()
     );
+    let visible_parents =
+        [[-1, -1], [-1, 0]].map(|cell| HlodNode::new(HlodLevel::Cell256, cell).unwrap());
+    assert_eq!(
+        game_policy.startup_parents(),
+        if startup_seeds {
+            &visible_parents[..]
+        } else {
+            &[]
+        }
+    );
     let reconcile_game = |sequence| {
         mundus_cook::hlod::forest_packets::reconcile(
             game_pages,
             &game_policy,
-            game_policy.startup_parents(),
+            &visible_parents,
             &derived,
             HlodRequest {
                 source_generation: 1,
@@ -329,6 +349,8 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
     assert_eq!(cold_game.hits, 0);
     assert_eq!(cold_game.nodes.len(), 2);
     assert!(cold_game.publication.is_some());
+    let active = derived.join("active.idx");
+    let game_catalog = fs::read(&active).unwrap();
 
     let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
     let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
@@ -368,13 +390,25 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
     let mut app = App::new();
     app.insert_resource(editor)
         .add_systems(Update, editor::poll_hlod);
-    wait_until(&mut app, |editor| forest_publication(editor).is_some());
-    let first = forest_publication(app.world().resource::<Editor>()).unwrap();
-    assert_eq!(first.nodes, cold_game.nodes);
-    assert_eq!(first.hits, 2);
-    assert_eq!(first.placement_payload_bytes, 0);
-    assert!(first.publication.is_none());
-    let first = first.request;
+    wait_until(&mut app, |editor| {
+        if startup_seeds {
+            forest_publication(editor).is_some()
+        } else {
+            editor.hlod.as_ref().unwrap().status() == "No forest packets requested"
+        }
+    });
+    let editor = app.world().resource::<Editor>();
+    let first = editor.hlod.as_ref().unwrap().request();
+    if startup_seeds {
+        let report = forest_publication(editor).unwrap();
+        assert_eq!(report.nodes, cold_game.nodes);
+        assert_eq!(report.hits, 2);
+        assert_eq!(report.placement_payload_bytes, 0);
+        assert!(report.publication.is_none());
+    } else {
+        assert!(forest_publication(editor).is_none());
+    }
+    assert_eq!(fs::read(&active).unwrap(), game_catalog);
     let control = "hlod/portal-lab/courtyard/forest-editor-proof/node-packets/256/-1/-1";
     let control_fingerprints = || {
         let vfs = Vfs::new(vec![Mount::packed(&derived).unwrap()]);
@@ -392,16 +426,20 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
             .map(|node| (node.parent.xz(), node.rows))
             .collect::<Vec<_>>()
     };
+    let expected_rows = |west_rows, east_rows| {
+        startup_seeds
+            .then_some(([-1, -1], 1))
+            .into_iter()
+            .chain([([-1, 0], west_rows), ([0, 0], east_rows)])
+            .collect::<Vec<_>>()
+    };
     set_move(&mut app);
     wait_until(&mut app, |editor| {
         forest_publication(editor).is_some_and(|report| report.request.sequence > first.sequence)
     });
     let report = forest_publication(app.world().resource::<Editor>()).unwrap();
-    assert_eq!(
-        report_rows(report),
-        [([-1, -1], 1), ([-1, 0], 0), ([0, 0], 1)]
-    );
-    assert_eq!(report.hits, 1);
+    assert_eq!(report_rows(report), expected_rows(0, 1));
+    assert_eq!(report.hits, usize::from(startup_seeds));
     assert_eq!(
         report.publication.as_ref().unwrap().entries.written_entries,
         5
@@ -414,11 +452,8 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
             .is_some_and(|report| report.request.sequence > moved_request.sequence)
     });
     let report = forest_publication(app.world().resource::<Editor>()).unwrap();
-    assert_eq!(
-        report_rows(report),
-        [([-1, -1], 1), ([-1, 0], 1), ([0, 0], 0)]
-    );
-    assert_eq!(report.hits, 1);
+    assert_eq!(report_rows(report), expected_rows(1, 0));
+    assert_eq!(report.hits, usize::from(startup_seeds));
     assert_eq!(control_fingerprints(), original_control);
     let warm_game = reconcile_game(2);
     assert_eq!(warm_game.nodes, cold_game.nodes);
@@ -427,7 +462,6 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
     assert!(warm_game.publication.is_none());
 
     let restored = report.request;
-    let active = derived.join("active.idx");
     let stable_catalog = fs::read(&active).unwrap();
     let catalog_gate = open_lock(&derived.join("catalog.lock"));
     catalog_gate.lock_shared().unwrap();
@@ -458,7 +492,7 @@ fn forest_editor_reconciles_exact_move_undo_and_rejects_expired_publication() {
             .is_some_and(|report| report.request.sequence > withdrawn.sequence)
     });
     let report = forest_publication(app.world().resource::<Editor>()).unwrap();
-    assert_eq!(report.hits, 3);
+    assert_eq!(report.hits, 2 + usize::from(startup_seeds));
     assert!(report.publication.is_none());
     assert_eq!(fs::read(&active).unwrap(), stable_catalog);
     catalog_gate.unlock().unwrap();
