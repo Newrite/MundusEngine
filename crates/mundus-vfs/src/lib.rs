@@ -244,6 +244,14 @@ pub struct RangeRead {
     pub payload_bytes_read: u64,
 }
 
+/// Byte buffers that may overlap during a range read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RangeReadMemoryBound {
+    pub output_bytes: u64,
+    /// One packed integrity block at most. Loose reads use no verification buffer.
+    pub verification_scratch_bytes: u64,
+}
+
 /// Content identity of an effective logical resource.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResourceFingerprint {
@@ -566,11 +574,24 @@ impl Vfs {
 
     /// Maximum payload bytes read from either mount type, without performing I/O.
     pub fn range_read_bound(range: Range<u64>, resource_len: u64) -> Option<u64> {
-        if range.start > range.end || range.end > resource_len {
-            return None;
-        }
+        range_len(&range, resource_len)?;
         let span = packed_read_span(range, resource_len);
         Some(span.end - span.start)
+    }
+
+    /// Bounds the payload buffers for either mount type without performing I/O.
+    /// The scratch bound assumes a packed winner and covers one block at a time.
+    /// This counts requested buffer bytes, excluding allocator overhead and fixed hash state.
+    pub fn range_read_memory_bound(
+        range: Range<u64>,
+        resource_len: u64,
+    ) -> Option<RangeReadMemoryBound> {
+        let output_bytes = range_len(&range, resource_len)?;
+        let span = packed_read_span(range, resource_len);
+        Some(RangeReadMemoryBound {
+            output_bytes,
+            verification_scratch_bytes: (span.end - span.start).min(BLOCK as u64),
+        })
     }
 
     /// Streams and validates a complete resource, using bounded payload memory.
@@ -603,6 +624,13 @@ impl Vfs {
     }
 }
 
+fn range_len(range: &Range<u64>, resource_len: u64) -> Option<u64> {
+    if range.end > resource_len {
+        return None;
+    }
+    range.end.checked_sub(range.start)
+}
+
 fn packed_read_span(range: Range<u64>, resource_len: u64) -> Range<u64> {
     if range.is_empty() {
         return range;
@@ -611,6 +639,14 @@ fn packed_read_span(range: Range<u64>, resource_len: u64) -> Range<u64> {
     let first = range.start / block * block;
     let last = (range.end - 1) / block * block;
     first..last.saturating_add(block).min(resource_len)
+}
+
+fn reserve_byte_buffer(capacity: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(io::Error::other)?;
+    Ok(bytes)
 }
 
 enum ResourceLocation<'a> {
@@ -657,12 +693,22 @@ impl<'a> Resource<'a> {
         })
     }
     fn bytes(&mut self, range: Range<u64>) -> io::Result<RangeRead> {
-        let mut bytes = Vec::new();
-        let payload_bytes_read = self.visit(range, |chunk| {
-            bytes.try_reserve(chunk.len()).map_err(io::Error::other)?;
-            bytes.extend_from_slice(chunk);
-            Ok(())
-        })?;
+        let len = range_len(&range, self.len).ok_or_else(|| argument("invalid resource range"))?;
+        let capacity = usize::try_from(len).map_err(|_| argument("resource range is too large"))?;
+        let mut bytes = reserve_byte_buffer(capacity)?;
+        let payload_bytes_read = if self.entry.is_some() {
+            self.visit(range, |chunk| {
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            })?
+        } else {
+            if len != 0 {
+                self.file.seek(SeekFrom::Start(self.offset + range.start))?;
+                bytes.resize(capacity, 0);
+                self.file.read_exact(&mut bytes)?;
+            }
+            len
+        };
         Ok(RangeRead {
             bytes,
             payload_bytes_read,
@@ -674,7 +720,7 @@ impl<'a> Resource<'a> {
         range: Range<u64>,
         mut accept: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<u64> {
-        if range.start > range.end || range.end > self.len {
+        if range_len(&range, self.len).is_none() {
             return Err(argument("invalid resource range"));
         }
         if range.is_empty() {
@@ -691,7 +737,9 @@ impl<'a> Resource<'a> {
         };
         let mut pos = span.start;
         self.file.seek(SeekFrom::Start(self.offset + pos))?;
-        let mut buf = vec![0; (span.end - pos).min(block) as usize];
+        let buffer_len = (span.end - pos).min(block) as usize;
+        let mut buf = reserve_byte_buffer(buffer_len)?;
+        buf.resize(buffer_len, 0);
         while pos < span.end {
             let size = (span.end - pos).min(block) as usize;
             let bytes = &mut buf[..size];

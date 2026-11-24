@@ -1,4 +1,4 @@
-use mundus_vfs::{Mount, Vfs, publish};
+use mundus_vfs::{Mount, RangeReadMemoryBound, Vfs, publish};
 use std::{
     fs, io,
     path::Path,
@@ -212,10 +212,11 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
     publish(&loose(&src)?, &out)?;
     let vfs = Vfs::new(vec![Mount::loose(&src)?, Mount::packed(&out)?]);
     let loose_mount = loose(&src)?;
-    for (range, packed_bytes) in [
-        (65_534..65_539, 131_072),
-        (139_999..140_000, 8_928),
-        (140_000..140_000, 0),
+    for (range, packed_bytes, scratch_bytes) in [
+        (65_534..65_539, 131_072, 65_536),
+        (60_000..140_000, 140_000, 65_536),
+        (139_999..140_000, 8_928, 8_928),
+        (140_000..140_000, 0, 0),
     ] {
         let loose = loose_mount.read_range_measured("a", range.clone())?;
         let packed = vfs.read_range_measured("a", range.clone())?;
@@ -231,6 +232,13 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
         assert_eq!(loose.bytes, packed.bytes);
         assert_eq!(loose.payload_bytes_read, range.end - range.start);
         assert_eq!(packed.payload_bytes_read, packed_bytes);
+        assert_eq!(
+            Vfs::range_read_memory_bound(range.clone(), 140_000),
+            Some(RangeReadMemoryBound {
+                output_bytes: range.end - range.start,
+                verification_scratch_bytes: scratch_bytes,
+            })
+        );
         assert_eq!(Vfs::range_read_bound(range, 140_000), Some(packed_bytes));
     }
     assert_eq!(Vfs::range_read_bound(139_999..140_001, 140_000), None);
@@ -248,6 +256,7 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
         std::ops::Range { start: 3, end: 2 },
         u64::MAX..u64::MAX,
     ] {
+        assert_eq!(Vfs::range_read_memory_bound(range.clone(), 140_000), None);
         for mount in [&vfs, &loose_mount] {
             assert_eq!(
                 mount
@@ -290,6 +299,17 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
         io::ErrorKind::InvalidData
     );
     Ok(())
+}
+
+#[test]
+fn range_read_memory_bound_handles_the_u64_endpoint() {
+    assert_eq!(
+        Vfs::range_read_memory_bound(u64::MAX - 1..u64::MAX, u64::MAX),
+        Some(RangeReadMemoryBound {
+            output_bytes: 1,
+            verification_scratch_bytes: 65_535,
+        })
+    );
 }
 
 #[test]
