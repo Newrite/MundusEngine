@@ -659,7 +659,7 @@ fn whole_geometry_current(world: &World, early: &Early, view: &ShadowOverlayView
     let Some(candidates) = world.get_resource::<super::super::Candidates>() else {
         return true;
     };
-    if !candidates.policy.independent_resident_lods {
+    if !candidates.policy.check_cooked_source_geometry() {
         return true;
     }
     let Some(bound) = &early.writers.bound else {

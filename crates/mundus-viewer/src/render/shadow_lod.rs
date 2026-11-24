@@ -70,7 +70,6 @@ use std::{any::TypeId, sync::Arc};
 struct Candidates {
     policy: StaticShadowLod,
     camera_sun: Option<(Entity, Entity)>,
-    room: Option<Entity>,
     assets: Vec<(usize, RigidShadowLevels)>,
     resident: Vec<ResidentAsset>,
     capture_frame: Option<u64>,
@@ -158,7 +157,10 @@ pub(crate) fn install(
         }
     }
     crate::geometry::shadow::install(app, &policy);
-    if let Some(refinement) = policy.ordinary_receiver_refinement().filter(|_| cull_receivers) {
+    if let Some(refinement) = policy
+        .ordinary_receiver_refinement()
+        .filter(|_| cull_receivers)
+    {
         app.sub_app_mut(RenderApp)
             .insert_resource(near_receiver::NearReceiverRefinement::new(refinement))
             .add_systems(
@@ -167,10 +169,6 @@ pub(crate) fn install(
                     .in_set(PrepareShadowLods)
                     .after(SelectPrimaryShadowLod),
             );
-    }
-    if policy.independent_resident_lods && policy.retain_ready_tiers && policy.prefetch_gpu_bytes > 0 {
-        app.sub_app_mut(RenderApp)
-            .add_systems(ExtractSchedule, retain_used.before(extract));
     }
     app.sub_app_mut(RenderApp)
         .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
@@ -200,7 +198,6 @@ pub(crate) fn install(
             resident: Vec::new(),
             policy,
             camera_sun: None,
-            room: None,
             capture_frame: None,
             paired: None,
             paired_c2: HashMap::default(),
@@ -211,26 +208,6 @@ pub(crate) fn install(
         })
         .init_resource::<StaticMeshShadowLods>()
         .add_systems(ExtractSchedule, extract.in_set(ExtractShadowCandidates));
-}
-
-fn retain_used(
-    mut main_world: ResMut<bevy::render::MainWorld>,
-    candidates: Res<Candidates>,
-    choices: Res<StaticMeshShadowLods>,
-) {
-    let owner = candidates.camera_sun.zip(candidates.room);
-    let draws = candidates.resident.iter().filter_map(|asset| {
-        let slot = asset.slot?;
-        let &(level, id, _) = asset
-            .levels
-            .iter()
-            .rev()
-            .find(|(_, id, _)| choices.resident_was_drawn(*id))?;
-        Some((slot, (level, id)))
-    });
-    main_world
-        .resource_mut::<MeshStream>()
-        .set_shadow_drawn_tiers(owner, draws);
 }
 
 fn extract(
@@ -263,14 +240,7 @@ fn extract(
     c.paired_certificates
         .extend(meshes.paired_index_certificates());
     c.paired_gpu_bytes = meshes.paired_gpu_bytes();
-    if (c.policy.independent_resident_lods
-        && c.policy.retain_ready_tiers
-        && c.policy.prefetch_gpu_bytes > 0)
-        || refinement.is_some()
-    {
-        c.room = c
-            .camera_sun
-            .and_then(|(eye, _)| stream.ready_shadow_room(&pilot.space, eye));
+    if c.policy.check_cooked_source_geometry() || refinement.is_some() {
         c.resident
             .resize_with(c.policy.mesh_ids.len(), ResidentAsset::default);
         for (asset, id) in c.resident.iter_mut().zip(&c.policy.mesh_ids) {
@@ -280,7 +250,9 @@ fn extract(
     if let Some(refinement) = &mut refinement {
         refinement.ready_meshes.clear();
         refinement.ready_meshes.extend(
-            c.resident.iter().flat_map(|asset| asset.levels.iter().map(|(_, mesh, _)| *mesh)),
+            c.resident
+                .iter()
+                .flat_map(|asset| asset.levels.iter().map(|(_, mesh, _)| *mesh)),
         );
     }
     if c.camera_sun.is_some() {
@@ -703,9 +675,6 @@ fn select_view(
     let capture_frame = c
         .capture_frame
         .filter(|_| choices.prepared_view() == Some(view));
-    let watch = c.policy.independent_resident_lods
-        && c.policy.retain_ready_tiers
-        && c.policy.prefetch_gpu_bytes > 0;
     let mut attempted = 0;
     let mut admitted = 0;
     for (i, levels) in &c.assets {
@@ -717,9 +686,6 @@ fn select_view(
                 attempted += 1;
                 let accepted = choices.try_insert(view, source, target, meshes, allocator);
                 admitted += usize::from(accepted);
-                if accepted && watch {
-                    choices.watch_resident_use(target);
-                }
                 if accepted && let Some(frame) = capture_frame {
                     let error = |id| {
                         levels
@@ -805,10 +771,7 @@ mod tests {
                     ),
                 );
                 if far_views {
-                    render.add_systems(
-                        Render,
-                        mark("far").in_set(SelectFarShadowLods),
-                    );
+                    render.add_systems(Render, mark("far").in_set(SelectFarShadowLods));
                 }
                 render.world_mut().run_schedule(Render);
                 let mut expected = if before_queue {

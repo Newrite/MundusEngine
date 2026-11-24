@@ -89,7 +89,6 @@ pub(super) fn prepare(world: &mut World) {
         return;
     }
     let candidates = world.resource::<Candidates>();
-    let watch = candidates.policy.retain_ready_tiers && candidates.policy.prefetch_gpu_bytes > 0;
     let reported_frame = candidates.capture_frame;
     let mut proposals = Vec::new();
     for group in &refinement.casters {
@@ -150,9 +149,6 @@ pub(super) fn prepare(world: &mut World) {
                 ) {
                     group_allowance -= 1;
                     index_allowance -= cost;
-                    if watch {
-                        choices.watch_resident_use(target);
-                    }
                     break;
                 }
             }

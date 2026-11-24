@@ -4906,11 +4906,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
                     pipelines,
                 )
             },
-            |mesh, _, _| {
-                if let Some(choices) = lods.as_deref() {
-                    choices.mark_resident_draw(view, mesh);
-                }
-            },
+            |_, _, _| {},
         )
     }
 }

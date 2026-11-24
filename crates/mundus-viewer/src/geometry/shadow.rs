@@ -81,9 +81,6 @@ pub(super) struct Prefetch {
     pub(super) paired_indices: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     pub(super) budget: u64,
     error_texels: f32,
-    independent: bool,
-    drawn_owner: Option<((Entity, Entity), Entity)>,
-    drawn: BTreeMap<usize, (usize, AssetId<Mesh>)>,
     slots: Vec<usize>,
     retain_ready: bool,
     view: Option<ShadowView>,
@@ -153,7 +150,6 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
         .collect();
     meshes.shadow.budget = policy.prefetch_gpu_bytes;
     meshes.shadow.retain_ready = policy.retain_ready_tiers;
-    meshes.shadow.independent = policy.independent_resident_lods;
     if meshes.shadow.slots.is_empty() {
         return;
     }
@@ -356,40 +352,6 @@ fn update_view(
             texel = None;
         }
     }
-    if meshes.shadow.independent {
-        // Keep already-resident mesh bytes on the existing shadow grant only after an
-        // issued rigid draw in an owned view. A camera-visibility test would miss
-        // offscreen sun casters. The streamer still owns all lifetime/fence decisions.
-        let owner = meshes.shadow.view.map(|v| ((v.camera, v.sun), v.room));
-        let wanted = if owner.is_some() && owner == meshes.shadow.drawn_owner {
-            meshes
-                .shadow
-                .drawn
-                .iter()
-                .filter_map(|(&slot, &(level, mesh))| {
-                    let tier = Tier { slot, level };
-                    let loaded = meshes.confirmed(tier).or_else(|| {
-                        meshes
-                            .shadow
-                            .confirmed(slot)
-                            .filter(|v| v.allocation.tier == tier)
-                    })?;
-                    (level != meshes.coarse(slot)
-                        && loaded.mesh.id() == mesh
-                        && loaded.allocation.authored_bytes_current)
-                        .then_some((slot, level))
-                })
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
-        meshes.shadow.wanted = wanted;
-        meshes.shadow.admit = false;
-        for entry in meshes.shadow.loaded.values_mut() {
-            entry.idle = false;
-        }
-        return;
-    }
     let s = &mut meshes.shadow;
     s.admit = texel.is_some()
         && stream.loading().is_none()
@@ -457,16 +419,6 @@ impl Prefetch {
 }
 
 impl MeshStream {
-    pub(crate) fn set_shadow_drawn_tiers(
-        &mut self,
-        owner: Option<((Entity, Entity), Entity)>,
-        draws: impl Iterator<Item = (usize, (usize, AssetId<Mesh>))>,
-    ) {
-        self.shadow.drawn_owner = owner;
-        self.shadow.drawn.clear();
-        self.shadow.drawn.extend(draws);
-    }
-
     fn set_shadow_view(&mut self, owner: Option<ShadowView>) {
         if self.shadow.view != owner {
             self.shadow.view = owner;

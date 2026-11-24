@@ -199,7 +199,6 @@ pub(crate) fn compatible_static_layout(original: &RenderMesh, alternate: &Render
 pub struct StaticMeshShadowLods {
     primary: ShadowLodView,
     primary_frame: Option<u32>,
-    used: Option<HashMap<AssetId<Mesh>, core::sync::atomic::AtomicBool>>,
     additional: Option<[ShadowLodView; 3]>,
 }
 
@@ -217,9 +216,6 @@ impl StaticMeshShadowLods {
     /// Discard last frame's eligibility, including when a camera or demand disappears.
     pub fn begin(&mut self, frame: u32, view: Option<Entity>) {
         self.primary_frame = Some(frame);
-        if let Some(used) = &mut self.used {
-            used.clear();
-        }
         self.primary.reset(view);
         if let Some(slots) = &mut self.additional {
             for slot in slots {
@@ -244,27 +240,6 @@ impl StaticMeshShadowLods {
         }
         let slot = self.view(view)?;
         Some(slot.targets.get(&source).copied().unwrap_or(source))
-    }
-
-    /// Enable a last-frame use receipt only for a resident target the policy may retain.
-    pub fn watch_resident_use(&mut self, target: AssetId<Mesh>) {
-        self.used.get_or_insert_default().entry(target).or_default();
-    }
-
-    pub fn resident_was_drawn(&self, target: AssetId<Mesh>) -> bool {
-        self.used
-            .as_ref()
-            .and_then(|used| used.get(&target))
-            .is_some_and(|drawn| drawn.load(core::sync::atomic::Ordering::Relaxed))
-    }
-
-    pub(super) fn mark_resident_draw(&self, view: Entity, target: AssetId<Mesh>) {
-        if let Some(used) = &self.used
-            && self.view(view).is_some()
-            && let Some(flag) = used.get(&target)
-        {
-            flag.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
     }
 
     /// Register one of the three optional additional views for this frame.

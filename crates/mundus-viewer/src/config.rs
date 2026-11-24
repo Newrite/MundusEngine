@@ -534,7 +534,7 @@ pub struct StaticShadowLod {
     #[serde(default)]
     pub mesh_ids: Vec<String>,
     pub max_error_texels: f32,
-    /// Prepare separate ready maps for main and reflected directional cascades.
+    /// Check cooked source geometry and allow an explicit near-receiver refinement.
     #[serde(default)]
     pub independent_resident_lods: bool,
     /// Optional approximate 128/256 opaque forest packet in the primary C3 pass.
@@ -601,6 +601,10 @@ pub struct ForestShadowPacketPolicy {
 }
 
 impl StaticShadowLod {
+    pub(crate) fn check_cooked_source_geometry(&self) -> bool {
+        self.independent_resident_lods && self.cooked_upload.is_some()
+    }
+
     pub(crate) fn ordinary_receiver_refinement(&self) -> Option<NearReceiverShadowRefinement> {
         self.near_receiver_refinement.filter(|_| {
             self.independent_resident_lods
@@ -1243,7 +1247,9 @@ impl Overrides {
         }
         if let Some(lod) = &settings.static_shadow_lod {
             if lod.forest_shadow_packet.is_some() && !lod.primary_c3_lod_before_queue {
-                return Err("forest_shadow_packet requires a current pre-queue primary C3 selector".into());
+                return Err(
+                    "forest_shadow_packet requires a current pre-queue primary C3 selector".into(),
+                );
             }
             if let Some(target) = &lod.selected_opaque_c3 {
                 let allowed = lod.cooked_upload.is_some_and(|upload| {
