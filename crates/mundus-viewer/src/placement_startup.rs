@@ -4,9 +4,13 @@ use crate::{
     stream::{StartupPlacementCut, StartupPlacementRooms, Stream},
 };
 use bevy::prelude::*;
-use mundus_vfs::Vfs;
+use mundus_cook::hlod::forest_tiers::ForestTierPolicy;
+use mundus_cook::mesh::forest_lods::ForestGeometryRepair;
+use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 use mundus_world::{
-    PackedPlacementStartup, PlacementPages, PlacementStartupBudget, WORLD_INDEX_KEY, WorldIndex,
+    PackedPlacementSource, PackedPlacementStartup, PlacementPages, PlacementStartupBudget,
+    WORLD_INDEX_KEY, WorldError, WorldIndex,
+    hlod::forest_geometry::{FOREST_RECIPE_BYTES, ForestGeometryRecipe},
     placement_overrides,
 };
 use std::{
@@ -14,18 +18,66 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 const POLICY_KEY: &str = PackedPlacementStartup::KEY;
 
 pub(crate) struct Startup {
+    pub(crate) vfs: Arc<Vfs>,
     pub(crate) world: Arc<WorldIndex>,
     pub(crate) cut: Option<StartupPlacementCut>,
     pub(crate) products: Option<PathBuf>,
     pub(crate) forest_products: Option<PathBuf>,
+    forest_geometry: Option<ForestGeometryReceipt>,
+}
+
+pub(crate) struct ForestStartupInputs<'a> {
+    pub(crate) scope: (&'a str, &'a str),
+    pub(crate) tiers: Option<&'a ForestTierPolicy>,
+    pub(crate) mounts: &'a [Mount],
+}
+
+struct ForestGeometryReceipt {
+    world: String,
+    space: String,
+    profile: String,
+    state: ForestGeometryState,
+}
+
+enum ForestGeometryState {
+    Authored(ResourceFingerprint),
+    Private(ForestGeometryRepair, Duration),
+    Unavailable(String),
+}
+
+impl ForestGeometryReceipt {
+    fn log(self) {
+        let Self {
+            world,
+            space,
+            profile,
+            state,
+        } = self;
+        match state {
+            ForestGeometryState::Authored(manifest) => {
+                info!(%world, %space, %profile, ?manifest, "authored forest geometry selected for packed startup");
+            }
+            ForestGeometryState::Private(repair, elapsed) => {
+                info!(%world, %space, %profile, manifest = ?repair.manifest,
+                    reused_assets = repair.reused_assets, rebuilt_assets = ?repair.rebuilt_assets,
+                    source_payload_bytes = repair.source_payload_bytes, publication = ?repair.publication,
+                    ?elapsed, "private forest geometry selected for packed startup");
+            }
+            ForestGeometryState::Unavailable(error) => {
+                warn!(%world, %space, %profile, %error, "forest geometry startup unavailable; using stock draws");
+            }
+        }
+    }
 }
 
 impl Startup {
+    #[cfg(test)]
     pub(crate) fn prepare(
         vfs: Arc<Vfs>,
         base_pack: &Path,
@@ -34,19 +86,45 @@ impl Startup {
         donor_room: Option<(&str, &str)>,
         forest_room: Option<(&str, &str)>,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::prepare_game(
+            vfs,
+            base_pack,
+            authored,
+            cache_root,
+            donor_room,
+            forest_room.map(|scope| ForestStartupInputs {
+                scope,
+                tiers: None,
+                mounts: &[],
+            }),
+        )
+    }
+
+    pub(crate) fn prepare_game(
+        vfs: Arc<Vfs>,
+        base_pack: &Path,
+        authored: &[&Path],
+        cache_root: Option<&Path>,
+        donor_room: Option<(&str, &str)>,
+        forest: Option<ForestStartupInputs<'_>>,
+    ) -> Result<Self, Box<dyn Error>> {
         let required = [
             donor_room.map(|room| ("compact HLOD", room)),
-            forest_room.map(|room| ("forest node packets", room)),
+            forest
+                .as_ref()
+                .map(|forest| ("forest node packets", forest.scope)),
         ];
         let policy = read_policy(&vfs)?;
         let Some(policy) = policy else {
             let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
             selected_rooms(&world, &vfs, None, &required)?;
             return Ok(Self {
+                vfs,
                 world,
                 cut: None,
                 products: None,
                 forest_products: None,
+                forest_geometry: None,
             });
         };
         if !vfs.is_packed_snapshot() {
@@ -58,24 +136,65 @@ impl Startup {
         };
         let namespace = cache_namespace(&root, base_pack, authored)?;
         let placement_store = cache_directory(&namespace.join("placements"), authored)?;
-        let products = donor_room.map(|_| mundus_cook::hlod::dedicated_output(&namespace.join("products"), authored.iter().copied())).transpose()?;
-        let forest_products = forest_room
+        let products = donor_room
+            .map(|_| {
+                mundus_cook::hlod::dedicated_output(
+                    &namespace.join("products"),
+                    authored.iter().copied(),
+                )
+            })
+            .transpose()?;
+        let forest_products = forest
+            .as_ref()
             .map(|_| forest_products_in(&namespace, authored))
             .transpose()?;
         let budget = policy.budget;
+        let (vfs, forest_geometry) = if let Some((policy, mounts)) =
+            forest.and_then(|forest| forest.tiers.map(|policy| (policy, forest.mounts)))
+        {
+            let (effective, state) = prepare_forest_geometry(
+                &vfs,
+                policy,
+                mounts,
+                &namespace,
+                authored,
+                budget.world_bytes.get(),
+            )
+            .unwrap_or_else(|error| (vfs, ForestGeometryState::Unavailable(error.to_string())));
+            let (world, space) = policy.scope();
+            let receipt = ForestGeometryReceipt {
+                world: world.into(),
+                space: space.into(),
+                profile: policy.geometry_source().0.into(),
+                state,
+            };
+            (effective, Some(receipt))
+        } else {
+            (vfs, None)
+        };
         let cut = StartupPlacementCut::resolve_scoped(
-            vfs,
+            vfs.clone(),
             &placement_store,
             budget.world_bytes.get(),
             budget.per_room(),
-            |world, vfs| selected_rooms(world, vfs, Some(budget), &required).map_err(|e| e.to_string()),
+            |world, vfs| {
+                selected_rooms(world, vfs, Some(budget), &required).map_err(|e| e.to_string())
+            },
         )?;
         Ok(Self {
+            vfs,
             world: cut.world().clone(),
             cut: Some(cut),
             products,
             forest_products,
+            forest_geometry,
         })
+    }
+
+    pub(crate) fn forest_geometry_ready(&self) -> bool {
+        self.forest_geometry
+            .as_ref()
+            .is_some_and(|receipt| !matches!(receipt.state, ForestGeometryState::Unavailable(_)))
     }
 
     pub(crate) fn install(self, app: &mut App) -> Result<(), String> {
@@ -93,8 +212,83 @@ impl Startup {
             .resource_mut::<Stream>()
             .install_effective_placements(&world, cut)?;
         info!(world = %world.id, placements, ?authorities, page_cache = ?receipts, "packed placement startup sealed");
+        if let Some(receipt) = self.forest_geometry {
+            receipt.log();
+        }
         Ok(())
     }
+}
+
+fn prepare_forest_geometry(
+    source: &Arc<Vfs>,
+    policy: &ForestTierPolicy,
+    mounts: &[Mount],
+    namespace: &Path,
+    authored: &[&Path],
+    world_bytes: u64,
+) -> Result<(Arc<Vfs>, ForestGeometryState), Box<dyn Error>> {
+    if !source.matches_authored_mounts(mounts) {
+        return Err("forest geometry repair requires the exact authored startup mounts".into());
+    }
+    let world = PackedPlacementSource::load(source, world_bytes)?
+        .world()
+        .clone();
+    let (expected_world, room) = policy.scope();
+    if world.id != expected_world || world.space(room).is_none() {
+        return Err("forest geometry policy names a different world or an unknown room".into());
+    }
+    let (profile, recipe_key, record_bytes) = policy.geometry_source();
+    match policy.open_geometry(source.clone(), world.clone()) {
+        Ok(Some(geometry)) => {
+            return Ok((
+                source.clone(),
+                ForestGeometryState::Authored(geometry.fingerprint()),
+            ));
+        }
+        Ok(None) | Err(WorldError::Invalid(_)) => {}
+        Err(WorldError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    // A missing or stale manifest can be repaired under the authored grant.
+    // An incompatible recipe or a denied grant cannot be repaired by retrying.
+    let recipe_len = source.resource_len(recipe_key)?;
+    let grant = record_bytes.min(FOREST_RECIPE_BYTES);
+    if recipe_len > grant {
+        return Err(WorldError::ReadGrant {
+            key: recipe_key.into(),
+            required_bytes: recipe_len,
+            available_bytes: grant,
+        }
+        .into());
+    }
+    let read = source.read_range_exact_measured(recipe_key, 0..recipe_len, recipe_len)?;
+    let recipe = ForestGeometryRecipe::decode(&read.bytes)?;
+    if recipe.world != expected_world || recipe.profile != profile {
+        return Err("forest geometry recipe and tier policy select different profiles".into());
+    }
+    let geometry = cache_directory(&namespace.join("forest-geometry"), authored)?;
+    let world_cache = cache_directory(&geometry.join(expected_world), authored)?;
+    let output =
+        mundus_cook::hlod::dedicated_output(&world_cache.join(profile), authored.iter().copied())?;
+    let started = Instant::now();
+    let repair = mundus_cook::mesh::forest_lods::reconcile(
+        mounts,
+        recipe_key,
+        &output,
+        record_bytes,
+        || true,
+    )?;
+    if policy
+        .open_geometry(repair.vfs.clone(), world)?
+        .is_none_or(|geometry| geometry.fingerprint() != repair.manifest)
+    {
+        return Err("repaired forest geometry does not match the selected tier policy".into());
+    }
+    Ok((
+        repair.vfs.clone(),
+        ForestGeometryState::Private(repair, started.elapsed()),
+    ))
 }
 
 pub(crate) fn forest_product_store(
@@ -333,6 +527,183 @@ mod tests {
     use super::*;
     use mundus_vfs::Mount;
     use mundus_world::{CookOptions, SpaceScene};
+
+    #[test]
+    #[ignore = "requires the ordinary packed Coastal forest world"]
+    fn private_forest_repair_keeps_the_authored_placement_authority() {
+        use std::io::Write;
+
+        let base = PathBuf::from(
+            std::env::var_os("MUNDUS_COASTAL_FOREST_PACK")
+                .expect("ordinary cooked Coastal forest pack"),
+        );
+        let baseline_mount = Mount::packed(&base).unwrap();
+        let baseline_mounts = [baseline_mount.clone()];
+        let baseline = Arc::new(Vfs::new(baseline_mounts.to_vec()));
+        let tiers = ForestTierPolicy::read_optional(&baseline).unwrap().unwrap();
+        let scope = tiers.scope();
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let start = |vfs: Arc<Vfs>, mounts: &[Mount], authored: &[&Path]| {
+            Startup::prepare_game(
+                vfs,
+                &base,
+                authored,
+                Some(&cache),
+                None,
+                Some(ForestStartupInputs {
+                    scope,
+                    tiers: Some(&tiers),
+                    mounts,
+                }),
+            )
+            .unwrap()
+        };
+        let clean = start(baseline.clone(), &baseline_mounts, &[&base]);
+        assert!(Arc::ptr_eq(&clean.vfs, &baseline));
+        let stock = tiers
+            .open_geometry(clean.vfs.clone(), clean.world.clone())
+            .unwrap()
+            .unwrap();
+        let donor = stock
+            .assets()
+            .iter()
+            .find_map(|donor| donor.texture.as_ref().map(|texture| (donor, texture)))
+            .unwrap();
+        let mut texture = baseline.read(&donor.1.asset.key).unwrap();
+        *texture.last_mut().unwrap() ^= 1;
+        let loose = temp.path().join("mod-loose");
+        mundus_cook::staged_file(&loose, &donor.1.asset.key)
+            .unwrap()
+            .write_all(&texture)
+            .unwrap();
+        let mod_pack = temp.path().join("mod-pack");
+        mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&loose).unwrap()]), &mod_pack).unwrap();
+        let mounts = [baseline_mount, Mount::packed(&mod_pack).unwrap()];
+        let modified = Arc::new(Vfs::new(mounts.to_vec()));
+        let authored = [base.as_path(), mod_pack.as_path()];
+        let control = Startup::prepare(
+            modified.clone(),
+            &base,
+            &authored,
+            Some(&cache),
+            None,
+            Some(scope),
+        )
+        .unwrap();
+        let control_cut = control.cut.as_ref().unwrap();
+        let (control_pages, control_authority) = control_cut.room(scope.1).unwrap();
+        assert!(
+            tiers
+                .open_geometry(modified.clone(), control.world.clone())
+                .is_err()
+        );
+
+        let changed = start(modified.clone(), &mounts, &authored);
+        let warm = start(modified.clone(), &mounts, &authored);
+        let ForestGeometryState::Private(repair, _) =
+            &changed.forest_geometry.as_ref().unwrap().state
+        else {
+            panic!("stale authored geometry should be repaired")
+        };
+        assert_eq!(repair.rebuilt_assets, [donor.0.base.clone()]);
+        assert!(repair.publication.is_some());
+        let ForestGeometryState::Private(reused, _) = &warm.forest_geometry.as_ref().unwrap().state
+        else {
+            panic!("startup should reopen the private repair")
+        };
+        assert_eq!(repair.manifest, reused.manifest);
+        assert_eq!(reused.source_payload_bytes, 0);
+        assert!(reused.rebuilt_assets.is_empty() && reused.publication.is_none());
+        for startup in [&changed, &warm] {
+            assert!(startup.forest_geometry_ready());
+            assert!(startup.vfs.matches_authored_mounts(&mounts));
+            let cut = startup.cut.as_ref().unwrap();
+            let (pages, authority) = cut.room(scope.1).unwrap();
+            assert_eq!(authority, control_authority);
+            assert_eq!(pages.index_fingerprint(), control_pages.index_fingerprint());
+            assert!(cut.receipts[scope.1].publication.is_none());
+            let geometry = tiers
+                .open_geometry(startup.vfs.clone(), startup.world.clone())
+                .unwrap()
+                .unwrap();
+            let worker = tiers
+                .open_geometry(Arc::new(pages.source().0.clone()), pages.source().1.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(worker.fingerprint(), geometry.fingerprint());
+            assert_ne!(geometry.fingerprint(), stock.fingerprint());
+            assert_eq!(startup.vfs.read(&donor.1.asset.key).unwrap(), texture);
+        }
+        let mut denied: serde_json::Value = serde_json::from_slice(
+            &modified
+                .read(mundus_cook::hlod::forest_tiers::POLICY_KEY)
+                .unwrap(),
+        )
+        .unwrap();
+        denied["limits"]["geometry_record_bytes"] = serde_json::json!(1);
+        let denied = ForestTierPolicy::from_bytes(&serde_json::to_vec(&denied).unwrap()).unwrap();
+        let blocked = Startup::prepare_game(
+            modified.clone(),
+            &base,
+            &authored,
+            Some(&cache),
+            None,
+            Some(ForestStartupInputs {
+                scope,
+                tiers: Some(&denied),
+                mounts: &mounts,
+            }),
+        )
+        .unwrap();
+        assert!(!blocked.forest_geometry_ready());
+        assert!(Arc::ptr_eq(&blocked.vfs, &modified));
+        assert_eq!(
+            blocked.cut.as_ref().unwrap().room(scope.1).unwrap().1,
+            control_authority
+        );
+        let restored = start(baseline.clone(), &baseline_mounts, &[&base]);
+        assert!(Arc::ptr_eq(&restored.vfs, &baseline));
+        assert_eq!(
+            restored.cut.as_ref().unwrap().room(scope.1).unwrap().1,
+            clean.cut.as_ref().unwrap().room(scope.1).unwrap().1
+        );
+        assert_eq!(
+            tiers
+                .open_geometry(restored.vfs, restored.world)
+                .unwrap()
+                .unwrap()
+                .fingerprint(),
+            stock.fingerprint()
+        );
+
+        let (profile, _, _) = tiers.geometry_source();
+        let marker = format!("forest-geometry/{}/{profile}/index.json", scope.0);
+        let loose = temp.path().join("foreign-loose");
+        mundus_cook::staged_file(&loose, &marker)
+            .unwrap()
+            .write_all(&changed.vfs.read(&marker).unwrap())
+            .unwrap();
+        mundus_cook::staged_file(&loose, WORLD_INDEX_KEY)
+            .unwrap()
+            .write_all(b"foreign source")
+            .unwrap();
+        let foreign_pack = temp.path().join("foreign-pack");
+        mundus_vfs::publish(
+            &Vfs::new(vec![Mount::loose(&loose).unwrap()]),
+            &foreign_pack,
+        )
+        .unwrap();
+        assert!(
+            modified
+                .with_private_forest_geometry(
+                    Mount::packed(&foreign_pack).unwrap(),
+                    scope.0,
+                    profile
+                )
+                .is_err()
+        );
+    }
 
     #[test]
     fn first_packed_page_index_above_unpaged_room_requires_canonical_authority() {

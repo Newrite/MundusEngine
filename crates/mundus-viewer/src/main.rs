@@ -165,7 +165,7 @@ impl Source {
 fn open_inputs(
     sources: &[Source],
     user: Option<&Path>,
-) -> Result<(Arc<Vfs>, Option<editor::Editor>), Box<dyn Error>> {
+) -> Result<(Arc<Vfs>, Option<editor::Editor>, Vec<Mount>), Box<dyn Error>> {
     if let Some(directory) = user {
         let [Source::Loose(source)] = sources else {
             return Err(
@@ -193,7 +193,7 @@ fn open_inputs(
             }
         })?;
         let editor = editor::Editor::new(world, directory.to_owned());
-        return Ok((base, Some(editor)));
+        return Ok((base, Some(editor), Vec::new()));
     }
     let mut mounts = sources
         .iter()
@@ -202,7 +202,7 @@ fn open_inputs(
     if mounts.is_empty() {
         mounts.push(Mount::packed("local-data/portal-lab".as_ref())?);
     }
-    Ok((Arc::new(Vfs::new(mounts)), None))
+    Ok((Arc::new(Vfs::new(mounts.clone())), None, mounts))
 }
 
 #[derive(Default)]
@@ -604,7 +604,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .as_deref()
         .map(spawn_capture::Fixture::read)
         .transpose()?;
-    let (vfs, mut author) = open_inputs(&sources, user_dir.as_deref())?;
+    let (vfs, mut author, authored_mounts) = open_inputs(&sources, user_dir.as_deref())?;
     let texture_retention = config::texture_retention::TextureRetention::open(
         &vfs,
         user_dir.as_deref(),
@@ -705,14 +705,18 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 return Err("forest tier and canonical packet policies must select the same room".into());
             }
         }
-        let forest_room = forest.as_ref().map(|policy| {
+        let forest_source = forest.as_ref().map(|policy| {
             let target = policy.target();
-            (target.world.as_str(), target.space.as_str())
+            placement_startup::ForestStartupInputs {
+                scope: (target.world.as_str(), target.space.as_str()),
+                tiers: forest_tiers.as_ref(),
+                mounts: &authored_mounts,
+            }
         });
-        let placements = placement_startup::Startup::prepare(
+        let placements = placement_startup::Startup::prepare_game(
             vfs.clone(), base, &authored, hlod_cache.as_deref(),
             target.as_ref().map(|t| (t.world.as_str(), t.space.as_str())),
-            forest_room,
+            forest_source,
         )?;
         if hlod_cache.is_some() && placements.cut.is_none() {
             return Err(
@@ -736,11 +740,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             })
             .transpose()?;
         let forest_tiers = forest_tiers
+            .filter(|_| placements.forest_geometry_ready())
             .zip(forest.as_ref())
             .map(|(policy, (lower, output))| (policy, lower.clone(), output.clone()));
         let forest = forest.filter(|(policy, _)| !policy.startup_parents().is_empty());
         (placements.world.clone(), Some(placements), donor, forest, forest_tiers)
     };
+    let vfs = placements.as_ref().map_or(vfs, |startup| startup.vfs.clone());
     if let Some(lod) = &mut settings.static_shadow_lod
         && let Some(id) = &lod.category
     {

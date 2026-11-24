@@ -70,6 +70,24 @@ pub fn reconcile(
     }
     let namespace = format!("forest-geometry/{}/{}", recipe.world, recipe.profile);
     let marker = format!("{namespace}/index.json");
+    let prefix = format!("{namespace}/");
+    if [WORLD_INDEX_KEY, recipe_key]
+        .into_iter()
+        .chain(world.spaces.iter().map(|space| space.scene.as_str()))
+        .chain(world.meshes.iter().map(|mesh| mesh.key.as_str()))
+        .chain(world.textures.iter().map(|texture| texture.key.as_str()))
+        .any(|key| {
+            key == namespace
+                || key.starts_with(&prefix)
+                || namespace
+                    .strip_prefix(key)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
+    {
+        return Err(invalid(
+            "authored forest inputs overlap their private geometry namespace",
+        ));
+    }
     let open = |vfs: &Arc<Vfs>| {
         ForestGeometry::open(
             vfs.clone(),
@@ -100,7 +118,7 @@ pub fn reconcile(
         private_bodies = private_mesh_keys(&private, assets.values(), &namespace, &marker)?;
         previous_marker = Some(body);
         private_assets = assets;
-        effective = with_private(mounts, mount);
+        effective = with_private(&source, mount, &recipe.world, &recipe.profile, &marker)?;
         if let Some(geometry) = current_geometry(open(&effective))? {
             require_current(&current)?;
             return Ok(reused(effective, geometry));
@@ -230,7 +248,7 @@ pub fn reconcile(
         Mount::packed_if_current(output, &current).map_err(|error| io_error(&marker, error))?;
     let private = Vfs::new(vec![mount.clone()]);
     private_mesh_keys(&private, &manifest.assets, &namespace, &marker)?;
-    let vfs = with_private(mounts, mount);
+    let vfs = with_private(&source, mount, &manifest.world, &manifest.profile, &marker)?;
     let geometry = open(&vfs)?
         .filter(|geometry| geometry.fingerprint() == expected)
         .ok_or_else(|| invalid("forest geometry repair was superseded before verification"))?;
@@ -245,8 +263,17 @@ pub fn reconcile(
     })
 }
 
-fn with_private(mounts: &[Mount], private: Mount) -> Arc<Vfs> {
-    Arc::new(Vfs::new(mounts.iter().cloned().chain([private]).collect()))
+fn with_private(
+    source: &Vfs,
+    private: Mount,
+    world: &str,
+    profile: &str,
+    marker: &str,
+) -> Result<Arc<Vfs>, WorldError> {
+    source
+        .with_private_forest_geometry(private, world, profile)
+        .map(Arc::new)
+        .map_err(|error| io_error(marker, error))
 }
 
 fn reused(vfs: Arc<Vfs>, geometry: ForestGeometry) -> ForestGeometryRepair {

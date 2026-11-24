@@ -234,6 +234,7 @@ impl Mount {
 #[derive(Clone)]
 pub struct Vfs {
     mounts: Vec<Mount>,
+    authored_mounts: usize,
 }
 
 #[derive(Debug)]
@@ -271,11 +272,12 @@ impl Vfs {
                 .all(|mount| matches!(mount.backend.as_ref(), Backend::Packed(_)))
     }
 
-    /// Binds derived data to the verified packed catalogs in mount order. A
-    /// derivative-only mount adds no source. Mutable loose mounts have no stamp.
+    /// Binds derived data to the authored packed catalogs in mount order.
+    /// Certified private mounts and entries under `derived_prefix` add no
+    /// source identity. Mutable loose mounts have no stamp.
     pub fn packed_input_digest(&self, derived_prefix: &str) -> Option<[u8; 32]> {
         let mut stamp = blake3::Hasher::new_derive_key("mundus.vfs/packed-input/v1");
-        for mount in &self.mounts {
+        for mount in &self.mounts[..self.authored_mounts] {
             let Backend::Packed(catalog) = mount.backend.as_ref() else {
                 return None;
             };
@@ -299,7 +301,75 @@ impl Vfs {
     }
 
     pub fn new(mounts: Vec<Mount>) -> Self {
-        Self { mounts }
+        Self {
+            authored_mounts: mounts.len(),
+            mounts,
+        }
+    }
+
+    /// Match the exact snapshots originally used to construct this VFS in the
+    /// same precedence order, including when it holds private derived data.
+    pub fn matches_authored_mounts(&self, mounts: &[Mount]) -> bool {
+        self.authored_mounts == mounts.len()
+            && self.mounts[..self.authored_mounts]
+                .iter()
+                .zip(mounts)
+                .all(|(used, original)| {
+                    used.root == original.root && Arc::ptr_eq(&used.backend, &original.backend)
+                })
+    }
+
+    /// Append verified private forest output without including it in authored
+    /// input identity. It may shadow only the matching far-geometry catalog
+    /// and mesh bodies. Authoritative sources must be mounted with `new`.
+    pub fn with_private_forest_geometry(
+        &self,
+        mount: Mount,
+        world: &str,
+        profile: &str,
+    ) -> io::Result<Self> {
+        if !self.is_packed_snapshot()
+            || self.authored_mounts != self.mounts.len()
+            || world.contains('/')
+            || profile.contains('/')
+        {
+            return Err(argument(
+                "private forest geometry requires a packed world and one profile",
+            ));
+        }
+        let namespace = format!("forest-geometry/{world}/{profile}");
+        validate_key(&namespace)?;
+        let prefix = format!("{namespace}/");
+        let marker = format!("{prefix}index.json");
+        for (separator, _) in marker.match_indices('/') {
+            if self
+                .first_packed_file_mount(&marker[..separator])?
+                .is_some()
+            {
+                return Err(argument(
+                    "private forest geometry has an authored file ancestor",
+                ));
+            }
+        }
+        let Backend::Packed(catalog) = mount.backend.as_ref() else {
+            return Err(argument("private forest geometry must be packed"));
+        };
+        if !catalog.contains_key(&marker)
+            || catalog.keys().any(|key| {
+                key != &marker
+                    && !key
+                        .strip_prefix(&prefix)
+                        .and_then(|name| name.strip_suffix(".mesh"))
+                        .is_some_and(|base| !base.is_empty() && !base.contains('/'))
+            })
+        {
+            return Err(argument(
+                "private forest geometry contains a missing marker or a foreign key",
+            ));
+        }
+        let mut effective = self.clone();
+        effective.mounts.push(mount);
+        Ok(effective)
     }
 
     fn resolve(&self, key: &str) -> io::Result<(usize, ResourceLocation<'_>)> {

@@ -170,6 +170,15 @@ impl ForestTierPolicy {
         &self.startup_nodes
     }
 
+    /// Effective geometry profile, recipe key, and combined record read grant.
+    pub fn geometry_source(&self) -> (&str, &str, u64) {
+        (
+            &self.geometry_profile,
+            &self.geometry_recipe,
+            self.limits.geometry_record_bytes.get(),
+        )
+    }
+
     pub fn open_geometry(
         &self,
         vfs: Arc<Vfs>,
