@@ -388,6 +388,22 @@ impl PlacementDemand {
         self.visits.reflected_demand_subjects += earlier.reflected_demand_subjects;
         self.visits.portal_demand_subjects += earlier.portal_demand_subjects;
     }
+
+    pub(crate) fn restore_if_forest_meshes_revoked(
+        &mut self,
+        stream: &Stream,
+        geometry: &crate::geometry::MeshStream,
+    ) -> bool {
+        if self
+            .forest
+            .as_ref()
+            .is_some_and(|cut| !cut.mesh_backing_is_current(stream, geometry))
+        {
+            self.restore_forest_source(stream);
+            return true;
+        }
+        false
+    }
 }
 
 pub(super) fn trace_forest_visits() -> bool {

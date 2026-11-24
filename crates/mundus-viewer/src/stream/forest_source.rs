@@ -672,7 +672,11 @@ pub(super) struct CurrentForestSource<'a> {
 }
 
 impl<'a> CurrentForestSource<'a> {
-    pub(super) fn binding_revisions(&self, stream: &Stream) -> Option<Vec<(Entity, u64)>> {
+    pub(super) fn binding_revisions(
+        &self,
+        stream: &Stream,
+        eye: Entity,
+    ) -> Option<Vec<(Entity, u64)>> {
         if !self.applies(stream) {
             return None;
         }
@@ -683,7 +687,11 @@ impl<'a> CurrentForestSource<'a> {
             .iter()
             .filter(|page| page.partition.is_some())
             .map(|page| {
-                let draws = &pages.resident.get(&page.id)?.draws;
+                let published = pages.resident.get(&page.id)?;
+                if !matches!(published.preparation, super::Preparation::Ready(view) if view.camera == eye) {
+                    return None;
+                }
+                let draws = &published.draws;
                 (draws.root == page.root).then_some((page.root, draws.mesh_binding_revision))
             })
             .collect()

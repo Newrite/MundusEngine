@@ -308,6 +308,41 @@ impl MeshStream {
                 .mesh,
         )
     }
+
+    /// Find the exact current authored ordinary allocation already bound by
+    /// the source draw. A retired handle cannot certify standby even if its
+    /// GPU storage has not drained. This never adds demand or uploads a tier.
+    pub(crate) fn confirmed_forest_source_mesh(
+        &self,
+        vfs: &Arc<Vfs>,
+        slot: usize,
+        mesh: AssetId<Mesh>,
+    ) -> Option<(usize, &Handle<Mesh>, u64)> {
+        if !Arc::ptr_eq(vfs, &self.vfs)
+            || !self.vfs.is_packed_snapshot()
+            || self.index.meshes.get(slot)?.skin.is_some()
+        {
+            return None;
+        }
+        self.live
+            .range(
+                Tier { slot, level: 0 }..=Tier {
+                    slot,
+                    level: usize::MAX,
+                },
+            )
+            .map(|(_, loaded)| loaded)
+            .chain(self.retained.get(&slot).map(|retained| &retained.loaded))
+            .chain(self.shadow.confirmed(slot))
+            .find_map(|loaded| {
+                (loaded.mesh.id() == mesh && loaded.allocation.authored_bytes_current)
+                    .then_some((
+                        loaded.allocation.tier.level,
+                        &loaded.mesh,
+                        loaded.allocation.bytes,
+                    ))
+            })
+    }
     pub fn budget_held(&self, id: &str) -> bool {
         self.slots
             .get(id)
@@ -1386,7 +1421,8 @@ fn render_mesh(geometry: MeshGeometry) -> io::Result<DecodedMesh> {
 
 pub fn update(
     mut stream: ResMut<Stream>,
-    projected: Res<PlacementDemand>,
+    mut projected: ResMut<PlacementDemand>,
+    mut forest: Option<ResMut<crate::stream::forest_projection::ForestProjectionCache>>,
     mut geometry: ResMut<MeshStream>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
@@ -1406,6 +1442,16 @@ pub fn update(
         return;
     }
     geometry.schedule_with_budget(&mut budget);
+    if projected.restore_if_forest_meshes_revoked(&stream, &geometry) {
+        if let Some(cache) = &mut forest {
+            cache.revoke_current();
+        }
+        if let Err(err) = geometry.collect(&projected) {
+            error!("mesh streaming: {err}");
+            exit.write(AppExit::error());
+            return;
+        }
+    }
     if let Err(err) = stream.bind_geometry(&mut geometry, &projected, &mut commands) {
         error!("mesh draw LOD trace: {err}");
         exit.write(AppExit::error());

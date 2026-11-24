@@ -63,6 +63,53 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
 }
 
 #[test]
+fn forest_standby_resolves_fine_and_coarse_and_rejects_retired_meshes() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("loose");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("fixture"), b"fixture").unwrap();
+    let pack = root.path().join("pack");
+    let loose = Vfs::new(vec![mundus_vfs::Mount::loose(&source).unwrap()]);
+    mundus_vfs::publish(&loose, &pack).unwrap();
+    let packed = Arc::new(Vfs::new(vec![mundus_vfs::Mount::packed(&pack).unwrap()]));
+    let mut stream = stream();
+    stream.vfs = packed.clone();
+    let mut assets = Assets::default();
+    publish(&mut stream, &mut assets, 2);
+    publish(&mut stream, &mut assets, 1);
+    let fine = stream.handle("test", 1).unwrap();
+    let coarse = stream.handle("test", 2).unwrap();
+    for (level, id) in [(1, fine), (2, coarse)] {
+        let (bound_level, handle, bytes) =
+            stream.confirmed_forest_source_mesh(&packed, 0, id).unwrap();
+        assert_eq!(
+            (bound_level, handle.id(), bytes),
+            (level, id, stream.range_size(Tier { slot: 0, level }).1,)
+        );
+    }
+    let another_cut = Arc::new(Vfs::new(vec![mundus_vfs::Mount::packed(&pack).unwrap()]));
+    assert!(
+        stream
+            .confirmed_forest_source_mesh(&another_cut, 0, fine)
+            .is_none()
+    );
+    let handle = stream.confirmed_asset("test", 1).unwrap().clone();
+    stream.fall_back(Tier { slot: 0, level: 1 });
+    assert!(
+        stream
+            .confirmed_forest_source_mesh(&packed, 0, fine)
+            .is_none()
+    );
+    assert_eq!(handle.id(), fine);
+    stream.taint_authored_mesh(coarse);
+    assert!(
+        stream
+            .confirmed_forest_source_mesh(&packed, 0, coarse)
+            .is_none()
+    );
+}
+
+#[test]
 fn reflected_lod_uses_current_leases_and_its_own_projected_error() {
     let mut stream = stream().with_retained_detail_budget(u64::MAX);
     stream.demand.get_mut(&0).unwrap().spatial = true;
