@@ -22,6 +22,9 @@ use crate::hlod::node_packet::NodePacket;
 use crate::hlod::node_packet::codec::{
     self, NodePacketIdentity, NodePacketProof, NodePacketReadGrant, NodePacketSource,
 };
+use crate::hlod::node_packet::tier::{
+    NodeTierGrant, NodeTierPayload, NodeTierPlan, NodeTierSlab, NodeTierSlabReceipt, TierRecord,
+};
 use crate::hlod::placement_contributions::PlacementShardProvenance;
 use crate::hlod::{HlodLevel, HlodNode, HlodRequest};
 use crate::{PlacementPageId, Record, WorldError, decode, invalid, resource_io};
@@ -120,9 +123,37 @@ impl NodePacketStore {
         source: NodePacketSource<'_>,
         parent: HlodNode,
         request: HlodRequest,
-        mut grant: NodePacketReadGrant,
+        grant: NodePacketReadGrant,
         select_lod: impl FnMut(&str) -> Option<usize>,
     ) -> Result<Option<NodePacket>, WorldError> {
+        Ok(self
+            .reopen_with_layout(source, parent, request, grant, select_lod)?
+            .map(|(packet, _)| packet))
+    }
+
+    /// A lower slab carries the authenticated body layout identity in addition to
+    /// the packet's exact semantic membership proof.
+    pub fn reopen_tier_slab(
+        &self,
+        source: NodePacketSource<'_>,
+        parent: HlodNode,
+        request: HlodRequest,
+        grant: NodePacketReadGrant,
+        select_lod: impl FnMut(&str) -> Option<usize>,
+    ) -> Result<Option<NodeTierSlab>, WorldError> {
+        Ok(self
+            .reopen_with_layout(source, parent, request, grant, select_lod)?
+            .map(|(packet, layout)| NodeTierSlab::reopened(packet, layout)))
+    }
+
+    fn reopen_with_layout(
+        &self,
+        source: NodePacketSource<'_>,
+        parent: HlodNode,
+        request: HlodRequest,
+        mut grant: NodePacketReadGrant,
+        select_lod: impl FnMut(&str) -> Option<usize>,
+    ) -> Result<Option<(NodePacket, ResourceFingerprint)>, WorldError> {
         self.require_source(source)?;
         let (marker, product) = self.keys(parent)?;
         let Some((_, manifest)) = self.manifest(&marker, parent, self.grant.metadata_bytes)? else {
@@ -152,7 +183,7 @@ impl NodePacketStore {
             manifest.body,
             grant.product_bytes.min(grant.working_bytes),
         )?;
-        codec::reopen_current(
+        let packet = codec::reopen_current(
             source,
             NodePacketProof {
                 parent,
@@ -165,7 +196,43 @@ impl NodePacketStore {
             grant,
             request,
             select_lod,
-        )
+        )?;
+        Ok(packet.map(|packet| (packet, manifest.body.into())))
+    }
+
+    /// Confirm one bounded tier record against a plan derived from the current
+    /// canonical slabs, child coverage, and selected derived geometry.
+    pub fn reopen_tier(
+        &self,
+        source: NodePacketSource<'_>,
+        expected: &NodeTierPlan,
+        grant: NodeTierGrant,
+    ) -> Result<Option<NodeTierPlan>, WorldError> {
+        self.require_source(source)?;
+        self.require_tier_scope(expected)?;
+        expected.admit(grant)?;
+        let key = self.tier_key(expected.node())?;
+        let Some((body, record)) = read_receipt::<TierRecord>(
+            &self.derived,
+            &key,
+            grant.record_bytes.min(self.grant.metadata_bytes),
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(plan) = expected.validate_record(record)? else {
+            return Ok(None);
+        };
+        if !plan.lower_donors_are_current(source)? {
+            return Ok(None);
+        }
+        let mut metadata = self.grant.metadata_bytes - body.len;
+        for slab in plan.slabs() {
+            if !self.tier_slab_is_current(source, slab, &mut metadata)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(plan))
     }
 
     /// Stage exactly one current packet and its authority receipt. A source shard edit
@@ -212,6 +279,55 @@ impl NodePacketStore {
         let [x, z] = parent.xz();
         let key = format!("{}/{x}/{z}", self.prefix);
         Ok((format!("{key}/receipt.json"), format!("{key}/packet.bin")))
+    }
+
+    fn tier_key(&self, node: HlodNode) -> Result<String, WorldError> {
+        let [x, z] = node.xz();
+        let meters = node.level().width_meters();
+        Ok(format!(
+            "{}/node-tiers/{meters}/{x}/{z}/tier.json",
+            self.target.prefix()?
+        ))
+    }
+
+    fn require_tier_scope(&self, plan: &NodeTierPlan) -> Result<(), WorldError> {
+        if plan.record().world != self.target.world || plan.record().space != self.target.space {
+            return Err(invalid("HLOD tier belongs to a different world or space"));
+        }
+        Ok(())
+    }
+
+    fn tier_slab_is_current(
+        &self,
+        source: NodePacketSource<'_>,
+        slab: &NodeTierSlabReceipt,
+        read_metadata: &mut u64,
+    ) -> Result<bool, WorldError> {
+        let node = HlodNode::new(HlodLevel::Cell256, slab.cell)?;
+        let (marker, product) = self.keys(node)?;
+        let Some((body, receipt)) = self.manifest(&marker, node, *read_metadata)? else {
+            return Ok(false);
+        };
+        *read_metadata -= body.len;
+        if receipt.target != self.target
+            || receipt.identity.placements != slab.membership
+            || NodeTierPayload::from(ResourceFingerprint::from(receipt.body)) != slab.layout
+            || !super::retained_body(&self.derived, &product, receipt.body)?
+        {
+            return Ok(false);
+        }
+        let shards: Vec<_> = receipt
+            .shards
+            .iter()
+            .map(|shard| PlacementShardProvenance {
+                page: PlacementPageId {
+                    cell: slab.cell,
+                    shard: shard.id,
+                },
+                body: shard.body.into(),
+            })
+            .collect();
+        codec::placement_inputs_are_current(source, node, &shards, receipt.selection)
     }
 
     fn manifest(
