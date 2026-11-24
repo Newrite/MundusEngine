@@ -59,8 +59,9 @@ def make_fixture(target, spawn, rooms, fog=False):
             })
         write_json(target, scene_key, room_scene)
         write_json(target, f"local-lights/{room}.json", {
-            "version": 1,
+            "version": 2,
             "space": room,
+            "point_lights": [],
             "spot_lights": lights,
         })
     if len(rooms) == 2:

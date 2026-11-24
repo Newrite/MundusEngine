@@ -88,7 +88,7 @@ def prepare(directory):
         shutil.copytree(SOURCE.parents[1],target)
         index,scene,spot=records(variant)
         for path,value in (("world/portal-lab/index.json",index),("world/portal-lab/wall.json",scene),
-                           ("local-lights/wall.json",dict(version=1,space="wall",spot_lights=[spot]))):
+                           ("local-lights/wall.json",dict(version=2,space="wall",point_lights=[],spot_lights=[spot]))):
             dest=target/path
             dest.parent.mkdir(parents=True,exist_ok=True)
             dest.write_text(json.dumps(value,indent=2))

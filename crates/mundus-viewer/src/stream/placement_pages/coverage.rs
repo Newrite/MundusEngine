@@ -92,12 +92,12 @@ impl DirectionalReceivers {
 
 pub(super) struct Volume {
     eyes: Vec<Eye>,
-    spots: Vec<Bounds>,
+    local_lights: Vec<Bounds>,
     all: bool,
 }
 
 impl Volume {
-    pub(super) fn new(pose: Pose, settings: ViewSettings, spots: &[Bounds]) -> Self {
+    pub(super) fn new(pose: Pose, settings: ViewSettings, local_lights: &[Bounds]) -> Self {
         let camera = crate::transform(pose);
         let make = |eye| {
             let color = Frustum::new(eye, settings.aspect, settings.far);
@@ -132,19 +132,23 @@ impl Volume {
                 eyes.push(make(mirror));
             }
         }
-        let spots = spots
+        let mut volume = Self {
+            eyes,
+            local_lights: Vec::new(),
+            all: settings.all,
+        };
+        volume.local_lights = local_lights
             .iter()
             .copied()
-            .filter(|spot| {
-                eyes.iter()
-                    .any(|eye| eye.color.reaches(*spot, DVec3::ZERO, 0.))
-            })
+            .filter(|&light| volume.sees_local_light(light))
             .collect();
-        Self {
-            eyes,
-            spots,
-            all: settings.all,
-        }
+        volume
+    }
+
+    pub(super) fn sees_local_light(&self, bounds: Bounds) -> bool {
+        self.eyes
+            .iter()
+            .any(|eye| eye.color.reaches(bounds, DVec3::ZERO, 0.))
     }
 
     fn includes(&self, bounds: Bounds) -> bool {
@@ -156,10 +160,15 @@ impl Volume {
                         .as_ref()
                         .is_some_and(|receiver| receiver.needs_caster(bounds))
             })
-            || self.spots.iter().any(|spot| {
-                (0..3).all(|i| spot.max[i] >= bounds.min[i] && spot.min[i] <= bounds.max[i])
-            })
+            || self
+                .local_lights
+                .iter()
+                .any(|&light| intersects(light, bounds))
     }
+}
+
+fn intersects(a: Bounds, b: Bounds) -> bool {
+    (0..3).all(|i| a.max[i] >= b.min[i] && a.min[i] <= b.max[i])
 }
 
 struct Node {
@@ -244,29 +253,51 @@ impl Index {
         &self,
         volume: &Volume,
         bounds_at: impl Fn(usize) -> Bounds,
+        visit: impl FnMut(usize) -> bool,
+    ) -> bool {
+        self.visit_matching(|bounds| volume.includes(bounds), bounds_at, visit)
+    }
+
+    pub(super) fn visit_local_lights(
+        &self,
+        lights: &[Bounds],
+        bounds_at: impl Fn(usize) -> Bounds,
+        visit: impl FnMut(usize) -> bool,
+    ) -> bool {
+        self.visit_matching(
+            |bounds| lights.iter().any(|&light| intersects(light, bounds)),
+            bounds_at,
+            visit,
+        )
+    }
+
+    fn visit_matching(
+        &self,
+        includes: impl Fn(Bounds) -> bool,
+        bounds_at: impl Fn(usize) -> Bounds,
         mut visit: impl FnMut(usize) -> bool,
     ) -> bool {
         fn walk(
             tree: &Index,
             slot: usize,
-            volume: &Volume,
+            includes: &impl Fn(Bounds) -> bool,
             bounds_at: &impl Fn(usize) -> Bounds,
             visit: &mut impl FnMut(usize) -> bool,
         ) -> bool {
             let node = &tree.0[slot];
-            if !volume.includes(node.bounds) {
+            if !includes(node.bounds) {
                 return true;
             }
             if let Some([left, right]) = node.children {
-                walk(tree, left, volume, bounds_at, visit)
-                    && walk(tree, right, volume, bounds_at, visit)
+                walk(tree, left, includes, bounds_at, visit)
+                    && walk(tree, right, includes, bounds_at, visit)
             } else {
                 node.range
                     .clone()
-                    .all(|index| !volume.includes(bounds_at(index)) || visit(index))
+                    .all(|index| !includes(bounds_at(index)) || visit(index))
             }
         }
-        self.0.is_empty() || walk(self, 0, volume, &bounds_at, &mut visit)
+        self.0.is_empty() || walk(self, 0, &includes, &bounds_at, &mut visit)
     }
 }
 

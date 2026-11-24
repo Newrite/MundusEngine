@@ -520,7 +520,8 @@ impl PageSource {
 
 pub(super) struct PageRoom {
     index: coverage::Index,
-    spots: Vec<Bounds>,
+    local_lights: LocalLightDemand,
+    local_lights_changed: bool,
     pub(super) sun: Option<Sun>,
     source: PageSource,
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
@@ -533,12 +534,19 @@ pub(super) struct PageRoom {
     reclaim_cursor: Option<PlacementPageId>,
 }
 
+#[derive(Default, PartialEq)]
+pub(super) struct LocalLightDemand {
+    pub(super) active: Vec<Bounds>,
+    pub(super) pending: Vec<Bounds>,
+}
+
 struct PageDemand {
     pose: Pose,
     attempted: Option<Pose>,
     settings: ViewSettings,
     required: Vec<usize>,
     approaching: Vec<usize>,
+    pending_lights: Vec<usize>,
     ranked: Vec<usize>,
 }
 
@@ -815,22 +823,12 @@ impl PageRoom {
         self.shadow_revision.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn new(
-        prepared: PreparedPageSource,
-        lights: &[mundus_world::AuthoredSpotLight],
-    ) -> Self {
-        let spots = lights
-            .iter()
-            .filter(|light| light.shadows)
-            .map(|light| Bounds {
-                min: light.position.map(|p| p - light.range_meters),
-                max: light.position.map(|p| p + light.range_meters),
-            })
-            .collect();
+    pub(super) fn new(prepared: PreparedPageSource) -> Self {
         Self {
             sun: prepared.sun,
             index: prepared.index,
-            spots,
+            local_lights: LocalLightDemand::default(),
+            local_lights_changed: false,
             source: prepared.source,
             environment: prepared.environment,
             resident: BTreeMap::new(),
@@ -841,6 +839,32 @@ impl PageRoom {
             logged_coverage: false,
             reclaim_cursor: None,
         }
+    }
+
+    pub(super) fn set_local_lights(&mut self, next: &mut LocalLightDemand) {
+        if self.local_lights != *next {
+            std::mem::swap(&mut self.local_lights, next);
+            self.local_lights_changed = true;
+        }
+    }
+
+    pub(super) fn local_light_ready(&self, bounds: Bounds, room: Preparation) -> bool {
+        let Some(demand) = &self.demand else {
+            return false;
+        };
+        let volume = coverage::Volume::new(demand.pose, demand.settings, &[]);
+        !volume.sees_local_light(bounds)
+            || self.index.visit_local_lights(
+                &[bounds],
+                |index| self.source.descriptor(index).bounds,
+                |index| {
+                    let descriptor = self.source.descriptor(index);
+                    self.resident.get(&descriptor.id).is_some_and(|page| {
+                        page.revision == descriptor.revision
+                            && matches!(page.preparation, Preparation::Ready(view) if Some(view) == room.view())
+                    })
+                },
+            )
     }
 
     pub(super) fn draws(&self) -> impl Iterator<Item = &PlacementDraws> {
@@ -855,16 +879,16 @@ impl PageRoom {
         settings: ViewSettings,
     ) {
         let attempted = attempted.filter(|p| *p != pose);
-        if self
-            .demand
-            .as_ref()
-            .is_some_and(|d| d.pose == pose && d.attempted == attempted && d.settings == settings)
+        if !self.local_lights_changed
+            && self.demand.as_ref().is_some_and(|d| {
+                d.pose == pose && d.attempted == attempted && d.settings == settings
+            })
         {
             return;
         }
         let select = |pose| {
             let mut indices = Vec::new();
-            let volume = coverage::Volume::new(pose, settings, &self.spots);
+            let volume = coverage::Volume::new(pose, settings, &self.local_lights.active);
             self.index.visit(
                 &volume,
                 |index| self.source.descriptor(index).bounds,
@@ -877,6 +901,34 @@ impl PageRoom {
         };
         let required = select(pose);
         let approaching = attempted.map(select).unwrap_or_default();
+        let mut pending_lights = Vec::new();
+        if !self.local_lights.pending.is_empty() {
+            let active = coverage::Volume::new(pose, settings, &[]);
+            let next = attempted.map(|pose| coverage::Volume::new(pose, settings, &[]));
+            let pending: Vec<_> = self
+                .local_lights
+                .pending
+                .iter()
+                .copied()
+                .filter(|&light| {
+                    active.sees_local_light(light)
+                        || next
+                            .as_ref()
+                            .is_some_and(|volume| volume.sees_local_light(light))
+                })
+                .collect();
+            self.index.visit_local_lights(
+                &pending,
+                |i| self.source.descriptor(i).bounds,
+                |i| {
+                    if required.binary_search(&i).is_err() && approaching.binary_search(&i).is_err()
+                    {
+                        pending_lights.push(i);
+                    }
+                    true
+                },
+            );
+        }
         let distance = |index: usize, eye: Vec3| {
             let b = self.source.descriptor(index).bounds;
             let eye = eye.as_dvec3();
@@ -899,6 +951,9 @@ impl PageRoom {
             );
             ranked[first..].sort_by_cached_key(|&i| (distance(i, eye).to_bits(), i));
         }
+        let first = ranked.len();
+        ranked.extend(&pending_lights);
+        ranked[first..].sort_by_cached_key(|&i| (distance(i, active_eye).to_bits(), i));
         if !self.logged_coverage {
             self.logged_coverage = true;
             let source = if self.is_authoring() {
@@ -915,8 +970,10 @@ impl PageRoom {
             settings,
             required,
             approaching,
+            pending_lights,
             ranked,
         });
+        self.local_lights_changed = false;
     }
 
     fn model_reclaim_candidate(&mut self, pressure: u64) -> Option<(PlacementPageId, u64)> {
@@ -940,6 +997,7 @@ impl PageRoom {
             };
             if demand.required.binary_search(&index).is_ok()
                 || demand.approaching.binary_search(&index).is_ok()
+                || demand.pending_lights.binary_search(&index).is_ok()
             {
                 continue;
             }
@@ -987,14 +1045,14 @@ impl PageRoom {
         if self.has_pending_edits() {
             return false;
         }
-        if d.pose == pose {
+        if !self.local_lights_changed && d.pose == pose {
             return self.ready();
         }
-        if d.attempted == Some(pose) {
+        if !self.local_lights_changed && d.attempted == Some(pose) {
             return d.approaching.iter().all(|&i| self.prepared(i));
         }
         self.index.visit(
-            &coverage::Volume::new(pose, d.settings, &self.spots),
+            &coverage::Volume::new(pose, d.settings, &self.local_lights.active),
             |index| self.source.descriptor(index).bounds,
             |i| self.prepared(i),
         )
@@ -1867,6 +1925,170 @@ pub(super) fn publish_test_page(
 mod tests {
     use super::*;
     use bevy::tasks::TaskPool;
+
+    #[test]
+    fn moving_local_light_prepares_new_offscreen_pages_while_preserving_the_current_cut() {
+        use super::super::placement_page_tests::{cooked_viewer_placements, until};
+        use crate::{environment, stream::local_lights};
+
+        let (_fixture, mut app, space) =
+            cooked_viewer_placements("basin-orb", None, |_, template| {
+                [100.0, 600.0, 1100.0]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, x)| Placement {
+                        id: format!("local-shadow-orb-{i}"),
+                        pose: Pose {
+                            translation: [x, 1.0, 3.0],
+                            ..Pose::IDENTITY
+                        },
+                        ..template.clone()
+                    })
+                    .collect()
+            });
+        until(&mut app, |world| {
+            world
+                .resource::<Stream>()
+                .placement_page_source(&space)
+                .is_some()
+        });
+        let ids: Vec<_> = app
+            .world()
+            .resource::<Stream>()
+            .placement_page_source(&space)
+            .unwrap()
+            .1
+            .pages()
+            .iter()
+            .map(|page| page.id)
+            .collect();
+        let &[left, center, right] = ids.as_slice() else {
+            panic!("three separated test pages")
+        };
+        let view = ViewSettings {
+            aspect: 1.,
+            far: 100.,
+            mirror_height: None,
+            sun: None,
+            proposed_sun: None,
+            shadow_map_size: 2048,
+            all: false,
+        };
+        let eye = Pose {
+            translation: [600., 1.7, 8.],
+            ..Pose::IDENTITY
+        };
+        for id in [left, center] {
+            assert!(publish_test_page(app.world_mut(), &space, id, 0));
+        }
+        let root = {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            stream.mark_test_view_ready(&space);
+            let room = stream.resident.get_mut(&space).unwrap();
+            let pages = room.pages.as_mut().unwrap();
+            for page in pages.resident.values_mut() {
+                page.preparation = room.preparation;
+            }
+            pages.demand(&space, eye, None, view);
+            room.root
+        };
+        local_lights::install(&mut app);
+        let light = app
+            .world_mut()
+            .spawn((
+                environment::point_light(&mundus_world::AuthoredPointLight {
+                    id: "moving-point".into(),
+                    position: [340., 1., 3.],
+                    color: [1.; 3],
+                    lumens: 800.,
+                    range_meters: 270.,
+                    shadows: true,
+                }),
+                ChildOf(root),
+                InheritedVisibility::VISIBLE,
+                local_lights::RoomLight::new(Arc::from(space.as_str()), true),
+            ))
+            .id();
+        let light_state = |world: &World| {
+            let point = world.get::<PointLight>(light).unwrap();
+            (
+                world.get::<Transform>(light).unwrap().translation.x,
+                point.range,
+                point.shadow_maps_enabled,
+            )
+        };
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(light_state(app.world()), (340., 270., true));
+        app.world_mut()
+            .get_mut::<Transform>(light)
+            .unwrap()
+            .translation
+            .x = 860.;
+        app.world_mut().get_mut::<PointLight>(light).unwrap().range = 280.;
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(light_state(app.world()), (340., 270., true));
+        {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            let room = stream.resident.get_mut(&space).unwrap();
+            let pages = room.pages.as_mut().unwrap();
+            pages.demand(&space, eye, None, view);
+            assert_eq!(pages.demand.as_ref().unwrap().required, [0, 1]);
+            assert_eq!(pages.demand.as_ref().unwrap().pending_lights, [2]);
+            assert!(pages.ready());
+        }
+        assert!(publish_test_page(app.world_mut(), &space, right, 0));
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(
+            light_state(app.world()),
+            (340., 270., true),
+            "host publication alone is insufficient"
+        );
+        {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            let room = stream.resident.get_mut(&space).unwrap();
+            room.pages
+                .as_mut()
+                .unwrap()
+                .resident
+                .get_mut(&right)
+                .unwrap()
+                .preparation = Preparation::Ready(RoomView {
+                camera: root,
+                shadows: false,
+            });
+        }
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(
+            light_state(app.world()),
+            (340., 270., true),
+            "a different view's caster proof is insufficient"
+        );
+        {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            let room = stream.resident.get_mut(&space).unwrap();
+            room.pages
+                .as_mut()
+                .unwrap()
+                .resident
+                .get_mut(&right)
+                .unwrap()
+                .preparation = room.preparation;
+        }
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(light_state(app.world()), (860., 280., true));
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        let pages = stream
+            .resident
+            .get_mut(&space)
+            .unwrap()
+            .pages
+            .as_mut()
+            .unwrap();
+        pages.demand(&space, eye, None, view);
+        assert_eq!(pages.demand.as_ref().unwrap().required, [1, 2]);
+        assert!(pages.demand.as_ref().unwrap().pending_lights.is_empty());
+        assert!(pages.ready());
+    }
 
     #[test]
     fn loose_editor_shares_page_cuts_and_reuses_grouped_draws_across_pose_history() {

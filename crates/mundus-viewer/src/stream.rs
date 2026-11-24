@@ -9,6 +9,7 @@ use std::{
 use crate::environment;
 use crate::texture::SubjectBounds;
 mod demand;
+pub(crate) mod local_lights;
 use crate::{
     ModelSlots, Pilot, SceneIndex,
     config::{
@@ -202,7 +203,7 @@ struct PreparedRoom {
         Option<crate::render::water::WaterBounds>,
     )>,
     sun: Option<Sun>,
-    local_lights: Vec<mundus_world::AuthoredSpotLight>,
+    local_lights: Option<mundus_world::LocalLights>,
     grass_patch_count: usize,
     flat_grass: Option<crate::grass::Page>,
     terrain: Option<Arc<crate::terrain::PageSource>>,
@@ -253,11 +254,15 @@ impl Preparation {
         matches!(self, Self::Ready(_))
     }
 
-    fn shadows(self) -> bool {
+    fn view(self) -> Option<RoomView> {
         match self {
-            Self::Unassigned => false,
-            Self::AwaitExtraction(view) | Self::Checking(view) | Self::Ready(view) => view.shadows,
+            Self::Unassigned => None,
+            Self::AwaitExtraction(view) | Self::Checking(view) | Self::Ready(view) => Some(view),
         }
+    }
+
+    fn shadows(self) -> bool {
+        self.view().is_some_and(|view| view.shadows)
     }
 }
 
@@ -3002,11 +3007,33 @@ pub fn stream_spaces(
                                             .id(),
                                     );
                                 }
-                                for spot in &room.local_lights {
+                                let local_lights = room.local_lights.as_ref();
+                                let light_space: Arc<str> = Arc::from(load.space.as_str());
+                                for point in local_lights
+                                    .into_iter()
+                                    .flat_map(|lights| &lights.point_lights)
+                                {
+                                    parent.spawn((
+                                        environment::point_light(point),
+                                        layers.clone(),
+                                        local_lights::RoomLight::new(
+                                            light_space.clone(),
+                                            point.shadows,
+                                        ),
+                                    ));
+                                }
+                                for spot in local_lights
+                                    .into_iter()
+                                    .flat_map(|lights| &lights.spot_lights)
+                                {
                                     let managed = local_spot_shadows.is_some() && spot.shadows;
                                     let mut light = parent.spawn((
                                         environment::spotlight(spot, managed),
                                         layers.clone(),
+                                        local_lights::RoomLight::new(
+                                            light_space.clone(),
+                                            spot.shadows,
+                                        ),
                                     ));
                                     if managed {
                                         light
@@ -3101,9 +3128,7 @@ pub fn stream_spaces(
                             terrain_revision: 0,
                             preparation: Preparation::default(),
                             placements,
-                            pages: room
-                                .page_source
-                                .map(|source| PageRoom::new(source, &room.local_lights)),
+                            pages: room.page_source.map(PageRoom::new),
                         };
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
                             stream.release_room(&load.space, previous, &mut commands);
@@ -3306,8 +3331,7 @@ pub fn stream_spaces(
                     );
                     room.local_lights =
                         mundus_world::LocalLights::read(&space, |key| vfs.read(key))
-                            .map_err(|error| error.to_string())?
-                            .map_or_else(Vec::new, |lights| lights.spot_lights);
+                            .map_err(|error| error.to_string())?;
                 }
                 Ok(loaded)
             });
@@ -3770,7 +3794,7 @@ fn prepare(
         placements: PreparedPlacements::new(scene.placements, index, slots, editor)?,
         water,
         sun: scene.sun,
-        local_lights: Vec::new(),
+        local_lights: None,
         grass_patch_count,
         flat_grass,
         terrain,

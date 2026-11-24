@@ -1092,6 +1092,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         forest_discovery::dispatch::install(&mut app);
         forest_view::runtime::install(&mut app);
     }
+    stream::local_lights::install(&mut app);
     if let Some(policy) = settings.local_spot_shadows {
         render::local_spot_shadows::install(&mut app, policy);
     } else {

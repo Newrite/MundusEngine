@@ -30,7 +30,7 @@ pub use authoring::{
 };
 pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery};
-pub use local_lights::{AuthoredSpotLight, LOCAL_LIGHTS_PREFIX, LocalLights};
+pub use local_lights::{AuthoredPointLight, AuthoredSpotLight, LOCAL_LIGHTS_PREFIX, LocalLights};
 pub use lod_categories::{LodCategories, LodCategory};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use placement_pages::{

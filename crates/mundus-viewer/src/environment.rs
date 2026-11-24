@@ -8,7 +8,7 @@ use bevy::{
     render::render_resource::PrimitiveTopology,
 };
 use bevy_water::water::material::{StandardWaterMaterial, WaterMaterial};
-use mundus_world::{AuthoredSpotLight, Sun, WaterSurface};
+use mundus_world::{AuthoredPointLight, AuthoredSpotLight, Sun, WaterSurface};
 
 use crate::{config::ExteriorView, render::MainEye};
 
@@ -86,6 +86,25 @@ pub fn sunlight(sun: &Sun, exterior: ExteriorView) -> impl Bundle {
         sun_transform(sun),
         shadow_cascades(sun.shadow_distance, exterior),
         AuthoredShadows(sun.shadows),
+    )
+}
+
+pub(crate) fn point_light(point: &AuthoredPointLight) -> impl Bundle {
+    let [r, g, b] = point.color;
+    (
+        Name::new(point.id.clone()),
+        AuthoredShadows(point.shadows),
+        PointLight {
+            color: Color::srgb(r, g, b),
+            intensity: point.lumens,
+            range: point.range_meters,
+            shadow_maps_enabled: point.shadows,
+            shadow_map_near_z: PointLight::default()
+                .shadow_map_near_z
+                .min(point.range_meters * 0.1),
+            ..default()
+        },
+        Transform::from_translation(Vec3::from_array(point.position)),
     )
 }
 

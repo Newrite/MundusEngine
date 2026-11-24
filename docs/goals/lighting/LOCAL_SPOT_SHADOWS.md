@@ -1,6 +1,8 @@
 # Authored spotlight shadow admission
 
-The viewer applies this policy when its JSON config contains `local_spot_shadows`. It reads the existing version 1 `local-lights/<space>.json` records through the VFS. Omitting the policy uses stock Bevy spot shadow admission.
+The viewer applies this policy when its JSON config contains `local_spot_shadows`. The game and editor read version 2 `local-lights/<space>.json` through the VFS. Each record supplies `point_lights` and `spot_lights` arrays, which can be empty. IDs are unique within the room across both arrays. A point light supplies `id`, `position`, sRGB `color`, `lumens`, `range_meters`, and `shadows`. Spots also supply `direction`, `inner_angle_degrees`, `outer_angle_degrees`, and `volumetric`. Recook source packs containing the previous local-light record after adding the required point-light array.
+
+Point lights and spots without the managed policy use stock Bevy admission. In paged rooms, a requested local shadow needs the current caster pages within the light's conservative range bounds if those bounds reach a receiver view. Once a map is enabled, a gameplay change to the light's room-local transform and range keeps the old pose until the new caster pages are ready. The pending cut loads alongside the active cut while camera coverage proceeds independently. Spot rotation can reuse pages within unchanged range bounds. Room retirement discards both cuts.
 
 ```json
 {
@@ -56,9 +58,9 @@ The fade receipt lists light entity, desired state, visibility in [0, 255] and c
 
 Save the live viewer log and run `python docs/goals/lighting/validate_local_spot_fixture.py --fade-log <log>` to check a complete same-room west-to-east weight sequence, the reported GPU-write readiness, and a later active view with no selected or prepared spot. The camera turn remains an input to this proof.
 
-## Pinned EV100 2 optical repeat
+## Historical pinned EV100 2 optical repeat
 
-Use the cooker outputs already pinned in `artifacts/lighting/local-shadow-priority/native-fixture-bc5d1fa`. Build and pin a viewer with `--capture-spawn-fixture` support. The verifier requires Python with Pillow.
+The cooker outputs pinned in `artifacts/lighting/local-shadow-priority/native-fixture-bc5d1fa` contain version 1 local-light records and require their historical viewer. For the current viewer, regenerate the fixture sources and packs using the native controls above before capturing them. The verifier requires Python with Pillow.
 
 ```powershell
 $fixtures = 'F:/MundusEngine/artifacts/lighting/local-shadow-priority/native-fixture-bc5d1fa'

@@ -24,7 +24,9 @@ class LocalSpot(unittest.TestCase):
             self.assertEqual(light["blocked"],[0]*3)
             self.assertEqual(light["offcone"],[0]*3)
             for v in VARIANTS:
-                source=json.loads((d/v/"source/local-lights/wall.json").read_bytes())["spot_lights"][0]
+                lights=json.loads((d/v/"source/local-lights/wall.json").read_bytes())
+                self.assertEqual((lights["version"],lights["point_lights"]),(2,[]))
+                source=lights["spot_lights"][0]
                 self.assertEqual(source["id"],"wall-spot")
                 self.assertEqual(source["lumens"],5_000_000)
             normal=json.loads((d/"normal.json").read_bytes())

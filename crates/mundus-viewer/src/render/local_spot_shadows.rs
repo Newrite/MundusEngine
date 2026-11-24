@@ -100,6 +100,12 @@ impl FadeMotion {
 }
 
 impl Policy {
+    pub(crate) fn admits(&self, entity: Entity, owner: Entity) -> bool {
+        self.active
+            .get(&entity)
+            .is_some_and(|lease| lease.owner == owner)
+    }
+
     // Unmanaged spots and stock admissions still use normal fog eligibility.
     pub(super) fn spot_can_supply_fog(&self, entity: Entity) -> bool {
         self.active
@@ -162,8 +168,11 @@ pub(crate) fn install(app: &mut App, config: LocalSpotShadows) {
         })
         .add_systems(
             PostUpdate,
-            (select, volumetric_fog::apply)
-                .chain()
+            (
+                select.before(crate::stream::local_lights::PublishLocalShadowCoverage),
+                volumetric_fog::apply
+                    .after(crate::stream::local_lights::PublishLocalShadowCoverage),
+            )
                 .after(VisibilitySystems::UpdateFrusta)
                 .after(VisibilitySystems::VisibilityPropagate)
                 .before(SimulationLightSystems::AssignLightsToClusters),
@@ -230,7 +239,10 @@ fn select(
     adapter: Option<Res<RenderAdapter>>,
     device: Option<Res<RenderDevice>>,
     mut lights: ManagedLights,
-    unmanaged: Query<&SpotLight, Without<ManagedSpot>>,
+    unmanaged: Query<
+        (&SpotLight, Option<&crate::stream::local_lights::RoomLight>),
+        Without<ManagedSpot>,
+    >,
 ) {
     let start = Instant::now();
     let views: Vec<_> = cameras
@@ -264,7 +276,11 @@ fn select(
         &map,
         adapter.as_deref().zip(device.as_deref()),
         !views.is_empty(),
-        unmanaged.iter().any(|spot| spot.shadow_maps_enabled),
+        unmanaged.iter().any(|(spot, room)| {
+            room.map_or(spot.shadow_maps_enabled, |room| {
+                room.unmanaged_request(spot.shadow_maps_enabled)
+            })
+        }),
     );
     let owners: BTreeMap<_, _> = stream
         .managed_spot_rooms()

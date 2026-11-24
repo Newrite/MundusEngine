@@ -1,6 +1,7 @@
 {
-  "version": 1,
+  "version": 2,
   "space": "witness",
+  "point_lights": [],
   "spot_lights": [
     {
       "id": "floodlight",

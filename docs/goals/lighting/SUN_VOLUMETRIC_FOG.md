@@ -86,7 +86,7 @@ Measure the opaque before-transparent GPU span and the paired main transparent p
 
 ## Authored spotlight
 
-An optional version 1 record at `local-lights/<space>.json` holds a space's spotlights. The same record is validated and staged by both cooked and loose worlds. The room owns the light entities and their render layer. The record includes the light's position, direction, sRGB color, lumens, range in meters, inner and outer cone angles in degrees, shadow flag and volumetric eligibility. `data/volumetric-spot-lab` supplies a complete example. The world index remains version 7.
+An optional version 2 record at `local-lights/<space>.json` holds a space's point lights and spotlights. The same record is validated and staged by both cooked and loose worlds. The room owns the light entities and their render layer. A spot supplies its position, direction, sRGB color, lumens, range in meters, inner and outer cone angles in degrees, shadow flag and volumetric eligibility. `data/volumetric-spot-lab` supplies a complete example. The world index remains version 8.
 
 `lighting.volumetric_fog.local_light_budget` defaults to 0. Set it to 1 to admit at most one shadowed, explicitly volumetric spotlight in the active view. Admission checks the main-view frustum, the configured fog range and the authored room layer. It ranks candidates by estimated luminance at the eye and breaks ties by authored ID. Room records can contain additional spotlights. The selected spotlight can illuminate fog in a room with no authored sun. Surface lighting uses the original Bevy spotlight and existing shadow-map allocation.
 
