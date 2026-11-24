@@ -1,0 +1,403 @@
+//! Prepared upper-tier bindings over the authenticated 256 m slab roster.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::{Arc, Weak};
+
+use bevy::{
+    camera::{
+        RenderTarget,
+        primitives::{Aabb, Frustum},
+        visibility::VisibilitySystems,
+    },
+    core_pipeline::prepass::DeferredPrepass,
+    prelude::*,
+    render::view::NoIndirectDrawing,
+    window::WindowRef,
+};
+use mundus_world::{
+    BaseAlpha, Bounds, PlacementPages, Pose,
+    hlod::{
+        HlodLevel, HlodNode,
+        node_packet::{
+            NodePacket, NodePacketBucket,
+            tier::{NodeTierBinding, NodeTierPayload, NodeTierPlan, NodeTierRun, NodeTierSlab},
+        },
+        selection::{HlodCoverage, HlodDistance},
+    },
+};
+
+use crate::{
+    Pilot, SceneIndex,
+    forest_spatial::{
+        ForestBoundsVisibility, ForestSpatialPrefetch, ForestSpatialTiers, ForestTierScope,
+    },
+    forest_tier_startup::{CurrentForestTiers, ForestTierStartup},
+    geometry::{MeshStream, forest::ForestMeshKey},
+    render::MainEye,
+    stream::Stream,
+};
+
+struct Layout {
+    node: HlodNode,
+    bounds: Option<Bounds>,
+    slabs: Vec<Arc<NodeTierSlab>>,
+    draws: BTreeMap<NodeTierBinding, Draw>,
+}
+
+struct Draw {
+    mesh: ForestMeshKey,
+    material: Material,
+    runs: BTreeMap<(usize, usize), Run>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Material {
+    color: [f32; 3],
+    alpha: BaseAlpha,
+    texture_slot: Option<usize>,
+}
+
+struct Run {
+    slab: usize,
+    rows: Range<usize>,
+    binding_rows: Range<u32>,
+    bounds: Bounds,
+}
+
+impl Run {
+    fn poses<'a>(&self, slabs: &'a [Arc<NodeTierSlab>]) -> &'a [Pose] {
+        &slabs[self.slab].packet().poses()[self.rows.clone()]
+    }
+}
+
+impl Layout {
+    fn current(
+        input: &CurrentForestTiers<'_>,
+        plan: &NodeTierPlan,
+        geometry: &MeshStream,
+        index: &SceneIndex,
+    ) -> Option<Self> {
+        if plan.request() != input.request
+            || geometry.forest_geometry_manifest() != Some(input.geometry_manifest)
+        {
+            return None;
+        }
+        let node = plan.node();
+        let slabs = plan
+            .slabs()
+            .iter()
+            .map(|expected| {
+                let node = HlodNode::new(HlodLevel::Cell256, expected.cell).ok()?;
+                let slab = input.slabs.get(&node)?;
+                (slab.receipt() == expected && slab.packet().matches_request(input.request))
+                    .then(|| slab.clone())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let draws = plan
+            .draws()
+            .iter()
+            .map(|draw| {
+                let mut bound = None;
+                let mut binding_cursor = 0u32;
+                let runs = draw
+                    .runs
+                    .iter()
+                    .map(|run| {
+                        let slab_index = usize::from(run.slab);
+                        let (value, rows) = bind_run(
+                            node.level(),
+                            slabs.get(slab_index)?,
+                            run,
+                            &draw.binding,
+                            geometry,
+                            index,
+                        )?;
+                        if bound.is_some_and(|previous| previous != value) {
+                            return None;
+                        }
+                        bound = Some(value);
+                        let end = binding_cursor.checked_add(run.rows.end - run.rows.start)?;
+                        let binding_rows = binding_cursor..end;
+                        binding_cursor = end;
+                        Some((
+                            (slab_index, rows.start),
+                            Run {
+                                slab: slab_index,
+                                rows,
+                                binding_rows,
+                                bounds: run.bounds,
+                            },
+                        ))
+                    })
+                    .collect::<Option<BTreeMap<_, _>>>()?;
+                let (mesh, material) = bound?;
+                (runs.len() == draw.runs.len()).then(|| {
+                    (
+                        draw.binding.clone(),
+                        Draw {
+                            mesh,
+                            material,
+                            runs,
+                        },
+                    )
+                })
+            })
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        (draws.len() == plan.draws().len()).then(|| Self {
+            node,
+            bounds: plan.bounds(),
+            slabs,
+            draws,
+        })
+    }
+
+    fn visibility(
+        &self,
+        spatial: ForestSpatialTiers<'_>,
+        frustum: &Frustum,
+        geometry: &MeshStream,
+    ) -> Option<Visibility> {
+        let classifier = |bounds| classify(frustum, bounds);
+        let mut result = Visibility::default();
+        let Some(proxy) = spatial.proxy(self.node, classifier) else {
+            return Some(result);
+        };
+        let mut all_inside = true;
+        let mut prior_binding = None;
+        let mut span_end = None;
+        let mut valid = true;
+        let cost = proxy.visit_visible_runs(classifier, |binding, item, slab| {
+            let Some(draw) = self.draws.get(binding) else {
+                valid = false;
+                return;
+            };
+            let Some(run) = draw
+                .runs
+                .get(&(usize::from(item.slab), item.rows.start as usize))
+            else {
+                valid = false;
+                return;
+            };
+            if !Arc::ptr_eq(slab, &self.slabs[run.slab]) {
+                valid = false;
+                return;
+            }
+            let rows = run.poses(&self.slabs).len() as u64;
+            let indices = rows * u64::from(binding.indices.get());
+            match draw.material.alpha {
+                BaseAlpha::Opaque {} => result.opaque_indices += indices,
+                BaseAlpha::Mask { .. } => result.mask_indices += indices,
+                BaseAlpha::Blend { .. } => valid = false,
+            }
+            if prior_binding != Some(binding) {
+                prior_binding = Some(binding);
+                span_end = None;
+                result.confirmed_mesh_bindings +=
+                    usize::from(geometry.confirmed_forest_geometry(draw.mesh).is_some());
+            }
+            if let Some(end) = span_end
+                && run.binding_rows.start < end
+            {
+                valid = false;
+            }
+            if span_end != Some(run.binding_rows.start) {
+                result.coalesced_ranges += 1;
+            }
+            span_end = Some(run.binding_rows.end);
+            all_inside &= classifier(run.bounds) == ForestBoundsVisibility::Inside;
+        });
+        let authored = spatial.authored_cost(self.node)?;
+        result.all_inside = all_inside && cost == authored && cost.rows != 0;
+        result.visible_bindings = cost.bindings;
+        result.canonical_ranges = cost.runs;
+        result.visible_rows = cost.rows;
+        (valid && result.opaque_indices + result.mask_indices == cost.indices).then_some(result)
+    }
+}
+
+fn lower_bucket<'a>(packet: &'a NodePacket, rows: &Range<usize>) -> Option<&'a NodePacketBucket> {
+    let index = packet
+        .buckets()
+        .partition_point(|bucket| bucket.parent.rows.end as usize <= rows.start);
+    let bucket = packet.buckets().get(index)?;
+    ((bucket.parent.rows.start as usize) <= rows.start
+        && rows.end <= bucket.parent.rows.end as usize)
+        .then_some(bucket)
+}
+
+fn bind_run(
+    level: HlodLevel,
+    slab: &NodeTierSlab,
+    run: &NodeTierRun,
+    expected: &NodeTierBinding,
+    geometry: &MeshStream,
+    index: &SceneIndex,
+) -> Option<((ForestMeshKey, Material), Range<usize>)> {
+    let rows = run.rows.start as usize..run.rows.end as usize;
+    let packet = slab.packet();
+    if rows.is_empty() || packet.poses().get(rows.clone()).is_none() {
+        return None;
+    }
+    let bucket = lower_bucket(packet, &rows)?;
+    if matches!(bucket.alpha, BaseAlpha::Blend { .. }) {
+        return None;
+    }
+    let base = packet
+        .bases()
+        .get(packet.members().get(rows.start)?.base as usize)?;
+    let (key, variant) = geometry.forest_geometry_variant(&base.id, level)?;
+    let mesh = &variant.asset.mesh;
+    if !variant.asset.matches_bucket(bucket)
+        || variant.asset.source_material != expected.material
+        || mesh.id != expected.mesh
+        || NodeTierPayload::from(variant.asset.mesh_body.resource()) != expected.mesh_body
+        || variant.level.variant_lod != expected.variant_lod as usize
+        || mesh.lods.get(variant.level.variant_lod)?.indices != expected.indices.get()
+    {
+        return None;
+    }
+    let texture_slot = match &bucket.texture {
+        Some((texture, _)) => Some(*index.2.textures.get(&texture.id)?),
+        None => None,
+    };
+    Some((
+        (
+            key,
+            Material {
+                color: bucket.color,
+                alpha: bucket.alpha,
+                texture_slot,
+            },
+        ),
+        rows,
+    ))
+}
+
+fn classify(frustum: &Frustum, bounds: Bounds) -> ForestBoundsVisibility {
+    let aabb = Aabb::from_min_max(Vec3::from_array(bounds.min), Vec3::from_array(bounds.max));
+    if frustum.contains_aabb_identity(&aabb) {
+        ForestBoundsVisibility::Inside
+    } else if frustum.intersects_obb_identity(&aabb) {
+        ForestBoundsVisibility::Intersecting
+    } else {
+        ForestBoundsVisibility::Outside
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Visibility {
+    all_inside: bool,
+    visible_bindings: usize,
+    confirmed_mesh_bindings: usize,
+    canonical_ranges: usize,
+    /// Contiguous spans if each binding resides in one gathered model buffer.
+    coalesced_ranges: usize,
+    visible_rows: u64,
+    opaque_indices: u64,
+    mask_indices: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Projection {
+    visibility: Option<Visibility>,
+    prefetch: Option<ForestSpatialPrefetch>,
+}
+
+struct Prepared {
+    eye: Entity,
+    source: Weak<PlacementPages>,
+    scope: ForestTierScope,
+    layouts: BTreeMap<HlodNode, Option<(Layout, Option<Projection>)>>,
+}
+
+pub(super) fn install_evidence(app: &mut App) {
+    if std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() != Ok("1") {
+        return;
+    }
+    app.add_systems(
+        PostUpdate,
+        observe
+            .after(VisibilitySystems::UpdateFrusta)
+            .run_if(resource_exists::<ForestTierStartup>),
+    );
+}
+
+fn observe(
+    startup: Res<ForestTierStartup>,
+    stream: Res<Stream>,
+    geometry: Res<MeshStream>,
+    index: Res<SceneIndex>,
+    pilot: Res<Pilot>,
+    eye: Query<
+        (Entity, &Camera, &RenderTarget, &GlobalTransform, &Frustum),
+        (
+            With<MainEye>,
+            With<DeferredPrepass>,
+            With<NoIndirectDrawing>,
+        ),
+    >,
+    mut prepared: Local<Option<Prepared>>,
+) {
+    let Ok((camera, view, target, transform, frustum)) = eye.single() else {
+        *prepared = None;
+        return;
+    };
+    if !view.is_active || !matches!(target, RenderTarget::Window(WindowRef::Primary)) {
+        *prepared = None;
+        return;
+    }
+    let current = startup.with_current_tiers(&stream, |input| {
+        let Some(spatial) = input.spatial else { return false };
+        if input.space != pilot.space || geometry.forest_geometry_manifest() != Some(input.geometry_manifest) {
+            return false;
+        }
+        let same = prepared.as_ref().is_some_and(|previous| previous.eye == camera
+            && previous.source.as_ptr() == Arc::as_ptr(input.source)
+            && previous.scope == spatial.scope());
+        if !same {
+            *prepared = Some(Prepared {
+                eye: camera,
+                source: Arc::downgrade(input.source),
+                scope: spatial.scope(),
+                layouts: BTreeMap::new(),
+            });
+        }
+        let Some(prepared) = prepared.as_mut() else { return false };
+        // The worker bounds the closure. Bind one authored plan per update.
+        if let Some((&node, plan)) = input.plans.iter().find(|(node, _)| {
+            matches!(node.level(), HlodLevel::Cell512 | HlodLevel::Cell1024) && !prepared.layouts.contains_key(node)
+        }) {
+            let layout = Layout::current(&input, plan, &geometry, &index);
+            if layout.is_none() {
+                warn!(?node, request = ?input.request, "forest upper layout unavailable");
+            }
+            prepared.layouts.insert(node, layout.map(|layout| (layout, None)));
+        }
+        for (layout, previous) in prepared.layouts.values_mut().filter_map(Option::as_mut) {
+            let projected = Projection {
+                visibility: layout.visibility(spatial, frustum, &geometry),
+                prefetch: spatial.select::<()>(
+                    layout.node, transform.translation().to_array(), HlodCoverage::Source,
+                    |bounds| classify(frustum, bounds), |_| None,
+                ).ok().flatten().and_then(|selected| selected.prefetch),
+            };
+            if *previous != Some(projected) {
+                *previous = Some(projected);
+                info!(
+                    ?camera,
+                    room = ?input.room,
+                    node = ?layout.node,
+                    request = ?input.request,
+                    distance = ?layout.bounds.and_then(|bounds| HlodDistance::to_bounds(transform.translation().to_array(), bounds).ok()),
+                    ?projected,
+                    "forest upper authored run candidates"
+                );
+            }
+        }
+        true
+    });
+    if current != Some(true) {
+        *prepared = None;
+    }
+}

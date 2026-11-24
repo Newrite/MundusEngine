@@ -1,5 +1,7 @@
 //! One normal player-eye forest frontier backed by the current packed placement source.
 
+mod upper;
+
 use std::{
     num::NonZeroU64,
     sync::{
@@ -494,6 +496,7 @@ pub(crate) fn install(app: &mut App) {
                     .before(RenderSystems::Cleanup),
             ),
         );
+    upper::install_evidence(app);
 }
 
 #[expect(

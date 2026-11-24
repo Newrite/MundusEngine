@@ -44,6 +44,10 @@ pub(super) struct ForestMeshes {
 }
 
 impl MeshStream {
+    pub(crate) fn forest_geometry_manifest(&self) -> Option<ResourceFingerprint> {
+        Some(self.forest.as_ref()?.catalog.fingerprint())
+    }
+
     /// Install one authored catalog from the stream's current packed source snapshot.
     /// Ordinary mesh slots and their pinned final tiers remain those of WorldIndex.
     pub(crate) fn install_forest_geometry(&mut self, catalog: ForestGeometry) -> io::Result<()> {
