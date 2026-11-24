@@ -1928,7 +1928,7 @@ mod tests {
             );
             assert_eq!(
                 route.camera().translation,
-                [28., height.unwrap_or(14.) as f32, 260.]
+                [west as f32, altitude as f32, 260.]
             );
         }
     }
