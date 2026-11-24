@@ -9,6 +9,14 @@ fn capacity(transient_free: u64, steady_free: u64, other_can_downgrade: bool) ->
     }
 }
 
+fn limits(read_bytes: u64, device_dimension: u32) -> AdmissionLimits<'static> {
+    AdmissionLimits {
+        read_bytes,
+        device_dimension,
+        staging: None,
+    }
+}
+
 #[test]
 fn admission_includes_old_allocations_integrity_reads_and_device_limit() {
     let layout = TextureLayout::new(256, 128).unwrap();
@@ -21,13 +29,18 @@ fn admission_includes_old_allocations_integrity_reads_and_device_limit() {
         layout,
         0,
         capacity(budget - retained, budget, false),
-        u64::MAX,
-        8192,
+        limits(u64::MAX, 8192),
     )
     .unwrap();
     assert_eq!(a.mip, 1);
     assert_eq!(a.payload, coarse_bytes);
-    let smaller = admit(layout, 0, capacity(u64::MAX, u64::MAX, false), u64::MAX, 32).unwrap();
+    let smaller = admit(
+        layout,
+        0,
+        capacity(u64::MAX, u64::MAX, false),
+        limits(u64::MAX, 32),
+    )
+    .unwrap();
     assert_eq!(smaller.mip, 3);
     let last = layout.tail(layout.mip_count() - 1).unwrap();
     let min_read = Vfs::range_read_bound(last.range, full).unwrap();
@@ -37,12 +50,11 @@ fn admission_includes_old_allocations_integrity_reads_and_device_limit() {
             layout,
             0,
             capacity(u64::MAX, u64::MAX, false),
-            min_read - 1,
-            8192
+            limits(min_read - 1, 8192),
         )
         .is_none()
     );
-    assert!(admit(layout, 0, capacity(3, 3, false), u64::MAX, 8192).is_none());
+    assert!(admit(layout, 0, capacity(3, 3, false), limits(u64::MAX, 8192)).is_none());
 }
 
 #[test]
@@ -50,7 +62,7 @@ fn a_saturated_budget_preserves_one_replacement_until_all_tiers_are_terminal() {
     let layout = TextureLayout::new(256, 256).unwrap();
     let full = layout.byte_len();
     let last = layout.mip_count() - 1;
-    let select = |mip, gpu| admit(layout, mip, gpu, u64::MAX, 8192).map(|a| a.mip);
+    let select = |mip, gpu| admit(layout, mip, gpu, limits(u64::MAX, 8192)).map(|a| a.mip);
 
     // At exactly the full chain size, mip 0 would leave no room to replace it.
     assert_eq!(select(0, capacity(full, full, false)), Some(1));
@@ -299,8 +311,48 @@ fn observe_upload(textures: &mut TextureStream) {
     let upload = textures.upload.as_mut().unwrap();
     upload.stage.confirmed = Some(TextureId::new());
     if let Some(memory) = &mut upload.memory {
-        memory.confirm();
+        drop(memory.confirm_upload(0, 0)); // Model submission completion.
     }
+}
+
+#[test]
+fn host_staging_limits_the_selected_tail_until_the_upload_fence() {
+    let (_dir, textures) = scheduler(false, 300, &[0; 2]);
+    let (account, _) = crate::memory::install(
+        &mut App::new(),
+        crate::memory::Settings {
+            fallback_host_bytes: NonZeroU64::new(1000).unwrap(),
+            ..Default::default()
+        },
+    );
+    let mut textures = textures.with_memory(account.clone());
+    let mut images = Assets::default();
+    textures.schedule();
+    let read = textures.read.as_ref().unwrap();
+    assert_eq!((read.tier.slot, read.tier.mip), (0, 1));
+    // The 2x2 tail has 20 source bytes and three 256-byte upload rows.
+    assert_eq!(account.host_headroom(0, false), 1000 - 788);
+    await_read(&textures);
+    textures.poll_jobs(&mut images).unwrap();
+    assert_eq!(account.host_headroom(0, false), 1000 - 788);
+    let upload = textures.upload.as_mut().unwrap();
+    upload.stage.confirmed = Some(TextureId::new());
+    let upload_staging = upload
+        .memory
+        .as_mut()
+        .unwrap()
+        .confirm_upload(0, 0)
+        .unwrap();
+    assert_eq!(account.host_headroom(0, false), 1000 - 768);
+    textures.poll_jobs(&mut images).unwrap();
+
+    textures.schedule();
+    assert!(textures.read.is_none()); // Even the terminal tail needs 260 bytes.
+    drop(upload_staging);
+    assert_eq!(account.host_headroom(0, false), 1000);
+    textures.schedule();
+    let read = textures.read.as_ref().unwrap();
+    assert_eq!((read.tier.slot, read.tier.mip), (1, 1));
 }
 
 #[test]
@@ -337,7 +389,7 @@ fn active_pressure_replacement_preserves_the_incumbent_until_current_authored_up
     );
     let original = textures.confirmed_tail(2).unwrap();
     assert_eq!(textures.reserved(), 252);
-    mesh.set_coverage_need(Some(112)); // 64 bytes of unmet reclaim.
+    mesh.set_staged_coverage_need(Some((112, 0))); // 64 bytes of unmet reclaim.
 
     textures.schedule();
     let request = textures.read.as_ref().unwrap();
@@ -375,11 +427,11 @@ fn active_pressure_replacement_preserves_the_incumbent_until_current_authored_up
     assert!(!textures.shadow_tail_bytes_tainted(2));
     assert_eq!(textures.retired[0].image, original.0);
     assert_eq!(textures.reserved(), 272);
-    assert!(mesh.reserve_coverage(112).is_none());
+    assert!(mesh.reserve_coverage_staged(112, 0, 0).is_none());
     textures.retired.clear(); // The incumbent's lease returns at this fence.
     textures.schedule();
     assert!(textures.read.is_none());
-    let coverage = mesh.reserve_coverage(112).unwrap();
+    let coverage = mesh.reserve_coverage_staged(112, 0, 0).unwrap();
     assert_eq!(textures.reserved(), 188);
 
     drop(coverage);

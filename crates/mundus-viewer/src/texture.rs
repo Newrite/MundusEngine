@@ -27,7 +27,7 @@ use bevy::{
         MainWorld,
         render_asset::{ExtractedAssets, RenderAssets},
         render_resource::TextureId,
-        renderer::RenderDevice,
+        renderer::{RenderAdapter, RenderDevice},
         texture::GpuImage,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -40,6 +40,10 @@ pub use crate::residency::Budgets;
 use crate::{
     Pilot,
     config::texture_retention::TextureRetention,
+    memory::{
+        Account,
+        staging::{self, TextureRowPitch},
+    },
     stream::{
         PlacementDemand, Stream,
         forest_projection::{ForestProjectionCache, ForestProjectionPass},
@@ -96,12 +100,82 @@ impl Metadata {
     }
 }
 
-/// One request reserves both a complete replacement GPU texture and a single read.
+/// One request reserves a complete GPU texture and its read and upload staging.
 struct Admission {
     mip: u32,
     tail: MipTail,
     payload: u64,
     read_bound: u64,
+    staging: Option<StagingBytes>,
+}
+
+struct StagingBytes {
+    host_peak: u64,
+    upload: u64,
+}
+
+enum StagingPurpose {
+    Ordinary,
+    Coverage,
+    Replacement,
+}
+
+#[derive(Clone, Copy)]
+struct AdmissionLimits<'a> {
+    read_bytes: u64,
+    device_dimension: u32,
+    staging: Option<(&'a Account, TextureRowPitch)>,
+}
+
+impl AdmissionLimits<'_> {
+    fn stage(
+        self,
+        layout: TextureLayout,
+        mut admission: Admission,
+        purpose: StagingPurpose,
+    ) -> Option<Admission> {
+        if let Some((account, row_pitch)) = self.staging {
+            let headroom = match purpose {
+                StagingPurpose::Ordinary => Some(account.host_headroom(admission.payload, false)),
+                StagingPurpose::Coverage => None,
+                StagingPurpose::Replacement => Some(account.host_headroom(admission.payload, true)),
+            };
+            if headroom.is_some_and(|bytes| admission.payload > bytes) {
+                return None;
+            }
+            let read =
+                Vfs::range_read_memory_bound(admission.tail.range.clone(), layout.byte_len())?;
+            let cost = staging::texture(&admission.tail, read, row_pitch)?;
+            let host_peak = cost.host_peak_bytes()?;
+            if !headroom.map_or_else(
+                || account.can_request_coverage(admission.payload, host_peak),
+                |bytes| host_peak <= bytes,
+            ) {
+                return None;
+            }
+            admission.staging = Some(StagingBytes {
+                host_peak,
+                upload: cost.gpu_upload_bytes,
+            });
+        }
+        Some(admission)
+    }
+
+    fn tails(self, layout: TextureLayout, desired: u32) -> impl Iterator<Item = Admission> {
+        (desired..layout.mip_count()).filter_map(move |mip| {
+            let tail = layout.tail(mip)?;
+            let payload = tail.range.end - tail.range.start;
+            let read_bound = Vfs::range_read_bound(tail.range.clone(), layout.byte_len())?;
+            (read_bound <= self.read_bytes && tail.width.max(tail.height) <= self.device_dimension)
+                .then_some(Admission {
+                    mip,
+                    tail,
+                    payload,
+                    read_bound,
+                    staging: None,
+                })
+        })
+    }
 }
 
 // Every RGBA8 chain ends in a four-byte, 1Г—1 tail. With one upload at a
@@ -134,31 +208,12 @@ fn admit(
     layout: TextureLayout,
     desired: u32,
     gpu: GpuCapacity,
-    read_limit: u64,
-    device_dimension: u32,
+    limits: AdmissionLimits<'_>,
 ) -> Option<Admission> {
-    admissions(layout, desired, read_limit, device_dimension).find(|a| gpu.fits(a.payload))
-}
-
-fn admissions(
-    layout: TextureLayout,
-    desired: u32,
-    read_limit: u64,
-    device_dimension: u32,
-) -> impl Iterator<Item = Admission> {
-    (desired..layout.mip_count()).filter_map(move |mip| {
-        let tail = layout.tail(mip)?;
-        let payload = tail.range.end - tail.range.start;
-        let read_bound = Vfs::range_read_bound(tail.range.clone(), layout.byte_len())?;
-        (read_bound <= read_limit && tail.width.max(tail.height) <= device_dimension).then_some(
-            Admission {
-                mip,
-                tail,
-                payload,
-                read_bound,
-            },
-        )
-    })
+    limits
+        .tails(layout, desired)
+        .filter(|a| gpu.fits(a.payload))
+        .find_map(|a| limits.stage(layout, a, StagingPurpose::Ordinary))
 }
 
 pub(crate) struct StartupMip<'a> {
@@ -299,6 +354,7 @@ pub struct TextureStream {
     budgets: Budgets,
     memory: Option<crate::memory::Account>,
     device_dimension: u32,
+    row_pitch: TextureRowPitch,
     delay: Duration,
     frame: u64,
     trace: Option<BufWriter<TraceFile>>,
@@ -352,6 +408,7 @@ impl TextureStream {
             memory: None,
             delay,
             device_dimension: 0,
+            row_pitch: TextureRowPitch::FALLBACK,
             frame: 0,
             trace,
             trace_error: None,
@@ -375,6 +432,17 @@ impl TextureStream {
         self.memory
             .as_ref()
             .map_or(self.budgets.gpu_bytes, crate::memory::Account::allowance)
+    }
+
+    fn admission_limits(&self) -> AdmissionLimits<'_> {
+        AdmissionLimits {
+            read_bytes: self.budgets.read_bytes,
+            device_dimension: self.device_dimension,
+            staging: self
+                .memory
+                .as_ref()
+                .map(|account| (account, self.row_pitch)),
+        }
     }
 
     pub(crate) fn has_memory_standby(&self) -> bool {
@@ -902,7 +970,7 @@ impl TextureStream {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.schedule").entered();
         if let Some(account) = &self.memory {
-            account.set_coverage_need(None);
+            account.set_staged_coverage_need(None);
         }
         let speculative = self.upload.is_some();
         if self.read.is_some() || (speculative && !self.read_ahead) || self.device_dimension == 0 {
@@ -995,13 +1063,7 @@ impl TextureStream {
                 steady_free,
                 other_can_downgrade: active_can_downgrade > 0 || pending_can_downgrade,
             };
-            let selected = admit(
-                meta.layout,
-                desired,
-                capacity,
-                self.budgets.read_bytes,
-                self.device_dimension,
-            );
+            let selected = admit(meta.layout, desired, capacity, self.admission_limits());
             let idle_bytes = self.idle_shadow_tails.bytes + self.held_textures.bytes;
             let idle_nonterminal =
                 self.idle_shadow_tails.nonterminal + self.held_textures.nonterminal;
@@ -1018,18 +1080,13 @@ impl TextureStream {
                     other_can_downgrade: active_can_downgrade > idle_nonterminal
                         || pending_can_downgrade,
                 };
-                if let Some(better) = admit(
-                    meta.layout,
-                    desired,
-                    without_idle,
-                    self.budgets.read_bytes,
-                    self.device_dimension,
-                )
-                .filter(|a| {
-                    (a.mip == desired || !speculative)
-                        && selected.as_ref().is_none_or(|held| held.mip > a.mip)
-                        && current.is_none_or(|old| old < desired || old > a.mip)
-                }) {
+                if let Some(better) =
+                    admit(meta.layout, desired, without_idle, self.admission_limits()).filter(|a| {
+                        (a.mip == desired || !speculative)
+                            && selected.as_ref().is_none_or(|held| held.mip > a.mip)
+                            && current.is_none_or(|old| old < desired || old > a.mip)
+                    })
+                {
                     // Retired space is potential admission only. The physical
                     // grant remains charged until RenderAssets releases it.
                     self.release_idle_for_camera(
@@ -1052,14 +1109,34 @@ impl TextureStream {
                 if self.blocked.insert(slot, desired) != Some(desired) {
                     self.note("budget_hold", slot, Some(desired), 0, None);
                 }
+                if !speculative
+                    && current.is_none()
+                    && demand.main.is_some()
+                    && let Some(minimum) = self.minimum_coverage_admission(slot)
+                {
+                    // A GPU fitting in the ordinary allowance can still need
+                    // unified memory reclaimed before its host staging fits.
+                    if !self.request_minimum_coverage(slot, demand, minimum) {
+                        self.schedule_pressure_replacement();
+                    }
+                    return;
+                }
                 continue;
             }
             let selected = selected.expect("admissible tier");
             let memory = if let Some(account) = &self.memory {
+                let staged = selected
+                    .staging
+                    .as_ref()
+                    .expect("managed admission stages bytes");
                 let lease = if current.is_none() && demand.main.is_some() {
-                    account.reserve_coverage(selected.payload)
+                    account.reserve_coverage_staged(
+                        selected.payload,
+                        staged.host_peak,
+                        staged.upload,
+                    )
                 } else {
-                    account.reserve(selected.payload)
+                    account.reserve_staged(selected.payload, staged.host_peak, staged.upload)
                 };
                 let Some(lease) = lease else {
                     return;
@@ -1074,23 +1151,58 @@ impl TextureStream {
     }
 
     fn schedule_minimum_coverage(&mut self) -> bool {
-        let Some(account) = &self.memory else { return false };
+        let Some(account) = &self.memory else {
+            return false;
+        };
         if account.allows_growth() && account.coverage_free() >= 2 * TERMINAL_BYTES {
             return false;
         }
-        let coverage = self.demands.iter()
+        let coverage = self
+            .demands
+            .iter()
             .filter(|(slot, demand)| demand.main.is_some() && !self.resident.contains_key(slot))
             .filter_map(|(&slot, demand)| {
-                let layout = self.metadata[slot].layout;
-                let minimum = admissions(layout, layout.mip_count() - 1,
-                    self.budgets.read_bytes, self.device_dimension).next()?;
-                (minimum.payload <= account.budget()).then_some((slot, *demand, minimum))
+                Some((slot, *demand, self.minimum_coverage_admission(slot)?))
             })
             .max_by_key(|(slot, demand, _)| (demand.pixels, std::cmp::Reverse(*slot)));
-        let Some((slot, demand, minimum)) = coverage else { return false };
-        account.set_coverage_need(Some(minimum.payload));
-        let Some(lease) = account.reserve_coverage(minimum.payload) else { return false };
-        self.start_read(slot, demand.requested().expect("active primary demand"), minimum, Some(lease), None);
+        let Some((slot, demand, minimum)) = coverage else {
+            return false;
+        };
+        self.request_minimum_coverage(slot, demand, minimum)
+    }
+
+    fn minimum_coverage_admission(&self, slot: usize) -> Option<Admission> {
+        self.memory.as_ref()?;
+        let layout = self.metadata[slot].layout;
+        let limits = self.admission_limits();
+        let minimum = limits.tails(layout, layout.mip_count() - 1).next()?;
+        limits.stage(layout, minimum, StagingPurpose::Coverage)
+    }
+
+    fn request_minimum_coverage(
+        &mut self,
+        slot: usize,
+        demand: Demand,
+        minimum: Admission,
+    ) -> bool {
+        let account = self.memory.as_ref().expect("managed coverage");
+        let staged = minimum
+            .staging
+            .as_ref()
+            .expect("managed admission stages bytes");
+        account.set_staged_coverage_need(Some((minimum.payload, staged.host_peak)));
+        let Some(lease) =
+            account.reserve_coverage_staged(minimum.payload, staged.host_peak, staged.upload)
+        else {
+            return false;
+        };
+        self.start_read(
+            slot,
+            demand.requested().expect("active primary demand"),
+            minimum,
+            Some(lease),
+            None,
+        );
         true
     }
 
@@ -1107,6 +1219,7 @@ impl TextureStream {
             tail,
             payload: bytes,
             read_bound,
+            ..
         } = admission;
         let meta = &self.metadata[slot];
         let key = meta.asset.key.clone();
@@ -1266,12 +1379,22 @@ pub fn observe_gpu(
     extracted: Res<ExtractedAssets<GpuImage>>,
     images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
+    adapter: Option<Res<RenderAdapter>>,
     queue: Res<bevy::render::renderer::RenderQueue>,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.ack.texture").entered();
     let mut textures = world.resource_mut::<TextureStream>();
     textures.device_dimension = device.limits().max_texture_dimension_2d;
+    let row_pitch = match adapter {
+        Some(adapter) if adapter.is_changed() => TextureRowPitch::for_adapter(&adapter),
+        Some(_) => textures.row_pitch,
+        None => TextureRowPitch::FALLBACK,
+    };
+    if row_pitch != textures.row_pitch {
+        textures.row_pitch = row_pitch;
+        textures.pressure_scan = PressureScan::default();
+    }
     let uploaded = textures.upload.as_ref().and_then(|job| {
         if job.stage.confirmed.is_some() {
             return None;
@@ -1286,22 +1409,22 @@ pub fn observe_gpu(
             tail::matches_tail(gpu, &tail),
         ))
     });
+    let mut completed_upload = None;
+    let mut invalid_descriptor = false;
     if let Some((slot, mip, id, valid)) = uploaded {
         let upload = textures.upload.as_mut().expect("observed upload");
         if !valid && upload.replacement.is_none() {
-            error!("GPU texture descriptor differs from requested mip tail");
-            world.write_message(AppExit::error());
-            return;
-        }
-        // An invalid replacement still owns an observed GPU image. Discard it
-        // through the ordinary retirement path and preserve the incumbent.
-        if !valid {
+            invalid_descriptor = true;
+        } else if !valid {
             warn!(slot, mip, "discarding an invalid GPU texture replacement");
         }
+        // A stale or invalid upload still needs its upload staging and GPU
+        // allocation accounted through the respective completion fences.
         upload.stale |= !valid;
         upload.stage.confirmed = Some(id);
         if let Some(lease) = &mut upload.memory {
-            lease.confirm();
+            // Render-only images have no retained CPU sidecar.
+            completed_upload = lease.confirm_upload(0, 0);
         }
         let event = if valid { "gpu_ready" } else { "gpu_invalid" };
         textures.note(event, slot, Some(mip), 0, Some(id));
@@ -1326,7 +1449,11 @@ pub fn observe_gpu(
             );
         }
     }
-    if !released.is_empty() {
-        queue.on_submitted_work_done(move || drop(released));
+    if completed_upload.is_some() || !released.is_empty() {
+        queue.on_submitted_work_done(move || drop((completed_upload, released)));
+    }
+    if invalid_descriptor {
+        error!("GPU texture descriptor differs from requested mip tail");
+        world.write_message(AppExit::error());
     }
 }

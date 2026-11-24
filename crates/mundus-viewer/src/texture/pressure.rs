@@ -4,7 +4,8 @@ use std::{
 };
 
 use super::{
-    Admission, Allocation, Demand, Entity, Image, TERMINAL_BYTES, TextureStream, admissions,
+    Admission, AdmissionLimits, Allocation, Demand, Entity, Image, StagingPurpose, TERMINAL_BYTES,
+    TextureStream,
 };
 use bevy::asset::AssetId;
 use mundus_world::TextureLayout;
@@ -61,7 +62,7 @@ pub(super) struct PressureScan {
     after: Option<usize>,
     best: Option<Candidate>,
     skipped: Option<usize>,
-    exhausted_headroom: Option<u64>,
+    exhausted_headroom: Option<(u64, u64)>,
 }
 
 impl PressureScan {
@@ -74,19 +75,20 @@ impl PressureScan {
     }
 }
 
-pub(super) fn admit_replacement(
+fn admit_replacement(
     layout: TextureLayout,
     first_mip: u32,
     old_bytes: u64,
     pressure: u64,
     headroom: u64,
-    read_limit: u64,
-    device_dimension: u32,
+    limits: AdmissionLimits<'_>,
 ) -> Option<Admission> {
     let max_saving = old_bytes.checked_sub(TERMINAL_BYTES)?;
     let target = headroom.min(old_bytes - pressure.min(max_saving));
-    admissions(layout, first_mip, read_limit, device_dimension)
-        .find(|a| a.payload <= target && a.payload < old_bytes)
+    limits
+        .tails(layout, first_mip)
+        .filter(|a| a.payload <= target && a.payload < old_bytes)
+        .find_map(|a| limits.stage(layout, a, StagingPurpose::Replacement))
 }
 
 impl TextureStream {
@@ -95,8 +97,13 @@ impl TextureStream {
             return false;
         };
         let pressure = account.pressure();
+        if pressure == 0 || self.has_memory_standby() {
+            self.pressure_scan = PressureScan::default();
+            return false;
+        }
         let headroom = account.replacement_headroom();
-        if pressure == 0 || headroom < TERMINAL_BYTES || self.has_memory_standby() {
+        let host_headroom = account.host_headroom(0, true);
+        if headroom < TERMINAL_BYTES || host_headroom < TERMINAL_BYTES {
             self.pressure_scan = PressureScan::default();
             return false;
         }
@@ -104,7 +111,7 @@ impl TextureStream {
         let scan = &mut self.pressure_scan;
         if scan
             .exhausted_headroom
-            .is_some_and(|previous| headroom <= previous)
+            .is_some_and(|(gpu, host)| headroom <= gpu && host_headroom <= host)
         {
             return false;
         }
@@ -114,12 +121,20 @@ impl TextureStream {
             if demand.and_then(|d| d.requested()) != Some(best.requested)
                 || !best.replacement.is_current(self.demand_room, demand, old)
                 || best.admission.payload > headroom
+                || best.admission.staging.as_ref().is_none_or(|staged| {
+                    staged.host_peak > account.host_headroom(best.admission.payload, true)
+                })
             {
                 scan.skipped = Some(best.slot);
                 scan.best = None;
             }
         }
 
+        let limits = AdmissionLimits {
+            read_bytes: self.budgets.read_bytes,
+            device_dimension: self.device_dimension,
+            staging: Some((account, self.row_pitch)),
+        };
         let start = scan.after.map_or(Unbounded, Excluded);
         let mut residents = self.resident.range((start, Unbounded));
         for (&slot, old) in residents.by_ref().take(RESIDENTS_PER_UPDATE) {
@@ -151,8 +166,7 @@ impl TextureStream {
                 old.tier.bytes,
                 pressure,
                 headroom,
-                self.budgets.read_bytes,
-                self.device_dimension,
+                limits,
             ) else {
                 continue;
             };
@@ -182,14 +196,23 @@ impl TextureStream {
         let completed = std::mem::take(scan);
         let Some(candidate) = completed.best else {
             if completed.skipped.is_none() {
-                scan.exhausted_headroom = Some(headroom);
+                scan.exhausted_headroom = Some((headroom, host_headroom));
             }
             return false;
         };
         let old = &self.resident[&candidate.slot];
         let incumbent = old.memory.as_ref().expect("candidate resident lease");
-        let Some(memory) = account.reserve_replacement(candidate.admission.payload, incumbent)
-        else {
+        let staged = candidate
+            .admission
+            .staging
+            .as_ref()
+            .expect("managed admission stages bytes");
+        let Some(memory) = account.reserve_replacement_staged(
+            candidate.admission.payload,
+            staged.host_peak,
+            staged.upload,
+            incumbent,
+        ) else {
             self.pressure_scan.skipped = Some(candidate.slot);
             return false;
         };
