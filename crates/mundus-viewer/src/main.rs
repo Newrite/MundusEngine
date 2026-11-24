@@ -894,6 +894,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     });
     let mut app = App::new();
     let (texture_memory, mesh_memory) = memory::install(&mut app, settings.memory);
+    let terrain_memory = app
+        .world()
+        .resource::<memory::Memory>()
+        .account(memory::Consumer::Terrain, memory::BackingKind::Dedicated);
     #[cfg(not(target_arch = "wasm32"))]
     memory::install_pressure_route(
         &mut app,
@@ -983,6 +987,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             settings.load_delay,
             output,
         )?
+        .with_memory(terrain_memory)
         .with_coarse_jobs(settings.terrain_coarse_jobs)
         .with_edit_capture_budget(settings.terrain_edit_capture_budget_us)
         .with_residency_budget(settings.terrain_residency_budget_us)

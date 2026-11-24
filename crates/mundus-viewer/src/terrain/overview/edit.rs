@@ -104,6 +104,7 @@ impl Overview {
         snapshot: Arc<TerrainGeometrySnapshot>,
         vfs: &Arc<Vfs>,
         delay: Duration,
+        lease: Option<super::super::Lease>,
     ) -> io::Result<()> {
         let old = &self.rooms[space].1.assets[&key];
         let ticket = Ticket {
@@ -116,7 +117,7 @@ impl Overview {
             view: if room.main { "main" } else { "portal" },
             ..old.ticket.clone()
         };
-        self.spawn(ticket, room, vfs, delay, Some(Ok(snapshot)))
+        self.spawn(ticket, room, vfs, delay, Some(Ok(snapshot)), lease)
     }
     pub(in crate::terrain) fn discard_edit(&mut self, root: Entity) -> io::Result<usize> {
         self.edit_failed.remove(&root);

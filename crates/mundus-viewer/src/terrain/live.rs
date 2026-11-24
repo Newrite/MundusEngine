@@ -72,6 +72,7 @@ pub(super) struct Owner {
 }
 
 struct Plan {
+    sample_leases: BTreeMap<Product, super::Lease>,
     verified: BTreeMap<Product, [u8; 32]>,
     owners: BTreeMap<Product, Owner>,
     inspect: VecDeque<Product>,
@@ -84,6 +85,7 @@ struct Plan {
 impl Plan {
     fn new(owners: BTreeMap<Product, Owner>) -> Self {
         Self {
+            sample_leases: Default::default(),
             verified: default(),
             inspect: owners.keys().copied().collect(),
             owners,
@@ -317,6 +319,7 @@ impl TerrainStream {
         samples: Vec<TerrainSampleChange>,
     ) -> io::Result<()> {
         self.cancel_live(name)?;
+        self.overview.invalidate_dormant_root(name)?;
         let room = self.rooms.get_mut(name).unwrap();
         let fresh = room.pages.is_empty()
             && !self
@@ -585,6 +588,13 @@ impl TerrainStream {
                 }
                 return Ok(());
             }
+            let members = p.queued.keys().map(|key| (*key, p.owners[key].cost));
+            let total = members.clone().map(|(_, cost)| cost.sample_bytes()).sum();
+            let Ok(leases) = self.samples.reserve_cut(total, members, true) else {
+                self.rooms.get_mut(name).unwrap().live.phase = EditPhase::Held;
+                return Ok(());
+            };
+            p.sample_leases = leases;
             self.reserved += near;
             self.overview.reserve_edit(far);
             p.admitted = true;
@@ -603,7 +613,11 @@ impl TerrainStream {
             r.cost = p.owners[&k].cost;
             r.edit_epoch = room.live.epoch;
             r.view = if room.main { "main" } else { "portal" };
-            self.start_snapshot(r, Some(Ok(p.queued.remove(&k).unwrap())))?;
+            self.start_snapshot(
+                r,
+                Some(Ok(p.queued.remove(&k).unwrap())),
+                p.sample_leases.remove(&k),
+            )?;
         }
         let room = &self.rooms[name];
         if self.overview.has_worker_slot()
@@ -620,6 +634,7 @@ impl TerrainStream {
                 p.queued.remove(&k).unwrap(),
                 &self.vfs,
                 self.delay,
+                p.sample_leases.remove(&k),
             )?;
         }
         for (&k, &hash) in &p.changed {

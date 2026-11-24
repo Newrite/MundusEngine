@@ -47,7 +47,11 @@ fn test_buffer(
         images,
         materials,
     }
-    .surface(streamed::Page::new(vertices, vec![0, 1, 2]).unwrap(), None)
+    .surface(
+        streamed::Page::new(vertices, vec![0, 1, 2]).unwrap(),
+        None,
+        None,
+    )
 }
 
 pub(super) struct Fixture {
@@ -168,6 +172,7 @@ impl Fixture {
             cost,
         };
         self.terrain.job = Some(Job {
+            sample_lease: None,
             request,
             stale: false,
             directional: false,
@@ -746,6 +751,7 @@ fn terrain_spawn_capture_waits_for_the_visible_gpu_confirmed_fine_page() {
     };
     f.terrain.reserved += request.cost.gpu;
     f.terrain.job = Some(Job {
+        sample_lease: None,
         request,
         stale: false,
         directional: false,
@@ -782,6 +788,7 @@ fn canceled_upload_stays_stale_if_the_eye_returns_before_gpu_confirmation() {
     let pinned = f.terrain.reserved;
     f.terrain.reserved += request.cost.gpu;
     f.terrain.job = Some(Job {
+        sample_lease: None,
         request,
         stale: false,
         directional: false,

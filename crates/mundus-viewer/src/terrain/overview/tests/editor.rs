@@ -304,6 +304,58 @@ fn signed_zero_replacements_keep_original_bits_until_both_ledgers_publish() {
 }
 
 #[test]
+fn shared_headroom_admits_the_whole_live_seam_before_either_worker_starts() {
+    use crate::memory::{self, BackingKind, Consumer, Memory};
+    let mut h = Harness::new();
+    let mut app = App::new();
+    let (competing, _) = memory::install(&mut app, Default::default());
+    let account = app
+        .world()
+        .resource::<Memory>()
+        .account(Consumer::Terrain, BackingKind::Dedicated);
+    h.f.terrain = h.f.terrain.with_memory(account);
+    let old = (h.near(), h.fallback());
+    let room = &h.f.terrain.rooms["yard"];
+    let near_bytes = room.source.coarse_cost([0, 0]).sample_bytes();
+    let far_bytes = room
+        .source
+        .overview_cost(TerrainTile {
+            level: 0,
+            coord: [0, 0],
+        })
+        .unwrap()
+        .sample_bytes();
+    let free = competing.free();
+    let other = competing.reserve(free - near_bytes).unwrap();
+    h.paint([8, 8], 4);
+    h.until(false, |s| s.status().phase == "held");
+    assert_eq!(h.f.terrain.samples.coverage, Some(near_bytes + far_bytes));
+    assert!(h.f.terrain.job.is_none());
+    assert!(
+        !h.f.terrain
+            .overview
+            .edit_inflight(h.f.terrain.rooms["yard"].root)
+    );
+    assert_eq!(competing.free(), near_bytes);
+    assert_eq!((h.near(), h.fallback()), old);
+
+    drop(other);
+    h.until(false, |s| {
+        s.f.terrain.job.is_some()
+            && s.f
+                .terrain
+                .overview
+                .edit_inflight(s.f.terrain.rooms["yard"].root)
+    });
+    assert_eq!(free - competing.free(), near_bytes + far_bytes);
+    assert_eq!((h.near(), h.fallback()), old);
+    h.until(true, |s| s.status().published == 1);
+    assert_ne!(h.near(), old.0);
+    assert_ne!(h.fallback(), old.1);
+    assert_eq!(free - competing.free(), near_bytes + far_bytes);
+}
+
+#[test]
 fn either_budget_holds_both_bindings_and_returning_demand_reads_the_committed_source() {
     for constrain_near in [true, false] {
         let mut h = Harness::new();

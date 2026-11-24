@@ -67,6 +67,7 @@ enum Stage {
 }
 
 struct Job {
+    sample_lease: Option<super::Lease>,
     ticket: Ticket,
     stage: Stage,
     stale: bool,
@@ -74,6 +75,9 @@ struct Job {
 
 #[derive(Default)]
 struct Cut {
+    // A confirmed root can replace the entire refined cut under pressure.
+    // It owns no draw while dormant. Editing its source invalidates it.
+    dormant_root: Option<Allocation>,
     active: BTreeSet<CoverTile>,
     // Only allocator-confirmed meshes enter this map. Common keys keep their handles.
     assets: BTreeMap<CoverTile, Allocation>,
@@ -89,13 +93,22 @@ struct Proposal {
     keys: BTreeSet<CoverTile>,
     waiting: VecDeque<(CoverTile, Cost)>,
     queued_bytes: u64,
+    sample_bytes: u64,
+    sample_leases: BTreeMap<CoverTile, super::Lease>,
     admitted: bool,
-    held_at: Option<u64>,
+    held_at: Option<(u64, u64)>,
     oversize: bool,
     last_progress: Option<Instant>,
 }
 
 impl Cut {
+    fn wants_refinement(&self, root: CoverTile, pressure: bool) -> bool {
+        !self.active.is_empty()
+            && !(pressure
+                && (self.dormant_root.is_some()
+                    || (self.active.len() == 1 && self.active.contains(&root))))
+    }
+
     fn observe_motion(&mut self, room: &Room, frame: u64, read_only: bool) -> bool {
         let eye = room.eye.filter(|eye| {
             read_only
@@ -279,6 +292,7 @@ impl Ledger {
 }
 
 pub(super) struct Overview {
+    pub(super) samples: super::SampleBudget,
     edit_ready: BTreeMap<(Entity, CoverTile), Allocation>,
     edit_failed: BTreeSet<Entity>,
     ledger: Ledger,
@@ -432,8 +446,10 @@ impl Overview {
             })
             .count();
         status.overview_state = if let Some(p) = &cut.proposal {
-            status.held_available_bytes = p.held_at.filter(|_| !p.admitted);
-            status.held_required_bytes = status.held_available_bytes.map(|_| p.queued_bytes);
+            if let Some((available, required)) = p.held_at.filter(|_| !p.admitted) {
+                status.held_available_bytes = Some(available);
+                status.held_required_bytes = Some(required);
+            }
             status.oversize = p.oversize;
             if status.held_available_bytes.is_some() {
                 StartupOverviewState::BudgetHold
@@ -448,6 +464,12 @@ impl Overview {
         status
     }
 
+    pub(super) fn has_published_cover(&self, space: &str, root: Entity) -> bool {
+        self.rooms
+            .get(space)
+            .is_some_and(|(owner, cut)| *owner == root && !cut.active.is_empty())
+    }
+
     pub(super) fn initial_cover_available(&self, space: &str, room: &Room) -> bool {
         if !room.source.local() || self.ledger.budget.gpu_bytes == 0 {
             return true;
@@ -459,6 +481,17 @@ impl Overview {
         })
     }
 
+    pub(super) fn invalidate_dormant_root(&mut self, space: &str) -> io::Result<()> {
+        if let Some(root) = self
+            .rooms
+            .get_mut(space)
+            .and_then(|(_, cut)| cut.dormant_root.take())
+        {
+            self.ledger.retire(root)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn new(budget: Budgets, dir: Option<&Path>) -> io::Result<Self> {
         let trace = dir.map(|dir| -> io::Result<_> {
             let mut out = BufWriter::new(File::create(dir.join("terrain_overview.csv"))?);
@@ -466,6 +499,7 @@ impl Overview {
             Ok(out)
         }).transpose()?;
         Ok(Self {
+            samples: Default::default(),
             edit_ready: default(),
             edit_failed: default(),
             ledger: Ledger {
@@ -583,7 +617,7 @@ impl Overview {
         for space in gone {
             let (root, mut cut) = self.rooms.remove(&space).unwrap();
             self.cancel_queue(&mut cut);
-            for allocation in cut.assets.into_values() {
+            for allocation in cut.assets.into_values().chain(cut.dormant_root) {
                 if allocation.entity.is_some() {
                     self.ledger.note(
                         "hide",
@@ -611,12 +645,21 @@ impl Overview {
                 // The main eye waits for initial terrain cover before displaying the
                 // room, while the room's GPU readiness needs that eye's pipelines.
                 let bootstrap = room.main && center.is_some() && !room.failed;
+                let root_key = CoverTile {
+                    tile: room.source.layout.overview_root().expect("local layout"),
+                    stitch_mask: 0,
+                };
+                let pressure = self.samples.pressured() && room.live.revision_committed();
                 let continuing = match self.rooms.get_mut(space) {
                     Some((_, cut)) => {
                         let continuing = cut.observe_motion(room, frame, editor.is_none());
-                        let refined = !cut.active.is_empty();
+                        let refined = cut.wants_refinement(root_key, pressure);
                         let driver = center.map(|c| (c, refined));
-                        if cut.proposal.is_none() && !room.near_changed && cut.driver == driver {
+                        if cut.proposal.is_none()
+                            && !room.near_changed
+                            && cut.driver == driver
+                            && !(center.is_none() && pressure && cut.dormant_root.is_some())
+                        {
                             continue;
                         }
                         Some(continuing)
@@ -633,25 +676,40 @@ impl Overview {
                     continuing.unwrap_or_else(|| cut.observe_motion(room, frame, editor.is_none()));
                 let mut next_after_publish = None;
                 if let Some(center) = center {
-                    let refined = !cut.active.is_empty();
+                    let refined = cut.wants_refinement(root_key, pressure);
                     let driver = (center, refined);
                     if cut.driver != Some(driver) {
-                        if continuing && cut.can_finish_near(center, now, self.stall_timeout) {
+                        if refined
+                            && continuing
+                            && cut.can_finish_near(center, now, self.stall_timeout)
+                        {
                             next_after_publish = Some(center);
                         } else {
-                            self.retarget(space, room, &mut cut, center, device_limit)?;
+                            self.retarget(space, room, &mut cut, center, refined, device_limit)?;
                         }
                     }
                 } else {
                     self.abandon(room.root, &mut cut)?;
-                    for (_, mut a) in std::mem::take(&mut cut.assets) {
+                    if pressure && let Some(root) = cut.dormant_root.take() {
+                        self.ledger.retire(root)?;
+                    }
+                    for (key, mut a) in std::mem::take(&mut cut.assets) {
                         if let Some(e) = a.entity.take() {
                             self.ledger
                                 .note("hide", &a.ticket, Some(a.buffer.material.id()), 0)?;
                             stream.unbind_coarse(space, e);
                             commands.entity(e).despawn();
                         }
-                        self.ledger.retire(a)?;
+                        if !pressure
+                            && key == root_key
+                            && self.samples.account.is_some()
+                            && room.live.revision_committed()
+                        {
+                            debug_assert!(cut.dormant_root.is_none());
+                            cut.dormant_root = Some(a);
+                        } else {
+                            self.ledger.retire(a)?;
+                        }
                     }
                     if !cut.active.is_empty() {
                         room.near_changed = true;
@@ -674,14 +732,22 @@ impl Overview {
                             stream.unbind_coarse(space, e);
                             commands.entity(e).despawn();
                         }
-                        self.ledger.retire(a)?;
+                        if *key == root_key
+                            && self.samples.account.is_some()
+                            && room.live.revision_committed()
+                        {
+                            debug_assert!(cut.dormant_root.is_none());
+                            cut.dormant_root = Some(a);
+                        } else {
+                            self.ledger.retire(a)?;
+                        }
                     }
                     cut.active = proposal.keys;
                     cut.published_generation = Some(cut.generation);
                     self.bind_draws(space, room, &mut cut, stream, commands)?;
                     self.ledger.cut_event("publish", space, room, &cut)?;
                     if let Some(center) = next_after_publish {
-                        self.retarget(space, room, &mut cut, center, device_limit)?;
+                        self.retarget(space, room, &mut cut, center, true, device_limit)?;
                         self.advance(space, room, &mut cut, vfs, delay, editor)?;
                     }
                 } else if room.near_changed && (!cut.active.is_empty() || center.is_none()) {
@@ -701,9 +767,12 @@ impl Overview {
         room: &Room,
         cut: &mut Cut,
         center: Cell,
+        refined: bool,
         device_limit: u64,
     ) -> io::Result<()> {
-        let refined = !cut.active.is_empty();
+        if !refined && let Some(root) = cut.dormant_root.take() {
+            cut.assets.insert(root.ticket.key, root);
+        }
         cut.driver = Some((center, refined));
         let layout = &room.source.layout;
         let keys = if refined {
@@ -798,6 +867,8 @@ impl Overview {
         }
         cut.proposal = Some(Proposal {
             keys,
+            sample_bytes: waiting.iter().map(|(_, cost)| cost.sample_bytes()).sum(),
+            sample_leases: default(),
             waiting,
             queued_bytes,
             admitted: false,
@@ -829,11 +900,43 @@ impl Overview {
         };
         if !p.admitted {
             let free = self.ledger.budget.gpu_bytes - self.ledger.reserved;
+            if !p.oversize
+                && p.queued_bytes <= self.ledger.budget.gpu_bytes
+                && p.queued_bytes > free
+                && self.ledger.retired.is_empty()
+            {
+                // The existing terrain-wide policy also includes topology.
+                // A parked root must yield to an otherwise affordable cohort.
+                if let Some(root) = self
+                    .rooms
+                    .values_mut()
+                    .filter(|(_, other)| other.active.is_empty())
+                    .find_map(|(_, other)| other.dormant_root.take())
+                    .or_else(|| cut.dormant_root.take())
+                {
+                    self.ledger.retire(root)?;
+                }
+            }
             if p.oversize || p.queued_bytes > free {
-                if p.held_at.replace(free) != Some(free) {
+                let hold = (free, p.queued_bytes);
+                if p.held_at.replace(hold) != Some(hold) {
                     self.ledger.cut_event("hold", space, room, cut)?;
                 }
                 return Ok(());
+            }
+            match self.samples.reserve_cut(
+                p.sample_bytes,
+                p.waiting.iter().copied(),
+                cut.active.is_empty(),
+            ) {
+                Ok(leases) => p.sample_leases = leases,
+                Err(available) => {
+                    let hold = (available, p.sample_bytes);
+                    if p.held_at.replace(hold) != Some(hold) {
+                        self.ledger.cut_event("hold", space, room, cut)?;
+                    }
+                    return Ok(());
+                }
             }
             self.ledger.reserved += p.queued_bytes;
             p.admitted = true;
@@ -862,7 +965,14 @@ impl Overview {
                 cost,
                 view: if room.main { "main" } else { "portal" },
             };
-            self.spawn(ticket, room, vfs, delay, snapshot)?;
+            self.spawn(
+                ticket,
+                room,
+                vfs,
+                delay,
+                snapshot,
+                p.sample_leases.remove(&key),
+            )?;
             p.last_progress = Some(self.update_time);
         }
         Ok(())
@@ -875,6 +985,7 @@ impl Overview {
         vfs: &Arc<Vfs>,
         delay: Duration,
         snapshot: Option<Result<Arc<mundus_world::TerrainGeometrySnapshot>, String>>,
+        lease: Option<super::Lease>,
     ) -> io::Result<()> {
         self.ledger.reading += ticket.cost.read;
         self.ledger.note("request", &ticket, None, 0)?;
@@ -903,6 +1014,7 @@ impl Overview {
             )
         });
         self.jobs.push(Job {
+            sample_lease: lease,
             ticket,
             stage: Stage::Reading(task),
             stale: false,
@@ -950,7 +1062,8 @@ impl Overview {
                         {
                             cut.note_progress(job.ticket.key, self.update_time);
                         }
-                        let buffer = pages.surface(built.surface, built.ray);
+                        let buffer =
+                            pages.surface(built.surface, built.ray, job.sample_lease.take());
                         self.ledger
                             .note("uploaded", &job.ticket, Some(buffer.material.id()), 0)?;
                         job.stage = Stage::Uploading {
@@ -1000,8 +1113,8 @@ impl Overview {
                     self.fail(&job.ticket, &error)?;
                 }
                 self.ledger.retired.push(Retired {
-                    surface: buffer.retirement(),
                     id: buffer.material.id(),
+                    surface: buffer.retirement(),
                     ticket: job.ticket,
                     confirmed_bytes: 0,
                 });
@@ -1130,6 +1243,7 @@ impl Overview {
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
         gpu: &Gpu,
+        released: &mut Vec<super::Lease>,
     ) -> io::Result<()> {
         for job in &mut self.jobs {
             let Stage::Uploading { buffer, result, .. } = &mut job.stage else {
@@ -1162,6 +1276,7 @@ impl Overview {
                 .released(gpu, meshes, allocator)
             {
                 let r = self.ledger.retired.swap_remove(i);
+                released.extend(r.surface.lease);
                 self.ledger.reserved -= r.ticket.cost.gpu;
                 self.ledger.confirmed -= r.confirmed_bytes;
                 self.ledger.note("gpu_release", &r.ticket, Some(id), 0)?;

@@ -310,6 +310,69 @@ fn startup_requires_the_held_eye_cut_and_its_confirmed_exclusive_draw_owners() {
 }
 
 #[test]
+fn shared_budget_keeps_the_root_funded_while_refinement_waits_and_reuses_it_under_pressure() {
+    use crate::memory::{self, BackingKind, Consumer, Memory};
+    let mut f = fixture();
+    let mut app = App::new();
+    let (texture, _) = memory::install(&mut app, Default::default());
+    let account = app
+        .world()
+        .resource::<Memory>()
+        .account(Consumer::Terrain, BackingKind::Dedicated);
+    f.terrain = f.terrain.with_memory(account);
+    let initial_free = texture.free();
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() == 1);
+    let root = f.terrain.overview.rooms["yard"]
+        .1
+        .assets
+        .values()
+        .next()
+        .unwrap();
+    let root_image = root.buffer.samples.id();
+    let root_key = root.ticket.key;
+    let root_bytes = u64::from(root.buffer.geometry.vertices) * 48;
+    assert_eq!(initial_free - texture.free(), root_bytes);
+
+    let competing = texture.reserve(texture.free()).unwrap();
+    tick(&mut f);
+    assert!(f.terrain.overview.jobs.is_empty());
+    let cut = &f.terrain.overview.rooms["yard"].1;
+    let proposal = cut.proposal.as_ref().unwrap();
+    assert!(!proposal.admitted);
+    assert_eq!(proposal.held_at, Some((0, proposal.sample_bytes)));
+    assert_eq!(cut.assets[&root_key].buffer.samples.id(), root_image);
+    drop(competing);
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() > 1);
+    let cut = &f.terrain.overview.rooms["yard"].1;
+    assert_eq!(
+        cut.dormant_root.as_ref().unwrap().buffer.samples.id(),
+        root_image
+    );
+    let used = initial_free - texture.free();
+    assert_eq!(
+        used,
+        root_bytes
+            + cut
+                .assets
+                .values()
+                .map(|a| u64::from(a.buffer.geometry.vertices) * 48)
+                .sum::<u64>()
+    );
+
+    texture.set_coverage_need(Some(initial_free));
+    tick(&mut f);
+    let overview = &f.terrain.overview;
+    let cut = &overview.rooms["yard"].1;
+    assert_eq!(cut.active, [root_key].into_iter().collect());
+    assert_eq!(cut.assets[&root_key].buffer.samples.id(), root_image);
+    assert!(cut.assets[&root_key].entity.is_some());
+    assert!(overview.jobs.is_empty());
+    assert!(!overview.ledger.retired.is_empty());
+    texture.set_coverage_need(None);
+    assert_eq!(initial_free - texture.free(), used);
+}
+
+#[test]
 fn pending_refinement_exchanges_owners_atomically_and_eviction_restores_its_own_fallback() {
     let mut f = fixture();
     let evidence = tempfile::tempdir().unwrap();

@@ -380,6 +380,7 @@ mod tests {
             owner(super::super::Consumer::Texture, 40),
             owner(super::super::Consumer::Mesh, 40),
             owner(super::super::Consumer::Reflection, 0),
+            owner(super::super::Consumer::Terrain, 0),
         ],
     };
 

@@ -43,6 +43,14 @@ pub(super) struct Cost {
     pub gpu: u64,
 }
 
+impl Cost {
+    /// One three-row RGBA32Uint image per patch. The canonical terrain record
+    /// uses 18 bytes per vertex, regardless of triangulation or stitch mask.
+    pub(super) fn sample_bytes(self) -> u64 {
+        self.logical / 18 * 48
+    }
+}
+
 impl PageSource {
     pub(crate) fn new(
         layout: TerrainLayout,
@@ -414,7 +422,7 @@ mod tests {
             images: &mut images,
             materials: &mut materials,
         }
-        .surface(built.surface, built.ray);
+        .surface(built.surface, built.ray, None);
         let mesh = meshes.get(&buffer.geometry.handle).unwrap();
         assert_eq!(
             mesh.indices(),

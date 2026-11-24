@@ -5,12 +5,15 @@ mod live;
 mod overview;
 mod page;
 pub(crate) mod ray;
+mod samples;
 use bootstrap::Bootstrap;
 use edit::{EditPhase, Edits};
 #[cfg(test)]
 mod tests;
+use crate::memory::{Account, Lease};
 use page::{Built, Cost};
 pub(crate) use page::{PageData, PageSource};
+use samples::SampleBudget;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
@@ -43,9 +46,9 @@ use bevy::{
     render::{
         MainWorld,
         mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
-        render_asset::RenderAssets,
+        render_asset::{ExtractedAssets, RenderAssets},
         render_resource::IndexFormat,
-        renderer::RenderDevice,
+        renderer::{RenderDevice, RenderQueue},
         texture::GpuImage,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -92,11 +95,17 @@ struct PageAssets<'a> {
 }
 
 impl PageAssets<'_> {
-    fn surface(&mut self, page: streamed::Page, ray: Option<ray::RasterSamples>) -> Buffer {
+    fn surface(
+        &mut self,
+        page: streamed::Page,
+        ray: Option<ray::RasterSamples>,
+        lease: Option<Lease>,
+    ) -> Buffer {
         let bounds = page.bounds();
         let (geometry, samples, material) =
             page.upload(self.cache, self.meshes, self.images, self.materials);
         Buffer {
+            lease,
             ray,
             geometry,
             samples,
@@ -109,10 +118,13 @@ impl PageAssets<'_> {
 #[derive(SystemParam)]
 pub(crate) struct Gpu<'w> {
     materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
+    extracted_images: Res<'w, ExtractedAssets<GpuImage>>,
+    queue: Res<'w, RenderQueue>,
     images: Res<'w, RenderAssets<GpuImage>>,
 }
 
 struct Buffer {
+    lease: Option<Lease>,
     ray: Option<ray::RasterSamples>,
     geometry: Arc<PatchMesh>,
     samples: Handle<Image>,
@@ -140,7 +152,7 @@ impl Buffer {
     }
 
     fn ready(
-        &self,
+        &mut self,
         gpu: &Gpu,
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
@@ -166,11 +178,19 @@ impl Buffer {
         {
             return Err("unexpected Wilderness terrain GPU allocation".into());
         }
+        if let Some(lease) = &mut self.lease {
+            lease.confirm_upload(0, 0);
+        }
         Ok(true)
     }
 
-    fn retirement(&self) -> RetiredSurface {
+    fn retirement(mut self) -> RetiredSurface {
+        if let Some(lease) = &mut self.lease {
+            lease.retire();
+        }
         RetiredSurface {
+            lease: self.lease,
+            unused_extracted: false,
             geometry: Arc::downgrade(&self.geometry),
             mesh: self.geometry.handle.id(),
             samples: self.samples.id(),
@@ -180,6 +200,8 @@ impl Buffer {
 }
 
 struct RetiredSurface {
+    lease: Option<Lease>,
+    unused_extracted: bool,
     geometry: Weak<PatchMesh>,
     mesh: AssetId<Mesh>,
     samples: AssetId<Image>,
@@ -188,12 +210,17 @@ struct RetiredSurface {
 
 impl RetiredSurface {
     fn released(
-        &self,
+        &mut self,
         gpu: &Gpu,
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
     ) -> bool {
-        gpu.images.get(self.samples).is_none()
+        // PrepareAssets processes the Unused extract after this system. A missing
+        // image in this extract can still have deferred preparation to cancel.
+        let may_release = self.lease.is_none() || self.unused_extracted;
+        self.unused_extracted |= gpu.extracted_images.removed.contains(&self.samples);
+        may_release
+            && gpu.images.get(self.samples).is_none()
             && gpu.materials.get(self.material).is_none()
             && (self.geometry.strong_count() != 0
                 || (meshes.get(self.mesh).is_none()
@@ -506,6 +533,7 @@ enum Stage {
     Uploading { buffers: Uploaded, ready: bool },
 }
 struct Job {
+    sample_lease: Option<Lease>,
     request: Request,
     stale: bool,
     directional: bool,
@@ -557,6 +585,8 @@ struct CoarseRecovery {
 pub(crate) struct TerrainStream {
     live_trace: Option<live::Trace>,
     overview: overview::Overview,
+    samples: SampleBudget,
+    under_pressure: bool,
     vfs: Arc<Vfs>,
     budgets: Budgets,
     detail_radius_meters: f32,
@@ -606,6 +636,8 @@ impl TerrainStream {
         Ok(Self {
             live_trace: live::open_trace(evidence)?,
             overview: overview::Overview::new(overview_budgets, evidence)?,
+            samples: Default::default(),
+            under_pressure: false,
             vfs,
             budgets,
             detail_radius_meters,
@@ -638,6 +670,12 @@ impl TerrainStream {
             trace,
         })
     }
+    pub(crate) fn with_memory(mut self, account: Account) -> Self {
+        self.samples.account = Some(account.clone());
+        self.overview.samples.account = Some(account);
+        self
+    }
+
     pub(crate) fn with_coarse_jobs(mut self, limit: usize) -> Self {
         self.coarse_job_limit = limit;
         self
@@ -1286,14 +1324,22 @@ impl TerrainStream {
         let room = &self.rooms[&name];
         let page = &room.pages[&index];
         let coord = page.coarse.request.coord;
-        if (!room.main && !room.allowed) || !room.wants_coarse(coord) {
+        let shared_pressure =
+            self.under_pressure && room.live.revision_committed() && self.samples.pressured();
+        // Every non-core near page in a published overview cut has an
+        // allocator-confirmed overview tile to draw when it withdraws.
+        let spare = shared_pressure
+            && room.source.local()
+            && !room.cores.contains(coord)
+            && self.overview.has_published_cover(&name, room.root);
+        if (!room.main && !room.allowed) || !room.wants_coarse(coord) || spare {
             if !self.has_evict_space(room, page) {
                 self.residency_scan.requested = true;
                 return Ok(false);
             }
             self.evict_page(&name, index, stream, commands)?;
             self.needs_work = true;
-        } else if !room.allowed || room.distance(coord) > radius {
+        } else if !room.allowed || room.distance(coord) > radius || shared_pressure {
             if page.fine.is_some() {
                 self.downgrade(&name, index, stream, commands)?;
                 self.needs_work = true;
@@ -1558,7 +1604,7 @@ impl TerrainStream {
                         .grass
                         .as_ref()
                         .map_or_else(PageStats::default, |g| g.stats());
-                    let surface = pages.surface(built.surface, built.ray);
+                    let surface = pages.surface(built.surface, built.ray, job.sample_lease.take());
                     self.note("uploaded", r, Some(surface.material.id()), 0, counts)?;
                     job.stage = Stage::Uploading {
                         buffers: Uploaded {
@@ -1630,19 +1676,35 @@ impl TerrainStream {
         Ok(Some(job))
     }
     fn start(&mut self, r: Request, editor: Option<&Editor>) -> io::Result<()> {
+        let room = &self.rooms[&r.space];
+        let required =
+            r.lod == TerrainLod::Coarse && (!room.source.local() || room.cores.contains(r.coord));
+        let Ok(lease) = self.samples.reserve(r.cost, required) else {
+            return Ok(());
+        };
+        self.start_reserved(r, editor, lease)
+    }
+
+    fn start_reserved(
+        &mut self,
+        r: Request,
+        editor: Option<&Editor>,
+        lease: Option<Lease>,
+    ) -> io::Result<()> {
         self.reserved += r.cost.gpu;
         let room = &self.rooms[&r.space];
         let snapshot = editor.map(|editor| {
             room.capture(editor, &r.space, live::Product::Near(r.coord, r.lod), true)
         });
-        self.start_snapshot(r, snapshot)
+        self.start_snapshot(r, snapshot, lease)
     }
     fn start_snapshot(
         &mut self,
         r: Request,
         snapshot: Option<Result<Arc<mundus_world::TerrainGeometrySnapshot>, String>>,
+        lease: Option<Lease>,
     ) -> io::Result<()> {
-        self.job = Some(self.spawn_job(r, snapshot)?);
+        self.job = Some(self.spawn_job(r, snapshot, lease)?);
         Ok(())
     }
 
@@ -1650,6 +1712,7 @@ impl TerrainStream {
         &mut self,
         mut r: Request,
         snapshot: Option<Result<Arc<mundus_world::TerrainGeometrySnapshot>, String>>,
+        lease: Option<Lease>,
     ) -> io::Result<Job> {
         self.generation += 1;
         r.generation = self.generation;
@@ -1676,6 +1739,7 @@ impl TerrainStream {
         });
         self.note("request", &r, None, 0, PageStats::default())?;
         Ok(Job {
+            sample_lease: lease,
             request: r,
             stale: false,
             directional: false,
@@ -1903,9 +1967,12 @@ impl TerrainStream {
                 self.make_coarse_space(cost.gpu, recovery.take(), budget, stream, commands)?;
                 return Ok(true);
             }
+            let Ok(lease) = self.samples.reserve(cost, !directional) else {
+                return Ok(!directional || !self.coarse_jobs.is_empty());
+            };
             free_read -= cost.read;
             self.reserved += cost.gpu;
-            let mut job = self.spawn_job(request, None)?;
+            let mut job = self.spawn_job(request, None, lease)?;
             job.directional = directional;
             self.coarse_jobs.push_back(job);
         }
@@ -2189,8 +2256,14 @@ pub(crate) fn update(
                 terrain.changed(&space, epoch, dirty)?;
             }
         }
+        let pressure = terrain.samples.pressured();
+        if pressure && !terrain.under_pressure {
+            terrain.residency_scan.requested = true;
+        }
+        terrain.under_pressure = pressure;
         let changed = std::mem::take(&mut terrain.needs_work);
         if changed
+            || terrain.samples.retry_ready()
             || motion_budget
                 .as_ref()
                 .is_some_and(|budget| budget.completed > 0)
@@ -2209,6 +2282,7 @@ pub(crate) fn update(
                     recovery.revisit = true;
                 }
             }
+            terrain.samples.begin();
             terrain.poll(&mut stream, &mut pages, &mut commands)?;
             for (space, room) in &terrain.rooms {
                 stream.set_coverage(space, room.covered());
@@ -2222,6 +2296,7 @@ pub(crate) fn update(
             terrain.reconcile(&mut residency, &mut stream, &mut commands)?;
         }
         let terrain = &mut *terrain;
+        terrain.overview.samples.begin();
         terrain.overview.update(
             terrain.frame,
             Instant::now(),
@@ -2236,6 +2311,15 @@ pub(crate) fn update(
         )?;
         if let Some(editor) = &editor {
             terrain.advance_live(editor, &mut stream, &mut commands)?;
+        }
+        if let Some(account) = &terrain.samples.account {
+            let need = terrain
+                .samples
+                .coverage
+                .into_iter()
+                .chain(terrain.overview.samples.coverage)
+                .min();
+            account.set_coverage_need(need);
         }
         Ok(())
     })();
@@ -2260,10 +2344,11 @@ pub(crate) fn observe_gpu(
     let limit = device.limits().max_buffer_size;
     stream.needs_work |= stream.device_limit != limit;
     stream.device_limit = limit;
+    let mut released = Vec::new();
     let result = (|| -> io::Result<()> {
         stream
             .overview
-            .observe(Instant::now(), &meshes, &allocator, &gpu)?;
+            .observe(Instant::now(), &meshes, &allocator, &gpu, &mut released)?;
         if let Some(job) = stream.job.take() {
             stream.job = stream.observe_job(job, &meshes, &allocator, &gpu)?;
         }
@@ -2279,6 +2364,7 @@ pub(crate) fn observe_gpu(
                 .released(&gpu, &meshes, &allocator)
             {
                 let old = stream.retired.swap_remove(i);
+                released.extend(old.surface.lease);
                 stream.reserved -= old.request.cost.gpu;
                 stream.needs_work = true;
                 stream.note(
@@ -2292,6 +2378,9 @@ pub(crate) fn observe_gpu(
         }
         Ok(())
     })();
+    if !released.is_empty() {
+        gpu.queue.on_submitted_work_done(move || drop(released));
+    }
     if let Err(e) = result {
         error!("terrain GPU residency: {e}");
         world.write_message(AppExit::error());

@@ -19,6 +19,7 @@ pub(super) struct Edits {
     // A page moves to staged only after render-world confirmation.
     remaining: BTreeSet<[u32; 2]>,
     remaining_gpu: u64,
+    sample_leases: BTreeMap<Cell, Lease>,
     pub(super) staged: BTreeMap<[u32; 2], Allocation>,
 }
 
@@ -125,6 +126,7 @@ impl TerrainStream {
         }
         dirty.retain(|coord| room.page(*coord).is_some());
         dirty.append(&mut room.edits.remaining);
+        room.edits.sample_leases.clear();
         let staged = std::mem::take(&mut room.edits.staged);
         dirty.extend(staged.keys().copied());
         room.edits.discarded += staged.len() as u64;
@@ -186,6 +188,7 @@ impl TerrainStream {
     // All these pages are still bound to their previous confirmed allocation.
     pub(super) fn release_staged(&mut self, name: &str) -> io::Result<()> {
         let room = self.rooms.get_mut(name).expect("editing room");
+        room.edits.sample_leases.clear();
         let staged = std::mem::take(&mut room.edits.staged);
         for &coord in staged.keys() {
             room.edits.remaining.insert(coord);
@@ -206,6 +209,7 @@ impl TerrainStream {
     pub(super) fn forget_edit_page(&mut self, name: &str, coord: [u32; 2]) -> io::Result<()> {
         let room = self.rooms.get_mut(name).expect("editing room");
         let e = &mut room.edits;
+        e.sample_leases.remove(&coord);
         if e.remaining.remove(&coord) {
             e.remaining_gpu -= room.source.coarse_cost(coord).gpu;
         }
@@ -309,8 +313,22 @@ impl TerrainStream {
                 }
                 continue;
             }
-            self.rooms.get_mut(name).unwrap().edits.phase = EditPhase::Building;
-            self.start(r, editor)?;
+            if e.sample_leases.is_empty() && self.samples.account.is_some() {
+                let members = e
+                    .remaining
+                    .iter()
+                    .map(|&coord| (coord, room.source.coarse_cost(coord)));
+                let total = members.clone().map(|(_, cost)| cost.sample_bytes()).sum();
+                let Ok(leases) = self.samples.reserve_cut(total, members, true) else {
+                    self.rooms.get_mut(name).unwrap().edits.phase = EditPhase::Held;
+                    return Ok(true);
+                };
+                self.rooms.get_mut(name).unwrap().edits.sample_leases = leases;
+            }
+            let edits = &mut self.rooms.get_mut(name).unwrap().edits;
+            edits.phase = EditPhase::Building;
+            let lease = edits.sample_leases.remove(&coord);
+            self.start_reserved(r, editor, lease)?;
             return Ok(true);
         }
         Ok(false)
