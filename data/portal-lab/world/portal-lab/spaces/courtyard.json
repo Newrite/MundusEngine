@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "space": "courtyard",
   "placements": [
     {"id":"floor","pose":{"translation":[0,-0.2,6],"rotation":[0,0,0,1]},"base":"courtyard-floor","origin":"world/portal-lab/spaces/courtyard.json#floor"},

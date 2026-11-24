@@ -306,6 +306,7 @@ pub(super) struct Selection {
     pub base: usize,
     pub mesh: usize,
     pub texture: usize,
+    pub textures: MaterialTextures,
     pub color: [f32; 3],
     pub alpha: BaseAlpha,
 }
@@ -367,6 +368,7 @@ impl Selection {
             base,
             mesh,
             texture,
+            textures: MaterialTextures::for_base(record, &index.2),
             color: record.color,
             alpha: record.alpha,
         })

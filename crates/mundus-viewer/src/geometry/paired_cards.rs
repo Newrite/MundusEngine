@@ -79,6 +79,7 @@ mod tests {
             }
         }
         MeshGeometry {
+            tangents: Vec::new(),
             vertices,
             indices: vec![0, 1, 2, 4, 3, 5],
             skin: None,

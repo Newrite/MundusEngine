@@ -7,7 +7,7 @@ use bevy::pbr::{StaticMeshPrimaryPacket, StaticMeshRangeFrontier};
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureId;
 use mundus_world::hlod::node_packet::NodePacket;
-use mundus_world::{BaseAlpha, PlacementPageId, TextureLayout};
+use mundus_world::{BaseAlpha, PlacementPageId};
 
 use crate::ModelSlots;
 use crate::forest_view::SparseMirrorWitness;
@@ -78,6 +78,8 @@ struct MaterialStandby {
 struct ForestSourceStandby {
     meshes: BTreeMap<(usize, usize), MeshStandby>,
     textures: BTreeMap<usize, TextureStandby>,
+    // Optional shading maps can stream after coverage switches to the proxy.
+    surface_pixels: BTreeMap<usize, u32>,
     materials: BTreeMap<AssetId<StandardMaterial>, MaterialStandby>,
     retained_bytes: u64,
     source_draws: usize,
@@ -267,13 +269,7 @@ impl ForestProjectionCache {
             return None;
         }
         if let Some(scope) = &mut state.texture_scope {
-            for (&slot, tail) in &standby.textures {
-                scope
-                    .pixels
-                    .entry(slot)
-                    .and_modify(|pixels| *pixels = (*pixels).max(tail.pixels))
-                    .or_insert(tail.pixels);
-            }
+            standby.add_texture_floors(&mut scope.pixels);
         }
         state.current = Some(ForestResidualProjection {
             partition: partition.clone(),
@@ -374,6 +370,7 @@ impl ForestSourceStandby {
         let mut out = Self {
             meshes: BTreeMap::new(),
             textures: BTreeMap::new(),
+            surface_pixels: BTreeMap::new(),
             materials: BTreeMap::new(),
             retained_bytes: 0,
             source_draws: 0,
@@ -434,7 +431,7 @@ impl ForestSourceStandby {
                 }
                 if let std::collections::btree_map::Entry::Vacant(entry) = out.textures.entry(slot)
                 {
-                    let tail = TextureLayout::new(texture.width, texture.height)?.tail(mip)?;
+                    let tail = texture.layout()?.tail(mip)?;
                     let reserved_bytes = tail.range.end - tail.range.start;
                     out.retained_bytes =
                         charge(out.retained_bytes, reserved_bytes, grant.max_retained_bytes)?;
@@ -453,6 +450,22 @@ impl ForestSourceStandby {
                 }
                 None
             };
+            let color_pixels = texture_slot.map_or(1, |slot| out.textures[&slot].pixels);
+            for (texture, _) in [&bucket.normal, &bucket.metallic_roughness]
+                .into_iter()
+                .flatten()
+            {
+                let slot = *slots.textures.get(&texture.id)?;
+                let pixels = textures
+                    .confirmed_tail(slot)
+                    .map_or(color_pixels, |(_, _, mip)| {
+                        (texture.width.max(texture.height) >> mip).max(1)
+                    });
+                out.surface_pixels
+                    .entry(slot)
+                    .and_modify(|floor| *floor = (*floor).max(pixels))
+                    .or_insert(pixels);
+            }
             let expected = MaterialStandby {
                 alpha,
                 texture: texture_slot,
@@ -468,6 +481,24 @@ impl ForestSourceStandby {
             }
         }
         Some(out)
+    }
+
+    fn add_texture_floors(&self, floors: &mut BTreeMap<usize, u32>) {
+        for (slot, pixels) in self
+            .textures
+            .iter()
+            .map(|(&slot, tail)| (slot, tail.pixels))
+            .chain(
+                self.surface_pixels
+                    .iter()
+                    .map(|(&slot, &pixels)| (slot, pixels)),
+            )
+        {
+            floors
+                .entry(slot)
+                .and_modify(|floor| *floor = (*floor).max(pixels))
+                .or_insert(pixels);
+        }
     }
 
     fn is_current(
@@ -533,6 +564,7 @@ impl ForestResidualProjection {
             standby: Arc::new(ForestSourceStandby {
                 meshes: BTreeMap::new(),
                 textures: BTreeMap::new(),
+                surface_pixels: BTreeMap::new(),
                 materials: BTreeMap::new(),
                 retained_bytes: 0,
                 source_draws: 0,

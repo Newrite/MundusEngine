@@ -34,7 +34,7 @@ use bevy::{
     time::Real,
 };
 use mundus_vfs::{RangeRead, Vfs};
-use mundus_world::{MipTail, PlacementPages, TextureAsset, TextureLayout};
+use mundus_world::{MipTail, PlacementPages, TextureAsset, TextureFormat, TextureLayout};
 
 pub use crate::residency::Budgets;
 use crate::{
@@ -46,6 +46,8 @@ use crate::{
     },
     stream::{
         PlacementDemand, Stream,
+        forest_projection::{ForestProjectionCache, ForestProjectionPass},
+        material_textures::{MaterialTextures, bind_material_image, material_image},
         forest_projection::{ForestProjectionCache, ForestProjectionPass},
     },
 };
@@ -96,7 +98,9 @@ impl Metadata {
 
     fn is_color_baseline(&self, mip: u32, max_edge: u32) -> bool {
         let edge = self.asset.width.max(self.asset.height);
-        (edge >> mip).max(1) <= max_edge && (mip == 0 || edge >> (mip - 1) > max_edge)
+        self.asset.format == TextureFormat::BaseColorSrgb
+            && (edge >> mip).max(1) <= max_edge
+            && (mip == 0 || edge >> (mip - 1) > max_edge)
     }
 }
 
@@ -106,6 +110,7 @@ struct Admission {
     tail: MipTail,
     payload: u64,
     read_bound: u64,
+    terminal: bool,
     staging: Option<StagingBytes>,
 }
 
@@ -188,15 +193,17 @@ impl AdmissionLimits<'_> {
                     tail,
                     payload,
                     read_bound,
+                    terminal: mip == layout.mip_count() - 1,
                     staging: None,
                 })
         })
     }
 }
 
-// Every RGBA8 chain ends in a four-byte, 1Г—1 tail. With one upload at a
-// time, a single terminal replacement can make progress for any resident.
-const TERMINAL_BYTES: u64 = 4;
+// One terminal replacement can make progress for any resident when this
+// much backing is free. Actual tail charges always use the authored format.
+const MAX_TERMINAL_BYTES: u64 = 4;
+const MIN_TERMINAL_BYTES: u64 = 2;
 
 #[derive(Clone, Copy)]
 struct GpuCapacity {
@@ -206,9 +213,9 @@ struct GpuCapacity {
 }
 
 impl GpuCapacity {
-    fn fits(&self, bytes: u64) -> bool {
-        let spare = if bytes > TERMINAL_BYTES || self.other_can_downgrade {
-            TERMINAL_BYTES
+    fn fits(&self, bytes: u64, terminal: bool) -> bool {
+        let spare = if !terminal || self.other_can_downgrade {
+            MAX_TERMINAL_BYTES
         } else {
             0
         };
@@ -238,7 +245,7 @@ fn admit_for(
 ) -> Option<Admission> {
     limits
         .tails(layout, desired)
-        .filter(|a| gpu.fits(a.payload))
+        .filter(|a| gpu.fits(a.payload, a.terminal))
         .find_map(|a| limits.stage(layout, a, purpose))
 }
 
@@ -254,6 +261,7 @@ struct Tier {
     slot: usize,
     mip: u32,
     bytes: u64,
+    terminal: bool,
 }
 
 struct Upload {
@@ -361,6 +369,41 @@ struct IdleShadowTails {
     nonterminal: usize,
 }
 
+#[derive(Clone, Copy)]
+struct MaterialBinding {
+    main: bool,
+    role: TextureFormat,
+    material: AssetId<StandardMaterial>,
+}
+
+#[derive(Default)]
+struct MaterialBindings {
+    revision: Option<u64>,
+    main_room: String,
+    by_slot: BTreeMap<usize, Vec<MaterialBinding>>,
+    dirty: BTreeSet<usize>,
+}
+
+impl MaterialBindings {
+    fn refresh(&mut self, stream: &Stream, main_room: &str) {
+        let revision = stream.texture_binding_revision();
+        if self.revision == Some(revision) && self.main_room == main_room {
+            return;
+        }
+        self.revision = Some(revision);
+        main_room.clone_into(&mut self.main_room);
+        self.by_slot.clear();
+        for (room, slot, role, material) in stream.texture_bindings() {
+            self.by_slot.entry(slot).or_default().push(MaterialBinding {
+                main: room == main_room,
+                role,
+                material,
+            });
+            self.dirty.insert(slot);
+        }
+    }
+}
+
 #[derive(Resource)]
 pub struct TextureStream {
     vfs: Arc<Vfs>,
@@ -368,6 +411,7 @@ pub struct TextureStream {
     demands: BTreeMap<usize, Demand>,
     demand_room: Option<(Entity, u64)>,
     resident: BTreeMap<usize, Allocation>,
+    bindings: MaterialBindings,
     pub(crate) shadow_tail_retention: Option<ShadowTailRetention>,
     idle_shadow_tails: IdleShadowTails,
     room_textures: RoomTextures,
@@ -406,7 +450,7 @@ impl TextureStream {
         let metadata = assets
             .iter()
             .map(|asset| {
-                let layout = TextureLayout::new(asset.width, asset.height).ok_or_else(|| {
+                let layout = asset.layout().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid texture dimensions")
                 })?;
                 Ok(Metadata {
@@ -421,6 +465,7 @@ impl TextureStream {
             demands: default(),
             demand_room: None,
             resident: default(),
+            bindings: default(),
             shadow_tail_retention: None,
             idle_shadow_tails: default(),
             room_textures: default(),
@@ -515,8 +560,11 @@ impl TextureStream {
     /// Capture-only provenance from the same publication used by material binding.
     pub(crate) fn shadow_tails(&self) -> impl Iterator<Item = (&str, ResidentShadowTail)> {
         self.resident.keys().filter_map(|&slot| {
-            let (image, texture, base_mip) = self.confirmed_tail(slot)?;
             let source = &self.metadata[slot];
+            if source.asset.format != TextureFormat::BaseColorSrgb {
+                return None;
+            }
+            let (image, texture, base_mip) = self.confirmed_tail(slot)?;
             Some((
                 source.asset.id.as_str(),
                 ResidentShadowTail {
@@ -548,12 +596,13 @@ impl TextureStream {
 
     /// Actual published texture tails, including those held for off-camera casters.
     pub(crate) fn shadow_resident_mips(&self) -> impl Iterator<Item = (AssetId<Image>, &str, u32)> {
-        self.resident.iter().map(|(&slot, a)| {
-            (
+        self.resident.iter().filter_map(|(&slot, a)| {
+            let asset = &self.metadata[slot].asset;
+            (asset.format == TextureFormat::BaseColorSrgb).then_some((
                 a.image.id(),
-                self.metadata[slot].asset.id.as_str(),
+                asset.id.as_str(),
                 a.tier.mip,
-            )
+            ))
         })
     }
 
@@ -709,6 +758,9 @@ impl TextureStream {
             lease.retire();
         }
         let (slot, mip) = (tier.slot, tier.mip);
+        if !matches!(reason, Retire::StaleUpload) {
+            self.bindings.dirty.insert(slot);
+        }
         self.retired.push(Retired {
             memory,
             tier,
@@ -741,7 +793,7 @@ impl TextureStream {
             {
                 idle.slots.push(slot);
                 idle.bytes += bytes;
-                idle.nonterminal += usize::from(bytes > TERMINAL_BYTES);
+                idle.nonterminal += usize::from(!tail.tier.terminal);
                 continue;
             }
             if let Some(frame) = &ordinary
@@ -762,7 +814,7 @@ impl TextureStream {
                     None
                 };
                 if let Some(hold) = hold {
-                    candidates.push((slot, hold, last_use, bytes));
+                    candidates.push((slot, hold, last_use, bytes, tail.tier.terminal));
                     continue;
                 }
             }
@@ -786,17 +838,17 @@ impl TextureStream {
         self.idle_shadow_tails = idle;
         let mut held = HeldTextures::default();
         if let Some(frame) = ordinary {
-            candidates.sort_unstable_by_key(|&(slot, hold, age, _)| {
+            candidates.sort_unstable_by_key(|&(slot, hold, age, _, _)| {
                 (std::cmp::Reverse((hold, age)), slot)
             });
-            for (slot, hold, _, bytes) in candidates {
+            for (slot, hold, _, bytes, terminal) in candidates {
                 if bytes > frame.settings.retained_bytes - held.bytes {
                     gone.push(slot);
                     continue;
                 }
                 held.slots.push((slot, hold));
                 held.bytes += bytes;
-                held.nonterminal += usize::from(bytes > TERMINAL_BYTES);
+                held.nonterminal += usize::from(!terminal);
             }
         }
         if self.trace.is_some() && !held.slots.is_empty() {
@@ -844,12 +896,12 @@ impl TextureStream {
         if let Some((slot, _)) = self.held_textures.slots.pop() {
             let old = self.resident.remove(&slot).expect("resident held texture");
             self.held_textures.bytes -= old.tier.bytes;
-            self.held_textures.nonterminal -= usize::from(old.tier.bytes > TERMINAL_BYTES);
+            self.held_textures.nonterminal -= usize::from(!old.tier.terminal);
             self.retire(old, Retire::OrdinaryPressure);
         } else if let Some(slot) = self.idle_shadow_tails.slots.pop() {
             let old = self.resident.remove(&slot).expect("resident idle mask tail");
             self.idle_shadow_tails.bytes -= old.tier.bytes;
-            self.idle_shadow_tails.nonterminal -= usize::from(old.tier.bytes > TERMINAL_BYTES);
+            self.idle_shadow_tails.nonterminal -= usize::from(!old.tier.terminal);
             self.retire(old, Retire::ShadowPressure);
         }
     }
@@ -857,18 +909,19 @@ impl TextureStream {
     fn release_idle_for_camera(
         &mut self,
         payload: u64,
+        terminal: bool,
         mut capacity: GpuCapacity,
         mut other_nonterminal: usize,
         pending_can_downgrade: bool,
     ) {
-        while !capacity.fits(payload) {
+        while !capacity.fits(payload, terminal) {
             let Some((slot, _)) = self.held_textures.slots.pop() else {
                 self.release_idle_shadow_tails();
                 break;
             };
             let old = self.resident.remove(&slot).expect("resident held texture");
             let bytes = old.tier.bytes;
-            let nonterminal = usize::from(bytes > TERMINAL_BYTES);
+            let nonterminal = usize::from(!old.tier.terminal);
             self.held_textures.bytes -= bytes;
             self.held_textures.nonterminal -= nonterminal;
             capacity.transient_free += bytes;
@@ -917,6 +970,7 @@ impl TextureStream {
             } else {
                 self.pressure_scan.rescan();
                 let old = self.resident.insert(slot, next);
+                self.bindings.dirty.insert(slot);
                 let event = match &old {
                     Some(_) if job.replacement.is_some() => "downgrade_pressure",
                     Some(a) if a.tier.mip > mip => "upgrade",
@@ -1016,7 +1070,7 @@ impl TextureStream {
             || self.budgets.gpu_bytes.saturating_sub(self.reserved()),
             crate::memory::Account::free,
         );
-        if !allows_growth && transient_free < TERMINAL_BYTES {
+        if !allows_growth && transient_free < MIN_TERMINAL_BYTES {
             return;
         }
         let reclaiming: u64 = if self.room_textures.has_owner() {
@@ -1040,11 +1094,7 @@ impl TextureStream {
                 .bytes
                 .saturating_sub(self.resident.get(&j.tier.slot).map_or(0, |a| a.tier.bytes))
         });
-        let can_downgrade = self
-            .resident
-            .values()
-            .filter(|a| a.tier.bytes > TERMINAL_BYTES)
-            .count();
+        let can_downgrade = self.resident.values().filter(|a| !a.tier.terminal).count();
         let mut order: Vec<_> = self.demands.iter().map(|(&slot, &d)| (slot, d)).collect();
         // Visible main before portal; within each class, largest screen extent first.
         order.sort_unstable_by_key(|(slot, d)| {
@@ -1077,12 +1127,11 @@ impl TextureStream {
             // The old image and pending retirements occupy the transient budget.
             // After the swap, this slot owns only the new allocation.
             let old_bytes = previous.map_or(0, |a| a.tier.bytes);
-            let pending_can_downgrade = self
-                .upload
-                .as_ref()
-                .is_some_and(|j| j.tier.bytes > TERMINAL_BYTES);
-            let active_can_downgrade = can_downgrade - usize::from(old_bytes > TERMINAL_BYTES);
-            let steady_free = self.gpu_limit()
+            let pending_can_downgrade = self.upload.as_ref().is_some_and(|j| !j.tier.terminal);
+            let active_can_downgrade =
+                can_downgrade - usize::from(previous.is_some_and(|a| !a.tier.terminal));
+            let steady_free = self
+                .gpu_limit()
                 .saturating_sub(resident_bytes - old_bytes + pending_growth);
             let capacity = GpuCapacity {
                 transient_free,
@@ -1130,6 +1179,7 @@ impl TextureStream {
                     // grant remains charged until RenderAssets releases it.
                     self.release_idle_for_camera(
                         better.payload,
+                        better.terminal,
                         with_reclaims,
                         active_can_downgrade,
                         pending_can_downgrade,
@@ -1193,7 +1243,7 @@ impl TextureStream {
         let Some(account) = &self.memory else {
             return false;
         };
-        if account.allows_growth() && account.coverage_free() >= 2 * TERMINAL_BYTES {
+        if account.allows_growth() && account.coverage_free() >= 2 * MAX_TERMINAL_BYTES {
             return false;
         }
         let coverage = self
@@ -1258,6 +1308,7 @@ impl TextureStream {
             tail,
             payload: bytes,
             read_bound,
+            terminal,
             ..
         } = admission;
         let meta = &self.metadata[slot];
@@ -1280,7 +1331,12 @@ impl TextureStream {
         }
         self.read = Some(Job {
             memory,
-            tier: Tier { slot, mip, bytes },
+            tier: Tier {
+                slot,
+                mip,
+                bytes,
+                terminal,
+            },
             requested,
             replacement,
             stale: false,
@@ -1296,41 +1352,81 @@ impl TextureStream {
         self.note(event, slot, Some(mip), 0, None);
     }
 
-    fn bind(&mut self, stream: &Stream, main_room: &str, materials: &mut Assets<StandardMaterial>) {
+    fn bind(
+        &mut self,
+        stream: &mut Stream,
+        main_room: &str,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.bind").entered();
-        for (room, slot, material) in stream.texture_bindings() {
-            let image = self.resident.get(&slot).map(|a| &a.image);
-            let wanted = image.map_or(AssetId::default(), Handle::id);
-            if materials
-                .get(material)
-                .and_then(|m| m.base_color_texture.as_ref())
-                .map(Handle::id)
-                != Some(wanted)
-                && let Some(mut mat) = materials.get_mut(material)
-            {
-                mat.base_color_texture = Some(image.cloned().unwrap_or_default());
-                let allocation = self.resident.get(&slot);
-                let event = match (allocation.is_some(), room == main_room) {
-                    (true, true) => "material_main",
-                    (true, false) => "material_portal",
-                    (false, true) => "fallback_main",
-                    (false, false) => "fallback_portal",
-                };
-                self.note(
-                    event,
-                    slot,
-                    allocation.map(|a| a.tier.mip),
-                    0,
-                    allocation.map(|a| a.gpu),
-                );
+        self.bindings.refresh(stream, main_room);
+        while let Some(slot) = self.bindings.dirty.pop_first() {
+            let bindings = self.bindings.by_slot.get(&slot).map_or(0, Vec::len);
+            for i in 0..bindings {
+                let binding = self.bindings.by_slot[&slot][i];
+                if self.bind_slot(slot, binding.role, binding.material, materials) {
+                    let allocation = self.resident.get(&slot);
+                    let event = match (allocation.is_some(), binding.main) {
+                        (true, true) => "material_main",
+                        (true, false) => "material_portal",
+                        (false, true) => "fallback_main",
+                        (false, false) => "fallback_portal",
+                    };
+                    self.note(
+                        event,
+                        slot,
+                        allocation.map(|a| a.tier.mip),
+                        0,
+                        allocation.map(|a| a.gpu),
+                    );
+                }
+            }
+            for (role, material) in stream.forest_texture_bindings(slot) {
+                self.bind_slot(slot, role, material, materials);
             }
         }
+    }
+
+    pub(crate) fn bind_forest_material(
+        &self,
+        textures: MaterialTextures,
+        material: AssetId<StandardMaterial>,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
+        for (role, slot) in textures.iter() {
+            self.bind_slot(slot, role, material, materials);
+        }
+    }
+
+    fn bind_slot(
+        &self,
+        slot: usize,
+        role: TextureFormat,
+        material: AssetId<StandardMaterial>,
+        materials: &mut Assets<StandardMaterial>,
+    ) -> bool {
+        debug_assert_eq!(self.metadata[slot].asset.format, role);
+        let image = self.resident.get(&slot).map(|a| &a.image);
+        let wanted = image
+            .map(Handle::id)
+            .or_else(|| (role == TextureFormat::BaseColorSrgb).then(AssetId::default));
+        if materials
+            .get(material)
+            .and_then(|m| material_image(m, role))
+            .map(Handle::id)
+            != wanted
+            && let Some(mut mat) = materials.get_mut(material)
+        {
+            bind_material_image(&mut mat, role, image.cloned());
+            return true;
+        }
+        false
     }
 }
 
 pub fn update(
-    stream: Res<Stream>,
+    mut stream: ResMut<Stream>,
     pilot: Res<Pilot>,
     projected: Res<PlacementDemand>,
     forest: Option<Res<ForestProjectionCache>>,
@@ -1357,7 +1453,7 @@ pub fn update(
         ordinary.as_ref().and(source),
         stream
             .texture_bindings()
-            .map(|(space, slot, material)| (slot, space == pilot.space, material)),
+            .map(|(space, slot, _, material)| (slot, space == pilot.space, material)),
         &mut stream_state.resident,
     );
     textures.apply_placement_demand(&projected, forest.as_deref());
@@ -1390,9 +1486,9 @@ pub fn update(
         // Under pressure the camera may release held tails. Clear their
         // material handles in this update so the normal GPU fences can drain.
         textures.schedule();
-        textures.bind(&stream, &pilot.space, &mut materials);
+        textures.bind(&mut stream, &pilot.space, &mut materials);
     } else {
-        textures.bind(&stream, &pilot.space, &mut materials);
+        textures.bind(&mut stream, &pilot.space, &mut materials);
         textures.schedule();
     }
     if let Some(error) = textures.trace_error.take() {

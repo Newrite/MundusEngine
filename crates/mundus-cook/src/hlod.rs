@@ -15,7 +15,7 @@ use mundus_world::hlod::donors::geometry::{
     TerrainPolicy,
 };
 use mundus_world::hlod::donors::{
-    DonorCoverage, DonorReadGrant, DonorRecipe, DonorResolver, DonorSelection,
+    DonorCoverage, DonorMaterial, DonorReadGrant, DonorRecipe, DonorResolver, DonorSelection,
 };
 use mundus_world::hlod::service::{
     HlodBuild, HlodProduct, HlodProductInputs, HlodProductService, HlodProductTarget,
@@ -602,6 +602,7 @@ pub fn prepare_pages(
                 texture_first_mip,
             } = recipe.quality.select(base);
             let resolved = resolver.resolve(
+                DonorMaterial::Albedo,
                 recipe.donors(),
                 [DonorSelection {
                     base,

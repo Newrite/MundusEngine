@@ -1,9 +1,7 @@
 //! Independent CPU reference for a packed mesh ray-hit readback.
 use glam::{Quat, Vec2, Vec3};
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{
-    BaseGeometry, Bounds, PlacementPages, TextureLayout, WORLD_INDEX_KEY, WorldIndex,
-};
+use mundus_world::{BaseGeometry, Bounds, PlacementPages, WORLD_INDEX_KEY, WorldIndex};
 use std::{error::Error, path::Path, sync::Arc};
 
 fn linear(s: f32) -> f32 {
@@ -102,7 +100,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .iter()
         .find(|t| Some(&t.id) == base.base_color_texture.as_ref())
         .ok_or("missing texture")?;
-    let layout = TextureLayout::new(tex.width, tex.height).ok_or("invalid texture layout")?;
+    let layout = tex.layout().ok_or("invalid texture layout")?;
     let mip: u32 = mip.parse()?;
     let tail = layout.tail(mip).ok_or("invalid texture mip")?;
     let len = u64::from(tail.width) * u64::from(tail.height) * 4;

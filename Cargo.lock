@@ -4017,7 +4017,9 @@ dependencies = [
 name = "mundus-cook"
 version = "0.1.0"
 dependencies = [
+ "bevy_mikktspace",
  "blake3",
+ "glam",
  "image",
  "meshopt",
  "mundus-vfs",

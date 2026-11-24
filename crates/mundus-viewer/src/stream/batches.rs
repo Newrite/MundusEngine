@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use super::{AlphaKey, PreparedPlacements};
+use super::{AlphaKey, MaterialTextures, PreparedPlacements};
 use crate::{ModelSlots, texture::SubjectBounds, transform};
 use bevy::{
     camera::primitives::Aabb,
@@ -67,7 +67,7 @@ struct Key {
     alpha: AlphaKey,
     geometry: BatchGeometry,
     color: [u32; 3],
-    texture: Option<usize>,
+    textures: MaterialTextures,
     cell: BatchCell,
 }
 
@@ -155,7 +155,7 @@ impl BatchPlan {
                     alpha,
                     geometry,
                     color: base.color.map(f32::to_bits),
-                    texture: subject.texture,
+                    textures: subject.textures,
                     cell,
                 },
                 ordinal,
@@ -393,6 +393,14 @@ mod tests {
                 .id
                 .clone(),
         );
+        let mut surface = sculpture.clone();
+        surface.id = "surfaced".into();
+        let mut metallic_roughness = world.textures[0].clone();
+        metallic_roughness.id = "sculpture-mr".into();
+        metallic_roughness.key = "world/portal-lab/textures/sculpture-mr.rgba8".into();
+        metallic_roughness.format = mundus_world::TextureFormat::MetallicRoughness;
+        surface.metallic_roughness_texture = Some(metallic_roughness.id.clone());
+        world.textures.push(metallic_roughness);
         let mut masked = sculpture.clone();
         masked.id = "masked".into();
         masked.alpha = BaseAlpha::Mask { cutoff: 0.5 };
@@ -441,6 +449,7 @@ mod tests {
         world.base_objects.extend([
             tinted,
             painted,
+            surface,
             masked,
             masked_high,
             masked_painted,
@@ -461,6 +470,7 @@ mod tests {
                 ("normal", "sculpture", 260, [2., 0., 0.]),
                 ("color", "tinted", 5, [2., 0., 0.]),
                 ("texture", "other-paint", 2, [2., 0., 0.]),
+                ("surface", "surfaced", 2, [2., 0., 0.]),
                 ("mesh", "obelisk", 2, [2., 0., 0.]),
                 ("x", "sculpture", 2, [edge, 0., 0.]),
                 ("y", "sculpture", 3, [2., edge, 0.]),
@@ -589,6 +599,7 @@ mod tests {
                 "normal",
                 "y",
                 "x",
+                "surface",
                 "texture",
                 "mesh",
                 "masked",

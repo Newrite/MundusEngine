@@ -17,8 +17,9 @@ mod cache;
 mod forest_world;
 mod hlod_command;
 mod sun_horizon;
-mod texture;
 use cache::ProductCache;
+use mundus_cook::texture;
+use mundus_world::TextureFormat;
 
 fn main() -> ExitCode {
     match run() {
@@ -49,7 +50,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     if let [command, source, destination] = args.as_slice()
         && command == Path::new("texture")
     {
-        return texture::convert_png(source, destination);
+        return texture::convert_png(source, destination, TextureFormat::BaseColorSrgb);
+    }
+    if let [command, format, source, destination] = args.as_slice()
+        && command == Path::new("texture")
+    {
+        let format = serde_json::from_value(serde_json::Value::String(
+            format.to_str().ok_or("invalid texture format")?.to_owned(),
+        ))?;
+        return texture::convert_png(source, destination, format);
     }
     if let [command, source, destination] = args.as_slice()
         && command == Path::new("mesh")
@@ -80,7 +89,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "usage: mundus-cook [--placement-pages] <source-loose> <destination-pack> [user-layer]\n",
                 "       mundus-cook --placement-pages --authoring-provenance <source-loose> <editor-base-pack>\n",
                 "       mundus-cook --loose [--placement-pages] <source-loose> <fresh-loose-destination> [user-layer]\n",
-                "       mundus-cook texture <source.png> <destination.rgba8>\n",
+                "       mundus-cook texture [base_color_srgb|normal_xy|metallic_roughness] <source.png> <destination>\n",
                 "       mundus-cook mesh <source.json> <new-output-directory>\n",
                 "       mundus-cook forest-lods <new-pack> <recipe-key> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook hlod [--recipe-root <loose-dir>] <derived-pack> <recipe-key> <source-pack> [overlay-pack ...]",

@@ -66,11 +66,11 @@ fn a_saturated_budget_preserves_one_replacement_until_all_tiers_are_terminal() {
 
     // At exactly the full chain size, mip 0 would leave no room to replace it.
     assert_eq!(select(0, capacity(full, full, false)), Some(1));
-    let budget = full + TERMINAL_BYTES;
+    let budget = full + MAX_TERMINAL_BYTES;
     assert_eq!(select(0, capacity(budget, budget, false)), Some(0));
     // The old full chain stays bound. Only the 4-byte terminal tier can start.
     assert_eq!(
-        select(1, capacity(TERMINAL_BYTES, budget, false)),
+        select(1, capacity(MAX_TERMINAL_BYTES, budget, false)),
         Some(last)
     );
     // Another ID may not consume the only replacement space while mip 0 lives.
@@ -117,20 +117,39 @@ fn scheduler(
     gpu_bytes: u64,
     required: &[u32],
 ) -> (tempfile::TempDir, TextureStream) {
+    let requests: Vec<_> = required
+        .iter()
+        .map(|&mip| (TextureFormat::BaseColorSrgb, mip))
+        .collect();
+    scheduler_with_formats(read_ahead, gpu_bytes, &requests)
+}
+
+fn scheduler_with_formats(
+    read_ahead: bool,
+    gpu_bytes: u64,
+    requests: &[(TextureFormat, u32)],
+) -> (tempfile::TempDir, TextureStream) {
     IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
     let dir = tempfile::tempdir().unwrap();
-    let assets: Vec<_> = required
+    let assets: Vec<_> = requests
         .iter()
         .enumerate()
-        .map(|(slot, _)| {
+        .map(|(slot, &(format, _))| {
             let key = format!("texture-{slot}");
-            fs::write(dir.path().join(&key), [slot as u8; 84]).unwrap();
-            TextureAsset {
+            let asset = TextureAsset {
                 id: key.clone(),
+                format,
                 key,
                 width: 4,
                 height: 4,
-            }
+            };
+            let bytes = asset.layout().unwrap().byte_len();
+            fs::write(
+                dir.path().join(&asset.key),
+                vec![slot as u8; bytes as usize],
+            )
+            .unwrap();
+            asset
         })
         .collect();
     let vfs = Vfs::new(vec![mundus_vfs::Mount::loose(dir.path()).unwrap()]);
@@ -147,10 +166,74 @@ fn scheduler(
     )
     .unwrap();
     stream.device_dimension = 4096;
-    for (slot, &mip) in required.iter().enumerate() {
+    for (slot, &(_, mip)) in requests.iter().enumerate() {
         stream.demands.entry(slot).or_default().add(true, 4, mip);
     }
     (dir, stream)
+}
+
+#[test]
+fn typed_tails_bind_their_own_roles_and_revert_under_release() {
+    use bevy::render::render_resource::TextureFormat as GpuFormat;
+
+    let (_dir, mut textures) = scheduler_with_formats(
+        false,
+        512,
+        &[
+            (TextureFormat::BaseColorSrgb, 0),
+            (TextureFormat::NormalXy, 1),
+            (TextureFormat::MetallicRoughness, 1),
+        ],
+    );
+    let mut images = Assets::<Image>::default();
+    for (slot, bytes, format) in [
+        (0, 84, GpuFormat::Rgba8UnormSrgb),
+        (1, 10, GpuFormat::Rg8Unorm),
+        (2, 20, GpuFormat::Rgba8Unorm),
+    ] {
+        textures.schedule();
+        await_read(&textures);
+        textures.poll_jobs(&mut images).unwrap();
+        let upload = textures.upload.as_mut().unwrap();
+        assert_eq!((upload.tier.slot, upload.tier.bytes), (slot, bytes));
+        let image = images.get(&upload.stage.image).unwrap();
+        assert_eq!(image.texture_descriptor.format, format);
+        assert_eq!(image.data, Some(vec![slot as u8; bytes as usize]));
+        upload.stage.confirmed = Some(TextureId::new());
+        textures.poll_jobs(&mut images).unwrap();
+    }
+    assert_eq!(textures.reserved(), 114);
+    assert_eq!(textures.shadow_tails().count(), 1);
+    let mut stream = Stream::new(textures.vfs.clone(), Duration::ZERO);
+    let mut materials = Assets::<StandardMaterial>::default();
+    let material = stream.forest_material(
+        [1.0; 3],
+        mundus_world::BaseAlpha::default(),
+        MaterialTextures::new([Some(0), Some(1), Some(2)]),
+        &textures,
+        &mut materials,
+    );
+    let normal = textures.confirmed_tail(1).unwrap().0;
+    let color = textures.confirmed_tail(0).unwrap().0;
+    let metallic_roughness = textures.confirmed_tail(2).unwrap().0;
+    let m = materials.get(&material).unwrap();
+    assert_eq!(m.base_color_texture.as_ref().unwrap().id(), color);
+    assert_eq!(m.normal_map_texture.as_ref().unwrap().id(), normal);
+    assert_eq!(
+        m.metallic_roughness_texture.as_ref().unwrap().id(),
+        metallic_roughness
+    );
+    assert_eq!((m.metallic, m.perceptual_roughness), (1.0, 1.0));
+
+    textures.demands.remove(&1);
+    textures.demands.remove(&2);
+    textures.evict_unrequested(None, None);
+    textures.bind(&mut stream, "room", &mut materials);
+    let m = materials.get(&material).unwrap();
+    assert_eq!(m.base_color_texture.as_ref().unwrap().id(), color);
+    assert!(m.normal_map_texture.is_none());
+    assert!(m.metallic_roughness_texture.is_none());
+    assert_eq!((m.metallic, m.perceptual_roughness), (0.0, 0.85));
 }
 
 fn await_read(stream: &TextureStream) {

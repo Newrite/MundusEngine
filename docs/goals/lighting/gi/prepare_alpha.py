@@ -183,7 +183,7 @@ def main():
                 item.update(geometry={"kind": "mesh", "mesh": donor["id"]}, color=DONOR_RGB)
         index["meshes"].extend((card, donor))
         key = "world/portal-lab/textures/alpha-control.rgba8"
-        index["textures"] = [{"id": "alpha-control", "key": key, "width": SIZE, "height": SIZE}]
+        index["textures"] = [{"id": "alpha-control", "key": key, "format": "base_color_srgb", "width": SIZE, "height": SIZE}]
         (source/key).parent.mkdir()
         raw, mips = texture(variant)
         (source/key).write_bytes(raw)

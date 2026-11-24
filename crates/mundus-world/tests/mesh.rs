@@ -2,6 +2,7 @@ use mundus_world::{Bounds, MeshAsset, MeshLod, MeshVertex};
 
 fn planar_asset() -> MeshAsset {
     MeshAsset {
+        tangents: false,
         skin: None,
         id: "plane".into(),
         key: "world/geometry/plane.mesh".into(),

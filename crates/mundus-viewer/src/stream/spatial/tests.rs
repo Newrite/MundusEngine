@@ -14,7 +14,8 @@ fn original_ordinals_include_subjects_without_demand_slots() {
                     Transform::from_xyz(ordinal as f32, 0.0, -10.0),
                     Vec3::ONE,
                 );
-                s.texture = (count > 3 && ordinal % 3 == 0).then_some(0);
+                s.textures =
+                    MaterialTextures::only_base_color((count > 3 && ordinal % 3 == 0).then_some(0));
                 s.mesh = (count > 3 && ordinal % 5 == 0).then_some(1);
                 s
             })
@@ -23,7 +24,10 @@ fn original_ordinals_include_subjects_without_demand_slots() {
         for ordinal in 0..count {
             let s = index.subject(ordinal);
             assert_eq!(s.bounds.center.x, ordinal as f32);
-            assert_eq!(s.texture, (count > 3 && ordinal % 3 == 0).then_some(0));
+            assert_eq!(
+                s.textures.base_color(),
+                (count > 3 && ordinal % 3 == 0).then_some(0)
+            );
             assert_eq!(s.mesh, (count > 3 && ordinal % 5 == 0).then_some(1));
         }
         if count <= 3 {
@@ -40,7 +44,7 @@ fn subject(id: usize, pose: Transform, size: Vec3) -> PlacementSubject {
                 size: size.to_array(),
             },
         ),
-        texture: Some(id),
+        textures: MaterialTextures::only_base_color(Some(id)),
         mesh: id.is_multiple_of(2).then_some(id),
     }
 }
@@ -60,7 +64,7 @@ fn assert_brute_force(
     for group in &index.groups {
         let pixels = index.maximum(group, volume.as_ref(), 0, |s| view.pixels(s));
         if pixels > 0 {
-            actual.push((group.texture.unwrap(), pixels));
+            actual.push((group.textures.base_color().unwrap(), pixels));
         }
     }
     actual.sort_unstable();
@@ -177,7 +181,7 @@ fn projected_ids_and_pixels_match_a_full_scan_for_main_portal_and_prefetch() {
     let index = PlacementIndex::new(dataset());
     for (id, s) in original.iter().enumerate() {
         assert_eq!(index.subject(id).mesh, s.mesh);
-        assert_eq!(index.subject(id).texture, Some(id));
+        assert_eq!(index.subject(id).textures.base_color(), Some(id));
     }
     for view in &views {
         assert_brute_force(&original, &index, view);
@@ -196,7 +200,7 @@ fn distant_offscreen_clusters_skip_exact_subject_tests() {
             .map(|i| {
                 let x = if i == 0 { 0.0 } else { 50_000.0 + i as f32 };
                 let mut s = subject(i, Transform::from_xyz(x, 0.0, -50.0), Vec3::ONE);
-                s.texture = Some(0);
+                s.textures = MaterialTextures::only_base_color(Some(0));
                 s.mesh = None;
                 s
             })
@@ -256,7 +260,7 @@ fn many_visible_placements_with_shared_assets_skip_exact_projections() {
             let depth = 200.0 + 8.0 * (i / 400) as f32;
             let x = (i % 400) as f32 / 400.0 * depth - 0.5 * depth;
             let mut s = subject(i, Transform::from_xyz(x, 0.0, -depth), Vec3::splat(1.5));
-            s.texture = Some(i % 32);
+            s.textures = MaterialTextures::only_base_color(Some(i % 32));
             s.mesh = Some(i % 2);
             s
         })
@@ -268,7 +272,7 @@ fn many_visible_placements_with_shared_assets_skip_exact_projections() {
         let expected = index
             .subjects
             .iter()
-            .filter(|s| s.texture == group.texture && s.mesh == group.mesh)
+            .filter(|s| s.textures == group.textures && s.mesh == group.mesh)
             .map(|s| {
                 view.pixels(&s.bounds)
                     .expect("deliberately visible placement")
@@ -340,7 +344,7 @@ fn every_subtree_bound_encloses_its_exact_maximum() {
                 Vec3::new(1.01, 0.07, 4.94) * scale
             };
             let mut s = subject(i, pose, size);
-            s.texture = Some(0);
+            s.textures = MaterialTextures::only_base_color(Some(0));
             s.mesh = None;
             subjects.push(s);
         }
@@ -379,7 +383,7 @@ fn placement_ray_picks_no_slot_primitives_and_resolves_closest_and_equal_hits() 
                 };
                 let mut s = subject(0, Transform::from_translation(center), Vec3::splat(2.0));
                 if ordinal == 0 || ordinal >= 10 {
-                    s.texture = None;
+                    s.textures = MaterialTextures::only_base_color(None);
                     s.mesh = None;
                 }
                 s
@@ -514,7 +518,7 @@ fn placement_ray_200k_matches_flat_oracle() {
                 Vec3::splat(2.0),
             );
             if ordinal % 5 == 0 {
-                s.texture = None;
+                s.textures = MaterialTextures::only_base_color(None);
                 s.mesh = None;
             }
             s

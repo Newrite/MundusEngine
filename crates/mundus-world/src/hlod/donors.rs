@@ -61,6 +61,13 @@ impl<'a> ResolvedDonors<'a> {
     }
 }
 
+/// Only inputs sampled by a consumer participate in its material identity.
+#[derive(Clone, Copy)]
+pub enum DonorMaterial {
+    Albedo,
+    FullSurface,
+}
+
 /// Resolved plan from a validated effective index and the VFS used to load it.
 pub struct DonorResolver<'a> {
     vfs: &'a Vfs,
@@ -92,6 +99,7 @@ impl<'a> DonorResolver<'a> {
 
     pub fn resolve<'request>(
         &self,
+        material: DonorMaterial,
         recipe: DonorRecipe<'_>,
         roster: impl IntoIterator<Item = DonorSelection<'request>>,
         budget: &mut HlodReadBudget,
@@ -120,7 +128,9 @@ impl<'a> DonorResolver<'a> {
         }
         let donors = selected
             .into_iter()
-            .map(|(selection, source)| self.fingerprint(recipe, selection, source, budget))
+            .map(|(selection, source)| {
+                self.fingerprint(material, recipe, selection, source, budget)
+            })
             .collect::<Result<_, _>>()?;
         Ok(DonorCoverage::Resolved(ResolvedDonors(donors)))
     }
@@ -165,7 +175,8 @@ impl<'a> DonorResolver<'a> {
             .textures
             .get(texture_id.as_str())
             .ok_or_else(|| invalid(format!("unknown planar donor texture {texture_id}")))?;
-        let layout = TextureLayout::new(asset.width, asset.height)
+        let layout = asset
+            .layout()
             .ok_or_else(|| invalid(format!("invalid planar donor texture layout {texture_id}")))?;
         let Some(tail) = layout.tail(selection.texture_first_mip) else {
             return Ok(Err(UncoveredReason::MissingTextureMip));
@@ -180,6 +191,7 @@ impl<'a> DonorResolver<'a> {
 
     fn fingerprint(
         &self,
+        material: DonorMaterial,
         recipe: DonorRecipe<'_>,
         selection: DonorSelection<'_>,
         selected: Selected<'a>,
@@ -236,9 +248,47 @@ impl<'a> DonorResolver<'a> {
         let texture_key = texture
             .as_ref()
             .map(|texture| (texture.asset, texture.first_mip, texture.payload.key()));
+        // Compact planar radiance uses the albedo tail. Ordinary forest HLOD
+        // shares the full surface material, so its bucket identity includes
+        // the current packed normal and metallic/roughness bodies as well.
+        let mut surface_texture = |id: Option<&str>| -> Result<_, WorldError> {
+            id.map(|id| {
+                let asset = *self
+                    .textures
+                    .get(id)
+                    .ok_or_else(|| invalid(format!("unknown donor surface texture {id}")))?;
+                let body = budget.fingerprint(self.vfs, &asset.key)?;
+                if asset.layout().map(|layout| layout.byte_len()) != Some(body.len) {
+                    return Err(invalid(format!(
+                        "inconsistent donor texture length: {}",
+                        asset.key
+                    )));
+                }
+                Ok((asset, body))
+            })
+            .transpose()
+        };
+        let (normal, metallic_roughness) = match material {
+            DonorMaterial::Albedo => (None, None),
+            DonorMaterial::FullSurface => (
+                surface_texture(base.normal_texture.as_deref())?,
+                surface_texture(base.metallic_roughness_texture.as_deref())?,
+            ),
+        };
+        fn surface_key(
+            item: Option<(&TextureAsset, ResourceFingerprint)>,
+        ) -> Option<(&TextureAsset, u64, [u8; 32])> {
+            item.map(|(asset, body)| (asset, body.len, body.digest))
+        }
         let material_fingerprint = recipe_fingerprint(
-            "mundus-world:planar-donor-material:v1",
-            &(base.color, base.alpha, texture_key),
+            "mundus-world:planar-donor-material:v2",
+            &(
+                base.color,
+                base.alpha,
+                texture_key,
+                surface_key(normal),
+                surface_key(metallic_roughness),
+            ),
         )?;
         let build_fingerprint = recipe_fingerprint(
             "mundus-world:planar-donor-build:v1",
@@ -252,6 +302,8 @@ impl<'a> DonorResolver<'a> {
             geometry_fingerprint,
             material_fingerprint,
             build_fingerprint,
+            normal,
+            metallic_roughness,
         })
     }
 }
@@ -363,6 +415,8 @@ pub struct ResolvedDonor<'a> {
     base: &'a BaseObject,
     mesh: DonorMesh<'a>,
     texture: Option<DonorTexture<'a>>,
+    pub normal: Option<(&'a TextureAsset, ResourceFingerprint)>,
+    pub metallic_roughness: Option<(&'a TextureAsset, ResourceFingerprint)>,
     geometry_fingerprint: [u8; 32],
     material_fingerprint: [u8; 32],
     build_fingerprint: [u8; 32],

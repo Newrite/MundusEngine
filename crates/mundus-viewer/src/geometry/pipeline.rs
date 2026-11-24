@@ -474,6 +474,7 @@ impl MeshStream {
             let lod = &asset.lods[tier.level];
             if render.vertex_count != lod.vertices
                 || render.layout.0.layout().array_stride != asset.vertex_stride()
+                || render.layout.0.contains(Mesh::ATTRIBUTE_TANGENT) != asset.tangents
                 || render.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX) != asset.skin.is_some()
                 || render.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT) != asset.skin.is_some()
                 || !matches!(render.buffer_info, RenderMeshBufferInfo::Indexed { count, index_format: IndexFormat::Uint32 } if count == lod.indices)

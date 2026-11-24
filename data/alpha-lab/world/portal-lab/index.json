@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "representation": "authoring",
   "id": "alpha-lab",
   "spawn": {"space":"gallery","pose":{"translation":[0,1.65,7.6],"rotation":[0,0,0,1]}},
@@ -8,7 +8,7 @@
   ],
   "portals": [],
   "textures": [
-    {"id":"jade-lattice","key":"world/alpha-lab/textures/jade-lattice.rgba8","width":128,"height":128}
+    {"id":"jade-lattice","key":"world/alpha-lab/textures/jade-lattice.rgba8","format":"base_color_srgb","width":128,"height":128}
   ],
   "base_objects": [
     {"id":"gallery-floor","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[11,0.3,11.5]}},"color":[0.20,0.25,0.30]},

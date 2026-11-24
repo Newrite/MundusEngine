@@ -889,10 +889,8 @@ fn install_aliases(
         if bucket.parent.rows.len() > capacity as usize || bucket.parent.bounds.is_none() {
             return None;
         }
-        let texture_slot = match &bucket.texture {
-            Some((texture, _)) => Some(*index.2.textures.get(&texture.id)?),
-            None => None,
-        };
+        let material_textures = MaterialTextures::for_bucket(bucket, &index.2)?;
+        let texture_slot = material_textures.base_color();
         let (mesh, authority, indices) = if let Some(keys) = far {
             let binding = keys.get(i)?;
             (
@@ -912,7 +910,13 @@ fn install_aliases(
         let binding = AliasBinding {
             mesh: mesh.clone(),
             authority,
-            material: stream.forest_material(bucket.color, bucket.alpha, texture_slot, materials),
+            material: stream.forest_material(
+                bucket.color,
+                bucket.alpha,
+                material_textures,
+                textures,
+                materials,
+            ),
             texture_slot,
         };
         binding.image(bucket, geometry, textures, materials)?;

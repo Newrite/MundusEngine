@@ -173,19 +173,19 @@ fn rejects_outdated_world_records_and_user_layer_before_reading_scenes() {
     let cooked = cook(source).unwrap();
     let with_previous_version = |bytes: &[u8]| {
         let mut record: Value = serde_json::from_slice(bytes).unwrap();
-        record["version"] = json!(6);
+        record["version"] = json!(7);
         serde_json::to_vec(&record).unwrap()
     };
     for bytes in [&source(WORLD_INDEX_KEY).unwrap(), &cooked[WORLD_INDEX_KEY]] {
         assert!(matches!(
             WorldIndex::from_bytes(&with_previous_version(bytes)).unwrap_err(),
-            WorldError::Version { found: 6, .. }
+            WorldError::Version { found: 7, .. }
         ));
     }
     for bytes in [&source(&scene_key).unwrap(), &cooked[&scene_key]] {
         assert!(matches!(
             SpaceScene::from_bytes(&with_previous_version(bytes)).unwrap_err(),
-            WorldError::Version { found: 6, .. }
+            WorldError::Version { found: 7, .. }
         ));
     }
     let layer =

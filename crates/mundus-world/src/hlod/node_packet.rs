@@ -10,7 +10,7 @@ use std::ops::Range;
 use mundus_vfs::ResourceFingerprint;
 
 use super::donors::geometry::GroupPlacementBases;
-use super::donors::{DonorCoverage, DonorRecipe, DonorResolver, DonorSelection};
+use super::donors::{DonorCoverage, DonorMaterial, DonorRecipe, DonorResolver, DonorSelection};
 use super::placement_contributions::{
     LeafPlacementContribution, PlacementShardContributions, PlacementShardProvenance,
 };
@@ -46,6 +46,8 @@ pub struct NodePacketBucket {
     pub color: [f32; 3],
     pub alpha: BaseAlpha,
     pub texture: Option<(TextureAsset, ResourceFingerprint)>,
+    pub normal: Option<(TextureAsset, ResourceFingerprint)>,
+    pub metallic_roughness: Option<(TextureAsset, ResourceFingerprint)>,
     pub material_fingerprint: [u8; 32],
     pub parent: NodeRowSpan,
     /// Child order is the node topology's X-major, Z-minor order.
@@ -392,8 +394,12 @@ fn donors_are_current<'a>(
     if roster.is_empty() {
         return Ok(true);
     }
-    let DonorCoverage::Resolved(donors) =
-        resolver.resolve(recipe, roster.iter().copied(), &mut HlodReadBudget::new(0))?
+    let DonorCoverage::Resolved(donors) = resolver.resolve(
+        DonorMaterial::FullSurface,
+        recipe,
+        roster.iter().copied(),
+        &mut HlodReadBudget::new(0),
+    )?
     else {
         return Ok(false);
     };
@@ -430,8 +436,12 @@ fn resolve_bindings<'a>(
     if requests.is_empty() {
         return Ok(Some((bases, buckets)));
     }
-    let DonorCoverage::Resolved(donors) =
-        resolver.resolve(recipe.donor, requests, &mut HlodReadBudget::new(0))?
+    let DonorCoverage::Resolved(donors) = resolver.resolve(
+        DonorMaterial::FullSurface,
+        recipe.donor,
+        requests,
+        &mut HlodReadBudget::new(0),
+    )?
     else {
         return Ok(None);
     };
@@ -449,6 +459,10 @@ fn resolve_bindings<'a>(
                 texture: donor
                     .texture()
                     .map(|texture| (texture.asset.clone(), texture.payload.resource)),
+                normal: donor.normal.map(|(asset, body)| (asset.clone(), body)),
+                metallic_roughness: donor
+                    .metallic_roughness
+                    .map(|(asset, body)| (asset.clone(), body)),
                 material_fingerprint: donor.material_fingerprint(),
                 parent: empty_span(),
                 children: std::array::from_fn(|_| empty_span()),

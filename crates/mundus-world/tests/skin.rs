@@ -273,6 +273,7 @@ fn placed_bounds_enclose_world_space_weight_blending_and_preserve_rigid_bounds()
         });
     let (bounds, palette_translation_bound) = skin.bounds_and_palette(&vertices).unwrap();
     let mut mesh = MeshAsset {
+        tangents: false,
         id: "tiny".into(),
         key: "tiny.mesh".into(),
         bounds,

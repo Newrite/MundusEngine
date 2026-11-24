@@ -397,3 +397,35 @@ fn seam_bits(mut vertex: MeshVertex) -> [u32; 8] {
     vertex.uv[0] = 0.0;
     vertex_bits(vertex)
 }
+
+#[test]
+fn mirrored_uv_frames_split_vertices_and_survive_the_cooked_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("mirror.json");
+    let out = dir.path().join("mesh");
+    let vertices = [
+        ([0., 0., 0.], [0., 0.]),
+        ([1., 0., 0.], [1., 0.]),
+        ([0., 1., 0.], [0., 1.]),
+        ([-1., 0., 0.], [1., 0.]),
+    ]
+    .map(|(position, uv)| json!({"position":position,"uv":uv,"normal":[0,0,1]}));
+    let source = json!({
+        "id":"mirror","key":"mirror.mesh","tangents":true,
+        "geometry":{"vertices":vertices,"indices":[0,1,2,0,2,3]}
+    });
+    fs::write(&input, serde_json::to_vec(&source).unwrap()).unwrap();
+    mundus_cook::mesh::convert_mesh(&input, &out).unwrap();
+    let mesh: MeshAsset =
+        serde_json::from_slice(&fs::read(out.join("mesh.json")).unwrap()).unwrap();
+    assert!(mesh.tangents);
+    assert_eq!(mesh.vertex_stride(), 48);
+    assert_eq!(mesh.lods[0].vertices, 6);
+    let mut bytes = fs::read(out.join("payload/mirror.mesh")).unwrap();
+    let geometry = mesh.decode_lod(0, &bytes).unwrap();
+    let signs: HashSet<_> = geometry.tangents.iter().map(|t| t[3] as i8).collect();
+    assert_eq!(signs, HashSet::from([-1, 1]));
+    assert_eq!(geometry.tangents.len(), geometry.vertices.len());
+    bytes[44..48].copy_from_slice(&0f32.to_le_bytes());
+    assert!(mesh.decode_lod(0, &bytes).is_err());
+}

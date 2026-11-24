@@ -6,14 +6,47 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct TextureAsset {
     pub id: String,
+    pub format: TextureFormat,
     pub key: String,
     pub width: u32,
     pub height: u32,
 }
 
-/// A tight RGBA8 sRGB chain from the original image down to 1×1.
+/// Semantic encoding used by both the cooker and the GPU upload.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureFormat {
+    BaseColorSrgb,
+    NormalXy,
+    MetallicRoughness,
+}
+
+impl TextureFormat {
+    pub fn bytes_per_texel(self) -> u32 {
+        match self {
+            Self::NormalXy => 2,
+            Self::BaseColorSrgb | Self::MetallicRoughness => 4,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::NormalXy => ".rg8",
+            Self::BaseColorSrgb | Self::MetallicRoughness => ".rgba8",
+        }
+    }
+}
+
+impl TextureAsset {
+    pub fn layout(&self) -> Option<TextureLayout> {
+        TextureLayout::with_format(self.width, self.height, self.format)
+    }
+}
+
+/// A tight chain from the original image down to one texel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextureLayout {
+    format: TextureFormat,
     width: u32,
     height: u32,
     mip_count: u32,
@@ -22,6 +55,7 @@ pub struct TextureLayout {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MipTail {
+    pub format: TextureFormat,
     pub width: u32,
     pub height: u32,
     pub mip_count: u32,
@@ -30,11 +64,16 @@ pub struct MipTail {
 
 impl TextureLayout {
     pub fn new(width: u32, height: u32) -> Option<Self> {
+        Self::with_format(width, height, TextureFormat::BaseColorSrgb)
+    }
+
+    pub fn with_format(width: u32, height: u32, format: TextureFormat) -> Option<Self> {
         if width == 0 || height == 0 {
             return None;
         }
         let mip_count = u32::BITS - width.max(height).leading_zeros();
         let mut layout = Self {
+            format,
             width,
             height,
             mip_count,
@@ -58,6 +97,7 @@ impl TextureLayout {
         }
         let (width, height) = self.dimensions(first_mip);
         Some(MipTail {
+            format: self.format,
             width,
             height,
             mip_count: self.mip_count - first_mip,
@@ -72,7 +112,8 @@ impl TextureLayout {
     fn prefix_len(self, mip_count: u32) -> Option<u64> {
         (0..mip_count).try_fold(0u64, |total, mip| {
             let (width, height) = self.dimensions(mip);
-            let bytes = (u64::from(width) * u64::from(height)).checked_mul(4)?;
+            let bytes = (u64::from(width) * u64::from(height))
+                .checked_mul(u64::from(self.format.bytes_per_texel()))?;
             total.checked_add(bytes)
         })
     }

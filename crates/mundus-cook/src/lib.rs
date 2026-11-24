@@ -3,6 +3,7 @@
 pub mod hlod;
 pub mod mesh;
 pub mod source_provenance;
+pub mod texture;
 
 #[doc(hidden)]
 pub fn staged_file(directory: &std::path::Path, key: &str) -> std::io::Result<std::fs::File> {

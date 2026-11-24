@@ -59,18 +59,18 @@ def write_case(root, x, blockers):
          "color": [0.85, 0.85, 0.85], "base_color_texture": "slot", "alpha": {"mode": "mask", "cutoff": 0.5}},
     ]
     index = {
-        "version": 7, "representation": "authoring", "id": "contact-terrain",
+        "version": 8, "representation": "authoring", "id": "contact-terrain",
         "spawn": {"space": "witness", "pose": {"translation": camera(x).tolist(),
                                                   "rotation": [-math.sin(PITCH / 2), 0, 0, math.cos(PITCH / 2)]}},
         "spaces": [{"id": "witness", "scene": scene_key, "bounds": {"min": [-9, -7, -9], "max": [9, 7, 9]}}],
         "portals": [], "meshes": [], "base_objects": materials if blockers else [],
-        "textures": [{"id": "slot", "key": texture_key, "width": 64, "height": 64}] if blockers else [],
+        "textures": [{"id": "slot", "key": texture_key, "format": "base_color_srgb", "width": 64, "height": 64}] if blockers else [],
     }
     save(root / "world" / "portal-lab" / "index.json", index)
     # h(z) is an exact continuous plane before integer-grid triangulation.
     dim = 65
     scene = {
-        "version": 7, "space": "witness",
+        "version": 8, "space": "witness",
         "placements": [{"id": kind, "base": f"{kind}-plate",
                         "pose": {"translation": center.tolist(), "rotation": [0, 0, 0, 1]}}
                        for kind, center in BOXES.items()] if blockers else [],

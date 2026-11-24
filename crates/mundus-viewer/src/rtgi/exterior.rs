@@ -256,7 +256,7 @@ impl Plan {
         }
         let candidates = material
             .filter(|s| s.alpha.is_opaque())
-            .map(|s| stream.ray_material_candidates(s.texture, s.color));
+            .map(|s| stream.ray_material_candidates(s.textures, s.color));
         let masked_base = material
             .filter(|s| !s.alpha.is_opaque())
             .map(|s| self.source.source().1.base_objects[s.base].id.as_str());
@@ -798,6 +798,11 @@ mod tests {
             base,
             mesh: 0,
             texture: 0,
+            textures: crate::stream::material_textures::MaterialTextures::new([
+                Some(0),
+                None,
+                None,
+            ]),
             color: [1.; 3],
             alpha: mundus_world::BaseAlpha::Mask { cutoff: 0.5 },
         };

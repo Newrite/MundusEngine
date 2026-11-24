@@ -8,7 +8,9 @@ use std::sync::Arc;
 use mundus_vfs::{ResourceFingerprint, Vfs};
 use serde::{Deserialize, Serialize};
 
-use super::donors::{DonorCoverage, DonorRecipe, DonorResolver, DonorSelection, ResolvedDonor};
+use super::donors::{
+    DonorCoverage, DonorMaterial, DonorRecipe, DonorResolver, DonorSelection, ResolvedDonor,
+};
 use super::node_packet::NodePacketBucket;
 use super::{HlodLevel, HlodReadBudget};
 use crate::{
@@ -16,7 +18,9 @@ use crate::{
     invalid, resource_io, validate_id,
 };
 
-pub const FOREST_GEOMETRY_VERSION: u32 = 2;
+/// The derived manifest embeds the current mesh and texture descriptors.
+pub const FOREST_GEOMETRY_VERSION: u32 = 3;
+const FOREST_RECIPE_VERSION: u32 = 2;
 pub const FOREST_SOURCE_LOD: usize = 2;
 pub const FOREST_RECIPE_BYTES: u64 = 1 << 20;
 pub const FAR_FOREST_LEVELS: [HlodLevel; 3] =
@@ -89,7 +93,13 @@ impl ForestGeometryRecipe {
             record: RECORD,
             source,
         })?;
-        check_version(RECORD, recipe.version)?;
+        if recipe.version != FOREST_RECIPE_VERSION {
+            return Err(WorldError::Version {
+                record: RECORD,
+                found: recipe.version,
+                expected: FOREST_RECIPE_VERSION,
+            });
+        }
         validate_id(&recipe.world)?;
         validate_id(&recipe.profile)?;
         if recipe.assets.is_empty() || recipe.assets.len() > recipe.limits.max_assets.get() {
@@ -131,13 +141,7 @@ pub struct ForestGeometryManifest {
 
 impl ForestGeometryManifest {
     pub fn decode(bytes: &[u8]) -> Result<Self, WorldError> {
-        const RECORD: &str = "forest geometry manifest";
-        let manifest: Self = serde_json::from_slice(bytes).map_err(|source| WorldError::Json {
-            record: RECORD,
-            source,
-        })?;
-        check_version(RECORD, manifest.version)?;
-        Ok(manifest)
+        crate::decode(bytes)
     }
 }
 
@@ -344,6 +348,7 @@ impl ForestGeometry {
             .collect();
         let resolver = DonorResolver::new(&vfs, &world);
         let coverage = resolver.resolve(
+            DonorMaterial::FullSurface,
             forest_donor_recipe(profile),
             selections.keys().map(|base| DonorSelection {
                 base,
@@ -558,6 +563,7 @@ fn validate_asset(
     if mesh.id != format!("{profile}-{}-far", asset.base)
         || mesh.key != format!("{namespace}/{}.mesh", asset.base)
         || mesh.skin.is_some()
+        || mesh.tangents != source.asset.tangents
         || mesh.bounds != asset.source_bounds
         || mesh.lods.len() != selection.levels().count()
         || asset.levels.len() != mesh.lods.len()
@@ -612,15 +618,11 @@ fn read_record(vfs: &Vfs, key: &str, len: u64) -> Result<Vec<u8>, WorldError> {
         .map_err(|error| resource_io(key, error))
 }
 
-fn check_version(record: &'static str, found: u32) -> Result<(), WorldError> {
-    if found == FOREST_GEOMETRY_VERSION {
-        Ok(())
-    } else {
-        Err(WorldError::Version {
-            record,
-            found,
-            expected: FOREST_GEOMETRY_VERSION,
-        })
+impl crate::Record for ForestGeometryManifest {
+    const CURRENT_VERSION: u32 = FOREST_GEOMETRY_VERSION;
+    const NAME: &'static str = "forest geometry manifest";
+    fn version(&self) -> u32 {
+        self.version
     }
 }
 

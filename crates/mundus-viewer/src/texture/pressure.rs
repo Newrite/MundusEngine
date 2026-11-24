@@ -4,8 +4,8 @@ use std::{
 };
 
 use super::{
-    Admission, AdmissionLimits, Allocation, Demand, Entity, Image, StagingPurpose, TERMINAL_BYTES,
-    TextureStream,
+    Admission, AdmissionLimits, Allocation, Demand, Entity, Image, MIN_TERMINAL_BYTES,
+    StagingPurpose, TextureStream,
 };
 use bevy::asset::AssetId;
 use mundus_world::TextureLayout;
@@ -83,7 +83,8 @@ fn admit_replacement(
     headroom: u64,
     limits: AdmissionLimits<'_>,
 ) -> Option<Admission> {
-    let max_saving = old_bytes.checked_sub(TERMINAL_BYTES)?;
+    let terminal = layout.tail(layout.mip_count() - 1)?;
+    let max_saving = old_bytes.checked_sub(terminal.range.end - terminal.range.start)?;
     let target = headroom.min(old_bytes - pressure.min(max_saving));
     limits
         .tails(layout, first_mip)
@@ -103,7 +104,7 @@ impl TextureStream {
         }
         let headroom = account.replacement_headroom();
         let host_headroom = account.host_headroom(0, true);
-        if headroom < TERMINAL_BYTES || host_headroom < TERMINAL_BYTES {
+        if headroom < MIN_TERMINAL_BYTES || host_headroom < MIN_TERMINAL_BYTES {
             self.pressure_scan = PressureScan::default();
             return false;
         }
@@ -140,7 +141,7 @@ impl TextureStream {
         for (&slot, old) in residents.by_ref().take(RESIDENTS_PER_UPDATE) {
             scan.after = Some(slot);
             if Some(slot) == scan.skipped
-                || old.tier.bytes <= TERMINAL_BYTES
+                || old.tier.terminal
                 || old.memory.is_none()
                 || !old.authored_bytes_current
             {

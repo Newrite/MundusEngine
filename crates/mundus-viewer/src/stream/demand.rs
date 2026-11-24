@@ -318,8 +318,10 @@ impl PlacementDemand {
         for group in &index.groups {
             let mesh = group.mesh.filter(|_| meshes);
             let texture_floor = group
-                .texture
-                .map(|s| self.textures.get(&s).map_or(0, |p| p.get(owner)));
+                .textures
+                .iter()
+                .map(|(_, slot)| self.textures.get(&slot).map_or(0, |p| p.get(owner)))
+                .min();
             let mesh_floor = mesh.map(|s| self.meshes.get(&s).map_or(0, |p| p.get(owner)));
             let Some(floor) = texture_floor.into_iter().chain(mesh_floor).min() else {
                 continue;
@@ -331,7 +333,7 @@ impl PlacementDemand {
             if pixels == floor {
                 continue;
             }
-            if let Some(slot) = group.texture {
+            for (_, slot) in group.textures.iter() {
                 self.textures.entry(slot).or_default().add(owner, pixels);
             }
             if let Some(slot) = mesh {
@@ -690,13 +692,17 @@ pub(crate) fn update_placement_demand(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{portal::Candidate, stream::PlacementSubject, texture::SubjectBounds};
+    use crate::{
+        portal::Candidate,
+        stream::{MaterialTextures, PlacementSubject},
+        texture::SubjectBounds,
+    };
     use mundus_world::{Portal, PortalEndpoint, Pose, Primitive};
 
     #[test]
     fn reflected_projection_keeps_its_own_pixels_and_matches_legacy_room_demand() {
         let index = PlacementIndex::new(vec![PlacementSubject {
-            texture: Some(3),
+            textures: MaterialTextures::new([Some(3), Some(4), Some(5)]),
             mesh: Some(7),
             bounds: SubjectBounds::new(
                 Transform::from_xyz(0., 4., -20.),
@@ -720,6 +726,8 @@ mod tests {
         for (split, legacy) in [
             (&split.meshes[&7], &legacy.meshes[&7]),
             (&split.textures[&3], &legacy.textures[&3]),
+            (&split.textures[&4], &legacy.textures[&4]),
+            (&split.textures[&5], &legacy.textures[&5]),
         ] {
             assert!(split.reflected > split.main && split.main.is_some());
             assert_eq!(split.main_room(), legacy.main);
@@ -778,14 +786,14 @@ mod tests {
             };
             let bounds = SubjectBounds::new(pose, Primitive::Box { size });
             subjects.push(PlacementSubject {
-                texture,
+                textures: MaterialTextures::only_base_color(texture),
                 mesh,
                 bounds,
             });
         }
         let original: Vec<_> = subjects
             .iter()
-            .map(|s| (s.texture, s.mesh, s.bounds))
+            .map(|s| (s.textures.base_color(), s.mesh, s.bounds))
             .collect();
         let index = PlacementIndex::new(subjects);
         let main = TextureView::main(Transform::from_xyz(1., 1., 1.), UVec2::new(900, 600));

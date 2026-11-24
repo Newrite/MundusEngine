@@ -1436,6 +1436,9 @@ fn render_mesh(geometry: MeshGeometry) -> io::Result<DecodedMesh> {
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
     .with_inserted_indices(Indices::U32(geometry.indices));
+    if !geometry.tangents.is_empty() {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, geometry.tangents);
+    }
     let skin = if let Some(skin) = geometry.skin {
         let (rig, matrices) = skin.rig.prepare().map_err(io::Error::other)?;
         let (joints, weights): (Vec<_>, Vec<_>) = skin

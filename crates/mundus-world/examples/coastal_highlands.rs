@@ -291,6 +291,7 @@ fn convert_assets(
             );
         }
         catalog.textures.push(TextureAsset {
+            format: mundus_world::TextureFormat::BaseColorSrgb,
             id: asset.id.clone(),
             key,
             width,
@@ -305,6 +306,8 @@ fn convert_assets(
             alpha: asset
                 .alpha_cutoff
                 .map_or_else(BaseAlpha::default, |cutoff| BaseAlpha::Mask { cutoff }),
+            normal_texture: None,
+            metallic_roughness_texture: None,
             base_color_texture: Some(asset.id.clone()),
             origin: None,
         });
@@ -1283,7 +1286,7 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
     fs::rename(stage.path(), output)?;
 
     println!(
-        "Coastal Highlands V7: {TREE_COUNT} tree pairs, {} placements, {} grass pages",
+        "Coastal Highlands V{WORLD_FORMAT_VERSION}: {TREE_COUNT} tree pairs, {} placements, {} grass pages",
         scene.placements.len(),
         scene.grass_patches.len()
     );

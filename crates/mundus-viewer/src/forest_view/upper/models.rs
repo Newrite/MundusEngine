@@ -251,7 +251,7 @@ pub(in crate::forest_view) fn material_image(
         return None;
     }
     let actual = material.base_color_texture.as_ref().map(Handle::id);
-    let Some(slot) = recipe.texture_slot else {
+    let Some(slot) = recipe.textures.base_color() else {
         return actual.is_none().then_some(ModelImage::Untextured);
     };
     let (image, gpu, _) = textures.confirmed_tail(slot)?;
@@ -353,7 +353,8 @@ pub(super) fn stage(
             let material = stream.forest_material(
                 draw.material.color,
                 draw.material.alpha,
-                draw.material.texture_slot,
+                draw.material.textures,
+                &textures,
                 &mut materials,
             );
             if material_image(draw.material, &material, &textures, &materials).is_none() {

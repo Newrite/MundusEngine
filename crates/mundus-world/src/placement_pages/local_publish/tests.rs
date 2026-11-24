@@ -47,6 +47,8 @@ fn records() -> (Arc<WorldIndex>, SpaceScene) {
             },
             color: [1.; 3],
             alpha: BaseAlpha::default(),
+            normal_texture: None,
+            metallic_roughness_texture: None,
             base_color_texture: None,
             origin: None,
         }],

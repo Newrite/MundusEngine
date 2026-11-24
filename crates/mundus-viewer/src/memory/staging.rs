@@ -1,4 +1,4 @@
-//! Per-request staging costs for streamed RGBA8 tails and mesh LODs.
+//! Per-request staging costs for streamed texture tails and mesh LODs.
 //!
 //! Sizes describe requested payload/storage bytes. Allocator metadata, driver
 //! allocation granularity, slab backing and GPU resident allocations are separate.
@@ -96,7 +96,7 @@ pub(crate) fn texture(
     {
         return None;
     }
-    let texel_size = wgpu::TextureFormat::Rgba8UnormSrgb.block_copy_size(None)?;
+    let texel_size = tail.format.bytes_per_texel();
     let mut payload_bytes = 0u64;
     let mut gpu_upload_bytes = 0u64;
     for mip in 0..tail.mip_count {
@@ -155,7 +155,14 @@ pub(crate) fn mesh(
         // arrays live temporarily. Indices move unchanged.
         let influences = asset
             .vertex_stride()
-            .checked_sub(size_of::<MeshVertex>() as u64)?
+            .checked_sub(
+                size_of::<MeshVertex>() as u64
+                    + if asset.tangents {
+                        size_of::<[f32; 4]>() as u64
+                    } else {
+                        0
+                    },
+            )?
             .checked_mul(vertices)?;
         conversion_overlap = base_vertex_bytes
             .checked_add(rig_bytes)?
@@ -242,6 +249,17 @@ mod tests {
     }
 
     #[test]
+    fn two_channel_tails_use_linear_texel_size_and_the_adapter_pitch() {
+        let layout =
+            TextureLayout::with_format(65, 3, mundus_world::TextureFormat::NormalXy).unwrap();
+        let tail = layout.tail(0).unwrap();
+        let read = Vfs::range_read_memory_bound(tail.range.clone(), layout.byte_len()).unwrap();
+        let cost = texture(&tail, read, TextureRowPitch(256)).unwrap();
+        assert_eq!(cost.host_prepare_bytes, layout.byte_len());
+        assert_eq!(cost.gpu_upload_bytes, 9 * 256);
+    }
+
+    #[test]
     fn rejects_texture_mip_too_large_for_wgpu_upload_slice() {
         let layout = TextureLayout::new(32_768, 32_768).unwrap();
         let tail = layout.tail(0).unwrap();
@@ -252,6 +270,7 @@ mod tests {
     #[test]
     fn rigid_mesh_counts_decode_overlap_and_metadata_upload() {
         let asset = MeshAsset {
+            tangents: false,
             id: String::new(),
             key: String::new(),
             bounds: Bounds {

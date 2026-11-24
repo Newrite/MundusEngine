@@ -21,6 +21,8 @@ pub struct MeshAsset {
     pub key: String,
     pub bounds: Bounds,
     pub lods: Vec<MeshLod>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tangents: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skin: Option<SkinLayout>,
 }
@@ -47,6 +49,9 @@ pub struct MeshVertex {
 #[serde(deny_unknown_fields)]
 pub struct MeshGeometry {
     pub vertices: Vec<MeshVertex>,
+    /// Tangent XYZ and bitangent handedness. Empty for meshes without normal maps.
+    #[serde(skip)]
+    pub tangents: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skin: Option<MeshSkin>,
@@ -171,11 +176,7 @@ impl MeshAsset {
     }
 
     pub fn vertex_stride(&self) -> u64 {
-        if self.skin.is_some() {
-            SKINNED_VERTEX_BYTES as u64
-        } else {
-            VERTEX_BYTES
-        }
+        vertex_stride(self.skin.is_some(), self.tangents)
     }
 
     pub fn geometry_bytes(&self, level: usize) -> Option<u64> {
@@ -188,9 +189,18 @@ impl MeshAsset {
             .lods
             .get(level)
             .ok_or_else(|| invalid(format!("missing mesh LOD {level}")))?;
-        lod.decode(&self.bounds, self.skin, bytes)
+        lod.decode(&self.bounds, self.skin, self.tangents, bytes)
             .map_err(|error| resource_validation(&self.key, error))
     }
+}
+
+fn vertex_stride(skinned: bool, tangents: bool) -> u64 {
+    let base = if skinned {
+        SKINNED_VERTEX_BYTES as u64
+    } else {
+        VERTEX_BYTES
+    };
+    base + if tangents { 16 } else { 0 }
 }
 
 fn layout_size(lods: &[MeshLod], stride: u64) -> Option<u64> {
@@ -219,14 +229,11 @@ impl MeshLod {
         self,
         bounds: &Bounds,
         layout: Option<SkinLayout>,
+        has_tangents: bool,
         bytes: &[u8],
     ) -> Result<MeshGeometry, WorldError> {
         self.validate()?;
-        let stride = if layout.is_some() {
-            SKINNED_VERTEX_BYTES as u64
-        } else {
-            VERTEX_BYTES
-        };
+        let stride = vertex_stride(layout.is_some(), has_tangents);
         let geometry_bytes = self
             .byte_len(stride)
             .and_then(|n| usize::try_from(n).ok())
@@ -250,37 +257,49 @@ impl MeshLod {
         indices
             .try_reserve_exact(index_bytes.len())
             .map_err(|error| invalid(format!("cannot allocate mesh LOD indices: {error}")))?;
-        let skin = if let Some(layout) = layout {
+        let mut skin = if let Some(layout) = layout {
             let rig = SkinRig::decode_mesh(rig_bytes, layout.joint_count)?;
             let mut influences = Vec::new();
             influences
                 .try_reserve_exact(self.vertices as usize)
                 .map_err(|e| invalid(format!("cannot allocate mesh influences: {e}")))?;
-            for bytes in vertex_bytes.as_chunks::<SKINNED_VERTEX_BYTES>().0 {
-                let (base, skin) = bytes.split_first_chunk::<32>().unwrap();
-                vertices.push(MeshVertex::decode(base));
-                let (joints, weights) = skin.split_at(8);
+            Some(MeshSkin { rig, influences })
+        } else {
+            None
+        };
+        let mut tangents = Vec::new();
+        if has_tangents {
+            tangents
+                .try_reserve_exact(self.vertices as usize)
+                .map_err(|e| invalid(format!("cannot allocate mesh tangents: {e}")))?;
+        }
+        for bytes in vertex_bytes.chunks_exact(stride as usize) {
+            let (base, fields) = bytes
+                .split_first_chunk::<32>()
+                .expect("validated vertex stride");
+            vertices.push(MeshVertex::decode(base));
+            let skin_fields = if has_tangents {
+                let (tangent, rest) = fields.split_at(16);
+                let words = tangent.as_chunks::<4>().0;
+                tangents.push(std::array::from_fn(|i| f32::from_le_bytes(words[i])));
+                rest
+            } else {
+                fields
+            };
+            if let Some(skin) = &mut skin {
+                let (joints, weights) = skin_fields.split_at(8);
                 let joints = joints.as_chunks::<2>().0;
                 let weights = weights.as_chunks::<4>().0;
-                influences.push(VertexInfluences {
+                skin.influences.push(VertexInfluences {
                     joints: std::array::from_fn(|i| u16::from_le_bytes(joints[i])),
                     weights: std::array::from_fn(|i| f32::from_le_bytes(weights[i])),
                 });
             }
-            Some(MeshSkin { rig, influences })
-        } else {
-            vertices.extend(
-                vertex_bytes
-                    .as_chunks::<32>()
-                    .0
-                    .iter()
-                    .map(MeshVertex::decode),
-            );
-            None
-        };
+        }
         indices.extend(index_bytes.iter().copied().map(u32::from_le_bytes));
         let geometry = MeshGeometry {
             vertices,
+            tangents,
             indices,
             skin,
         };
@@ -319,6 +338,19 @@ impl MeshGeometry {
             .map_err(|_| invalid("mesh index count exceeds u32"))?;
         if vertex_count < 3 || !valid_index_count(index_count) {
             return Err(invalid("invalid mesh geometry counts"));
+        }
+        if !self.tangents.is_empty() && self.tangents.len() != self.vertices.len() {
+            return Err(invalid("one tangent is required per mesh vertex"));
+        }
+        for (vertex, &[x, y, z, w]) in self.vertices.iter().zip(&self.tangents) {
+            let tangent = Vec3::new(x, y, z);
+            if (tangent.length() - 1.).abs() > NORMAL_LENGTH_TOLERANCE
+                || !tangent.is_finite()
+                || tangent.dot(Vec3::from_array(vertex.normal)).abs() > NORMAL_LENGTH_TOLERANCE
+                || w.abs() != 1.
+            {
+                return Err(invalid("invalid mesh tangent frame"));
+            }
         }
         for (index, vertex) in self.vertices.iter().enumerate() {
             if !bounds.contains(vertex.position) {

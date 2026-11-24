@@ -969,7 +969,7 @@ fn copy_fixture(destination: &Path) -> Vfs {
 fn assert_texture_payloads(index: &WorldIndex, loose: &Vfs, packed: &Vfs) {
     assert_eq!(index.textures.len(), 2);
     for texture in &index.textures {
-        let layout = TextureLayout::new(texture.width, texture.height).unwrap();
+        let layout = texture.layout().unwrap();
         assert_eq!(
             packed.resource_len(&texture.key).unwrap(),
             layout.byte_len()

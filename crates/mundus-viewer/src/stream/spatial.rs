@@ -1,3 +1,4 @@
+use super::MaterialTextures;
 use crate::texture::{CullingVolume, SubjectBounds};
 use bevy::{
     math::DVec3,
@@ -8,11 +9,11 @@ use std::{num::NonZeroUsize, ops::Range};
 #[derive(Clone, Copy)]
 pub(crate) struct PlacementSubject {
     pub bounds: SubjectBounds,
-    pub texture: Option<usize>,
+    pub textures: MaterialTextures,
     pub mesh: Option<usize>,
 }
 
-/// One median-split BVH for each texture/mesh pair. Each leaf scans contiguous
+/// One median-split BVH for each material texture set and mesh pair. Each leaf scans contiguous
 /// subjects, with an inverse permutation for render metadata's placement ordinals.
 pub(crate) struct PlacementIndex {
     subjects: Vec<PlacementSubject>,
@@ -23,7 +24,7 @@ pub(crate) struct PlacementIndex {
 }
 
 pub(super) struct PlacementGroup {
-    pub texture: Option<usize>,
+    pub textures: MaterialTextures,
     pub mesh: Option<usize>,
     root: usize,
     subjects: Range<usize>,
@@ -70,7 +71,7 @@ impl PlacementIndex {
         source: Option<&Self>,
     ) -> Self {
         let indexed = (0..subjects.len())
-            .filter(|&i| subjects[i].texture.is_some() || subjects[i].mesh.is_some());
+            .filter(|&i| !subjects[i].textures.is_empty() || subjects[i].mesh.is_some());
         let mut ordinals = if source.is_some() {
             let mut ordinals = Vec::with_capacity(subjects.len());
             ordinals.extend(indexed);
@@ -85,15 +86,15 @@ impl PlacementIndex {
             nodes: source.map_or_else(Vec::new, |index| Vec::with_capacity(index.nodes.len())),
             groups: source.map_or_else(Vec::new, |index| Vec::with_capacity(index.groups.len())),
         };
-        let slots = |s: &PlacementSubject| (s.texture, s.mesh);
+        let slots = |s: &PlacementSubject| (s.textures, s.mesh);
         ordinals.sort_unstable_by_key(|&i| slots(&index.subjects[i]));
         let mut start = 0;
         while start < ordinals.len() {
-            let (texture, mesh) = slots(&index.subjects[ordinals[start]]);
+            let (textures, mesh) = slots(&index.subjects[ordinals[start]]);
             let len = ordinals[start..]
-                .partition_point(|&i| slots(&index.subjects[i]) == (texture, mesh));
+                .partition_point(|&i| slots(&index.subjects[i]) == (textures, mesh));
             index.groups.push(PlacementGroup {
-                texture,
+                textures,
                 mesh,
                 root: index.nodes.len(),
                 subjects: start..start + len,
@@ -109,11 +110,11 @@ impl PlacementIndex {
                     .subjects
                     .iter()
                     .enumerate()
-                    .filter(|(_, subject)| slots(subject) == (None, None))
+                    .filter(|(_, subject)| subject.textures.is_empty() && subject.mesh.is_none())
                     .map(|(ordinal, _)| ordinal),
             );
             index.groups.push(PlacementGroup {
-                texture: None,
+                textures: MaterialTextures::default(),
                 mesh: None,
                 root: index.nodes.len(),
                 subjects: start..ordinals.len(),

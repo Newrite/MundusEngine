@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::terrain_pages::TERRAIN_PAGE_PREFIX;
 use crate::{
     GrassPatch, MeshAsset, Portal, Pose, Record, Sun, Terrain, TerrainLayout, TerrainLod,
-    TextureAsset, TextureLayout, USER_LAYER_KEY, WORLD_INDEX_KEY, WaterSurface, WorldError, decode,
+    TextureAsset, TextureFormat, USER_LAYER_KEY, WORLD_INDEX_KEY, WaterSurface, WorldError, decode,
     invalid, valid_color, validate_id, validate_payload_key,
 };
 
@@ -141,6 +141,10 @@ pub struct BaseObject {
     pub alpha: BaseAlpha,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_color_texture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal_texture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metallic_roughness_texture: Option<String>,
     /// Optional provenance for the shared definition.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
@@ -309,11 +313,13 @@ impl WorldIndex {
                 return Err(invalid(format!("invalid bounds in {}", space.id)));
             }
         }
-        let mut texture_ids = HashSet::new();
+        let mut texture_ids = BTreeMap::new();
         for texture in &self.textures {
             validate_id(&texture.id)?;
-            validate_payload_key(&texture.key, ".rgba8")?;
-            if !texture_ids.insert(texture.id.as_str())
+            validate_payload_key(&texture.key, texture.format.extension())?;
+            if texture_ids
+                .insert(texture.id.as_str(), texture.format)
+                .is_some()
                 || !resource_keys.insert(texture.key.as_str())
             {
                 return Err(invalid(format!(
@@ -321,17 +327,19 @@ impl WorldIndex {
                     texture.id, texture.key
                 )));
             }
-            if TextureLayout::new(texture.width, texture.height).is_none() {
+            if texture.layout().is_none() {
                 return Err(invalid(format!(
                     "invalid dimensions for texture {}: {}×{}",
                     texture.id, texture.width, texture.height
                 )));
             }
         }
-        let mut mesh_ids = HashSet::new();
+        let mut mesh_ids = BTreeMap::new();
         for mesh in &self.meshes {
             mesh.validate()?;
-            if !mesh_ids.insert(mesh.id.as_str()) || !resource_keys.insert(mesh.key.as_str()) {
+            if mesh_ids.insert(mesh.id.as_str(), mesh.tangents).is_some()
+                || !resource_keys.insert(mesh.key.as_str())
+            {
                 return Err(invalid(format!(
                     "duplicate mesh ID {} or payload {}",
                     mesh.id, mesh.key
@@ -356,13 +364,30 @@ impl WorldIndex {
                     base.id
                 )));
             }
-            if let Some(texture) = &base.base_color_texture {
+            for (texture, format) in [
+                (&base.base_color_texture, TextureFormat::BaseColorSrgb),
+                (&base.normal_texture, TextureFormat::NormalXy),
+                (
+                    &base.metallic_roughness_texture,
+                    TextureFormat::MetallicRoughness,
+                ),
+            ] {
+                let Some(texture) = texture else { continue };
                 validate_id(texture)?;
-                if !texture_ids.contains(texture.as_str()) {
-                    return Err(invalid(format!(
-                        "base object {} references unknown texture {texture:?}",
-                        base.id
-                    )));
+                match texture_ids.get(texture.as_str()) {
+                    None => {
+                        return Err(invalid(format!(
+                            "base object {} references unknown texture {texture:?}",
+                            base.id
+                        )));
+                    }
+                    Some(actual) if *actual != format => {
+                        return Err(invalid(format!(
+                            "base object {} needs a {format:?} texture at {texture}",
+                            base.id
+                        )));
+                    }
+                    _ => {}
                 }
             }
             match &base.geometry {
@@ -372,7 +397,15 @@ impl WorldIndex {
                         base.id
                     )));
                 }
-                BaseGeometry::Mesh { mesh } if !mesh_ids.contains(mesh.as_str()) => {
+                BaseGeometry::Mesh { mesh }
+                    if base.normal_texture.is_some()
+                        && mesh_ids.get(mesh.as_str()) == Some(&false) =>
+                {
+                    return Err(invalid(format!(
+                        "normal-mapped mesh {mesh} requires tangents"
+                    )));
+                }
+                BaseGeometry::Mesh { mesh } if !mesh_ids.contains_key(mesh.as_str()) => {
                     return Err(unknown_mesh(base, mesh));
                 }
                 _ => {}

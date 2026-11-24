@@ -817,6 +817,7 @@ mod tests {
         let original = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
         let mut world = WorldIndex::from_bytes(&original.read(WORLD_INDEX_KEY).unwrap()).unwrap();
         let actor = MeshAsset {
+            tangents: false,
             id: "actor".into(),
             key: "world/portal-lab/meshes/actor.mesh".into(),
             bounds: Bounds {
@@ -1104,6 +1105,11 @@ mod tests {
                 mesh: slot,
                 base: 0,
                 texture: 0,
+                textures: crate::stream::material_textures::MaterialTextures::new([
+                    Some(0),
+                    None,
+                    None,
+                ]),
                 color: [1.; 3],
                 alpha: mundus_world::BaseAlpha::Opaque {},
             }),

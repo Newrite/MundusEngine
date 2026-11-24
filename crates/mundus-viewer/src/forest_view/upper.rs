@@ -42,7 +42,7 @@ use crate::{
     forest_tier_startup::{CurrentForestTiers, ForestTierStartup},
     geometry::{MeshStream, forest::ForestMeshKey},
     render::MainEye,
-    stream::Stream,
+    stream::{Stream, material_textures::MaterialTextures},
 };
 
 pub(super) struct Layout {
@@ -86,7 +86,7 @@ impl BindingMesh {
 pub(super) struct Material {
     pub(super) color: [f32; 3],
     pub(super) alpha: BaseAlpha,
-    pub(super) texture_slot: Option<usize>,
+    pub(super) textures: MaterialTextures,
 }
 
 struct Run {
@@ -433,14 +433,11 @@ fn material_from_bucket(bucket: &NodePacketBucket, index: &SceneIndex) -> Option
     if matches!(bucket.alpha, BaseAlpha::Blend { .. }) {
         return None;
     }
-    let texture_slot = match &bucket.texture {
-        Some((texture, _)) => Some(*index.2.textures.get(&texture.id)?),
-        None => None,
-    };
+    let textures = MaterialTextures::for_bucket(bucket, &index.2)?;
     Some(Material {
         color: bucket.color,
         alpha: bucket.alpha,
-        texture_slot,
+        textures,
     })
 }
 

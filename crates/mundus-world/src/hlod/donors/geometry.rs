@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use super::super::HlodGroupCell;
 use super::{
-    DonorCoverage, DonorRead, DonorReadGrant, DonorRecipe, DonorResolver, DonorSelection,
-    HlodReadBudget, ResolvedDonor, UncoveredReason,
+    DonorCoverage, DonorMaterial, DonorRead, DonorReadGrant, DonorRecipe, DonorResolver,
+    DonorSelection, HlodReadBudget, ResolvedDonor, UncoveredReason,
 };
 use crate::{
     BaseObject, Bounds, GrassPatch, Placement, PlacementPage, PlacementPageId, PlacementPages,
@@ -363,8 +363,12 @@ fn build_from(
     let mut donors = Vec::new();
     let mut donor_by_base = BTreeMap::new();
     if !selections.is_empty() {
-        let DonorCoverage::Resolved(resolved) =
-            resolver.resolve(recipe, selections, &mut HlodReadBudget::new(0))?
+        let DonorCoverage::Resolved(resolved) = resolver.resolve(
+            DonorMaterial::Albedo,
+            recipe,
+            selections,
+            &mut HlodReadBudget::new(0),
+        )?
         else {
             return Err(invalid("compact donor roster changed while resolving"));
         };

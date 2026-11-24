@@ -320,6 +320,7 @@ mod tests {
             error: 0.,
         };
         let mesh = MeshAsset {
+            tangents: false,
             id: "slab".into(),
             key: "slab.mesh".into(),
             bounds: Bounds {

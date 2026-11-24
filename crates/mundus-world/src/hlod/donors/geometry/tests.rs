@@ -257,7 +257,7 @@ fn preview_and_budget_cannot_claim_complete_source_coverage() {
 fn cooked_coastal_shore_scope() {
     use std::path::PathBuf;
 
-    use crate::{BaseGeometry, TextureLayout, WORLD_INDEX_KEY, WorldIndex};
+    use crate::{BaseGeometry, WORLD_INDEX_KEY, WorldIndex};
 
     let root = PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
     let mounts = [
@@ -315,7 +315,7 @@ fn cooked_coastal_shore_scope() {
                 .base_color_texture
                 .as_ref()
                 .and_then(|id| world.textures.iter().find(|asset| asset.id == *id))
-                .and_then(|asset| TextureLayout::new(asset.width, asset.height))
+                .and_then(|asset| asset.layout())
                 .map_or(0, |layout| (layout.mip_count() - 1).min(3));
             Some((asset.lods.len() - 1, mid))
         },

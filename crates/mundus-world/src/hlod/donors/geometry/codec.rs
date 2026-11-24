@@ -238,7 +238,12 @@ fn plan_from<'a>(
     let donors = if requests.is_empty() {
         None
     } else {
-        let resolved = DonorResolver::new(vfs, world).resolve(recipe, requests, budget)?;
+        let resolved = DonorResolver::new(vfs, world).resolve(
+            DonorMaterial::Albedo,
+            recipe,
+            requests,
+            budget,
+        )?;
         let DonorCoverage::Resolved(resolved) = resolved else {
             return Ok(None);
         };

@@ -66,7 +66,7 @@ def load_source(path):
     with (path / SOURCE_SCENE).open(encoding="utf-8") as file:
         scene = json.load(file)
     terrain = scene["terrain"]
-    require(scene["space"] == SPACE and scene["version"] == 7, "wrong original terrain scene")
+    require(scene["space"] == SPACE and scene["version"] == 8, "wrong original terrain scene")
     require((terrain["origin"], terrain["spacing"], terrain["dimensions"])
             == ([0., 0.], .5, [1025, 1025]), "wrong terrain lattice")
     source = terrain["samples"]

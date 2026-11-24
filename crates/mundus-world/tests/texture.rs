@@ -54,3 +54,41 @@ fn rejects_invalid_texture_records_and_dangling_base_references() {
         "{error}"
     );
 }
+
+#[test]
+fn material_slots_require_the_declared_encoding_and_normal_frame() {
+    let mut world: Value = serde_json::from_slice(INDEX).unwrap();
+    let base = world["base_objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|b| b["geometry"]["kind"] == "mesh")
+        .unwrap();
+    let tex = world["textures"][0]["id"].clone();
+    world["base_objects"][base]["normal_texture"] = tex;
+    assert!(
+        WorldIndex::from_bytes(&serde_json::to_vec(&world).unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("NormalXy")
+    );
+    world["textures"].as_array_mut().unwrap().push(json!({
+        "id":"normal", "key":"normal.rg8", "format":"normal_xy", "width":3,"height":1
+    }));
+    world["base_objects"][base]["normal_texture"] = json!("normal");
+    assert!(
+        WorldIndex::from_bytes(&serde_json::to_vec(&world).unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("requires tangents")
+    );
+    let mesh_id = world["base_objects"][base]["geometry"]["mesh"].clone();
+    let mesh = world["meshes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|m| m["id"] == mesh_id)
+        .unwrap();
+    mesh["tangents"] = json!(true);
+    assert!(WorldIndex::from_bytes(&serde_json::to_vec(&world).unwrap()).is_ok());
+}

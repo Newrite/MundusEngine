@@ -10,7 +10,7 @@ Mount `data/portal-lab` as the loose authoring root. Portal Lab is an original t
 | `world/portal-lab/spaces/courtyard.json` | `version`, `space`, `placements`, `terrain` or `terrain_pages`, `sun`, `water_surfaces`, `grass_patches` |
 | `world/portal-lab/spaces/observatory.json` | `version`, `space`, `placements`, `terrain` or `terrain_pages`, `sun`, `water_surfaces`, `grass_patches` |
 | `world/portal-lab/edits.json` | `version`, `world`, `portals`, `placements`, `terrain_samples`, `suns` |
-| `*.rgba8` | Tight RGBA8 sRGB mip chain |
+| `*.rgba8`, `*.rg8` | Tight material texture mip chain |
 | `*.mesh` | Contiguous indexed mesh LOD ranges |
 | `terrain/{space}/{x}-{z}-{coarse|fine}.terrain` | Derived terrain page payload |
 | `terrain/{space}/overview/{level}/{x}-{z}.terrain` | Derived medium- and far-terrain tile payload |
@@ -18,7 +18,7 @@ Mount `data/portal-lab` as the loose authoring root. Portal Lab is an original t
 | `placement-pages/{scope}/environment.json` | Optional cooked water and grass metadata |
 | `placement-pages/{scope}/{x}_{z}_{shard}.json` | One independently readable placement page |
 
-The world index and scene records declare `version: 7`. The sparse user layer declares `version: 8`. Readers validate the version for each record type and reject older versions and unknown fields. Resource names are canonical relative paths with lowercase ASCII components. A space has its own `id`, `scene` payload path, and axis-aligned `bounds` with finite, strictly increasing XYZ `min` and `max`. Space IDs and resource paths are each unique within the world. Resource paths cannot conflict as files and directories. Use record IDs matching `[a-z0-9][a-z0-9_-]*`.
+The world index and scene records declare `version: 8`. The sparse user layer declares `version: 8`. Readers validate the version for each record type and reject older versions and unknown fields. Resource names are canonical relative paths with lowercase ASCII components. A space has its own `id`, `scene` payload path, and axis-aligned `bounds` with finite, strictly increasing XYZ `min` and `max`. Space IDs and resource paths are each unique within the world. Resource paths cannot conflict as files and directories. Use record IDs matching `[a-z0-9][a-z0-9_-]*`.
 
 A pose has finite XYZ `translation` and XYZW `rotation` in the space's local coordinates. Quaternion length squared must be within 0.0001 of one. A placement has an `id` unique inside its space, a `pose`, and a `base` referencing a world-unique base object ID. It may carry the typed `marker` value `inspectable`. Placements and base objects can carry independent `origin` strings for provenance. The cooker preserves those strings as authored.
 
@@ -26,7 +26,17 @@ A base object carries RGB `color` with components in `[0, 1]` and `geometry`. Ge
 
 A mesh descriptor carries a unique `id`, a canonical `.mesh` resource `key`, finite local-space `bounds`, and ordered `lods`. Bounds can be planar. Each LOD specifies `vertices`, `indices`, and a finite, nonnegative `error` in local meters. LOD 0 has zero error. Errors never decrease and index counts decrease strictly in multiples of three. The payload stores each LOD in most detailed to coarsest order. Each rigid range contains tightly packed little-endian position XYZ, normal XYZ, and UV as eight `f32` values per vertex, followed by little-endian `u32` indices. Use `MeshAsset::range` and `decode_lod` to read and validate a single level. Portal Lab shares one sculpture base across two courtyard placements and an observatory placement. The obelisk has its own mesh in the courtyard.
 
-A base object may set `base_color_texture` to an ID declared in `textures`. Each entry has a unique `id`, a canonical `.rgba8` resource `key`, and positive pixel `width` and `height`. The payload begins with mip 0 and stores each level as tightly packed RGBA8 sRGB rows in order through 1×1. Each subsequent side is `max(1, floor(previous / 2))`. The index carries the dimensions, and the payload has no header or padding. `TextureLayout` computes the exact size and the resource-relative range for a complete mip tail. Portal Lab shares `mosaic` between the courtyard's east jamb and the observatory's near column. The observatory's orrery sun alone uses `solar`.
+A base object can reference `base_color_texture`, `normal_texture`, and `metallic_roughness_texture` by texture ID. Each texture descriptor contains a unique ID, key, width, height, and format. The complete mip chain begins at full resolution and ends at one texel, halving each dimension with integer division and a minimum of one. Levels and rows are tightly packed without a header. `TextureAsset::layout` returns its exact byte count and mip-tail ranges.
+
+| Format | Storage | Import and filtering |
+|---|---|---|
+| `base_color_srgb` | RGBA8 sRGB, `.rgba8` | Straight alpha, filtered with alpha weighting in linear light. |
+| `normal_xy` | RG8 unorm, `.rg8` | Positive-Z tangent-space RGB source. Normalize the vector before reducing to XY. Mips average vectors and renormalize. |
+| `metallic_roughness` | Linear RGBA8, `.rgba8` | Green contains perceptual roughness and blue contains metallic. Each channel is averaged independently. |
+
+Use `mundus-cook texture <format> <source.png> <destination>` to cook a specific interpretation. Set `tangents: true` on the mesh source for a normal-mapped mesh. The cooker generates MikkTSpace frames per final LOD, splits mirrored frames and preserves skin influences. A tangent-bearing vertex adds four little-endian floats after UV and before skin fields. XYZ is the tangent and W is the Bevy bitangent sign. Regenerate packed worlds and forest geometry manifests from current authored inputs. Forest manifests use version 3 and retain the version 2 recipe syntax.
+
+Portal Lab shares `mosaic` between the courtyard's east jamb and the observatory's near column. The observatory's orrery sun alone uses `solar`.
 
 A portal has a world-unique `id` and endpoints `a` and `b` in distinct spaces. The authored `frame_half_size` describes the structural opening in the surrounding geometry. The positive XY `half_size` describes the traversable rectangle and is at most `frame_half_size` along each axis. Each endpoint and the spawn carry a `space` ID and `pose`. The spawn and both structural frames must fit within the referenced spaces. Each opening is centered in its frame's XY plane with +Z pointing into its space. `Portal::map_pose` applies destination × Y half-turn × inverse(source). `Portal::crossing` tests the traversable rectangle, and `Portal::frame_crossing` tests the structural rectangle. Both return the source intersection and mapped final pose. A segment ending exactly on the plane crosses on the next movement into −Z. Scene readiness and the once-per-frame traversal guard belong to the caller.
 

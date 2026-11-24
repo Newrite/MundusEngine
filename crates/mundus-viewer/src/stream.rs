@@ -55,7 +55,7 @@ use mundus_vfs::Vfs;
 use mundus_world::hlod::{HlodNode, donors::geometry::GroupPlacementBases};
 use mundus_world::{
     BaseAlpha, BaseGeometry, LoadedAuthoringScene, Placement, PlacementPageId, PlacementPages,
-    Primitive, SpaceScene, Sun,
+    Primitive, SpaceScene, Sun, TextureFormat,
 };
 use spatial::{PlacementHit, PlacementIndex, PlacementSubject};
 use forest_projection::ForestProjectionVisits;
@@ -68,6 +68,8 @@ mod batches;
 mod deferred;
 pub(crate) use deferred::DeferredReadiness;
 mod draw_lod;
+pub(crate) mod material_textures;
+use material_textures::MaterialTextures;
 pub(crate) mod forest_projection;
 pub(crate) mod forest_source;
 #[cfg(test)]
@@ -167,10 +169,7 @@ impl PreparedPlacements {
                 };
                 Ok(PlacementSubject {
                     bounds,
-                    texture: base
-                        .base_color_texture
-                        .as_ref()
-                        .map(|id| slots.textures[id]),
+                    textures: MaterialTextures::for_base(base, slots),
                     mesh,
                 })
             })
@@ -436,6 +435,7 @@ impl Resident {
 }
 
 struct TextureBinding {
+    role: TextureFormat,
     slot: usize,
     material: AssetId<StandardMaterial>,
     ordinal: usize,
@@ -1296,22 +1296,43 @@ impl Stream {
     pub fn first_texture(&self, space: &str) -> Option<(usize, SubjectBounds)> {
         let room = self.resident.get(space)?;
         room.draw_sets().find_map(|draws| {
-            let first = draws.texture_bindings.first()?;
+            let first = draws
+                .texture_bindings
+                .iter()
+                .find(|b| b.role == TextureFormat::BaseColorSrgb)?;
             Some((first.slot, draws.index.subject(first.ordinal).bounds))
         })
     }
 
-    pub fn texture_bindings(
+    pub(crate) fn texture_bindings(
         &self,
-    ) -> impl Iterator<Item = (&str, usize, AssetId<StandardMaterial>)> {
+    ) -> impl Iterator<Item = (&str, usize, TextureFormat, AssetId<StandardMaterial>)> {
         self.resident.iter().flat_map(|(name, room)| {
             room.draw_sets().flat_map(move |draws| {
                 draws
                     .texture_bindings
                     .iter()
-                    .map(move |b| (name.as_str(), b.slot, b.material))
+                    .map(move |b| (name.as_str(), b.slot, b.role, b.material))
             })
         })
+    }
+
+    pub(crate) fn texture_binding_revision(&self) -> u64 {
+        self.placement_revision
+    }
+
+    pub(crate) fn forest_texture_bindings(
+        &mut self,
+        slot: usize,
+    ) -> impl Iterator<Item = (TextureFormat, AssetId<StandardMaterial>)> {
+        self.placement_assets
+            .forest_materials
+            .get_mut(&slot)
+            .into_iter()
+            .flat_map(|materials| {
+                materials.retain(|_, (_, handle)| handle.strong_count() != 0);
+                materials.iter().map(|(&id, (role, _))| (*role, id))
+            })
     }
 
     /// Current installed source and binding revision for the main room's texture owners.
@@ -1784,16 +1805,32 @@ impl Stream {
         &mut self,
         color: [f32; 3],
         alpha: BaseAlpha,
-        texture: Option<usize>,
+        recipe: MaterialTextures,
+        textures: &crate::texture::TextureStream,
         assets: &mut Assets<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
-        self.placement_assets.material(
+        let material = self.placement_assets.material(
             color,
             alpha,
-            texture,
+            recipe,
             self.static_mesh_batch_deferred,
             assets,
-        )
+        );
+        textures.bind_forest_material(recipe, material.id(), assets);
+        if let Handle::Strong(handle) = &material {
+            for (role, slot) in recipe.iter() {
+                let users = self
+                    .placement_assets
+                    .forest_materials
+                    .entry(slot)
+                    .or_default();
+                if !users.contains_key(&material.id()) {
+                    users.retain(|_, (_, handle)| handle.strong_count() != 0);
+                    users.insert(material.id(), (role, Arc::downgrade(handle)));
+                }
+            }
+        }
+        material
     }
 
     pub(crate) fn configure_forest_deferred_singletons(
@@ -3127,7 +3164,13 @@ fn spawn_placements(
         let p = &prepared.records[batch.first];
         let base = &index.0.base_objects[index.2.bases[&p.base]];
         let subject = prepared.index.subject(batch.first);
-        let mat = shared.material(base.color, base.alpha, subject.texture, deferred, materials);
+        let mat = shared.material(
+            base.color,
+            base.alpha,
+            subject.textures,
+            deferred,
+            materials,
+        );
         let material = mat.id();
         let poses = batch.instances.pose_lifetime();
         if planar_lods && spatial_lod {
@@ -3139,7 +3182,7 @@ fn spawn_placements(
                     if !proofs.push(placement_pages::PackedShadowWriter {
                         slot,
                         alpha: base.alpha,
-                        texture: subject.texture,
+                        texture: subject.textures.base_color(),
                         pose: bevy::math::Affine3A::IDENTITY,
                         instances: Some(poses.clone()),
                         members: batch.count,
@@ -3177,7 +3220,8 @@ fn spawn_placements(
                 let BaseGeometry::Primitive { primitive } = &base.geometry else {
                     unreachable!("prepared primitive batch");
                 };
-                let mesh = shared.primitive(slot, *primitive, meshes);
+                let mesh =
+                    shared.primitive(slot, *primitive, subject.textures.has_normal(), meshes);
                 let id = mesh.id();
                 entity.insert(Mesh3d(mesh));
                 Some(id)
@@ -3189,7 +3233,7 @@ fn spawn_placements(
                 space = %name, representative = %p.id,
                 entity_bits = entity.to_bits(), count = batch.count,
                 geometry = if mesh.is_some() { "primitive" } else { "mesh" },
-                cutoff_bits = cutoff.to_bits(), texture_slot = ?subject.texture,
+                cutoff_bits = cutoff.to_bits(), texture_slot = ?subject.textures.base_color(),
                 "mask batch installed"
             );
         }
@@ -3235,7 +3279,7 @@ fn spawn_placements(
             let mat = shared.material(
                 base.color,
                 base.alpha,
-                subject.texture,
+                subject.textures,
                 forest_deferred,
                 materials,
             );
@@ -3261,7 +3305,7 @@ fn spawn_placements(
                     if !proofs.push(placement_pages::PackedShadowWriter {
                         slot,
                         alpha: base.alpha,
-                        texture: subject.texture,
+                        texture: subject.textures.base_color(),
                         pose: placement_transform.compute_affine(),
                         instances: None,
                         members: 1,
@@ -3289,7 +3333,12 @@ fn spawn_placements(
             let draw = assets.len();
             let mesh = match &base.geometry {
                 BaseGeometry::Primitive { primitive } => {
-                    let mesh = shared.primitive(base_slot, *primitive, meshes);
+                    let mesh = shared.primitive(
+                        base_slot,
+                        *primitive,
+                        subject.textures.has_normal(),
+                        meshes,
+                    );
                     let id = mesh.id();
                     entity.insert(Mesh3d(mesh));
                     Some(id)
@@ -3331,14 +3380,15 @@ fn spawn_placements(
                 draw,
             });
         }
-        if let Some(slot) = subject.texture
-            && material_pairs.insert((slot, material))
-        {
-            texture_bindings.push(TextureBinding {
-                slot,
-                ordinal,
-                material,
-            });
+        for (role, slot) in subject.textures.iter() {
+            if material_pairs.insert((slot, material)) {
+                texture_bindings.push(TextureBinding {
+                    role,
+                    slot,
+                    ordinal,
+                    material,
+                });
+            }
         }
     }
     debug_assert!(skinned_bounds.next().is_none());
@@ -3524,7 +3574,7 @@ enum AlphaKey {
 #[derive(PartialEq, Eq, Hash)]
 struct MaterialKey {
     color: [u32; 3],
-    texture: Option<usize>,
+    textures: MaterialTextures,
     alpha: AlphaKey,
     deferred: bool,
 }
@@ -3535,6 +3585,8 @@ struct MaterialKey {
 pub struct PlacementAssets {
     primitives: HashMap<usize, Weak<StrongHandle>>,
     materials: HashMap<MaterialKey, Weak<StrongHandle>>,
+    forest_materials:
+        HashMap<usize, BTreeMap<AssetId<StandardMaterial>, (TextureFormat, Weak<StrongHandle>)>>,
 }
 
 /// All placements clone the same Bevy strong handle. Reacquiring an
@@ -3562,12 +3614,50 @@ impl PlacementAssets {
         &mut self,
         slot: usize,
         primitive: Primitive,
+        normal_mapped: bool,
         assets: &mut Assets<Mesh>,
     ) -> Handle<Mesh> {
-        shared_asset(&mut self.primitives, slot, assets, || match primitive {
-            Primitive::Box { size: [x, y, z] } => Mesh::from(Cuboid::new(x, y, z)),
-            Primitive::Cylinder { radius, height } => Mesh::from(Cylinder::new(radius, height)),
-            Primitive::Sphere { radius } => Mesh::from(Sphere::new(radius)),
+        shared_asset(&mut self.primitives, slot, assets, || {
+            let (shape, scale) = if normal_mapped {
+                // Generate a UV basis before applying authored dimensions.
+                // These shapes keep the same normal and tangent directions
+                // when scaled along their principal axes.
+                match primitive {
+                    Primitive::Box { size } => {
+                        (Primitive::Box { size: [1.0; 3] }, Vec3::from_array(size))
+                    }
+                    Primitive::Cylinder { radius, height } => (
+                        Primitive::Cylinder {
+                            radius: 1.0,
+                            height: 1.0,
+                        },
+                        Vec3::new(radius, height, radius),
+                    ),
+                    Primitive::Sphere { radius } => {
+                        (Primitive::Sphere { radius: 1.0 }, Vec3::splat(radius))
+                    }
+                }
+            } else {
+                (primitive, Vec3::ONE)
+            };
+            let mut mesh = match shape {
+                Primitive::Box { size: [x, y, z] } => Mesh::from(Cuboid::new(x, y, z)),
+                Primitive::Cylinder { radius, height } => Mesh::from(Cylinder::new(radius, height)),
+                Primitive::Sphere { radius } => Mesh::from(Sphere::new(radius)),
+            };
+            if normal_mapped {
+                mesh.generate_tangents()
+                    .expect("unit primitives have triangle UV geometry");
+                let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+                    mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+                else {
+                    unreachable!("generated primitive positions");
+                };
+                for position in positions {
+                    *position = (Vec3::from_array(*position) * scale).to_array();
+                }
+            }
+            mesh
         })
     }
 
@@ -3575,7 +3665,7 @@ impl PlacementAssets {
         &mut self,
         color: [f32; 3],
         alpha: BaseAlpha,
-        texture: Option<usize>,
+        textures: MaterialTextures,
         deferred_batch: bool,
         assets: &mut Assets<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
@@ -3596,7 +3686,7 @@ impl PlacementAssets {
             deferred_batch && matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));
         let key = MaterialKey {
             color: color.map(f32::to_bits),
-            texture,
+            textures,
             alpha,
             deferred,
         };
@@ -3604,7 +3694,7 @@ impl PlacementAssets {
         shared_asset(&mut self.materials, key, assets, || StandardMaterial {
             base_color: Color::srgba(r, g, b, opacity),
             alpha_mode,
-            base_color_texture: texture.map(|_| Handle::default()),
+            base_color_texture: textures.base_color().map(|_| Handle::default()),
             perceptual_roughness: 0.85,
             opaque_render_method: if deferred {
                 OpaqueRendererMethod::Deferred
@@ -3619,6 +3709,40 @@ impl PlacementAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_mapped_primitives_provide_finite_tangent_bases() {
+        let mut shared = PlacementAssets::default();
+        let mut meshes = Assets::<Mesh>::default();
+        for (slot, primitive) in [
+            Primitive::Box {
+                size: [1.0e-15, 2.0, 3.0],
+            },
+            Primitive::Cylinder {
+                radius: 2.0,
+                height: 4.0,
+            },
+            Primitive::Sphere { radius: 2.0 },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let handle = shared.primitive(slot, primitive, true, &mut meshes);
+            let mesh = meshes.get(handle.id()).unwrap();
+            let Some(bevy::mesh::VertexAttributeValues::Float32x4(tangents)) =
+                mesh.attribute(Mesh::ATTRIBUTE_TANGENT)
+            else {
+                panic!("missing tangent attribute for {primitive:?}");
+            };
+            assert_eq!(tangents.len(), mesh.count_vertices());
+            assert!(
+                tangents.iter().all(|&[x, y, z, w]| {
+                    (Vec3::new(x, y, z).length() - 1.0).abs() < 1.0e-4 && w.abs() == 1.0
+                }),
+                "invalid tangent on {primitive:?}"
+            );
+        }
+    }
 
     #[test]
     fn mesh_draw_readiness_matches_cpu_fallback_and_gpu_view_ownership() {
@@ -3646,7 +3770,15 @@ mod tests {
         let mut shared = PlacementAssets::default();
         let mut assets = Assets::<StandardMaterial>::default();
         let handles: Vec<_> = (0..=u16::MAX)
-            .map(|_| shared.material([1.; 3], BaseAlpha::default(), None, false, &mut assets))
+            .map(|_| {
+                shared.material(
+                    [1.; 3],
+                    BaseAlpha::default(),
+                    MaterialTextures::default(),
+                    false,
+                    &mut assets,
+                )
+            })
             .collect();
         let id = handles[0].id();
         assert!(handles.iter().all(|h| h.id() == id));
@@ -3654,7 +3786,13 @@ mod tests {
         drop(handles);
         assert_ne!(
             shared
-                .material([1.; 3], BaseAlpha::default(), None, false, &mut assets)
+                .material(
+                    [1.; 3],
+                    BaseAlpha::default(),
+                    MaterialTextures::default(),
+                    false,
+                    &mut assets
+                )
                 .id(),
             id
         );
@@ -3732,8 +3870,20 @@ mod tests {
             (BaseAlpha::Blend { opacity: 0.5 }, AlphaMode::Blend, 0.5),
             (BaseAlpha::Blend { opacity: 1.0 }, AlphaMode::Blend, 1.0),
         ] {
-            let handle = shared.material([1.; 3], alpha, Some(0), false, &mut assets);
-            let again = shared.material([1.; 3], alpha, Some(0), false, &mut assets);
+            let handle = shared.material(
+                [1.; 3],
+                alpha,
+                MaterialTextures::new([Some(0), None, None]),
+                false,
+                &mut assets,
+            );
+            let again = shared.material(
+                [1.; 3],
+                alpha,
+                MaterialTextures::new([Some(0), None, None]),
+                false,
+                &mut assets,
+            );
             assert_eq!(handle.id(), again.id());
             assert!(!handles.contains(&handle));
             let material = assets.get(&handle).unwrap();
@@ -3741,8 +3891,20 @@ mod tests {
             assert_eq!(material.base_color.alpha(), opacity);
             assert!(material.base_color_texture.is_some());
             assert_eq!(material.opaque_render_method, OpaqueRendererMethod::Auto);
-            let batch = shared.material([1.; 3], alpha, Some(0), true, &mut assets);
-            let same_batch = shared.material([1.; 3], alpha, Some(0), true, &mut assets);
+            let batch = shared.material(
+                [1.; 3],
+                alpha,
+                MaterialTextures::new([Some(0), None, None]),
+                true,
+                &mut assets,
+            );
+            let same_batch = shared.material(
+                [1.; 3],
+                alpha,
+                MaterialTextures::new([Some(0), None, None]),
+                true,
+                &mut assets,
+            );
             assert_eq!(batch.id(), same_batch.id());
             let batch_material = assets.get(&batch).unwrap();
             assert_eq!(batch_material.alpha_mode, mode);

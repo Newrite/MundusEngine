@@ -9,7 +9,7 @@ use std::{
 use crate::{
     Pilot,
     geometry::MeshStream,
-    stream::{PlacementDemand, StartupMeshCoverage, Stream},
+    stream::{PlacementDemand, StartupMeshCoverage, Stream, material_textures::material_image},
     terrain::{StartupTerrainCoverage, TerrainStream},
     texture::TextureStream,
 };
@@ -27,15 +27,16 @@ use bevy::{
     },
     window::PrimaryWindow,
 };
-use mundus_world::Pose;
+use mundus_world::{Pose, TextureFormat};
 use serde::Serialize;
 
 type MaterialId = AssetId<StandardMaterial>;
+type MaterialSlot = (MaterialId, TextureFormat);
 type StaticGroup = (Entity, Option<AssetId<Mesh>>, u32);
 
 #[derive(Clone, PartialEq)]
 struct Binding {
-    material: MaterialId,
+    slot: MaterialSlot,
     image: AssetId<Image>,
     gpu: TextureId,
 }
@@ -116,7 +117,7 @@ impl ShotTicket {
 struct Acknowledgement {
     generation: u64,
     render_frame: u32,
-    materials: HashMap<MaterialId, (AssetId<Image>, TextureId)>,
+    materials: HashMap<MaterialSlot, (AssetId<Image>, TextureId)>,
     groups: usize,
 }
 
@@ -326,10 +327,10 @@ fn sample(
     let evaluated = projected.evaluated_for(&stream, space);
     let terrain = terrain.startup_coverage(space, Vec3::from_array(pilot.pose.translation));
     let meshes = stream.startup_mesh_coverage(space, &meshes, &physical_meshes);
-    let mut by_slot = BTreeMap::<_, Vec<MaterialId>>::new();
-    for (room, slot, material) in stream.texture_bindings() {
+    let mut by_slot = BTreeMap::<_, Vec<MaterialSlot>>::new();
+    for (room, slot, role, material) in stream.texture_bindings() {
         if room == space {
-            by_slot.entry(slot).or_default().push(material);
+            by_slot.entry(slot).or_default().push((material, role));
         }
     }
     let mut slots = Vec::new();
@@ -347,16 +348,16 @@ fn sample(
         if let Some((mip, image, gpu)) = resident
             && mip <= required_mip
         {
-            for &material in handles {
+            for &(material, role) in handles {
                 if materials
                     .get(material)
-                    .and_then(|m| m.base_color_texture.as_ref())
+                    .and_then(|m| material_image(m, role))
                     .map(Handle::id)
                     == Some(image)
                 {
                     cpu_confirmed += 1;
                     bindings.push(Binding {
-                        material,
+                        slot: (material, role),
                         image,
                         gpu,
                     });
@@ -419,7 +420,7 @@ fn sample(
         let bound = &query.bindings[offset..offset + slot.cpu_confirmed];
         if let Some(ack) = ack {
             for b in bound {
-                if let Some(&(image, gpu)) = ack.materials.get(&b.material)
+                if let Some(&(image, gpu)) = ack.materials.get(&b.slot)
                     && image == b.image
                     && gpu == b.gpu
                 {
@@ -475,7 +476,7 @@ fn sample(
 #[derive(Resource, Default)]
 struct RenderProof {
     query: Option<Arc<Request>>,
-    images: HashMap<MaterialId, AssetId<Image>>,
+    images: HashMap<MaterialSlot, AssetId<Image>>,
     ack: Option<Acknowledgement>,
     finished: bool,
     shot: Option<Arc<ShotTicket>>,
@@ -502,14 +503,21 @@ fn observe_extracted(
     if proof.query.is_none() {
         return;
     }
-    for id in &extracted.removed {
-        proof.images.remove(id);
-    }
-    for (id, m) in &extracted.extracted {
-        if let Some(image) = &m.base_color_texture {
-            proof.images.insert(*id, image.id());
-        } else {
-            proof.images.remove(id);
+    for role in [
+        TextureFormat::BaseColorSrgb,
+        TextureFormat::NormalXy,
+        TextureFormat::MetallicRoughness,
+    ] {
+        for id in &extracted.removed {
+            proof.images.remove(&(*id, role));
+        }
+        for (id, material) in &extracted.extracted {
+            let slot = (*id, role);
+            if let Some(image) = material_image(material, role) {
+                proof.images.insert(slot, image.id());
+            } else {
+                proof.images.remove(&slot);
+            }
         }
     }
 }
@@ -531,12 +539,12 @@ fn confirm(
         .iter()
         .filter_map(|b| {
             // Bevy removes the previous prepared asset upon fresh extraction, including retries.
-            let image = *proof.images.get(&b.material)?;
+            let image = *proof.images.get(&b.slot)?;
             let gpu = images.get(image)?.texture.id();
-            let material = prepared.get(b.material)?;
+            let material = prepared.get(b.slot.0)?;
             let slab = allocator?.get(material.binding.group)?;
             let _group = slab.bind_group()?;
-            (b.matches(image, gpu)).then_some((b.material, (image, gpu)))
+            (b.matches(image, gpu)).then_some((b.slot, (image, gpu)))
         })
         .collect();
     let groups = q
@@ -550,7 +558,7 @@ fn confirm(
         let ready = groups == q.groups.len()
             && q.bindings
                 .iter()
-                .all(|b| materials.get(&b.material) == Some(&(b.image, b.gpu)));
+                .all(|b| materials.get(&b.slot) == Some(&(b.image, b.gpu)));
         shot.attest(frame.0, q.generation, ready);
     }
     proof.ack = Some(Acknowledgement {
@@ -592,7 +600,7 @@ mod tests {
         let old = images.add(Image::default());
         let current = images.add(Image::default());
         let expected = Binding {
-            material: AssetId::default(),
+            slot: (AssetId::default(), TextureFormat::BaseColorSrgb),
             image: current.id(),
             gpu: TextureId::new(),
         };

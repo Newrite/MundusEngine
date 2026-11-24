@@ -27,7 +27,7 @@ def prepare(directory, cut=False):
                             samples=[dict(height=0, material=0)]*4)
     assert 5 < expected["field"][0][0] and 13 > expected["camera"][2]
     assert 6 + .25 < expected["field"][0][0]  # moved donor has no overlap either
-    holding = dict(version=7, space="holding", placements=[scene["placements"][0]],
+    holding = dict(version=scene["version"], space="holding", placements=[scene["placements"][0]],
                    water_surfaces=[], grass_patches=[])
     if cut:
         index["id"] += "-cut"

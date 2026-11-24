@@ -9,6 +9,7 @@ use mundus_world::{Bounds, MeshAsset, MeshGeometry, MeshLod, MeshSkin, MeshVerte
 use serde::Deserialize;
 
 pub mod forest_lods;
+mod tangents;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +17,8 @@ struct MeshSource {
     id: String,
     key: String,
     geometry: MeshGeometry,
+    #[serde(default)]
+    tangents: bool,
     #[serde(default)]
     lod_targets: Vec<LodTarget>,
     #[serde(default)]
@@ -44,6 +47,7 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
         id,
         key,
         geometry,
+        tangents,
         lod_targets,
         authored_lods,
     } = source;
@@ -80,6 +84,7 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
         id,
         key,
         bounds,
+        tangents,
         skin,
         lods: vec![lod(&geometry, 0.0)?],
     };
@@ -109,8 +114,9 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
         vertices,
         indices,
         skin,
+        ..
     } = geometry;
-    let detail = compact(&vertices, indices, skin)?;
+    let detail = compact(&vertices, indices, skin, tangents)?;
     drop(vertices);
     let (bounds, _) = geometry_bounds(&detail)?;
     asset.bounds = bounds;
@@ -132,7 +138,7 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
                     asset.id, index + 1
                 ).into());
             }
-            let geometry = compact(&detail.vertices, indices, None)?;
+            let geometry = compact(&detail.vertices, indices, None, tangents)?;
             geometry.validate(&bounds)?;
             asset.lods.push(lod(&geometry, error.max(finer.error))?);
             write_geometry(&mut payload, &geometry)?;
@@ -142,7 +148,7 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
     for AuthoredLod { geometry, error } in authored_lods {
         // Validate every authored vertex before compaction discards unreferenced ones.
         geometry.validate(&bounds)?;
-        let geometry = compact(&geometry.vertices, geometry.indices, None)?;
+        let geometry = compact(&geometry.vertices, geometry.indices, None, tangents)?;
         asset.lods.push(lod(&geometry, error)?);
         write_geometry(&mut payload, &geometry)?;
     }
@@ -309,6 +315,7 @@ fn compact(
     vertices: &[MeshVertex],
     mut indices: Vec<u32>,
     skin: Option<MeshSkin>,
+    tangents: bool,
 ) -> Result<MeshGeometry, Box<dyn Error>> {
     if indices.is_empty()
         || !indices.len().is_multiple_of(3)
@@ -321,26 +328,32 @@ fn compact(
 
     const _: () = assert!(size_of::<MeshVertex>() == 32);
     meshopt::optimize_vertex_cache_in_place(&mut indices, vertices.len());
-    if let Some(mut skin) = skin {
+    let mut geometry = if let Some(mut skin) = skin {
         // Optimize source ordinals as the fetch stream. The same output mapping
         // selects every vertex attribute, including when holes were removed.
         let ordinals: Vec<_> = (0..u32::try_from(vertices.len())?).collect();
         let order = meshopt::optimize_vertex_fetch(&mut indices, &ordinals);
         let vertices = order.iter().map(|&i| vertices[i as usize]).collect();
         skin.influences = order.iter().map(|&i| skin.influences[i as usize]).collect();
-        Ok(MeshGeometry {
+        MeshGeometry {
+            tangents: Vec::new(),
             vertices,
             indices,
             skin: Some(skin),
-        })
+        }
     } else {
         let vertices = meshopt::optimize_vertex_fetch(&mut indices, vertices);
-        Ok(MeshGeometry {
+        MeshGeometry {
+            tangents: Vec::new(),
             vertices,
             indices,
             skin: None,
-        })
+        }
+    };
+    if tangents {
+        tangents::generate(&mut geometry)?;
     }
+    Ok(geometry)
 }
 
 fn write_geometry(output: &mut impl Write, geometry: &MeshGeometry) -> io::Result<()> {
@@ -352,6 +365,11 @@ fn write_geometry(output: &mut impl Write, geometry: &MeshGeometry) -> io::Resul
             .chain(vertex.uv)
         {
             output.write_all(&component.to_le_bytes())?;
+        }
+        if let Some(tangent) = geometry.tangents.get(i) {
+            for value in tangent {
+                output.write_all(&value.to_le_bytes())?;
+            }
         }
         if let Some(skin) = &geometry.skin {
             let influence = skin.influences[i];

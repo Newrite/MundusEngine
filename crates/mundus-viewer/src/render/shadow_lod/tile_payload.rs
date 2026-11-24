@@ -7,7 +7,7 @@ use super::{
 use mundus_vfs::{RangeRead, Vfs};
 use mundus_world::{
     BaseAlpha, BaseGeometry, MeshGeometry, MipTail, Placement, PlacementPage, PlacementPageId,
-    PlacementPages, Pose, TextureLayout, WORLD_INDEX_KEY, WorldError, WorldIndex,
+    PlacementPages, Pose, WORLD_INDEX_KEY, WorldError, WorldIndex,
 };
 use std::{collections::BTreeMap, io, mem::size_of, ops::Range, sync::Arc};
 
@@ -436,7 +436,10 @@ impl ShadowPageSource {
     /// Keep the complete authored mip chain until coverage warrants a coarser tail.
     pub fn alpha_tail(&self, texture: usize) -> Option<MipTail> {
         let asset = self.world.textures.get(texture)?;
-        TextureLayout::new(asset.width, asset.height)?.tail(0)
+        if asset.format != mundus_world::TextureFormat::BaseColorSrgb {
+            return None;
+        }
+        asset.layout()?.tail(0)
     }
 
     pub fn read_alpha(&self, texture: usize, read_limit: u64) -> Result<RangeRead, PayloadError> {

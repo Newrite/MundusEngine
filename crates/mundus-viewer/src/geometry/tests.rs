@@ -8,6 +8,7 @@ pub(super) fn stream() -> MeshStream {
 
 fn stream_with_evidence(evidence: Option<(&Path, MeshAttachments)>) -> MeshStream {
     let mesh = MeshAsset {
+        tangents: false,
         skin: None,
         id: "test".into(),
         key: "test.mesh".into(),
@@ -1461,6 +1462,7 @@ fn weighted_mesh_preserves_palette_indices_weights_and_inverse_bindposes() {
         },
     ];
     let decoded = render_mesh(MeshGeometry {
+        tangents: Vec::new(),
         vertices: [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]
             .map(|position| MeshVertex {
                 position,

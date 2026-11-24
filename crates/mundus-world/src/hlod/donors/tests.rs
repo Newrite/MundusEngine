@@ -48,6 +48,7 @@ pub(super) fn world() -> WorldIndex {
         }],
         portals: Vec::new(),
         textures: vec![TextureAsset {
+            format: crate::TextureFormat::BaseColorSrgb,
             id: "crown".into(),
             key: MASK.into(),
             width: 2,
@@ -60,10 +61,13 @@ pub(super) fn world() -> WorldIndex {
             },
             color: [0.5, 0.6, 0.7],
             alpha: BaseAlpha::Mask { cutoff: 0.4 },
+            normal_texture: None,
+            metallic_roughness_texture: None,
             base_color_texture: Some("crown".into()),
             origin: None,
         }],
         meshes: vec![MeshAsset {
+            tangents: false,
             id: "tree".into(),
             key: MODEL.into(),
             bounds,
@@ -113,7 +117,7 @@ fn one<'a>(
     budget: &mut HlodReadBudget,
 ) -> ResolvedDonor<'a> {
     let DonorCoverage::Resolved(mut donors) = DonorResolver::new(vfs, world)
-        .resolve(recipe, [selection], budget)
+        .resolve(DonorMaterial::FullSurface, recipe, [selection], budget)
         .unwrap()
     else {
         panic!("donors unexpectedly uncovered");
@@ -239,6 +243,8 @@ fn unsupported_members_withhold_the_entire_roster_without_payload_reads() {
         },
         BaseObject {
             id: "cutout".into(),
+            normal_texture: None,
+            metallic_roughness_texture: None,
             base_color_texture: None,
             ..tree.clone()
         },
@@ -295,7 +301,7 @@ fn unsupported_members_withhold_the_entire_roster_without_payload_reads() {
         },
     ];
     let DonorCoverage::Uncovered(uncovered) = DonorResolver::new(&vfs, &world)
-        .resolve(RECIPE, roster, &mut budget)
+        .resolve(DonorMaterial::FullSurface, RECIPE, roster, &mut budget)
         .unwrap()
     else {
         panic!("partial roster was accepted");
@@ -315,4 +321,46 @@ fn unsupported_members_withhold_the_entire_roster_without_payload_reads() {
         ],
     );
     assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn replacing_a_surface_map_rekeys_the_material_without_changing_geometry() {
+    let temp = tempfile::tempdir().unwrap();
+    files(temp.path());
+    let path = temp.path().join("surface.rgba8");
+    let mut world = world();
+    world.textures.push(TextureAsset {
+        id: "surface".into(),
+        key: "surface.rgba8".into(),
+        format: crate::TextureFormat::MetallicRoughness,
+        width: 1,
+        height: 1,
+    });
+    world.base_objects[0].metallic_roughness_texture = Some("surface".into());
+    let fingerprint = |value| {
+        fs::write(&path, [0, value, 90, 255]).unwrap();
+        let vfs = Vfs::new(vec![Mount::loose(temp.path()).unwrap()]);
+        let donor = one(&vfs, &world, RECIPE, TREE, &mut HlodReadBudget::new(4096));
+        let DonorCoverage::Resolved(compact) = DonorResolver::new(&vfs, &world)
+            .resolve(
+                DonorMaterial::Albedo,
+                RECIPE,
+                [TREE],
+                &mut HlodReadBudget::new(228 + 20),
+            )
+            .unwrap()
+        else {
+            panic!("valid compact albedo donor")
+        };
+        (
+            donor.geometry_fingerprint(),
+            donor.material_fingerprint(),
+            compact.inputs()[0].build_fingerprint(),
+        )
+    };
+    let a = fingerprint(0);
+    let b = fingerprint(255);
+    assert_eq!(a.0, b.0);
+    assert_ne!(a.1, b.1);
+    assert_eq!(a.2, b.2);
 }

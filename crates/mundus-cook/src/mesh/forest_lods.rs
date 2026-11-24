@@ -14,7 +14,9 @@ use std::{fs, io};
 
 use mundus_vfs::{DeltaPublication, Mount, ResourceFingerprint, Vfs};
 use mundus_world::hlod::HlodReadBudget;
-use mundus_world::hlod::donors::{DonorCoverage, DonorResolver, DonorSelection, ResolvedDonor};
+use mundus_world::hlod::donors::{
+    DonorCoverage, DonorMaterial, DonorResolver, DonorSelection, ResolvedDonor,
+};
 use mundus_world::hlod::forest_geometry::{
     FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, FOREST_SOURCE_LOD, ForestGeometryAsset,
     ForestGeometryFingerprint, ForestGeometryLevel, ForestGeometryLimits, ForestGeometryManifest,
@@ -82,6 +84,7 @@ pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Bo
     }
     let resolver = DonorResolver::new(source, &world);
     let donors = resolver.resolve(
+        DonorMaterial::FullSurface,
         forest_donor_recipe(&recipe.profile),
         selections.keys().map(|&base| DonorSelection {
             base,
@@ -297,6 +300,7 @@ fn build_asset(
     )?;
     let level_count = selection.levels().count();
     let mut mesh = MeshAsset {
+        tangents: source.asset.tangents,
         id: format!("{profile}-{}-far", donor.base().id),
         key: format!("{namespace}/{}.mesh", donor.base().id),
         bounds: source.asset.bounds,
@@ -311,7 +315,7 @@ fn build_asset(
             .iter()
             .flat_map(|&index| components[index].iter().copied())
             .collect();
-        let geometry = compact(&detail.vertices, indices, None)?;
+        let geometry = compact(&detail.vertices, indices, None, mesh.tangents)?;
         geometry.validate(&mesh.bounds)?;
         let bound = surface_bound(&detail, &geometry)?.max(previous_bound);
         previous_bound = bound;

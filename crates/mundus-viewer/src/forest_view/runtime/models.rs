@@ -190,7 +190,8 @@ impl Models {
                 let material = stream.forest_material(
                     draw.material.color,
                     draw.material.alpha,
-                    draw.material.texture_slot,
+                    draw.material.textures,
+                    textures,
                     materials,
                 );
                 if material_image(draw.material, &material, textures, materials).is_none() {

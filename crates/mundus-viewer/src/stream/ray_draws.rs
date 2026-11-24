@@ -227,10 +227,27 @@ type AssetsKey = (AssetId<Mesh>, AssetId<StandardMaterial>);
 struct GpuBinding {
     vertices: (BufferId, std::ops::Range<u32>),
     indices: Option<(BufferId, std::ops::Range<u32>)>,
-    material: (u32, u32),
 }
 
-type BindingState = (AlphaMode, Option<GpuBinding>);
+struct BindingState {
+    alpha: BaseAlpha,
+    color: Color,
+    image: Option<AssetId<Image>>,
+    render_method: bevy::material::OpaqueRendererMethod,
+    previous: Option<GpuBinding>,
+}
+
+impl BindingState {
+    fn matches(&self, material: &StandardMaterial) -> bool {
+        crate::rtgi::raster_caster(self.alpha, material)
+            && material.base_color == self.color
+            && material.base_color_texture.as_ref().map(Handle::id) == self.image
+            && material.base_color_channel == Default::default()
+            && material.uv_transform == bevy::math::Affine2::IDENTITY
+            && material.depth_bias == 0.0
+            && material.opaque_render_method == self.render_method
+    }
+}
 
 struct Page {
     ticket: Arc<Ticket>,
@@ -435,13 +452,19 @@ impl Proofs {
                     "ray_rigid_extract page={:?} root={:?} draw={draw:?} mesh={:?} material={material:?} eye_member={:?} view_visible={:?} raster_mesh={:?} uncull={}",
                     owner.id, draws.root, guard.mesh,world.get::<VisibleEntities>(owner.view.camera).map(|v|v.get(TypeId::of::<Mesh3d>()).contains(&draw)),
                     entity.get::<ViewVisibility>().map(|v|v.get()), extracted(draw),entity.contains::<NoFrustumCulling>());
-                let alpha_mode = world
-                    .resource::<Assets<StandardMaterial>>()
-                    .get(material)?
-                    .alpha_mode;
+                let render_material = world.resource::<Assets<StandardMaterial>>().get(material)?;
+                let [r, g, b] = base.color;
+                let binding = BindingState {
+                    alpha: base.alpha,
+                    color: Color::srgb(r, g, b),
+                    image: guard.texture,
+                    render_method: render_material.opaque_render_method,
+                    previous: None,
+                };
+                binding.matches(render_material).then_some(())?;
                 page.bindings
                     .entry((guard.mesh, material))
-                    .or_insert((alpha_mode, None));
+                    .or_insert(binding);
                 let lod0 = match &base.geometry {
                     BaseGeometry::Mesh { mesh } => world.resource::<MeshStream>().handle(mesh, 0),
                     _ => None,
@@ -488,7 +511,8 @@ pub(crate) fn install(app: &mut App, bytes: u64, masked_base: Option<usize>) {
 
 fn changed_assets(
     mut meshes: Extract<MessageReader<AssetEvent<Mesh>>>,
-    mut materials: Extract<MessageReader<AssetEvent<StandardMaterial>>>,
+    mut material_events: Extract<MessageReader<AssetEvent<StandardMaterial>>>,
+    materials: Extract<Res<Assets<StandardMaterial>>>,
     mut proofs: ResMut<Proofs>,
 ) {
     for event in meshes.read() {
@@ -511,10 +535,13 @@ fn changed_assets(
             _ => {}
         }
     }
-    for event in materials.read() {
+    for event in material_events.read() {
         if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
+            let material = materials.get(id);
             for page in proofs.pages.values() {
-                if page.bindings.keys().any(|&(_, material)| material == id) {
+                if page.bindings.iter().any(|(&(_, material_id), binding)| {
+                    material_id == id && material.is_none_or(|material| !binding.matches(material))
+                }) {
                     page.ticket.revoke();
                 }
             }
@@ -534,7 +561,7 @@ pub(crate) fn prepare(
             continue;
         }
         let mut ready = true;
-        for (&(mesh, material), (expected_alpha, previous)) in &mut page.bindings {
+        for (&(mesh, material), binding) in &mut page.bindings {
             let current = (|| {
                 let geometry = meshes.get(mesh)?;
                 if geometry.has_morph_targets() || geometry.vertex_count == 0 {
@@ -548,7 +575,12 @@ pub(crate) fn prepare(
                     None
                 };
                 let material = materials.get(material.untyped())?;
-                if material.properties.alpha_mode != *expected_alpha {
+                let expected_alpha = match binding.alpha {
+                    BaseAlpha::Opaque {} => AlphaMode::Opaque,
+                    BaseAlpha::Mask { cutoff } => AlphaMode::Mask(cutoff),
+                    BaseAlpha::Blend { .. } => return None,
+                };
+                if material.properties.alpha_mode != expected_alpha {
                     return None;
                 }
                 groups
@@ -557,14 +589,13 @@ pub(crate) fn prepare(
                 Some(GpuBinding {
                     vertices: (vertices.buffer.id(), vertices.range),
                     indices,
-                    material: (*material.binding.group, *material.binding.slot),
                 })
             })();
-            if previous.is_some() && *previous != current {
+            if binding.previous.is_some() && binding.previous != current {
                 page.ticket.revoke();
             }
             ready &= current.is_some();
-            *previous = current;
+            binding.previous = current;
         }
         if ready && page.ticket.accept() {
             trace!(target:"mundus_viewer::rtgi::draw_ack",
@@ -761,6 +792,24 @@ mod tests {
             .insert(RenderLayers::layer(layer));
         let (set, accepted) = register(&mut render);
         assert!(accepted.accept());
+        let surface_map = Assets::<Image>::default().add(Image::default());
+        {
+            let mut w = render.resource_mut::<MainWorld>();
+            {
+                let mut assets = w.resource_mut::<Assets<StandardMaterial>>();
+                let mut mat = assets.get_mut(material).unwrap();
+                mat.normal_map_texture = Some(surface_map.clone());
+                mat.metallic_roughness_texture = Some(surface_map);
+                mat.metallic = 1.0;
+                mat.perceptual_roughness = 1.0;
+            }
+            w.write_message(AssetEvent::<StandardMaterial>::Modified { id: material });
+        }
+        render.run_schedule(ExtractSchedule);
+        assert!(
+            set.current() && accepted.accept(),
+            "surface maps leave raster coverage unchanged"
+        );
         let old_texture = render
             .resource::<MainWorld>()
             .resource::<Assets<StandardMaterial>>()

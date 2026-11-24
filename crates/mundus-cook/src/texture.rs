@@ -4,13 +4,18 @@ use std::io::{BufReader, Write};
 use std::path::Path;
 
 use image::{ImageFormat, ImageReader, Rgba, RgbaImage};
-use mundus_world::TextureLayout;
+use mundus_world::{TextureFormat, TextureLayout};
 
-pub fn convert_png(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
+pub fn convert_png(
+    source: &Path,
+    destination: &Path,
+    format: TextureFormat,
+) -> Result<(), Box<dyn Error>> {
     let reader = ImageReader::with_format(BufReader::new(File::open(source)?), ImageFormat::Png);
     let mut image = reader.decode()?.into_rgba8();
     let (width, height) = image.dimensions();
-    let layout = TextureLayout::new(width, height).ok_or("invalid PNG texture dimensions")?;
+    let layout = TextureLayout::with_format(width, height, format)
+        .ok_or("invalid PNG texture dimensions")?;
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -19,11 +24,22 @@ pub fn convert_png(source: &Path, destination: &Path) -> Result<(), Box<dyn Erro
     let mut output = tempfile::NamedTempFile::new_in(parent)?;
 
     let linear = std::array::from_fn(|byte| srgb_to_linear(byte as u8));
-    output.write_all(image.as_raw())?;
+    if format == TextureFormat::NormalXy {
+        // The shader reconstructs +Z from the two stored tangent-space components.
+        for pixel in image.pixels_mut() {
+            let [r, g, b, _] = pixel.0;
+            let normal = [r, g, b].map(|byte| f32::from(byte) / 127.5 - 1.);
+            if normal[2] < -1. / 255. {
+                return Err("a two-component normal map requires positive tangent-space Z".into());
+            }
+            *pixel = normal_pixel(normal);
+        }
+    }
+    write_level(&mut output, &image, format)?;
     for mip in 1..layout.mip_count() {
         let tail = layout.tail(mip).expect("mip belongs to layout");
-        image = downsample(&image, tail.width, tail.height, &linear);
-        output.write_all(image.as_raw())?;
+        image = downsample(&image, tail.width, tail.height, &linear, format);
+        write_level(&mut output, &image, format)?;
     }
 
     output.as_file().sync_all()?;
@@ -38,7 +54,45 @@ pub fn convert_png(source: &Path, destination: &Path) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-fn downsample(source: &RgbaImage, width: u32, height: u32, linear: &[f32; 256]) -> RgbaImage {
+fn write_level(
+    output: &mut impl Write,
+    image: &RgbaImage,
+    format: TextureFormat,
+) -> std::io::Result<()> {
+    if format == TextureFormat::NormalXy {
+        // Reuse a row buffer instead of issuing a write for every pixel.
+        let mut row = Vec::with_capacity(image.width() as usize * 2);
+        for pixels in image.rows() {
+            row.clear();
+            for pixel in pixels {
+                row.extend_from_slice(&pixel.0[..2]);
+            }
+            output.write_all(&row)?;
+        }
+    } else {
+        output.write_all(image.as_raw())?;
+    }
+    Ok(())
+}
+
+fn normal_pixel(v: [f32; 3]) -> Rgba<u8> {
+    let length = v.into_iter().map(|x| x * x).sum::<f32>().sqrt();
+    let normal = if length > 1e-6 {
+        v.map(|x| x / length)
+    } else {
+        [0., 0., 1.]
+    };
+    let [x, y, z] = normal.map(|v| quantize(v * 0.5 + 0.5));
+    Rgba([x, y, z, 255])
+}
+
+fn downsample(
+    source: &RgbaImage,
+    width: u32,
+    height: u32,
+    linear: &[f32; 256],
+    format: TextureFormat,
+) -> RgbaImage {
     let (source_width, source_height) = source.dimensions();
     // Assign every input texel to a box even when a side has an odd extent.
     let edge = |coord: u32, source_len: u32, target_len: u32| -> u32 {
@@ -48,6 +102,25 @@ fn downsample(source: &RgbaImage, width: u32, height: u32, linear: &[f32; 256]) 
         let columns = edge(x, source_width, width)..edge(x + 1, source_width, width);
         let rows = edge(y, source_height, height)..edge(y + 1, source_height, height);
         let sample_count = (columns.len() * rows.len()) as f32;
+        if format != TextureFormat::BaseColorSrgb {
+            let mut sum = [0u32; 4];
+            for row in rows {
+                for column in columns.clone() {
+                    for (total, byte) in sum.iter_mut().zip(source.get_pixel(column, row).0) {
+                        *total += u32::from(byte);
+                    }
+                }
+            }
+            let mean = sum.map(|sum| sum as f32 / sample_count);
+            return match format {
+                TextureFormat::MetallicRoughness => Rgba(mean.map(|byte| byte.round() as u8)),
+                TextureFormat::NormalXy => {
+                    let [r, g, b, _] = mean;
+                    normal_pixel([r, g, b].map(|byte| byte / 127.5 - 1.))
+                }
+                TextureFormat::BaseColorSrgb => unreachable!(),
+            };
+        }
         let mut rgb = [0.0; 3];
         let mut alpha = 0.0;
         for row in rows {

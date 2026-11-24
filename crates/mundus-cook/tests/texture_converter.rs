@@ -61,3 +61,44 @@ fn convert(source: &Path, output: &Path) -> std::process::Output {
         .output()
         .unwrap()
 }
+
+#[test]
+fn normal_and_material_mips_follow_their_physical_layout_and_semantics() {
+    use mundus_cook::texture::convert_png;
+    use mundus_world::{TextureFormat, TextureLayout};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("channels.png");
+    let out = dir.path().join("channels");
+    RgbaImage::from_fn(3, 1, |x, _| {
+        Rgba(if x < 2 {
+            [255, 128, 128, 0]
+        } else {
+            [128, 255, 128, 255]
+        })
+    })
+    .save(&source)
+    .unwrap();
+
+    convert_png(&source, &out, TextureFormat::MetallicRoughness).unwrap();
+    let linear = fs::read(&out).unwrap();
+    assert_eq!(&linear[12..], &[213, 170, 128, 85]);
+
+    convert_png(&source, &out, TextureFormat::NormalXy).unwrap();
+    let normal = fs::read(&out).unwrap();
+    let tail = TextureLayout::with_format(3, 1, TextureFormat::NormalXy)
+        .unwrap()
+        .tail(1)
+        .unwrap();
+    assert_eq!(tail.range, 6..8);
+    assert_eq!(normal.len(), 8);
+    // Mean of two +X and one +Y unit vectors, normalized to (2,1,0)/sqrt(5).
+    assert!(
+        normal[6].abs_diff(242) <= 1 && normal[7].abs_diff(185) <= 1,
+        "{normal:?}"
+    );
+    RgbaImage::from_pixel(1, 1, Rgba([128, 128, 0, 255]))
+        .save(&source)
+        .unwrap();
+    assert!(convert_png(&source, &out, TextureFormat::NormalXy).is_err());
+    assert_eq!(normal, fs::read(out).unwrap());
+}

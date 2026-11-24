@@ -8,9 +8,9 @@ use crate::records::{GeometryLookup, present};
 use crate::{
     BaseGeometry, PackedPlacementStartup, Placement, Portal, PortalEndpoint, Pose, Record, Space,
     SpaceScene, Sun, Terrain, TerrainBrush, TerrainLayout, TerrainLod, TerrainSample,
-    TerrainSampleChange, TextureLayout, USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY,
-    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode,
-    encode, invalid, resource_io, resource_validation,
+    TerrainSampleChange, USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION,
+    WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode, encode, invalid,
+    resource_io, resource_validation,
 };
 use mundus_vfs::ResourceFingerprint;
 use std::sync::Arc;
@@ -198,8 +198,7 @@ fn cook(
         }
     }
     for texture in &index.textures {
-        let layout =
-            TextureLayout::new(texture.width, texture.height).expect("validated texture layout");
+        let layout = texture.layout().expect("validated texture layout");
         stage_payload(&texture.key, layout.byte_len())
             .map_err(|error| resource_io(&texture.key, error))?;
     }

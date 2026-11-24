@@ -612,12 +612,7 @@ impl ScopedForestProjection {
         };
         let mut pixels = BTreeMap::<_, u32>::new();
         for standby in out.standby() {
-            for (&slot, texture) in &standby.textures {
-                pixels
-                    .entry(slot)
-                    .and_modify(|floor| *floor = (*floor).max(texture.pixels))
-                    .or_insert(texture.pixels);
-            }
+            standby.add_texture_floors(&mut pixels);
         }
         out.pixels = pixels;
         Some(Arc::new(out))
@@ -800,6 +795,7 @@ mod tests {
                     reserved_bytes: 20,
                 },
             )]),
+            surface_pixels: BTreeMap::new(),
             materials: BTreeMap::new(),
             retained_bytes: 50,
             source_draws: 2,

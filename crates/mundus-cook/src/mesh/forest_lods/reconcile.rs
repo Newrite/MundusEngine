@@ -17,7 +17,7 @@ use mundus_world::hlod::forest_geometry::{
 };
 use mundus_world::hlod::{
     HlodReadBudget,
-    donors::{DonorCoverage, DonorResolver, DonorSelection, ResolvedDonor},
+    donors::{DonorCoverage, DonorMaterial, DonorResolver, DonorSelection, ResolvedDonor},
 };
 use mundus_world::{WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation};
 
@@ -134,6 +134,7 @@ pub fn reconcile(
         .collect();
     let resolver = DonorResolver::new(&source, &world);
     let donors = resolver.resolve(
+        DonorMaterial::FullSurface,
         forest_donor_recipe(&recipe.profile),
         selections.keys().map(|&base| DonorSelection {
             base,

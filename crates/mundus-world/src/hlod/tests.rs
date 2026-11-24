@@ -48,6 +48,8 @@ fn world() -> Arc<WorldIndex> {
                 },
                 color: [1.0; 3],
                 alpha: BaseAlpha::default(),
+                normal_texture: None,
+                metallic_roughness_texture: None,
                 base_color_texture: None,
                 origin: None,
             },
@@ -58,11 +60,14 @@ fn world() -> Arc<WorldIndex> {
                 },
                 color: [1.0; 3],
                 alpha: BaseAlpha::default(),
+                normal_texture: None,
+                metallic_roughness_texture: None,
                 base_color_texture: None,
                 origin: None,
             },
         ],
         meshes: vec![MeshAsset {
+            tangents: false,
             id: "tree".into(),
             key: MODEL.into(),
             bounds: Bounds {
@@ -427,6 +432,7 @@ fn forest_node_packet_shares_parent_rows_and_authenticates_empty_children() {
     let mut world = world();
     let index = Arc::make_mut(&mut world);
     index.textures.push(TextureAsset {
+        format: crate::TextureFormat::BaseColorSrgb,
         id: "canopy".into(),
         key: "canopy.rgba8".into(),
         width: 1,
@@ -435,6 +441,8 @@ fn forest_node_packet_shares_parent_rows_and_authenticates_empty_children() {
     let crown = BaseObject {
         id: "crown".into(),
         alpha: BaseAlpha::Mask { cutoff: 0.6 },
+        normal_texture: None,
+        metallic_roughness_texture: None,
         base_color_texture: Some("canopy".into()),
         ..index.base_objects[0].clone()
     };

@@ -116,13 +116,13 @@ impl Stream {
     /// The two raster paths may hold distinct physical material handles.
     pub(crate) fn ray_material_candidates(
         &self,
-        texture: usize,
+        textures: MaterialTextures,
         color: [f32; 3],
     ) -> [Option<AssetId<StandardMaterial>>; 2] {
         [false, true].map(|deferred| {
             let key = MaterialKey {
                 color: color.map(f32::to_bits),
-                texture: Some(texture),
+                textures,
                 alpha: AlphaKey::Opaque,
                 deferred,
             };
@@ -348,7 +348,8 @@ impl RayDraw<'_> {
     }
     pub fn material(&self, offset: usize, texture: usize) -> Option<AssetId<StandardMaterial>> {
         let binding = &self.textures[offset];
-        (binding.slot == texture).then_some(binding.material)
+        (binding.role == TextureFormat::BaseColorSrgb && binding.slot == texture)
+            .then_some(binding.material)
     }
 }
 

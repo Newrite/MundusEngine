@@ -1,9 +1,7 @@
 use std::{collections::BTreeMap, mem::size_of, ops::Range, time::Instant};
 
 use bevy::{pbr::CompactPlanarDraw, prelude::*, render::texture::GpuImage};
-use mundus_world::{
-    BaseAlpha, GrassPatchIndex, TextureLayout, hlod::donors::geometry::GeometryProduct,
-};
+use mundus_world::{BaseAlpha, GrassPatchIndex, hlod::donors::geometry::GeometryProduct};
 
 use super::super::{DonorSun, cache::CachedDonor};
 use super::DonorSource;
@@ -193,7 +191,11 @@ fn pack(
                 let slot = if let Some(&slot) = texture_slots.get(&key) {
                     slot
                 } else {
-                    let tail = TextureLayout::new(asset.width, asset.height)
+                    if asset.format != mundus_world::TextureFormat::BaseColorSrgb {
+                        return Err("compact donor requires an sRGB albedo tail".into());
+                    }
+                    let tail = asset
+                        .layout()
                         .and_then(|layout| layout.tail(*first))
                         .ok_or("invalid compact RGBA tail")?;
                     if rgba.len() as u64 != tail.range.end - tail.range.start {

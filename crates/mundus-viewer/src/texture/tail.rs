@@ -10,7 +10,7 @@ use bevy::{
         texture::GpuImage,
     },
 };
-use mundus_world::MipTail;
+use mundus_world::{MipTail, TextureFormat as WorldTextureFormat};
 
 /// The stream's acknowledged allocation and the exact bytes used to create it.
 #[derive(Clone, Debug)]
@@ -52,6 +52,14 @@ impl ResidentShadowTail {
     }
 }
 
+fn gpu_format(tail: &MipTail) -> TextureFormat {
+    match tail.format {
+        WorldTextureFormat::BaseColorSrgb => TextureFormat::Rgba8UnormSrgb,
+        WorldTextureFormat::NormalXy => TextureFormat::Rg8Unorm,
+        WorldTextureFormat::MetallicRoughness => TextureFormat::Rgba8Unorm,
+    }
+}
+
 pub(super) fn image_from_tail(tail: &MipTail, data: Vec<u8>) -> Image {
     let mut image = Image::new_uninit(
         Extent3d {
@@ -60,7 +68,7 @@ pub(super) fn image_from_tail(tail: &MipTail, data: Vec<u8>) -> Image {
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        TextureFormat::Rgba8UnormSrgb,
+        gpu_format(tail),
         RenderAssetUsages::RENDER_WORLD,
     );
     image.texture_descriptor.mip_level_count = tail.mip_count;
@@ -89,5 +97,5 @@ pub(super) fn matches_tail(image: &GpuImage, tail: &MipTail) -> bool {
         && texture.width() == tail.width
         && texture.height() == tail.height
         && texture.mip_level_count() == tail.mip_count
-        && texture.format() == TextureFormat::Rgba8UnormSrgb
+        && texture.format() == gpu_format(tail)
 }

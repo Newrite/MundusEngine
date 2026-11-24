@@ -396,6 +396,8 @@ impl AlphaPanel {
             },
             color,
             alpha,
+            normal_texture: None,
+            metallic_roughness_texture: None,
             base_color_texture: texture,
             origin: None,
         }
@@ -633,6 +635,7 @@ struct ExteriorScene<'a> {
 fn texture_asset(index: u32, size: u32) -> TextureAsset {
     let id = format!("paint-{index:06}");
     TextureAsset {
+        format: mundus_world::TextureFormat::BaseColorSrgb,
         key: format!("world/{WORLD}/textures/{id}.rgba8"),
         id,
         width: size,
@@ -831,6 +834,8 @@ fn generate(
                 geometry: prop.geometry(),
                 color: [1.0; 3],
                 alpha: Default::default(),
+                normal_texture: None,
+                metallic_roughness_texture: None,
                 base_color_texture: Some(texture.id.clone()),
                 origin: None,
             })
@@ -857,6 +862,8 @@ fn generate(
             },
             color: [0.94, 0.52, 0.19],
             alpha: BaseAlpha::Opaque {},
+            normal_texture: None,
+            metallic_roughness_texture: None,
             base_color_texture: None,
             origin: None,
         });
@@ -1069,6 +1076,7 @@ mod tests {
         let (bounds, palette_translation_bound) = skin.bounds_and_palette(&vertices).unwrap();
         let rig = serde_json::to_vec(&skin.rig).unwrap();
         let mesh = MeshAsset {
+            tangents: false,
             id: "test-branch".into(),
             key: "world/exterior-stress/meshes/test-branch.mesh".into(),
             bounds,
@@ -1470,7 +1478,7 @@ mod tests {
         let mut unique = std::collections::HashSet::new();
         for texture in &index.textures {
             let bytes = read(&low, &texture.key);
-            let layout = TextureLayout::new(texture.width, texture.height).unwrap();
+            let layout = texture.layout().unwrap();
             assert_eq!(bytes.len() as u64, layout.byte_len());
             assert_eq!(bytes, read(&high, &texture.key));
             assert!(bytes.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
