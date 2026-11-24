@@ -53,7 +53,7 @@ pub(super) struct Layout {
 pub(super) struct Draw {
     pub(super) mesh: BindingMesh,
     pub(super) material: Material,
-    bounds: Bounds,
+    pub(super) bounds: Bounds,
     rows: u32,
     runs: BTreeMap<(usize, usize), Run>,
 }
