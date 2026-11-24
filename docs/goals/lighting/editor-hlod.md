@@ -17,3 +17,15 @@ The recipe is `settings/compact-planar-hlod.json`. It defines the target room an
 Pose edits and Undo rebuild from the editor's current authored placement journal. The editor shows the progress and result of resolving, building and publishing the current request. Scoped products are published atomically by a worker. An external change to the verified source requires reopening with a current ordinary cooked baseline. Unsupported terrain changes leave the build unavailable until the terrain source is current again.
 
 These products are written to disk. The ordinary renderer continues to draw the editor's live scene.
+
+## Packed game startup
+
+The packed game can build and open a compact reflection donor through the same HLOD cooker. Supply version 1 `settings/packed-placements.json` for the placement read and publication grants, `settings/compact-planar-hlod.json` for the recipe, and version 1 `settings/compact-planar.json` for the explicit water mode. The water settings supply the planar height. The compact policy supplies `resolution_divisor`, `target_bytes`, and `donor_cache`, which selects one recipe group and its read, work, GPU and per-frame upload grants.
+
+```text
+mundus-viewer --pack BASE_PACK --pack MOD_PACK --hlod-cache CACHE_DIR
+```
+
+Use `--hlod-recipe-root RECIPE_DIR` for a development recipe overlay. Keep the derived cache outside the authoring sources and mounted packs. Each startup resolves the effective placement winners before opening the current product. A packed mod ships its records and assets. Addition, change and removal rebuild the affected groups, and the next clean startup reuses current products by source identity.
+
+The compact mode keeps the reflected footprint in the shared mesh and texture demand system. It renders the selected current product through the main view and uses the normal SSR and environment fallback while its donor is unavailable. The tested route covers one Coastal group. Wider reflection coverage and its lighting and update budgets remain under verification.
