@@ -7,7 +7,7 @@ use bevy_app::{App, PostUpdate};
 use bevy_asset::{Asset, AssetEvent};
 use bevy_camera::visibility::{ListedVisibilityCandidate, ManagedVisibilityCandidate};
 use bevy_camera::visibility::{VisibilitySystems, VisibleEntities};
-use bevy_ecs::change_detection::Tick;
+use bevy_ecs::{change_detection::Tick, entity::ContainsEntity};
 use bevy_math::Mat4;
 use bevy_render::render_phase::{
     AddRenderCommand, BinnedRenderPhaseType, CachedRenderPipelinePhaseItem, DrawFunctions,
@@ -27,6 +27,15 @@ pub struct StaticMeshPrimaryIntent {
     packet: StaticMeshPrimaryPacket,
     frame: u32,
     frontier: StaticMeshRangeFrontier,
+    planar: Option<PlanarRequest>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlanarRequest {
+    link: crate::PlanarWaterLink,
+    world_from_view: Mat4,
+    clip_from_view: Mat4,
+    size: UVec2,
 }
 
 impl StaticMeshPrimaryIntent {
@@ -39,7 +48,106 @@ impl StaticMeshPrimaryIntent {
             packet: packet.clone(),
             frame,
             frontier,
+            planar: None,
         }
+    }
+
+    pub fn planar(
+        packet: &StaticMeshPrimaryPacket,
+        frame: u32,
+        frontier: StaticMeshRangeFrontier,
+        link: crate::PlanarWaterLink,
+        world_from_view: Mat4,
+        clip_from_view: Mat4,
+        size: UVec2,
+    ) -> Self {
+        Self {
+            packet: packet.clone(),
+            frame,
+            frontier,
+            planar: Some(PlanarRequest {
+                link,
+                world_from_view,
+                clip_from_view,
+                size,
+            }),
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct PlanarOptics {
+    request: PlanarRequest,
+    receiver_pose: Mat4,
+    receiver_clip: Mat4,
+    receiver_target: Tick,
+}
+
+impl PlanarOptics {
+    fn current(world: &World, eye: Entity, request: PlanarRequest) -> Option<Self> {
+        use crate::{PlanarWaterReceiver, WaterEyeTarget};
+        use bevy_camera::{
+            Camera3d, Camera3dDepthLoadOp, Hdr, NormalizedRenderTarget, RenderTarget,
+        };
+        let link = request.link;
+        let mirror = world.get_entity(eye).ok()?;
+        let receiver = world.get_entity(link.eye).ok()?;
+        if receiver.contains::<crate::CompactPlanarReceiver>() {
+            return None;
+        }
+        let a = receiver.get::<Camera>()?;
+        let b = mirror.get::<Camera>()?;
+        let origin = receiver.get::<GlobalTransform>()?;
+        let reflected = mirror.get::<GlobalTransform>()?;
+        let a_size = a.physical_viewport_size()?;
+        let primary = match link.eye_target {
+            WaterEyeTarget::Window(id) => Some(id),
+            _ => None,
+        };
+        let target = match receiver.get::<RenderTarget>()?.normalize(primary)? {
+            NormalizedRenderTarget::Image(i) => WaterEyeTarget::Image(i.handle.id()),
+            NormalizedRenderTarget::Window(w) => WaterEyeTarget::Window(w.entity()),
+            _ => return None,
+        };
+        if link.eye == eye
+            || link.mirror != eye
+            || receiver.get::<PlanarWaterReceiver>()?.0 != link
+            || target != link.eye_target
+            || target == WaterEyeTarget::Image(link.mirror_target)
+            || !matches!(mirror.get::<RenderTarget>()?, RenderTarget::Image(i) if i.handle.id() == link.mirror_target)
+            || !a.is_active
+            || !b.is_active
+            || a.invert_culling
+            || b.invert_culling
+            || b.order >= a.order
+            || !mirror.contains::<Hdr>()
+            || !receiver.contains::<Hdr>()
+            || !receiver.contains::<Camera3d>()
+            || !matches!(
+                mirror.get::<Camera3d>()?.depth_load_op,
+                Camera3dDepthLoadOp::Clear(0.0)
+            )
+            || b.viewport.is_some()
+            || b.physical_viewport_size()? != request.size
+            || UVec2::new(a_size.x.div_ceil(2), a_size.y.div_ceil(2)) != request.size
+            || reflected.to_matrix() != request.world_from_view
+            || b.clip_from_view() != request.clip_from_view
+            || !crate::opaque_snapshot::matches_mirror_optics(
+                origin,
+                a.clip_from_view(),
+                reflected,
+                b.clip_from_view(),
+                link.plane_height,
+            )
+        {
+            return None;
+        }
+        Some(Self {
+            request,
+            receiver_pose: origin.to_matrix(),
+            receiver_clip: a.clip_from_view(),
+            receiver_target: tick::<RenderTarget>(&receiver)?,
+        })
     }
 }
 
@@ -50,6 +158,7 @@ struct PhysicalInputs {
     target_size: UVec2,
     camera_recipe: [Option<Tick>; 7],
     clip_from_view: Mat4,
+    planar: Option<PlanarOptics>,
     scope: AssetScope,
     assets: [usize; 5],
     source_epoch: u64,
@@ -94,6 +203,7 @@ impl PhysicalInputs {
         source_epoch: u64,
         source: &SourceRoster,
         clock: &mut ScopeClock,
+        planar: Option<PlanarRequest>,
     ) -> Option<Self> {
         let eye = world.get_entity(main).ok()?;
         let camera = eye.get::<Camera>()?;
@@ -106,7 +216,18 @@ impl PhysicalInputs {
             return None;
         }
         let selected = eye.get::<VisibleEntities>()?.get(TypeId::of::<Mesh3d>());
+        let optics = match (eye.get::<crate::PlanarWaterCapture>(), planar) {
+            (None, None) => None,
+            (Some(capture), Some(request)) if capture.0 == request.link => {
+                Some(PlanarOptics::current(world, main, request)?)
+            }
+            _ => return None,
+        };
         let mut scope = AssetScope::new(source);
+        if let Some(request) = planar {
+            scope.image(request.link.mirror_target);
+        }
+
         let representatives = aliases
             .iter()
             .map(|id| {
@@ -159,6 +280,7 @@ impl PhysicalInputs {
                 tick::<RenderLayers>(&eye),
             ],
             clip_from_view: camera.clip_from_view(),
+            planar: optics,
             assets: [
                 mesh,
                 image,
@@ -174,8 +296,7 @@ impl PhysicalInputs {
 
 #[derive(Resource, Default)]
 struct Trial {
-    current: Option<(Entity, StaticMeshPrimaryIntent)>,
-    omitted: bool,
+    eyes: EntityHashMap<(StaticMeshPrimaryIntent, bool)>,
 }
 
 fn propose(
@@ -190,26 +311,14 @@ fn propose(
         &mut CpuVisibilitySelection,
     )>,
 ) {
-    let previous = trial.current.take();
-    trial.omitted = false;
-    let single = eyes
-        .iter()
-        .filter(|(_, camera, direct, packet, intent, _)| {
-            camera.is_active
-                && *direct
-                && packet.is_some_and(|p| {
-                    intent.is_some_and(|i| i.frame == frame.0 && Arc::ptr_eq(&p.0, &i.packet.0))
-                })
-        })
-        .count()
-        == 1;
+    let previous = core::mem::take(&mut trial.eyes);
     for (eye, camera, direct, packet, intent, mut selection) in &mut eyes {
-        if let Some((old_eye, old)) = &previous
-            && *old_eye == eye
+        if let Some((old, _)) = previous.get(&eye)
             && old.packet.steady_recovery(&selection).is_some()
-            && packet.is_none_or(|p| !Arc::ptr_eq(&p.0, &old.packet.0))
+            && packet.is_none_or(|p| !p.same_source(&old.packet))
         {
-            *selection = old.packet.0.overlap.clone();
+            *selection =
+                packet.map_or_else(|| old.packet.0.overlap.clone(), |p| p.0.overlap.clone());
         }
         let Some(packet) = packet else {
             continue;
@@ -220,8 +329,8 @@ fn propose(
             continue;
         }
         let intent = intent.filter(|i| {
-            single
-                && direct
+            direct
+                && packet.0.authority.bind_eye(eye)
                 && camera.is_active
                 && !packet.0.authority.withdrawn.load(Ordering::Acquire)
                 && i.frame == frame.0
@@ -238,10 +347,82 @@ fn propose(
             *selection = desired.clone();
         }
         if let Some(intent) = intent {
-            trial.current = Some((eye, intent.clone()));
-            trial.omitted = packet.steady_recovery(&selection).is_some();
+            trial.eyes.insert(
+                eye,
+                (intent.clone(), packet.steady_recovery(&selection).is_some()),
+            );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn independent_eye_intents_with_shared_sources_recover_only_the_withdrawn_eye() {
+    use StaticMeshRangeFrontier::{Children, Parent};
+    let mut world = World::new();
+    world.init_resource::<Trial>();
+    world.insert_resource(FrameCount(31));
+    let source = MainEntity::from(world.spawn_empty().id());
+    let mut add = |tier: StaticMeshRangeFrontier| {
+        let child = world.spawn_empty().id().into();
+        let parent = world.spawn_empty().id().into();
+        let packet = StaticMeshPrimaryPacket::with_tier_aliases(
+            NonZeroU64::MIN,
+            [source],
+            [child],
+            [parent],
+        )
+        .unwrap();
+        packet
+            .0
+            .authority
+            .offer_hint
+            .store(tier.hint(), Ordering::Release);
+        let e = world
+            .spawn((
+                Camera::default(),
+                NoIndirectDrawing,
+                packet.clone(),
+                packet.overlap_selection(),
+                StaticMeshPrimaryIntent::new(&packet, 31, tier),
+            ))
+            .id();
+        (e, packet)
+    };
+    let (first, p) = add(Children);
+    let (second, q) = add(Parent);
+    let mut scheduler = Schedule::default();
+    scheduler.add_systems(propose);
+    scheduler.run(&mut world);
+    assert_eq!(world.resource::<Trial>().eyes.len(), 2);
+    assert!(
+        world
+            .get::<CpuVisibilitySelection>(first)
+            .unwrap()
+            .same_selection(p.steady_selection(Children, Children))
+    );
+    assert!(
+        world
+            .get::<CpuVisibilitySelection>(second)
+            .unwrap()
+            .same_selection(q.steady_selection(Parent, Parent))
+    );
+    assert!(!p.0.authority.bind_eye(second));
+    world.entity_mut(second).remove::<StaticMeshPrimaryIntent>();
+    scheduler.run(&mut world);
+    assert_eq!(world.resource::<Trial>().eyes.len(), 1);
+    assert!(
+        world
+            .get::<CpuVisibilitySelection>(first)
+            .unwrap()
+            .same_selection(p.steady_selection(Children, Children))
+    );
+    assert!(
+        world
+            .get::<CpuVisibilitySelection>(second)
+            .unwrap()
+            .same_selection(&q.overlap_selection())
+    );
 }
 
 fn completed(
@@ -293,148 +474,199 @@ fn completed(
 }
 
 fn guard(main: &mut World, render: &mut World) {
-    let trial = main.resource::<Trial>().current.clone();
-    let omitted = main.resource::<Trial>().omitted;
-    let roster = source_watch::current(main, trial.as_ref().map(|(_, i)| &i.packet));
-    render.resource_scope(|render, mut state: Mut<StaticMeshPrimarySteady>| {
-        state.work = StaticMeshPrimaryWork {
-            source_binding_checks: main.resource::<SourceWatch>().1,
-            ..default()
-        };
-        let prior = state.active.take();
-        let old = state.offer.take();
-        let incoming = state.next.take();
-        state.sample = None;
-        let Some((eye, intent)) = trial else {
-            if let Some(p) = old {
-                p.packet.0.authority.offer_hint.store(0, Ordering::Release);
-                p.packet.0.authority.completed.store(0, Ordering::Release);
-            }
-            state.last_reason = "source selected";
-            return;
-        };
-        let packet = &intent.packet;
-        let selection = main.get::<CpuVisibilitySelection>(eye);
-        let recovery = selection.and_then(|s| packet.steady_recovery(s)).cloned();
-        let overlap = selection.is_some_and(|s| s.same_selection(&packet.0.overlap));
-        let current = main
-            .get::<StaticMeshPrimaryPacket>(eye)
-            .is_some_and(|p| Arc::ptr_eq(&p.0, &packet.0))
-            && (overlap || recovery.is_some())
-            && main.get::<StaticMeshPrimaryIntent>(eye).is_some_and(|i| {
-                i.frame == intent.frame
-                    && i.frontier == intent.frontier
-                    && Arc::ptr_eq(&i.packet.0, &packet.0)
+    let trials = main.resource::<Trial>().eyes.clone();
+    render.resource_scope(|render, mut leases: Mut<StaticMeshPrimarySteady>| {
+        leases.eyes.retain(|render_eye, state| {
+            let keep = state.main_eye.is_some_and(|eye| {
+                trials.contains_key(&eye)
+                    && main
+                        .get::<RenderEntity>(eye)
+                        .is_some_and(|mapped| mapped.id() == *render_eye)
             });
-        let mut inputs: [Option<Arc<PhysicalInputs>>; 2] = [None, None];
-        if current && let Some((epoch, source)) = &roster {
-            for tier in [
-                StaticMeshRangeFrontier::Children,
-                StaticMeshRangeFrontier::Parent,
-            ] {
-                if packet.0.tier_aliases.is_none() && tier == StaticMeshRangeFrontier::Parent {
-                    inputs[1] = inputs[0].clone();
-                    continue;
+            if !keep {
+                if let Some(eye) = state.main_eye {
+                    source_watch::current(main, eye, None);
                 }
-                let allowed = overlap
-                    || selection.is_some_and(|s| {
-                        s.same_selection(&packet.0.proxy_only)
-                            || packet
-                                .0
-                                .tier_visibility
-                                .as_ref()
-                                .is_some_and(|ts| s.same_selection(&ts[tier.slot()].0))
-                    });
-                if allowed && let Some(ids) = packet.frontier_aliases(tier) {
-                    inputs[tier.slot()] = PhysicalInputs::sample(
-                        main,
-                        eye,
-                        ids,
-                        *epoch,
-                        source,
-                        &mut state.clocks[tier.slot()],
-                    )
-                    .map(Arc::new);
+                if let Some(proof) = &state.offer {
+                    proof
+                        .packet
+                        .0
+                        .authority
+                        .offer_hint
+                        .store(0, Ordering::Release);
+                    proof
+                        .packet
+                        .0
+                        .authority
+                        .completed
+                        .store(0, Ordering::Release);
                 }
             }
-        }
-        let reason = if !current || packet.0.authority.withdrawn.load(Ordering::Acquire) {
-            Some("changed source request")
-        } else if roster.is_none() {
-            Some("unsupported source entities")
-        } else if recovery.is_none() {
-            Some("overlap warmup")
-        } else if let Some(proof) = &old {
-            proof
-                .rejection(render, packet, inputs[proof.tier.slot()].as_ref())
-                .or_else(|| {
-                    (!render
-                        .get_resource::<StaticMeshInstanceBuffers>()
-                        .is_some_and(|rows| completed(prior.as_ref(), proof, rows)))
-                    .then_some("prior physical output incomplete")
-                })
-        } else {
-            Some("warming deferred bindings")
-        };
-        if let Some(reason) = reason {
-            packet.0.authority.completed.store(0, Ordering::Release);
-            state.last_reason = reason;
-            if reason != "overlap warmup" {
-                packet.0.authority.offer_hint.store(0, Ordering::Release);
-            }
-            if let Some(recovery) = recovery {
-                if let Some(checked) = recovery.restore(main, eye) {
-                    state.work.recovery_candidates = checked.requested;
-                } else {
-                    state.work.full_eye_recheck = true;
+            keep
+        });
+        for (eye, (intent, omitted)) in trials {
+            let Some(render_eye) = main.get::<RenderEntity>(eye).map(|e| e.id()) else {
+                if omitted {
                     if let Ok(mut e) = main.get_entity_mut(eye) {
-                        e.insert(packet.0.overlap.clone());
+                        e.insert(intent.packet.overlap_selection());
                     }
                     bevy_camera::visibility::CpuVisibilityRecovery::restore_current(main, eye);
                 }
-            } else if omitted {
-                state.work.full_eye_recheck = true;
-                bevy_camera::visibility::CpuVisibilityRecovery::restore_current(main, eye);
-            }
-        } else {
-            let old = old.unwrap();
-            let proof = incoming
-                .filter(|p| {
-                    p.tier == intent.frontier
-                        && p.rejection(render, packet, inputs[p.tier.slot()].as_ref())
-                            .is_none()
-                })
-                .unwrap_or(old);
-            let frontier = if packet.0.tier_aliases.is_some() {
-                proof.tier
-            } else {
-                intent.frontier
+                continue;
             };
-            let receipts = (0..proof.buckets.len())
-                .map(|_| DrawCount::default())
-                .collect();
-            packet
-                .0
-                .authority
-                .offer_hint
-                .store(frontier.hint(), Ordering::Release);
-            state.active = Some(FrameDraws {
-                application_frame: intent.frame,
-                proof: proof.clone(),
-                frontier,
-                receipts,
-            });
-            state.offer = Some(proof);
-            state.last_reason = if frontier == intent.frontier {
-                "exclusive deferred"
-            } else {
-                "warming requested tier"
-            };
-        }
-        if current && let Some((_, roster)) = roster {
-            state.sample = Some((eye, packet.clone(), inputs, roster));
+            let state = leases.eyes.entry(render_eye).or_default();
+            state.main_eye = Some(eye);
+            guard_eye(main, render, eye, &intent, omitted, state);
         }
     });
+}
+
+fn guard_eye(
+    main: &mut World,
+    render: &World,
+    eye: Entity,
+    intent: &StaticMeshPrimaryIntent,
+    omitted: bool,
+    state: &mut EyeLease,
+) {
+    let (source_binding_checks, roster) = source_watch::current(main, eye, Some(&intent.packet));
+    state.work = StaticMeshPrimaryWork {
+        source_binding_checks,
+        ..default()
+    };
+    let prior = state.active.take();
+    let old = state.offer.take();
+    let incoming = state.next.take();
+    let confirmed = state.confirmed.take();
+    state.sample = None;
+    let packet = &intent.packet;
+    let selection = main.get::<CpuVisibilitySelection>(eye);
+    let recovery = selection.and_then(|s| packet.steady_recovery(s)).cloned();
+    let overlap = selection.is_some_and(|s| s.same_selection(&packet.0.overlap));
+    let current = main
+        .get::<StaticMeshPrimaryPacket>(eye)
+        .is_some_and(|p| Arc::ptr_eq(&p.0, &packet.0))
+        && (overlap || recovery.is_some())
+        && main.get::<StaticMeshPrimaryIntent>(eye).is_some_and(|i| {
+            i.frame == intent.frame
+                && i.frontier == intent.frontier
+                && i.planar == intent.planar
+                && Arc::ptr_eq(&i.packet.0, &packet.0)
+        });
+    let mut inputs: [Option<Arc<PhysicalInputs>>; 2] = [None, None];
+    if current && let Some((epoch, source)) = &roster {
+        for tier in [
+            StaticMeshRangeFrontier::Children,
+            StaticMeshRangeFrontier::Parent,
+        ] {
+            if packet.0.tier_aliases.is_none() && tier == StaticMeshRangeFrontier::Parent {
+                inputs[1] = inputs[0].clone();
+                continue;
+            }
+            let allowed = overlap
+                || selection.is_some_and(|s| {
+                    s.same_selection(&packet.0.proxy_only)
+                        || packet
+                            .0
+                            .tier_visibility
+                            .as_ref()
+                            .is_some_and(|ts| s.same_selection(&ts[tier.slot()].0))
+                });
+            if allowed && let Some(ids) = packet.frontier_aliases(tier) {
+                inputs[tier.slot()] = PhysicalInputs::sample(
+                    main,
+                    eye,
+                    ids,
+                    *epoch,
+                    source,
+                    &mut state.clocks[tier.slot()],
+                    intent.planar,
+                )
+                .map(Arc::new);
+            }
+        }
+    }
+    let reason = if !current || packet.0.authority.withdrawn.load(Ordering::Acquire) {
+        Some("changed source request")
+    } else if roster.is_none() {
+        Some("unsupported source entities")
+    } else if recovery.is_none() {
+        Some("overlap warmup")
+    } else if intent
+        .planar
+        .is_some_and(|request| confirmed != Some(request.link))
+    {
+        Some("previous reciprocal mirror binding unconfirmed")
+    } else if let Some(proof) = &old {
+        proof
+            .rejection(render, packet, inputs[proof.tier.slot()].as_ref())
+            .or_else(|| {
+                (!render
+                    .get_resource::<StaticMeshInstanceBuffers>()
+                    .is_some_and(|rows| completed(prior.as_ref(), proof, rows)))
+                .then_some("prior physical output incomplete")
+            })
+    } else {
+        Some("warming deferred bindings")
+    };
+    if let Some(reason) = reason {
+        packet.0.authority.completed.store(0, Ordering::Release);
+        state.last_reason = reason;
+        if reason != "overlap warmup" {
+            packet.0.authority.offer_hint.store(0, Ordering::Release);
+        }
+        if let Some(recovery) = recovery {
+            if let Some(checked) = recovery.restore(main, eye) {
+                state.work.recovery_candidates = checked.requested;
+            } else {
+                state.work.full_eye_recheck = true;
+                if let Ok(mut e) = main.get_entity_mut(eye) {
+                    e.insert(packet.0.overlap.clone());
+                }
+                bevy_camera::visibility::CpuVisibilityRecovery::restore_current(main, eye);
+            }
+        } else if omitted {
+            state.work.full_eye_recheck = true;
+            bevy_camera::visibility::CpuVisibilityRecovery::restore_current(main, eye);
+        }
+    } else {
+        let old = old.unwrap();
+        let proof = incoming
+            .filter(|p| {
+                p.tier == intent.frontier
+                    && p.rejection(render, packet, inputs[p.tier.slot()].as_ref())
+                        .is_none()
+            })
+            .unwrap_or(old);
+        let frontier = if packet.0.tier_aliases.is_some() {
+            proof.tier
+        } else {
+            intent.frontier
+        };
+        let receipts = (0..proof.buckets.len())
+            .map(|_| DrawCount::default())
+            .collect();
+        packet
+            .0
+            .authority
+            .offer_hint
+            .store(frontier.hint(), Ordering::Release);
+        state.active = Some(FrameDraws {
+            application_frame: intent.frame,
+            proof: proof.clone(),
+            frontier,
+            receipts,
+        });
+        state.offer = Some(proof);
+        state.last_reason = if frontier == intent.frontier {
+            "exclusive deferred"
+        } else {
+            "warming requested tier"
+        };
+    }
+    if current && let Some((_, roster)) = roster {
+        state.sample = Some((eye, packet.clone(), inputs, roster));
+    }
 }
 
 // Equal local pose storage and row intervals only imply equal world-space
@@ -866,6 +1098,13 @@ impl FrameDraws {
 /// No extra GPU buffers, model uploads, render targets or passes are created.
 #[derive(Resource, Default)]
 pub struct StaticMeshPrimarySteady {
+    eyes: EntityHashMap<EyeLease>,
+}
+
+#[derive(Default)]
+struct EyeLease {
+    main_eye: Option<Entity>,
+    confirmed: Option<crate::PlanarWaterLink>,
     clocks: [ScopeClock; 2],
     work: StaticMeshPrimaryWork,
     sample: Option<(
@@ -890,6 +1129,117 @@ pub struct StaticMeshPrimaryWork {
 }
 
 impl StaticMeshPrimarySteady {
+    pub(in crate::render::mesh) fn planar_source_packet(
+        &self,
+        eye: Entity,
+    ) -> Option<&StaticMeshPrimaryPacket> {
+        let f = self.active(eye)?;
+        f.proof.sample.planar.as_ref()?;
+        Some(&f.proof.packet)
+    }
+
+    fn active(&self, eye: Entity) -> Option<&FrameDraws> {
+        self.eyes.get(&eye)?.active.as_ref()
+    }
+    pub fn frontier(
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+    ) -> Option<StaticMeshRangeFrontier> {
+        self.eyes.get(&eye)?.frontier(eye, packet)
+    }
+    pub fn is_exclusive(&self, eye: Entity, packet: &StaticMeshPrimaryPacket) -> bool {
+        self.frontier(eye, packet).is_some()
+    }
+    pub fn receipt(&self, eye: Entity, id: MainEntity) -> Option<StaticMeshRangeReceipt> {
+        self.active(eye)?.receipt(id)
+    }
+    pub fn submitted_current(
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        rows: &StaticMeshInstanceBuffers,
+    ) -> bool {
+        self.eyes
+            .get(&eye)
+            .is_some_and(|s| s.submitted_current(eye, packet, rows))
+    }
+    pub fn reason(&self, eye: Entity) -> &'static str {
+        self.eyes
+            .get(&eye)
+            .map_or("source selected", |s| s.last_reason)
+    }
+    pub fn target_reason(&self, eye: Entity) -> &'static str {
+        self.eyes
+            .get(&eye)
+            .map_or("source selected", |s| s.target_reason)
+    }
+    pub fn work(&self, eye: Entity) -> StaticMeshPrimaryWork {
+        self.eyes
+            .get(&eye)
+            .map_or_else(Default::default, |s| s.work)
+    }
+
+    /// Called only after the owner has verified this frame's reciprocal stock
+    /// PlanarBinding, physical view/target pair and ready G-buffer.
+    pub fn confirm_planar(
+        &mut self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        link: crate::PlanarWaterLink,
+    ) -> bool {
+        let Some(s) = self.eyes.get_mut(&eye) else {
+            return false;
+        };
+        let Some((_, sampled, inputs, _)) = s.sample.as_ref() else {
+            return false;
+        };
+        if !Arc::ptr_eq(&sampled.0, &packet.0)
+            || !inputs
+                .iter()
+                .flatten()
+                .any(|i| i.planar.as_ref().is_some_and(|p| p.request.link == link))
+        {
+            return false;
+        }
+        s.confirmed = Some(link);
+        true
+    }
+
+    pub fn stage_target(
+        &mut self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        wanted: StaticMeshRangeFrontier,
+        rows: &StaticMeshInstanceBuffers,
+        phases: &StaticMeshPacketPhases,
+    ) -> bool {
+        self.eyes
+            .get_mut(&eye)
+            .is_some_and(|s| s.stage_target(eye, packet, wanted, rows, phases))
+    }
+    pub fn stage(
+        &mut self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        rows: &StaticMeshInstanceBuffers,
+        phases: &StaticMeshPacketPhases,
+        sources: impl IntoIterator<
+            Item = (
+                MainEntity,
+                Option<AssetId<Mesh>>,
+                AssetId<StandardMaterial>,
+                u32,
+            ),
+        >,
+    ) -> bool {
+        self.eyes
+            .get_mut(&eye)
+            .is_some_and(|s| s.stage(eye, packet, rows, phases, sources))
+    }
+}
+
+impl EyeLease {
     /// The representation actually emitting this frame (a pending requested
     /// tier can differ while its independent bindings are being prepared).
     pub fn frontier(
@@ -940,6 +1290,13 @@ impl StaticMeshPrimarySteady {
             return false;
         };
         self.target_reason = "incoming stock material, pipeline or model binding pending";
+        if input
+            .planar
+            .as_ref()
+            .is_some_and(|p| self.confirmed != Some(p.request.link))
+        {
+            return false;
+        }
         let Some(next) = Published::capture(eye, packet, wanted, input, current, rows, phases)
         else {
             return false;
@@ -951,17 +1308,6 @@ impl StaticMeshPrimarySteady {
         self.next = Some(Arc::new(next));
         self.target_reason = "complete target staged";
         true
-    }
-    pub fn target_reason(&self) -> &'static str {
-        self.target_reason
-    }
-    /// Work performed by the active guard; normal camera stats capture the scheduled cull.
-    pub fn work(&self) -> StaticMeshPrimaryWork {
-        self.work
-    }
-
-    pub fn reason(&self) -> &'static str {
-        self.last_reason
     }
     pub fn is_exclusive(&self, eye: Entity, packet: &StaticMeshPrimaryPacket) -> bool {
         self.active
@@ -975,16 +1321,17 @@ impl StaticMeshPrimarySteady {
         rows: &StaticMeshInstanceBuffers,
     ) -> bool {
         self.active.as_ref().is_some_and(|active| {
-            self.is_exclusive(eye, packet) && completed(Some(active), &active.proof, rows)
+            self.is_exclusive(eye, packet)
+                && active
+                    .proof
+                    .sample
+                    .planar
+                    .as_ref()
+                    .is_none_or(|p| self.confirmed == Some(p.request.link))
+                && completed(Some(active), &active.proof, rows)
         })
     }
 
-    pub fn receipt(&self, eye: Entity, id: MainEntity) -> Option<StaticMeshRangeReceipt> {
-        self.active
-            .as_ref()
-            .filter(|f| f.proof.eye == eye)?
-            .receipt(id)
-    }
     /// Stage once during overlap, after a current packet-wide range commit and
     /// current authored image validation. The next extraction checks actual
     /// submitted stock draws for every bucket before this can omit any source.
@@ -1047,6 +1394,13 @@ impl StaticMeshPrimarySteady {
         let Some(input) = inputs[tier.slot()].as_ref() else {
             return false;
         };
+        if input
+            .planar
+            .as_ref()
+            .is_some_and(|p| self.confirmed != Some(p.request.link))
+        {
+            return false;
+        }
         let Some(proof) = Published::capture(eye, packet, tier, input, current, rows, phases)
         else {
             return false;
@@ -1090,8 +1444,7 @@ impl<P: PhaseItem> RenderCommand<P> for SetLeasePipeline {
     ) -> RenderCommandResult {
         let Some((b, _)) = state
             .into_inner()
-            .active
-            .as_ref()
+            .active(eye)
             .and_then(|a| a.lookup(eye, item.main_entity()))
         else {
             return RenderCommandResult::Skip;
@@ -1113,7 +1466,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawLeaseRows {
         state: SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some(active) = state.into_inner().active.as_ref() else {
+        let Some(active) = state.into_inner().active(eye) else {
             return RenderCommandResult::Skip;
         };
         let Some((b, c)) = active.lookup(eye, item.main_entity()) else {
@@ -1157,22 +1510,30 @@ fn record_submitted_frontier(
     state: Res<StaticMeshPrimarySteady>,
     rows: Res<StaticMeshInstanceBuffers>,
 ) {
-    let Some(f) = &state.active else {
-        return;
-    };
-    let valid = !f.proof.packet.0.authority.withdrawn.load(Ordering::Acquire)
-        && completed(Some(f), &f.proof, &rows);
-    let value = if valid {
-        (u64::from(f.application_frame) << 2) | u64::from(f.frontier.hint())
-    } else {
-        0
-    };
-    f.proof
-        .packet
-        .0
-        .authority
-        .completed
-        .store(value, Ordering::Release);
+    for s in state.eyes.values() {
+        let Some(f) = &s.active else {
+            continue;
+        };
+        let valid = f
+            .proof
+            .sample
+            .planar
+            .as_ref()
+            .is_none_or(|p| s.confirmed == Some(p.request.link))
+            && !f.proof.packet.0.authority.withdrawn.load(Ordering::Acquire)
+            && completed(Some(f), &f.proof, &rows);
+        let value = if valid {
+            (u64::from(f.application_frame) << 2) | u64::from(f.frontier.hint())
+        } else {
+            0
+        };
+        f.proof
+            .packet
+            .0
+            .authority
+            .completed
+            .store(value, Ordering::Release);
+    }
 }
 
 /// Returns the actual bound standard material of a current leased masked
@@ -1204,8 +1565,7 @@ fn leased_deferred_material<P: PhaseItem + CachedRenderPipelinePhaseItem>(
 ) -> Option<AssetId<StandardMaterial>> {
     let f = world
         .get_resource::<StaticMeshPrimarySteady>()?
-        .active
-        .as_ref()?;
+        .active(eye)?;
     let id = world
         .get_resource::<DrawFunctions<P>>()?
         .read()
@@ -1226,49 +1586,48 @@ fn queue_lease(
     opaque_draw: Res<DrawFunctions<Opaque3dDeferred>>,
     masked_draw: Res<DrawFunctions<AlphaMask3dDeferred>>,
 ) {
-    let Some(active) = state.active.as_ref() else {
-        return;
-    };
-    let (Some(opaque), Some(masked)) = (
-        opaque.get_mut(&active.proof.view),
-        masked.get_mut(&active.proof.view),
-    ) else {
-        return;
-    };
-    let od = opaque_draw.read().id::<DrawLease>();
-    let md = masked_draw.read().id::<DrawLease>();
-    for b in &active.proof.buckets {
-        let mut batch = b.batch.clone();
-        batch.draw_function = if b.masked { md } else { od };
-        let key = (batch.clone(), b.bin.clone());
-        let exists = if b.masked {
-            masked.non_mesh_items.get(&key)
-        } else {
-            opaque.non_mesh_items.get(&key)
-        }
-        .is_some_and(|items| items.entities.get(&b.main) == Some(&b.render));
-        if exists {
+    for active in state.eyes.values().filter_map(|s| s.active.as_ref()) {
+        let (Some(opaque), Some(masked)) = (
+            opaque.get_mut(&active.proof.view),
+            masked.get_mut(&active.proof.view),
+        ) else {
             continue;
-        }
-        opaque.remove(b.main);
-        masked.remove(b.main);
-        let item = (b.render, b.main);
-        if b.masked {
-            masked.add(
-                batch,
-                b.bin.clone(),
-                item,
-                InputUniformIndex(0),
-                BinnedRenderPhaseType::NonMesh,
-            );
-        } else {
-            opaque.add(
-                batch,
-                b.bin.clone(),
-                item,
-                InputUniformIndex(0),
-                BinnedRenderPhaseType::NonMesh,
-            );
+        };
+        let od = opaque_draw.read().id::<DrawLease>();
+        let md = masked_draw.read().id::<DrawLease>();
+        for b in &active.proof.buckets {
+            let mut batch = b.batch.clone();
+            batch.draw_function = if b.masked { md } else { od };
+            let key = (batch.clone(), b.bin.clone());
+            let exists = if b.masked {
+                masked.non_mesh_items.get(&key)
+            } else {
+                opaque.non_mesh_items.get(&key)
+            }
+            .is_some_and(|items| items.entities.get(&b.main) == Some(&b.render));
+            if exists {
+                continue;
+            }
+            opaque.remove(b.main);
+            masked.remove(b.main);
+            let item = (b.render, b.main);
+            if b.masked {
+                masked.add(
+                    batch,
+                    b.bin.clone(),
+                    item,
+                    InputUniformIndex(0),
+                    BinnedRenderPhaseType::NonMesh,
+                );
+            } else {
+                opaque.add(
+                    batch,
+                    b.bin.clone(),
+                    item,
+                    InputUniformIndex(0),
+                    BinnedRenderPhaseType::NonMesh,
+                );
+            }
         }
     }
 }
@@ -1279,6 +1638,12 @@ pub fn install_static_mesh_primary_steady(app: &mut App) -> bool {
     let Some(render) = app.get_sub_app_mut(RenderApp) else {
         return false;
     };
+    if render
+        .world()
+        .contains_resource::<StaticMeshPrimarySteady>()
+    {
+        return true;
+    }
     if render
         .world()
         .contains_resource::<bevy_render::RenderExtractionGuard>()

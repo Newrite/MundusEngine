@@ -83,6 +83,8 @@ pub struct StockPlanarLods {
     counts: [Counts; 6],
     tiers: Vec<(Levels, [Counts; 6])>,
     prepare_cpu_us: u64,
+    held_nominations: usize,
+    handoff_source_visits: usize,
 }
 
 const PHASES: [&str; 6] = [
@@ -157,7 +159,8 @@ impl<'a> Phase<'a> {
 
 fn prepare(
     mut stock: ResMut<StockPlanarLods>,
-    choices: Res<PlanarMeshLods>,
+    mut choices: ResMut<PlanarMeshLods>,
+    steady: Option<Res<StaticMeshPrimarySteady>>,
     eyes: Query<&PlanarWaterReceiver, With<PlanarBinding>>,
     mirrors: Query<
         (
@@ -212,6 +215,8 @@ fn prepare(
         return;
     }
     stock.owner = Some((entity, capture.0));
+    stock.handoff_source_visits = choices.set_cover(steady.as_deref().and_then(|s| s.planar_source_packet(entity)));
+    stock.held_nominations = choices.held_count();
     let mut geometry = HashMap::<_, _>::default();
     let mut material = HashMap::<_, _>::default();
     for (&entity, nomination) in &choices.choices {
@@ -294,6 +299,8 @@ fn report(stock: Res<StockPlanarLods>, frame: Res<FrameCount>) {
         generation = link.revision,
         apply = stock.apply,
         prepared = stock.selected.len(),
+        held_nominations = stock.held_nominations,
+        handoff_source_visits = stock.handoff_source_visits,
         prepare_cpu_us = stock.prepare_cpu_us,
         ?phases,
         ?tiers,

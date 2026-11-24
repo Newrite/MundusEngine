@@ -54,11 +54,18 @@ struct Membership {
 
 #[derive(Default)]
 struct SourceAuthority {
+    eye: std::sync::OnceLock<Entity>,
     extended: core::sync::atomic::AtomicBool,
     // These atomics only carry proposals and completed physical receipts.
     offer_hint: core::sync::atomic::AtomicU8,
     completed: AtomicU64,
     withdrawn: core::sync::atomic::AtomicBool,
+}
+
+impl SourceAuthority {
+    fn bind_eye(&self, eye: Entity) -> bool {
+        *self.eye.get_or_init(|| eye) == eye
+    }
 }
 
 struct TierAliases {
@@ -212,7 +219,11 @@ impl StaticMeshPrimaryPacket {
         true
     }
 
-    fn same_source(&self, other: &Self) -> bool {
+    pub(in crate::render::mesh) fn source_ids(&self) -> &MainEntityHashSet {
+        &self.0.sources
+    }
+
+    pub(in crate::render::mesh) fn same_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0.authority, &other.0.authority)
     }
 

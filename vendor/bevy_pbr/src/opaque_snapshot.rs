@@ -21,7 +21,7 @@ use bevy_core_pipeline::{
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::{entity::ContainsEntity, prelude::*};
 use bevy_image::Image;
-use bevy_math::{UVec2, Vec3, Vec4Swizzles};
+use bevy_math::{Mat4, UVec2, Vec3, Vec4Swizzles};
 use bevy_render::{
     Render, RenderApp, RenderStartup, RenderSystems,
     camera::ExtractedCamera,
@@ -363,23 +363,30 @@ pub(crate) fn eye_target(camera: &ExtractedCamera) -> Option<WaterEyeTarget> {
 /// A matching target is insufficient if the auxiliary camera was parked while
 /// the observer moved. Check the extracted transforms and actual GPU clip plane.
 fn matches_mirror(eye: &ExtractedView, mirror: &ExtractedView, plane_height: f32) -> bool {
-    let a = eye.world_from_view.compute_transform();
-    let b = mirror.world_from_view.compute_transform();
+    !mirror.invert_culling && !eye.invert_culling && matches_mirror_optics(
+        &eye.world_from_view, eye.clip_from_view, &mirror.world_from_view, mirror.clip_from_view, plane_height,
+    )
+}
+
+pub(crate) fn matches_mirror_optics(
+    eye_pose: &bevy_transform::components::GlobalTransform, eye_clip: Mat4,
+    mirror_pose: &bevy_transform::components::GlobalTransform, mirror_clip: Mat4, plane_height: f32,
+) -> bool {
+    let a = eye_pose.compute_transform();
+    let b = mirror_pose.compute_transform();
     let reflect = |v: Vec3| Vec3::new(v.x, -v.y, v.z);
     let distance = a.translation.y - plane_height;
     let position = Vec3::new(a.translation.x, plane_height - distance, a.translation.z);
-    let near = mirror.clip_from_view.row(3) - mirror.clip_from_view.row(2);
+    let near = mirror_clip.row(3) - mirror_clip.row(2);
     let near = near / near.truncate().length();
     let up = b.rotation.inverse() * Vec3::Y;
     distance > 0.0
-        && !mirror.invert_culling
-        && !eye.invert_culling
         && b.translation.abs_diff_eq(position, 0.001)
         && (*b.forward()).abs_diff_eq(reflect(*a.forward()), 1e-4)
         && (*b.up()).abs_diff_eq(reflect(*a.up()), 1e-4)
         && near.truncate().abs_diff_eq(up, 1e-4)
         && (near.w + distance).abs() <= distance * 1e-4 + 0.0001
-        && (eye.clip_from_view.y_axis.y - mirror.clip_from_view.y_axis.y).abs() < 1e-4
+        && (eye_clip.y_axis.y - mirror_clip.y_axis.y).abs() < 1e-4
 }
 
 pub(crate) fn prepare_planar(

@@ -21,6 +21,10 @@ impl AssetScope {
         }
     }
 
+    pub(super) fn image(&mut self, id: AssetId<Image>) {
+        self.images.push(id);
+    }
+
     pub(super) fn add(&mut self, mesh: AssetId<Mesh>, material: AssetId<StandardMaterial>) {
         self.meshes.push(mesh);
         self.materials.push(material);
