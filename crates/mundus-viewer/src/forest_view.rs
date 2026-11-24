@@ -430,10 +430,13 @@ impl Node {
         } else {
             StaticMeshPrimaryPacket::new(self.id, sources, children)
         };
-        let Some(packet) = packet else {
+        let Some(mut packet) = packet else {
             self.retire(commands);
             return;
         };
+        let continued = self.installed.as_ref().is_some_and(|old| {
+            packet.continue_with_added_tier(&old.packet)
+        });
         if self.installed.is_none() {
             for &entity in entities.iter() {
                 commands.entity(entity).insert(ManagedVisibilityCandidate);
@@ -459,7 +462,7 @@ impl Node {
             parent_indices = ?self.parent.as_ref().map(|set| set.index_references),
             "forest main packet staged"
         );
-        if let Some(old) = &self.installed {
+        if !continued && let Some(old) = &self.installed {
             old.packet.withdraw_steady();
         }
         self.installed = Some(Arc::new(Installed {

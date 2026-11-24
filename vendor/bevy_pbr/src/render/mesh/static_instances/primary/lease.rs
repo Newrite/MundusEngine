@@ -208,11 +208,13 @@ fn propose(
             single
                 && direct
                 && camera.is_active
-                && !packet.0.withdrawn.load(Ordering::Acquire)
+                && !packet.0.authority.withdrawn.load(Ordering::Acquire)
                 && i.frame == frame.0
                 && Arc::ptr_eq(&i.packet.0, &packet.0)
         });
-        let hint = StaticMeshRangeFrontier::from_hint(packet.0.offer_hint.load(Ordering::Acquire));
+        let hint = StaticMeshRangeFrontier::from_hint(
+            packet.0.authority.offer_hint.load(Ordering::Acquire),
+        );
         let desired = match (intent, hint) {
             (Some(intent), Some(active)) => packet.steady_selection(active, intent.frontier),
             _ => &packet.0.overlap,
@@ -311,8 +313,8 @@ fn guard(main: &mut World, render: &mut World) {
         state.sample = None;
         let Some((eye, intent)) = trial else {
             if let Some(p) = old {
-                p.packet.0.offer_hint.store(0, Ordering::Release);
-                p.packet.0.completed.store(0, Ordering::Release);
+                p.packet.0.authority.offer_hint.store(0, Ordering::Release);
+                p.packet.0.authority.completed.store(0, Ordering::Release);
             }
             state.last_reason = "source selected";
             return;
@@ -355,7 +357,7 @@ fn guard(main: &mut World, render: &mut World) {
                 }
             }
         }
-        let reason = if !current || packet.0.withdrawn.load(Ordering::Acquire) {
+        let reason = if !current || packet.0.authority.withdrawn.load(Ordering::Acquire) {
             Some("changed source request")
         } else if roster.is_none() {
             Some("unsupported source entities")
@@ -376,10 +378,10 @@ fn guard(main: &mut World, render: &mut World) {
             Some("warming deferred bindings")
         };
         if let Some(reason) = reason {
-            packet.0.completed.store(0, Ordering::Release);
+            packet.0.authority.completed.store(0, Ordering::Release);
             state.last_reason = reason;
             if reason != "overlap warmup" {
-                packet.0.offer_hint.store(0, Ordering::Release);
+                packet.0.authority.offer_hint.store(0, Ordering::Release);
             }
             if let Some(recovery) = recovery {
                 if let Some(checked) = recovery.restore(main, eye) {
@@ -414,6 +416,7 @@ fn guard(main: &mut World, render: &mut World) {
                 .collect();
             packet
                 .0
+                .authority
                 .offer_hint
                 .store(frontier.hint(), Ordering::Release);
             state.active = Some(FrameDraws {
@@ -698,7 +701,7 @@ impl Published {
     }
 
     fn valid_successor(&self, other: &Self) -> bool {
-        if !Arc::ptr_eq(&self.packet.0, &other.packet.0)
+        if !self.packet.same_source(&other.packet)
             || self.eye != other.eye
             || self.view != other.view
             || self.tier == other.tier
@@ -726,7 +729,7 @@ impl Published {
         let Some(input) = input else {
             return Some("view or selected aliases incomplete");
         };
-        if !Arc::ptr_eq(&self.packet.0, &packet.0) || self.sample.main != input.main {
+        if !self.packet.same_tier(packet, self.tier) || self.sample.main != input.main {
             return Some("changed packet");
         }
         if let Some(i) = self
@@ -876,7 +879,7 @@ impl StaticMeshPrimarySteady {
         packet: &StaticMeshPrimaryPacket,
     ) -> Option<StaticMeshRangeFrontier> {
         let active = self.active.as_ref()?;
-        (active.proof.eye == eye && Arc::ptr_eq(&active.proof.packet.0, &packet.0))
+        (active.proof.eye == eye && active.proof.packet.same_tier(packet, active.proof.tier))
             .then_some(active.frontier)
     }
 
@@ -900,7 +903,7 @@ impl StaticMeshPrimarySteady {
         if packet.0.tier_aliases.is_none()
             || active.frontier == wanted
             || self.frontier(eye, packet).is_none()
-            || packet.0.withdrawn.load(Ordering::Acquire)
+            || packet.0.authority.withdrawn.load(Ordering::Acquire)
         {
             return false;
         }
@@ -944,7 +947,7 @@ impl StaticMeshPrimarySteady {
     pub fn is_exclusive(&self, eye: Entity, packet: &StaticMeshPrimaryPacket) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|f| f.proof.eye == eye && Arc::ptr_eq(&f.proof.packet.0, &packet.0))
+            .is_some_and(|f| f.proof.eye == eye && f.proof.packet.same_tier(packet, f.proof.tier))
     }
     pub fn submitted_current(
         &self,
@@ -987,7 +990,7 @@ impl StaticMeshPrimarySteady {
         let Some(current) = rows.primary.eyes.get(&eye) else {
             return false;
         };
-        if packet.0.withdrawn.load(Ordering::Acquire)
+        if packet.0.authority.withdrawn.load(Ordering::Acquire)
             || self.active.is_some()
             || current.state.selected.is_none()
             || *main != current.view.main_entity.id()
@@ -1043,7 +1046,11 @@ impl StaticMeshPrimarySteady {
                 return false;
             }
         }
-        packet.0.offer_hint.store(tier.hint(), Ordering::Release);
+        packet
+            .0
+            .authority
+            .offer_hint
+            .store(tier.hint(), Ordering::Release);
         self.offer = Some(Arc::new(proof));
         true
     }
@@ -1133,14 +1140,19 @@ fn record_submitted_frontier(
     let Some(f) = &state.active else {
         return;
     };
-    let valid =
-        !f.proof.packet.0.withdrawn.load(Ordering::Acquire) && completed(Some(f), &f.proof, &rows);
+    let valid = !f.proof.packet.0.authority.withdrawn.load(Ordering::Acquire)
+        && completed(Some(f), &f.proof, &rows);
     let value = if valid {
         (u64::from(f.application_frame) << 2) | u64::from(f.frontier.hint())
     } else {
         0
     };
-    f.proof.packet.0.completed.store(value, Ordering::Release);
+    f.proof
+        .packet
+        .0
+        .authority
+        .completed
+        .store(value, Ordering::Release);
 }
 
 /// Returns the actual bound standard material of a current leased masked

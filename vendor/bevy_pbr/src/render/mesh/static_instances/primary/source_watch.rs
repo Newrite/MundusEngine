@@ -44,7 +44,7 @@ pub(super) fn current(
         if watch
             .0
             .as_ref()
-            .is_some_and(|w| packet.is_none_or(|p| !Arc::ptr_eq(&p.0, &w.packet.0)))
+            .is_some_and(|w| packet.is_none_or(|p| !p.same_source(&w.packet)))
         {
             for e in watch.0.take().unwrap().observers {
                 let _ = world.despawn(e);
@@ -130,7 +130,7 @@ pub(super) fn current(
                 source: None,
             }
         });
-        if w.packet.0.withdrawn.load(Ordering::Acquire)
+        if w.packet.0.authority.withdrawn.load(Ordering::Acquire)
             || w.parents.iter().any(|&(id, transform, visibility)| {
                 world.get_entity(id).map_or(true, |e| {
                     e.get_change_ticks::<GlobalTransform>().map(|t| t.changed) != transform
@@ -207,7 +207,7 @@ mod tests {
             .entity_mut(source)
             .remove::<ManagedVisibilityCandidate>();
         assert!(current(&mut world, Some(&p)).is_none());
-        assert!(p.0.withdrawn.load(Ordering::Acquire));
+        assert!(p.0.authority.withdrawn.load(Ordering::Acquire));
         assert!(current(&mut world, None).is_none());
     }
 }

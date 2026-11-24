@@ -23,8 +23,9 @@ use core::num::NonZeroU64;
 mod lease;
 mod source_watch;
 pub use lease::{
-    RequestStaticMeshPrimary, StaticMeshPrimaryIntent, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
-    install_static_mesh_primary_steady, leased_deferred_mask_material, leased_deferred_opaque_material,
+    RequestStaticMeshPrimary, StaticMeshPrimaryIntent, StaticMeshPrimarySteady,
+    StaticMeshPrimaryWork, install_static_mesh_primary_steady, leased_deferred_mask_material,
+    leased_deferred_opaque_material,
 };
 
 /// Immutable membership for one authored footprint in one primary direct eye.
@@ -39,10 +40,7 @@ struct Membership {
     overlap: CpuVisibilitySelection,
     proxy_only: CpuVisibilitySelection,
     recovery: bevy_camera::visibility::CpuVisibilityRecovery,
-    // A proposal hint only. The cross-world guard authenticates current inputs.
-    offer_hint: core::sync::atomic::AtomicU8,
-    completed: AtomicU64,
-    withdrawn: core::sync::atomic::AtomicBool,
+    authority: Arc<SourceAuthority>,
     aliases: Box<[MainEntity]>,
     tier_aliases: Option<TierAliases>,
     tier_visibility: Option<
@@ -51,6 +49,14 @@ struct Membership {
             bevy_camera::visibility::CpuVisibilityRecovery,
         ); 2],
     >,
+}
+
+#[derive(Default)]
+struct SourceAuthority {
+    // These atomics only carry proposals and completed physical receipts.
+    offer_hint: core::sync::atomic::AtomicU8,
+    completed: AtomicU64,
+    withdrawn: core::sync::atomic::AtomicBool,
 }
 
 struct TierAliases {
@@ -157,14 +163,53 @@ impl StaticMeshPrimaryPacket {
             overlap,
             proxy_only,
             recovery,
-            offer_hint: Default::default(),
-            completed: Default::default(),
-            withdrawn: Default::default(),
+            authority: Arc::default(),
             sources: members,
             aliases: aliases.into_boxed_slice(),
             tier_aliases,
             tier_visibility,
         })))
+    }
+
+    /// The owner may extend a newly constructed packet with the lifetime of
+    /// an existing source only when filling a previously empty tier slot.
+    /// Existing aliases, source generation and the complete source roster
+    /// must match. Any edit/withdrawal revokes every snapshot in this family.
+    pub fn continue_with_added_tier(&mut self, old: &Self) -> bool {
+        let Some(next) = Arc::get_mut(&mut self.0) else {
+            return false;
+        };
+        let (Some(before), Some(after)) = (&old.0.tier_aliases, &next.tier_aliases) else {
+            return false;
+        };
+        if old.0.authority.withdrawn.load(Ordering::Acquire)
+            || next.generation != old.0.generation
+            || next.sources != old.0.sources
+            || !((before.children.is_empty()
+                && !after.children.is_empty()
+                && !before.parent.is_empty()
+                && before.parent == after.parent)
+                || (before.parent.is_empty()
+                    && !after.parent.is_empty()
+                    && !before.children.is_empty()
+                    && before.children == after.children))
+        {
+            return false;
+        }
+        next.authority = old.0.authority.clone();
+        true
+    }
+
+    fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.authority, &other.0.authority)
+    }
+
+    fn same_tier(&self, other: &Self, tier: StaticMeshRangeFrontier) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || self.same_source(other)
+                && self
+                    .frontier_aliases(tier)
+                    .is_some_and(|ids| other.frontier_aliases(tier) == Some(ids))
     }
 
     fn frontier_aliases(&self, frontier: StaticMeshRangeFrontier) -> Option<&[MainEntity]> {
@@ -219,19 +264,19 @@ impl StaticMeshPrimaryPacket {
     /// snapshot receives its own packet. Already extracted frames keep their
     /// original snapshot through submission.
     pub fn withdraw_steady(&self) {
-        self.0.withdrawn.store(true, Ordering::Release);
-        self.0.offer_hint.store(0, Ordering::Release);
-        self.0.completed.store(0, Ordering::Release);
+        self.0.authority.withdrawn.store(true, Ordering::Release);
+        self.0.authority.offer_hint.store(0, Ordering::Release);
+        self.0.authority.completed.store(0, Ordering::Release);
     }
 
     /// Advisory submitted frame for this exact packet, encoded only after all
     /// of its selected geometry really emitted. Update owners must still
     /// validate current scope and retain a complete fallback residency grant.
     pub fn completed_frontier(&self) -> Option<(u32, StaticMeshRangeFrontier)> {
-        if self.0.withdrawn.load(Ordering::Acquire) {
+        if self.0.authority.withdrawn.load(Ordering::Acquire) {
             return None;
         }
-        let v = self.0.completed.load(Ordering::Acquire);
+        let v = self.0.authority.completed.load(Ordering::Acquire);
         Some((
             (v >> 2) as u32,
             StaticMeshRangeFrontier::from_hint((v & 3) as u8)?,
@@ -965,6 +1010,7 @@ mod tests {
         assert!(warm.steady_recovery(prep).is_some());
         assert!(warm.completed_frontier().is_none());
         warm.0
+            .authority
             .completed
             .store((42 << 2) | u64::from(Parent.hint()), Ordering::Release);
         assert_eq!(warm.completed_frontier(), Some((42, Parent)));
@@ -989,6 +1035,26 @@ mod tests {
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), children));
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), parent));
+    }
+
+    #[test]
+    fn late_tier_add_preserves_only_the_exact_outgoing_authority() {
+        use StaticMeshRangeFrontier::{Children, Parent};
+        let mut world = World::new();
+        let [s, a, b, other] = core::array::from_fn(|_| MainEntity::from(world.spawn_empty().id()));
+        let make = |src, child, parent: Option<MainEntity>| {
+            StaticMeshPrimaryPacket::with_tier_aliases(NonZeroU64::MIN, [src], [child], parent)
+                .unwrap()
+        };
+        let old = make(s, a, None);
+        let mut next = make(s, a, Some(b));
+        assert!(!make(other, a, Some(b)).continue_with_added_tier(&old));
+        assert!(!make(s, other, Some(b)).continue_with_added_tier(&old));
+        assert!(next.continue_with_added_tier(&old));
+        assert!(next.same_tier(&old, Children));
+        assert!(!next.same_tier(&old, Parent));
+        old.withdraw_steady();
+        assert!(next.0.authority.withdrawn.load(Ordering::Acquire));
     }
 
     #[test]
