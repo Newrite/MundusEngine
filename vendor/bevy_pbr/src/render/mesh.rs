@@ -4928,6 +4928,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
             .filter(|_| direct && matches!(item.extra_index(),
                 PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_)))
             .map(|owner| owner.into_inner());
+        let cards = cards.map(|cards| cards.into_inner());
         DrawMesh::render_geometry(
             item,
             None,
@@ -4938,15 +4939,16 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
             |source, static_group, meshes, allocator, pipelines| {
                 let alternate = if static_group {
                     Self::geometry_override(
-                        item, view, source, lods.as_deref(), cards.map(|cards| cards.into_inner()),
+                        item, view, source, lods.as_deref(), cards,
                         &materials, &prepared, meshes, allocator, pipelines,
                     )
                 } else {
                     None
                 };
                 let Some(compact) = compact else { return alternate; };
+                let effective = alternate.as_ref().map_or(source, |geometry| geometry.id);
                 if item.bin_key.asset_id != source.untyped()
-                    || alternate.as_ref().is_some_and(|geometry| geometry.paired.is_some())
+                    || (static_group && cards.is_some_and(|cards| cards.owns(view, effective)))
                 {
                     return alternate;
                 }

@@ -405,6 +405,19 @@ impl PairedShadowCards {
             })
     }
 
+    fn scope(&self, view: Entity, effective: AssetId<Mesh>) -> Option<(&Measurement, bool)> {
+        if self.primary == Some((view, effective)) {
+            Some((&self.counts, false))
+        } else {
+            let cards = self.direct.iter().find(|cards| cards.view == Some(view))?;
+            Some((cards.counts.get(&effective)?, true))
+        }
+    }
+
+    pub(super) fn owns(&self, view: Entity, effective: AssetId<Mesh>) -> bool {
+        self.scope(view, effective).is_some()
+    }
+
     pub(super) fn draw<'w>(
         &'w self,
         view: Entity,
@@ -414,12 +427,7 @@ impl PairedShadowCards {
         prepared: &ErasedRenderAssets<PreparedMaterial>,
         cache: &'w PipelineCache,
     ) -> Option<CardDraw<'w>> {
-        let (counts, strict) = if self.primary == Some((view, effective)) {
-            (&self.counts, false)
-        } else {
-            let cards = self.direct.iter().find(|cards| cards.view == Some(view))?;
-            (cards.counts.get(&effective)?, true)
-        };
+        let (counts, strict) = self.scope(view, effective)?;
         if !matches!(
             item.extra_index(),
             PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_)

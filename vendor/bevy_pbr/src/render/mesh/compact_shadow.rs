@@ -76,6 +76,7 @@ struct Observed {
 #[derive(Resource)]
 pub struct CompactShadowGeometry {
     budget: DedicatedGpuBudget,
+    queue: Option<RenderQueue>,
     allocations: HashMap<CompactShadowKey, Allocation>,
     variants: HashMap<VariantKey, Option<CachedRenderPipelineId>>,
     observed: Parallel<Observed>,
@@ -90,6 +91,7 @@ impl CompactShadowGeometry {
     pub fn new(budget: DedicatedGpuBudget) -> Self {
         Self {
             budget,
+            queue: None,
             allocations: default(),
             variants: default(),
             observed: default(),
@@ -231,7 +233,7 @@ impl CompactShadowGeometry {
             });
             return None;
         };
-        let variant = (*variant)?;
+        let pipeline = pipelines.get_render_pipeline((*variant)?)?;
         let key = CompactShadowKey {
             mesh: effective,
             layout,
@@ -246,11 +248,20 @@ impl CompactShadowGeometry {
         Some(CompactDraw {
             view,
             stock,
-            pipeline: pipelines.get_render_pipeline(variant)?,
+            pipeline,
             allocation,
             layout,
             observed: &self.observed,
         })
+    }
+}
+
+impl Drop for CompactShadowGeometry {
+    fn drop(&mut self) {
+        self.allocations.clear();
+        if let Some(queue) = &self.queue {
+            self.budget.fence_retired(queue);
+        }
     }
 }
 
@@ -288,6 +299,9 @@ pub(crate) fn cleanup(
     let Some(owner) = geometry.as_deref_mut() else {
         return;
     };
+    // A compact pipeline can first be requested below. Keep the matching queue
+    // so replacing the entire owner can fence already submitted backing too.
+    owner.queue.get_or_insert_with(|| (*queue).clone());
     owner.frame = owner.frame.saturating_add(1);
     owner.demanded.clear();
     owner.stats = default();
