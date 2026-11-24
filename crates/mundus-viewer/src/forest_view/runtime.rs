@@ -1,5 +1,6 @@
 //! Compose current forest model and stock-range proofs into one eye's whole cut.
 
+mod canonical;
 mod driver;
 mod models;
 mod source;

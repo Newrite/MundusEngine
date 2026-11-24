@@ -101,6 +101,25 @@ impl Run {
 }
 
 impl Layout {
+    /// The slab receipt and source interval in the exact order used by the
+    /// physical model upload. No placement rows are rediscovered here.
+    pub(super) fn canonical_runs<'a>(
+        &'a self,
+        draw: &'a Draw,
+    ) -> impl Iterator<
+        Item = (
+            &'a mundus_world::hlod::node_packet::tier::NodeTierSlabReceipt,
+            Range<u32>,
+        ),
+    > + 'a {
+        draw.runs.values().map(|run| {
+            (
+                self.slabs[run.slab].receipt(),
+                run.rows.start as u32..run.rows.end as u32,
+            )
+        })
+    }
+
     pub(super) fn leaf(
         input: &CurrentForestTiers<'_>,
         node: HlodNode,
