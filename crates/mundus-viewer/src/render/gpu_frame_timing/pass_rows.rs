@@ -161,6 +161,9 @@ pub(crate) fn install(app: &mut App, dir: &Path) -> io::Result<JoinHandle<io::Re
         .add_systems(Last, count_rows);
     let rtgi = RtgiFrame::for_app(app);
     views::install(app.sub_app_mut(RenderApp));
+    if std::env::var("MUNDUS_C2_PHYSICAL_LATTICE").as_deref() == Ok("1") {
+        bevy::pbr::install_c2_shadow_lattice_probe(app.sub_app_mut(RenderApp));
+    }
     app.sub_app_mut(RenderApp)
         .insert_resource(RawGpuPassSpans::new(owns_recorder))
         .insert_resource(rtgi)
