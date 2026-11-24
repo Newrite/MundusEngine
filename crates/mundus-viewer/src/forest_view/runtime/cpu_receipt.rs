@@ -68,6 +68,7 @@ impl From<CpuVisibilitySelectionStats> for Counts {
 #[derive(Serialize)]
 pub(super) struct Cull {
     scope_key: u64,
+    update_frame: Option<u32>,
     selected: Option<Counts>,
     residual: Option<Counts>,
     staged: Option<Counts>,
@@ -75,10 +76,15 @@ pub(super) struct Cull {
 }
 
 /// Borrow the real app visibility check that supplied this extraction.
-pub(super) fn visibility(stats: Option<&CpuVisibilityScopeStats>, key: NonZeroU64) -> Option<Cull> {
+pub(super) fn visibility(
+    stats: Option<&CpuVisibilityScopeStats>,
+    key: NonZeroU64,
+    update_frame: Option<u32>,
+) -> Option<Cull> {
     let stats = stats?;
     let mut sample = Cull {
         scope_key: key.get(),
+        update_frame,
         selected: None,
         residual: None,
         staged: None,

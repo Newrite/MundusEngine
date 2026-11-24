@@ -171,6 +171,11 @@ impl PlacementDemand {
         self.trace_eyes[ForestProjectionPass::Main.index()].is_some()
     }
 
+    pub(crate) fn footprint_update_frame(&self) -> Option<u32> {
+        self.trace_footprint_enabled()
+            .then_some(self.application_frame)
+    }
+
     pub(super) fn trace_page(
         &self,
         pass: ForestProjectionPass,
