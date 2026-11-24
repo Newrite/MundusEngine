@@ -290,6 +290,13 @@ impl HdrCapture {
         world_from_clip: Mat4,
     ) -> Option<(f32, Option<f32>)> {
         let completed_us = self.phase_gate.as_ref().map(|(gate, ..)| gate.elapsed_us());
+        if std::env::var_os(crate::route::RECEIVER_FIXTURE_ENV).is_some() {
+            info!(
+                "c3_receiver_hdr_clip id={id} app_frame={} world_from_clip={:?}",
+                self.frame,
+                world_from_clip.to_cols_array()
+            );
+        }
         let mut receiver = None;
         let mut valid_pair = true;
         for (i, pixel) in self.pixels.iter().copied().enumerate() {

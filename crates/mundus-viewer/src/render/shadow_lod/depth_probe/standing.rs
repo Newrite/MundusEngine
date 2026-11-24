@@ -3,10 +3,15 @@ mod masks;
 
 use crate::{
     geometry::MeshStream,
-    render::{MainEye, shadow_lod::Candidates},
-    route::{TerrainFlightRoute, record_terrain_flight},
+    render::{
+        MainEye,
+        shadow_lod::Candidates,
+        viewport_depth::{self, ViewportDepth},
+    },
+    route::{RECEIVER_FIXTURE_ENV, TerrainFlightRoute, record_terrain_flight},
 };
 use bevy::{
+    camera::Camera,
     diagnostic::FrameCount,
     prelude::*,
     render::{
@@ -24,6 +29,9 @@ struct StandingShot {
 }
 
 pub(super) fn install(app: &mut App, path: PathBuf) {
+    if std::env::var_os(RECEIVER_FIXTURE_ENV).is_some() {
+        viewport_depth::install(app);
+    }
     app.insert_resource(StandingShot {
         path,
         requested_row: None,
@@ -74,7 +82,8 @@ fn request(
     mut shot: ResMut<StandingShot>,
     route: Res<TerrainFlightRoute>,
     frame: Res<FrameCount>,
-    camera: Single<&Transform, With<MainEye>>,
+    camera: Single<(Entity, &Camera, &GlobalTransform, &Transform), With<MainEye>>,
+    mut viewport: Option<ResMut<ViewportDepth>>,
     (meshes, textures, terrain, pilot): (
         Res<MeshStream>,
         Res<crate::texture::TextureStream>,
@@ -83,16 +92,35 @@ fn request(
     ),
 ) {
     let row = route.recorded_rows();
+    let (eye, optics, global, transform) = camera.into_inner();
     if route.valley_depth_row() != Some(row)
         || !meshes.settled()
         || !textures.settled()
-        || !terrain.spawn_capture_ready(&pilot.space, camera.translation)
+        || !terrain.spawn_capture_ready(&pilot.space, transform.translation)
         || !take_row(&mut shot.requested_row, row, Some(row))
     {
         return;
     }
+    if let Some(fixture) = route.receiver_fixture() {
+        let result = viewport
+            .as_deref_mut()
+            .ok_or("missing HDR viewport reader")
+            .and_then(|viewport| {
+                viewport.submit_world_pair(eye, optics, global, [fixture.receiver, fixture.control])
+            });
+        match result {
+            Ok(id) => info!(
+                "c3_receiver_hdr_request flight_row={row} app_frame={} id={id}",
+                frame.0
+            ),
+            Err(reason) => {
+                error!("c3_receiver_hdr_request failed flight_row={row} {reason}");
+                return;
+            }
+        }
+    }
     let path = shot.path.clone();
-    let pose = crate::pose(**camera);
+    let pose = crate::pose(*transform);
     info!(
         "c3_still_request flight_row={row} app_frame={} actual_translation={:?} actual_rotation={:?}",
         frame.0, pose.translation, pose.rotation

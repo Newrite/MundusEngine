@@ -5,7 +5,7 @@ mod phases;
 use super::MainEye;
 use crate::config::lighting::RasterShadowFilter;
 use bevy::{
-    camera::MainPassResolutionOverride,
+    camera::{Camera, MainPassResolutionOverride},
     core_pipeline::{Core3d, Core3dSystems, prepass::ViewPrepassTextures},
     diagnostic::FrameCount,
     prelude::*,
@@ -63,6 +63,31 @@ pub(crate) struct ViewportDepth {
 impl ViewportDepth {
     pub(crate) fn submit(&mut self, camera: Entity, pixel: UVec2) -> u64 {
         self.request(camera, Location::Physical(pixel))
+    }
+
+    /// Project two authored world points into the same main-eye depth/HDR request.
+    pub(crate) fn submit_world_pair(
+        &mut self,
+        eye: Entity,
+        camera: &Camera,
+        pose: &GlobalTransform,
+        points: [[f32; 3]; 2],
+    ) -> Result<u64, &'static str> {
+        let rect = camera
+            .physical_viewport_rect()
+            .ok_or("no physical viewport")?;
+        let project = |world| {
+            let ndc = camera.world_to_ndc(pose, Vec3::from_array(world))?;
+            let uv = Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            (uv.cmpge(Vec2::ZERO).all()
+                && uv.cmplt(Vec2::ONE).all()
+                && (0.0..=1.0).contains(&ndc.z))
+            .then_some(uv)
+        };
+        let receiver = project(points[0]).ok_or("HDR receiver outside the viewport")?;
+        let control = project(points[1]).ok_or("HDR control outside the viewport")?;
+        let control = rect.min + (control * rect.size().as_vec2()).as_uvec2();
+        Ok(self.submit_viewport(eye, receiver, Some(control), None))
     }
 
     pub(crate) fn submit_viewport(

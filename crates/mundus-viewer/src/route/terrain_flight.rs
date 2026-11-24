@@ -36,6 +36,46 @@ const SWEEP_MAX_RISE: f32 = 40.0;
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const STANDING_HOLD: Duration = Duration::from_secs(8);
 const SNAP_HOLDS: u32 = 6;
+pub(crate) const RECEIVER_FIXTURE_ENV: &str = "MUNDUS_C3_RECEIVER_FIXTURE";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReceiverFixture {
+    version: u32,
+    space: String,
+    eye: [f32; 3],
+    pub(crate) receiver: [f32; 3],
+    pub(crate) control: [f32; 3],
+}
+
+impl ReceiverFixture {
+    fn read(path: &Path, space: &Space) -> Result<Self, Box<dyn Error>> {
+        let fixture: Self = serde_json::from_slice(&fs::read(path)?)?;
+        if fixture.version != 1 || fixture.space != space.id {
+            return Err(
+                "C3 receiver fixture requires version 1 and the mounted flight space".into(),
+            );
+        }
+        if [fixture.eye, fixture.receiver, fixture.control]
+            .into_iter()
+            .any(|point| !Vec3::from_array(point).is_finite() || !space.bounds.contains(point))
+            || fixture.receiver == fixture.control
+            || (Vec3::from_array(fixture.receiver) - Vec3::from_array(fixture.eye))
+                .cross(Vec3::Y)
+                .try_normalize()
+                .is_none()
+        {
+            return Err(
+                "C3 receiver fixture needs distinct finite points and a nonvertical eye".into(),
+            );
+        }
+        Ok(fixture)
+    }
+
+    fn camera(&self) -> Transform {
+        Transform::from_translation(self.eye.into()).looking_at(self.receiver.into(), Vec3::Y)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct FlightPitch {
@@ -429,6 +469,7 @@ pub(crate) struct TerrainFlightRoute {
     standing_events: Option<BufWriter<File>>,
     standing_hold: Duration,
     standing_depth_after: Duration,
+    receiver_fixture: Option<ReceiverFixture>,
     space: String,
     phase: Phase,
     legs: u32,
@@ -479,6 +520,14 @@ impl TerrainFlightRoute {
             .terrain_pages
             .ok_or("terrain flight spawn space needs a compiled terrain layout")?;
         let path = FlightPath::new(space, layout, camera)?;
+        let receiver_fixture = if let Some(path) = std::env::var_os(RECEIVER_FIXTURE_ENV) {
+            if camera.profile != FlightProfile::ValleyStill {
+                return Err("C3 receiver fixture requires the valley-still terrain route".into());
+            }
+            Some(ReceiverFixture::read(Path::new(&path), space)?)
+        } else {
+            None
+        };
         let layout_prepare_ms = ms(layout_started.elapsed());
         fs::create_dir_all(directory)?;
         let mut setup = serde_json::json!({
@@ -494,6 +543,10 @@ impl TerrainFlightRoute {
         };
         if let Some(name) = profile_name {
             setup["profile"] = serde_json::json!(name);
+        }
+        if let Some(fixture) = &receiver_fixture {
+            setup["receiver_fixture"] = serde_json::to_value(fixture)?;
+            setup["receiver_fixture_pose"] = serde_json::to_value(pose(fixture.camera()))?;
         }
         let (standing_hold, standing_depth_after) = if let Some(seconds) = std::env::var_os("MUNDUS_STATIC_SUN_OPTICAL_HOLD_SECONDS") {
             let seconds: u64 = seconds.to_str().ok_or("invalid optical hold seconds")?.parse()?;
@@ -563,6 +616,7 @@ impl TerrainFlightRoute {
             standing_events,
             standing_hold,
             standing_depth_after,
+            receiver_fixture,
             space: space.id.clone(),
             phase: Phase::Startup,
             legs: u32::from(laps.unwrap_or(DEFAULT_LAPS).get()) * 2,
@@ -613,14 +667,21 @@ impl TerrainFlightRoute {
     }
 
     pub(crate) fn camera(&self) -> Pose {
-        let (x, direction) = self
-            .camera
-            .profile
-            .hold(1)
-            .map_or((self.path.west.x, Leg(1)), |hold| {
-                (self.path.east, hold.direction)
-            });
-        pose(self.path.eye(x, direction, self.camera))
+        pose(self.camera.profile.hold(1).map_or_else(
+            || self.path.eye(self.path.west.x, Leg(1), self.camera),
+            |hold| self.standing_camera(hold.direction),
+        ))
+    }
+
+    pub(crate) fn receiver_fixture(&self) -> Option<&ReceiverFixture> {
+        self.receiver_fixture.as_ref()
+    }
+
+    fn standing_camera(&self, direction: Leg) -> Transform {
+        self.receiver_fixture.as_ref().map_or_else(
+            || self.path.eye(self.path.east, direction, self.camera),
+            ReceiverFixture::camera,
+        )
     }
 
     fn event(
@@ -977,7 +1038,7 @@ impl TerrainFlightRoute {
                 {
                     return Err("standing camera lost its confirmed terrain coverage".into());
                 }
-                let expected = pose(self.path.eye(self.path.east, hold.direction, self.camera));
+                let expected = pose(self.standing_camera(hold.direction));
                 if actual != expected || sample.before.translation != expected.translation {
                     return Err("standing camera did not render its requested fixed pose".into());
                 }
@@ -1117,12 +1178,7 @@ pub(crate) fn drive(
     let before = pilot.pose;
     let (eye, speed) = match route.phase {
         Phase::Startup | Phase::FinishingStartupCapture => (crate::transform(before), 0.0),
-        Phase::Standing(hold) => (
-            route
-                .path
-                .eye(route.path.east, hold.direction, route.camera),
-            0.0,
-        ),
+        Phase::Standing(hold) => (route.standing_camera(hold.direction), 0.0),
         Phase::Flying { leg, captured } => {
             let speed = leg.speed(route.speed);
             let eye = route.path.step(
