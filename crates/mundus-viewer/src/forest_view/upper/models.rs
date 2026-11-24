@@ -1,6 +1,7 @@
 //! Coalesced stock model buffers for fully visible authenticated upper tiers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -31,7 +32,7 @@ use bevy::{
     },
 };
 use mundus_world::{
-    BaseAlpha,
+    BaseAlpha, Bounds,
     hlod::{HlodNode, node_packet::tier::NodeTierBinding},
 };
 
@@ -55,26 +56,44 @@ pub(super) struct NodeModels {
     pub(super) ready: Arc<AtomicBool>,
 }
 
-pub(super) struct Model {
+pub(in crate::forest_view) struct Model {
+    pub(in crate::forest_view) representative: Entity,
+    allocation: Arc<ModelAllocation>,
+}
+
+/// One physical model owner. Any direct eye can create its own representative
+/// over this storage without preparing or reserving its transforms again.
+pub(in crate::forest_view) struct ModelAllocation {
     storage: Entity,
-    pub(super) representative: Entity,
+    room: Entity,
+    pub(in crate::forest_view) node: HlodNode,
+    bounds: Bounds,
+    range: StaticMeshInstanceRange,
     mesh: Handle<Mesh>,
     key: ForestMeshKey,
     material: Handle<StandardMaterial>,
     recipe: Material,
-    pub(super) rows: u32,
-    pub(super) indices_per_instance: u32,
+    pub(in crate::forest_view) rows: u32,
+    pub(in crate::forest_view) indices_per_instance: u32,
     pose_bytes: u64,
     gpu_bytes: u64,
     _reservation: Arc<()>,
 }
 
-impl Model {
-    pub(super) fn deferred_phase(&self) -> usize {
+impl Deref for Model {
+    type Target = ModelAllocation;
+
+    fn deref(&self) -> &Self::Target {
+        &self.allocation
+    }
+}
+
+impl ModelAllocation {
+    pub(in crate::forest_view) fn deferred_phase(&self) -> usize {
         if self.recipe.alpha.is_opaque() { 2 } else { 3 }
     }
 
-    fn confirmed_image(
+    pub(in crate::forest_view) fn confirmed_image(
         &self,
         geometry: &MeshStream,
         textures: &TextureStream,
@@ -83,15 +102,75 @@ impl Model {
         (geometry.confirmed_forest_geometry(self.key)?.id() == self.mesh.id()).then_some(())?;
         material_image(self.recipe, &self.material, textures, materials)
     }
+
+    pub(in crate::forest_view) fn prepared_binding(
+        &self,
+        image: Option<ModelImage>,
+        models: &StaticMeshInstanceBuffers,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+        images: &RenderAssets<GpuImage>,
+    ) -> Option<(BufferId, u64)> {
+        if let ModelImage::Texture(id, gpu) = image?
+            && images.get(id)?.texture.id() != gpu
+        {
+            return None;
+        }
+        let mesh = self.mesh.id();
+        let RenderMeshBufferInfo::Indexed { count, .. } = meshes.get(mesh)?.buffer_info else {
+            return None;
+        };
+        let index = allocator.mesh_index_slice(&mesh)?;
+        if count != self.indices_per_instance
+            || index.range.start.checked_add(count)? > index.range.end
+        {
+            return None;
+        }
+        let (range, buffer, bytes) =
+            models.prepared_model_binding(self.storage.into(), mesh, self.material.id())?;
+        (range == (0..self.rows) && bytes == self.gpu_bytes).then_some((buffer, bytes))
+    }
+
+    pub(in crate::forest_view) fn mesh_key(&self) -> ForestMeshKey {
+        self.key
+    }
+
+    pub(in crate::forest_view) fn for_eye(
+        self: &Arc<Self>,
+        eye: Entity,
+        layers: &RenderLayers,
+        commands: &mut Commands,
+    ) -> Model {
+        let representative = commands
+            .spawn((
+                ChildOf(self.room),
+                Transform::IDENTITY,
+                Visibility::Hidden,
+                layers.clone(),
+                Aabb::from_min_max(
+                    Vec3::from_array(self.bounds.min),
+                    Vec3::from_array(self.bounds.max),
+                ),
+                Mesh3d(self.mesh.clone()),
+                MeshMaterial3d(self.material.clone()),
+                ListedVisibilityCandidate,
+                self.range.for_eye(eye),
+            ))
+            .id();
+        Model {
+            representative,
+            allocation: self.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
-enum ModelImage {
+pub(in crate::forest_view) enum ModelImage {
     Untextured,
     Texture(AssetId<Image>, TextureId),
 }
 
-fn material_image(
+pub(in crate::forest_view) fn material_image(
     recipe: Material,
     material: &Handle<StandardMaterial>,
     textures: &TextureStream,
@@ -271,6 +350,37 @@ fn stage_binding(
     device: &RenderDevice,
     commands: &mut Commands,
 ) -> Option<Model> {
+    let allocation = stage_allocation(
+        draw,
+        layout,
+        room,
+        indices_per_instance,
+        mesh,
+        material,
+        super::draw_requested(),
+        stream,
+        device,
+        commands,
+    )?;
+    Some(allocation.for_eye(eye, layers, commands))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stock model buffer uses existing room, asset and streaming reservations"
+)]
+pub(in crate::forest_view) fn stage_allocation(
+    draw: &Draw,
+    layout: &Layout,
+    room: Entity,
+    indices_per_instance: u32,
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+    parent_only: bool,
+    stream: &mut Stream,
+    device: &RenderDevice,
+    commands: &mut Commands,
+) -> Option<Arc<ModelAllocation>> {
     if draw.rows == 0 || draw.rows > StaticMeshInstances::capacity(device) {
         return None;
     }
@@ -300,7 +410,7 @@ fn stage_binding(
     let storage = commands.spawn_empty().id();
     let Some(range) = StaticMeshInstanceRange::new(
         storage,
-        eye,
+        Entity::PLACEHOLDER,
         &instances,
         mesh.id(),
         material.id(),
@@ -309,7 +419,7 @@ fn stage_binding(
         commands.entity(storage).despawn();
         return None;
     };
-    let range = if super::draw_requested() {
+    let range = if parent_only {
         range.with_parent_only()
     } else {
         range
@@ -324,25 +434,12 @@ fn stage_binding(
         instances,
         NotShadowCaster,
     ));
-    let representative = commands
-        .spawn((
-            ChildOf(room),
-            Transform::IDENTITY,
-            Visibility::Hidden,
-            layers.clone(),
-            Aabb::from_min_max(
-                Vec3::from_array(draw.bounds.min),
-                Vec3::from_array(draw.bounds.max),
-            ),
-            Mesh3d(mesh.clone()),
-            MeshMaterial3d(material.clone()),
-            ListedVisibilityCandidate,
-            range,
-        ))
-        .id();
-    Some(Model {
+    Some(Arc::new(ModelAllocation {
         storage,
-        representative,
+        room,
+        node: layout.node,
+        bounds: draw.bounds,
+        range,
         mesh,
         key: draw.mesh,
         material,
@@ -352,7 +449,7 @@ fn stage_binding(
         pose_bytes,
         gpu_bytes,
         _reservation: reservation,
-    })
+    }))
 }
 
 fn despawn(model: &Model, commands: &mut Commands) {
@@ -525,31 +622,15 @@ fn model_proof(
     }
     let mut proof = ModelProof::default();
     for ExtractedBinding { model, image } in node.bindings.values() {
-        if let ModelImage::Texture(id, gpu) = (*image)?
-            && images.get(id)?.texture.id() != gpu
-        {
-            return None;
-        }
-        let mesh = model.mesh.id();
-        let RenderMeshBufferInfo::Indexed { count, .. } = meshes.get(mesh)?.buffer_info else {
-            return None;
-        };
-        let index = allocator.mesh_index_slice(&mesh)?;
-        if count != model.indices_per_instance
-            || index.range.start.checked_add(count)? > index.range.end
-        {
-            return None;
-        }
-        let (range, buffer, bytes) =
-            models.prepared_model_binding(model.storage.into(), mesh, model.material.id())?;
-        if range != (0..model.rows) || bytes != model.gpu_bytes || !proof.buffers.insert(buffer) {
+        let (buffer, bytes) = model.prepared_binding(*image, models, meshes, allocator, images)?;
+        if !proof.buffers.insert(buffer) {
             return None;
         }
         proof.bound_rows += u64::from(model.rows);
         proof.gpu_bytes += bytes;
         proof.cpu_pose_bytes += model.pose_bytes;
         proof.temporary_pose_bytes_peak = proof.temporary_pose_bytes_peak.max(model.pose_bytes);
-        let references = u64::from(model.rows) * u64::from(count);
+        let references = u64::from(model.rows) * u64::from(model.indices_per_instance);
         if model.recipe.alpha.is_opaque() {
             proof.opaque_indices_if_drawn += references;
         } else {

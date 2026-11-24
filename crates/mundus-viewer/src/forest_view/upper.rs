@@ -1,6 +1,6 @@
 //! Prepared upper-tier bindings over the authenticated 256 m slab roster.
 
-mod models;
+pub(super) mod models;
 mod source;
 mod transaction;
 
@@ -42,26 +42,26 @@ use crate::{
     stream::Stream,
 };
 
-struct Layout {
-    node: HlodNode,
+pub(super) struct Layout {
+    pub(super) node: HlodNode,
     bounds: Option<Bounds>,
     slabs: Vec<Arc<NodeTierSlab>>,
-    draws: BTreeMap<NodeTierBinding, Draw>,
+    pub(super) draws: BTreeMap<NodeTierBinding, Draw>,
 }
 
-struct Draw {
-    mesh: ForestMeshKey,
-    material: Material,
+pub(super) struct Draw {
+    pub(super) mesh: ForestMeshKey,
+    pub(super) material: Material,
     bounds: Bounds,
     rows: u32,
     runs: BTreeMap<(usize, usize), Run>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Material {
-    color: [f32; 3],
-    alpha: BaseAlpha,
-    texture_slot: Option<usize>,
+pub(super) struct Material {
+    pub(super) color: [f32; 3],
+    pub(super) alpha: BaseAlpha,
+    pub(super) texture_slot: Option<usize>,
 }
 
 struct Run {
@@ -78,7 +78,7 @@ impl Run {
 }
 
 impl Layout {
-    fn current(
+    pub(super) fn current(
         input: &CurrentForestTiers<'_>,
         plan: &NodeTierPlan,
         geometry: &MeshStream,
