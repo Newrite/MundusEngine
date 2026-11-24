@@ -1,5 +1,6 @@
 //! Source coverage for a forest packet, using the room's actual published draws.
 
+use std::ops::Range;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,14 @@ pub(crate) struct ForestSourceDraw {
     pub material: AssetId<StandardMaterial>,
     pub instances: u32,
     pub(super) bucket: usize,
+}
+
+/// A complete physical stock draw and its exact selected rows in the canonical
+/// packet. The range order is the canonical row set, not the stock GPU order.
+pub(crate) struct ForestCanonicalSourceDraw<'a> {
+    pub entity: Entity,
+    pub material: AssetId<StandardMaterial>,
+    pub rows: &'a [Range<u32>],
 }
 
 /// Work and physical roster measured before a view opts into replacement.
@@ -155,6 +164,7 @@ pub(crate) struct ForestSourcePartitionBuild {
     pages: Vec<ForestSourcePage>,
     rows: Vec<PacketRow>,
     matched_rows: usize,
+    retain_canonical_rows: bool,
 }
 
 impl Stream {
@@ -270,11 +280,18 @@ impl Stream {
             pages: Vec::new(),
             rows,
             matched_rows: 0,
+            retain_canonical_rows: false,
         })
     }
 }
 
 impl ForestSourcePartitionBuild {
+    /// Retain range endpoints during the existing record/pose reconciliation.
+    pub(crate) fn with_canonical_rows(mut self) -> Self {
+        self.retain_canonical_rows = true;
+        self
+    }
+
     /// Classify at most one complete published shard. A caller can schedule the next
     /// shard with its existing page work budget and keep drawing ordinary source meanwhile.
     pub(crate) fn advance(
@@ -307,6 +324,7 @@ impl ForestSourcePartitionBuild {
         let mut selected = vec![false; shard.rows];
         let mut by_draw = vec![0u32; draws.assets.len()];
         let mut buckets = vec![None; draws.assets.len()];
+        let mut canonical = self.retain_canonical_rows.then(Vec::new);
         for row in &draws.mesh_placements {
             let member = match_member(
                 &self.packet,
@@ -315,7 +333,7 @@ impl ForestSourcePartitionBuild {
                 &row.record,
                 &mut self.matched_rows,
             )?;
-            let Some((child, bucket)) = member else {
+            let Some((child, bucket, canonical_row)) = member else {
                 continue;
             };
             if !self.coverage.includes(child) {
@@ -331,14 +349,25 @@ impl ForestSourcePartitionBuild {
                 return Err("forest source draw spans incompatible packet buckets".into());
             }
             by_draw[row.draw] += 1;
+            if let Some(canonical) = &mut canonical {
+                canonical.push((row.draw, canonical_row));
+            }
         }
         let (replaced, residual) = classify_draws(
             &by_draw,
             |draw| draw_instances(draws, draw),
             &mut self.census,
         )?;
-        let partition = (!replaced.is_empty() && self.census.mixed_draws == 0)
-            .then(|| partition_page(draws, selected, replaced, residual, &buckets));
+        let partition = if !replaced.is_empty() && self.census.mixed_draws == 0 {
+            let canonical = canonical
+                .map(|rows| canonical_draw_ranges(rows, &replaced, &by_draw))
+                .transpose()?;
+            Some(partition_page(
+                draws, selected, replaced, residual, &buckets, canonical,
+            ))
+        } else {
+            None
+        };
         self.pages.push(ForestSourcePage {
             id: shard.id,
             root: draws.root,
@@ -377,6 +406,7 @@ impl ForestSourcePartitionBuild {
             identity: identity(&self.packet),
             coverage: self.coverage,
             pages: self.pages.into_boxed_slice(),
+            canonical_rows: self.retain_canonical_rows,
         };
         if !plan.is_current(stream, current) {
             return Err("forest published pages changed during source partition".into());
@@ -396,7 +426,7 @@ fn match_member(
     bases: &GroupPlacementBases,
     placement: &Placement,
     matched_rows: &mut usize,
-) -> Result<Option<(usize, usize)>, String> {
+) -> Result<Option<(usize, usize, u32)>, String> {
     if placement.marker.is_some() || !bases.contains(&placement.base) {
         return Ok(None);
     }
@@ -415,7 +445,72 @@ fn match_member(
     }
     row.seen = true;
     *matched_rows += 1;
-    Ok(Some((row.child, base.bucket as usize)))
+    Ok(Some((row.child, base.bucket as usize, row.row as u32)))
+}
+
+fn canonical_draw_ranges(
+    mut rows: Vec<(usize, u32)>,
+    replaced: &[usize],
+    counts: &[u32],
+) -> Result<Box<[CanonicalDrawRanges]>, String> {
+    rows.sort_unstable();
+    let mut rows = rows.into_iter().peekable();
+    let mut out = Vec::with_capacity(replaced.len());
+    for &draw in replaced {
+        let mut ranges: Vec<Range<u32>> = Vec::new();
+        let mut count = 0;
+        while let Some(&(_, row)) = rows.peek().filter(|(id, _)| *id == draw) {
+            rows.next();
+            let end = row
+                .checked_add(1)
+                .ok_or("canonical forest draw row overflows u32")?;
+            match ranges.last_mut() {
+                Some(previous) if previous.end == row => previous.end = end,
+                Some(previous) if previous.end > row => {
+                    return Err("canonical forest draw repeats a row".into());
+                }
+                _ => ranges.push(row..end),
+            }
+            count += 1;
+        }
+        if count != counts[draw] || ranges.is_empty() {
+            return Err("canonical forest draw lacks its complete selected row set".into());
+        }
+        out.push(CanonicalDrawRanges {
+            draw,
+            rows: ranges.into_boxed_slice(),
+        });
+    }
+    if rows.next().is_some() {
+        return Err("canonical forest rows include a non-replaced draw".into());
+    }
+    Ok(out.into_boxed_slice())
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::canonical_draw_ranges;
+
+    #[test]
+    fn source_draws_keep_exact_noncontiguous_canonical_rows() {
+        let proof = canonical_draw_ranges(
+            vec![(2, 9), (0, 3), (2, 8), (0, 0), (0, 1)],
+            &[0, 2],
+            &[3, 0, 2],
+        )
+        .unwrap();
+        assert_eq!(proof[0].draw, 0);
+        assert_eq!(&*proof[0].rows, &[0..2, 3..4]);
+        assert_eq!(proof[1].draw, 2);
+        assert_eq!(&*proof[1].rows, &[8..10]);
+    }
+
+    #[test]
+    fn duplicate_partial_and_unclaimed_rows_cannot_certify_a_stock_draw() {
+        assert!(canonical_draw_ranges(vec![(0, 2), (0, 2)], &[0], &[2]).is_err());
+        assert!(canonical_draw_ranges(vec![(0, 2)], &[0], &[2]).is_err());
+        assert!(canonical_draw_ranges(vec![(0, 2), (1, 3)], &[0], &[1, 1]).is_err());
+    }
 }
 
 fn same_pose(left: Pose, right: Pose) -> bool {
@@ -466,6 +561,7 @@ fn partition_page(
     replaced: Vec<usize>,
     residual: Vec<usize>,
     buckets: &[Option<usize>],
+    canonical: Option<Box<[CanonicalDrawRanges]>>,
 ) -> PagePartition {
     let ordinals: Box<[_]> = (0..selected.len())
         .filter(|&ordinal| !selected[ordinal])
@@ -502,6 +598,7 @@ fn partition_page(
             .into_iter()
             .map(|draw| (draw, buckets[draw].expect("covered source bucket")))
             .collect(),
+        canonical,
         residual: ForestPageResidual {
             ordinals,
             draws: residual.into_boxed_slice(),
@@ -519,7 +616,13 @@ struct ForestSourcePage {
 
 struct PagePartition {
     replaced: Box<[(usize, usize)]>,
+    canonical: Option<Box<[CanonicalDrawRanges]>>,
     residual: ForestPageResidual,
+}
+
+struct CanonicalDrawRanges {
+    draw: usize,
+    rows: Box<[Range<u32>]>,
 }
 
 /// Residual draw indices and placement ordinals for any view with current coverage.
@@ -563,6 +666,7 @@ pub(crate) struct ForestSourcePartition {
     pub identity: NodePacketIdentity,
     pub coverage: ForestSourceCoverage,
     pages: Box<[ForestSourcePage]>,
+    canonical_rows: bool,
 }
 
 impl ForestSourcePartition {
@@ -651,6 +755,38 @@ impl ForestSourcePartition {
         Some(self.replaced_in(published))
     }
 
+    /// Resolve exact accepted original draw identities on the same published
+    /// pages. This borrows endpoints already captured at reconciliation.
+    pub(crate) fn canonical_draws<'a>(
+        &'a self,
+        stream: &'a Stream,
+        current: HlodRequest,
+    ) -> Option<impl Iterator<Item = ForestCanonicalSourceDraw<'a>> + 'a> {
+        if !self.canonical_rows {
+            return None;
+        }
+        let published = self.published(stream, current)?;
+        Some(
+            self.pages
+                .iter()
+                .filter_map(|page| {
+                    let subset = page.partition.as_ref()?.canonical.as_ref()?;
+                    let draws = &published.resident.get(&page.id)?.draws;
+                    Some((draws, subset))
+                })
+                .flat_map(|(draws, subset)| {
+                    subset.iter().map(move |covered| {
+                        let (entity, _, material) = draws.assets[covered.draw];
+                        ForestCanonicalSourceDraw {
+                            entity,
+                            material,
+                            rows: &covered.rows,
+                        }
+                    })
+                }),
+        )
+    }
+
     fn replaced_in<'a>(
         &'a self,
         published: &'a PageRoom,
@@ -732,6 +868,13 @@ impl ForestSourcePartition {
                 .filter_map(|page| page.partition.as_ref())
                 .map(|part| {
                     part.replaced.len() * size_of::<(usize, usize)>()
+                        + part.canonical.as_ref().map_or(0, |draws| {
+                            draws.len() * size_of::<CanonicalDrawRanges>()
+                                + draws
+                                    .iter()
+                                    .map(|draw| draw.rows.len() * size_of::<Range<u32>>())
+                                    .sum::<usize>()
+                        })
                         + (part.residual.ordinals.len() + part.residual.draws.len())
                             * size_of::<usize>()
                         + part.residual.groups.len() * size_of::<(usize, ForestResidualGroup)>()
