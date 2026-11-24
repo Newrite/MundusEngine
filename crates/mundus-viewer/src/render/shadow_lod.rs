@@ -104,13 +104,21 @@ pub(super) struct ExtractShadowCandidates;
 #[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
 struct SelectPrimaryShadowLod;
 
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
+struct SelectFarShadowLods;
+
 fn configure_lod_schedule(render: &mut SubApp, before_queue: bool) {
     // Far views, paired cards and diagnostics depend on late model and material preparation.
     render.configure_sets(
         Render,
-        PrepareShadowLods
-            .after(RenderSystems::Prepare)
-            .before(RenderSystems::Render),
+        (
+            PrepareShadowLods
+                .after(RenderSystems::Prepare)
+                .before(RenderSystems::Render),
+            SelectFarShadowLods
+                .in_set(PrepareShadowLods)
+                .after(SelectPrimaryShadowLod),
+        ),
     );
     if before_queue {
         // The primary selector only reads extracted light views and prepared mesh allocations.
@@ -134,7 +142,7 @@ pub(crate) fn install(
 ) {
     configure_lod_schedule(
         app.sub_app_mut(RenderApp),
-        policy.primary_c3_lod_before_queue || policy.independent_resident_lods,
+        policy.primary_c3_lod_before_queue,
     );
     if terrain_omission {
         depth_probe::install_terrain_omission(app);
@@ -160,24 +168,15 @@ pub(crate) fn install(
                     .after(SelectPrimaryShadowLod),
             );
     }
-    if policy.independent_resident_lods {
-        if policy.retain_ready_tiers && policy.prefetch_gpu_bytes > 0 {
-            app.sub_app_mut(RenderApp)
-                .add_systems(ExtractSchedule, retain_used.before(extract));
-        }
+    if policy.independent_resident_lods && policy.retain_ready_tiers && policy.prefetch_gpu_bytes > 0 {
         app.sub_app_mut(RenderApp)
-            .add_systems(Render, prepare_far.in_set(SelectPrimaryShadowLod));
-    } else {
-        app.sub_app_mut(RenderApp)
-            .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
+            .add_systems(ExtractSchedule, retain_used.before(extract));
     }
-    if policy.far_cascade_lods && !policy.independent_resident_lods {
-        app.sub_app_mut(RenderApp).add_systems(
-            Render,
-            prepare_far
-                .in_set(PrepareShadowLods)
-                .after(SelectPrimaryShadowLod),
-        );
+    app.sub_app_mut(RenderApp)
+        .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
+    if policy.far_cascade_lods {
+        app.sub_app_mut(RenderApp)
+            .add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
     }
     if policy.has_paired_mask() {
         app.sub_app_mut(RenderApp)
@@ -629,11 +628,6 @@ fn prepare_far(
 ) {
     world.resource_scope(|world, mut choices: Mut<StaticMeshShadowLods>| {
         let c = world.resource::<Candidates>();
-        let independent = c.policy.independent_resident_lods;
-        let frame = world.resource::<bevy::diagnostic::FrameCount>().0;
-        if independent {
-            choices.begin(frame, None);
-        }
         let Some((main, sun)) = c.camera_sun else {
             return;
         };
@@ -646,59 +640,17 @@ fn prepare_far(
         else {
             return;
         };
-        let mirror = if independent {
-            mirrors
-                .single(world)
-                .ok()
-                .map(|(camera, _)| camera)
-                .filter(|mirror| bevy::pbr::linked_planar_camera(world, main_view.0, mirror.0))
-        } else {
-            linked_mirror_camera(world, main, main_view.0, mirrors)
-        };
+        let mirror = linked_mirror_camera(world, main, main_view.0, mirrors);
         let meshes = world.resource::<RenderAssets<RenderMesh>>();
         let allocator = world.resource::<MeshAllocator>();
-        let select = |choices: &mut StaticMeshShadowLods, view, texel, primary| {
-            let Some(LightEntity::Directional {
-                light_entity,
-                cascade_index,
-            }) = world.get::<LightEntity>(view)
-            else {
-                return;
-            };
-            let Some(light) = world.get::<ExtractedDirectionalLight>(*light_entity) else {
-                return;
-            };
-            if independent
-                && (!light.shadow_maps_enabled
-                    || world.get::<OcclusionCulling>(view).is_some()
-                    || !ShadowOverlayView::current(world, view).is_some_and(|current| {
-                        current.frame == frame
-                            && current.retained.subview_index as usize == *cascade_index
-                    }))
-            {
-                return;
-            }
-            if primary {
-                choices.begin(frame, Some(view));
-            } else if !choices.add_view(view) {
-                return;
-            }
-            select_view(c, choices, view, texel, meshes, allocator);
-        };
-        if independent {
-            let mut primary = far_cascades(world, main_view, sun, 3..=3);
-            if let Some((view, texel)) = primary.next()
-                && primary.next().is_none()
-            {
-                select(&mut choices, view, texel, true);
-            }
-        }
         for (camera, indices) in [(Some(main_view), 2..=2), (mirror, 2..=3)] {
             let Some(camera) = camera else {
                 continue;
             };
             for (view, texel) in far_cascades(world, camera, sun, indices) {
-                select(&mut choices, view, texel, false);
+                if choices.add_view(view) {
+                    select_view(c, &mut choices, view, texel, meshes, allocator);
+                }
             }
         }
     });
@@ -855,9 +807,7 @@ mod tests {
                 if far_views {
                     render.add_systems(
                         Render,
-                        mark("far")
-                            .in_set(PrepareShadowLods)
-                            .after(SelectPrimaryShadowLod),
+                        mark("far").in_set(SelectFarShadowLods),
                     );
                 }
                 render.world_mut().run_schedule(Render);

@@ -1242,7 +1242,7 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
-            if lod.forest_shadow_packet.is_some() && !(lod.primary_c3_lod_before_queue || lod.independent_resident_lods) {
+            if lod.forest_shadow_packet.is_some() && !lod.primary_c3_lod_before_queue {
                 return Err("forest_shadow_packet requires a current pre-queue primary C3 selector".into());
             }
             if let Some(target) = &lod.selected_opaque_c3 {
@@ -1257,7 +1257,7 @@ impl Overrides {
                         && target.gpu_bytes.get() > raster.staging_bytes.get()
                 });
                 if !allowed
-                    || !(lod.primary_c3_lod_before_queue || lod.independent_resident_lods)
+                    || !lod.primary_c3_lod_before_queue
                     || target.mesh.is_empty()
                     || !target.valid_selection()
                 {
