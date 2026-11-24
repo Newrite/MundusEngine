@@ -291,8 +291,101 @@ fn confirm_next_texture(textures: &mut TextureStream, images: &mut Assets<Image>
     textures.schedule();
     await_read(textures);
     textures.poll_jobs(images).unwrap();
-    textures.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    observe_upload(textures);
     textures.poll_jobs(images).unwrap();
+}
+
+fn observe_upload(textures: &mut TextureStream) {
+    let upload = textures.upload.as_mut().unwrap();
+    upload.stage.confirmed = Some(TextureId::new());
+    if let Some(memory) = &mut upload.memory {
+        memory.confirm();
+    }
+}
+
+#[test]
+fn active_pressure_replacement_preserves_the_incumbent_until_current_authored_upload() {
+    let (_dir, textures) = scheduler(false, 300, &[0; 3]);
+    let (texture, mesh) = crate::memory::install(
+        &mut App::new(),
+        crate::memory::Settings {
+            fallback_streaming_bytes: NonZeroU64::new(400).unwrap(),
+            streaming_limit_bytes: NonZeroU64::new(300),
+            ..Default::default()
+        },
+    );
+    let mut textures = textures.with_memory(texture);
+    let mut images = Assets::default();
+    for _ in 0..3 {
+        confirm_next_texture(&mut textures, &mut images);
+    }
+    textures.demands.insert(
+        1,
+        Demand {
+            portal: Some(0),
+            pixels: 4,
+            ..default()
+        },
+    );
+    textures.demands.insert(
+        2,
+        Demand {
+            portal: Some(0),
+            pixels: 2,
+            ..default()
+        },
+    );
+    let original = textures.confirmed_tail(2).unwrap();
+    assert_eq!(textures.reserved(), 252);
+    mesh.set_coverage_need(Some(112)); // 64 bytes of unmet reclaim.
+
+    textures.schedule();
+    let request = textures.read.as_ref().unwrap();
+    assert_eq!((request.tier.slot, request.tier.mip), (2, 1));
+    assert_eq!(textures.confirmed_tail(2), Some(original));
+    assert_eq!(textures.reserved(), 272);
+    textures.demand_room = Some((Entity::PLACEHOLDER, 1));
+    await_read(&textures);
+    textures.poll_jobs(&mut images).unwrap();
+    assert!(textures.upload.is_none());
+    assert_eq!(textures.confirmed_tail(2), Some(original));
+    assert_eq!(textures.reserved(), 252);
+
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images).unwrap();
+    let modified = textures.upload.as_ref().unwrap().stage.image.id();
+    textures.taint_authored_image(modified);
+    observe_upload(&mut textures);
+    textures.poll_jobs(&mut images).unwrap();
+    assert_eq!(textures.confirmed_tail(2), Some(original));
+    assert_eq!(textures.retired[0].image, modified);
+    assert_eq!(textures.reserved(), 272);
+    textures.retired.clear(); // Model the image removal and queue completion.
+
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images).unwrap();
+    assert_eq!(textures.confirmed_tail(2), Some(original));
+    observe_upload(&mut textures);
+    textures.poll_jobs(&mut images).unwrap();
+    let current = textures.confirmed_tail(2).unwrap();
+    assert_ne!(current.0, original.0);
+    assert_eq!(current.2, 1);
+    assert!(!textures.shadow_tail_bytes_tainted(2));
+    assert_eq!(textures.retired[0].image, original.0);
+    assert_eq!(textures.reserved(), 272);
+    assert!(mesh.reserve_coverage(112).is_none());
+    textures.retired.clear(); // The incumbent's lease returns at this fence.
+    textures.schedule();
+    assert!(textures.read.is_none());
+    let coverage = mesh.reserve_coverage(112).unwrap();
+    assert_eq!(textures.reserved(), 188);
+
+    drop(coverage);
+    textures.schedule();
+    assert_eq!(textures.read.as_ref().unwrap().tier.mip, 0);
+    assert_eq!(textures.confirmed_tail(2), Some(current));
 }
 
 fn select_texture_room(

@@ -1,3 +1,4 @@
+mod pressure;
 mod retention;
 mod tail;
 #[cfg(test)]
@@ -23,7 +24,10 @@ use bevy::{
     asset::AssetEvent,
     prelude::*,
     render::{
-        MainWorld, render_asset::RenderAssets, render_resource::TextureId, renderer::RenderDevice,
+        MainWorld,
+        render_asset::{ExtractedAssets, RenderAssets},
+        render_resource::TextureId,
+        renderer::RenderDevice,
         texture::GpuImage,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -41,6 +45,7 @@ use crate::{
         forest_projection::{ForestProjectionCache, ForestProjectionPass},
     },
 };
+use pressure::{PressureReplacement, PressureScan};
 use retention::{HeldTextures, Hold, RetentionFrame, RoomTextures};
 pub(crate) use tail::ResidentShadowTail;
 #[cfg(feature = "tracy")]
@@ -132,19 +137,27 @@ fn admit(
     read_limit: u64,
     device_dimension: u32,
 ) -> Option<Admission> {
-    (desired..layout.mip_count()).find_map(|mip| {
+    admissions(layout, desired, read_limit, device_dimension).find(|a| gpu.fits(a.payload))
+}
+
+fn admissions(
+    layout: TextureLayout,
+    desired: u32,
+    read_limit: u64,
+    device_dimension: u32,
+) -> impl Iterator<Item = Admission> {
+    (desired..layout.mip_count()).filter_map(move |mip| {
         let tail = layout.tail(mip)?;
         let payload = tail.range.end - tail.range.start;
         let read_bound = Vfs::range_read_bound(tail.range.clone(), layout.byte_len())?;
-        (gpu.fits(payload)
-            && read_bound <= read_limit
-            && tail.width.max(tail.height) <= device_dimension)
-            .then_some(Admission {
+        (read_bound <= read_limit && tail.width.max(tail.height) <= device_dimension).then_some(
+            Admission {
                 mip,
                 tail,
                 payload,
                 read_bound,
-            })
+            },
+        )
     })
 }
 
@@ -178,14 +191,32 @@ struct Job<T> {
     memory: Option<crate::memory::Lease>,
     tier: Tier,
     requested: u32,
+    replacement: Option<PressureReplacement>,
     stale: bool,
     stage: T,
 }
 
 impl<T> Job<T> {
-    fn update_staleness(&mut self, demands: &BTreeMap<usize, Demand>) {
-        self.stale |=
-            demands.get(&self.tier.slot).and_then(|d| d.requested()) != Some(self.requested);
+    fn update_staleness(
+        &mut self,
+        demands: &BTreeMap<usize, Demand>,
+        resident: &BTreeMap<usize, Allocation>,
+        demand_room: Option<(Entity, u64)>,
+        under_pressure: bool,
+    ) {
+        let demand = demands.get(&self.tier.slot);
+        self.stale |= demand.and_then(|d| d.requested()) != Some(self.requested)
+            || match self.replacement {
+                Some(replacement) => {
+                    !replacement.is_current(demand_room, demand, resident.get(&self.tier.slot))
+                }
+                None => {
+                    under_pressure
+                        && resident
+                            .get(&self.tier.slot)
+                            .is_some_and(|a| self.tier.bytes > a.tier.bytes)
+                }
+            };
     }
 }
 
@@ -205,6 +236,7 @@ struct Retired {
     image: AssetId<Image>,
     gpu: TextureId,
     ordinary_pressure_frame: Option<u64>,
+    unused_extracted: bool,
 }
 
 // An Update unbind reaches AssetTracking in the next PreUpdate. RenderAssets
@@ -253,6 +285,7 @@ pub struct TextureStream {
     vfs: Arc<Vfs>,
     metadata: Vec<Metadata>,
     demands: BTreeMap<usize, Demand>,
+    demand_room: Option<(Entity, u64)>,
     resident: BTreeMap<usize, Allocation>,
     pub(crate) shadow_tail_retention: Option<ShadowTailRetention>,
     idle_shadow_tails: IdleShadowTails,
@@ -261,6 +294,7 @@ pub struct TextureStream {
     retired: Vec<Retired>,
     read: Option<Job<Task<io::Result<TailRead>>>>,
     upload: Option<Job<Upload>>,
+    pressure_scan: PressureScan,
     read_ahead: bool,
     budgets: Budgets,
     memory: Option<crate::memory::Account>,
@@ -303,6 +337,7 @@ impl TextureStream {
             vfs,
             metadata,
             demands: default(),
+            demand_room: None,
             resident: default(),
             shadow_tail_retention: None,
             idle_shadow_tails: default(),
@@ -311,6 +346,7 @@ impl TextureStream {
             retired: default(),
             read: None,
             upload: None,
+            pressure_scan: default(),
             read_ahead,
             budgets,
             memory: None,
@@ -324,7 +360,10 @@ impl TextureStream {
     }
 
     pub fn settled(&self) -> bool {
-        self.read.is_none() && self.upload.is_none() && self.retired.is_empty()
+        self.read.is_none()
+            && self.upload.is_none()
+            && self.retired.is_empty()
+            && !self.pressure_scan.in_progress()
     }
 
     pub(crate) fn with_memory(mut self, account: crate::memory::Account) -> Self {
@@ -554,6 +593,9 @@ impl TextureStream {
             }
             keep
         });
+        if !changes.is_empty() {
+            self.pressure_scan.rescan();
+        }
         for (slot, mip) in changes {
             self.blocked.remove(&slot);
             let gpu = self.resident.get(&slot).map(|a| a.gpu);
@@ -563,7 +605,11 @@ impl TextureStream {
 
     fn retire(&mut self, old: Allocation, reason: Retire) {
         let Allocation {
-            tier, image, gpu, mut memory, ..
+            tier,
+            image,
+            gpu,
+            mut memory,
+            ..
         } = old;
         if let Some(lease) = &mut memory {
             lease.retire();
@@ -576,6 +622,7 @@ impl TextureStream {
             gpu,
             ordinary_pressure_frame: matches!(reason, Retire::OrdinaryPressure)
                 .then_some(self.frame),
+            unused_extracted: false,
         });
         self.note(reason.event(), slot, Some(mip), 0, Some(gpu));
     }
@@ -741,11 +788,23 @@ impl TextureStream {
     fn poll_jobs(&mut self, images: &mut Assets<Image>) -> io::Result<()> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.poll").entered();
+        let under_pressure = self.memory.as_ref().is_some_and(|a| a.pressure() > 0);
         if let Some(upload) = &mut self.upload {
-            upload.update_staleness(&self.demands);
+            upload.update_staleness(
+                &self.demands,
+                &self.resident,
+                self.demand_room,
+                under_pressure,
+            );
+            upload.stale |= upload.replacement.is_some() && !upload.stage.authored_bytes_current;
         }
         if let Some(read) = &mut self.read {
-            read.update_staleness(&self.demands);
+            read.update_staleness(
+                &self.demands,
+                &self.resident,
+                self.demand_room,
+                under_pressure,
+            );
         }
         if let Some(gpu) = self.upload.as_ref().and_then(|j| j.stage.confirmed) {
             let job = self.upload.take().expect("confirmed upload");
@@ -762,14 +821,26 @@ impl TextureStream {
             if job.stale {
                 self.retire(next, Retire::StaleUpload);
             } else {
+                self.pressure_scan.rescan();
                 let old = self.resident.insert(slot, next);
                 let event = match &old {
+                    Some(_) if job.replacement.is_some() => "downgrade_pressure",
                     Some(a) if a.tier.mip > mip => "upgrade",
                     Some(_) => "downgrade",
                     None => "bind",
                 };
                 if let Some(old) = old {
                     self.retire(old, Retire::Superseded);
+                }
+                if job.replacement.is_some() {
+                    self.resident
+                        .get_mut(&slot)
+                        .and_then(|a| a.memory.as_mut())
+                        .expect("pressure replacement lease")
+                        .finish_replacement();
+                    if mip > job.requested {
+                        self.blocked.insert(slot, job.requested);
+                    }
                 }
                 self.note(event, slot, Some(mip), 0, Some(gpu));
             }
@@ -814,6 +885,7 @@ impl TextureStream {
             memory: job.memory,
             tier: job.tier,
             requested: job.requested,
+            replacement: job.replacement,
             stale: false,
             stage: Upload {
                 image,
@@ -833,10 +905,20 @@ impl TextureStream {
         if self.read.is_some() || (speculative && !self.read_ahead) || self.device_dimension == 0 {
             return;
         }
+        if !speculative && self.schedule_pressure_replacement() {
+            return;
+        }
+        let allows_growth = self
+            .memory
+            .as_ref()
+            .is_none_or(crate::memory::Account::allows_growth);
         let transient_free = self.memory.as_ref().map_or_else(
             || self.budgets.gpu_bytes.saturating_sub(self.reserved()),
             crate::memory::Account::free,
         );
+        if !allows_growth && transient_free < TERMINAL_BYTES {
+            return;
+        }
         let reclaiming: u64 = if self.room_textures.has_owner() {
             self.retired
                 .iter()
@@ -873,6 +955,14 @@ impl TextureStream {
             let previous = self.resident.get(&slot);
             let current = previous.map(|a| a.tier.mip);
             if current == Some(desired) {
+                continue;
+            }
+            if !allows_growth && current.is_some() {
+                if current.is_some_and(|mip| mip > desired)
+                    && self.blocked.insert(slot, desired) != Some(desired)
+                {
+                    self.note("budget_hold", slot, Some(desired), 0, None);
+                }
                 continue;
             }
             if let Some(upload) = self.upload.as_ref().filter(|j| j.tier.slot == slot) {
@@ -958,55 +1048,68 @@ impl TextureStream {
                 }
                 continue;
             }
-            let Admission {
-                mip,
-                tail,
-                payload: bytes,
-                read_bound,
-            } = selected.expect("admissible tier");
+            let selected = selected.expect("admissible tier");
             let memory = if let Some(account) = &self.memory {
-                let Some(lease) = account.reserve(bytes) else {
+                let Some(lease) = account.reserve(selected.payload) else {
                     return;
                 };
                 Some(lease)
             } else {
                 None
             };
-            let key = meta.asset.key.clone();
-            let len = meta.layout.byte_len();
-            let vfs = self.vfs.clone();
-            let delay = self.delay;
-            let task = IoTaskPool::get().spawn(async move {
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
-                }
-                #[cfg(feature = "tracy")]
-                let _zone = info_span!("streaming.worker.texture.read").entered();
-                let read = crate::residency::read_range(&vfs, &key, tail.range, len, read_bound)?;
-                let digest = blake3::hash(&read.bytes);
-                Ok(TailRead { read, digest })
-            });
-            self.blocked.remove(&slot);
-            self.read = Some(Job {
-                memory,
-                tier: Tier { slot, mip, bytes },
-                requested: desired,
-                stale: false,
-                stage: task,
-            });
-            self.note(
-                if desired == mip {
-                    "request"
-                } else {
-                    "request_limited"
-                },
-                slot,
-                Some(mip),
-                0,
-                None,
-            );
+            self.start_read(slot, desired, selected, memory, None);
             break;
         }
+    }
+
+    fn start_read(
+        &mut self,
+        slot: usize,
+        requested: u32,
+        admission: Admission,
+        memory: Option<crate::memory::Lease>,
+        replacement: Option<PressureReplacement>,
+    ) {
+        let Admission {
+            mip,
+            tail,
+            payload: bytes,
+            read_bound,
+        } = admission;
+        let meta = &self.metadata[slot];
+        let key = meta.asset.key.clone();
+        let len = meta.layout.byte_len();
+        let vfs = self.vfs.clone();
+        let delay = self.delay;
+        let task = IoTaskPool::get().spawn(async move {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            #[cfg(feature = "tracy")]
+            let _zone = info_span!("streaming.worker.texture.read").entered();
+            let read = crate::residency::read_range(&vfs, &key, tail.range, len, read_bound)?;
+            let digest = blake3::hash(&read.bytes);
+            Ok(TailRead { read, digest })
+        });
+        if replacement.is_none() {
+            self.blocked.remove(&slot);
+        }
+        self.read = Some(Job {
+            memory,
+            tier: Tier { slot, mip, bytes },
+            requested,
+            replacement,
+            stale: false,
+            stage: task,
+        });
+        let event = if replacement.is_some() {
+            "request_pressure_downgrade"
+        } else if requested == mip {
+            "request"
+        } else {
+            "request_limited"
+        };
+        self.note(event, slot, Some(mip), 0, None);
     }
 
     fn bind(&mut self, stream: &Stream, main_room: &str, materials: &mut Assets<StandardMaterial>) {
@@ -1063,12 +1166,11 @@ pub fn update(
         now: time.elapsed(),
         materials: &materials,
     });
-    let source = ordinary
-        .as_ref()
-        .and_then(|_| stream.texture_retention_owner(&pilot.space));
+    let source = stream.texture_retention_owner(&pilot.space);
     let stream_state = &mut *textures;
+    stream_state.demand_room = source.map(|(root, revision, _)| (root, revision));
     stream_state.room_textures.select(
-        source,
+        ordinary.as_ref().and(source),
         stream
             .texture_bindings()
             .map(|(space, slot, material)| (slot, space == pilot.space, material)),
@@ -1129,6 +1231,7 @@ pub(crate) fn track_authored_image_changes(
 
 pub fn observe_gpu(
     mut world: ResMut<MainWorld>,
+    extracted: Res<ExtractedAssets<GpuImage>>,
     images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
     queue: Res<bevy::render::renderer::RenderQueue>,
@@ -1152,22 +1255,34 @@ pub fn observe_gpu(
         ))
     });
     if let Some((slot, mip, id, valid)) = uploaded {
-        if !valid {
+        let upload = textures.upload.as_mut().expect("observed upload");
+        if !valid && upload.replacement.is_none() {
             error!("GPU texture descriptor differs from requested mip tail");
             world.write_message(AppExit::error());
             return;
         }
-        let upload = textures.upload.as_mut().expect("observed upload");
+        // An invalid replacement still owns an observed GPU image. Discard it
+        // through the ordinary retirement path and preserve the incumbent.
+        if !valid {
+            warn!(slot, mip, "discarding an invalid GPU texture replacement");
+        }
+        upload.stale |= !valid;
         upload.stage.confirmed = Some(id);
         if let Some(lease) = &mut upload.memory {
             lease.confirm();
         }
-        textures.note("gpu_ready", slot, Some(mip), 0, Some(id));
+        let event = if valid { "gpu_ready" } else { "gpu_invalid" };
+        textures.note(event, slot, Some(mip), 0, Some(id));
     }
     // Retired IDs have all been observed as live GpuImages before entering this list.
     let mut released = Vec::new();
     for i in (0..textures.retired.len()).rev() {
-        if images.get(textures.retired[i].image).is_none() {
+        let old = &mut textures.retired[i];
+        // Modified assets may temporarily be absent while the renderer retries
+        // preparation. Unused is decisive after PrepareAssets has processed it.
+        let may_release = old.memory.is_none() || old.unused_extracted;
+        old.unused_extracted |= extracted.removed.contains(&old.image);
+        if may_release && images.get(old.image).is_none() {
             let old = textures.retired.swap_remove(i);
             released.extend(old.memory);
             textures.note(
