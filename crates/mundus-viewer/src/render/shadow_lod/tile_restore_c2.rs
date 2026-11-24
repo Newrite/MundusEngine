@@ -380,7 +380,9 @@ impl WorkingSet {
         }
         self.projections = projections;
         let cap = self.plan.layout.layers() as usize;
-        let selection = self.select_view(projections[0], None);
+        // Both linked resolves have the same per-view table grant. An unusable
+        // primary lookup must not reserve slots needed by a viable mirror.
+        let selection = self.select_view(projections[0], mirror_table_byte_limit);
         let rejected = selection.as_ref().err().copied();
         if self.rejected != rejected {
             if let Some(reason) = rejected {
@@ -395,20 +397,7 @@ impl WorkingSet {
         let mirror = mirror_table_byte_limit.and_then(|limit| {
             let result = self
                 .select_view(projections[1], Some(limit))
-                .and_then(|layers| {
-                    let primary = primary
-                        .as_ref()
-                        .ok_or("current primary C2 footprint cannot reserve its layers")?;
-                    if layers.is_empty() {
-                        return Err("current mirror C2 source is empty");
-                    }
-                    if !mirror_fits(primary, &layers, cap) {
-                        return Err(
-                            "current primary and mirror C2 layers exceed resident capacity",
-                        );
-                    }
-                    Ok(layers)
-                });
+                .and_then(|layers| reserve_mirror(primary.as_ref(), layers, cap));
             let rejected = result.as_ref().err().copied();
             if self.mirror_rejected != rejected {
                 if let Some(reason) = rejected {
@@ -449,6 +438,8 @@ impl WorkingSet {
         );
         info!(texture = ?self.atlas.texture_id(), revision = self.revision.get(),
             app_frame, demand_layers = ?wanted.as_ref().map(BTreeSet::len),
+            primary_layers = ?self.per_view[0].as_ref().map(BTreeSet::len),
+            mirror_layers = ?self.per_view[1].as_ref().map(BTreeSet::len),
             resident_layers = self.resident.len(), capacity = self.plan.layout.layers(),
             active_layers = active, retained_layers = self.resident.len() - active,
             reused_layers = reused, missing_layers = wanted.as_ref().map_or(0, BTreeSet::len) - active,
@@ -475,7 +466,7 @@ impl WorkingSet {
         if let Some(limit) = table_byte_limit
             && super::ReceiverTable::byte_len(&footprint).is_none_or(|bytes| bytes > limit)
         {
-            return Err("current mirror C2 lookup exceeds its resolve buffer");
+            return Err("current C2 lookup exceeds its resolve buffer");
         }
         occupied(
             &footprint,
@@ -673,8 +664,21 @@ fn footprint_ready(
     tiles.is_some_and(|tiles| tiles.iter().all(|tile| resident.contains_key(tile)))
 }
 
-fn mirror_fits(primary: &BTreeSet<TileCoord>, mirror: &BTreeSet<TileCoord>, cap: usize) -> bool {
-    primary.union(mirror).count() <= cap
+fn reserve_mirror(
+    primary: Option<&BTreeSet<TileCoord>>,
+    mirror: BTreeSet<TileCoord>,
+    cap: usize,
+) -> Result<BTreeSet<TileCoord>, &'static str> {
+    if mirror.is_empty() {
+        return Err("current mirror C2 source is empty");
+    }
+    if mirror.len() > cap {
+        return Err("current C2 occupied footprint exceeds resident layer capacity");
+    }
+    if primary.is_some_and(|layers| layers.union(&mirror).count() > cap) {
+        return Err("current primary and mirror C2 layers exceed resident capacity");
+    }
+    Ok(mirror)
 }
 
 fn take_completion(
@@ -975,8 +979,23 @@ fn mirror_union_keeps_the_primary_footprint_and_its_independent_readiness() {
     let primary = (0..216).map(tile).collect::<BTreeSet<_>>();
     let mirror = (2..250).map(tile).collect::<BTreeSet<_>>();
     let mirror_over_cap = (2..257).map(tile).collect::<BTreeSet<_>>();
-    assert!(mirror_fits(&primary, &mirror, 256));
-    assert!(!mirror_fits(&primary, &mirror_over_cap, 256));
+    assert!(reserve_mirror(Some(&primary), mirror.clone(), 256).is_ok());
+    assert!(reserve_mirror(Some(&primary), mirror_over_cap.clone(), 256).is_err());
+    // These same 255 mirror layers fit on their own when the primary becomes
+    // ineligible. No truncation, standby slot expansion or inherited readiness.
+    assert_eq!(
+        reserve_mirror(None, mirror_over_cap.clone(), 256),
+        Ok(mirror_over_cap.clone())
+    );
+    assert!(reserve_mirror(None, (0..257).map(tile).collect(), 256).is_err());
+    assert!(reserve_mirror(None, BTreeSet::new(), 256).is_err());
+    let fenced_mirror = mirror_over_cap
+        .iter()
+        .map(|&tile| (tile, NonZeroU64::MIN))
+        .collect();
+    assert!(footprint_ready(Some(&mirror_over_cap), &fenced_mirror));
+    assert!(!footprint_ready(None, &fenced_mirror));
+    assert!(!footprint_ready(Some(&primary), &fenced_mirror));
 
     let mut fenced = primary
         .iter()
