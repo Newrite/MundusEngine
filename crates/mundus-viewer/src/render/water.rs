@@ -75,7 +75,7 @@ pub(crate) struct Mirror {
     // even if the new space occupies exactly the same coordinates.
     owner: Option<MirrorOwner>,
     generation: u64,
-    forest_hlod: Option<crate::config::PlanarForestHlod>,
+    forest_hlod: bool,
 }
 
 /// Current camera recipe, checked again against the extracted camera before draw admission.
@@ -85,7 +85,6 @@ pub(crate) struct ForestCapture {
     pub pose: Transform,
     pub size: UVec2,
     pub projection: PerspectiveProjection,
-    pub error_px: f64,
 }
 
 impl Mirror {
@@ -94,7 +93,9 @@ impl Mirror {
     }
 
     pub(crate) fn forest_capture(&self) -> Option<ForestCapture> {
-        let policy = self.forest_hlod?;
+        if !self.forest_hlod {
+            return None;
+        }
         let request = self.request.as_ref()?;
         let owner = self.owner.as_ref()?;
         let (mirror, target, size) = self.producer.as_ref()?;
@@ -116,7 +117,6 @@ impl Mirror {
             pose: request.pose,
             size: *size,
             projection,
-            error_px: f64::from(policy.max_projected_error_px),
         })
     }
 }

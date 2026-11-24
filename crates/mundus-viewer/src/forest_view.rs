@@ -203,11 +203,10 @@ struct Demand {
     parent_prefetch: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ParentBinding {
     key: ForestMeshKey,
     indices: u32,
-    error_m: f32,
 }
 
 fn parent_bindings(packet: &NodePacket, geometry: &MeshStream) -> Option<Box<[ParentBinding]>> {
@@ -228,11 +227,7 @@ fn parent_bindings(packet: &NodePacket, geometry: &MeshStream) -> Option<Box<[Pa
         {
             return None;
         }
-        let selected = ParentBinding {
-            key,
-            indices,
-            error_m: variant.level.source_error_m,
-        };
+        let selected = ParentBinding { key, indices };
         let slot = &mut bindings[base.bucket as usize];
         if slot.is_some_and(|binding| binding != selected) {
             return None;
@@ -496,7 +491,7 @@ pub(crate) fn install(app: &mut App, steady_deferred: bool) {
     }
     let use_reflection = app.world().get_resource::<crate::config::ExteriorView>()
         .and_then(|exterior| exterior.water)
-        .is_some_and(|water| water.planar_forest_hlod.is_some() && water.compact_planar.is_none());
+        .is_some_and(|water| water.planar_forest_hlod && water.compact_planar.is_none());
     app.insert_resource(ForestView {
         node: None,
         serial: NonZeroU64::MIN,
@@ -635,8 +630,7 @@ fn update(
                     state.eye,
                     &state.footprint,
                     &state.bands,
-                    &state.packet,
-                    state.parent_bindings.as_deref(),
+                    state.packet.request(),
                 );
                 if demand.prefetch || demand.parent_prefetch || state.reflection.requested() {
                     state.update_partition(&stream, &input);

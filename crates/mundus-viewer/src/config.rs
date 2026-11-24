@@ -309,7 +309,7 @@ pub struct ExteriorWater {
     #[serde(default, deserialize_with = "optional_object")]
     pub planar_mesh_lods: Option<PlanarMeshLodSettings>,
     /// Opt in to current shared forest packets in the ordinary planar camera.
-    pub(crate) planar_forest_hlod: Option<PlanarForestHlod>,
+    pub(crate) planar_forest_hlod: bool,
     /// Overrides the optional VFS compact planar policy for this viewer session.
     #[serde(default, deserialize_with = "optional_object")]
     pub(crate) compact_planar: Option<CompactPlanarPolicy>,
@@ -329,12 +329,6 @@ pub struct PlanarMeshLodSettings {
     pub enabled: bool,
     #[serde(default)]
     pub receipts: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PlanarForestHlod {
-    pub max_projected_error_px: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -427,7 +421,7 @@ impl Default for ExteriorWater {
             screen_history: None,
             planar_height_meters: None,
             planar_mesh_lods: None,
-            planar_forest_hlod: None,
+            planar_forest_hlod: false,
             compact_planar: None,
             planar_surface_shadows: false,
             planar_shadow_retention: None,
@@ -1166,13 +1160,10 @@ impl Overrides {
         }) {
             return Err("exterior_water.planar_mesh_lods requires planar_height_meters".into());
         }
-        if let Some(water) = settings.exterior_view.water
-            && let Some(policy) = water.planar_forest_hlod
-            && (water.planar_height_meters.is_none()
-                || !policy.max_projected_error_px.is_finite()
-                || policy.max_projected_error_px <= 0.)
-        {
-            return Err("exterior_water.planar_forest_hlod requires planar height and positive projected error".into());
+        if settings.exterior_view.water.is_some_and(|water| {
+            water.planar_forest_hlod && water.planar_height_meters.is_none()
+        }) {
+            return Err("exterior_water.planar_forest_hlod requires planar_height_meters".into());
         }
         if settings.exterior_view.water.is_some_and(|water| {
             water.planar_shadow_census.is_some() && water.planar_shadow_retention.is_none()

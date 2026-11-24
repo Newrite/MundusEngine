@@ -1,10 +1,7 @@
 //! Independent reflected color selection over the live forest's shared model owners.
 
 use super::*;
-use crate::{
-    render::water::{ForestCapture, Mirror},
-    texture::TextureView,
-};
+use crate::render::water::{ForestCapture, Mirror};
 use bevy::{
     camera::CameraProjection,
     core_pipeline::prepass::DepthPrepass,
@@ -18,7 +15,6 @@ struct Request {
     clip_from_view: Mat4,
     size: UVec2,
     wanted: Coverage,
-    children_fit: bool,
 }
 
 #[derive(Default)]
@@ -43,8 +39,7 @@ impl View {
         main_eye: Entity,
         footprint: &Footprint,
         bands: &HlodDistanceBands,
-        packet: &NodePacket,
-        parent: Option<&[ParentBinding]>,
+        request: HlodRequest,
     ) {
         self.request = capture.and_then(|capture| {
             if capture.root != room
@@ -64,7 +59,7 @@ impl View {
                 .demand(
                     capture.pose.translation.to_array(),
                     bands,
-                    packet.request(),
+                    request,
                     previous,
                 )?
                 .coverage;
@@ -74,51 +69,26 @@ impl View {
             let global = GlobalTransform::from(capture.pose);
             let world_from_view = global.to_matrix();
             let clip_from_view = capture.projection.get_clip_from_view();
-            let view = TextureView::reflected(
-                capture.pose,
-                capture.size,
-                capture.projection.fov,
-                capture.link.plane_height,
-            );
-            let volume = view.planar_culling_volume(clip_from_view)?;
             let frustum = capture.projection.compute_frustum(&global);
-            let mut visible = false;
-            let mut children_fit = true;
-            let mut parent_fits = true;
-            for (i, bucket) in packet.buckets().iter().enumerate() {
-                let bounds = bucket.parent.bounds?;
-                let [min, max] = [bounds.min, bounds.max].map(Vec3::from_array);
-                if !frustum.intersects_obb(
+            let bounds = footprint.parent.1;
+            let [min, max] = [bounds.min, bounds.max].map(Vec3::from_array);
+            if !clip_from_view.is_finite()
+                || !clip_keeps_group(capture.pose, capture.link.plane_height, bounds)
+                || !frustum.intersects_obb(
                     &Aabb::from_min_max(min, max),
                     &Affine3A::IDENTITY,
                     true,
                     false,
-                ) {
-                    continue;
-                }
-                visible = true;
-                // Authenticated packet Pose consists of translation and a unit rotation.
-                // A water or near-plane crossing has no approved displacement bound.
-                let scale = volume.planar_pixels_per_meter([min, max])?;
-                let ordinary_error = bucket.mesh.lods.get(bucket.mesh_lod)?.error;
-                let parent_error = parent
-                    .and_then(|bindings| bindings.get(i))
-                    .map_or(ordinary_error, |binding| binding.error_m);
-                children_fit &= f64::from(ordinary_error) * scale <= capture.error_px;
-                parent_fits &= f64::from(parent_error) * scale <= capture.error_px;
+                )
+            {
+                return None;
             }
-            let wanted = match wanted {
-                Coverage::Parent if parent_fits => Coverage::Parent,
-                _ if children_fit => Coverage::Children,
-                _ => return None,
-            };
-            visible.then_some(Request {
+            Some(Request {
                 link: capture.link,
                 world_from_view,
                 clip_from_view,
                 size: capture.size,
                 wanted,
-                children_fit,
             })
         });
     }
@@ -246,6 +216,20 @@ impl View {
             applied: AtomicU8::new(Coverage::Source as u8),
         }));
     }
+}
+
+// Keep a whole packet under one owner. Crossing the oblique water plane or
+// reaching the camera's perspective divide uses the ordinary reflected path.
+fn clip_keeps_group(pose: Transform, water_height: f32, bounds: Bounds) -> bool {
+    let [min, max] = [bounds.min, bounds.max].map(|point| Vec3::from_array(point).as_dvec3());
+    let axis = (*pose.forward()).as_dvec3();
+    if !axis.is_finite() || !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
+        return false;
+    }
+    let offset = min.midpoint(max) - pose.translation.as_dvec3();
+    let half = (max - min) * 0.5;
+    let pad = 64. * f64::from(f32::EPSILON) * (offset.abs() + half).max_element().max(1.);
+    min.y - f64::from(water_height) > pad && axis.dot(offset) - axis.abs().dot(half) > pad
 }
 
 #[derive(Resource, Default)]
@@ -406,7 +390,7 @@ fn publish(
     {
         return;
     }
-    let fallback = if request.wanted == Coverage::Parent && request.children_fit {
+    let fallback = if request.wanted == Coverage::Parent {
         Coverage::Children
     } else {
         Coverage::Source
@@ -498,4 +482,37 @@ fn observe(frame: Res<Frame>, rows: Res<StaticMeshInstanceBuffers>) {
         wanted = ?target.request.wanted, ?applied, ?authored_lod, ?commands,
         instances = ?instances_exact.then_some(instances), ?indices, ?source,
         ?owners, visits = ?target.visits, "forest reflected color packet recorded");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_must_stay_above_water_and_in_front_of_the_reflected_eye() {
+        let eye = Transform::from_xyz(0., -2., 0.);
+        let intact = Bounds {
+            min: [-1., 1., -6.],
+            max: [1., 8., -3.],
+        };
+        assert!(clip_keeps_group(eye, 0., intact));
+        assert!(!clip_keeps_group(eye, 1., intact));
+        assert!(!clip_keeps_group(eye, 2., intact));
+        assert!(!clip_keeps_group(
+            eye,
+            0.,
+            Bounds {
+                max: [1., 8., 0.],
+                ..intact
+            }
+        ));
+        assert!(!clip_keeps_group(
+            eye,
+            0.,
+            Bounds {
+                max: [1., 8., 1.],
+                ..intact
+            }
+        ));
+    }
 }
