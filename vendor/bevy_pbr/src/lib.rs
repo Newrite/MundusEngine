@@ -414,6 +414,11 @@ impl Plugin for PbrPlugin {
                         ),
                 ),
             )
+            .add_systems(
+                Render,
+                render::stock_shadow::cleanup_stock_shadows.in_set(RenderSystems::Cleanup),
+            )
+            .init_gpu_resource::<StockShadowTargets>()
             .init_gpu_resource::<LightMeta>()
             .init_resource::<RenderShadowLodOrigin>();
 

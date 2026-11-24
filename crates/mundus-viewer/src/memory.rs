@@ -43,6 +43,10 @@ pub(crate) fn dedicated_render_budget(account: Account) -> DedicatedGpuBudget {
 }
 
 impl DedicatedGpuLease for Lease {
+    fn set_pinned(&mut self, pinned: bool) {
+        Lease::set_pinned(self, pinned);
+    }
+
     fn confirm(&mut self) {
         self.confirm_upload(0, 0);
     }
@@ -169,6 +173,23 @@ pub(crate) fn install(app: &mut App, settings: Settings) -> (Account, Account) {
 
 pub(crate) fn install_mesh_budget(app: &mut App) {
     let pool = app.world().resource::<Memory>().pool.clone();
+    let shadow = pool.account(Consumer::Shadow, BackingKind::Dedicated);
+    let reserve = shadow.clone();
+    let revision = pool.clone();
+    let growth = shadow.clone();
+    app.sub_app_mut(RenderApp)
+        .insert_resource(bevy::pbr::StockShadowBudget::new(
+            DedicatedGpuBudget::new(
+                move |bytes| {
+                    reserve
+                        .reserve_pinned(bytes)
+                        .map(|lease| Box::new(lease) as _)
+                },
+                move || shadow.pressure(),
+            ),
+            move || revision.physical_revision(),
+            move |bytes| growth.set_pinned_growth(bytes),
+        ));
     if let Some(mut stream) = app.world_mut().get_resource_mut::<crate::stream::Stream>() {
         let account = pool.account(Consumer::StaticModel, BackingKind::Dedicated);
         let budget = Arc::new(dedicated_render_budget(account));

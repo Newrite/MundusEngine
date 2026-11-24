@@ -711,13 +711,13 @@ pub fn extract_lights(
             ));
         }
 
-        // `outer_angle` must be <ПЂ/2.
+        // `outer_angle` must be <Р В Р’В Р вЂ™Р’В Р В Р Р‹Р РЋРЎСџР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ/2.
         let (inner_angle, outer_angle) = {
             let mut outer_angle = spot_light.outer_angle;
             if outer_angle >= core::f32::consts::FRAC_PI_2 {
                 warn_once!(
-                    "A `SpotLight` has `outer_angle` {} >= ПЂ/2 (~1.57079), clamping it to just below ПЂ/2. \
-                     Spot lights require `outer_angle < ПЂ/2`",
+                    "A `SpotLight` has `outer_angle` {} >= Р В Р’В Р вЂ™Р’В Р В Р Р‹Р РЋРЎСџР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ/2 (~1.57079), clamping it to just below Р В Р’В Р вЂ™Р’В Р В Р Р‹Р РЋРЎСџР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ/2. \
+                     Spot lights require `outer_angle < Р В Р’В Р вЂ™Р’В Р В Р Р‹Р РЋРЎСџР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ/2`",
                     outer_angle
                 );
                 outer_angle = core::f32::consts::FRAC_PI_2 - 1e-4;
@@ -1109,7 +1109,7 @@ pub enum LightEntity {
 }
 
 /// Empty bindings still need a complete cube or array layer to satisfy the PBR layout.
-fn stock_shadow_extent(size: u32, maps: usize, layers_per_map: u32) -> Extent3d {
+pub(super) fn stock_shadow_extent(size: u32, maps: usize, layers_per_map: u32) -> Extent3d {
     let edge = if maps == 0 { 1 } else { size };
     Extent3d {
         width: edge,
@@ -1120,7 +1120,7 @@ fn stock_shadow_extent(size: u32, maps: usize, layers_per_map: u32) -> Extent3d 
 
 pub fn prepare_lights(
     mut commands: Commands,
-    mut texture_cache: ResMut<TextureCache>,
+    (mut stock, stock_budget): (ResMut<StockShadowTargets>, Option<Res<StockShadowBudget>>),
     (render_device, render_queue): (Res<RenderDevice>, Res<RenderQueue>),
     mut global_clusterable_object_meta: ResMut<GlobalClusterableObjectMeta>,
     mut light_meta: ResMut<LightMeta>,
@@ -1211,6 +1211,7 @@ pub fn prepare_lights(
             .view_gpu_lights
             .get_writer(views_count, &render_device, &render_queue)
     else {
+        stock.clear_requests();
         return;
     };
 
@@ -1246,7 +1247,11 @@ pub fn prepare_lights(
         not(target_arch = "wasm32"),
         feature = "webgpu"
     ))]
-    let max_texture_cubes = max_texture_array_layers / 6;
+    let max_texture_cubes = if cfg!(target_abi = "sim") {
+        1
+    } else {
+        max_texture_array_layers / 6
+    };
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
     let max_texture_array_layers = 1;
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
@@ -1350,6 +1355,76 @@ pub fn prepare_lights(
         (light.volumetric, light.shadow_maps_enabled, *entity)
     });
 
+    let mut retain_mirror_depth = false;
+    // iterate the views once to find the maximum number of cascade shadowmaps we will need
+    let mut num_directional_cascades_enabled = 0usize;
+    for (
+        _entity,
+        _camera_main_entity,
+        _extracted_view,
+        _clusters,
+        maybe_layers,
+        _no_indirect_drawing,
+        _maybe_ambient_override,
+        retain_depth,
+    ) in sorted_cameras
+        .0
+        .iter()
+        .filter_map(|sorted_camera| views.get(sorted_camera.entity).ok())
+    {
+        retain_mirror_depth |= retain_depth;
+        let mut num_directional_cascades_for_this_view = 0usize;
+        let render_layers = maybe_layers.unwrap_or_default();
+
+        for light_entity in directional_light_entities.iter() {
+            let (_, _, light, light_render_layers) = directional_lights.get(*light_entity).unwrap();
+            if light.shadow_maps_enabled && light_render_layers.intersects(render_layers) {
+                num_directional_cascades_for_this_view += light
+                    .cascade_shadow_config
+                    .bounds
+                    .len()
+                    .min(MAX_CASCADES_PER_LIGHT);
+            }
+        }
+
+        num_directional_cascades_enabled = num_directional_cascades_enabled
+            .max(num_directional_cascades_for_this_view)
+            .min(max_texture_array_layers);
+    }
+
+    if !stock.ensure_bindings(stock_budget.as_deref(), &render_device) {
+        warn_once!("Insufficient physical memory for the minimum stock depth bindings");
+        return;
+    }
+    let Some((point_light_depth_texture, point_light_shadow_maps_count)) = stock.prepare(
+        stock_budget.as_deref(),
+        &render_device,
+        super::stock_shadow::Role::Point,
+        point_light_shadow_map.size as u32,
+        point_light_shadow_maps_count,
+        false,
+    ) else {
+        return;
+    };
+    let Some((directional_light_depth_texture, usable_layers)) = stock.prepare(
+        stock_budget.as_deref(),
+        &render_device,
+        super::stock_shadow::Role::DirectionalSpot,
+        directional_light_shadow_map.size as u32,
+        (num_directional_cascades_enabled + spot_light_shadow_maps_count)
+            .min(max_texture_array_layers),
+        retain_mirror_depth,
+    ) else {
+        return;
+    };
+    let num_directional_cascades_enabled = num_directional_cascades_enabled.min(usable_layers);
+    let spot_light_shadow_maps_count =
+        spot_light_shadow_maps_count.min(usable_layers - num_directional_cascades_enabled);
+    let point_size = point_light_depth_texture.texture.width();
+    let directional_size = directional_light_depth_texture.texture.width();
+    let point_texel_scale = point_light_shadow_map.size as f32 / point_size as f32;
+    let directional_texel_scale = directional_light_shadow_map.size as f32 / directional_size as f32;
+
     if global_clusterable_object_meta.entity_to_index.capacity() < point_light_entities.len() {
         global_clusterable_object_meta
             .entity_to_index
@@ -1381,7 +1456,7 @@ pub fn prepare_lights(
             1.0,
             light.shadow_map_near_z,
         );
-        if light.shadow_maps_enabled
+        if flags.contains(PointLightFlags::SHADOW_MAPS_ENABLED)
             && light.volumetric
             && (index < point_light_volumetric_enabled_count
                 || (light.spot_light_angles.is_some()
@@ -1440,7 +1515,12 @@ pub fn prepare_lights(
                 position_radius: light.transform.translation().extend(light.radius),
                 flags: flags.bits(),
                 shadow_depth_bias: light.shadow_depth_bias,
-                shadow_normal_bias: light.shadow_normal_bias,
+                shadow_normal_bias: light.shadow_normal_bias
+                    * if light.spot_light_angles.is_some() {
+                        directional_texel_scale
+                    } else {
+                        point_texel_scale
+                    },
                 shadow_map_near_z: light.shadow_map_near_z,
                 spot_light_tan_angle,
                 decal_index: decals
@@ -1496,143 +1576,11 @@ pub fn prepare_lights(
         }
     }
 
-    let mut retain_mirror_depth = false;
-    // iterate the views once to find the maximum number of cascade shadowmaps we will need
-    let mut num_directional_cascades_enabled = 0usize;
-    for (
-        _entity,
-        _camera_main_entity,
-        _extracted_view,
-        _clusters,
-        maybe_layers,
-        _no_indirect_drawing,
-        _maybe_ambient_override,
-        retain_depth,
-    ) in sorted_cameras
-        .0
-        .iter()
-        .filter_map(|sorted_camera| views.get(sorted_camera.entity).ok())
-    {
-        retain_mirror_depth |= retain_depth;
-        let mut num_directional_cascades_for_this_view = 0usize;
-        let render_layers = maybe_layers.unwrap_or_default();
-
-        for light_entity in directional_light_entities.iter() {
-            let (_, _, light, light_render_layers) = directional_lights.get(*light_entity).unwrap();
-            if light.shadow_maps_enabled && light_render_layers.intersects(render_layers) {
-                num_directional_cascades_for_this_view += light
-                    .cascade_shadow_config
-                    .bounds
-                    .len()
-                    .min(MAX_CASCADES_PER_LIGHT);
-            }
-        }
-
-        num_directional_cascades_enabled = num_directional_cascades_enabled
-            .max(num_directional_cascades_for_this_view)
-            .min(max_texture_array_layers);
-    }
-
     live_shadow_mapping_lights.clear();
 
     let mut point_light_depth_attachments = HashMap::<u32, DepthStencilViewAttachment>::default();
     let mut directional_light_depth_attachments =
         HashMap::<u32, DepthStencilViewAttachment>::default();
-
-    let point_light_depth_texture = texture_cache.get(
-        &render_device,
-        TextureDescriptor {
-            size: stock_shadow_extent(
-                point_light_shadow_map.size as u32,
-                point_light_shadow_maps_count,
-                6,
-            ),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: CORE_3D_SHADOW_MAP_FORMAT,
-            label: Some("mundus.lighting/shadow/stock_point_depth"),
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
-    );
-
-    let point_light_depth_texture_view =
-        point_light_depth_texture
-            .texture
-            .create_view(&TextureViewDescriptor {
-                label: Some("point_light_shadow_map_array_texture_view"),
-                format: None,
-                // NOTE: iOS Simulator is missing CubeArray support so we use Cube instead.
-                // See https://github.com/bevyengine/bevy/pull/12052 - remove if support is added.
-                #[cfg(all(
-                    not(target_abi = "sim"),
-                    any(
-                        not(feature = "webgl"),
-                        not(target_arch = "wasm32"),
-                        feature = "webgpu"
-                    )
-                ))]
-                dimension: Some(TextureViewDimension::CubeArray),
-                #[cfg(any(
-                    target_abi = "sim",
-                    all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu"))
-                ))]
-                dimension: Some(TextureViewDimension::Cube),
-                usage: None,
-                aspect: TextureAspect::DepthOnly,
-                base_mip_level: 0,
-                mip_level_count: None,
-                base_array_layer: 0,
-                array_layer_count: None,
-            });
-
-    let directional_light_depth_texture = texture_cache.get(
-        &render_device,
-        TextureDescriptor {
-            size: stock_shadow_extent(
-                (directional_light_shadow_map.size as u32)
-                    .min(render_device.limits().max_texture_dimension_2d),
-                num_directional_cascades_enabled + spot_light_shadow_maps_count,
-                1,
-            ),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: CORE_3D_SHADOW_MAP_FORMAT,
-            label: Some("mundus.lighting/shadow/stock_directional_spot_depth"),
-            usage: TextureUsages::RENDER_ATTACHMENT
-                | TextureUsages::TEXTURE_BINDING
-                | if retain_mirror_depth {
-                    TextureUsages::COPY_SRC | TextureUsages::COPY_DST
-                } else {
-                    TextureUsages::empty()
-                },
-            view_formats: &[],
-        },
-    );
-
-    let directional_light_depth_texture_view =
-        directional_light_depth_texture
-            .texture
-            .create_view(&TextureViewDescriptor {
-                label: Some("directional_light_shadow_map_array_texture_view"),
-                format: None,
-                #[cfg(any(
-                    not(feature = "webgl"),
-                    not(target_arch = "wasm32"),
-                    feature = "webgpu"
-                ))]
-                dimension: Some(TextureViewDimension::D2Array),
-                #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-                dimension: Some(TextureViewDimension::D2),
-                usage: None,
-                aspect: TextureAspect::DepthOnly,
-                base_mip_level: 0,
-                mip_level_count: None,
-                base_array_layer: 0,
-                array_layer_count: None,
-            });
 
     let mut live_views = EntityHashSet::with_capacity(views_count);
 
@@ -1677,7 +1625,7 @@ pub fn prepare_lights(
                 ),
                 &point_light_depth_texture,
                 (light_entity, light_main_entity, light, light_render_layers),
-                point_light_shadow_map.size as u32,
+                point_size,
                 gpu_preprocessing_support.max_supported_mode,
             );
         }
@@ -1768,7 +1716,7 @@ pub fn prepare_lights(
                 view_light_entity,
                 (light_entity, light_main_entity, light, light_render_layers),
                 spot_light_frustum,
-                directional_light_shadow_map.size as u32,
+                directional_size,
                 gpu_preprocessing_support.max_supported_mode,
             );
             if let Some(target) = new_target {
@@ -1859,12 +1807,13 @@ pub fn prepare_lights(
                     .len()
                     .min(MAX_CASCADES_PER_LIGHT);
 
-                if num_directional_cascades_enabled_for_this_view + cascades
-                    <= max_texture_array_layers
-                {
+                num_cascades = cascades.min(
+                    num_directional_cascades_enabled
+                        - num_directional_cascades_enabled_for_this_view,
+                );
+                if num_cascades > 0 {
                     flags |= DirectionalLightFlags::SHADOW_MAPS_ENABLED;
-                    num_cascades += cascades;
-                    if light.volumetric && cascades > 0 {
+                    if light.volumetric {
                         flags |= DirectionalLightFlags::VOLUMETRIC;
                     }
                 }
@@ -1988,13 +1937,13 @@ pub fn prepare_lights(
                 .get(&entity)
                 .unwrap()
                 .iter()
-                .take(MAX_CASCADES_PER_LIGHT);
+                .take(gpu_light.num_cascades as usize);
             let frusta = light
                 .frusta
                 .get(&entity)
                 .unwrap()
                 .iter()
-                .take(MAX_CASCADES_PER_LIGHT);
+                .take(gpu_light.num_cascades as usize);
 
             let iter = cascades
                 .zip(frusta)
@@ -2017,7 +1966,7 @@ pub fn prepare_lights(
                 gpu_lights.directional_lights[light_index].cascades[cascade_index] =
                     GpuDirectionalCascade {
                         clip_from_world: cascade.clip_from_world,
-                        texel_size: cascade.texel_size,
+                        texel_size: cascade.texel_size * directional_texel_scale,
                         far_bound: *bound,
                     };
 
@@ -2082,12 +2031,7 @@ pub fn prepare_lights(
                     },
                     ExtractedView {
                         retained_view_entity,
-                        viewport: UVec4::new(
-                            0,
-                            0,
-                            directional_light_shadow_map.size as u32,
-                            directional_light_shadow_map.size as u32,
-                        ),
+                        viewport: UVec4::new(0, 0, directional_size, directional_size),
                         world_from_view: GlobalTransform::from(cascade.world_from_cascade),
                         clip_from_view: cascade.clip_from_cascade,
                         clip_from_world: Some(cascade.clip_from_world),
@@ -2115,7 +2059,7 @@ pub fn prepare_lights(
                         OcclusionCulling,
                         OcclusionCullingSubview {
                             depth_texture_view,
-                            depth_texture_size: directional_light_shadow_map.size as u32,
+                            depth_texture_size: directional_size,
                         },
                     ));
                     view_occlusion_culling_lights.push(view_light_entity);
@@ -2169,9 +2113,11 @@ pub fn prepare_lights(
         commands.entity(entity).insert((
             ViewShadowBindings {
                 point_light_depth_texture: point_light_depth_texture.texture.clone(),
-                point_light_depth_texture_view: point_light_depth_texture_view.clone(),
+                point_light_depth_texture_view: point_light_depth_texture.default_view.clone(),
                 directional_light_depth_texture: directional_light_depth_texture.texture.clone(),
-                directional_light_depth_texture_view: directional_light_depth_texture_view.clone(),
+                directional_light_depth_texture_view: directional_light_depth_texture
+                    .default_view
+                    .clone(),
             },
             ViewLightEntities {
                 lights: view_lights,

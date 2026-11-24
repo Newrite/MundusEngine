@@ -438,6 +438,7 @@ mod tests {
         limit: 100,
         hard_limit: 100,
         reserved: 80,
+        pinned: 0,
         pending: 0,
         retiring: 0,
         released: 0,

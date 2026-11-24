@@ -9,6 +9,9 @@ pub trait DedicatedGpuLease: Send + Sync + 'static {
     /// The render owner created the charged backing.
     fn confirm(&mut self);
 
+    /// Reclassify an existing physical charge when optional backing becomes frame-pinned, or vice versa.
+    fn set_pinned(&mut self, _pinned: bool) {}
+
     /// The backing is no longer used by new submissions.
     fn retire(&mut self);
 }
@@ -112,6 +115,13 @@ impl DedicatedGpuReservation {
         {
             lease.confirm();
             self.state = ReservationState::Confirmed;
+        }
+    }
+
+    /// Keep the acquisition and physical identity while changing its policy class.
+    pub fn set_pinned(&mut self, pinned: bool) {
+        if let Some(lease) = &mut self.lease {
+            lease.set_pinned(pinned);
         }
     }
 

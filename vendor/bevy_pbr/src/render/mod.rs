@@ -13,6 +13,8 @@ mod shadow_tile_overlay;
 mod shadow_terrain;
 pub use shadow_terrain::TerrainDepthMember;
 mod spot_shadow_fade;
+pub(crate) mod stock_shadow;
+pub use stock_shadow::{StockShadowBudget, StockShadowTargets};
 pub(crate) mod skin;
 
 pub use directional_shadow_source::{

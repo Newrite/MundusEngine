@@ -14,6 +14,7 @@ struct Ledger {
     limit: AtomicU64,
     hard_limit: AtomicU64,
     reserved: AtomicU64,
+    pinned: AtomicU64,
     pending: AtomicU64,
     retiring: AtomicU64,
     replacement_source: AtomicU64,
@@ -47,6 +48,7 @@ struct Observations {
     test_mesh_growth_limit: Option<u64>,
     test_mesh_growth_denial: Option<u64>,
     mesh_coverage_growth: Option<u64>,
+    pinned_growth: u64,
 }
 
 impl Observations {
@@ -300,6 +302,7 @@ pub(crate) struct Lease {
     bytes: u64,
     state: State,
     replacement: bool,
+    pinned: bool,
     host: HostCharge,
     physical: DedicatedBacking,
 }
@@ -339,6 +342,7 @@ enum HostCharge {
 
 #[derive(Clone, Copy)]
 enum Admission<'a> {
+    Pinned,
     Ordinary,
     Coverage,
     Replacement(&'a Lease),
@@ -349,6 +353,7 @@ pub(crate) struct PoolSnapshot {
     pub(crate) limit: u64,
     pub(crate) hard_limit: u64,
     pub(crate) reserved: u64,
+    pub(crate) pinned: u64,
     pub(crate) pending: u64,
     pub(crate) retiring: u64,
     pub(crate) released: u64,
@@ -610,6 +615,11 @@ impl Pool {
         self.0.reserved.load(Relaxed)
     }
 
+    /// Active render targets are physical commitments, outside the streaming quota.
+    fn streaming_reserved(&self) -> u64 {
+        self.reserved().saturating_sub(self.0.pinned.load(Relaxed))
+    }
+
     #[cfg(test)]
     pub(super) fn committed(&self) -> u64 {
         self.reserved().saturating_sub(self.0.pending.load(Relaxed))
@@ -700,6 +710,7 @@ impl Pool {
             limit: self.limit(),
             hard_limit: state.hard_limit.load(Relaxed),
             reserved: self.reserved(),
+            pinned: state.pinned.load(Relaxed),
             pending: state.pending.load(Relaxed),
             retiring: state.retiring.load(Relaxed),
             released: state.released.load(Relaxed),
@@ -724,6 +735,35 @@ impl Pool {
         coverage: &Observations,
         reclaimable: u64,
     ) -> Option<(usize, CoverageNeed)> {
+        if coverage.pinned_growth > 0
+            && let Some(backing) = &coverage.backing
+        {
+            // Publish only a physically attainable claim. Pinned maps and retiring
+            // predecessors cannot be counted as victims for their own successor.
+            let growth = coverage.pinned_growth;
+            let host = self.0.host_reserved.load(Relaxed);
+            let releasable = backing
+                .dedicated_live
+                .saturating_sub(backing.dedicated_retiring)
+                .saturating_sub(self.0.pinned.load(Relaxed));
+            if backing
+                .coverage_shortage(
+                    growth,
+                    host,
+                    coverage.host_committed_released,
+                    backing.projected_mesh_reclaim,
+                )
+                .is_some_and(|needed| needed <= u128::from(releasable))
+            {
+                return Some((
+                    Consumer::Shadow as usize,
+                    CoverageNeed {
+                        physical: growth,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
         let count = coverage.needs.len();
         (1..=count).find_map(|offset| {
             let owner = (coverage.last + offset) % count;
@@ -824,7 +864,7 @@ impl Account {
             .limit()
             .min(unified)
             .saturating_sub(protected.gpu)
-            .saturating_sub(self.pool.reserved());
+            .saturating_sub(self.pool.streaming_reserved());
         let mesh_growth = if ordinary {
             self.protected_mesh_growth(observation, host, protected.physical)
         } else {
@@ -892,7 +932,7 @@ impl Account {
             .active_unified_limit(unified_limit)
             .map_or(u64::MAX, |limit| {
                 limit
-                    .saturating_sub(self.pool.reserved())
+                    .saturating_sub(self.pool.streaming_reserved())
                     .saturating_sub(gpu_bytes)
             });
         let host = state.host_reserved.load(Relaxed);
@@ -1064,7 +1104,7 @@ impl Account {
     ) -> u64 {
         let state = &self.pool.0;
         let need = claim.map_or_else(CoverageNeed::default, |(_, need)| need);
-        let gpu_demand = u128::from(self.pool.reserved()) + u128::from(need.gpu);
+        let gpu_demand = u128::from(self.pool.streaming_reserved()) + u128::from(need.gpu);
         let gpu_relief = u128::from(state.retiring.load(Relaxed))
             + u128::from(state.replacement_source.load(Relaxed));
         let gpu = gpu_demand.saturating_sub(u128::from(self.pool.limit()) + gpu_relief);
@@ -1122,6 +1162,14 @@ impl Account {
             && self.pressure_for(claim, &coverage) == 0
     }
 
+    pub(crate) fn set_pinned_growth(&self, bytes: u64) {
+        self.pool.0.observations.lock().unwrap().pinned_growth = bytes;
+    }
+
+    pub(crate) fn reserve_pinned(&self, bytes: u64) -> Option<Lease> {
+        self.reserve_for(bytes, 0, 0, Admission::Pinned)
+    }
+
     pub(crate) fn reserve(&self, bytes: u64) -> Option<Lease> {
         self.reserve_staged(bytes, 0, 0)
     }
@@ -1155,7 +1203,7 @@ impl Account {
             .hard_limit
             .load(Relaxed)
             .min(state.unified_gpu_limit(&state.unified_hard_limit))
-            .saturating_sub(self.pool.reserved())
+            .saturating_sub(self.pool.streaming_reserved())
             .min(self.physical_free(&coverage, state.host_reserved.load(Relaxed), true))
     }
 
@@ -1184,7 +1232,14 @@ impl Account {
         let state = &pool.0;
         let mut coverage = state.observations.lock().unwrap();
         let claim = pool.coverage_claim(&coverage);
+        let pinned = matches!(admission, Admission::Pinned);
         let (protected, replacement_source) = match admission {
+            Admission::Pinned => {
+                if !self.owns_backing() || coverage.backing.is_none() {
+                    return None;
+                }
+                (CoverageNeed::default(), 0)
+            }
             Admission::Ordinary => (
                 claim.map_or_else(CoverageNeed::default, |(_, need)| need),
                 0,
@@ -1211,13 +1266,16 @@ impl Account {
             (state.hard_limit.load(Relaxed), &state.unified_hard_limit)
         };
         let next = pool.reserved().checked_add(bytes)?;
-        let gpu_with_coverage = next.checked_add(protected.gpu)?;
-        if upload > host_peak || gpu_with_coverage > limit {
+        let gpu_with_coverage = pool
+            .streaming_reserved()
+            .checked_add(bytes)?
+            .checked_add(protected.gpu)?;
+        if upload > host_peak || (!pinned && gpu_with_coverage > limit) {
             return None;
         }
         let host = state.host_reserved.load(Relaxed).checked_add(host_peak)?;
         let host_with_coverage = host.checked_add(protected.host)?;
-        if host_with_coverage > state.host_limit.load(Relaxed) {
+        if !pinned && host_with_coverage > state.host_limit.load(Relaxed) {
             // Count only a final admission veto by the independent host cap.
             if state.observe_host_activity.load(Relaxed) {
                 state.host_denied_attempts.fetch_add(1, Relaxed);
@@ -1225,10 +1283,11 @@ impl Account {
             return None;
         }
         let unified_limit = match state.active_unified_limit(unified_limit) {
-            Some(limit) => limit.checked_sub(host_with_coverage)?,
+            Some(limit) if !pinned => limit.checked_sub(host_with_coverage)?,
+            Some(_) => u64::MAX,
             None => u64::MAX,
         };
-        if gpu_with_coverage > unified_limit {
+        if !pinned && gpu_with_coverage > unified_limit {
             return None;
         }
         let mut physical = DedicatedBacking::None;
@@ -1266,6 +1325,9 @@ impl Account {
         if replacement_source != 0 {
             state.replacement_source.store(replacement_source, Relaxed);
         }
+        if pinned {
+            state.pinned.fetch_add(bytes, Relaxed);
+        }
         state.reserved.store(next, Relaxed);
         state.host_reserved.store(host, Relaxed);
         state.streams[self.consumer as usize].fetch_add(bytes, Relaxed);
@@ -1283,6 +1345,7 @@ impl Account {
             bytes,
             state: State::Pending,
             replacement: replacement_source != 0,
+            pinned,
             physical,
             host: HostCharge::Pending {
                 peak: host_peak,
@@ -1299,6 +1362,22 @@ fn dedicated_coverage_claim(claim: Option<(usize, CoverageNeed)>) -> CoverageNee
 }
 
 impl Lease {
+    /// Change quota participation without surrendering the physical reservation.
+    pub(crate) fn set_pinned(&mut self, pinned: bool) {
+        if self.pinned == pinned {
+            return;
+        }
+        debug_assert_eq!(self.state, State::Resident);
+        let ledger = &self.account.pool.0;
+        let _observation = ledger.observations.lock().unwrap();
+        if pinned {
+            ledger.pinned.fetch_add(self.bytes, Relaxed);
+        } else {
+            ledger.pinned.fetch_sub(self.bytes, Relaxed);
+        }
+        self.pinned = pinned;
+    }
+
     pub(crate) fn confirm(&mut self) {
         if self.state == State::Pending {
             let ledger = &self.account.pool.0;
@@ -1360,6 +1439,7 @@ impl Lease {
             bytes: 0,
             state: State::Resident,
             replacement: false,
+            pinned: false,
             physical: DedicatedBacking::None,
             host: HostCharge::Retained {
                 reserved: optional,
@@ -1374,6 +1454,9 @@ impl Lease {
         debug_assert_ne!(self.state, State::Retiring);
         let ledger = &self.account.pool.0;
         let mut observations = ledger.observations.lock().unwrap();
+        if std::mem::take(&mut self.pinned) {
+            ledger.pinned.fetch_sub(self.bytes, Relaxed);
+        }
         // An unverified texture can have reached the device. Only an
         // abandoned read cancels its physical reservation without creation.
         commit_dedicated(&mut self.physical, self.bytes, &mut observations);
@@ -1466,6 +1549,9 @@ impl Drop for Lease {
                 }
                 DedicatedBacking::None => {}
             }
+        }
+        if self.pinned {
+            pool.pinned.fetch_sub(self.bytes, Relaxed);
         }
         pool.streams[self.account.consumer as usize].fetch_sub(self.bytes, Relaxed);
         // Publish the released capacity before clearing the reclaim already in
@@ -1881,6 +1967,64 @@ mod tests {
             basis,
             None,
         )
+    }
+
+    #[test]
+    fn pinned_shadow_coverage_can_demote_and_repin_with_one_physical_charge() {
+        let pool = Pool::new(10);
+        pool.enable_physical(100, 200);
+        let shadow = pool.account(Consumer::Shadow, BackingKind::Dedicated);
+        let texture = pool.account(Consumer::Texture, BackingKind::Dedicated);
+        let mut lease = shadow.reserve_pinned(60).unwrap();
+        lease.confirm_upload(0, 0);
+        let before = pool.snapshot();
+        assert_eq!(
+            (
+                before.reserved,
+                before.pinned,
+                before.owners[Consumer::Shadow as usize].confirmed
+            ),
+            (60, 60, 60)
+        );
+        assert!(texture.reserve(10).is_some());
+        assert!(shadow.reserve_pinned(41).is_none());
+        lease.set_pinned(false);
+        assert_eq!(shadow.pressure(), 50);
+        assert!(texture.reserve(1).is_none());
+        assert!(shadow.reserve_pinned(41).is_none());
+        lease.set_pinned(true);
+        assert_eq!(shadow.pressure(), 0);
+        assert_eq!(pool.snapshot().pinned, 60);
+        assert_eq!(pool.snapshot().released, 0); // Reclassification has released no backing.
+        lease.retire();
+        assert_eq!((pool.snapshot().pinned, pool.snapshot().retiring), (0, 60));
+        assert!(shadow.reserve_pinned(41).is_none());
+        drop(lease);
+        assert!(shadow.reserve_pinned(41).is_some());
+    }
+
+    #[test]
+    fn pinned_growth_reclaims_only_for_physically_attainable_upgrades() {
+        let pool = Pool::new(64);
+        pool.enable_physical(100, 200);
+        let shadow = pool.account(Consumer::Shadow, BackingKind::Dedicated);
+        let texture = pool.account(Consumer::Texture, BackingKind::Dedicated);
+        let mut active = shadow.reserve_pinned(60).unwrap();
+        active.confirm_upload(0, 0);
+        let mut idle = texture.reserve(30).unwrap();
+        idle.confirm_upload(0, 0);
+        shadow.set_pinned_growth(50);
+        assert_eq!(texture.pressure(), 0); // Old active + proposed successor exceed physical capacity.
+        shadow.set_pinned_growth(35);
+        assert_eq!(texture.pressure(), 25);
+        idle.retire();
+        assert_eq!(texture.pressure(), 0);
+        assert!(shadow.reserve_pinned(35).is_none());
+        drop(idle);
+        assert!(shadow.reserve_pinned(35).is_some());
+        shadow.set_pinned_growth(0);
+        physical_sample(&pool, Some(100), Some(8));
+        assert!(shadow.reserve_pinned(9).is_none());
     }
 
     #[test]
