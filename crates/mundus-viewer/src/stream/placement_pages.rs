@@ -1,6 +1,7 @@
 use super::*;
 mod authored;
 mod coverage;
+pub(crate) mod shadow_visibility;
 pub(in crate::stream) use coverage::ViewSettings;
 use mundus_world::Pose;
 use std::{
@@ -520,6 +521,7 @@ impl PageSource {
 
 pub(super) struct PageRoom {
     index: coverage::Index,
+    pub(super) spatial: shadow_visibility::PageCasters,
     local_lights: LocalLightDemand,
     local_lights_changed: bool,
     pub(super) sun: Option<Sun>,
@@ -811,6 +813,7 @@ impl PageRoom {
             let id = catalog.pages[changed].descriptor.id;
             if self.resident.contains_key(&id) {
                 catalog.refresh_resident.insert(id);
+                self.spatial.changed(id);
             }
             self.index
                 .refit(changed, |i| catalog.pages[i].descriptor.bounds);
@@ -827,6 +830,7 @@ impl PageRoom {
         Self {
             sun: prepared.sun,
             index: prepared.index,
+            spatial: Default::default(),
             local_lights: LocalLightDemand::default(),
             local_lights_changed: false,
             source: prepared.source,
@@ -1201,6 +1205,7 @@ pub(super) fn reclaim_model_page(
     let cut = pages.demand.as_ref().expect("evaluated placement cut");
     let (current_pages, attempted_pages) = (cut.required.len(), cut.approaching.len());
     let page = pages.resident.remove(&id).expect("selected resident page");
+    pages.spatial.changed(id);
     if let PageSource::Authoring(catalog) = &mut pages.source {
         catalog.refresh_resident.remove(&id);
     }
@@ -1783,6 +1788,7 @@ fn publish_page(
     else {
         return false;
     };
+    pages.spatial.changed(id);
     // The current source must see a new owner before its stock draws are ready.
     pages.advance_shadow_revision();
     let shadow_owner = proof_budget
@@ -1847,6 +1853,7 @@ fn refresh_authoring_page(
     }
     page.revision = request.revision;
     catalog.refresh_resident.remove(&request.id);
+    pages.spatial.changed(request.id);
     stream.placement_revision += 1;
     true
 }
@@ -2092,6 +2099,10 @@ mod tests {
 
     #[test]
     fn loose_editor_shares_page_cuts_and_reuses_grouped_draws_across_pose_history() {
+        use bevy::{
+            light::shadow_spatial::ShadowCasterPage,
+            transform::{TransformPlugin, TransformSystems},
+        };
         use super::super::authoring::tests::{test_app, until};
         use std::{fs, path::Path};
 
@@ -2140,6 +2151,10 @@ mod tests {
         .unwrap();
 
         let mut app = test_app(base.path(), layer.path(), &world);
+        app.add_plugins(TransformPlugin).add_systems(
+            PostUpdate,
+            shadow_visibility::register.after(TransformSystems::Propagate),
+        );
         {
             let mut stream = app.world_mut().resource_mut::<Stream>();
             stream.ray_environment = None;
@@ -2205,8 +2220,11 @@ mod tests {
             let pick = stream.pick_placement_hit(&space, context, ray, 0.).unwrap();
             assert_eq!(pick.ordinal, 2);
             assert_eq!(pick.draw_page, Some(root));
+            pages_shadow_ready(&mut stream, &space, near);
             (root, group, context, pick)
         };
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(app.world().get::<ShadowCasterPage>(group).unwrap().0, root);
 
         let attempted = Pose {
             translation: [616., 0., 0.],
@@ -2275,6 +2293,18 @@ mod tests {
             assert!(descriptor.bounds.contains([expected, 0., -72.]));
             let instances = app.world().get::<StaticMeshInstances>(group).unwrap();
             assert_eq!(instances.transforms()[1].translation.x, expected);
+            assert!(app.world().get::<ShadowCasterPage>(group).is_none());
+            pages_shadow_ready(&mut app.world_mut().resource_mut::<Stream>(), &space, near);
+            app.world_mut().run_schedule(PostUpdate);
+            assert_eq!(app.world().get::<ShadowCasterPage>(group).unwrap().0, root);
+        }
+
+        // Simulate the render receipt that the native viewer supplies to check_prepared.
+        fn pages_shadow_ready(stream: &mut Stream, space: &str, id: PlacementPageId) {
+            let room = stream.resident.get_mut(space).unwrap();
+            let pages = room.pages.as_mut().unwrap();
+            pages.resident.get_mut(&id).unwrap().preparation = room.preparation;
+            pages.spatial.changed(id);
         }
     }
 

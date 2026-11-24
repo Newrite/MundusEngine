@@ -76,6 +76,7 @@ pub(crate) mod forest_source;
 #[cfg(test)]
 pub(crate) mod placement_page_tests;
 mod placement_pages;
+pub(crate) use placement_pages::shadow_visibility;
 pub(crate) mod ray_draws;
 mod spatial;
 use draw_lod::{DrawLodTrace, ForestSingletonLods, SpatialDraw};
@@ -1207,8 +1208,9 @@ impl Stream {
             }
         }
         if let Some(pages) = &mut room.pages {
-            for page in pages.resident.values_mut() {
+            for (id, page) in &mut pages.resident {
                 if page.assign(view, reactivated) {
+                    pages.spatial.changed(*id);
                     for (entity, _, _) in page.draws.draws() {
                         commands.entity(entity).insert(NoFrustumCulling);
                     }
@@ -2646,6 +2648,7 @@ pub fn gpu_readiness(
                             && placement_ready(view, &page.draws)?
                         {
                             page.preparation = Preparation::Ready(view);
+                            pages.spatial.changed(*id);
                             shadow_became_ready = true;
                             if trace_placement_draws && !page.draws.independent_rigid_draws() {
                                 page.confirm_ray(view, extracted_mesh);

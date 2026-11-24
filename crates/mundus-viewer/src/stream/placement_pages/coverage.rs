@@ -277,27 +277,47 @@ impl Index {
         bounds_at: impl Fn(usize) -> Bounds,
         mut visit: impl FnMut(usize) -> bool,
     ) -> bool {
+        self.visit_lanes(
+            1,
+            |bounds, lanes| if includes(bounds) { lanes } else { 0 },
+            bounds_at,
+            |index, _| visit(index),
+        )
+    }
+
+    /// Reject the whole subtree when none of the incoming light frusta reaches
+    /// its bounds. Descendants only test frusta that survived their ancestors.
+    pub(super) fn visit_lanes(
+        &self,
+        lanes: u8,
+        intersect: impl Fn(Bounds, u8) -> u8,
+        bounds_at: impl Fn(usize) -> Bounds,
+        mut visit: impl FnMut(usize, u8) -> bool,
+    ) -> bool {
         fn walk(
             tree: &Index,
             slot: usize,
-            includes: &impl Fn(Bounds) -> bool,
+            lanes: u8,
+            intersect: &impl Fn(Bounds, u8) -> u8,
             bounds_at: &impl Fn(usize) -> Bounds,
-            visit: &mut impl FnMut(usize) -> bool,
+            visit: &mut impl FnMut(usize, u8) -> bool,
         ) -> bool {
             let node = &tree.0[slot];
-            if !includes(node.bounds) {
+            let lanes = intersect(node.bounds, lanes);
+            if lanes == 0 {
                 return true;
             }
             if let Some([left, right]) = node.children {
-                walk(tree, left, includes, bounds_at, visit)
-                    && walk(tree, right, includes, bounds_at, visit)
+                walk(tree, left, lanes, intersect, bounds_at, visit)
+                    && walk(tree, right, lanes, intersect, bounds_at, visit)
             } else {
-                node.range
-                    .clone()
-                    .all(|index| !includes(bounds_at(index)) || visit(index))
+                node.range.clone().all(|index| {
+                    let lanes = intersect(bounds_at(index), lanes);
+                    lanes == 0 || visit(index, lanes)
+                })
             }
         }
-        self.0.is_empty() || walk(self, 0, &includes, &bounds_at, &mut visit)
+        self.0.is_empty() || walk(self, 0, lanes, &intersect, &bounds_at, &mut visit)
     }
 }
 
