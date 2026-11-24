@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Bounds, MeshVertex, Pose, WorldError, invalid};
 
+mod decode;
+
 /// A skinned mesh carries one loop and one palette shared by its placements.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -27,13 +29,11 @@ pub struct MeshSkin {
     pub rig: SkinRig,
 }
 
-#[derive(Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct SkinRig {
     pub joints: Vec<SkinJoint>,
     pub duration: f32,
     pub tracks: Vec<RotationTrack>,
-    #[serde(default)]
     pub playback: SkinPlayback,
 }
 
@@ -84,8 +84,8 @@ pub struct RotationKey {
     pub rotation: [f32; 4],
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SkinPlayback {
     #[default]
     Synchronized,

@@ -251,14 +251,7 @@ impl MeshLod {
             .try_reserve_exact(index_bytes.len())
             .map_err(|error| invalid(format!("cannot allocate mesh LOD indices: {error}")))?;
         let skin = if let Some(layout) = layout {
-            let rig: SkinRig =
-                serde_json::from_slice(rig_bytes).map_err(|source| WorldError::Json {
-                    record: "mesh rig",
-                    source,
-                })?;
-            if rig.joints.len() as u64 != u64::from(layout.joint_count) {
-                return Err(invalid("mesh rig joint count differs from descriptor"));
-            }
+            let rig = SkinRig::decode_mesh(rig_bytes, layout.joint_count)?;
             let mut influences = Vec::new();
             influences
                 .try_reserve_exact(self.vertices as usize)
