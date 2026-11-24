@@ -312,13 +312,17 @@ impl MeshStream {
         )
     }
     pub fn handle(&self, id: &str, level: usize) -> Option<AssetId<Mesh>> {
+        Some(self.confirmed_asset(id, level)?.id())
+    }
+
+    pub(crate) fn confirmed_asset(&self, id: &str, level: usize) -> Option<&Handle<Mesh>> {
         Some(
-            self.confirmed(Tier {
-                slot: *self.slots.get(id)?,
-                level,
-            })?
-            .mesh
-            .id(),
+            &self
+                .confirmed(Tier {
+                    slot: *self.slots.get(id)?,
+                    level,
+                })?
+                .mesh,
         )
     }
     pub fn budget_held(&self, id: &str) -> bool {

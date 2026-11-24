@@ -51,6 +51,7 @@ struct MainViewRecord {
 pub struct ForestMainView {
     pub parent: HlodNode,
     pub distance_bands: HlodDistanceBands,
+    pub max_rows: NonZeroU32,
 }
 
 #[derive(Deserialize)]
@@ -199,6 +200,7 @@ impl ForestPacketPolicy {
         Ok(Some(ForestMainView {
             parent: *parent,
             distance_bands: HlodDistanceBands::from_bytes(&bytes)?,
+            max_rows: self.limits.max_rows_per_node,
         }))
     }
 

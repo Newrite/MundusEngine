@@ -576,6 +576,10 @@ impl PageWork {
             })
     }
 
+    pub(super) fn reserved_static_bytes(&self) -> u64 {
+        self.reservations().static_bytes
+    }
+
     fn queued_ids(&self, generation: Entity) -> HashSet<PlacementPageId> {
         self.loads
             .iter()

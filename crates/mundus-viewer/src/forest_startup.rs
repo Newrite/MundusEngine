@@ -48,6 +48,7 @@ pub(crate) struct CurrentForestPacket<'a> {
     pub(crate) packet: &'a Arc<NodePacket>,
     pub(crate) bases: &'a GroupPlacementBases,
     pub(crate) distance_bands: &'a HlodDistanceBands,
+    pub(crate) max_rows: usize,
     pub(crate) charged_bytes: u64,
 }
 
@@ -88,6 +89,7 @@ impl ForestStartup {
             packet: &retained.packet,
             bases: &main.bases,
             distance_bands: &main.view.distance_bands,
+            max_rows: main.view.max_rows.get() as usize,
             charged_bytes: retained.charged_bytes,
         }))
     }
@@ -120,6 +122,7 @@ pub(crate) fn install(
             bases: policy.placement_bases().clone(),
         });
     let retain = main.as_ref().map(|main| main.view.parent);
+    let render_main = main.is_some();
     let request = HlodRequest {
         source_generation: 1,
         sequence: 1,
@@ -154,6 +157,9 @@ pub(crate) fn install(
         main,
     })
     .add_systems(Update, poll.after(stream::stream_spaces));
+    if render_main {
+        crate::forest_view::install(app);
+    }
     Ok(())
 }
 

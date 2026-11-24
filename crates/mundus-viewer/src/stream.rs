@@ -63,6 +63,7 @@ mod authoring;
 pub(crate) use authoring::tests::{test_app as test_editor_app, until as wait_for_editor_stream};
 mod batches;
 mod deferred;
+pub(crate) use deferred::DeferredReadiness;
 mod draw_lod;
 pub(crate) mod forest_source;
 #[cfg(test)]
@@ -503,6 +504,7 @@ pub struct Stream {
     placement_assets: PlacementAssets,
     resident: BTreeMap<String, Resident>,
     pub(crate) static_mesh_batch_gpu_bytes: u64,
+    forest_model_reservation: Option<(Weak<()>, u64)>,
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
     pub(crate) static_mesh_batch_spatial_lod: bool,
     pub(crate) planar_lods: bool,
@@ -744,6 +746,7 @@ impl Stream {
             placement_assets: default(),
             resident: BTreeMap::new(),
             static_mesh_batch_gpu_bytes: 0,
+            forest_model_reservation: None,
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
             static_mesh_batch_spatial_lod: false,
             planar_lods: false,
@@ -1578,12 +1581,50 @@ impl Stream {
     }
 
     fn static_batch_bytes(&self) -> u64 {
-        self.resident
-            .values()
-            .flat_map(Resident::draw_sets)
-            .fold(self.static_mesh_batch_gpu_bytes, |left, draws| {
-                left.saturating_sub(draws.static_draws.reserved_bytes)
-            })
+        let forest_bytes = self
+            .forest_model_reservation
+            .as_ref()
+            .filter(|(lifetime, _)| lifetime.strong_count() != 0)
+            .map_or(0, |(_, bytes)| *bytes);
+        self.resident.values().flat_map(Resident::draw_sets).fold(
+            self.static_mesh_batch_gpu_bytes
+                .saturating_sub(forest_bytes),
+            |left, draws| left.saturating_sub(draws.static_draws.reserved_bytes),
+        )
+    }
+
+    pub(crate) fn reserve_forest_model_bytes(&mut self, bytes: u64) -> Option<Arc<()>> {
+        if bytes == 0
+            || self
+                .forest_model_reservation
+                .as_ref()
+                .is_some_and(|(lifetime, _)| lifetime.strong_count() != 0)
+            || bytes
+                > self
+                    .static_batch_bytes()
+                    .saturating_sub(self.page_work.reserved_static_bytes())
+        {
+            return None;
+        }
+        let lifetime = Arc::new(());
+        self.forest_model_reservation = Some((Arc::downgrade(&lifetime), bytes));
+        Some(lifetime)
+    }
+
+    pub(crate) fn forest_material(
+        &mut self,
+        color: [f32; 3],
+        alpha: BaseAlpha,
+        texture: Option<usize>,
+        assets: &mut Assets<StandardMaterial>,
+    ) -> Handle<StandardMaterial> {
+        self.placement_assets.material(
+            color,
+            alpha,
+            texture,
+            self.static_mesh_batch_deferred,
+            assets,
+        )
     }
 }
 

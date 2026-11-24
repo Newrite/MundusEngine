@@ -46,7 +46,7 @@ impl DeferredReadiness<'_, '_> {
         pipeline.map_or(Ok(false), |p| pipeline_state_ready(&p.state))
     }
 
-    pub(super) fn view_ready(&self, camera: Entity, cache: &PipelineCache) -> Result<bool, String> {
+    pub(crate) fn view_ready(&self, camera: Entity, cache: &PipelineCache) -> Result<bool, String> {
         let Some((_, lighting, textures, motion)) =
             self.views.iter().find(|(id, ..)| id.id() == camera)
         else {

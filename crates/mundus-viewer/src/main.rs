@@ -4,6 +4,7 @@ mod dlaa;
 mod editor;
 mod environment;
 mod forest_startup;
+mod forest_view;
 mod frame_budget;
 mod placement_startup;
 mod geometry;
