@@ -46,6 +46,7 @@ pub(super) enum Owner {
     Visible,
     Shadow,
     MainDetail,
+    Forest,
 }
 impl Owner {
     pub(super) fn name(self) -> &'static str {
@@ -53,6 +54,7 @@ impl Owner {
             Self::Visible => "visible",
             Self::Shadow => "shadow",
             Self::MainDetail => "main_detail",
+            Self::Forest => "forest",
         }
     }
 }
