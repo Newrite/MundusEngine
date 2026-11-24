@@ -13,10 +13,12 @@ use crate::{
 };
 
 mod local_publish;
+mod startup;
 pub use local_publish::persistent::{
     PackedPlacementSource, PlacementResolveBudget, PlacementResolveReads, ResolvedPlacements,
 };
 pub use local_publish::{PlacementPagePublisher, PlacementPublishBudget};
+pub use startup::{PackedPlacementStartup, PlacementStartupBudget};
 
 const PREFIX: &str = "placement-pages/";
 const VERSION: u32 = 1;

@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 use crate::placement_pages;
 use crate::records::{GeometryLookup, present};
 use crate::{
-    BaseGeometry, Placement, Portal, PortalEndpoint, Pose, Record, Space, SpaceScene, Sun, Terrain,
-    TerrainBrush, TerrainLayout, TerrainLod, TerrainSample, TerrainSampleChange, TextureLayout,
-    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError,
-    WorldIndex, WorldRepresentation, decode, encode, invalid, resource_io, resource_validation,
+    BaseGeometry, PackedPlacementStartup, Placement, Portal, PortalEndpoint, Pose, Record, Space,
+    SpaceScene, Sun, Terrain, TerrainBrush, TerrainLayout, TerrainLod, TerrainSample,
+    TerrainSampleChange, TextureLayout, USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY,
+    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode,
+    encode, invalid, resource_io, resource_validation,
 };
 use mundus_vfs::ResourceFingerprint;
 use std::sync::Arc;
@@ -107,6 +108,15 @@ fn cook(
     if options.placement_pages {
         placement_pages::check_namespace(&index)
             .map_err(|error| resource_validation(WORLD_INDEX_KEY, error))?;
+        let key = PackedPlacementStartup::KEY;
+        match read(key) {
+            Ok(bytes) => {
+                PackedPlacementStartup::from_bytes(&bytes)?;
+                write(key, &bytes).map_err(|error| resource_io(key, error))?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(resource_io(key, error)),
+        }
     }
     edits
         .apply_portals(&mut index)

@@ -12,10 +12,10 @@ use std::process::Command;
 use glam::{Mat3, Quat, Vec2, Vec3};
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, BaseObject, Bounds, GrassPatch, LodCategories, MeshAsset, Placement,
-    Pose, Space, SpaceScene, SpawnPoint, Sun, Terrain, TerrainLayout, TerrainSample, TextureAsset,
-    TextureLayout, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WaterSurface, WorldIndex,
-    WorldRepresentation,
+    BaseAlpha, BaseGeometry, BaseObject, Bounds, GrassPatch, LodCategories, MeshAsset,
+    PackedPlacementStartup, Placement, Pose, Space, SpaceScene, SpawnPoint, Sun, Terrain,
+    TerrainLayout, TerrainSample, TextureAsset, TextureLayout, WORLD_FORMAT_VERSION,
+    WORLD_INDEX_KEY, WaterSurface, WorldIndex, WorldRepresentation,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -23,6 +23,8 @@ const WORLD: &str = "coastal-highlands";
 const SCENE: &str = "world/coastal-highlands/scene.json";
 const LOD_CATEGORIES: &[u8] =
     include_bytes!("../../../data/coastal-lod-categories/lod-categories/coastal-highlands.json");
+const PACKED_PLACEMENT_STARTUP: &[u8] =
+    include_bytes!("../../../data/coastal-packed-placements/settings/packed-placements.json");
 const ASSET_PREFIX: &str = "assets/coastal-highlands";
 const WIDTH: f32 = 10_240.0;
 const DEPTH: f32 = 10_240.0;
@@ -99,10 +101,14 @@ fn read_record<T: DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
         .map_err(|err| io::Error::other(format!("{}: {err}", path.display())).into())
 }
 
-fn write_record(root: &Path, key: &str, value: &impl Serialize) -> Result<(), Box<dyn Error>> {
+fn record_file(root: &Path, key: &str) -> io::Result<File> {
     let path = root.join(key);
     fs::create_dir_all(path.parent().expect("world record keys have parents"))?;
-    let mut writer = BufWriter::new(File::create_new(path)?);
+    File::create_new(path)
+}
+
+fn write_record(root: &Path, key: &str, value: &impl Serialize) -> Result<(), Box<dyn Error>> {
+    let mut writer = BufWriter::new(record_file(root, key)?);
     serde_json::to_writer(&mut writer, value)?;
     writer.write_all(b"\n")?;
     writer.flush()?;
@@ -1118,9 +1124,7 @@ fn ready_destination(path: &Path) -> io::Result<()> {
 }
 
 fn write_lod_categories(root: &Path) -> io::Result<()> {
-    let path = root.join(LodCategories::key(WORLD));
-    fs::create_dir_all(path.parent().expect("LOD category key has a parent"))?;
-    File::create_new(path)?.write_all(LOD_CATEGORIES)
+    record_file(root, &LodCategories::key(WORLD))?.write_all(LOD_CATEGORIES)
 }
 
 fn cook_lod_category_overlay(output: &Path) -> Result<(), Box<dyn Error>> {
@@ -1142,6 +1146,7 @@ fn cook_lod_category_overlay(output: &Path) -> Result<(), Box<dyn Error>> {
 
 fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
     ready_destination(output)?;
+    PackedPlacementStartup::from_bytes(PACKED_PLACEMENT_STARTUP)?;
     let assets_folder = assets_folder.canonicalize()?;
     let cooker = cooker.canonicalize()?;
     let mut asset_set: AssetSet = read_record(&assets_folder.join("asset_set.json"))?;
@@ -1237,6 +1242,7 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
     write_record(stage.path(), WORLD_INDEX_KEY, &index)?;
     LodCategories::from_bytes(&index, LOD_CATEGORIES)?;
     write_lod_categories(stage.path())?;
+    record_file(stage.path(), PackedPlacementStartup::KEY)?.write_all(PACKED_PLACEMENT_STARTUP)?;
     write_record(stage.path(), SCENE, &scene)?;
     write_record(
         stage.path(),

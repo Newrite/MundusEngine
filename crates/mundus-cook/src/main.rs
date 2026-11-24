@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use mundus_cook::source_provenance::{self, AuthoringProvenance};
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs, publish, validate_key};
-use mundus_world::{CookOptions, USER_LAYER_KEY};
+use mundus_world::{CookOptions, PackedPlacementStartup, USER_LAYER_KEY};
 
 mod cache;
 mod hlod_command;
@@ -121,6 +121,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let read = |key: &str| {
         let bytes = match (key, &user) {
             (USER_LAYER_KEY, Some(user)) => user.read(key),
+            (PackedPlacementStartup::KEY, _) => PackedPlacementStartup::read_bytes(&base),
             _ => base.read(key),
         }?;
         if let Some(provenance) = &provenance {
