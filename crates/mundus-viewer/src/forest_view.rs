@@ -184,6 +184,8 @@ impl Footprint {
         };
         Some(Demand {
             coverage,
+            // The two ranges share an uploaded model roster in this packet format.
+            // Source remains available while a finer representation is warming.
             prefetch: coverage != Coverage::Source
                 || warm_children
                 || selection.prefetch == Some(HlodCoverage::Proxy),
@@ -320,6 +322,7 @@ pub(crate) fn install(app: &mut App) {
             (
                 publish
                     .after(PrepareStaticMeshInstances)
+                    .after(bevy::pbr::deferred::prepare_deferred_lighting_pipelines)
                     .in_set(RenderSystems::PrepareBindGroups),
                 observe
                     .after(RenderSystems::Render)
