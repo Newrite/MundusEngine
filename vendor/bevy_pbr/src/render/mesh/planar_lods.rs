@@ -76,8 +76,8 @@ fn extract_changed_main_lods(
 pub struct PlanarMeshLods {
     owner: Option<(crate::PlanarWaterLink, Mat4, Mat4, UVec2)>,
     pub(super) choices: MainEntityHashMap<PlanarChoice>,
-    covers: HashMap<Option<StaticMeshCutScope>, StaticMeshPrimaryPacket>,
-    next_covers: HashMap<Option<StaticMeshCutScope>, StaticMeshPrimaryPacket>,
+    covers: HashMap<(Option<StaticMeshCutScope>,bool), StaticMeshPrimaryPacket>,
+    next_covers: HashMap<(Option<StaticMeshCutScope>,bool), StaticMeshPrimaryPacket>,
     covered: MainEntityHashSet,
     standby: MainEntityHashMap<PlanarChoice>,
 }
@@ -152,7 +152,7 @@ impl PlanarMeshLods {
     ) -> usize {
         let covers = &mut self.covers;
         let staged = &mut self.next_covers;
-        staged.extend(next.map(|p| (p.scope(), p.clone())));
+        staged.extend(next.map(|p| (p.planar_coverage_key(), p.clone())));
         let mut visits = 0;
         covers.retain(|key, old| {
             if staged.get(key).is_some_and(|p| p.same_source(old)) {

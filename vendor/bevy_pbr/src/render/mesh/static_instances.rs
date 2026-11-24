@@ -7,7 +7,7 @@
 //! metadata buffer needs a new bind group.
 mod primary;
 pub use primary::{
-    RequestStaticMeshPrimary, StaticMeshPacketPhases, StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
+    StaticMeshPromotionStatus, RequestStaticMeshPrimary, StaticMeshPacketPhases, StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
     StaticMeshCutScope, StaticMeshPrimaryCut,
     StaticMeshCoverageSlab, StaticMeshCoverageBasis, StaticMeshCanonicalRun, StaticMeshCanonicalRows,
     StaticMeshStockRoster, StaticMeshStockCoverage, StaticMeshSubmittedCover, StaticMeshPromotionCoverage, StaticMeshPromotionCandidate, StaticMeshPromotionPreparation,

@@ -14,7 +14,7 @@ pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use shadow_lods::compatible_static_layout;
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
-    RequestStaticMeshPrimary,
+    StaticMeshPromotionStatus, RequestStaticMeshPrimary,
     StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
     StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
     StaticMeshCutScope, StaticMeshPrimaryCut,

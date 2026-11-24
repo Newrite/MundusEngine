@@ -19,6 +19,8 @@ pub struct StaticMeshPrimaryCut {
     claimed: MainEntityHashMap<StaticMeshCutScope>,
 }
 pub(super) struct Slot {
+    pub(super) added: Option<CpuVisibilitySelection>,
+    pub(super) promotion_frame: Option<u32>,
     pub(super) preview: Option<StaticMeshPromotionCandidate>,
     pub(super) packet: StaticMeshPrimaryPacket,
     pub(super) intent: Option<StaticMeshPrimaryIntent>,
@@ -61,7 +63,19 @@ impl StaticMeshPrimaryCut {
         }
         let old = self.slots.get(&key);
         if let Some(slot) = old {
-            if !slot.complete.same_selection(&complete)
+            if let Some(extra) = &slot.added {
+                if complete.candidates().len()
+                    != slot.complete.candidates().len() + extra.candidates().len()
+                    || slot
+                        .complete
+                        .candidates()
+                        .iter()
+                        .chain(extra.candidates())
+                        .any(|id| complete.candidates().binary_search(id).is_err())
+                {
+                    return false;
+                }
+            } else if !slot.complete.same_selection(&complete)
                 && slot.complete.candidates() != complete.candidates()
             {
                 return false;
@@ -100,6 +114,7 @@ impl StaticMeshPrimaryCut {
         );
         if let Some(old) = old {
             if let Some(preview) = &old.preview {
+                preview.retire();
                 for id in preview.aliases() {
                     self.claimed.remove(id);
                 }
@@ -119,13 +134,50 @@ impl StaticMeshPrimaryCut {
         self.slots.insert(
             key,
             Slot {
+                added: None,
                 preview: None,
+                promotion_frame: None,
                 packet,
                 intent: None,
                 complete,
                 residual,
             },
         );
+        true
+    }
+
+    /// Extend the authenticated ordinary population before previewing a
+    /// larger parent. Existing source IDs and incumbent assets stay untouched.
+    pub fn extend_stock(&mut self, key: StaticMeshCutScope, added: CpuVisibilitySelection) -> bool {
+        let Some(slot) = self.slots.get_mut(&key) else {
+            return false;
+        };
+        if slot.preview.is_some()
+            || slot.packet.0.authority.withdrawn.load(Ordering::Acquire)
+            || added.candidates().is_empty()
+            || added
+                .candidates()
+                .iter()
+                .any(|&id| self.claimed.contains_key(&MainEntity::from(id)))
+        {
+            return false;
+        }
+        self.claimed
+            .extend(added.candidates().iter().map(|&id| (id.into(), key)));
+        slot.residual = CpuVisibilitySelection::new(
+            slot.residual
+                .candidates()
+                .iter()
+                .chain(added.candidates())
+                .copied(),
+        );
+        slot.added = Some(CpuVisibilitySelection::new(
+            slot.added
+                .iter()
+                .flat_map(|s| s.candidates())
+                .chain(added.candidates())
+                .copied(),
+        ));
         true
     }
 
@@ -150,7 +202,7 @@ impl StaticMeshPrimaryCut {
         {
             return None;
         }
-        let next = StaticMeshPromotionCandidate::new(proposal, aliases)?;
+        let next = StaticMeshPromotionCandidate::new(proposal, aliases, &slot.residual)?;
         if next.aliases().iter().any(|id| {
             self.claimed.contains_key(id)
                 && slot
@@ -160,7 +212,9 @@ impl StaticMeshPrimaryCut {
         }) {
             return None;
         }
+        slot.promotion_frame = None;
         if let Some(old) = slot.preview.take() {
+            old.retire();
             for id in old.aliases() {
                 self.claimed.remove(id);
             }
@@ -171,11 +225,43 @@ impl StaticMeshPrimaryCut {
         Some(next)
     }
     pub fn cancel_promotion(&mut self, key: StaticMeshCutScope) {
-        if let Some(p) = self.slots.get_mut(&key).and_then(|s| s.preview.take()) {
+        if let Some(p) = self.slots.get_mut(&key).and_then(|s| {
+            s.promotion_frame = None;
+            s.preview.take()
+        }) {
+            p.retire();
             for id in p.aliases() {
                 self.claimed.remove(id);
             }
         }
+    }
+
+    /// Issue only after validating this frame's authoritative root, target
+    /// geometry and real images, ordinary delta bindings and standby assets.
+    pub fn request_promotion(
+        &mut self,
+        key: StaticMeshCutScope,
+        frame: u32,
+        candidate: &StaticMeshPromotionCandidate,
+    ) -> bool {
+        let Some(slot) = self.slots.get_mut(&key) else {
+            return false;
+        };
+        if candidate.0.withdrawn.load(Ordering::Acquire)
+            || !slot.preview.as_ref().is_some_and(|p| p.same(candidate))
+            || candidate
+                .0
+                .delta_watch
+                .0
+                .authority
+                .withdrawn
+                .load(Ordering::Acquire)
+            || slot.packet.0.authority.withdrawn.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        slot.promotion_frame = Some(frame);
+        true
     }
 
     /// A missing request selects stock overlap for this footprint alone.
@@ -204,7 +290,12 @@ impl StaticMeshPrimaryCut {
         self.cancel_promotion(key);
         if let Some(old) = self.slots.remove(&key) {
             old.packet.withdraw_steady();
-            for &id in old.complete.candidates() {
+            for &id in old
+                .complete
+                .candidates()
+                .iter()
+                .chain(old.added.iter().flat_map(|s| s.candidates()))
+            {
                 self.claimed.remove(&MainEntity::from(id));
             }
             for id in &old.packet.0.aliases {

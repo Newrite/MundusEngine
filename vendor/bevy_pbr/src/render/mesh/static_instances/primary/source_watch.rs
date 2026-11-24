@@ -20,6 +20,7 @@ type AuthoringComponents = (
 );
 pub(super) type SourceBindings = Arc<SourceRoster>;
 pub(super) struct SourceRoster {
+    pub(super) world_bounds: Option<Aabb>,
     pub(super) draws: MainEntityHashMap<(AssetId<Mesh>, AssetId<StandardMaterial>)>,
     pub(super) meshes: Box<[AssetId<Mesh>]>,
     pub(super) materials: Box<[AssetId<StandardMaterial>]>,
@@ -36,6 +37,7 @@ impl SourceRoster {
         materials.sort_unstable();
         materials.dedup();
         Self {
+            world_bounds: None,
             draws,
             meshes: meshes.into(),
             materials: materials.into(),
@@ -44,12 +46,12 @@ impl SourceRoster {
 }
 
 #[derive(Default, Resource)]
-pub(super) struct SourceWatch(HashMap<Address, WatchSlot>);
+pub(super) struct SourceWatch(HashMap<(Address, bool), WatchSlot>);
 
 /// Shared lifecycle subscriptions. Every event targets only the retained
 /// scopes actually interested in that entity. No ECS entity per region.
 #[derive(Resource, Default)]
-struct SourceSubscriptions(EntityHashMap<Vec<Address>>);
+struct SourceSubscriptions(EntityHashMap<Vec<(Address, bool)>>);
 
 pub(super) fn install(world: &mut World) {
     if world.contains_resource::<SourceSubscriptions>() {
@@ -126,6 +128,26 @@ struct Watched {
     source: Option<SourceBindings>,
 }
 
+// Expanded world-space union. Used only for a newly covered ordinary
+// tranche to certify its previously qualified stock remains within the view.
+fn include_world_bounds(entity: &EntityRef, current: Option<Aabb>) -> Option<Aabb> {
+    let a = entity.get::<Aabb>()?;
+    let transform = entity.get::<GlobalTransform>()?.affine();
+    let center = transform.transform_point3a(a.center);
+    let half = transform.matrix3.abs() * a.half_extents;
+    if !center.is_finite() || !half.is_finite() || a.half_extents.min_element() < 0.0 {
+        return None;
+    }
+    let pad = (center.abs() + half + bevy_math::Vec3A::ONE) * (16.0 * f32::EPSILON);
+    let lo = center - half - pad;
+    let hi = center + half + pad;
+    let (lo, hi) = current.map_or((lo, hi), |b| (lo.min(b.min()), hi.max(b.max())));
+    let mut bounds = Aabb::from_min_max(lo.into(), hi.into());
+    bounds.half_extents +=
+        (bounds.center.abs() + bounds.half_extents + bevy_math::Vec3A::ONE) * (4.0 * f32::EPSILON);
+    (bounds.center.is_finite() && bounds.half_extents.is_finite()).then_some(bounds)
+}
+
 #[cfg(test)]
 fn current(
     world: &mut World,
@@ -139,7 +161,23 @@ pub(super) fn current_at(
     address: Address,
     packet: Option<&StaticMeshPrimaryPacket>,
 ) -> (usize, Option<(u64, SourceBindings)>) {
+    current_lane(world, address, false, packet)
+}
+pub(super) fn current_delta(
+    world: &mut World,
+    address: Address,
+    packet: Option<&StaticMeshPrimaryPacket>,
+) -> (usize, Option<(u64, SourceBindings)>) {
+    current_lane(world, address, true, packet)
+}
+fn current_lane(
+    world: &mut World,
+    address: Address,
+    delta: bool,
+    packet: Option<&StaticMeshPrimaryPacket>,
+) -> (usize, Option<(u64, SourceBindings)>) {
     let eye = address.0;
+    let address = (address, delta);
     world.resource_scope(|world, mut watchers: Mut<SourceWatch>| {
         let mut watch = watchers.0.remove(&address).unwrap_or_default();
         watch.1 = 0;
@@ -222,6 +260,8 @@ pub(super) fn current_at(
             if epoch != w.checked {
                 w.checked = epoch;
                 let mut alternatives = Vec::new();
+                let mut bounds = None;
+                let mut bound_delta = address.1;
                 w.source = packet
                     .0
                     .sources
@@ -229,6 +269,10 @@ pub(super) fn current_at(
                     .map(|&id| {
                         *visits += 1;
                         let e = world.get_entity(id.id()).ok()?;
+                        if bound_delta {
+                            bounds = include_world_bounds(&e, bounds);
+                            bound_delta = bounds.is_some();
+                        }
                         if !e.contains::<ManagedVisibilityCandidate>()
                             || e.contains::<ListedVisibilityCandidate>()
                             || e.contains::<NoCpuCulling>()
@@ -249,7 +293,11 @@ pub(super) fn current_at(
                         Some((id, (mesh, material)))
                     })
                     .collect::<Option<_>>()
-                    .map(|draws| Arc::new(SourceRoster::new(draws, alternatives)));
+                    .map(|draws| {
+                        let mut source = SourceRoster::new(draws, alternatives);
+                        source.world_bounds = bounds;
+                        Arc::new(source)
+                    });
             }
             Some((epoch, w.source.clone()?))
         })();
@@ -287,7 +335,10 @@ mod tests {
         let (same, retained) = current(&mut world, alias, Some(&p)).1.unwrap();
         assert_eq!(first, same);
         assert!(Arc::ptr_eq(&old, &retained));
-        assert_eq!(world.resource::<SourceWatch>().0[&(alias, None)].1, 0);
+        assert_eq!(
+            world.resource::<SourceWatch>().0[&((alias, None), false)].1,
+            0
+        );
         let other = world.spawn_empty().id();
         let q =
             StaticMeshPrimaryPacket::new(NonZeroU64::MIN, [source.into()], [other.into()]).unwrap();
@@ -301,5 +352,43 @@ mod tests {
         assert!(current(&mut world, alias, Some(&p)).1.is_none());
         assert!(p.0.authority.withdrawn.load(Ordering::Acquire));
         assert!(current(&mut world, alias, None).1.is_none());
+    }
+    #[test]
+    fn retiring_or_revoking_promotion_tranche_never_rechecks_the_incumbent() {
+        let mut w = World::new();
+        w.init_resource::<SourceWatch>();
+        install(&mut w);
+        let mut stock = || {
+            w.spawn((
+                ManagedVisibilityCandidate,
+                Mesh3d(default()),
+                MeshMaterial3d::<StandardMaterial>(default()),
+            ))
+            .id()
+        };
+        let s = stock();
+        let d = stock();
+        let eye = w.spawn_empty().id();
+        let target = w.spawn_empty().id();
+        let alias = w.spawn_empty().id();
+        let key = (eye, Some(NonZeroU64::MIN));
+        let old =
+            StaticMeshPrimaryPacket::new(NonZeroU64::MIN, [s.into()], [alias.into()]).unwrap();
+        let incoming =
+            StaticMeshPrimaryPacket::new(NonZeroU64::MIN, [d.into()], [target.into()]).unwrap();
+        let (_, first) = current_at(&mut w, key, Some(&old));
+        assert!(first.is_some());
+        assert!(current_delta(&mut w, key, Some(&incoming)).1.is_some());
+        assert_eq!(current_at(&mut w, key, Some(&old)).0, 0);
+        w.entity_mut(d).remove::<ManagedVisibilityCandidate>();
+        assert!(current_delta(&mut w, key, Some(&incoming)).1.is_none());
+        assert!(incoming.0.authority.withdrawn.load(Ordering::Acquire));
+        assert!(!old.0.authority.withdrawn.load(Ordering::Acquire));
+        assert_eq!(current_at(&mut w, key, Some(&old)).0, 0);
+        current_delta(&mut w, key, None);
+        assert!(Arc::ptr_eq(
+            &first.unwrap().1,
+            &current_at(&mut w, key, Some(&old)).1.unwrap().1
+        ));
     }
 }

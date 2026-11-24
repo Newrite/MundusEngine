@@ -333,11 +333,49 @@ impl StaticMeshPromotionCoverage {
 #[derive(Clone)]
 pub struct StaticMeshPromotionCandidate(pub(super) Arc<PromotionTarget>);
 pub(super) struct PromotionTarget {
+    pub(super) withdrawn: core::sync::atomic::AtomicBool,
+    pub(super) delta_watch: StaticMeshPrimaryPacket,
+    pub(super) delta_selection: CpuVisibilitySelection,
+    pub(super) remaining: CpuVisibilitySelection,
+    pub(super) hint: core::sync::atomic::AtomicBool,
+    pub(super) completed: AtomicU64,
     pub(super) proposal: Arc<StaticMeshPromotionCoverage>,
     pub(super) ids: Box<[MainEntity]>,
     pub(super) selection: CpuVisibilitySelection,
 }
 impl StaticMeshPromotionCandidate {
+    /// The last frame in which all promoted commands physically emitted.
+    /// Consumers revalidate current placement/view authority before using it.
+    pub fn completed_promotion(&self) -> Option<u32> {
+        if self.0.withdrawn.load(Ordering::Acquire)
+            || self
+                .0
+                .delta_watch
+                .0
+                .authority
+                .withdrawn
+                .load(Ordering::Acquire)
+            || self
+                .proposal()
+                .outgoing
+                .packet
+                .0
+                .authority
+                .withdrawn
+                .load(Ordering::Acquire)
+        {
+            return None;
+        }
+        u32::try_from(self.0.completed.load(Ordering::Acquire).checked_sub(1)?).ok()
+    }
+    pub(super) fn retire(&self) {
+        self.0.withdrawn.store(true, Ordering::Release);
+        self.clear();
+    }
+    pub(super) fn clear(&self) {
+        self.0.hint.store(false, Ordering::Release);
+        self.0.completed.store(0, Ordering::Release);
+    }
     pub fn proposal(&self) -> &StaticMeshPromotionCoverage {
         &self.0.proposal
     }
@@ -347,13 +385,38 @@ impl StaticMeshPromotionCandidate {
     pub(super) fn new(
         proposal: Arc<StaticMeshPromotionCoverage>,
         mut ids: Box<[MainEntity]>,
+        residual: &CpuVisibilitySelection,
     ) -> Option<Self> {
         ids.sort_unstable();
         if ids.is_empty() || ids.windows(2).any(|w| w[0] == w[1]) {
             return None;
         }
         let selection = CpuVisibilitySelection::new(ids.iter().map(|id| id.id()));
+        let mut delta_watch = StaticMeshPrimaryPacket::new(
+            proposal.outgoing.packet.generation(),
+            proposal.delta_ids.iter().copied(),
+            ids.iter().copied(),
+        )?;
+        Arc::get_mut(&mut delta_watch.0)?.promotion_delta = true;
+        if !delta_watch.bind_scope(proposal.outgoing.packet.scope()) {
+            return None;
+        }
+        let delta_selection =
+            CpuVisibilitySelection::new(proposal.delta_ids.iter().map(|id| id.id()));
+        let remaining = CpuVisibilitySelection::new(
+            residual
+                .candidates()
+                .iter()
+                .copied()
+                .filter(|&id| !proposal.delta_ids.contains(&MainEntity::from(id))),
+        );
         Some(Self(Arc::new(PromotionTarget {
+            withdrawn: Default::default(),
+            delta_watch,
+            delta_selection,
+            remaining,
+            hint: Default::default(),
+            completed: Default::default(),
             proposal,
             ids,
             selection,

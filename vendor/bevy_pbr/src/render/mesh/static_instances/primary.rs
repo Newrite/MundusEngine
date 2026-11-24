@@ -36,8 +36,8 @@ mod lease;
 mod source_watch;
 pub use lease::{
     RequestStaticMeshPrimary, StaticMeshPrimaryIntent, StaticMeshPrimarySteady,
-    StaticMeshPrimaryWork, install_static_mesh_primary_steady, leased_deferred_mask_material,
-    leased_deferred_opaque_material,
+    StaticMeshPrimaryWork, StaticMeshPromotionStatus, install_static_mesh_primary_steady,
+    leased_deferred_mask_material, leased_deferred_opaque_material,
 };
 
 /// Immutable membership for one authored footprint in one primary direct eye.
@@ -48,6 +48,7 @@ pub struct StaticMeshPrimaryPacket(Arc<Membership>);
 
 struct Membership {
     generation: NonZeroU64,
+    promotion_delta: bool,
     sources: MainEntityHashSet,
     canonical_stock: Option<StaticMeshStockRoster>,
     overlap: CpuVisibilitySelection,
@@ -182,6 +183,7 @@ impl StaticMeshPrimaryPacket {
         };
         Some(Self(Arc::new(Membership {
             generation,
+            promotion_delta: false,
             overlap,
             proxy_only,
             recovery,
@@ -255,6 +257,12 @@ impl StaticMeshPrimaryPacket {
 
     pub(in crate::render::mesh) fn same_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0.authority, &other.0.authority)
+    }
+
+    pub(in crate::render::mesh) fn planar_coverage_key(
+        &self,
+    ) -> (Option<StaticMeshCutScope>, bool) {
+        (self.scope(), self.0.promotion_delta)
     }
 
     fn same_tier(&self, other: &Self, tier: StaticMeshRangeFrontier) -> bool {
@@ -384,12 +392,16 @@ struct EyeState {
 
 #[derive(Default)]
 struct DrawCounters {
+    incomplete_triangle: core::sync::atomic::AtomicBool,
     draws: [core::sync::atomic::AtomicU32; 6],
     instances: [AtomicU64; 6],
     indices: [AtomicU64; 6],
 }
 impl DrawCounters {
     fn observe(&self, i: usize, count: u32, instances: u32) {
+        if count % 3 != 0 {
+            self.incomplete_triangle.store(true, Ordering::Relaxed);
+        }
         self.draws[i].fetch_add(1, Ordering::Relaxed);
         self.instances[i].fetch_add(instances.into(), Ordering::Relaxed);
         self.indices[i].fetch_add(u64::from(count) * u64::from(instances), Ordering::Relaxed);
@@ -410,6 +422,7 @@ pub(super) struct PrimaryFrame {
     previews: HashMap<Address, (RetainedViewEntity, StaticMeshPromotionCandidate)>,
     preview_members: HashMap<(Entity, MainEntity), Address>,
     preview_stock: HashMap<(Entity, MainEntity), Address>,
+    promoted: std::collections::HashSet<Address>,
     members: EntityHashMap<MainEntityHashMap<Option<StaticMeshCutScope>>>,
     views: HashMap<RetainedViewEntity, Entity>,
     changed: HashMap<RetainedViewEntity, MainEntityHashSet>,
@@ -477,6 +490,25 @@ impl PrimaryFrame {
         }
     }
 
+    fn set_promoted(
+        &mut self,
+        address: Address,
+        view: RetainedViewEntity,
+        preview: Option<&StaticMeshPromotionCandidate>,
+        active: bool,
+    ) {
+        let changed = if active {
+            self.promoted.insert(address)
+        } else {
+            self.promoted.remove(&address)
+        };
+        if changed && let Some(p) = preview {
+            self.changed
+                .entry(view)
+                .or_default()
+                .extend(p.aliases().iter().copied());
+        }
+    }
     fn set_preview(
         &mut self,
         address: Address,
@@ -510,6 +542,7 @@ impl PrimaryFrame {
         }
     }
     fn clear_preview(&mut self, address: Address) {
+        self.promoted.remove(&address);
         if let Some((view, old)) = self.previews.remove(&address) {
             for d in old.proposal().delta() {
                 let key = (address.0, d.draw);
@@ -632,6 +665,17 @@ pub(in crate::render::mesh) fn extract_primary(
                        selection: Option<&CpuVisibilitySelection>| {
             let view = RetainedViewEntity::new(main.into(), None, 0);
             frame.set_preview(packet.address(eye), view, preview);
+            frame.set_promoted(
+                packet.address(eye),
+                view,
+                preview,
+                preview.is_some_and(|p| {
+                    steady
+                        .as_deref()
+                        .and_then(|s| s.promotion_status(p))
+                        .is_some_and(|s| s.emitting)
+                }),
+            );
             frame.update(Current {
                 eye,
                 view: RetainedViewEntity::new(main.into(), None, 0),
@@ -1139,6 +1183,13 @@ impl StaticMeshInstanceBuffers {
     }
 
     pub(super) fn primary_blocks<P: PhaseItem>(&self, eye: Option<Entity>, id: MainEntity) -> bool {
+        if eye
+            .and_then(|e| self.primary.preview_stock.get(&(e, id)))
+            .is_some_and(|key| self.primary.promoted.contains(key))
+            && stock_planar_lods::static_color_phase::<P>().is_some()
+        {
+            return true;
+        }
         if eye.is_some_and(|eye| self.primary.previews_alias(eye, id))
             && stock_planar_lods::static_color_phase::<P>().is_some()
         {
@@ -1206,6 +1257,17 @@ impl StaticMeshInstanceBuffers {
         Arc::ptr_eq(&current.packet.0, &packet.0).then(|| current.state.stock.read())
     }
 
+    fn promotion_triangle_list(
+        &self,
+        eye: Entity,
+        candidate: &StaticMeshPromotionCandidate,
+    ) -> bool {
+        let key = candidate.proposal().outgoing().packet.address(eye);
+        self.primary
+            .eyes
+            .get(&key)
+            .is_some_and(|c| !c.state.delta.incomplete_triangle.load(Ordering::Relaxed))
+    }
     /// Successful actual ordinary indexed draws for the newly claimed stock
     /// group, while it still owns physical output during dark preparation.
     pub fn promotion_stock_receipt(

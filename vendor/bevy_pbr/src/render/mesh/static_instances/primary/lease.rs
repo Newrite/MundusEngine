@@ -18,6 +18,8 @@ use core::ops::Range;
 /// Author current room and asset intent after Update and before primary visibility selection.
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RequestStaticMeshPrimary;
+mod promotion;
+pub use promotion::StaticMeshPromotionStatus;
 
 /// A current main-world request. The caller must reissue it after validating
 /// the room, immutable source partition, real textures and selected footprint
@@ -299,6 +301,7 @@ impl PhysicalInputs {
 struct Trial {
     eyes: HashMap<Address, (StaticMeshPrimaryIntent, bool)>,
     scoped: HashMap<Address, StaticMeshPrimaryPacket>,
+    promotions: HashMap<Address, (StaticMeshPromotionCandidate, bool)>,
 }
 
 fn propose(
@@ -320,6 +323,7 @@ fn propose(
 ) {
     let previous = core::mem::take(&mut trial.eyes);
     trial.scoped.clear();
+    trial.promotions.clear();
     for (eye, camera, direct, packet, intent, flat, cut, scopes) in &mut eyes {
         if let Some(mut scopes) = scopes {
             if let Some(cut) = cut {
@@ -345,8 +349,28 @@ fn propose(
                         );
                     }
                     scopes.set_staged(key, slot.preview.as_ref().map(|p| &p.0.selection));
+                    scopes.set_additional_footprint(key, slot.added.as_ref());
                     scopes.set_footprint(key, &slot.complete);
-                    scopes.set_residual(key, slot.residual.clone());
+                    let mut residual = &slot.residual;
+                    if let (Some(p), Some(i)) = (&slot.preview, valid)
+                        && slot.promotion_frame == Some(frame.0)
+                        && !p
+                            .0
+                            .delta_watch
+                            .0
+                            .authority
+                            .withdrawn
+                            .load(Ordering::Acquire)
+                        && i.frontier == p.proposal().outgoing().frontier()
+                    {
+                        let omit = slot.packet.steady_recovery(desired).is_some()
+                            && p.0.hint.load(Ordering::Acquire);
+                        if omit {
+                            residual = &p.0.remaining;
+                        }
+                        trial.promotions.insert((eye, Some(key)), (p.clone(), omit));
+                    }
+                    scopes.set_residual(key, residual.clone());
                 }
                 continue;
             } else if scopes.has_footprints() {
@@ -426,10 +450,12 @@ fn restore_overlap(
                     s.packet.overlap_selection(),
                     s.complete.clone(),
                     s.residual.clone(),
+                    s.added.clone(),
                 )
             });
         if let Some(mut sections) = main.get_mut::<CpuVisibilityScopes>(eye) {
-            if let Some((overlap, complete, residual)) = current {
+            if let Some((overlap, complete, residual, added)) = current {
+                sections.set_additional_footprint(key, added.as_ref());
                 sections.set(key, overlap);
                 sections.set_footprint(key, &complete);
                 sections.set_residual(key, residual);
@@ -597,6 +623,7 @@ fn completed(
 fn guard(main: &mut World, render: &mut World) {
     let trial = main.resource::<Trial>();
     let trials = trial.eyes.clone();
+    let promotions = trial.promotions.clone();
     let cold_changed: Vec<_> = trial
         .scoped
         .iter()
@@ -630,11 +657,15 @@ fn guard(main: &mut World, render: &mut World) {
                         .is_some_and(|mapped| mapped.id() == render_eye)
             });
             if !keep {
-                if let Some(active) = &state.active {
+                if let Some(active) = state.effective() {
                     removed.push((render_eye, active.proof.clone()));
                 }
                 if let Some(eye) = state.main_eye {
                     source_watch::current_at(main, (eye, scope), None);
+                    source_watch::current_delta(main, (eye, scope), None);
+                    if let Some(p) = &state.promotion.candidate {
+                        p.clear();
+                    }
                 }
                 if let Some(proof) = &state.offer {
                     proof
@@ -667,13 +698,32 @@ fn guard(main: &mut World, render: &mut World) {
                         &mut StaticMeshPrimaryWork::default(),
                     );
                 }
+                if let Some((p, true)) = promotions.get(&(eye, scope)) {
+                    promotion::restore_delta(main, eye, scope, p);
+                }
                 continue;
             };
             let state = leases.eyes.entry((render_eye, scope)).or_default();
-            let old = state.active.as_ref().map(|f| f.proof.clone());
+            let old = state.effective().map(|f| f.proof.clone());
             state.main_eye = Some(eye);
-            guard_eye(main, render, eye, &intent, omitted, state);
-            let next = state.active.as_ref().map(|f| f.proof.clone());
+            let substituted = state.promotion.last_complete(state.active.as_ref(), render)
+                && state.promotion.draw.as_ref().is_some_and(|f| {
+                    f.proof
+                        .sample
+                        .planar
+                        .as_ref()
+                        .is_none_or(|p| state.confirmed == Some(p.request.link))
+                });
+            guard_eye(main, render, eye, &intent, omitted, state, substituted);
+            promotion::guard(
+                main,
+                render,
+                eye,
+                &intent,
+                state,
+                promotions.get(&(eye, scope)),
+            );
+            let next = state.effective().map(|f| f.proof.clone());
             if !old
                 .as_ref()
                 .zip(next.as_ref())
@@ -699,6 +749,7 @@ fn guard_eye(
     intent: &StaticMeshPrimaryIntent,
     omitted: bool,
     state: &mut EyeLease,
+    substituted: bool,
 ) {
     let (source_binding_checks, roster) =
         source_watch::current_at(main, intent.packet.address(eye), Some(&intent.packet));
@@ -788,9 +839,10 @@ fn guard_eye(
         proof
             .rejection(render, packet, inputs[proof.tier.slot()].as_ref())
             .or_else(|| {
-                (!render
-                    .get_resource::<StaticMeshInstanceBuffers>()
-                    .is_some_and(|rows| completed(prior.as_ref(), proof, rows)))
+                (!substituted
+                    && !render
+                        .get_resource::<StaticMeshInstanceBuffers>()
+                        .is_some_and(|rows| completed(prior.as_ref(), proof, rows)))
                 .then_some("prior physical output incomplete")
             })
     } else {
@@ -1071,10 +1123,13 @@ impl Published {
     }
 
     fn cost(&self) -> Option<(usize, u64)> {
+        self.cost_for(self.tier)
+    }
+    fn cost_for(&self, frontier: StaticMeshRangeFrontier) -> Option<(usize, u64)> {
         self.buckets
             .iter()
             .try_fold((0usize, 0u64), |(draws, indices), b| {
-                let commands = match self.tier {
+                let commands = match frontier {
                     StaticMeshRangeFrontier::Children => {
                         b.children.iter().filter(|r| !r.is_empty()).count()
                     }
@@ -1293,6 +1348,7 @@ pub struct StaticMeshPrimarySteady {
 
 #[derive(Default)]
 struct EyeLease {
+    promotion: promotion::PromotionLease,
     main_eye: Option<Entity>,
     confirmed: Option<crate::PlanarWaterLink>,
     clocks: [ScopeClock; 2],
@@ -1335,16 +1391,16 @@ impl StaticMeshPrimarySteady {
         self.eyes
             .iter()
             .filter(move |(k, _)| k.0 == eye)
-            .filter_map(move |(_, s)| {
-                let f = s.active.as_ref()?;
+            .flat_map(|(_, s)| [s.active.as_ref(), s.promotion.draw.as_ref()])
+            .flatten()
+            .filter_map(move |f| {
                 (f.proof.sample.planar.as_ref()?.request.link == link).then_some(&f.proof.packet)
             })
     }
     fn active(&self, eye: Entity, id: MainEntity) -> Option<&FrameDraws> {
         self.eyes
             .get(&(eye, *self.routes.get(&(eye, id))?))?
-            .active
-            .as_ref()
+            .effective()
     }
     pub fn frontier(
         &self,
@@ -1424,6 +1480,25 @@ impl StaticMeshPrimarySteady {
             ),
         >,
     ) -> Option<StaticMeshPromotionPreparation> {
+        self.promotion_buckets(candidate, rows, phases, stock, None)
+            .map(|(report, _)| report)
+    }
+
+    fn promotion_buckets(
+        &self,
+        candidate: &StaticMeshPromotionCandidate,
+        rows: &StaticMeshInstanceBuffers,
+        phases: &StaticMeshPacketPhases,
+        stock: impl IntoIterator<
+            Item = (
+                MainEntity,
+                Option<AssetId<Mesh>>,
+                AssetId<StandardMaterial>,
+                u32,
+            ),
+        >,
+        roster: Option<&SourceRoster>,
+    ) -> Option<(StaticMeshPromotionPreparation, Box<[Bucket]>)> {
         let proposal = candidate.proposal();
         if !self.promotion_outgoing_current(proposal) {
             return None;
@@ -1445,7 +1520,14 @@ impl StaticMeshPrimarySteady {
         if bound.len() != proposal.delta().len() {
             return None;
         }
-        for &(id, _, mat, count) in &bound {
+        for &(id, mesh, mat, count) in &bound {
+            if roster.is_some_and(|r| {
+                r.draws
+                    .get(&id)
+                    .is_none_or(|&(m, a)| Some(m) != mesh || a != mat)
+            }) {
+                return None;
+            }
             let i = proposal
                 .delta()
                 .binary_search_by_key(&id, |d| d.draw)
@@ -1502,13 +1584,16 @@ impl StaticMeshPrimarySteady {
                     .checked_mul(u64::from(b.indices.end - b.indices.start))?,
             )?;
         }
-        Some(StaticMeshPromotionPreparation {
-            application_frame: active.application_frame,
-            preparing_aliases: buckets.len(),
-            candidate_indices: indices,
-            visible_stock: visible,
-            culled_stock: culled,
-        })
+        Some((
+            StaticMeshPromotionPreparation {
+                application_frame: active.application_frame,
+                preparing_aliases: buckets.len(),
+                candidate_indices: indices,
+                visible_stock: visible,
+                culled_stock: culled,
+            },
+            buckets.into_boxed_slice(),
+        ))
     }
 
     pub fn is_exclusive(&self, eye: Entity, packet: &StaticMeshPrimaryPacket) -> bool {
@@ -1622,6 +1707,10 @@ impl StaticMeshPrimarySteady {
 }
 
 impl EyeLease {
+    fn effective(&self) -> Option<&FrameDraws> {
+        self.promotion.draw.as_ref().or(self.active.as_ref())
+    }
+
     /// The representation actually emitting this frame (a pending requested
     /// tier can differ while its independent bindings are being prepared).
     pub fn frontier(
@@ -1898,6 +1987,7 @@ fn record_submitted_frontier(
     rows: Res<StaticMeshInstanceBuffers>,
 ) {
     for s in state.eyes.values() {
+        s.promotion.record(s, &rows);
         let Some(f) = &s.active else {
             continue;
         };
@@ -1973,7 +2063,7 @@ fn queue_lease(
     opaque_draw: Res<DrawFunctions<Opaque3dDeferred>>,
     masked_draw: Res<DrawFunctions<AlphaMask3dDeferred>>,
 ) {
-    for active in state.eyes.values().filter_map(|s| s.active.as_ref()) {
+    for active in state.eyes.values().filter_map(EyeLease::effective) {
         let (Some(opaque), Some(masked)) = (
             opaque.get_mut(&active.proof.view),
             masked.get_mut(&active.proof.view),

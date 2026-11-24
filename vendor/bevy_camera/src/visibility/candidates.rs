@@ -59,6 +59,7 @@ impl CpuVisibilitySelection {
 #[derive(Component, Default)]
 pub struct CpuVisibilityScopes {
     footprints: BTreeMap<NonZeroU64, CpuVisibilitySelection>,
+    additional: BTreeMap<NonZeroU64, CpuVisibilitySelection>,
     claimed: EntityHashSet,
     changed: EntityHashSet,
     unclaimed: EntityHashSet,
@@ -76,6 +77,7 @@ impl CpuVisibilityScopes {
     pub fn clear(&mut self) {
         self.changed.extend(self.claimed.drain());
         self.footprints.clear();
+        self.additional.clear();
         self.selected.clear();
         self.residual.clear();
         self.staged.clear();
@@ -107,6 +109,35 @@ impl CpuVisibilityScopes {
             self.changed.insert(id);
         }
     }
+    /// Grow or replace only an independently ordinary extension of an existing
+    /// footprint. Its established covered source array is never read.
+    pub fn set_additional_footprint(
+        &mut self,
+        key: NonZeroU64,
+        added: Option<&CpuVisibilitySelection>,
+    ) {
+        if self
+            .additional
+            .get(&key)
+            .zip(added)
+            .is_some_and(|(old, new)| old.same_selection(new))
+        {
+            return;
+        }
+        if let Some(old) = self.additional.remove(&key) {
+            for &id in old.candidates() {
+                self.claimed.remove(&id);
+                self.changed.insert(id);
+            }
+        }
+        if let Some(added) = added {
+            for &id in added.candidates() {
+                self.claimed.insert(id);
+                self.changed.insert(id);
+            }
+            self.additional.insert(key, added.clone());
+        }
+    }
     pub(super) fn unclaimed(&self) -> impl Iterator<Item = &Entity> {
         self.unclaimed.iter()
     }
@@ -128,6 +159,12 @@ impl CpuVisibilityScopes {
             _ => {}
         }
     }
+    pub fn same_residual(&self, key: NonZeroU64, expected: &CpuVisibilitySelection) -> bool {
+        self.residual.get(&key).map_or_else(
+            || expected.candidates().is_empty(),
+            |s| s.same_selection(expected),
+        )
+    }
     /// The independently ordinary portion of a mixed authored footprint.
     pub fn set_residual(&mut self, key: NonZeroU64, value: CpuVisibilitySelection) {
         if value.candidates().is_empty() {
@@ -148,6 +185,7 @@ impl CpuVisibilityScopes {
     }
     /// Hand the section back to the ordinary managed remainder.
     pub fn remove(&mut self, key: NonZeroU64) {
+        self.set_additional_footprint(key, None);
         if let Some(old) = self.footprints.remove(&key) {
             for &id in old.candidates() {
                 self.claimed.remove(&id);
