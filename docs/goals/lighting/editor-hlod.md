@@ -31,3 +31,13 @@ Use `--hlod-recipe-root RECIPE_DIR` for a development recipe overlay. Keep the d
 The compact mode keeps the reflected footprint in the shared mesh and texture demand system. It renders the selected current product through the main view and uses the normal SSR and environment fallback while its donor is unavailable. The tested route covers one Coastal group. Wider reflection coverage and its lighting and update budgets remain under verification.
 
 Set `reuse_held_image` to `true` in `settings/compact-planar.json` to keep a completed donor image while its unjittered view, exposure, source, light and render pipeline stay identical. The current water pass continues to sample the image. A change requires a new completed donor render before reuse. This option defaults to `false`.
+
+## Placement-only group recipes
+
+Set `placement_bases` to a nonempty list of authored base IDs and omit `terrain` to prepare placement-only references. The `cell` scope uses each placement's 256 m home cell. The `parent` scope takes all four children of an aligned 512 m group. The cooker keeps placement identities, poses, the selected mesh tier, and material and alpha dependencies. Each group includes all relevant storage shards. An edit within a mixed shard can invalidate the group that owns the shard.
+
+These recipes use the same CLI and derived cache service.
+
+```text
+mundus-cook hlod --recipe-root RECIPE_DIR CACHE_DIR settings/forest-hlod.json BASE_PACK MOD_PACK
+```

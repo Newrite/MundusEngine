@@ -34,6 +34,15 @@ impl HlodGroupCell {
         Self::Cell(placement_cell(placement))
     }
 
+    /// Return the aligned 2×2 child coordinates of a representable parent.
+    pub fn child_cells(self) -> Option<[[i128; 2]; 4]> {
+        let Self::Parent([x, z]) = self else {
+            return None;
+        };
+        let (x, z) = (x.checked_mul(2)?, z.checked_mul(2)?);
+        Some([[x, z], [x, z + 1], [x + 1, z], [x + 1, z + 1]])
+    }
+
     /// Return this group's horizontal footprint within the current space.
     pub fn bounds(self, mut space: Bounds) -> Option<Bounds> {
         let (cell, width) = match self {
@@ -901,15 +910,13 @@ fn group_changes(
                     changed_bases,
                 )
             }
-            HlodGroupCell::Parent(cell) => {
-                let changed_children = [0, 1].into_iter().flat_map(|x| {
-                    [0, 1]
-                        .into_iter()
-                        .map(move |z| HlodGroupCell::Cell([cell[0] * 2 + x, cell[1] * 2 + z]))
-                });
+            HlodGroupCell::Parent(_) => {
+                let children = cell
+                    .child_cells()
+                    .expect("indexed parent coordinates are derived from placement cells");
                 let mut placements_changed = false;
                 let mut changed_bases = BTreeSet::new();
-                for child in changed_children {
+                for child in children.map(HlodGroupCell::Cell) {
                     if let Some((placements, bases)) = changes.get(&child) {
                         placements_changed |= *placements;
                         changed_bases.extend(bases.iter().cloned());

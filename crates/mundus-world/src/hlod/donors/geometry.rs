@@ -240,16 +240,11 @@ impl PlacementSource<'_> {
         let (overlapping, owned_cells) = match self {
             Self::Overlapping => (Some(pages.overlapping(scope)), [None; 4]),
             Self::Group(HlodGroupCell::Cell(cell), _) => (None, [Some(cell), None, None, None]),
-            Self::Group(HlodGroupCell::Parent([x, z]), _) => (
+            Self::Group(group @ HlodGroupCell::Parent(_), _) => (
                 None,
-                // A parent clipped to a finite f32 space is well within this range.
-                [
-                    [2 * x, 2 * z],
-                    [2 * x, 2 * z + 1],
-                    [2 * x + 1, 2 * z],
-                    [2 * x + 1, 2 * z + 1],
-                ]
-                .map(Some),
+                group
+                    .child_cells()
+                    .map_or([None; 4], |cells| cells.map(Some)),
             ),
         };
         let page_index = pages.pages();
