@@ -807,7 +807,7 @@ mod tests {
         }
         render.run_schedule(ExtractSchedule);
         assert!(
-            set.current() && accepted.accept(),
+            set.current() && accepted.ready(),
             "surface maps leave raster coverage unchanged"
         );
         let old_texture = render
