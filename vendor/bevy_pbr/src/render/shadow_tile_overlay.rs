@@ -52,6 +52,9 @@ use std::time::Instant;
 #[path = "warm_opaque_shadow.rs"]
 mod warm_opaque_shadow;
 pub use warm_opaque_shadow::WarmOpaqueShadowDraw;
+#[path = "forest_shadow_packet.rs"]
+mod forest_shadow_packet;
+pub use forest_shadow_packet::{ForestShadowMember, ForestShadowPacket, ForestShadowRoster, ForestShadowWork};
 
 /// The layer actually addressed by Bevy's directional shadow binding.
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
@@ -970,6 +973,12 @@ struct OpaqueDraws<'w> {
 
 impl<'w> OpaqueDraws<'w> {
     fn new(world: &'w World, view: Entity) -> Option<Self> {
+        // A packet carrier has different model rows and indexed geometry from its
+        // original stock item. Never issue an exact stock/atlas witness for this pass.
+        if world.get_resource::<ForestShadowPacket>().is_some_and(|packet|
+            world.get_resource::<FrameCount>().is_some_and(|frame| packet.replaces_stock(view, frame.0))) {
+            return None;
+        }
         let stock = StockCommands::get(world)?;
         let pipelines = world.get_resource::<PipelineCache>();
         let support = world

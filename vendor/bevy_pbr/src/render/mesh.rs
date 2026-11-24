@@ -11,6 +11,7 @@ pub use masked_shadow::PreparedMaskedShadowDraw;
 pub(crate) use masked_shadow::supported_raster as supported_shadow_raster;
 pub use paired_cards::{PairedShadowCards, PairedShadowView};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
+pub(crate) use shadow_lods::compatible_static_layout;
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
     RequestStaticMeshPrimary,
@@ -4683,6 +4684,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
         SRes<RenderLightmaps>,
         SRes<MeshMetadataFallbackBuffer>,
         SRes<StaticMeshInstanceBuffers>,
+        Option<SRes<crate::ForestShadowPacket>>,
     );
     type ViewQuery = (Entity, Has<MotionVectorPrepass>, Has<NoIndirectDrawing>);
     type ItemQuery = ();
@@ -4702,6 +4704,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
             lightmaps,
             metadata_fallback_buffer,
             static_instances,
+            shadow_packet,
         ): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
@@ -4712,6 +4715,12 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
 
         let entity = &item.main_entity();
 
+        if TypeId::of::<P>() == TypeId::of::<Shadow>()
+            && let Some(binding) = shadow_packet.and_then(|p| p.into_inner().model(view, *entity))
+        {
+            pass.set_bind_group(I, binding, &[]);
+            return RenderCommandResult::Success;
+        }
         let mesh_asset_id = mesh_instances.mesh_asset_id(*entity);
         match static_instances
             .into_inner()
@@ -4859,6 +4868,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
         SRes<RenderMaterialInstances>,
         Option<SRes<PairedShadowCards>>,
         SRes<bevy_render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>>,
+        Option<SRes<crate::ForestShadowPacket>>,
     );
     type ViewQuery = (Entity, Has<PreprocessBindGroups>);
     type ItemQuery = ();
@@ -4867,9 +4877,14 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
         item: &Shadow,
         (view, preprocess): ROQueryItem<Self::ViewQuery>,
         _: Option<()>,
-        (params, lods, materials, cards, prepared): SystemParamItem<'w, '_, Self::Param>,
+        (params, lods, materials, cards, prepared, packet): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
+        if let Some(packet) = packet
+            && packet.into_inner().record(view, item, pass)
+        {
+            return RenderCommandResult::Success;
+        }
         DrawMesh::render_geometry(
             item,
             None,

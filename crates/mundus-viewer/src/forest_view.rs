@@ -3,6 +3,7 @@
 mod reflection;
 mod sparse;
 mod upper;
+pub(crate) mod shadow;
 
 use std::{
     num::NonZeroU64,

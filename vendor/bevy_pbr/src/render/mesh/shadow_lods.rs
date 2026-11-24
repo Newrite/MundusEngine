@@ -164,7 +164,7 @@ pub(super) fn compatible_static_mesh(
     count > 0 && count < source_count && compatible_static_layout(original, alternate)
 }
 
-pub(super) fn compatible_static_layout(original: &RenderMesh, alternate: &RenderMesh) -> bool {
+pub(crate) fn compatible_static_layout(original: &RenderMesh, alternate: &RenderMesh) -> bool {
     !(original.primitive_topology() != PrimitiveTopology::TriangleList
         || original.layout != alternate.layout
         || original.key_bits.bits() != alternate.key_bits.bits()

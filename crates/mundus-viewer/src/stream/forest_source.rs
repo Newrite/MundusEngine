@@ -35,6 +35,29 @@ impl ForestSourceCoverage {
     }
 }
 
+pub(crate) struct ForestShadowAddress {
+    pub page: PlacementPageId,
+    pub root: Entity,
+    pub draw: usize,
+    pub entity: Entity,
+    pub rows: u32,
+    pub poses: blake3::Hash,
+}
+
+/// Each whole source and the canonical bucket must have the same transforms at
+/// the same multiplicities. Opaque triangles require no draw-order sorting.
+pub(crate) fn shadow_pose_stamp(poses: impl Iterator<Item = bevy::math::Affine3A>) -> blake3::Hash {
+    let mut keys: Vec<_> = poses.map(|p| p.to_cols_array().map(f32::to_bits)).collect();
+    keys.sort_unstable();
+    let mut hash = blake3::Hasher::new();
+    for key in keys {
+        for value in key {
+            hash.update(&value.to_le_bytes());
+        }
+    }
+    hash.finalize()
+}
+
 pub(crate) struct ForestSourceInput<'a> {
     pub source: &'a Arc<PlacementPages>,
     pub authority: [u8; 32],
@@ -349,6 +372,7 @@ impl ForestSourcePartitionBuild {
         let plan = ForestSourcePartition {
             owner: self.owner,
             packet: Arc::downgrade(&self.packet),
+            generation: Arc::new(()),
             parent: self.packet.parent(),
             identity: identity(&self.packet),
             coverage: self.coverage,
@@ -534,6 +558,7 @@ impl ForestResidualGroup {
 pub(crate) struct ForestSourcePartition {
     owner: ForestSourceOwner,
     packet: Weak<NodePacket>,
+    generation: Arc<()>,
     pub parent: HlodNode,
     pub identity: NodePacketIdentity,
     pub coverage: ForestSourceCoverage,
@@ -541,6 +566,62 @@ pub(crate) struct ForestSourcePartition {
 }
 
 impl ForestSourcePartition {
+    /// Stable packed slots for precisely one complete canonical geometry bucket.
+    /// The caller retains these only while this partition generation is current.
+    pub(crate) fn shadow_bucket(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        bucket: usize,
+        limit: usize,
+    ) -> Option<Vec<ForestShadowAddress>> {
+        let room = self.published(stream, request)?;
+        let mut out = Vec::new();
+        for page in &self.pages {
+            let Some(part) = &page.partition else {
+                continue;
+            };
+            let draws = &room.resident.get(&page.id)?.draws;
+            let mut selected = std::collections::BTreeMap::new();
+            for &(draw, member_bucket) in &part.replaced {
+                if member_bucket != bucket {
+                    continue;
+                }
+                if out.len().checked_add(selected.len())? >= limit {
+                    return None;
+                }
+                selected.insert(draw, Vec::new());
+            }
+            if selected.is_empty() {
+                continue;
+            }
+            for row in &draws.mesh_placements {
+                if let Some(rows) = selected.get_mut(&row.draw) {
+                    rows.push(crate::transform(row.record.pose).compute_affine());
+                }
+            }
+            for (draw, poses) in selected {
+                let rows = draw_instances(draws, draw);
+                if poses.len() != rows as usize {
+                    return None;
+                }
+                out.push(ForestShadowAddress {
+                    page: page.id,
+                    root: page.root,
+                    draw,
+                    entity: draws.assets.get(draw)?.0,
+                    rows,
+                    poses: shadow_pose_stamp(poses.into_iter()),
+                });
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub(crate) fn generation(&self) -> &Arc<()> {
+        &self.generation
+    }
+
     /// Revalidate page-generation anchors without visiting placement rows or draws.
     pub(crate) fn is_current(&self, stream: &Stream, current: HlodRequest) -> bool {
         self.published(stream, current).is_some()

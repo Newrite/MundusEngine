@@ -2866,10 +2866,11 @@ pub fn queue_shadows(
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
     frame: Res<FrameCount>,
-    mut static_depth: Option<ResMut<StaticShadowPlans>>,
+    replacement: (Option<ResMut<StaticShadowPlans>>, Option<ResMut<crate::ForestShadowPacket>>),
     mut static_coverage: Local<ShadowQueueCoverage>,
     mut restored: Local<MainEntityHashMap<Entity>>,
 ) {
+    let (mut static_depth, mut forest) = replacement;
     let queue_inputs = StockShadowQueue {
         meshes: &render_mesh_instances,
         materials: &render_materials,
@@ -2911,7 +2912,12 @@ pub fn queue_shadows(
 
         let ready =
             directional_shadow_source::queued_seed(static_depth.as_deref(), view_entity, frame.0);
-        let coverage = ready.map(|(seed, _)| &seed.covered);
+        // The exact atlas has first ownership of its view. A forest packet keeps one
+        // ordinary phase carrier to reuse the stock view, pipeline and pass bindings.
+        let forest_coverage = forest.as_deref_mut().and_then(|packet|
+            packet.commit(view_entity, frame.0, ready.is_none())
+        );
+        let coverage = ready.map(|(seed, _)| &seed.covered).or(forest_coverage);
         restored.clear();
         let mut removed_binned = 0_u32;
         static_coverage.update(
@@ -2975,12 +2981,12 @@ pub fn queue_shadows(
                 restored_visible += 1;
             }
         }
-        if ready.is_some() || restored_visible != 0 {
+        if ready.is_some() || forest_coverage.is_some() || restored_visible != 0 {
             let cascade = extracted_view_light.retained_view_entity.subview_index;
             tracing::debug!(frame = frame.0, view = ?view_entity,
                 retained = ?extracted_view_light.retained_view_entity,
                 generation = ?ready.map(|(_, generation)| generation.revision),
-                removed_binned, skipped, restored_visible, "directional C{cascade} source queue");
+                approximate_forest = forest_coverage.is_some(), removed_binned, skipped, restored_visible, "directional C{cascade} source queue");
         }
     }
     static_coverage.finish();

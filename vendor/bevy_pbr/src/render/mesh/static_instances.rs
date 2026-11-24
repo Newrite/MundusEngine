@@ -484,6 +484,24 @@ impl StaticMeshInstanceBuffers {
         Self::prepared_depth_source(group)
     }
 
+    /// Borrow a prepared immutable static model binding for the same physical storage owner.
+    /// Shaders using this binding must consume exactly this group's world-space rows.
+    pub(crate) fn opaque_packet_rows(
+        &self,
+        owner: MainEntity,
+        poses: &Weak<[Affine3A]>,
+        expected: crate::OpaqueShadowSource,
+    ) -> Option<(BindGroup, core::ops::Range<u32>)> {
+        if self.depth_source_with_poses(owner, poses)? != expected {
+            return None;
+        }
+        let group = self.groups.get(&owner)?;
+        Some((
+            (*group.prepared.as_ref().ok()?.bind_group).clone(),
+            group.range.clone(),
+        ))
+    }
+
     /// Whether a queued entity belongs to the static model path, including pending groups.
     pub fn contains_group(&self, entity: MainEntity) -> bool {
         self.groups.contains_key(&entity) || self.ranges.contains_key(&entity)

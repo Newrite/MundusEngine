@@ -1027,6 +1027,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some((policy, output)) = forest {
         forest_startup::install(&mut app, &vfs, policy, output)?;
     }
+    if let Some(packet) = settings.static_shadow_lod.as_ref().and_then(|lod| lod.forest_shadow_packet.as_ref()) {
+        forest_view::shadow::install(&mut app, packet.clone())?;
+    }
     if let Some((policy, lower, output)) = forest_tiers {
         forest_tier_startup::install(&mut app, &vfs, policy, lower, output)?;
     }

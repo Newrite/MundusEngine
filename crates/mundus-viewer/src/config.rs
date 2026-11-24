@@ -537,6 +537,8 @@ pub struct StaticShadowLod {
     /// Choose from current authored tiers using this shadow view's light-space texel and sun elevation.
     #[serde(default)]
     pub independent_resident_lods: bool,
+    /// Optional approximate 128/256 opaque forest packet in the primary C3 pass.
+    pub forest_shadow_packet: Option<ForestShadowPacketPolicy>,
     /// Select the primary C3 mesh candidates before view preparation and shadow queueing.
     #[serde(default)]
     pub primary_c3_lod_before_queue: bool,
@@ -572,6 +574,20 @@ pub(crate) struct MainForestDistanceLod {
     pub(crate) category: String,
     pub(crate) lod1_distance_m: f32,
     pub(crate) lod2_distance_m: f32,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestShadowPacketPolicy {
+    pub mesh_id: String,
+    pub child_distance_m: f64,
+    pub min_sun_elevation_degrees: f32,
+    pub parent_distance_m: f64,
+    pub max_source_draws: NonZeroU32,
+    pub max_rows: NonZeroU32,
+    pub offer: bool,
+    /// Native restore control, counted only after physical indexed packet draws.
+    pub revoke_after: Option<NonZeroU32>,
 }
 
 impl StaticShadowLod {
@@ -1205,6 +1221,9 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
+            if lod.forest_shadow_packet.is_some() && !(lod.primary_c3_lod_before_queue || lod.independent_resident_lods) {
+                return Err("forest_shadow_packet requires a current pre-queue primary C3 selector".into());
+            }
             if let Some(target) = &lod.selected_opaque_c3 {
                 let allowed = lod.cooked_upload.is_some_and(|upload| {
                     let Some(raster) = upload.raster else {
