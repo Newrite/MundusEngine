@@ -1,13 +1,16 @@
 //! Transient light-query hits from the owner's persistent spatial hierarchy.
 //! The renderer retains ordinary visibility predicates and stock fallbacks.
 use crate::directional_shadow_candidates::DirectionalShadowView;
-use bevy_camera::primitives::Frustum;
+use bevy_camera::primitives::{Frustum, Sphere};
 use bevy_ecs::{
     entity::{EntityHashMap, EntityHashSet},
     prelude::*,
     system::SystemParam,
 };
 use std::collections::BTreeMap;
+
+mod local_visibility;
+pub use local_visibility::{LocalShadowVisibility, LocalShadowWork};
 
 /// A rigid bounded draw indexed by this page. Independent of replacement geometry.
 #[derive(Component)]
@@ -44,11 +47,30 @@ pub struct PrepareShadowCasterCuts;
 #[derive(Resource, Default)]
 pub struct ShadowCasterCuts {
     pub(crate) directional: BTreeMap<DirectionalShadowView, DirectionalCut>,
+    pub(crate) local: BTreeMap<LocalShadowMap, DirectionalCut>,
+    local_work: BTreeMap<LocalShadowMap, LocalShadowWork>,
+}
+
+/// A local shadow map is shared by all cameras seeing its light.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum LocalShadowMap {
+    Point(Entity),
+    Spot(Entity),
+}
+
+impl LocalShadowMap {
+    fn faces(self) -> usize {
+        match self {
+            Self::Point(_) => 6,
+            Self::Spot(_) => 1,
+        }
+    }
 }
 
 pub(crate) struct DirectionalCut {
     frusta: Vec<Frustum>,
     domains: EntityHashMap<PageCut>,
+    range_sphere: Option<[f32; 4]>,
 }
 
 struct PageCut {
@@ -69,41 +91,96 @@ impl ShadowCasterCuts {
         frusta: &[Frustum],
         domain: Entity,
         generation: u64,
-        mut pages: Vec<(Entity, u8)>,
+        pages: Vec<(Entity, u8)>,
     ) -> bool {
-        let Some(full) = lane_mask(frusta.len()) else {
-            self.directional.remove(&view);
-            return false;
-        };
-        let cut = self
-            .directional
-            .entry(view)
-            .or_insert_with(|| DirectionalCut {
-                frusta: frusta.to_vec(),
-                domains: Default::default(),
-            });
-        if !cut.matches(frusta) {
-            cut.domains.clear();
-            cut.frusta = frusta.to_vec();
-        }
-        cut.domains.remove(&domain);
-        pages.sort_unstable_by_key(|(page, _)| *page);
-        if pages
-            .iter()
-            .any(|(_, mask)| *mask == 0 || mask & !full != 0)
-            || pages.windows(2).any(|pair| pair[0].0 == pair[1].0)
-        {
-            return false;
-        }
-        cut.domains.insert(
+        publish(
+            &mut self.directional,
+            view,
+            frusta,
+            None,
             domain,
-            PageCut {
-                generation,
-                hits: pages,
-            },
-        );
-        true
+            generation,
+            pages,
+        )
     }
+
+    /// Exact visibility work from the most recent check for this physical light.
+    pub fn local_work(&self, map: LocalShadowMap) -> Option<&LocalShadowWork> {
+        self.local_work.get(&map)
+    }
+
+    /// Publish a room's complete intersecting local-light pages. Point masks use
+    /// the stock cube-face order and spot masks use bit zero. Both include the
+    /// near and far planes. The consumer checks the actual frusta and range sphere.
+    pub fn publish_local(
+        &mut self,
+        map: LocalShadowMap,
+        frusta: &[Frustum],
+        sphere: &Sphere,
+        domain: Entity,
+        generation: u64,
+        pages: Vec<(Entity, u8)>,
+    ) -> bool {
+        if frusta.len() != map.faces()
+            || !sphere.center.is_finite()
+            || !sphere.radius.is_finite()
+            || sphere.radius < 0.
+        {
+            self.local.remove(&map);
+            return false;
+        }
+        publish(
+            &mut self.local,
+            map,
+            frusta,
+            Some(sphere.center.extend(sphere.radius).to_array()),
+            domain,
+            generation,
+            pages,
+        )
+    }
+}
+
+fn publish<K: Ord>(
+    cuts: &mut BTreeMap<K, DirectionalCut>,
+    key: K,
+    frusta: &[Frustum],
+    range_sphere: Option<[f32; 4]>,
+    domain: Entity,
+    generation: u64,
+    mut pages: Vec<(Entity, u8)>,
+) -> bool {
+    let Some(full) = lane_mask(frusta.len()) else {
+        cuts.remove(&key);
+        return false;
+    };
+    let cut = cuts.entry(key).or_insert_with(|| DirectionalCut {
+        frusta: frusta.to_vec(),
+        domains: Default::default(),
+        range_sphere,
+    });
+    if !cut.matches(frusta) || cut.range_sphere != range_sphere {
+        cut.range_sphere = range_sphere;
+        cut.domains.clear();
+        cut.frusta = frusta.to_vec();
+    }
+    cut.domains.remove(&domain);
+    pages.sort_unstable_by_key(|(page, _)| *page);
+    if pages
+        .iter()
+        .any(|(_, mask)| *mask == 0 || mask & !full != 0)
+        || pages.windows(2).any(|pair| pair[0].0 == pair[1].0)
+    {
+        return false;
+    }
+    cut.domains.insert(
+        domain,
+        PageCut {
+            generation,
+            hits: pages,
+        },
+    );
+    true
 }
 
 fn lane_mask(count: usize) -> Option<u8> {

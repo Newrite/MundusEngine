@@ -566,33 +566,15 @@ pub fn check_point_light_mesh_visibility(
         &mut VisibleMeshEntities,
         Option<&RenderLayers>,
     )>,
-    mut visible_entity_query: Query<
-        (
-            Entity,
-            &InheritedVisibility,
-            &mut ViewVisibility,
-            Option<&RenderLayers>,
-            Option<&Aabb>,
-            Option<&GlobalTransform>,
-            Has<VisibilityRange>,
-            Has<NoFrustumCulling>,
-        ),
-        (
-            Without<NotShadowCaster>,
-            Without<DirectionalLight>,
-            Without<NoCpuCulling>,
-            With<Mesh3d>,
-        ),
-    >,
+    mut spatial: shadow_spatial::LocalShadowVisibility,
     mut camera_query: Query<(Entity, &RenderTarget), With<Camera>>,
     mut shadow_lod_origin_query: Query<Entity, With<ShadowLodOrigin>>,
     mut point_and_spot_light_query: Query<Entity, Or<(With<PointLight>, With<SpotLight>)>>,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
-    mut cubemap_visible_entities_queue: Local<Parallel<[Vec<Entity>; 6]>>,
-    mut spot_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
     mut checked_lights: Local<EntityHashSet>,
 ) {
     checked_lights.clear();
+    spatial.begin();
 
     let shadow_lod_origin = get_shadow_lod_origin(
         camera_query.transmute_lens_filtered(),
@@ -627,80 +609,15 @@ pub fn check_point_light_mesh_visibility(
                     radius: point_light.range,
                 };
 
-                visible_entity_query.par_iter_mut().for_each_init(
-                    || cubemap_visible_entities_queue.borrow_local_mut(),
-                    |cubemap_visible_entities_local_queue,
-                     (
-                        entity,
-                        inherited_visibility,
-                        mut view_visibility,
-                        maybe_entity_mask,
-                        maybe_aabb,
-                        maybe_transform,
-                        has_visibility_range,
-                        has_no_frustum_culling,
-                    )| {
-                        if !inherited_visibility.get() {
-                            return;
-                        }
-                        let entity_mask = maybe_entity_mask.unwrap_or_default();
-                        if !view_mask.intersects(entity_mask) {
-                            return;
-                        }
-                        if has_visibility_range
-                            && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                                shadow_lod_origin.is_none_or(|shadow_lod_origin| {
-                                    !visible_entity_ranges
-                                        .entity_is_in_range_of_view(entity, shadow_lod_origin)
-                                })
-                            })
-                        {
-                            return;
-                        }
-
-                        // If we have an aabb and transform, do frustum culling
-                        if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
-                            let model_to_world = transform.affine();
-                            // Do a cheap sphere vs obb test to prune out most meshes outside the sphere of the light
-                            if !has_no_frustum_culling
-                                && !light_sphere.intersects_obb(aabb, &model_to_world)
-                            {
-                                return;
-                            }
-
-                            for (frustum, visible_entities) in cubemap_frusta
-                                .iter()
-                                .zip(cubemap_visible_entities_local_queue.iter_mut())
-                            {
-                                if has_no_frustum_culling
-                                    || frustum.intersects_obb(aabb, &model_to_world, true, true)
-                                {
-                                    view_visibility.set_visible();
-                                    visible_entities.push(entity);
-                                }
-                            }
-                        } else {
-                            view_visibility.set_visible();
-                            for visible_entities in cubemap_visible_entities_local_queue.iter_mut()
-                            {
-                                visible_entities.push(entity);
-                            }
-                        }
-                    },
+                spatial.check(
+                    shadow_spatial::LocalShadowMap::Point(light_entity),
+                    &cubemap_frusta.frusta,
+                    light_sphere,
+                    view_mask,
+                    visible_entity_ranges,
+                    shadow_lod_origin,
+                    cubemap_visible_entities.iter_mut(),
                 );
-
-                // Collect the entities from each parallel queue.
-                for (view_dest_index, view_dest) in cubemap_visible_entities.iter_mut().enumerate()
-                {
-                    view_dest.entities.clear();
-                    for thread_entity_queue in cubemap_visible_entities_queue.iter_mut() {
-                        view_dest
-                            .entities
-                            .append(&mut thread_entity_queue[view_dest_index]);
-                    }
-                    view_dest.shrink();
-                    view_dest.entities.sort_unstable();
-                }
             }
 
             // Spot lights
@@ -718,70 +635,19 @@ pub fn check_point_light_mesh_visibility(
                     radius: point_light.range,
                 };
 
-                visible_entity_query.par_iter_mut().for_each_init(
-                    || spot_visible_entities_queue.borrow_local_mut(),
-                    |spot_visible_entities_local_queue,
-                     (
-                        entity,
-                        inherited_visibility,
-                        mut view_visibility,
-                        maybe_entity_mask,
-                        maybe_aabb,
-                        maybe_transform,
-                        has_visibility_range,
-                        has_no_frustum_culling,
-                    )| {
-                        if !inherited_visibility.get() {
-                            return;
-                        }
-
-                        let entity_mask = maybe_entity_mask.unwrap_or_default();
-                        if !view_mask.intersects(entity_mask) {
-                            return;
-                        }
-                        // Check visibility ranges.
-                        if has_visibility_range
-                            && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                                shadow_lod_origin.is_none_or(|shadow_lod_origin| {
-                                    !visible_entity_ranges
-                                        .entity_is_in_range_of_view(entity, shadow_lod_origin)
-                                })
-                            })
-                        {
-                            return;
-                        }
-
-                        if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
-                            let model_to_world = transform.affine();
-                            // Do a cheap sphere vs obb test to prune out most meshes outside the sphere of the light
-                            if !has_no_frustum_culling
-                                && !light_sphere.intersects_obb(aabb, &model_to_world)
-                            {
-                                return;
-                            }
-
-                            if has_no_frustum_culling
-                                || frustum.intersects_obb(aabb, &model_to_world, true, true)
-                            {
-                                view_visibility.set_visible();
-                                spot_visible_entities_local_queue.push(entity);
-                            }
-                        } else {
-                            view_visibility.set_visible();
-                            spot_visible_entities_local_queue.push(entity);
-                        }
-                    },
+                spatial.check(
+                    shadow_spatial::LocalShadowMap::Spot(light_entity),
+                    std::slice::from_ref(frustum),
+                    light_sphere,
+                    view_mask,
+                    visible_entity_ranges,
+                    shadow_lod_origin,
+                    std::iter::once(&mut *visible_entities),
                 );
-
-                visible_entities.entities.clear();
-                for thread_entity_queue in spot_visible_entities_queue.iter_mut() {
-                    visible_entities.entities.append(thread_entity_queue);
-                }
-                visible_entities.shrink();
-                visible_entities.entities.sort_unstable();
             }
         }
     }
+    spatial.end();
 }
 
 /// Determines the LOD origin for spot and point light shadow maps.

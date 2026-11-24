@@ -1,17 +1,20 @@
-//! Publish conservative rigid page candidates for each physical directional eye.
-use std::collections::{BTreeMap, BTreeSet};
+//! Publish conservative rigid page candidates for each physical shadow map.
+use std::{
+    any::TypeId,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use bevy::{
     camera::{
-        primitives::{Aabb, CascadesFrusta, Frustum},
-        visibility::NoAutoAabb,
+        primitives::{Aabb, CascadesFrusta, CubemapFrusta, Frustum, Sphere},
+        visibility::{NoAutoAabb, VisibleEntities},
     },
     light::{
         SimulationLightSystems,
         directional_shadow_candidates::{DirectionalShadowCandidateScopes, DirectionalShadowView},
         shadow_spatial::{
-            PrepareShadowCasterCuts, ShadowCasterCuts, ShadowCasterPage, ShadowPageDomain,
-            ShadowSpatialGeneration,
+            LocalShadowMap, PrepareShadowCasterCuts, ShadowCasterCuts, ShadowCasterPage,
+            ShadowPageDomain, ShadowSpatialGeneration,
         },
     },
     math::{Affine3A, DVec3, Vec3A},
@@ -39,7 +42,9 @@ impl PageCasters {
 pub(crate) fn install(app: &mut App) {
     app.add_systems(
         PostUpdate,
-        (register, publish).chain().in_set(PrepareShadowCasterCuts),
+        (register, (publish, publish_local))
+            .chain()
+            .in_set(PrepareShadowCasterCuts),
     )
     .add_systems(
         PostUpdate,
@@ -70,12 +75,32 @@ fn contains(envelope: (DVec3, DVec3), caster: &Aabb) -> bool {
         && (center + half).cmple(envelope.1).all()
 }
 
-/// Reuse the stock OBB/frustum test with its disabled light near plane. Round
+/// Reuse each light type's stock OBB/frustum near-plane policy. Round
 /// the enclosing box outwards after converting its center back to f32.
-fn lanes(bounds: Bounds, mask: u8, frusta: &[Frustum]) -> u8 {
+fn lanes(bounds: Bounds, mask: u8, frusta: &[Frustum], sphere: Option<&Sphere>) -> u8 {
     let Some((lo, hi)) = envelope(bounds) else {
         return mask;
     };
+    if let Some(sphere) = sphere {
+        // A stock sphere/OBB test accepts when the member center is within
+        // range + its projected half extent. Every certified member center lies
+        // in this box, and its half diagonal is no greater than the box's.
+        // Use f64 and retain the stock path if f32 dot products could overflow.
+        let light = sphere.center.as_dvec3();
+        let distance = (lo - light).max(light - hi).max(DVec3::ZERO).length();
+        let extent = (hi - lo).length() * 0.5;
+        let limit = f64::from(sphere.radius) + extent;
+        let magnitude = (hi - light)
+            .abs()
+            .max((lo - light).abs())
+            .max_element()
+            .max(limit);
+        if magnitude < f64::from(f32::MAX).sqrt() * 0.25
+            && distance > limit + magnitude.max(1.) * (32. * f64::from(f32::EPSILON))
+        {
+            return 0;
+        }
+    }
     let center = ((lo + hi) * 0.5).as_vec3a();
     let extent = (center.as_dvec3() - lo)
         .max(hi - center.as_dvec3())
@@ -91,7 +116,7 @@ fn lanes(bounds: Bounds, mask: u8, frusta: &[Frustum]) -> u8 {
     let mut surviving = mask;
     for (i, frustum) in frusta.iter().enumerate() {
         if mask & (1 << i) != 0
-            && !frustum.intersects_obb(&bounds, &Affine3A::IDENTITY, false, true)
+            && !frustum.intersects_obb(&bounds, &Affine3A::IDENTITY, sphere.is_some(), true)
         {
             surviving &= !(1 << i);
         }
@@ -182,12 +207,19 @@ pub(super) fn register(
 }
 
 impl PageRoom {
-    fn directional_cut(&self, frusta: &[Frustum]) -> Vec<(Entity, u8)> {
+    fn current_domain(&self, root: Entity, transforms: &Query<&GlobalTransform>) -> bool {
+        !self.spatial.roots.is_empty()
+            && transforms
+                .get(root)
+                .is_ok_and(|t| t.affine() == Affine3A::IDENTITY)
+    }
+
+    fn shadow_cut(&self, frusta: &[Frustum], sphere: Option<&Sphere>) -> Vec<(Entity, u8)> {
         let mut selected = Vec::new();
         let mask = ((1u16 << frusta.len()) - 1) as u8;
         self.index.visit_lanes(
             mask,
-            |bounds, mask| lanes(bounds, mask, frusta),
+            |bounds, mask| lanes(bounds, mask, frusta, sphere),
             |i| self.source.descriptor(i).bounds,
             |i, mask| {
                 if let Some(&page) = self.spatial.roots.get(&self.source.descriptor(i).id) {
@@ -210,11 +242,7 @@ fn publish(
         let Some(pages) = room.pages.as_ref() else {
             continue;
         };
-        if pages.spatial.roots.is_empty()
-            || !transforms
-                .get(room.root)
-                .is_ok_and(|t| t.affine() == Affine3A::IDENTITY)
-        {
+        if !pages.current_domain(room.root, &transforms) {
             continue;
         }
         for (light, sun, cascades) in &lights {
@@ -230,7 +258,67 @@ fn publish(
                     frusta,
                     room.root,
                     pages.spatial.generation,
-                    pages.directional_cut(frusta),
+                    pages.shadow_cut(frusta, None),
+                );
+            }
+        }
+    }
+}
+
+/// Cluster assignment has already selected the physical lights used by cameras.
+fn publish_local(
+    stream: Res<Stream>,
+    transforms: Query<&GlobalTransform>,
+    visible: Query<&VisibleEntities>,
+    points: Query<(&PointLight, &GlobalTransform, &CubemapFrusta)>,
+    spots: Query<(&SpotLight, &GlobalTransform, &Frustum)>,
+    mut cuts: ResMut<ShadowCasterCuts>,
+    mut checked: Local<bevy::ecs::entity::EntityHashSet>,
+) {
+    checked.clear();
+    let mut publish = |map, frusta: &[Frustum], pose: &GlobalTransform, range| {
+        let sphere = Sphere {
+            center: pose.translation().into(),
+            radius: range,
+        };
+        for room in stream.resident.values() {
+            if let Some(pages) = &room.pages
+                && pages.current_domain(room.root, &transforms)
+            {
+                cuts.publish_local(
+                    map,
+                    frusta,
+                    &sphere,
+                    room.root,
+                    pages.spatial.generation,
+                    pages.shadow_cut(frusta, Some(&sphere)),
+                );
+            }
+        }
+    };
+    for view in &visible {
+        for &light in view.get(TypeId::of::<bevy::light::cluster::ClusterVisibilityClass>()) {
+            if !checked.insert(light) {
+                continue;
+            }
+            if let Ok((point, pose, faces)) = points.get(light)
+                && point.shadow_maps_enabled
+            {
+                publish(
+                    LocalShadowMap::Point(light),
+                    &faces.frusta,
+                    pose,
+                    point.range,
+                );
+            }
+            if let Ok((spot, pose, frustum)) = spots.get(light)
+                && spot.shadow_maps_enabled
+            {
+                publish(
+                    LocalShadowMap::Spot(light),
+                    std::slice::from_ref(frustum),
+                    pose,
+                    spot.range,
                 );
             }
         }
@@ -240,7 +328,33 @@ fn publish(
 fn trace_work(
     lights: Query<(Entity, &CascadesFrusta)>,
     stats: Res<DirectionalShadowCandidateScopes>,
+    local: Res<ShadowCasterCuts>,
+    local_lights: Query<
+        (Entity, Has<PointLight>, Has<SpotLight>),
+        Or<(With<PointLight>, With<SpotLight>)>,
+    >,
 ) {
+    for (entity, point, spot) in &local_lights {
+        for map in [
+            point.then_some(LocalShadowMap::Point(entity)),
+            spot.then_some(LocalShadowMap::Spot(entity)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(work) = local.local_work(map) {
+                debug!(
+                    ?map,
+                    hit_pages = work.hit_pages,
+                    fallback_pages = work.fallback_pages,
+                    member_visits = work.member_visits,
+                    stock_visits = work.stock_visits,
+                    frustum_tests = work.frustum_tests,
+                    "local page caster work"
+                );
+            }
+        }
+    }
     for (light, cascades) in &lights {
         for &camera in cascades.frusta.keys() {
             if let Some(work) = stats.stats(DirectionalShadowView { camera, light }) {
@@ -308,7 +422,7 @@ mod tests {
         let mut hits = Vec::new();
         index.visit_lanes(
             3,
-            |bounds, mask| lanes(bounds, mask, &frusta),
+            |bounds, mask| lanes(bounds, mask, &frusta, None),
             |i| {
                 reads.borrow_mut().push(i);
                 box_at(i)
@@ -323,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn cooked_rigid_pages_match_stock_for_main_and_reflected_cascades() {
+    fn cooked_rigid_pages_match_stock_for_directional_eyes_and_local_maps() {
         let (_fixture, mut app, space) =
             cooked_viewer_placements("sculpture-east", None, |_, template| {
                 [100., 101., 600., 601., 1100., 1101.]
@@ -394,6 +508,77 @@ mod tests {
             .get::<bevy::camera::visibility::RenderLayers>(entities[0])
             .unwrap()
             .clone();
+        let point = app
+            .world_mut()
+            .spawn((
+                PointLight {
+                    range: 25.,
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                GlobalTransform::from_translation(Vec3::new(600., 1., 15.)),
+                Transform::from_xyz(600., 1., 15.),
+                ViewVisibility::VISIBLE,
+                layers.clone(),
+            ))
+            .id();
+        let spot = app
+            .world_mut()
+            .spawn((
+                SpotLight {
+                    range: 25.,
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                GlobalTransform::from_translation(Vec3::new(100., 1., 15.)),
+                Transform::from_xyz(100., 1., 15.),
+                ViewVisibility::VISIBLE,
+                layers.clone(),
+            ))
+            .id();
+        for camera in [eye, mirror] {
+            let mut visible = VisibleEntities::default();
+            for light in [point, spot] {
+                visible.push(
+                    light,
+                    TypeId::of::<bevy::light::cluster::ClusterVisibilityClass>(),
+                );
+            }
+            app.world_mut().entity_mut(camera).insert(visible);
+        }
+        app.world_mut()
+            .run_system_once(bevy::light::update_point_light_frusta)
+            .unwrap();
+        app.world_mut()
+            .run_system_once(bevy::light::update_spot_light_frusta)
+            .unwrap();
+        app.world_mut()
+            .run_system_once(bevy::light::check_point_light_mesh_visibility)
+            .unwrap();
+        let local_lists = |world: &World| {
+            use bevy::camera::visibility::{CubemapVisibleEntities, VisibleMeshEntities};
+            let cube = world.get::<CubemapVisibleEntities>(point).unwrap();
+            let mut lists = cube
+                .iter()
+                .map(|face| face.entities.clone())
+                .collect::<Vec<_>>();
+            lists.push(
+                world
+                    .get::<VisibleMeshEntities>(spot)
+                    .unwrap()
+                    .entities
+                    .clone(),
+            );
+            lists
+        };
+        let local_stock = local_lists(app.world());
+        assert!(
+            local_stock[..6]
+                .iter()
+                .any(|face| face.contains(&entities[1]))
+        );
+        assert!(local_stock[6].contains(&entities[0]));
+
         let sun = app
             .world_mut()
             .spawn((
@@ -448,10 +633,26 @@ mod tests {
         install(&mut app);
         app.add_systems(
             PostUpdate,
-            check_dir_light_mesh_visibility.in_set(SimulationLightSystems::CheckLightVisibility),
+            (
+                check_dir_light_mesh_visibility,
+                bevy::light::check_point_light_mesh_visibility,
+            )
+                .in_set(SimulationLightSystems::CheckLightVisibility),
         );
         app.world_mut().run_schedule(PostUpdate);
         assert_eq!(lists(app.world()), stock);
+        assert_eq!(local_lists(app.world()), local_stock);
+        for map in [LocalShadowMap::Point(point), LocalShadowMap::Spot(spot)] {
+            let work = app
+                .world()
+                .resource::<ShadowCasterCuts>()
+                .local_work(map)
+                .unwrap();
+            assert_eq!(
+                (work.member_visits, work.hit_pages, work.fallback_pages),
+                (1, 1, 0)
+            );
+        }
         assert!(
             entities
                 .iter()
