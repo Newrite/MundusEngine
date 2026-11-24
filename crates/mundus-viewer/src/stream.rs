@@ -3831,6 +3831,7 @@ mod tests {
                 water: Some(settings),
                 ..default()
             });
+        crate::memory::install(&mut app, default());
         water::install(&mut app, settings);
         let world = app.world_mut();
         world.spawn((Window::default(), PrimaryWindow));
@@ -3920,7 +3921,7 @@ mod tests {
         room.revision = room.requested_revision;
         app.update();
         let current = app.world().get::<PlanarWaterReceiver>(eye).unwrap().0;
-        assert_eq!(current.mirror, first.mirror);
+        assert_ne!(current.mirror, first.mirror);
         assert_eq!(current.mirror_target, first.mirror_target);
         assert!(current.revision > first.revision);
         assert_eq!(
@@ -3930,6 +3931,19 @@ mod tests {
                 .0,
             current
         );
+
+        let look_away = pose.looking_at(Vec3::new(0., 4., 16.), Vec3::Y);
+        app.world_mut().entity_mut(eye).insert(look_away);
+        app.update();
+        assert!(app.world().resource::<water::Mirror>().demand().is_none());
+        assert!(app.world().get::<PlanarWaterReceiver>(eye).is_none());
+        assert!(app.world().get::<Camera>(current.mirror).is_none());
+        app.world_mut().entity_mut(eye).insert(pose);
+        app.update();
+        let resumed = app.world().get::<PlanarWaterReceiver>(eye).unwrap().0;
+        assert_ne!(resumed.mirror, current.mirror);
+        assert_eq!(resumed.mirror_target, current.mirror_target);
+        assert!(resumed.revision > current.revision);
     }
 
     fn empty_test_room(root: Entity, layer: usize) -> Resident {

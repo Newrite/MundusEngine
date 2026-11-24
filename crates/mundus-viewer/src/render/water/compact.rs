@@ -428,6 +428,7 @@ mod tests {
         assert_eq!(target_size(UVec2::ZERO, policy), None);
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        crate::memory::install(&mut app, default());
         super::super::install(&mut app, settings);
         assert!(app.world().contains_resource::<Policy>());
         assert!(app.world().contains_resource::<super::super::Mirror>());

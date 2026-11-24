@@ -1,8 +1,15 @@
 //! One horizontal water plane per main eye. The mirror owns its target and the
 //! receiver samples only an opaque export written earlier in the same render graph.
 use super::MainEye;
-use crate::{Pilot, config::ExteriorWater, stream::Stream, texture::TextureView};
+use crate::{
+    Pilot,
+    config::ExteriorWater,
+    memory::{Account, BackingKind, Consumer, Lease, Memory},
+    stream::Stream,
+    texture::TextureView,
+};
 use bevy::{
+    asset::{AssetId, RenderAssetUsages},
     camera::{
         CameraProjection, Exposure, Hdr, RenderTarget,
         primitives::Aabb,
@@ -16,7 +23,11 @@ use bevy::{
     },
     prelude::*,
     render::{
-        render_resource::{TextureFormat, TextureUsages},
+        ExtractSchedule, MainWorld, RenderApp,
+        render_asset::{AssetExtractionSystems, ExtractedAssets, RenderAssets},
+        render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
+        renderer::RenderQueue,
+        texture::GpuImage,
         view::{NoIndirectDrawing, Tonemapping},
     },
     window::PrimaryWindow,
@@ -65,10 +76,26 @@ struct ScreenOwner {
     generation: u64,
 }
 
-#[derive(Resource, Default)]
+struct MirrorProducer {
+    camera: Option<Entity>,
+    target: Handle<Image>,
+    size: UVec2,
+    lease: Lease,
+}
+
+struct RetiredTarget {
+    id: AssetId<Image>,
+    unused_extracted: bool,
+    lease: Lease,
+}
+
+#[derive(Resource)]
 pub(crate) struct Mirror {
     request: Option<MirrorRequest>,
-    producer: Option<(Entity, Handle<Image>, UVec2)>,
+    producer: Option<MirrorProducer>,
+    retired_targets: Vec<RetiredTarget>,
+    memory: Account,
+    budget_denied: bool,
     depth: Option<(
         crate::config::MirrorShadowRetention,
         Option<crate::config::MirrorShadowCensus>,
@@ -91,8 +118,25 @@ pub(crate) struct ForestCapture {
 }
 
 impl Mirror {
+    fn new(memory: Account, forest_hlod: bool) -> Self {
+        Self {
+            request: None,
+            producer: None,
+            retired_targets: Vec::new(),
+            memory,
+            budget_denied: false,
+            depth: None,
+            owner: None,
+            generation: 0,
+            forest_hlod,
+        }
+    }
+
     pub(crate) fn demand(&self) -> Option<&TextureView> {
-        self.request.as_ref().map(|request| &request.demand)
+        self.request
+            .as_ref()
+            .filter(|_| !self.budget_denied)
+            .map(|request| &request.demand)
     }
 
     pub(crate) fn forest_capture(&self) -> Option<ForestCapture> {
@@ -102,26 +146,65 @@ impl Mirror {
     pub(crate) fn ordinary_capture(&self) -> Option<ForestCapture> {
         let request = self.request.as_ref()?;
         let owner = self.owner.as_ref()?;
-        let (mirror, target, size) = self.producer.as_ref()?;
-        if owner.room.0 != request.root || request.size != *size {
+        let producer = self.producer.as_ref()?;
+        if owner.room.0 != request.root || request.size != producer.size {
             return None;
         }
+        let size = producer.size;
         let mut projection = request.projection.clone();
         projection.update(size.x as f32, size.y as f32);
         Some(ForestCapture {
             link: PlanarWaterLink {
                 eye: owner.eye,
-                mirror: *mirror,
+                mirror: producer.camera?,
                 eye_target: owner.target,
-                mirror_target: target.id(),
+                mirror_target: producer.target.id(),
                 revision: self.generation,
                 plane_height: request.height,
             },
             root: request.root,
             pose: request.pose,
-            size: *size,
+            size,
             projection,
         })
+    }
+
+    fn suspend(
+        &mut self,
+        eye: Entity,
+        has_receiver: bool,
+        commands: &mut Commands,
+    ) {
+        if self.owner.take().is_some()
+            && let Some((_, _, depth)) = &self.depth
+        {
+            depth.retire();
+        }
+        if has_receiver {
+            commands.entity(eye).remove::<PlanarWaterReceiver>();
+        }
+        if let Some(producer) = &mut self.producer
+            && let Some(camera) = producer.camera.take()
+        {
+            // Camera-owned depth and HDR attachments leave with the camera.
+            commands.entity(camera).despawn();
+            trace!(target_id = ?producer.target.id(), "park planar target");
+        }
+    }
+
+    fn retire_target(&mut self, commands: &mut Commands, reason: &'static str) {
+        if let Some(MirrorProducer { camera, target, mut lease, .. }) = self.producer.take() {
+            trace!(target_id = ?target.id(), reason, "retire planar target");
+            if let Some(camera) = camera {
+                commands.entity(camera).despawn();
+            }
+            lease.retire();
+            self.retired_targets.push(RetiredTarget {
+                id: target.id(),
+                unused_extracted: false,
+                lease,
+            });
+        }
     }
 
     /// Recheck the inputs which can withdraw or replace the current camera at
@@ -184,7 +267,9 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
         app.add_systems(Update, screen.after(crate::terrain::update));
     }
     if water.planar_height_meters.is_some() {
-        app.init_resource::<Mirror>().add_systems(
+        let memory = app.world().resource::<Memory>()
+            .account(Consumer::Reflection, BackingKind::Dedicated);
+        app.insert_resource(Mirror::new(memory, water.planar_forest_hlod)).add_systems(
             Update,
             update_demand
                 .after(super::update_views)
@@ -195,7 +280,9 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
             compact::install(app, policy);
             return;
         }
-        app.world_mut().resource_mut::<Mirror>().forest_hlod = water.planar_forest_hlod;
+        if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            render.add_systems(ExtractSchedule, observe_targets.after(AssetExtractionSystems));
+        }
         app.add_systems(
             Update,
             update_capture
@@ -379,11 +466,16 @@ fn update_capture(
         ),
         With<MainEye>,
     >,
-    mut cameras: Query<&mut Camera, (With<WaterMirror>, Without<MainEye>)>,
     exterior: Res<crate::config::ExteriorView>,
     mut images: ResMut<Assets<Image>>,
 ) {
     let (eye, transform, projection, exposure, environment, old) = main.into_inner();
+    if state.producer.is_some() && state.memory.pressure() != 0 {
+        state.budget_denied = true;
+        state.suspend(eye, old.is_some(), &mut commands);
+        state.retire_target(&mut commands, "pressure");
+        return;
+    }
     let request = state.request.as_ref();
     let room = request.and_then(|request| {
         stream
@@ -391,25 +483,7 @@ fn update_capture(
             .filter(|room| room.0 == request.root)
     });
     let (Some(request), Some(room)) = (request, room) else {
-        let visible = request.is_some();
-        state.owner = None;
-        if let Some((_, _, depth)) = &state.depth {
-            depth.retire();
-        }
-        if old.is_some() {
-            commands.entity(eye).remove::<PlanarWaterReceiver>();
-        }
-        if visible {
-            if let Some((entity, _, _)) = &state.producer
-                && let Ok(mut camera) = cameras.get_mut(*entity)
-                && camera.is_active
-            {
-                camera.is_active = false;
-                commands.entity(*entity).remove::<PlanarWaterCapture>();
-            }
-        } else if let Some((entity, _, _)) = state.producer.take() {
-            commands.entity(entity).despawn();
-        }
+        state.suspend(eye, old.is_some(), &mut commands);
         return;
     };
     let (pose, clipped, size, height) = (
@@ -429,20 +503,44 @@ fn update_capture(
     let resize = state
         .producer
         .as_ref()
-        .is_none_or(|(_, _, extent)| *extent != size);
+        .is_none_or(|producer| producer.size != size);
     let generation_changed = resize || state.owner.as_ref() != Some(&owner);
+    if resize {
+        state.suspend(eye, old.is_some(), &mut commands);
+        state.retire_target(&mut commands, "resize");
+        let format = TextureFormat::Rgba16Float;
+        let bytes = u64::from(size.x)
+            .checked_mul(u64::from(size.y))
+            .and_then(|pixels| pixels.checked_mul(u64::from(format.block_copy_size(None)?)));
+        let Some((bytes, lease)) =
+            bytes.and_then(|bytes| state.memory.reserve(bytes).map(|lease| (bytes, lease)))
+        else {
+            state.budget_denied = true;
+            return;
+        };
+        state.budget_denied = false;
+        let mut target = Image::new_uninit(
+            Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 },
+            TextureDimension::D2,
+            format,
+            RenderAssetUsages::default(),
+        );
+        target.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+        target.texture_descriptor.label = Some("mundus.lighting/reflection/planar_camera_target");
+        let target = images.add(target);
+        trace!(target_id = ?target.id(), ?size, bytes, "admit planar target");
+        state.producer = Some(MirrorProducer { camera: None, target, size, lease });
+    }
     if generation_changed {
         state.generation += 1;
         state.owner = Some(owner);
     }
-    if resize {
-        if let Some((old, _, _)) = state.producer.take() {
-            commands.entity(old).despawn();
+    let producer = state.producer.as_mut().expect("installed mirror target");
+    let mirror = *producer.camera.get_or_insert_with(|| {
+        if !resize {
+            trace!(target_id = ?producer.target.id(), "reuse planar target");
         }
-        let mut target =
-            Image::new_target_texture(size.x, size.y, TextureFormat::Rgba16Float, None);
-        target.texture_descriptor.label = Some("mundus.lighting/reflection/planar_camera_target");
-        let target = images.add(target);
         let mut camera3d = Camera3d::default();
         camera3d.depth_texture_usages.0 |= TextureUsages::TEXTURE_BINDING.bits();
         let mut camera = commands.spawn((
@@ -458,26 +556,18 @@ fn update_capture(
             Tonemapping::None,
             NoIndirectDrawing,
             bevy_grass::NoGrass,
-            RenderTarget::Image(target.clone().into()),
+            RenderTarget::Image(producer.target.clone().into()),
         ));
         if stream.static_mesh_batch_deferred {
             camera.insert(DeferredPrepass);
         }
-        state.producer = Some((camera.id(), target, size));
-    }
-    let (mirror, target, _) = state.producer.as_ref().expect("installed mirror target");
-    let mirror = *mirror;
-    if !resize
-        && let Ok(mut camera) = cameras.get_mut(mirror)
-        && !camera.is_active
-    {
-        camera.is_active = true;
-    }
+        camera.id()
+    });
     let link = PlanarWaterLink {
         eye,
         mirror,
         eye_target,
-        mirror_target: target.id(),
+        mirror_target: producer.target.id(),
         revision: state.generation,
         plane_height: height,
     };
@@ -558,6 +648,31 @@ fn update_capture(
     }
     if old.is_none_or(|r| r.0 != link) {
         commands.entity(eye).insert(PlanarWaterReceiver(link));
+    }
+}
+
+fn observe_targets(
+    mut world: ResMut<MainWorld>,
+    images: Res<RenderAssets<GpuImage>>,
+    extracted: Res<ExtractedAssets<GpuImage>>,
+    queue: Res<RenderQueue>,
+) {
+    let mut state = world.resource_mut::<Mirror>();
+    if let Some(producer) = &mut state.producer
+        && images.get(producer.target.id()).is_some()
+    {
+        producer.lease.confirm_upload(0, 0);
+    }
+    for index in (0..state.retired_targets.len()).rev() {
+        let retired = &mut state.retired_targets[index];
+        retired.unused_extracted |= extracted.removed.contains(&retired.id);
+        if retired.unused_extracted && images.get(retired.id).is_none() {
+            let retired = state.retired_targets.swap_remove(index);
+            queue.on_submitted_work_done(move || {
+                trace!(target_id = ?retired.id, "release planar target at queue completion");
+                drop(retired.lease);
+            });
+        }
     }
 }
 

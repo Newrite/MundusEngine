@@ -192,9 +192,29 @@ def live(event):
 def check_snapshot(event, previous):
     require(all(unsigned(event.get(key)) for key in (*METRICS, "frame", "elapsed_ms")),
             "missing or invalid snapshot metrics")
-    require(event["reserved"] == event["texture"] + event["mesh"] and live(event) >= 0,
+    records = event.get("owners")
+    if records is None:
+        # Archived adaptive-memory runs predate the per-owner table.
+        owner_reserved = event["texture"] + event["mesh"]
+        owner_confirmed = event["texture_confirmed"] + event["mesh_confirmed"]
+    else:
+        fields = ("reserved", "coverage_need", "confirmed")
+        require(isinstance(records, list) and all(
+            isinstance(record, dict) and isinstance(record.get("consumer"), str)
+            and all(unsigned(record.get(key)) for key in fields)
+            for record in records), "invalid owner table")
+        owners = {record["consumer"]: record for record in records}
+        require(len(owners) == len(records), "duplicate owner")
+        for owner in ("mesh", "texture"):
+            require(owner in owners
+                    and owners[owner]["reserved"] == event[owner]
+                    and owners[owner]["confirmed"] == event[f"{owner}_confirmed"],
+                    f"{owner} summary does not match the owner table")
+        owner_reserved = sum(record["reserved"] for record in records)
+        owner_confirmed = sum(record["confirmed"] for record in records)
+    require(event["reserved"] == owner_reserved and live(event) >= 0,
             "owner, pending or retiring bytes do not reconcile with reservations")
-    require(event["confirmed"] == event["texture_confirmed"] + event["mesh_confirmed"],
+    require(event["confirmed"] == owner_confirmed,
             "owner confirmations do not reconcile with total confirmed bytes")
     require(event["limit"] <= event["hard_limit"], "target exceeds hard limit")
     if previous is not None:

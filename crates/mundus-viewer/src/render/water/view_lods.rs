@@ -51,8 +51,9 @@ fn extract(
     mut choices: ResMut<PlanarMeshLods>,
 ) {
     let snapshot = (|| {
-        let (eye, target, size) = mirror.producer.as_ref()?;
-        let (camera, transform, projection, capture) = cameras.get(*eye).ok()?;
+        let producer = mirror.producer.as_ref()?;
+        let eye = producer.camera?;
+        let (camera, transform, projection, capture) = cameras.get(eye).ok()?;
         let (receiver_camera, receiver) = receivers.get(capture.0.eye).ok()?;
         let Projection::Perspective(perspective) = projection else {
             return None;
@@ -60,16 +61,16 @@ fn extract(
         if !camera.is_active
             || !receiver_camera.is_active
             || receiver.0 != capture.0
-            || capture.0.mirror != *eye
-            || capture.0.mirror_target != target.id()
+            || capture.0.mirror != eye
+            || capture.0.mirror_target != producer.target.id()
             || camera.viewport.is_some()
-            || camera.physical_viewport_size()? != *size
+            || camera.physical_viewport_size()? != producer.size
         {
             return None;
         }
         let view = TextureView::reflected(
             transform.compute_transform(),
-            *size,
+            producer.size,
             perspective.fov,
             capture.0.plane_height,
         );
@@ -78,7 +79,7 @@ fn extract(
                 link: capture.0,
                 transform: transform.to_matrix(),
                 projection: camera.clip_from_view(),
-                extent: *size,
+                extent: producer.size,
                 demand: demand.revision,
                 tiers: meshes.planar_tier_signature(),
             },

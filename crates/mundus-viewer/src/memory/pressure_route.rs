@@ -376,7 +376,24 @@ mod tests {
         confirmed: 80,
         texture_confirmed: 40,
         mesh_confirmed: 40,
+        owners: [
+            owner(super::super::Consumer::Texture, 40),
+            owner(super::super::Consumer::Mesh, 40),
+            owner(super::super::Consumer::Reflection, 0),
+        ],
     };
+
+    const fn owner(
+        consumer: super::super::Consumer,
+        bytes: u64,
+    ) -> super::super::ledger::OwnerSnapshot {
+        super::super::ledger::OwnerSnapshot {
+            consumer,
+            reserved: bytes,
+            coverage_need: 0,
+            confirmed: bytes,
+        }
+    }
 
     const HOST: HostSnapshot = HostSnapshot {
         limit: 80,
@@ -516,11 +533,11 @@ mod tests {
 
     #[test]
     fn host_window_reports_admission_vetoes_carry_and_upload_completion() {
-        use super::super::ledger::{Consumer, Pool};
+        use super::super::ledger::{BackingKind, Consumer, Pool};
 
         let pool = Pool::new(100);
         pool.observe_host_activity();
-        let texture = pool.account(Consumer::Texture);
+        let texture = pool.account(Consumer::Texture, BackingKind::Dedicated);
         let mut old = texture.reserve_staged(1, 40, 30).unwrap();
         let old_upload = old.confirm_upload(10, 10).unwrap();
         pool.set_memory_limits(100, 100, 32, None);

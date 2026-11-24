@@ -21,7 +21,7 @@ use bevy::{
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
-pub(crate) use ledger::{Account, Consumer, Lease};
+pub(crate) use ledger::{Account, BackingKind, Consumer, Lease};
 use ledger::{MeshGrowth, NativeSampleBasis, Pool, PoolSnapshot};
 use physical::{Headroom, NativeLimits, SampleTicket};
 use serde::Deserialize;
@@ -118,6 +118,10 @@ impl Memory {
     fn snapshot(&self) -> PoolSnapshot {
         self.pool.snapshot()
     }
+
+    pub(crate) fn account(&self, consumer: Consumer, backing: BackingKind) -> Account {
+        self.pool.account(consumer, backing)
+    }
 }
 
 #[derive(Default)]
@@ -135,8 +139,8 @@ struct SampleRequest {
 pub(crate) fn install(app: &mut App, settings: Settings) -> (Account, Account) {
     let memory = Memory::new(settings);
     let accounts = (
-        memory.pool.account(Consumer::Texture),
-        memory.pool.account(Consumer::Mesh),
+        memory.account(Consumer::Texture, BackingKind::Dedicated),
+        memory.account(Consumer::Mesh, BackingKind::AllocatorManaged),
     );
     app.insert_resource(memory);
     accounts
