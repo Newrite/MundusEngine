@@ -17,7 +17,7 @@ use crate::api::{
     interactor_offsets,
 };
 use crate::clock::GrassClock;
-use crate::edit::{MaskPatches, PatchList};
+use crate::edit::{EditLayers, MaskPatches, PatchList};
 use crate::fields::{CHUNK_SIZE, FieldTables};
 use crate::sun::GrassLightFrame;
 use crate::trample::{self, Stamp, Tracked};
@@ -27,6 +27,10 @@ use crate::wind::GrassWindFrame;
 #[derive(Resource, Debug, Default)]
 pub(crate) struct ExtractedGrass {
     pub tables: FieldTables,
+    /// Shares the authored words until the first incremental edit. Kept
+    /// current even when no GPU backing exists, so residency can be restored.
+    pub masks: Arc<Vec<u32>>,
+    pub field_layers: u32,
     /// This frame's edits to the masks, written after `tables`.
     pub mask_patches: Arc<PatchList>,
     pub frame: FrameUniform,
@@ -60,6 +64,7 @@ type Interactor = (
 pub(crate) fn extract_grass(
     mut extracted: ResMut<ExtractedGrass>,
     tables: Extract<Res<FieldTables>>,
+    edits: Extract<Res<EditLayers>>,
     wind: Extract<Res<GrassWindFrame>>,
     clock: Extract<Res<GrassClock>>,
     light: Extract<Res<GrassLightFrame>>,
@@ -69,7 +74,20 @@ pub(crate) fn extract_grass(
     extracted.settings = settings.sanitized();
     let rows = extracted.settings.blade_rows;
     if tables.version != extracted.tables.version {
+        if !Arc::ptr_eq(&extracted.tables.masks, &tables.masks) {
+            extracted.masks = tables.current_masks(&edits);
+        }
+        extracted.field_layers = tables
+            .fields
+            .iter()
+            .fold(0, |bits, field| bits | field.access.x);
         extracted.tables = tables.clone();
+    }
+    if !patches.0.is_empty() {
+        let masks = Arc::make_mut(&mut extracted.masks);
+        for (at, words) in patches.0.writes() {
+            masks[at..at + words.len()].copy_from_slice(words);
+        }
     }
     extracted.mask_patches = patches.0.clone();
     extracted.frame = FrameUniform {

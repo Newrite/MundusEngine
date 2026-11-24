@@ -8,7 +8,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use bevy_grass::{
-    GrassStats, GrassSystems, set_grass_view_budget,
+    GrassStats, GrassSystems, set_grass_budget,
     prelude::{
         FarGrassPlugin, GrassField, GrassFieldOverrides, GrassGround, GrassPlugin, GrassSettings,
         GrassStyle,
@@ -54,7 +54,7 @@ pub(crate) fn install(
     ));
     let account = app.world().resource::<Memory>()
         .account(Consumer::Vegetation, BackingKind::Dedicated);
-    set_grass_view_budget(app, dedicated_render_budget(account));
+    set_grass_budget(app, dedicated_render_budget(account));
     if evidence {
         app.add_systems(PostUpdate, record_gpu_stats.after(GrassSystems::Rebuild));
     }

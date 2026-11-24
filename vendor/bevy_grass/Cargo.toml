@@ -198,6 +198,7 @@ optional = true
 
 [dependencies.bytemuck]
 version = "1"
+features = ["derive"]
 
 [dependencies.ron]
 version = "0.12"

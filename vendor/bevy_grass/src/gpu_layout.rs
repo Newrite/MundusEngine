@@ -27,7 +27,8 @@ pub(crate) const INSTANCE_BYTES: u64 = (INSTANCE_WORDS * size_of::<u32>()) as u6
 /// then each of the style's `species`. Chunks point at the first; a blade
 /// points at its species' entry. Every entry repeats the field's placement,
 /// so the shaders read whichever they hold.
-#[derive(Debug, Clone, Copy, PartialEq, Default, ShaderType)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, ShaderType, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct FieldGpu {
     /// xyz: the field's minimum corner at its base height.
     pub min_corner: Vec4,
@@ -77,7 +78,8 @@ pub(crate) struct FieldGpu {
 }
 
 /// One chunk. Mirrors `Chunk` in `common.wesl`: 32 bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Default, ShaderType)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, ShaderType, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ChunkGpu {
     /// x, y: offset of the chunk's minimum corner inside its field, in metres;
     /// z, w: lowest and highest ground in the chunk, world Y.

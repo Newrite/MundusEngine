@@ -405,6 +405,9 @@ impl<P: PhaseItem, const SHADOW: bool> RenderCommand<P> for DrawGrassBuckets<SHA
         (shared, extracted): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
+        if shared.chunk_count == 0 {
+            return RenderCommandResult::Skip;
+        }
         let Some((buffers, groups, grass_camera)) = camera else {
             return RenderCommandResult::Skip;
         };

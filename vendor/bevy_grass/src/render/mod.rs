@@ -7,12 +7,13 @@ pub(crate) mod disjoint;
 mod extract;
 #[cfg(test)]
 mod gpu_test;
+pub(crate) mod memory;
 mod msaa;
 pub(crate) mod platform;
 pub(crate) mod resources;
 mod shadows;
+mod source_memory;
 pub(crate) mod view;
-pub(crate) mod view_memory;
 
 use bevy::app::{App, Plugin, PostUpdate};
 use bevy::core_pipeline::core_3d::Opaque3d;
@@ -82,19 +83,17 @@ impl Plugin for GrassRenderPlugin {
                     bevy_glue::queue_grass.in_set(RenderSystems::Queue),
                     (
                         resources::prepare_shared,
-                        (
-                            view::reclaim_views,
-                            view::prepare_views,
-                            view_memory::fence_retired_views,
-                        )
-                            .chain(),
+                        view::reclaim_views,
+                        view::prepare_views,
                     )
+                        .chain()
                         .in_set(RenderSystems::PrepareResources),
                     (
                         resources::prepare_shared_bind_groups,
                         view::prepare_view_bind_groups,
                     )
                         .in_set(RenderSystems::PrepareBindGroups),
+                    memory::fence_retired_grass.after(RenderSystems::PrepareBindGroups),
                 )
                     .run_if(platform::supported),
             )

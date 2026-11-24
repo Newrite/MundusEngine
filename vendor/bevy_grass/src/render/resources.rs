@@ -2,11 +2,11 @@
 //! buffer (masks, then heightmaps), the blue-noise tile, the gust texture, the shared index
 //! buffer and the per-frame uniform. Uploaded only when the fields change.
 
-use std::sync::Arc;
+use bevy::camera::{Camera3d, visibility::RenderLayers};
 
 use bevy::asset::Handle;
 use bevy::ecs::prelude::*;
-use bevy::log::warn;
+use bevy::log::warn_once;
 use bevy::math::{UVec4, Vec2};
 use bevy::render::render_resource::binding_types::{
     sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d, uniform_buffer,
@@ -14,21 +14,23 @@ use bevy::render::render_resource::binding_types::{
 use bevy::render::render_resource::{
     AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
     Buffer, BufferInitDescriptor, BufferUsages, Extent3d, FilterMode, PipelineCache, Sampler,
-    SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, StorageBuffer,
-    TextureDataOrder, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
-    TextureUsages, TextureView, TextureViewDescriptor, UniformBuffer,
+    SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, TextureDataOrder,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDescriptor, UniformBuffer,
 };
 use bevy::render::renderer::{RenderDevice, RenderQueue};
-use bevy::render::view::{ViewUniform, ViewUniforms};
+use bevy::render::view::{ExtractedView, ViewUniform, ViewUniforms};
 use bevy::shader::Shader;
 
 use super::compute::ComputePass;
 pub(crate) use super::extract::{ExtractedGrass, extract_cameras, extract_grass};
+use super::memory::GrassMemory;
 use super::platform;
+use super::source_memory::SourceBuffers;
 use super::view::ViewUniformData;
 use crate::GrassSettings;
-use crate::edit::PatchList;
-use crate::fields::FieldTables;
+use crate::api::NoGrass;
+use crate::fields::layer_mask;
 use crate::gpu_layout::{ChunkGpu, FieldGpu, NO_MAP};
 use crate::shader_model::{self, GUST_SIZE, gust_noise};
 use crate::wind::GrassWindFrame;
@@ -241,11 +243,7 @@ impl GrassLayouts {
 pub(crate) struct GrassShared {
     pub frame: UniformBuffer<FrameUniform>,
     pub wind: UniformBuffer<WindUniform>,
-    pub fields: StorageBuffer<Vec<FieldGpu>>,
-    chunks: StorageBuffer<Vec<ChunkGpu>>,
-    /// Every mask, then every heightmap as `f32` bits: one storage binding
-    /// for both, so `generate` stays within 10 storage buffers.
-    scene: StorageBuffer<Vec<u32>>,
+    pub(super) sources: SourceBuffers,
     tile: Buffer,
     clumps: Buffer,
     tufts: Buffer,
@@ -257,9 +255,6 @@ pub(crate) struct GrassShared {
     pub gust_view: TextureView,
     pub gust_sampler: Sampler,
     pub(super) uploaded_version: u64,
-    uploaded_structure: u64,
-    /// Words in the mask buffer, which edits may write into.
-    mask_words: usize,
     /// Chunks in the table; zero means no grass anywhere.
     pub chunk_count: u32,
 }
@@ -268,7 +263,7 @@ pub(crate) struct GrassShared {
 impl GrassShared {
     /// The scene buffer, masks first, for a test to read back.
     pub(crate) fn masks_buffer(&self) -> Option<&Buffer> {
-        self.scene.buffer()
+        self.sources.scene.as_ref().map(|s| &s.buffer)
     }
 }
 
@@ -342,12 +337,10 @@ pub(crate) fn init_shared(
         ..Default::default()
     });
 
-    let mut shared = GrassShared {
+    let shared = GrassShared {
         frame: UniformBuffer::default(),
         wind: UniformBuffer::default(),
-        fields: StorageBuffer::default(),
-        chunks: StorageBuffer::default(),
-        scene: StorageBuffer::default(),
+        sources: SourceBuffers::default(),
         tile,
         clumps,
         tufts,
@@ -357,98 +350,123 @@ pub(crate) fn init_shared(
         gust_view,
         gust_sampler,
         uploaded_version: u64::MAX,
-        uploaded_structure: u64::MAX,
-        mask_words: 0,
         chunk_count: 0,
     };
-    // A test reads the masks back to check the edits that reach them.
-    #[cfg(test)]
-    shared.scene.add_usages(BufferUsages::COPY_SRC);
-    upload_tables(&mut shared, &FieldTables::default(), &device, &queue);
     commands.insert_resource(GrassLayouts::new());
     commands.insert_resource(shared);
 }
 
-/// Storage bindings may not be empty, so an empty table uploads one default
-/// element that nothing ever indexes.
-fn non_empty<T: Clone + Default>(items: &Arc<Vec<T>>) -> Vec<T> {
-    if items.is_empty() {
-        vec![T::default()]
-    } else {
-        items.as_ref().clone()
-    }
-}
-
-fn upload_tables(
+/// Ensure all source bindings describe this same revision before drawing.
+fn prepare_sources(
     shared: &mut GrassShared,
-    tables: &FieldTables,
+    extracted: &ExtractedGrass,
     device: &RenderDevice,
     queue: &RenderQueue,
+    memory: Option<&GrassMemory>,
+    demanded: bool,
 ) {
-    shared.uploaded_version = tables.version;
-    // The heightmaps follow the masks in the scene buffer, so on the GPU a
-    // heightmap's offset counts the mask words before it too.
-    let mask_words = tables.masks.len() as u32;
-    let mut fields = non_empty(&tables.fields);
-    for field in &mut fields {
-        if field.placement.w != NO_MAP {
-            field.placement.w += mask_words;
-        }
+    let tables = &extracted.tables;
+    shared.chunk_count = 0;
+    shared.uploaded_version = u64::MAX;
+    if !demanded && let Some(memory) = memory {
+        shared.sources.reclaim(memory);
     }
-    shared.fields.set(fields);
-    shared.fields.write_buffer(device, queue);
-    // Showing or hiding a field changes its entries only; the chunks and the
-    // images, most of the bytes, stay where they are.
-    if shared.uploaded_structure == tables.structure_version {
+    // A field-table growth request can be denied independently of the scene
+    // buffer. Its retained, current masks must still receive this frame's edits.
+    let scene_current = shared
+        .sources
+        .scene
+        .as_ref()
+        .is_some_and(|s| s.version == Some(tables.structure_version));
+    if scene_current {
+        write_mask_patches(shared, extracted, queue);
+    }
+    if !demanded && memory.is_some() {
+        if tables.chunks.is_empty() {
+            // No source binding is needed to prove an empty authored table.
+            shared.uploaded_version = tables.version;
+        }
         return;
     }
-    shared.uploaded_structure = tables.structure_version;
-    // A binding larger than the device allows is a validation error that
-    // stops Bevy's renderer, so a scene that does not fit draws no grass.
     let limit = device.limits().max_storage_buffer_binding_size;
     if let Some(bytes) = platform::scene_too_large(tables.masks.len(), tables.heights.len(), limit)
     {
-        warn!(
-            "bevy_grass: the density masks and heightmaps of every GrassField take {bytes} \
-             bytes together, and a storage binding on this GPU holds {limit}; no grass is \
-             drawn. Use fewer or smaller masks and heightmaps."
+        warn_once!(
+            "bevy_grass: mask and height tables require {bytes} bytes, GPU binding limit is {limit}"
         );
-        shared.chunk_count = 0;
-        shared.mask_words = 0;
-        shared.scene.set(vec![0]);
-        shared.scene.write_buffer(device, queue);
+        if let Some(memory) = memory {
+            shared.sources.reclaim(memory);
+        }
         return;
     }
-    shared.chunk_count = tables.chunks.len() as u32;
-    shared.chunks.set(non_empty(&tables.chunks));
-    shared.chunks.write_buffer(device, queue);
-    shared.mask_words = tables.masks.len();
-    let mut scene = Vec::with_capacity(tables.masks.len() + tables.heights.len());
-    scene.extend_from_slice(&tables.masks);
-    scene.extend(tables.heights.iter().map(|height| height.to_bits()));
-    if scene.is_empty() {
-        // Storage bindings may not be empty; nothing indexes this word.
-        scene.push(0);
+    let fields_current = shared
+        .sources
+        .fields
+        .as_ref()
+        .is_some_and(|s| s.version == Some(tables.version));
+    let chunks_current = shared
+        .sources
+        .chunks
+        .as_ref()
+        .is_some_and(|s| s.version == Some(tables.structure_version));
+    if !(fields_current && chunks_current && scene_current) {
+        let sizes = [
+            (tables.fields.len().max(1) * size_of::<FieldGpu>()) as u64,
+            (tables.chunks.len().max(1) * size_of::<ChunkGpu>()) as u64,
+            ((tables.masks.len() + tables.heights.len()).max(1) * size_of::<u32>()) as u64,
+        ];
+        if !shared.sources.prepare(sizes, device, memory) {
+            return;
+        }
+        if !fields_current {
+            // Height offsets are relative to the combined mask/height binding.
+            let mut fields = tables.fields.as_ref().clone();
+            if fields.is_empty() {
+                fields.push(FieldGpu::default());
+            }
+            for field in &mut fields {
+                if field.placement.w != NO_MAP {
+                    field.placement.w += tables.masks.len() as u32;
+                }
+            }
+            let dst = shared.sources.fields.as_mut().unwrap();
+            queue.write_buffer(&dst.buffer, 0, bytemuck::cast_slice(&fields));
+            dst.version = Some(tables.version);
+        }
+        if !chunks_current {
+            let dummy = [ChunkGpu::default()];
+            let chunks = if tables.chunks.is_empty() {
+                &dummy
+            } else {
+                tables.chunks.as_slice()
+            };
+            let dst = shared.sources.chunks.as_mut().unwrap();
+            queue.write_buffer(&dst.buffer, 0, bytemuck::cast_slice(chunks));
+            dst.version = Some(tables.structure_version);
+        }
+        if !scene_current {
+            let dst = shared.sources.scene.as_mut().unwrap();
+            if !extracted.masks.is_empty() {
+                queue.write_buffer(&dst.buffer, 0, bytemuck::cast_slice(&extracted.masks));
+            }
+            if !tables.heights.is_empty() {
+                queue.write_buffer(
+                    &dst.buffer,
+                    (tables.masks.len() * 4) as u64,
+                    bytemuck::cast_slice(&tables.heights),
+                );
+            }
+            dst.version = Some(tables.structure_version);
+        }
     }
-    shared.scene.set(scene);
-    shared.scene.write_buffer(device, queue);
+    shared.uploaded_version = tables.version;
+    shared.chunk_count = tables.chunks.len() as u32;
 }
 
-/// Writes the rows edits changed into the masks at the start of the scene
-/// buffer, after the tables, so they win over masks the tables still hold from
-/// before the edit.
-fn write_mask_patches(shared: &GrassShared, patches: &PatchList, queue: &RenderQueue) {
-    let Some(buffer) = shared.scene.buffer() else {
-        return;
-    };
-    let mut words = patches.words.as_slice();
-    for &(at, len) in &patches.runs {
-        let (run, rest) = words.split_at(len as usize);
-        words = rest;
-        // The main world sends runs only for masks in these tables, so this
-        // never fails; it keeps a bad run from being a GPU validation error.
-        if (at + len) as usize <= shared.mask_words {
-            queue.write_buffer(buffer, u64::from(at) * 4, bytemuck::cast_slice(run));
+fn write_mask_patches(shared: &GrassShared, extracted: &ExtractedGrass, queue: &RenderQueue) {
+    if let Some(scene) = &shared.sources.scene {
+        for (at, words) in extracted.mask_patches.writes() {
+            queue.write_buffer(&scene.buffer, (at * 4) as u64, bytemuck::cast_slice(words));
         }
     }
 }
@@ -484,13 +502,23 @@ pub(super) fn prepare_shared(
     mut shared: ResMut<GrassShared>,
     witness: Option<ResMut<super::disjoint::Submission>>,
     extracted: Res<ExtractedGrass>,
+    memory: Option<Res<GrassMemory>>,
+    cameras: Query<Option<&RenderLayers>, (With<ExtractedView>, With<Camera3d>, Without<NoGrass>)>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
 ) {
-    if extracted.tables.version != shared.uploaded_version {
-        upload_tables(&mut shared, &extracted.tables, &device, &queue);
-    }
-    write_mask_patches(&shared, &extracted.mask_patches, &queue);
+    let demanded = !extracted.tables.chunks.is_empty()
+        && cameras
+            .iter()
+            .any(|layers| layer_mask(layers) & extracted.field_layers != 0);
+    prepare_sources(
+        &mut shared,
+        &extracted,
+        &device,
+        &queue,
+        memory.as_deref(),
+        demanded,
+    );
     // A game that changes the blades' rows gets new meshes, once.
     if extracted.settings.blade_rows != shared.blade_rows {
         let (indices, table) = blade_indices(&device, extracted.settings.blade_rows);
@@ -518,11 +546,24 @@ pub(crate) fn prepare_shared_bind_groups(
     device: Res<RenderDevice>,
     view_uniforms: Res<ViewUniforms>,
 ) {
+    groups.compute = None;
     let bindings = (
         shared.frame.binding(),
-        shared.fields.binding(),
-        shared.chunks.binding(),
-        shared.scene.binding(),
+        shared
+            .sources
+            .fields
+            .as_ref()
+            .map(|s| s.buffer.as_entire_binding()),
+        shared
+            .sources
+            .chunks
+            .as_ref()
+            .map(|s| s.buffer.as_entire_binding()),
+        shared
+            .sources
+            .scene
+            .as_ref()
+            .map(|s| s.buffer.as_entire_binding()),
         shared.lods.binding(),
         shared.wind.binding(),
     );

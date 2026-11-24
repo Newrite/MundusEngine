@@ -689,7 +689,7 @@ pub(crate) struct Layer {
     /// The mask the edits started from; `None` is full grass everywhere.
     original: Option<Arc<Vec<u32>>>,
     /// The density map the layer was made from, if the field has one.
-    source: Option<AssetId<Image>>,
+    pub(crate) source: Option<AssetId<Image>>,
     /// Each row's changed texels, first and one past the last, not yet
     /// uploaded; `start >= end` for a clean row.
     dirty: Vec<(u32, u32)>,
@@ -1367,6 +1367,15 @@ impl PatchList {
         }
         self.runs.push((at, words.len() as u32));
         self.words.extend_from_slice(words);
+    }
+
+    pub(crate) fn writes(&self) -> impl Iterator<Item = (usize, &[u32])> {
+        let mut words = self.words.as_slice();
+        self.runs.iter().map(move |&(at, len)| {
+            let (run, rest) = words.split_at(len as usize);
+            words = rest;
+            (at as usize, run)
+        })
     }
 
     pub(crate) fn is_empty(&self) -> bool {

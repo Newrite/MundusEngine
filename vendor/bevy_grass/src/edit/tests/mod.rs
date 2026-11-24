@@ -141,6 +141,27 @@ fn a_clear_removes_the_grass_under_its_shape_and_nowhere_else() {
 }
 
 #[test]
+fn a_fresh_render_source_restores_edits_after_the_incremental_rows_are_drained() {
+    let mut app = app();
+    let image = mask(&mut app, 32, 255, 255);
+    let field = spawn(&mut app, 32.0, Some(image));
+    settle(&mut app);
+    let original = app.world().resource::<FieldTables>().masks.clone();
+    edit(
+        &mut app,
+        GrassEdit::clear(GrassBrushShape::circle(Vec2::ZERO, 4.0)),
+    );
+    app.update();
+    let tables = app.world().resource::<FieldTables>();
+    let edits = app.world().resource::<EditLayers>();
+    assert!(app.world().resource::<MaskPatches>().0.is_empty());
+    assert!(Arc::ptr_eq(&original, &tables.masks));
+    let restored = tables.current_masks(edits);
+    assert_ne!(*restored, *original);
+    assert_eq!(*restored, layer(&app, field).words);
+}
+
+#[test]
 fn a_soft_edge_fades_out() {
     let mut app = app();
     spawn(&mut app, 32.0, None);

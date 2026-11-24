@@ -18,8 +18,8 @@ use bevy::render::render_resource::{
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::view::ExtractedView;
 
+use super::memory::GrassMemory;
 use super::resources::{ExtractedGrass, GrassLayouts, GrassShared};
-use super::view_memory::ViewMemory;
 use crate::GrassSettings;
 use crate::api::{GrassCamera, NoGrass};
 use crate::fields::{has_unsupported_layer, layer_mask};
@@ -146,7 +146,7 @@ impl GrassViewBuffers {
     fn new(
         device: &RenderDevice,
         settings: &GrassSettings,
-        memory: Option<&ViewMemory>,
+        memory: Option<&GrassMemory>,
     ) -> Option<Self> {
         let capacities = [
             settings.instance_capacity,
@@ -326,9 +326,10 @@ pub(crate) struct PrepareViews<'w, 's> {
     gone: RemovedComponents<'w, 's, GrassViewBuffers>,
     readings: Res<'w, GpuReadings>,
     extracted: Res<'w, ExtractedGrass>,
+    shared: Res<'w, GrassShared>,
     device: Res<'w, RenderDevice>,
     queue: Res<'w, RenderQueue>,
-    memory: Option<Res<'w, ViewMemory>>,
+    memory: Option<Res<'w, GrassMemory>>,
 }
 
 /// Creates buffers for new grass views and writes every view's uniform.
@@ -340,6 +341,7 @@ pub(crate) fn prepare_views(
         mut gone,
         readings,
         extracted,
+        shared,
         device,
         queue,
         memory,
@@ -349,7 +351,7 @@ pub(crate) fn prepare_views(
     for entity in gone.read() {
         readings.forget(entity);
     }
-    if memory.is_some() && extracted.frame.chunk_count == 0 {
+    if memory.is_some() && shared.chunk_count == 0 {
         return;
     }
     for (entity, view, layers, camera, buffers) in &mut views {
@@ -418,8 +420,8 @@ pub(crate) fn prepare_views(
 /// Release dormant views first and retain other buffers while headroom suffices.
 pub(super) fn reclaim_views(
     mut commands: Commands,
-    memory: Option<Res<ViewMemory>>,
-    extracted: Res<ExtractedGrass>,
+    memory: Option<Res<GrassMemory>>,
+    shared: Res<GrassShared>,
     views: Query<(Entity, &GrassViewBuffers, Has<ExtractedView>, Has<NoGrass>)>,
 ) {
     let Some(memory) = memory else { return };
@@ -430,7 +432,7 @@ pub(super) fn reclaim_views(
     let mut candidates: Vec<_> = views
         .iter()
         .filter_map(|(entity, buffers, camera, disabled)| {
-            let in_use = extracted.frame.chunk_count > 0 && camera && !disabled;
+            let in_use = shared.chunk_count > 0 && camera && !disabled;
             Some((in_use, buffers.reservation.as_ref()?.bytes(), entity))
         })
         .collect();
@@ -473,7 +475,7 @@ fn view_uniform(
     let pixel_scale = 2.0 / (view.clip_from_view.x_axis.x * view.viewport.z.max(1) as f32);
 
     let lod = DistanceLod::from_settings(settings);
-    // Positions are quantized to 16 bits over ±extent around an origin that
+    // Positions are quantized to 16 bits over В±extent around an origin that
     // moves in whole quantization steps, so blades never shimmer as the
     // camera moves. Heights use the same steps, over at least 256 m.
     let extent = if orthographic {
@@ -672,13 +674,21 @@ pub(crate) fn prepare_view_bind_groups(
 ) {
     let (Some(frame), Some(fields), Some(wind)) = (
         shared.frame.binding(),
-        shared.fields.binding(),
+        shared
+            .sources
+            .fields
+            .as_ref()
+            .map(|s| s.buffer.as_entire_binding()),
         shared.wind.binding(),
     ) else {
+        for (_, mut groups) in &mut views {
+            groups.draw = None;
+        }
         return;
     };
     for (buffers, mut groups) in &mut views {
         let Some(uniform) = buffers.uniform.binding() else {
+            *groups = GrassViewBindGroups::default();
             continue;
         };
         groups.generate = Some(device.create_bind_group(

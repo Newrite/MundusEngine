@@ -17,7 +17,7 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::prelude::*;
 use bevy::image::Image;
 use bevy::log::warn;
-use bevy::math::{EulerRot, Quat, UVec2, UVec4, Vec2, Vec3, Vec4};
+use bevy::math::{EulerRot, Quat, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
 use bevy::platform::time::Instant;
 use bevy::render::render_resource::ShaderType;
 use bevy::render::renderer::RenderDevice;
@@ -103,6 +103,31 @@ pub(crate) struct FieldTables {
 }
 
 impl FieldTables {
+    /// Restore edits made after the last structural mask join on a fresh
+    /// extraction (including a new render device). Steady-state edits use rows.
+    pub(crate) fn current_masks(&self, edits: &EditLayers) -> Arc<Vec<u32>> {
+        let mut masks = self.masks.clone();
+        if edits.ahead {
+            for slot in self.slots.iter() {
+                let (Some((key, offset)), Some(layer)) =
+                    (slot.entry.mask, edits.layers.get(&slot.entity))
+                else {
+                    continue;
+                };
+                let matches = match key {
+                    MaskKey::Image(id) => layer.source == Some(id),
+                    MaskKey::Edited(owner) => owner == slot.entity && layer.source.is_none(),
+                };
+                if matches && self.fields[slot.first].map_sizes.xy() == layer.size {
+                    let start = offset as usize / 2;
+                    Arc::make_mut(&mut masks)[start..start + layer.words.len()]
+                        .copy_from_slice(&layer.words);
+                }
+            }
+        }
+        masks
+    }
+
     /// The highest ground under `point` (world X and Z) in the chunk of the
     /// field that holds it, or `None` outside every field. A flat field is
     /// exact; on a heightmap it is the top of the 16 m chunk.
