@@ -283,6 +283,8 @@ fn collect_render_assets_to_reextract<A: RenderAsset>(
 ) {
     let ids: Vec<_> = render_assets.0.drain().map(|(id, _)| id).collect();
     prepare_next_frame.assets.clear();
+    // A withheld mesh has never allocated GPU data. Its owned source remains
+    // usable on the new device, even when the main-world copy was render-only.
     if !ids.is_empty() {
         commands.insert_resource(RenderAssetsToReExtract::<A> { ids });
     }
@@ -378,23 +380,54 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
 #[derive(Resource)]
 pub struct PrepareNextFrameAssets<A: RenderAsset> {
     assets: Vec<(AssetId<A::SourceAsset>, A::SourceAsset)>,
+    /// The mesh allocator can withhold one in-flight managed source before
+    /// preparation. Only that allocator may release it to the prepare system.
+    deferred_before_prepare: Option<(AssetId<A::SourceAsset>, A::SourceAsset)>,
 }
 
 impl<A: RenderAsset> PrepareNextFrameAssets<A> {
+    pub(crate) fn take_deferred_before_prepare(
+        &mut self,
+    ) -> Option<(AssetId<A::SourceAsset>, A::SourceAsset)> {
+        self.deferred_before_prepare.take()
+    }
+
+    pub(crate) fn defer_before_prepare(
+        &mut self,
+        id: AssetId<A::SourceAsset>,
+        asset: A::SourceAsset,
+    ) {
+        debug_assert!(self.deferred_before_prepare.is_none());
+        self.deferred_before_prepare = Some((id, asset));
+    }
+
     /// Requires sorted IDs. A missing retry queue or any matching pending device
     /// re-extraction invalidates an owner that retains an older bind group.
-    pub fn is_quiescent_for(world: &bevy_ecs::world::World, ids: &[AssetId<A::SourceAsset>]) -> bool {
-        world.get_resource::<Self>().is_some_and(|q| q.assets.iter().all(|(id, _)| ids.binary_search(id).is_err()))
-            && world.get_resource::<RenderAssetsToReExtract<A>>().is_none_or(|q| q.ids.iter().all(|id| ids.binary_search(id).is_err()))
+    pub fn is_quiescent_for(
+        world: &bevy_ecs::world::World,
+        ids: &[AssetId<A::SourceAsset>],
+    ) -> bool {
+        world.get_resource::<Self>().is_some_and(|q| {
+            q.assets
+                .iter()
+                .all(|(id, _)| ids.binary_search(id).is_err())
+                && q.deferred_before_prepare
+                    .as_ref()
+                    .is_none_or(|(id, _)| ids.binary_search(id).is_err())
+        }) && world
+            .get_resource::<RenderAssetsToReExtract<A>>()
+            .is_none_or(|q| q.ids.iter().all(|id| ids.binary_search(id).is_err()))
     }
 
     /// Returns true only when this installed asset pipeline has no prepared
     /// retries or device-recovery extractions outstanding. New main-world
     /// source events must be checked separately before extraction.
     pub fn is_quiescent(world: &bevy_ecs::world::World) -> bool {
-        world.get_resource::<Self>().is_some_and(|pending| pending.assets.is_empty())
-            && world.get_resource::<RenderAssetsToReExtract<A>>()
-                .is_none_or(|pending| pending.ids.is_empty())
+        world.get_resource::<Self>().is_some_and(|pending| {
+            pending.assets.is_empty() && pending.deferred_before_prepare.is_none()
+        }) && world
+            .get_resource::<RenderAssetsToReExtract<A>>()
+            .is_none_or(|pending| pending.ids.is_empty())
     }
 }
 
@@ -402,6 +435,7 @@ impl<A: RenderAsset> Default for PrepareNextFrameAssets<A> {
     fn default() -> Self {
         Self {
             assets: Default::default(),
+            deferred_before_prepare: None,
         }
     }
 }

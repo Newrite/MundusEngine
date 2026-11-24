@@ -1,10 +1,11 @@
 //! Manages mesh vertex and index buffers.
 
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 use bevy_app::{App, Plugin};
 use bevy_asset::AssetId;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
+    change_detection::DetectChanges as _,
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
     system::{Res, ResMut},
@@ -14,24 +15,251 @@ use bevy_log::warn;
 use bevy_mesh::Indices;
 use bevy_shape::{Aabb2d, BoundingVolume};
 use glam::Vec4;
-use wgpu::{BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
+use smallvec::SmallVec;
+use wgpu::{BufferUsages, COPY_BUFFER_ALIGNMENT, DownlevelFlags};
 
 #[cfg(feature = "morph")]
 use bevy_mesh::morph::MorphAttributes;
 
 use crate::{
+    GpuResourceAppExt, Render, RenderApp, RenderSystems,
     mesh::{Mesh, MeshMetadata, MeshVertexBufferLayouts, RenderMesh},
-    render_asset::{prepare_assets, ExtractedAssets},
+    render_asset::{ExtractedAssets, PrepareNextFrameAssets, prepare_assets},
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     slab_allocator::{
-        Slab, SlabAllocationBufferSlice, SlabAllocator, SlabAllocatorSettings, SlabId, SlabItem,
-        SlabItemLayout,
+        Slab, SlabAllocationBufferSlice, SlabAllocator, SlabAllocatorSettings, SlabGroupError,
+        SlabId, SlabItem, SlabItemLayout, SlabMemoryUsage, SlabRequest,
     },
-    GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
 
 /// A plugin that manages GPU memory for mesh data.
 pub struct MeshAllocatorPlugin;
+
+/// Priority of an application-owned, freshly extracted mesh.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagedMeshPriority {
+    /// First coverage for a visible mesh.
+    Coverage,
+    /// A mesh that already has coverage or serves an optional view.
+    Ordinary,
+}
+
+/// A reservation for new backing buffers, including temporary buffer overlap.
+pub trait MeshGrowthReservation: Send {
+    /// Transfer responsibility for installed backing to the budget owner.
+    ///
+    /// Called after successful preparation of the buffers and scheduling the
+    /// data copies. A reservation dropped without commit must release its charge.
+    fn commit(self: Box<Self>);
+}
+
+/// An application policy consulted only when a managed mesh needs new backing.
+pub trait ManagedMeshUploadBudget: Send + Sync + 'static {
+    /// Changes when previously denied growth may be permitted. The allocator
+    /// separately tracks changes to its available backed slots.
+    fn revision(&self) -> u64;
+
+    /// Reserves the full additional buffer size before the allocator grows.
+    fn reserve_growth(
+        &self,
+        additional_buffer_bytes: u64,
+        priority: ManagedMeshPriority,
+    ) -> Option<Box<dyn MeshGrowthReservation>>;
+
+    /// Observes actual allocator-owned backing, including unmanaged meshes and
+    /// detached resize sources still awaiting queue completion.
+    fn observe_backing(&self, _usage: SlabMemoryUsage) {}
+}
+
+/// Progress of a fresh application-managed mesh, before material publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagedMeshUploadStatus {
+    /// The CPU payload is waiting for space in the allocator.
+    Deferred {
+        /// Full size of the denied additional buffers.
+        additional_buffer_bytes: u64,
+    },
+    /// The allocator installed the mesh. The app still waits for `RenderMesh`.
+    Allocated,
+    /// The CPU payload was discarded before allocation.
+    Canceled,
+    /// The request could not be allocated because its mesh layout is invalid.
+    Rejected,
+}
+
+#[derive(Clone, Copy)]
+struct ManagedMeshRequest {
+    id: AssetId<Mesh>,
+    priority: ManagedMeshPriority,
+    cancel: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ManagedMeshAttempt {
+    budget_revision: u64,
+    allocator_generation: u64,
+    priority: ManagedMeshPriority,
+}
+
+/// Optional render-world admission gate for an application's single uploading mesh.
+///
+/// The application sets its current fresh asset ID during extraction. Such a
+/// mesh must stay privately owned until allocation and render preparation both
+/// complete. Other meshes use ordinary Bevy allocation and preparation.
+#[derive(Resource)]
+pub struct ManagedMeshUpload {
+    budget: Arc<dyn ManagedMeshUploadBudget>,
+    request: Option<ManagedMeshRequest>,
+    status: Option<ManagedMeshUploadStatus>,
+    denied: Option<ManagedMeshAttempt>,
+    backing: Option<SlabMemoryUsage>,
+}
+
+impl ManagedMeshUpload {
+    /// Creates the render-world resource. The app owns the backing policy.
+    pub fn new(budget: Arc<dyn ManagedMeshUploadBudget>) -> Self {
+        Self {
+            budget,
+            request: None,
+            status: None,
+            denied: None,
+            backing: None,
+        }
+    }
+
+    /// Tracks a fresh (previously unallocated) privately held mesh asset ID.
+    pub fn request(&mut self, id: AssetId<Mesh>, priority: ManagedMeshPriority) {
+        if let Some(request) = &mut self.request {
+            if request.id == id {
+                request.priority = priority;
+                return;
+            }
+        }
+        self.clear_request();
+        self.request = Some(ManagedMeshRequest {
+            id,
+            priority,
+            cancel: false,
+        });
+    }
+
+    /// Requests cancellation before allocation. A previously allocated mesh
+    /// still follows normal handle retirement and queue completion.
+    pub fn cancel(&mut self, id: AssetId<Mesh>) {
+        if let Some(request) = &mut self.request {
+            if request.id == id {
+                request.cancel = true;
+            }
+        }
+    }
+
+    /// Reports the result for the current exact asset ID.
+    pub fn status(&self, id: AssetId<Mesh>) -> Option<ManagedMeshUploadStatus> {
+        self.request.filter(|request| request.id == id)?;
+        self.status
+    }
+
+    /// Clears tracking after completion. The application must request and
+    /// observe cancellation before releasing a deferred upload reservation.
+    pub fn clear_request(&mut self) {
+        self.request = None;
+        self.status = None;
+        self.denied = None;
+    }
+
+    fn take_candidate(
+        &mut self,
+        extracted: &mut ExtractedAssets<RenderMesh>,
+        waiting: &mut PrepareNextFrameAssets<RenderMesh>,
+    ) -> Option<(ManagedMeshRequest, Mesh)> {
+        let previous = waiting.take_deferred_before_prepare();
+        let request = self.request?;
+        if self.status == Some(ManagedMeshUploadStatus::Allocated) {
+            return None;
+        }
+        let fresh = extracted
+            .extracted
+            .iter()
+            .position(|(id, _)| *id == request.id)
+            .map(|index| extracted.extracted.remove(index).1);
+        extracted.added.remove(&request.id);
+        let modified = extracted.modified.remove(&request.id);
+        if request.cancel || modified || extracted.removed.contains(&request.id) {
+            // Unused is still forwarded for normal RenderAsset cleanup.
+            self.status = Some(ManagedMeshUploadStatus::Canceled);
+            self.denied = None;
+            return None;
+        }
+        if matches!(
+            self.status,
+            Some(ManagedMeshUploadStatus::Canceled | ManagedMeshUploadStatus::Rejected)
+        ) {
+            return None;
+        }
+        let mesh = if let Some(mesh) = fresh {
+            self.denied = None;
+            mesh
+        } else {
+            let (id, mesh) = previous?;
+            if id != request.id {
+                return None;
+            }
+            mesh
+        };
+        Some((request, mesh))
+    }
+
+    fn next_attempt(
+        &self,
+        priority: ManagedMeshPriority,
+        allocator_generation: u64,
+        allocator_changed: bool,
+    ) -> Option<ManagedMeshAttempt> {
+        let attempt = ManagedMeshAttempt {
+            budget_revision: self.budget.revision(),
+            allocator_generation,
+            priority,
+        };
+        (allocator_changed || self.denied != Some(attempt)).then_some(attempt)
+    }
+
+    fn publish_allocated(
+        &mut self,
+        id: AssetId<Mesh>,
+        mesh: Mesh,
+        extracted: &mut ExtractedAssets<RenderMesh>,
+    ) {
+        // Generic preparation sees exactly one fresh payload. If its write
+        // limiter queues it, that is an ordinary prepare retry, not another
+        // physical allocation attempt.
+        extracted.added.insert(id);
+        extracted.extracted.push((id, mesh));
+        self.status = Some(ManagedMeshUploadStatus::Allocated);
+        self.denied = None;
+    }
+
+    fn observe_backing(&mut self, allocator: &MeshAllocator, changed: bool, reset: bool) {
+        if !changed
+            && !reset
+            && self
+                .backing
+                .is_some_and(|previous| previous.resize_source_bytes_in_flight == 0)
+        {
+            return;
+        }
+        let usage = allocator.memory_usage();
+        if reset
+            || self.backing.is_none_or(|previous| {
+                previous.created_buffer_bytes != usage.created_buffer_bytes
+                    || previous.detached_buffer_bytes != usage.detached_buffer_bytes
+                    || previous.resize_source_bytes_in_flight != usage.resize_source_bytes_in_flight
+            })
+        {
+            self.backing = Some(usage);
+            self.budget.observe_backing(usage);
+        }
+    }
+}
 
 /// Manages the assignment of mesh data to GPU buffers.
 ///
@@ -58,6 +286,8 @@ pub struct MeshAllocator {
     general_vertex_slabs_supported: bool,
     // Includes uploads that reuse the same buffer and address.
     content_generation: u64,
+    // Changes when removals or uploads can change the set of backed holes.
+    allocation_generation: u64,
 }
 
 /// Tunable parameters that customize the behavior of the allocator.
@@ -243,6 +473,7 @@ impl FromWorld for MeshAllocator {
             slab_allocator,
             general_vertex_slabs_supported,
             content_generation: 1,
+            allocation_generation: 1,
         }
     }
 }
@@ -252,7 +483,9 @@ impl FromWorld for MeshAllocator {
 pub fn allocate_and_free_meshes(
     mut mesh_allocator: ResMut<MeshAllocator>,
     mesh_allocator_settings: Res<MeshAllocatorSettings>,
-    extracted_meshes: Res<ExtractedAssets<RenderMesh>>,
+    mut extracted_meshes: ResMut<ExtractedAssets<RenderMesh>>,
+    mut waiting: ResMut<PrepareNextFrameAssets<RenderMesh>>,
+    mut managed: Option<ResMut<ManagedMeshUpload>>,
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -260,24 +493,112 @@ pub fn allocate_and_free_meshes(
     // Clear the list of meshes displaced by last frame's slab growth.
     mesh_allocator.clear_displaced_keys();
 
-    if !extracted_meshes.extracted.is_empty()
+    let candidate = managed
+        .as_mut()
+        .and_then(|gate| gate.take_candidate(&mut extracted_meshes, &mut waiting));
+    let ordinary_changed = !extracted_meshes.extracted.is_empty()
         || !extracted_meshes.removed.is_empty()
         || !extracted_meshes.modified.is_empty()
-        || !extracted_meshes.added.is_empty()
-    {
+        || !extracted_meshes.added.is_empty();
+    if ordinary_changed {
         mesh_allocator.content_generation = mesh_allocator.content_generation.saturating_add(1);
     }
     // Process removed or modified meshes.
+    let previous_allocations = mesh_allocator.key_to_slab.len();
     mesh_allocator.free_meshes(&extracted_meshes);
+    let freed = previous_allocations != mesh_allocator.key_to_slab.len();
 
     // Process newly-added or modified meshes.
-    mesh_allocator.allocate_meshes(
+    let allocated = mesh_allocator.allocate_meshes(
         &mesh_allocator_settings,
         &extracted_meshes,
         &mut mesh_vertex_buffer_layouts,
         &render_device,
         &render_queue,
     );
+    if freed || allocated {
+        mesh_allocator.allocation_generation = mesh_allocator.allocation_generation.wrapping_add(1);
+    }
+    let device_changed = render_device.is_changed();
+    if let Some(gate) = &mut managed {
+        gate.observe_backing(&mesh_allocator, freed || allocated, device_changed);
+    }
+
+    let (Some((request, mesh)), Some(gate)) = (candidate, managed.as_mut()) else {
+        return;
+    };
+    let Some(attempt) = gate.next_attempt(
+        request.priority,
+        mesh_allocator.allocation_generation,
+        device_changed || mesh_allocator_settings.is_changed(),
+    ) else {
+        waiting.defer_before_prepare(request.id, mesh);
+        return;
+    };
+
+    let limits = render_device.limits();
+    let requests = MeshAllocator::mesh_requests(
+        request.id,
+        &mesh,
+        &mut mesh_vertex_buffer_layouts,
+        mesh_allocator.general_vertex_slabs_supported,
+        !crate::storage_buffers_are_unsupported(&limits),
+    );
+    if requests.is_empty()
+        || requests
+            .iter()
+            .any(|request| request.byte_len > limits.max_buffer_size)
+    {
+        warn!("Managed mesh {:?} has an invalid buffer size", request.id);
+        gate.status = Some(ManagedMeshUploadStatus::Rejected);
+        return;
+    }
+    let mut growth = None;
+    let mut stage = mesh_allocator.stage_allocation();
+    let max_slab_size = mesh_allocator_settings
+        .max_slab_size
+        .min(limits.max_buffer_size);
+    let settings = SlabAllocatorSettings {
+        min_slab_size: mesh_allocator_settings.min_slab_size.min(max_slab_size),
+        max_slab_size,
+        large_threshold: mesh_allocator_settings.large_threshold,
+        growth_factor: mesh_allocator_settings.growth_factor,
+    };
+    let result = stage.try_allocate_group(&requests, &settings, |bytes| {
+        growth = gate.budget.reserve_growth(bytes, request.priority);
+        growth.is_some()
+    });
+    match result {
+        Ok(()) => {
+            stage.commit(&render_device, &render_queue);
+            mesh_allocator.copy_mesh_data(&request.id, &mesh, &render_device, &render_queue);
+            if let Some(reservation) = growth {
+                reservation.commit();
+            }
+            gate.observe_backing(&mesh_allocator, true, false);
+            if !ordinary_changed {
+                mesh_allocator.content_generation =
+                    mesh_allocator.content_generation.saturating_add(1);
+            }
+            mesh_allocator.allocation_generation =
+                mesh_allocator.allocation_generation.wrapping_add(1);
+            gate.publish_allocated(request.id, mesh, &mut extracted_meshes);
+        }
+        Err(SlabGroupError::Deferred {
+            additional_buffer_bytes,
+        }) => {
+            waiting.defer_before_prepare(request.id, mesh);
+            gate.status = Some(ManagedMeshUploadStatus::Deferred {
+                additional_buffer_bytes,
+            });
+            gate.denied = Some(attempt);
+        }
+        Err(error) => {
+            warn!("Cannot allocate managed mesh {:?}: {:?}", request.id, error);
+            gate.status = Some(ManagedMeshUploadStatus::Rejected);
+            gate.denied = None;
+        }
+    }
 }
 
 impl MeshAllocator {
@@ -440,73 +761,40 @@ impl MeshAllocator {
         mesh_vertex_buffer_layouts: &mut MeshVertexBufferLayouts,
         render_device: &RenderDevice,
         render_queue: &RenderQueue,
-    ) {
+    ) -> bool {
+        if extracted_meshes.extracted.is_empty() {
+            return false;
+        }
+        let general_vertices = self.general_vertex_slabs_supported;
+        let metadata_storage = !crate::storage_buffers_are_unsupported(&render_device.limits());
         let mut allocation_stage = self.slab_allocator.stage_allocation();
+        let mut allocated = false;
 
         // Loop over each mesh that was extracted this frame.
         for (mesh_id, mesh) in &extracted_meshes.extracted {
-            let vertex_buffer_size = mesh.get_vertex_buffer_size() as u64;
-            if vertex_buffer_size == 0 {
+            let requests = Self::mesh_requests(
+                *mesh_id,
+                mesh,
+                mesh_vertex_buffer_layouts,
+                general_vertices,
+                metadata_storage,
+            );
+            if requests.is_empty() {
                 warn!("Mesh {:?} contains no vertices.", mesh_id);
                 continue;
             }
-
-            // Allocate metadata.
-            if mesh.final_aabb.is_some() || mesh.final_uv_ranges.iter().any(Option::is_some) {
-                // If storage buffers are unsupported, we allocate uniform buffers for each mesh.
-                if crate::storage_buffers_are_unsupported(&render_device.limits()) {
-                    allocation_stage.allocate_large(
-                        &MeshAllocationKey::new(*mesh_id, ElementClass::Metadata),
-                        ElementLayout::metadata(false),
-                    );
+            allocated = true;
+            for request in requests {
+                if request.dedicated {
+                    allocation_stage.allocate_large(&request.key, request.layout);
                 } else {
                     allocation_stage.allocate(
-                        &MeshAllocationKey::new(*mesh_id, ElementClass::Metadata),
-                        size_of::<MeshMetadata>() as u64,
-                        ElementLayout::metadata(true),
+                        &request.key,
+                        request.byte_len,
+                        request.layout,
                         mesh_allocator_settings,
                     );
                 }
-            }
-
-            // Allocate vertex data. Note that we can only pack mesh vertex data
-            // together if the platform supports it.
-            let vertex_element_layout = ElementLayout::vertex(mesh_vertex_buffer_layouts, mesh);
-            if self.general_vertex_slabs_supported {
-                allocation_stage.allocate(
-                    &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
-                    vertex_buffer_size,
-                    vertex_element_layout,
-                    mesh_allocator_settings,
-                );
-            } else {
-                allocation_stage.allocate_large(
-                    &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
-                    vertex_element_layout,
-                );
-            }
-
-            // Allocate index data.
-            if let (Some(index_buffer_data), Some(index_element_layout)) =
-                (mesh.get_index_buffer_bytes(), ElementLayout::index(mesh))
-            {
-                allocation_stage.allocate(
-                    &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
-                    index_buffer_data.len() as u64,
-                    index_element_layout,
-                    mesh_allocator_settings,
-                );
-            }
-
-            // Allocate morph target data.
-            #[cfg(feature = "morph")]
-            if let Some(morph_targets) = mesh.get_morph_targets() {
-                allocation_stage.allocate(
-                    &MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget),
-                    morph_targets.len() as u64 * size_of::<MorphAttributes>() as u64,
-                    MORPH_ATTRIBUTE_ELEMENT_LAYOUT,
-                    mesh_allocator_settings,
-                );
             }
         }
 
@@ -515,16 +803,73 @@ impl MeshAllocator {
 
         // Copy new mesh data in.
         for (mesh_id, mesh) in &extracted_meshes.extracted {
-            let vertex_buffer_size = mesh.get_vertex_buffer_size() as u64;
-            if vertex_buffer_size == 0 {
-                continue;
+            if mesh.get_vertex_buffer_size() != 0 {
+                self.copy_mesh_data(mesh_id, mesh, render_device, render_queue);
             }
-            self.copy_mesh_metadata(mesh_id, mesh, render_device, render_queue);
-            self.copy_mesh_vertex_data(mesh_id, mesh, render_device, render_queue);
-            self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
-            #[cfg(feature = "morph")]
-            self.copy_mesh_morph_target_data(mesh_id, mesh, render_device, render_queue);
         }
+        allocated
+    }
+
+    fn mesh_requests(
+        id: AssetId<Mesh>,
+        mesh: &Mesh,
+        layouts: &mut MeshVertexBufferLayouts,
+        general_vertices: bool,
+        metadata_storage: bool,
+    ) -> SmallVec<[SlabRequest<MeshSlabItem>; 4]> {
+        let mut requests = SmallVec::new();
+        let vertex_buffer_size = mesh.get_vertex_buffer_size() as u64;
+        if vertex_buffer_size == 0 {
+            return requests;
+        }
+        if mesh.final_aabb.is_some() || mesh.final_uv_ranges.iter().any(Option::is_some) {
+            requests.push(SlabRequest {
+                key: MeshAllocationKey::new(id, ElementClass::Metadata),
+                layout: ElementLayout::metadata(metadata_storage),
+                byte_len: size_of::<MeshMetadata>() as u64,
+                dedicated: !metadata_storage,
+            });
+        }
+        requests.push(SlabRequest {
+            key: MeshAllocationKey::new(id, ElementClass::Vertex),
+            layout: ElementLayout::vertex(layouts, mesh),
+            byte_len: vertex_buffer_size,
+            dedicated: !general_vertices,
+        });
+        if let (Some(indices), Some(layout)) =
+            (mesh.get_index_buffer_bytes(), ElementLayout::index(mesh))
+        {
+            requests.push(SlabRequest {
+                key: MeshAllocationKey::new(id, ElementClass::Index),
+                layout,
+                byte_len: indices.len() as u64,
+                dedicated: false,
+            });
+        }
+        #[cfg(feature = "morph")]
+        if let Some(morph_targets) = mesh.get_morph_targets() {
+            requests.push(SlabRequest {
+                key: MeshAllocationKey::new(id, ElementClass::MorphTarget),
+                layout: MORPH_ATTRIBUTE_ELEMENT_LAYOUT,
+                byte_len: size_of_val(morph_targets) as u64,
+                dedicated: false,
+            });
+        }
+        requests
+    }
+
+    fn copy_mesh_data(
+        &mut self,
+        mesh_id: &AssetId<Mesh>,
+        mesh: &Mesh,
+        render_device: &RenderDevice,
+        render_queue: &RenderQueue,
+    ) {
+        self.copy_mesh_metadata(mesh_id, mesh, render_device, render_queue);
+        self.copy_mesh_vertex_data(mesh_id, mesh, render_device, render_queue);
+        self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
+        #[cfg(feature = "morph")]
+        self.copy_mesh_morph_target_data(mesh_id, mesh, render_device, render_queue);
     }
 
     /// Copies vertex array data from a mesh into the appropriate spot in the
@@ -767,7 +1112,7 @@ impl ElementClass {
 mod tests {
     use super::*;
     use crate::test_utils::create_dummy_device;
-    use bevy_asset::{uuid::Uuid, RenderAssetUsages};
+    use bevy_asset::{RenderAssetUsages, uuid::Uuid};
     use bevy_mesh::PrimitiveTopology;
     use bevy_shape::Aabb3d;
     use glam::{Vec2, Vec3};
@@ -809,6 +1154,7 @@ mod tests {
             slab_allocator: SlabAllocator::new(),
             general_vertex_slabs_supported,
             content_generation: 1,
+            allocation_generation: 1,
         }
     }
 
@@ -830,6 +1176,148 @@ mod tests {
         AssetId::<Mesh>::Uuid {
             uuid: Uuid::from_u128(id),
         }
+    }
+
+    #[derive(Default)]
+    struct TestBudget(core::sync::atomic::AtomicU64);
+
+    impl ManagedMeshUploadBudget for TestBudget {
+        fn revision(&self) -> u64 {
+            self.0.load(core::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn reserve_growth(
+            &self,
+            _additional_buffer_bytes: u64,
+            _priority: ManagedMeshPriority,
+        ) -> Option<Box<dyn MeshGrowthReservation>> {
+            None
+        }
+    }
+
+    #[test]
+    fn managed_cpu_payload_stays_private_until_retry_or_cancel() {
+        let id = mesh_id(1);
+        let unrelated = mesh_id(2);
+        let mut gate = ManagedMeshUpload::new(Arc::new(TestBudget::default()));
+        gate.request(id, ManagedMeshPriority::Ordinary);
+        let mut extracted = extracted_mesh(id, test_mesh());
+        extracted.extracted.push((unrelated, test_mesh()));
+        extracted.added.insert(unrelated);
+        let mut waiting = PrepareNextFrameAssets::default();
+
+        let (request, mesh) = gate.take_candidate(&mut extracted, &mut waiting).unwrap();
+        assert_eq!(request.id, id);
+        assert_eq!(extracted.extracted.len(), 1);
+        assert_eq!(extracted.extracted[0].0, unrelated);
+        assert!(!extracted.added.contains(&id));
+        assert!(extracted.added.contains(&unrelated));
+        waiting.defer_before_prepare(id, mesh);
+
+        let mut world = World::new();
+        world.insert_resource(waiting);
+        assert!(!PrepareNextFrameAssets::<RenderMesh>::is_quiescent(&world));
+        assert!(!PrepareNextFrameAssets::<RenderMesh>::is_quiescent_for(
+            &world,
+            &[id]
+        ));
+        assert!(PrepareNextFrameAssets::<RenderMesh>::is_quiescent_for(
+            &world,
+            &[unrelated]
+        ));
+
+        // The caller still holds the asset. An explicit cancellation frees the
+        // deferred payload without waiting for a circular Unused dependency.
+        gate.cancel(id);
+        assert!(
+            gate.take_candidate(
+                &mut extracted,
+                &mut world.resource_mut::<PrepareNextFrameAssets<RenderMesh>>(),
+            )
+            .is_none()
+        );
+        assert_eq!(gate.status(id), Some(ManagedMeshUploadStatus::Canceled));
+        assert_eq!(gate.status(unrelated), None);
+        assert!(extracted.removed.is_empty());
+        assert!(PrepareNextFrameAssets::<RenderMesh>::is_quiescent(&world));
+    }
+
+    #[test]
+    fn deferred_mesh_retries_only_when_admission_or_backing_changes() {
+        use core::sync::atomic::Ordering::Relaxed;
+
+        let id = mesh_id(1);
+        let budget = Arc::new(TestBudget::default());
+        let mut gate = ManagedMeshUpload::new(budget.clone());
+        gate.request(id, ManagedMeshPriority::Ordinary);
+        let denied = gate
+            .next_attempt(ManagedMeshPriority::Ordinary, 1, false)
+            .unwrap();
+        gate.denied = Some(denied);
+        assert!(
+            gate.next_attempt(ManagedMeshPriority::Ordinary, 1, false)
+                .is_none()
+        );
+        assert!(
+            gate.next_attempt(ManagedMeshPriority::Ordinary, 2, false)
+                .is_some()
+        );
+        assert!(
+            gate.next_attempt(ManagedMeshPriority::Ordinary, 1, true)
+                .is_some()
+        );
+        budget.0.store(1, Relaxed);
+        let retry = gate
+            .next_attempt(ManagedMeshPriority::Ordinary, 1, false)
+            .unwrap();
+        gate.denied = Some(retry);
+        assert!(
+            gate.next_attempt(ManagedMeshPriority::Ordinary, 1, false)
+                .is_none()
+        );
+        assert!(
+            gate.next_attempt(ManagedMeshPriority::Coverage, 1, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn managed_unused_cancels_a_pending_mesh_and_leaves_renderer_unload_intact() {
+        let id = mesh_id(1);
+        let mut gate = ManagedMeshUpload::new(Arc::new(TestBudget::default()));
+        let mut waiting = PrepareNextFrameAssets::default();
+        let mut extracted = ExtractedAssets::default();
+        gate.request(id, ManagedMeshPriority::Coverage);
+        waiting.defer_before_prepare(id, test_mesh());
+        extracted.removed.insert(id);
+
+        assert!(gate.take_candidate(&mut extracted, &mut waiting).is_none());
+        assert_eq!(gate.status(id), Some(ManagedMeshUploadStatus::Canceled));
+        assert!(extracted.removed.contains(&id));
+        assert!(waiting.take_deferred_before_prepare().is_none());
+    }
+
+    #[test]
+    fn a_committed_managed_mesh_is_returned_once_to_normal_preparation() {
+        let id = mesh_id(1);
+        let mut gate = ManagedMeshUpload::new(Arc::new(TestBudget::default()));
+        let mut waiting = PrepareNextFrameAssets::default();
+        let mut extracted = extracted_mesh(id, test_mesh());
+        gate.request(id, ManagedMeshPriority::Coverage);
+        let (request, mesh) = gate.take_candidate(&mut extracted, &mut waiting).unwrap();
+        waiting.defer_before_prepare(id, mesh);
+        let (retry, mesh) = gate.take_candidate(&mut extracted, &mut waiting).unwrap();
+        assert_eq!(retry.id, request.id);
+        gate.publish_allocated(retry.id, mesh, &mut extracted);
+        assert_eq!(gate.status(id), Some(ManagedMeshUploadStatus::Allocated));
+
+        // A stale cancellation after commit must leave the generic prepare
+        // queue and physical allocation owned by normal Unused retirement.
+        gate.cancel(id);
+        assert!(gate.take_candidate(&mut extracted, &mut waiting).is_none());
+        assert_eq!(extracted.extracted.len(), 1);
+        assert!(extracted.added.contains(&id));
+        assert_eq!(gate.status(id), Some(ManagedMeshUploadStatus::Allocated));
     }
 
     /// Whether the allocator currently holds an allocation of the given class
