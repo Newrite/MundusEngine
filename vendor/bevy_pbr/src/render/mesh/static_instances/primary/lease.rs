@@ -7,7 +7,7 @@ use bevy_app::{App, PostUpdate};
 use bevy_asset::{Asset, AssetEvent};
 use bevy_camera::visibility::{ListedVisibilityCandidate, ManagedVisibilityCandidate};
 use bevy_camera::visibility::{VisibilitySystems, VisibleEntities};
-use bevy_ecs::{change_detection::Tick, entity::ContainsEntity};
+use bevy_ecs::change_detection::Tick;
 use bevy_math::Mat4;
 use bevy_render::render_phase::{
     AddRenderCommand, BinnedRenderPhaseType, CachedRenderPipelinePhaseItem, DrawFunctions,
@@ -86,9 +86,7 @@ struct PlanarOptics {
 impl PlanarOptics {
     fn current(world: &World, eye: Entity, request: PlanarRequest) -> Option<Self> {
         use crate::{PlanarWaterReceiver, WaterEyeTarget};
-        use bevy_camera::{
-            Camera3d, Camera3dDepthLoadOp, Hdr, NormalizedRenderTarget, RenderTarget,
-        };
+        use bevy_camera::{Camera3d, Camera3dDepthLoadOp, Hdr, RenderTarget};
         let link = request.link;
         let mirror = world.get_entity(eye).ok()?;
         let receiver = world.get_entity(link.eye).ok()?;
@@ -100,20 +98,20 @@ impl PlanarOptics {
         let origin = receiver.get::<GlobalTransform>()?;
         let reflected = mirror.get::<GlobalTransform>()?;
         let a_size = a.physical_viewport_size()?;
-        let primary = match link.eye_target {
-            WaterEyeTarget::Window(id) => Some(id),
-            _ => None,
-        };
-        let target = match receiver.get::<RenderTarget>()?.normalize(primary)? {
-            NormalizedRenderTarget::Image(i) => WaterEyeTarget::Image(i.handle.id()),
-            NormalizedRenderTarget::Window(w) => WaterEyeTarget::Window(w.entity()),
-            _ => return None,
+        let receiver_target = receiver.get::<RenderTarget>()?;
+        let target_matches = match link.eye_target {
+            WaterEyeTarget::Image(id) => receiver_target
+                .as_image()
+                .is_some_and(|image| image.id() == id),
+            WaterEyeTarget::Window(id) => {
+                receiver_target.targets_window(&world.get_entity(id).ok()?)
+            }
         };
         if link.eye == eye
             || link.mirror != eye
             || receiver.get::<PlanarWaterReceiver>()?.0 != link
-            || target != link.eye_target
-            || target == WaterEyeTarget::Image(link.mirror_target)
+            || !target_matches
+            || link.eye_target == WaterEyeTarget::Image(link.mirror_target)
             || !matches!(mirror.get::<RenderTarget>()?, RenderTarget::Image(i) if i.handle.id() == link.mirror_target)
             || !a.is_active
             || !b.is_active
@@ -1187,7 +1185,11 @@ impl StaticMeshPrimarySteady {
         eye: Entity,
         packet: &StaticMeshPrimaryPacket,
         link: crate::PlanarWaterLink,
+        binding: &crate::PlanarBinding,
     ) -> bool {
+        if binding.producer != link {
+            return false;
+        }
         let Some(s) = self.eyes.get_mut(&eye) else {
             return false;
         };
@@ -1642,7 +1644,12 @@ pub fn install_static_mesh_primary_steady(app: &mut App) -> bool {
         .world()
         .contains_resource::<StaticMeshPrimarySteady>()
     {
-        return true;
+        return render
+            .world()
+            .get_resource::<bevy_render::RenderExtractionGuard>()
+            .is_some_and(|installed| {
+                core::ptr::fn_addr_eq(installed.0, guard as fn(&mut World, &mut World))
+            });
     }
     if render
         .world()

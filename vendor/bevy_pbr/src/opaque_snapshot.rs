@@ -87,6 +87,7 @@ impl PlanarWaterCapture {
 
 #[derive(Component)]
 pub struct PlanarBinding {
+    pub(crate) producer: PlanarWaterLink,
     pub(crate) view: TextureView,
     pub(crate) offset: u32,
 }
@@ -441,6 +442,7 @@ pub(crate) fn prepare_planar(
             && size == UVec2::new(snapshot.texture.width(), snapshot.texture.height())
         {
             commands.entity(entity).insert(PlanarBinding {
+                producer: link,
                 view: snapshot.view.clone(),
                 offset: offset.offset,
             });

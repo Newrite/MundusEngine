@@ -920,6 +920,15 @@ impl RenderTarget {
         }
     }
 
+    /// Check a live window without treating a proposed ID as the primary window.
+    pub fn targets_window(&self, window: &bevy_ecs::world::EntityRef<'_>) -> bool {
+        window.contains::<bevy_window::Window>() && match self {
+            Self::Window(WindowRef::Primary) => window.contains::<bevy_window::PrimaryWindow>(),
+            Self::Window(WindowRef::Entity(id)) => *id == window.id(),
+            _ => false,
+        }
+    }
+
     /// Normalize the render target down to a more concrete value, mostly used for equality comparisons.
     pub fn normalize(&self, primary_window: Option<Entity>) -> Option<NormalizedRenderTarget> {
         match self {
