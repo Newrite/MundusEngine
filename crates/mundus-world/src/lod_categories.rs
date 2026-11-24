@@ -1,0 +1,274 @@
+//! Authored mesh categories that view policies can use independently.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    BaseGeometry, Record, WorldError, WorldIndex, decode, invalid, resource_io,
+    resource_validation, validate_id,
+};
+
+#[derive(Debug)]
+pub struct LodCategories(BTreeMap<String, LodCategory>);
+
+#[derive(Debug)]
+pub struct LodCategory {
+    mesh_slots: Vec<usize>,
+    base_ids: Vec<String>,
+}
+
+impl LodCategory {
+    /// Mesh slots in the exact world index used to resolve this category.
+    pub fn mesh_slots(&self) -> &[usize] {
+        &self.mesh_slots
+    }
+
+    /// Effective base records using any mesh in this category, ordered by ID.
+    pub fn base_ids(&self) -> &[String] {
+        &self.base_ids
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CategoryRecord {
+    id: String,
+    mesh_ids: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CategoriesRecord {
+    version: u32,
+    world: String,
+    categories: Vec<CategoryRecord>,
+}
+
+impl Record for CategoriesRecord {
+    const CURRENT_VERSION: u32 = 1;
+    const NAME: &'static str = "LOD categories";
+
+    fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+impl LodCategories {
+    pub fn key(world: &str) -> String {
+        format!("lod-categories/{world}.json")
+    }
+
+    pub fn read(
+        world: &WorldIndex,
+        read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+    ) -> Result<Option<Self>, WorldError> {
+        Ok(Self::read_record(world, read)?.map(|(resolved, _)| resolved))
+    }
+
+    pub(crate) fn read_record(
+        world: &WorldIndex,
+        mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+    ) -> Result<Option<(Self, Vec<u8>)>, WorldError> {
+        let key = Self::key(&world.id);
+        let bytes = match read(&key) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(resource_io(&key, error)),
+        };
+        let categories =
+            Self::from_bytes(world, &bytes).map_err(|error| resource_validation(&key, error))?;
+        Ok(Some((categories, bytes)))
+    }
+
+    pub fn from_bytes(world: &WorldIndex, bytes: &[u8]) -> Result<Self, WorldError> {
+        let record: CategoriesRecord = decode(bytes)?;
+        if record.world != world.id || record.categories.is_empty() {
+            return Err(invalid(format!(
+                "expected LOD categories for world {}",
+                world.id
+            )));
+        }
+
+        let slots: HashMap<_, _> = world
+            .meshes
+            .iter()
+            .enumerate()
+            .map(|(slot, mesh)| (mesh.id.as_str(), slot))
+            .collect();
+        let mut bases = vec![Vec::new(); world.meshes.len()];
+        for base in &world.base_objects {
+            if let BaseGeometry::Mesh { mesh } = &base.geometry
+                && let Some(&slot) = slots.get(mesh.as_str())
+            {
+                bases[slot].push(&base.id);
+            }
+        }
+
+        let mut categories = BTreeMap::new();
+        for category in record.categories {
+            validate_id(&category.id)?;
+            if category.mesh_ids.is_empty() || categories.contains_key(&category.id) {
+                return Err(invalid(format!(
+                    "empty or duplicate LOD category {}",
+                    category.id
+                )));
+            }
+
+            let mut seen = HashSet::with_capacity(category.mesh_ids.len());
+            let mut mesh_slots = Vec::with_capacity(category.mesh_ids.len());
+            for mesh in &category.mesh_ids {
+                let slot = slots.get(mesh.as_str()).copied().ok_or_else(|| {
+                    invalid(format!(
+                        "LOD category {} references unknown mesh {mesh}",
+                        category.id
+                    ))
+                })?;
+                if !seen.insert(slot) {
+                    return Err(invalid(format!(
+                        "LOD category {} repeats mesh {mesh}",
+                        category.id
+                    )));
+                }
+                mesh_slots.push(slot);
+            }
+            mesh_slots.sort_unstable();
+            let mut base_ids: Vec<_> = mesh_slots
+                .iter()
+                .flat_map(|&slot| &bases[slot])
+                .map(|&id| id.clone())
+                .collect();
+            base_ids.sort_unstable();
+            categories.insert(
+                category.id,
+                LodCategory {
+                    mesh_slots,
+                    base_ids,
+                },
+            );
+        }
+        Ok(Self(categories))
+    }
+
+    pub fn category(&self, id: &str) -> Option<&LodCategory> {
+        self.0.get(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use mundus_vfs::{Mount, Vfs};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{CookOptions, WORLD_INDEX_KEY};
+
+    const CATEGORIES: &[u8] = br#"{
+        "version":1,"world":"portal-lab","categories":[
+            {"id":"large-detail","mesh_ids":["sculpture"]},
+            {"id":"all-detail","mesh_ids":["obelisk","sculpture"]}
+        ]
+    }"#;
+
+    #[test]
+    fn resolves_explicit_mesh_categories_and_effective_base_aliases() {
+        let mut world = WorldIndex::from_bytes(include_bytes!(
+            "../../../data/portal-lab/world/portal-lab/index.json"
+        ))
+        .unwrap();
+        let mut alias = world
+            .base_objects
+            .iter()
+            .find(|base| base.id == "sculpture")
+            .unwrap()
+            .clone();
+        alias.id = "different-base-name".into();
+        world.base_objects.push(alias);
+        let categories = LodCategories::from_bytes(&world, CATEGORIES).unwrap();
+        let near = categories.category("large-detail").unwrap();
+        let sculpture = world
+            .meshes
+            .iter()
+            .position(|mesh| mesh.id == "sculpture")
+            .unwrap();
+        assert_eq!(near.mesh_slots(), [sculpture]);
+        assert_eq!(near.base_ids(), ["different-base-name", "sculpture"]);
+        assert_eq!(
+            categories
+                .category("all-detail")
+                .unwrap()
+                .mesh_slots()
+                .len(),
+            2
+        );
+        assert!(categories.category("missing-category").is_none());
+
+        for mesh_ids in [
+            json!(["sculpture", "sculpture"]),
+            json!(["no-such-mesh"]),
+            json!([]),
+        ] {
+            let mut invalid: serde_json::Value = serde_json::from_slice(CATEGORIES).unwrap();
+            invalid["categories"][0]["mesh_ids"] = mesh_ids;
+            assert!(
+                LodCategories::from_bytes(&world, &serde_json::to_vec(&invalid).unwrap()).is_err()
+            );
+        }
+        let mut foreign: serde_json::Value = serde_json::from_slice(CATEGORIES).unwrap();
+        foreign["world"] = json!("another-world");
+        assert!(LodCategories::from_bytes(&world, &serde_json::to_vec(&foreign).unwrap()).is_err());
+        assert!(matches!(
+            LodCategories::from_bytes(&world, br#"{"version":0}"#),
+            Err(WorldError::Version {
+                found: 0,
+                expected: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn ordinary_cook_preserves_the_validated_category_record() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let source = Vfs::new(vec![Mount::loose(&path).unwrap()]);
+        let key = LodCategories::key("portal-lab");
+        let mut world = None;
+        let mut cooked = None;
+        CookOptions::default()
+            .cook_to(
+                |path| {
+                    if path == key {
+                        Ok(CATEGORIES.to_vec())
+                    } else {
+                        source.read(path)
+                    }
+                },
+                |path, bytes| {
+                    if path == key {
+                        cooked = Some(bytes.to_vec());
+                    }
+                    if path == WORLD_INDEX_KEY {
+                        world = Some(WorldIndex::from_bytes(bytes).unwrap());
+                    }
+                    Ok(())
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let cooked = cooked.unwrap();
+        assert_eq!(cooked, CATEGORIES);
+        let categories = LodCategories::read(&world.unwrap(), |read_key| {
+            assert_eq!(read_key, key);
+            Ok(cooked.clone())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            categories.category("large-detail").unwrap().base_ids(),
+            ["sculpture"]
+        );
+    }
+}

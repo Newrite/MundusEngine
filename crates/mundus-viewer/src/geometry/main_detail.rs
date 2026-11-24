@@ -2,6 +2,7 @@ use super::shadow::Owner;
 use super::{FrameBudget, Instant, Loaded, MeshStream, RetainedDetail, SpatialLods, Stage, Tier};
 use crate::config::MainForestDistanceLod;
 use bevy::{math::DVec3, prelude::*};
+use mundus_world::LodCategories;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io,
@@ -85,30 +86,40 @@ impl MeshStream {
         policy: Option<&MainForestDistanceLod>,
     ) -> io::Result<Self> {
         if let Some(policy) = policy {
-            let slots = policy
-                .mesh_ids
-                .iter()
-                .map(|id| {
-                    let slot = *self.slots.get(id).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("main_forest_distance_lod: unknown mesh {id}"),
-                        )
-                    })?;
-                    let mesh = &self.index.meshes[slot];
-                    if mesh.skin.is_some() || self.coarse(slot) != 2 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "main_forest_distance_lod: mesh {id} must be rigid with pinned LOD2"
-                            ),
-                        ));
-                    }
-                    Ok(slot)
-                })
-                .collect::<io::Result<_>>()?;
+            let categories = LodCategories::read(&self.index, |key| self.vfs.read(key))
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "main_forest_distance_lod requires {}",
+                            LodCategories::key(&self.index.id)
+                        ),
+                    )
+                })?;
+            let category = categories.category(&policy.category).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "main_forest_distance_lod: unknown LOD category {}",
+                        policy.category
+                    ),
+                )
+            })?;
+            for &slot in category.mesh_slots() {
+                let mesh = &self.index.meshes[slot];
+                if mesh.skin.is_some() || self.coarse(slot) != 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "main_forest_distance_lod: mesh {} must be rigid with pinned LOD2",
+                            mesh.id
+                        ),
+                    ));
+                }
+            }
             self.main_detail.forest = Some(ForestDistancePolicy {
-                slots,
+                slots: category.mesh_slots().iter().copied().collect(),
                 bands: ForestDistanceBands {
                     lod1_squared: f64::from(policy.lod1_distance_m).powi(2),
                     lod2_squared: f64::from(policy.lod2_distance_m).powi(2),
@@ -447,9 +458,16 @@ mod tests {
 
     #[test]
     fn authored_forest_bands_use_the_nearest_world_bounds_and_inclusive_endpoints() {
-        let (stream, _, _, _, _) = visible();
+        let (mut stream, _, _, _, _) = visible();
+        let authored = tempfile::tempdir().unwrap();
+        let path = authored.path().join(LodCategories::key(&stream.index.id));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"{"version":1,"world":"world","categories":[{"id":"near-trees","mesh_ids":["test"]}]}"#).unwrap();
+        stream.vfs = std::sync::Arc::new(mundus_vfs::Vfs::new(vec![
+            mundus_vfs::Mount::loose(authored.path()).unwrap(),
+        ]));
         let policy = MainForestDistanceLod {
-            mesh_ids: vec!["test".into()],
+            category: "near-trees".into(),
             lod1_distance_m: 100.0,
             lod2_distance_m: 250.0,
         };

@@ -10,6 +10,7 @@ mod environment;
 mod grass_patch_index;
 pub mod hlod;
 mod local_lights;
+mod lod_categories;
 mod mesh;
 pub mod placement_overrides;
 mod placement_pages;
@@ -29,6 +30,7 @@ pub use authoring::{
 pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery};
 pub use local_lights::{AuthoredSpotLight, LOCAL_LIGHTS_PREFIX, LocalLights};
+pub use lod_categories::{LodCategories, LodCategory};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use placement_pages::{
     PackedPlacementSource, PlacementPage, PlacementPageId, PlacementPagePublisher, PlacementPages,

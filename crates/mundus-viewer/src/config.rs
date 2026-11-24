@@ -559,7 +559,7 @@ pub struct StaticShadowLod {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MainForestDistanceLod {
-    pub(crate) mesh_ids: Vec<String>,
+    pub(crate) category: String,
     pub(crate) lod1_distance_m: f32,
     pub(crate) lod2_distance_m: f32,
 }
@@ -1387,18 +1387,13 @@ impl Overrides {
             return Err("Tracy profiling requires a viewer built with `cargo build --locked -p mundus-viewer --features tracy`".into());
         }
         if let Some(policy) = &settings.main_forest_distance_lod {
-            let mut ids = std::collections::HashSet::new();
-            if policy.mesh_ids.is_empty()
-                || policy
-                    .mesh_ids
-                    .iter()
-                    .any(|id| id.trim().is_empty() || !ids.insert(id))
+            if policy.category.trim().is_empty()
                 || !policy.lod1_distance_m.is_finite()
                 || !policy.lod2_distance_m.is_finite()
                 || policy.lod1_distance_m <= 0.0
                 || policy.lod2_distance_m <= policy.lod1_distance_m
             {
-                return Err("main_forest_distance_lod requires distinct mesh IDs and increasing finite positive distances".into());
+                return Err("main_forest_distance_lod requires a category and increasing finite positive distances".into());
             }
             if !settings.static_mesh_batch_spatial_lod
                 || !settings.main_spatial_middle_lod

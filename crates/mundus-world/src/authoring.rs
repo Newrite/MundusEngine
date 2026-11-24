@@ -100,6 +100,10 @@ fn cook(
     options: CookOptions,
 ) -> Result<(), WorldError> {
     let (mut index, mut edits) = read_header(&mut read)?;
+    if let Some((_, categories)) = crate::LodCategories::read_record(&index, &mut read)? {
+        let key = crate::LodCategories::key(&index.id);
+        write(&key, &categories).map_err(|error| resource_io(&key, error))?;
+    }
     if options.placement_pages {
         placement_pages::check_namespace(&index)
             .map_err(|error| resource_validation(WORLD_INDEX_KEY, error))?;

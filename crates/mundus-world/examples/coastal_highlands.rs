@@ -10,9 +10,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use glam::{Mat3, Quat, Vec2, Vec3};
+use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, BaseObject, Bounds, GrassPatch, MeshAsset, Placement, Pose, Space,
-    SpaceScene, SpawnPoint, Sun, Terrain, TerrainLayout, TerrainSample, TextureAsset,
+    BaseAlpha, BaseGeometry, BaseObject, Bounds, GrassPatch, LodCategories, MeshAsset, Placement,
+    Pose, Space, SpaceScene, SpawnPoint, Sun, Terrain, TerrainLayout, TerrainSample, TextureAsset,
     TextureLayout, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WaterSurface, WorldIndex,
     WorldRepresentation,
 };
@@ -20,6 +21,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const WORLD: &str = "coastal-highlands";
 const SCENE: &str = "world/coastal-highlands/scene.json";
+const LOD_CATEGORIES: &[u8] =
+    include_bytes!("../../../data/coastal-lod-categories/lod-categories/coastal-highlands.json");
 const ASSET_PREFIX: &str = "assets/coastal-highlands";
 const WIDTH: f32 = 10_240.0;
 const DEPTH: f32 = 10_240.0;
@@ -1114,6 +1117,29 @@ fn ready_destination(path: &Path) -> io::Result<()> {
     }
 }
 
+fn write_lod_categories(root: &Path) -> io::Result<()> {
+    let path = root.join(LodCategories::key(WORLD));
+    fs::create_dir_all(path.parent().expect("LOD category key has a parent"))?;
+    File::create_new(path)?.write_all(LOD_CATEGORIES)
+}
+
+fn cook_lod_category_overlay(output: &Path) -> Result<(), Box<dyn Error>> {
+    ready_destination(output)?;
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::tempdir_in(parent)?;
+    let source = stage.path().join("source");
+    write_lod_categories(&source)?;
+    let packed = stage.path().join("pack");
+    publish(&Vfs::new(vec![Mount::loose(&source)?]), &packed)?;
+    ready_destination(output)?;
+    fs::rename(packed, output)?;
+    Ok(())
+}
+
 fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
     ready_destination(output)?;
     let assets_folder = assets_folder.canonicalize()?;
@@ -1209,6 +1235,8 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
         water_surfaces: vec![water()],
     };
     write_record(stage.path(), WORLD_INDEX_KEY, &index)?;
+    LodCategories::from_bytes(&index, LOD_CATEGORIES)?;
+    write_lod_categories(stage.path())?;
     write_record(stage.path(), SCENE, &scene)?;
     write_record(
         stage.path(),
@@ -1241,7 +1269,13 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    const USAGE: &str = "usage: coastal_highlands --assets <dcc> --cooker <mundus-cook-exe> --output <new-authoring-dir>\n       coastal_highlands --lod-category-overlay <new-pack-dir>";
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [flag, output] = args.as_slice()
+        && flag == "--lod-category-overlay"
+    {
+        return cook_lod_category_overlay(Path::new(output));
+    }
     let [
         assets_flag,
         assets,
@@ -1251,10 +1285,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         output,
     ] = args.as_slice()
     else {
-        return Err("usage: coastal_highlands --assets <dcc> --cooker <mundus-cook-exe> --output <new-authoring-dir>".into());
+        return Err(USAGE.into());
     };
     if assets_flag != "--assets" || cooker_flag != "--cooker" || output_flag != "--output" {
-        return Err("usage: coastal_highlands --assets <dcc> --cooker <mundus-cook-exe> --output <new-authoring-dir>".into());
+        return Err(USAGE.into());
     }
     generate(Path::new(assets), Path::new(cooker), Path::new(output))
 }
