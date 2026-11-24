@@ -44,6 +44,14 @@ intersection tests. A changed caster or a grazing scope runs the current
 stock test. All original IDs remain available to extraction and the stock
 phase so a withdrawn geometry group can restore the same frame.
 
+Directional extraction can also retain a cascade's complete collected stock
+visibility when every current main/render entity pair is identical. This
+avoids rebuilding the extracted list and sorting, diffing and copying it before
+specialization and queueing. A change uses the current complete pair list and
+ordinary collection in the same frame. Trace the `retained_pairs` count with its
+physical view and frame to attribute avoided collection work. Current render
+entity lookups, specialization invalidation and phase readiness still run.
+
 Native qualification should compare the same pack and route with this field
 present and absent. Join each physical cascade to its held and moving depth
 images, command counts, and scope and preparation timings. Include a low-sun

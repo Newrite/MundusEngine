@@ -336,6 +336,7 @@ pub fn extract_ambient_light(
 
 pub fn extract_lights(
     mut commands: Commands,
+    frame: Extract<Option<Res<FrameCount>>>,
     point_light_shadow_map: Extract<Res<PointLightShadowMap>>,
     directional_light_shadow_map: Extract<Res<DirectionalLightShadowMap>>,
     point_lights: Extract<
@@ -843,35 +844,38 @@ pub fn extract_lights(
                     };
                     all_cascades_seen.insert(retained_view_entity);
 
-                    existing_shadow_map_visible_entities
+                    let (_, stock_visibility) = existing_shadow_map_visible_entities
                         .subviews
                         .entry(retained_view_entity)
                         .or_insert_with(|| (system_change_tick.this_run(), Default::default()));
 
-                    // Extract the visible CPU culled entities to the list.
-                    let extracted_entities = &mut existing_extracted_shadow_map_visible_entities
-                        .subviews
-                        .entry(retained_view_entity)
-                        .or_default()
-                        .classes
-                        .entry(TypeId::of::<Mesh3d>())
-                        .or_default()
-                        .entities;
-                    extracted_entities.clear();
-                    let Some(visible_mesh_entities) =
-                        visible_mesh_entities_list.get(subview_index as usize)
-                    else {
-                        continue;
-                    };
-                    extracted_entities.extend(visible_mesh_entities.entities.iter().map(
-                        |main_entity| {
+                    // Directional visibility arrives sorted by main entity. Keep the complete
+                    // current stock list when every pair, including its render mapping, agrees.
+                    let current_pairs = visible_mesh_entities_list
+                        .get(subview_index as usize)
+                        .into_iter()
+                        .flat_map(|visible| visible.entities.iter())
+                        .map(|main_entity| {
                             let render_entity = match mapper.get(*main_entity) {
                                 Ok(render_entity) => **render_entity,
                                 Err(_) => Entity::PLACEHOLDER,
                             };
                             (render_entity, MainEntity::from(*main_entity))
-                        },
-                    ));
+                        });
+                    if let Some(retained_pairs) = existing_extracted_shadow_map_visible_entities
+                        .subviews
+                        .entry(retained_view_entity)
+                        .or_default()
+                        .extract_cpu_culled_entities::<Mesh3d>(stock_visibility, current_pairs)
+                        && retained_pairs != 0
+                    {
+                        tracing::trace!(
+                            frame = frame.as_ref().map(|frame| frame.0),
+                            ?retained_view_entity,
+                            retained_pairs,
+                            "Retained current directional stock visibility"
+                        );
+                    }
                 }
             }
 

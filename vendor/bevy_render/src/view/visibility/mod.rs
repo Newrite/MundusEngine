@@ -125,8 +125,50 @@ pub struct RenderVisibleEntitiesClass {
 #[derive(Component, Clone, Default, Debug)]
 pub struct RenderExtractedVisibleEntities {
     /// Entities that the CPU has determined to be visible from this view or
-    /// subview, sorted by [`VisibilityClass`].
+    /// subview, sorted by [`VisibilityClass`]. An absent class retains its
+    /// current collected membership and clears its change lists. An empty
+    /// class replaces its collected membership with an empty list.
     pub classes: TypeIdHashMap<RenderExtractedVisibleEntitiesClass>,
+}
+
+impl RenderExtractedVisibleEntities {
+    /// Extracts the current CPU-culled pairs for a class. If every pair matches
+    /// the collected list for this same subview, retains that full list and
+    /// returns the number of pairs whose collection was avoided.
+    ///
+    /// Supply complete current pairs, including the current render entity for
+    /// each main entity. When the pairs differ, the usual collection path
+    /// sorts them and computes visibility changes.
+    pub fn extract_cpu_culled_entities<QF: 'static>(
+        &mut self,
+        collected: &RenderVisibleEntities,
+        current: impl IntoIterator<Item = (Entity, MainEntity)>,
+    ) -> Option<usize> {
+        let class = TypeId::of::<QF>();
+        let previous = collected
+            .get::<QF>()
+            .map_or(&[][..], |class| class.entities_cpu_culling.as_slice());
+        let mut current = current.into_iter();
+        let mut equal_prefix = 0;
+        let first_change = current.find(|pair| {
+            if previous.get(equal_prefix) == Some(pair) {
+                equal_prefix += 1;
+                return false;
+            }
+            true
+        });
+        if first_change.is_none() && equal_prefix == previous.len() {
+            self.classes.remove(&class);
+            return Some(equal_prefix);
+        }
+
+        let entities = &mut self.classes.entry(class).or_default().entities;
+        entities.clear();
+        entities.extend_from_slice(&previous[..equal_prefix]);
+        entities.extend(first_change);
+        entities.extend(current);
+        None
+    }
 }
 
 /// The entities that the CPU has determined are visible from a single
@@ -425,6 +467,61 @@ fn collect_visible_cpu_culled_entities_for_subview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_extracted_pairs_retain_stock_visibility_and_current_changes_replace_it() {
+        struct TestVisibilityClass;
+
+        let pair = |id| (Entity::PLACEHOLDER, MainEntity::from(Entity::from_bits(id)));
+        let mut initial = [pair(1), pair(2)];
+        initial.sort_unstable_by_key(|pair| pair.1);
+        let mut extracted = RenderExtractedVisibleEntities::default();
+        let mut collected = RenderVisibleEntities::default();
+        let mut classes = HashSet::default();
+        let mut update = |current: &[(Entity, MainEntity)]| {
+            let retained = extracted.extract_cpu_culled_entities::<TestVisibilityClass>(
+                &collected,
+                current.iter().copied(),
+            );
+            collect_visible_cpu_culled_entities_for_subview(
+                &mut collected,
+                &mut Some(&mut extracted),
+                &mut classes,
+            );
+            (
+                retained,
+                collected.get::<TestVisibilityClass>().unwrap().clone(),
+            )
+        };
+
+        let (retained, added) = update(&initial);
+        assert_eq!(retained, None);
+        assert_eq!(added.added_entities(), initial);
+
+        let (retained, steady) = update(&initial);
+        assert_eq!(retained, Some(2));
+        assert!(steady.added_entities().is_empty());
+        assert!(steady.removed_entities.is_empty());
+        assert_eq!(
+            steady
+                .iter_visible()
+                .map(|(&render, &main)| (render, main))
+                .collect::<Vec<_>>(),
+            initial
+        );
+
+        let new_render_pair = (Entity::from_bits(7), initial[0].1);
+        let (retained, changed) = update(&[new_render_pair]);
+        assert_eq!(retained, None);
+        assert!(changed.entity_pair_is_visible(new_render_pair.0, new_render_pair.1));
+        assert!(!changed.entity_pair_is_visible(initial[0].0, initial[0].1));
+        assert_eq!(changed.removed_entities, [initial[1]]);
+
+        let (retained, empty) = update(&[]);
+        assert_eq!(retained, None);
+        assert_eq!(empty.removed_entities, [new_render_pair]);
+        assert!(empty.iter_visible().next().is_none());
+    }
 
     #[test]
     fn cpu_visible_entity_pair_lookup_uses_main_entity_sort_order() {
