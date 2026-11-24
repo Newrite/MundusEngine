@@ -532,7 +532,7 @@ impl MeshStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::{Job, Reservation, tests::stream};
+    use crate::geometry::{Job, ManagedMeshPriority, Reservation, UploadState, tests::stream};
     use bevy::tasks::{IoTaskPool, TaskPool};
     use std::time::Duration;
 
@@ -767,7 +767,7 @@ mod tests {
         job.stage = Stage::Uploading {
             mesh,
             skin: None,
-            ready: true,
+            state: UploadState::Ready,
         };
         let reserved = stream.reserved();
         stream.poll(&mut meshes, &mut Assets::default()).unwrap();
@@ -803,6 +803,7 @@ mod tests {
         let generation = stream.generation + 1;
         stream.generation = generation;
         stream.job = Some(Job {
+            admission_priority: ManagedMeshPriority::Ordinary,
             allocation: Reservation {
                 tier,
                 generation,
@@ -817,7 +818,7 @@ mod tests {
             stage: Stage::Uploading {
                 mesh,
                 skin: None,
-                ready: true,
+                state: UploadState::Ready,
             },
         });
         let reserved = stream.reserved();

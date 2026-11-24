@@ -323,6 +323,7 @@ impl ForestMeshes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::UploadState;
     use bevy::tasks::{IoTaskPool, TaskPool};
     use mundus_vfs::{Mount, Vfs};
     use mundus_world::WORLD_INDEX_KEY;
@@ -388,8 +389,8 @@ mod tests {
             stream.poll(&mut meshes, &mut skin).unwrap();
             assert!(stream.confirmed_forest_geometry(key).is_none());
             let job = stream.job.as_mut().expect("pending packed forest mesh");
-            if let Stage::Uploading { ready, .. } = &mut job.stage {
-                *ready = true;
+            if let Stage::Uploading { state, .. } = &mut job.stage {
+                *state = UploadState::Ready;
                 break;
             }
             assert!(

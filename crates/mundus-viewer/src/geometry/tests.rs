@@ -198,6 +198,7 @@ impl MeshStream {
         let mesh = assets.add(Mesh::from(Cuboid::default()));
         let id = mesh.id();
         self.job = Some(Job {
+            admission_priority: ManagedMeshPriority::Ordinary,
             allocation: Reservation {
                 tier,
                 generation: self.generation,
@@ -212,7 +213,7 @@ impl MeshStream {
             stage: Stage::Uploading {
                 mesh,
                 skin: None,
-                ready: true,
+                state: UploadState::Ready,
             },
         });
         self.poll(assets, &mut Assets::default()).unwrap();
@@ -725,8 +726,8 @@ fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         s.poll(&mut meshes, &mut Assets::default()).unwrap();
-        if let Stage::Uploading { ready, .. } = &mut s.job.as_mut().expect("range decoded").stage {
-            *ready = true;
+        if let Stage::Uploading { state, .. } = &mut s.job.as_mut().expect("range decoded").stage {
+            *state = UploadState::Ready;
             break;
         }
         assert!(std::time::Instant::now() < deadline);
@@ -812,7 +813,7 @@ fn portal_demand_precedes_optional_reads_and_adopts_already_uploading_mesh() {
     s.job.as_mut().unwrap().stage = Stage::Uploading {
         mesh,
         skin: None,
-        ready: false,
+        state: UploadState::Waiting,
     };
     s.shadow.wanted.clear();
     s.poll(&mut meshes, &mut Assets::default()).unwrap();
@@ -831,10 +832,10 @@ fn portal_demand_precedes_optional_reads_and_adopts_already_uploading_mesh() {
         (shadow::Owner::Shadow, shadow::Owner::Visible)
     );
     assert!(!job.stale);
-    let Stage::Uploading { ready, .. } = &mut job.stage else {
+    let Stage::Uploading { state, .. } = &mut job.stage else {
         unreachable!()
     };
-    *ready = true;
+    *state = UploadState::Ready;
     s.poll(&mut meshes, &mut Assets::default()).unwrap();
     assert_eq!(s.selected(0).unwrap().1.id(), id);
     assert_eq!(s.generation, generation);
@@ -890,7 +891,7 @@ fn shadow_failures_and_stale_uploads_do_not_control_visible_retries() {
         s.job.as_mut().unwrap().stage = Stage::Uploading {
             mesh,
             skin: None,
-            ready: false,
+            state: UploadState::Waiting,
         };
         s.shadow.wanted.clear();
         s.poll(&mut meshes, &mut Assets::default()).unwrap();
@@ -899,10 +900,10 @@ fn shadow_failures_and_stale_uploads_do_not_control_visible_retries() {
         if invalid {
             s.reject_shadow_upload();
         } else {
-            let Stage::Uploading { ready, .. } = &mut s.job.as_mut().unwrap().stage else {
+            let Stage::Uploading { state, .. } = &mut s.job.as_mut().unwrap().stage else {
                 unreachable!()
             };
-            *ready = true;
+            *state = UploadState::Ready;
             s.poll(&mut meshes, &mut Assets::default()).unwrap();
         }
         assert_eq!(s.retired[0].1, id);
@@ -946,6 +947,69 @@ fn rejected_shadow_upload_keeps_its_host_peak_until_renderer_cleanup() {
     assert_eq!(account.host_headroom(0, false), headroom - charge);
     drop(callback_lease);
     assert_eq!(account.host_headroom(0, false), headroom);
+}
+
+#[test]
+fn unallocated_upload_releases_private_payload_without_retiring_the_incumbent() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    for reason in [UploadDiscard::Canceled, UploadDiscard::Rejected] {
+        let (_, account) = crate::memory::install(&mut App::new(), Default::default());
+        let mut stream = stream().with_memory(account.clone());
+        let mut meshes = Assets::default();
+        let mut skins = Assets::default();
+        let incumbent = stream.confirm_test_lod(&mut meshes, 0, 2);
+        stream.planar_sources = Some(Default::default());
+        stream.cooked_bounds = Some(Default::default());
+        let tier = Tier { slot: 0, level: 1 };
+        let read = stream.mesh_range(tier);
+        let _payload = mount_test_tier(&mut stream, tier, &read);
+        stream.shadow.wanted.insert(tier.slot, tier.level);
+        let initial = account.host_headroom(0, false);
+        assert!(stream.start(tier, tier.level, shadow::Owner::Shadow, read));
+        assert_eq!(
+            stream.job.as_ref().unwrap().admission_priority,
+            ManagedMeshPriority::Ordinary
+        );
+        let charged = account.host_headroom(0, false);
+        assert!(charged < initial);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (id, generation) = loop {
+            assert!(Instant::now() < deadline);
+            stream.poll(&mut meshes, &mut skins).unwrap();
+            let job = stream.job.as_ref().unwrap();
+            if let Stage::Uploading {
+                mesh,
+                state: UploadState::Waiting,
+                ..
+            } = &job.stage
+            {
+                break (mesh.id(), job.allocation.generation);
+            }
+            std::thread::yield_now();
+        };
+        stream.poll(&mut meshes, &mut skins).unwrap();
+        assert_eq!(account.host_headroom(0, false), charged);
+        assert!(stream.planar_sources.as_ref().unwrap().contains(&id));
+        assert!(stream.cooked_bounds.as_ref().unwrap().contains_key(&id));
+        let Stage::Uploading { state, .. } = &mut stream.job.as_mut().unwrap().stage else {
+            unreachable!()
+        };
+        *state = UploadState::Unallocated(reason);
+        stream.poll(&mut meshes, &mut skins).unwrap();
+        assert!(stream.job.is_none());
+        assert!(stream.retired.is_empty());
+        assert!(!stream.memory_leases.contains_key(&generation));
+        assert_eq!(account.host_headroom(0, false), initial);
+        assert!(!stream.planar_sources.as_ref().unwrap().contains(&id));
+        assert!(!stream.cooked_bounds.as_ref().unwrap().contains_key(&id));
+        assert!(meshes.get(id).is_none());
+        assert_eq!(stream.selected(0).unwrap().1.id(), incumbent);
+        assert_eq!(
+            stream.shadow.failed.contains_key(&tier.slot),
+            reason == UploadDiscard::Rejected
+        );
+    }
 }
 
 #[test]

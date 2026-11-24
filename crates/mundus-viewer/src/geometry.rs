@@ -34,7 +34,12 @@ use bevy::{
     prelude::*,
     render::{
         MainWorld,
-        mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
+        mesh::{
+            RenderMesh, RenderMeshBufferInfo,
+            allocator::{
+                ManagedMeshPriority, ManagedMeshUpload, ManagedMeshUploadStatus, MeshAllocator,
+            },
+        },
         render_asset::RenderAssets,
         render_resource::{IndexFormat, PrimitiveTopology},
         renderer::RenderDevice,
@@ -146,12 +151,26 @@ enum Stage {
     Uploading {
         mesh: Handle<Mesh>,
         skin: Option<PreparedSkin>,
-        ready: bool,
+        state: UploadState,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadState {
+    Waiting,
+    Ready,
+    Unallocated(UploadDiscard),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadDiscard {
+    Canceled,
+    Rejected,
 }
 
 struct Job {
     allocation: Reservation,
+    admission_priority: ManagedMeshPriority,
     wanted: usize,
     stale: bool,
     host_retained_bytes: u64,
@@ -961,6 +980,101 @@ impl MeshStream {
         }
     }
 
+    fn upload_is_stale(&self, job: &Job) -> bool {
+        let r = job.allocation;
+        let tier = r.tier;
+        // Coarse is required by every consumer, independently of its detail request.
+        job.stale
+            || match r.owner {
+                shadow::Owner::Shadow => self.shadow.wanted.get(&tier.slot) != Some(&tier.level),
+                shadow::Owner::Forest => {
+                    !r.authored_bytes_current || !self.wants_forest_geometry(tier)
+                }
+                shadow::Owner::MainDetail => {
+                    !r.authored_bytes_current || !self.wants_main_detail(tier, r.bytes)
+                }
+                shadow::Owner::Visible => self.demand.get(&tier.slot).is_none_or(|d| {
+                    tier.level != self.coarse(tier.slot) && d.level() != job.wanted
+                }),
+            }
+    }
+
+    /// Returns whether the allocator has committed this exact mesh ID.
+    fn sync_managed_upload(&mut self, gate: &mut ManagedMeshUpload) -> bool {
+        if self.memory.is_none() {
+            return true;
+        }
+        let Some(job) = &self.job else {
+            gate.clear_request();
+            return false;
+        };
+        let Stage::Uploading {
+            mesh,
+            state: UploadState::Waiting,
+            ..
+        } = &job.stage
+        else {
+            gate.clear_request();
+            return false;
+        };
+        let id = mesh.id();
+        gate.request(id, job.admission_priority);
+        let discard = match gate.status(id) {
+            Some(ManagedMeshUploadStatus::Allocated) => return true,
+            Some(ManagedMeshUploadStatus::Canceled) => UploadDiscard::Canceled,
+            Some(ManagedMeshUploadStatus::Rejected) => UploadDiscard::Rejected,
+            None | Some(ManagedMeshUploadStatus::Deferred { .. }) => {
+                if self.upload_is_stale(job) || !job.allocation.authored_bytes_current {
+                    gate.cancel(id);
+                }
+                return false;
+            }
+        };
+        let Stage::Uploading { state, .. } = &mut self.job.as_mut().unwrap().stage else {
+            unreachable!("managed upload observed above")
+        };
+        *state = UploadState::Unallocated(discard);
+        gate.clear_request();
+        false
+    }
+
+    fn fail_pending_mesh(
+        &mut self,
+        r: Reservation,
+        wanted: usize,
+        id: Option<AssetId<Mesh>>,
+        payload: u64,
+        error: io::Error,
+    ) -> io::Result<()> {
+        let tier = r.tier;
+        let event = match r.owner {
+            shadow::Owner::Forest => {
+                self.fail_forest_geometry(tier);
+                "forest_error"
+            }
+            shadow::Owner::MainDetail => {
+                self.fail_main_detail(tier);
+                "main_detail_error"
+            }
+            _ if r.origin == shadow::Owner::Shadow || r.owner == shadow::Owner::Shadow => {
+                self.shadow.failed.insert(tier.slot, tier.level);
+                "shadow_error"
+            }
+            _ if tier.level != self.coarse(tier.slot) => {
+                self.failed_detail.insert(tier.slot, wanted);
+                "detail_error"
+            }
+            _ => return Err(error),
+        };
+        warn!(
+            "mesh {} LOD {} unavailable ({event}): {error}",
+            self.asset(tier.slot).id,
+            tier.level
+        );
+        self.note(event, tier, Some(r), id, payload, None);
+        Ok(())
+    }
+
     fn poll(
         &mut self,
         meshes: &mut Assets<Mesh>,
@@ -978,18 +1092,7 @@ impl MeshStream {
         };
         let r = job.allocation;
         let tier = r.tier;
-        // Coarse is required by every consumer, independently of its detail request.
-        job.stale |= match r.owner {
-            shadow::Owner::Shadow => self.shadow.wanted.get(&tier.slot) != Some(&tier.level),
-            shadow::Owner::Forest => !r.authored_bytes_current || !self.wants_forest_geometry(tier),
-            shadow::Owner::MainDetail => {
-                !r.authored_bytes_current || !self.wants_main_detail(tier, r.bytes)
-            }
-            shadow::Owner::Visible => self
-                .demand
-                .get(&tier.slot)
-                .is_none_or(|d| tier.level != self.coarse(tier.slot) && d.level() != job.wanted),
-        };
+        job.stale = self.upload_is_stale(&job);
         match &mut job.stage {
             Stage::Reading(task) => {
                 if let Some((result, payload)) = block_on(poll_once(task)) {
@@ -999,52 +1102,12 @@ impl MeshStream {
                         self.note("discard_read", tier, Some(r), None, payload, None);
                         return Ok(());
                     }
-                    if result.is_err() {
-                        self.memory_leases.remove(&r.generation);
-                    }
                     let decoded = match result {
                         Ok(mesh) => mesh,
-                        Err(error) if r.owner == shadow::Owner::Forest => {
-                            warn!(
-                                "optional forest mesh {} tier {} unavailable: {error}",
-                                self.asset(tier.slot).id,
-                                tier.level
-                            );
-                            self.fail_forest_geometry(tier);
-                            self.note("forest_error", tier, Some(r), None, payload, None);
-                            return Ok(());
+                        Err(error) => {
+                            self.memory_leases.remove(&r.generation);
+                            return self.fail_pending_mesh(r, job.wanted, None, payload, error);
                         }
-                        Err(error) if r.owner == shadow::Owner::MainDetail => {
-                            warn!(
-                                "optional main LOD {} of {} unavailable: {error}",
-                                tier.level, self.index.meshes[tier.slot].id
-                            );
-                            self.fail_main_detail(tier);
-                            self.note("main_detail_error", tier, Some(r), None, payload, None);
-                            return Ok(());
-                        }
-                        Err(error)
-                            if r.origin == shadow::Owner::Shadow
-                                || r.owner == shadow::Owner::Shadow =>
-                        {
-                            warn!(
-                                "optional shadow LOD {} of {} unavailable: {error}",
-                                tier.level, self.index.meshes[tier.slot].id
-                            );
-                            self.shadow.failed.insert(tier.slot, tier.level);
-                            self.note("shadow_error", tier, Some(r), None, payload, None);
-                            return Ok(());
-                        }
-                        Err(error) if tier.level != self.coarse(tier.slot) => {
-                            warn!(
-                                "mesh {} LOD {} unavailable: {error}",
-                                self.index.meshes[tier.slot].id, tier.level
-                            );
-                            self.note("detail_error", tier, Some(r), None, payload, None);
-                            self.failed_detail.insert(tier.slot, job.wanted);
-                            return Ok(());
-                        }
-                        Err(error) => return Err(error),
                     };
                     let handle = if r.owner == shadow::Owner::Forest {
                         meshes.add(decoded.mesh)
@@ -1081,7 +1144,7 @@ impl MeshStream {
                             rig: Arc::new(rig),
                             inverse_bindposes: inverse_bindposes.add(matrices),
                         }),
-                        ready: false,
+                        state: UploadState::Waiting,
                     };
                     self.job = Some(job);
                     self.note("read", tier, Some(r), Some(id), payload, None);
@@ -1091,7 +1154,38 @@ impl MeshStream {
             Stage::Uploading {
                 mesh,
                 skin,
-                ready: true,
+                state: UploadState::Unallocated(discard),
+            } => {
+                let id = mesh.id();
+                // The allocator discarded its CPU payload without GPU writes.
+                // Unpublished sidecars are private to this job.
+                drop(meshes.remove(id));
+                if let Some(skin) = skin.take() {
+                    drop(inverse_bindposes.remove(skin.inverse_bindposes.id()));
+                    drop(skin);
+                }
+                if let Some(sources) = &mut self.planar_sources {
+                    sources.remove(&id);
+                }
+                self.revoke_paired_indices(id);
+                self.revoke_cooked_bounds(id);
+                self.memory_leases.remove(&r.generation);
+                if *discard == UploadDiscard::Rejected && !job.stale {
+                    return self.fail_pending_mesh(
+                        r,
+                        job.wanted,
+                        Some(id),
+                        0,
+                        io::Error::other("mesh allocator rejected upload"),
+                    );
+                }
+                self.note("discard_upload", tier, Some(r), Some(id), 0, None);
+                return Ok(());
+            }
+            Stage::Uploading {
+                mesh,
+                skin,
+                state: UploadState::Ready,
             } => {
                 let next = Loaded {
                     allocation: r,
@@ -1112,10 +1206,12 @@ impl MeshStream {
                 }
                 return Ok(());
             }
-            // Keep the handle and its reservation until the renderer observes
-            // the mesh and both slabs, even when a different room supersedes it.
-            // A rigid RenderMesh prepares without asynchronous dependencies.
-            Stage::Uploading { .. } => {}
+            // A pending upload remains charged until the renderer either proves
+            // it was discarded or verifies the allocated mesh and its slices.
+            Stage::Uploading {
+                state: UploadState::Waiting,
+                ..
+            } => {}
         }
         self.job = Some(job);
         Ok(())
@@ -1427,6 +1523,17 @@ impl MeshStream {
     ) -> bool {
         let certify = owner != shadow::Owner::Forest && self.shadow.certifies_pair(tier);
         let bytes = mesh_range.bytes;
+        let admission_priority = if owner == shadow::Owner::Visible
+            && self.active(tier.slot).is_none()
+            && self
+                .demand
+                .get(&tier.slot)
+                .is_some_and(|d| d.main.is_some())
+        {
+            ManagedMeshPriority::Coverage
+        } else {
+            ManagedMeshPriority::Ordinary
+        };
         let host_retained_bytes = if let Some(account) = &self.memory {
             let Some((cost, peak)) = self
                 .staging_cost(tier, &mesh_range, certify)
@@ -1434,12 +1541,7 @@ impl MeshStream {
             else {
                 return false;
             };
-            let cold_main = owner == shadow::Owner::Visible
-                && self.active(tier.slot).is_none()
-                && self
-                    .demand
-                    .get(&tier.slot)
-                    .is_some_and(|d| d.main.is_some());
+            let cold_main = admission_priority == ManagedMeshPriority::Coverage;
             let lease = if cold_main {
                 account.reserve_coverage_staged(bytes, peak, cost.gpu_upload_bytes)
             } else {
@@ -1524,6 +1626,7 @@ impl MeshStream {
         };
         self.job = Some(Job {
             allocation,
+            admission_priority,
             wanted,
             stale: false,
             host_retained_bytes,
@@ -1817,6 +1920,7 @@ pub fn observe_gpu(
     device: Res<RenderDevice>,
     queue: Res<bevy::render::renderer::RenderQueue>,
     extracted: Res<bevy::render::render_asset::ExtractedAssets<RenderMesh>>,
+    mut managed: Option<ResMut<ManagedMeshUpload>>,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.ack.geometry").entered();
@@ -1829,17 +1933,21 @@ pub fn observe_gpu(
         world.write_message(AppExit::error());
         return;
     }
-    if let Some(Job {
-        allocation,
-        host_retained_bytes,
-        stage:
-            Stage::Uploading {
-                mesh,
-                skin,
-                ready: false,
-            },
-        ..
-    }) = &stream.job
+    let allocated = managed
+        .as_deref_mut()
+        .is_none_or(|gate| stream.sync_managed_upload(gate));
+    if allocated
+        && let Some(Job {
+            allocation,
+            host_retained_bytes,
+            stage:
+                Stage::Uploading {
+                    mesh,
+                    skin,
+                    state: UploadState::Waiting,
+                },
+            ..
+        }) = &stream.job
     {
         let (r, id) = (*allocation, mesh.id());
         let retained_skin = if skin.is_some() {
@@ -1879,11 +1987,14 @@ pub fn observe_gpu(
                 return;
             }
             if let Some(Job {
-                stage: Stage::Uploading { ready, .. },
+                stage: Stage::Uploading { state, .. },
                 ..
             }) = &mut stream.job
             {
-                *ready = true;
+                *state = UploadState::Ready;
+            }
+            if let Some(gate) = managed.as_deref_mut() {
+                gate.clear_request();
             }
             let paired_bytes = stream
                 .shadow
