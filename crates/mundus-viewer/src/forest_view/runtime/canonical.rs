@@ -36,7 +36,9 @@ impl CanonicalSlabs {
         let mut slabs = Vec::new();
         for branch in scope.root.children()? {
             for node in branch.children()? {
-                let slab = tiers.slabs.get(&node)?;
+                let Some(slab) = tiers.slabs.get(&node) else {
+                    continue;
+                };
                 let packet = slab.packet();
                 let receipt = *slab.receipt();
                 if packet.parent() != node

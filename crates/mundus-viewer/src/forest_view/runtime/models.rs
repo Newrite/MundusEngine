@@ -264,8 +264,38 @@ impl Models {
         commands: &mut Commands,
         retired: &mut Vec<Arc<ModelAllocation>>,
     ) {
+        self.retain_where(|node, _| keep.contains(&node), geometry, commands, retired);
+    }
+
+    /// A changed, uninstalled root can receive a different canonical table.
+    pub(super) fn discard_foreign_root(
+        &mut self,
+        root: HlodNode,
+        expected: Option<&CanonicalSlabs>,
+        geometry: &MeshStream,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
+    ) {
+        self.retain_where(
+            |node, basis| {
+                super::driver::stable_root(node) != root
+                    || expected.is_some_and(|expected| expected.same_basis(basis))
+            },
+            geometry,
+            commands,
+            retired,
+        );
+    }
+
+    fn retain_where(
+        &mut self,
+        keep: impl Fn(HlodNode, &CanonicalSlabs) -> bool,
+        geometry: &MeshStream,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
+    ) {
         self.nodes.retain(|node, model| {
-            if keep.contains(node)
+            if keep(*node, &model.basis)
                 && model
                     .buffers
                     .values()

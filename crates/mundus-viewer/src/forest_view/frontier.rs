@@ -45,6 +45,9 @@ pub(crate) struct ForestFrontierReady<T> {
 pub(crate) enum ForestFrontierEntry<T> {
     Drawable(ForestFrontierReady<T>),
     Empty(HlodNode),
+    /// Keep this unprepared subtree in the ordinary renderer. Its membership
+    /// and readiness do not authorize any source suppression.
+    Ordinary(HlodNode),
 }
 
 /// Exactly one nonoverlapping representation per descendant leaf. A coarse
@@ -242,8 +245,33 @@ impl ForestFrontierFootprints {
         eye_position: [f32; 3],
         bands: HlodDistanceBands,
         previous: Option<&ForestFrontier<T>>,
+        current: impl FnMut(&ForestFrontierReady<T>) -> bool,
+        prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
+    ) -> Result<ForestFrontierSelection<T>, WorldError> {
+        self.select_inner(eye_position, bands, previous, current, prepare, false)
+    }
+
+    /// Useful ready subtrees can acquire scoped replacement while unknown or
+    /// independently pending siblings stay untouched in ordinary stock.
+    pub(crate) fn select_with_ordinary<T>(
+        &self,
+        eye_position: [f32; 3],
+        bands: HlodDistanceBands,
+        previous: Option<&ForestFrontier<T>>,
+        current: impl FnMut(&ForestFrontierReady<T>) -> bool,
+        prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
+    ) -> Result<ForestFrontierSelection<T>, WorldError> {
+        self.select_inner(eye_position, bands, previous, current, prepare, true)
+    }
+
+    fn select_inner<T>(
+        &self,
+        eye_position: [f32; 3],
+        bands: HlodDistanceBands,
+        previous: Option<&ForestFrontier<T>>,
         mut current: impl FnMut(&ForestFrontierReady<T>) -> bool,
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
+        allow_ordinary: bool,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
         if !eye_position.into_iter().all(f32::is_finite) {
             return Err(WorldError::Invalid(
@@ -256,7 +284,7 @@ impl ForestFrontierFootprints {
             .flat_map(|prior| prior.entries.iter())
             .filter_map(|entry| match entry {
                 ForestFrontierEntry::Drawable(draw) => Some((draw.member, draw)),
-                ForestFrontierEntry::Empty(_) => None,
+                ForestFrontierEntry::Empty(_) | ForestFrontierEntry::Ordinary(_) => None,
             })
             .collect::<BTreeMap<_, _>>();
         let retain = previous.is_some() && previous_draws.values().all(|draw| current(draw));
@@ -265,6 +293,7 @@ impl ForestFrontierFootprints {
             eye_position,
             bands,
             has_outgoing: retain,
+            allow_ordinary,
             previous_draws,
             prepare,
             entries: Vec::new(),
@@ -318,8 +347,19 @@ fn same_members<T>(a: &[ForestFrontierEntry<T>], b: &[ForestFrontierEntry<T>]) -
                 a.member == b.member
             }
             (ForestFrontierEntry::Empty(a), ForestFrontierEntry::Empty(b)) => a == b,
+            (ForestFrontierEntry::Ordinary(a), ForestFrontierEntry::Ordinary(b)) => a == b,
             _ => false,
         })
+}
+
+fn contains(ancestor: HlodNode, mut node: HlodNode) -> bool {
+    while node.level() < ancestor.level() {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        node = parent;
+    }
+    ancestor == node
 }
 
 struct Solver<'a, T, F> {
@@ -327,6 +367,7 @@ struct Solver<'a, T, F> {
     eye_position: [f32; 3],
     bands: HlodDistanceBands,
     has_outgoing: bool,
+    allow_ordinary: bool,
     previous_draws: BTreeMap<ForestFrontierMember, &'a ForestFrontierReady<T>>,
     prepare: F,
     entries: Vec<ForestFrontierEntry<T>>,
@@ -362,8 +403,15 @@ where
                 return Ok(Coverage::READY);
             }
             Footprint::Unknown => {
+                if !self.allow_ordinary {
+                    self.find_slabs(node, Current);
+                    return Ok(Coverage::PENDING);
+                }
+                if matches!(node.level(), HlodLevel::Cell512 | HlodLevel::Cell1024) {
+                    return self.cover_children(node.children().expect("coarse forest node"));
+                }
                 self.find_slabs(node, Current);
-                return Ok(Coverage::PENDING);
+                return Ok(self.ordinary(node));
             }
             Footprint::Occupied(bounds) => bounds,
         };
@@ -376,24 +424,45 @@ where
                 return Ok(Coverage::READY);
             }
             if self.has_outgoing {
-                return Ok(Coverage::PENDING);
+                return Ok(self.ordinary(node));
             }
         } else if adjacent == Some(HlodCoverage::Proxy) {
             self.demand(node, ForestPreparation::Proxy, Prefetch, Some(bounds));
         }
 
-        let mut finer = Coverage::READY;
-        if let Some(children) = node.children() {
-            for child in children {
-                let part = self.cover(child)?;
-                finer.complete &= part.complete;
-                finer.preferred &= part.preferred;
-            }
+        let mut finer = if let Some(children) = node.children() {
+            self.cover_children(children)?
         } else if !self.drawable(node, bounds, ForestFrontierKind::Source) {
-            finer = Coverage::PENDING;
-        }
+            self.ordinary(node)
+        } else {
+            Coverage::READY
+        };
         finer.preferred &= !proxy;
         Ok(finer)
+    }
+
+    fn cover_children(&mut self, children: [HlodNode; 4]) -> Result<Coverage, WorldError> {
+        let mut finer = Coverage::READY;
+        for child in children {
+            let part = self.cover(child)?;
+            finer.complete &= part.complete;
+            finer.preferred &= part.preferred;
+        }
+        Ok(finer)
+    }
+
+    fn ordinary(&mut self, node: HlodNode) -> Coverage {
+        if !self.allow_ordinary
+            || (self.has_outgoing
+                && self.previous_draws.keys().any(|member| {
+                    member.kind == ForestFrontierKind::Proxy
+                        && (contains(node, member.node) || contains(member.node, node))
+                }))
+        {
+            return Coverage::PENDING;
+        }
+        self.entries.push(ForestFrontierEntry::Ordinary(node));
+        Coverage::READY
     }
 
     fn drawable(&mut self, node: HlodNode, bounds: Bounds, kind: ForestFrontierKind) -> bool {
@@ -611,7 +680,7 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 ForestFrontierEntry::Drawable(draw) => Some(draw.member),
-                ForestFrontierEntry::Empty(_) => None,
+                ForestFrontierEntry::Empty(_) | ForestFrontierEntry::Ordinary(_) => None,
             })
             .collect()
     }
@@ -645,7 +714,9 @@ mod tests {
         fn ensure_cover<T>(cut: &ForestFrontier<T>, node: HlodNode) -> usize {
             if cut.entries().iter().any(|entry| match entry {
                 ForestFrontierEntry::Drawable(draw) => draw.member.node == node,
-                ForestFrontierEntry::Empty(empty) => *empty == node,
+                ForestFrontierEntry::Empty(empty) | ForestFrontierEntry::Ordinary(empty) => {
+                    *empty == node
+                }
             }) {
                 return 1;
             }
@@ -832,5 +903,53 @@ mod tests {
         assert!(
             matches!(empty_cut.entries(), [ForestFrontierEntry::Empty(root)] if *root == empty.scope.root)
         );
+    }
+
+    #[test]
+    fn ready_proxy_subtrees_can_leave_unknown_siblings_ordinary() {
+        let missing = node(HlodLevel::Cell256, 3, 3);
+        let map = snapshot(Some(missing));
+        let selection = map
+            .select_with_ordinary([0.0; 3], bands(), None, |_| true, ready)
+            .unwrap();
+        assert!(
+            selection
+                .demand
+                .iter()
+                .any(|demand| demand.cook_node() == Some(missing))
+        );
+        let cut = apply(selection);
+        assert!(
+            cut.entries().iter().any(
+                |entry| matches!(entry, ForestFrontierEntry::Ordinary(node) if *node == missing)
+            )
+        );
+        assert_eq!(
+            drawn(&cut)
+                .iter()
+                .filter(|draw| draw.kind == ForestFrontierKind::Proxy)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn an_unprepared_subtree_never_disowns_a_covering_outgoing_proxy() {
+        let full = snapshot(None);
+        let previous = apply(
+            full.select([0.0, 4000.0, 0.0], bands(), None, |_| true, ready)
+                .unwrap(),
+        );
+        let map = snapshot(Some(node(HlodLevel::Cell256, 3, 3)));
+        let selection = map
+            .select_with_ordinary(
+                [0.0, 3700.0, 0.0],
+                bands(),
+                Some(&previous),
+                |_| true,
+                ready,
+            )
+            .unwrap();
+        assert!(matches!(selection.decision, ForestFrontierDecision::Retain));
     }
 }

@@ -339,13 +339,18 @@ fn update(
                     });
                 }
                 let root = driver.roots.get_mut(&node).unwrap();
-                root.resolve(camera, node, &tiers, driver.trace);
+                if root.resolve(camera, node, &tiers, driver.trace) {
+                    driver.models.discard_foreign_root(
+                        node, root.canonical.as_deref(), &input.geometry, &mut commands,
+                        driver.retired.get_mut().unwrap(),
+                    );
+                }
             }
             for root in driver.roots.values_mut() {
                 let Some((_, footprint)) = &root.footprint else { continue };
                 let Some(basis) = &root.canonical else { continue };
                 let previous = owner.applied(footprint.scope());
-                let choice = footprint.select(
+                let choice = footprint.select_with_ordinary(
                     pose.translation().to_array(),
                     bands,
                     previous.map(|cut| cut.frontier()),
@@ -503,7 +508,7 @@ impl Root {
         node: HlodNode,
         tiers: &CurrentForestTiers<'_>,
         trace: bool,
-    ) {
+    ) -> bool {
         let mut stamp = Vec::new();
         for child in node.children().expect("stable 1024 m root") {
             for slab in child.children().expect("512 m child") {
@@ -517,7 +522,7 @@ impl Root {
             .as_ref()
             .is_some_and(|(prior, _)| *prior == stamp)
         {
-            return;
+            return false;
         }
         // Keep an authenticated complete snapshot if another view's pending
         // window temporarily has fewer slabs of this same stable root.
@@ -526,7 +531,7 @@ impl Root {
             .as_ref()
             .is_some_and(|(prior, _)| prior.len() > stamp.len())
         {
-            return;
+            return false;
         }
         if trace {
             info!(?eye, root = ?node, canonical_slabs = stamp.len(),
@@ -536,16 +541,22 @@ impl Root {
         self.footprint = ForestFrontierFootprints::from_tiers(eye, node, tiers)
             .ok()
             .map(|footprint| (stamp, footprint));
+        self.incoming = None;
+        if self.installed.is_some() {
+            // Physical ranges and their stock roster still share the exact old
+            // basis. Admitting rows from a wider table is a new transaction.
+            return false;
+        }
         self.canonical = self
             .footprint
             .as_ref()
             .and_then(|(_, footprint)| CanonicalSlabs::current(footprint.scope(), tiers))
             .map(Arc::new);
-        self.incoming = None;
+        true
     }
 }
 
-fn stable_root(mut node: HlodNode) -> HlodNode {
+pub(super) fn stable_root(mut node: HlodNode) -> HlodNode {
     while let Some(parent) = node.parent() {
         node = parent;
     }
@@ -579,6 +590,8 @@ fn detach(
         }
     }
     root.incoming = None;
+    root.footprint = None;
+    root.canonical = None;
 }
 
 #[derive(Resource, Default)]

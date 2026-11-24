@@ -54,22 +54,24 @@ impl SourceShape {
         }
         let mut slabs = BTreeMap::new();
         let mut covered_rows = 0u64;
-        for coarse in frontier.scope().root.children()? {
-            for node in coarse.children()? {
-                let slab = tiers.slabs.get(&node)?;
-                if slab.packet().parent() != node || !slab.packet().matches_request(tiers.request) {
-                    return None;
-                }
-                let mask = masks.remove(&node).unwrap_or(0);
-                if slab.receipt().rows == 0 {
-                    continue;
-                }
-                let ranges = leaf_ranges(slab, mask);
-                covered_rows = covered_rows.checked_add(range_rows(&ranges))?;
-                slabs.insert(node, ranges);
+        let root = frontier.scope().root;
+        for (node, mask) in masks {
+            if node.parent()?.parent()? != root {
+                return None;
             }
+            let slab = tiers.slabs.get(&node)?;
+            if slab.packet().parent() != node || !slab.packet().matches_request(tiers.request) {
+                return None;
+            }
+            let ranges = leaf_ranges(slab, mask);
+            let rows = range_rows(&ranges);
+            if rows == 0 {
+                continue;
+            }
+            covered_rows = covered_rows.checked_add(rows)?;
+            slabs.insert(node, ranges);
         }
-        masks.is_empty().then_some(Self {
+        Some(Self {
             slabs,
             covered_rows,
         })
