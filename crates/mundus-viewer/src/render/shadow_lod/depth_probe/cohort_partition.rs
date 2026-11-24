@@ -242,7 +242,7 @@ impl Partition {
                 }),
                 ..default()
             });
-            let span = diagnostics
+            let mut span = diagnostics
                 .as_deref()
                 .map(|d| d.pass_span(&mut pass, label));
             pass.start_draw_census();
@@ -302,9 +302,10 @@ impl Partition {
             let counts = pass
                 .end_draw_census()
                 .ok_or("missing physical replay draw census")?;
-            if let Some(span) = span {
+            if let Some(span) = span.take() {
                 span.end(&mut pass);
             }
+            drop(span);
             drop(pass);
             if included == 0
                 || counts.draws != included
