@@ -511,6 +511,7 @@ impl ForestResidualProjection {
     pub(super) fn cpu_receipt(&self, camera: Option<Entity>) -> Option<receipts::Applied> {
         let packet = match &self.completion {
             ForestProjectionCompletion::Renderer(packet, _) => packet,
+            ForestProjectionCompletion::Reflected(_) => return None,
             #[cfg(test)]
             ForestProjectionCompletion::Test => return None,
         };
