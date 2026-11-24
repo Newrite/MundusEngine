@@ -57,8 +57,8 @@ def read_plan(path, host_pressure=False):
     stages = plan.get("stages")
     fields = {"name", "phase", "streaming_limit_bytes", "hold_frames", "hold_ms"}
     if host_pressure:
-        require(isinstance(stages, list) and len(stages) == len(HOST_PHASES),
-                "host route requires baseline, GPU pressure, host pressure and recovery")
+        require(isinstance(stages, list) and len(stages) >= len(HOST_PHASES) and len(stages) % 2 == 0,
+                "host route requires baseline, GPU pressure, host pressure and recovery before any additional GPU pairs")
         fields.add("host_limit_bytes")
     else:
         require(isinstance(stages, list) and len(stages) >= 5 and len(stages) % 2 == 1,
@@ -71,15 +71,21 @@ def read_plan(path, host_pressure=False):
         require(isinstance(name, str) and name.strip() and name not in names,
                 f"stage {index} must have a unique nonblank name")
         names.add(name)
-        expected = HOST_PHASES[index] if host_pressure else (
-            "baseline" if index == 0 else ("pressure" if index % 2 else "recovery"))
+        if host_pressure:
+            expected = HOST_PHASES[index] if index < len(HOST_PHASES) else ("recovery" if index % 2 else "pressure")
+        else:
+            expected = "baseline" if index == 0 else ("pressure" if index % 2 else "recovery")
         require(stage.get("phase") == expected, f"{name}: expected {expected} phase")
         require("streaming_limit_bytes" in stage, f"{name}: requested cap is missing")
         cap = stage["streaming_limit_bytes"]
         require(cap is None or (unsigned(cap) and cap > 0), f"{name}: invalid requested cap")
         if host_pressure:
             host_cap = stage.get("host_limit_bytes")
-            require((cap is not None) == (index == 1), f"{name}: a GPU cap is required only for GPU pressure")
+            gpu_pressure = expected == "pressure" and index != 2
+            require((cap is not None) == gpu_pressure, f"{name}: a GPU cap is required only for GPU pressure")
+            if gpu_pressure:
+                require(cap not in caps, f"{name}: GPU pressure must request a distinct cap")
+                caps.add(cap)
             require((host_cap is not None) == (index == 2) and
                     (host_cap is None or (unsigned(host_cap) and host_cap > 0)),
                     f"{name}: a positive host cap is required only for host pressure")
@@ -304,14 +310,14 @@ def host_span(start, end, plan):
 
 
 def host_findings(stages):
-    baseline, prime, clamped, recovered = stages
+    baseline, prime, clamped, recovered, *additional = stages
     findings = stage_findings(baseline, None) + stage_findings(prime, baseline)
     cap = clamped["requested_host"]
     gpu_cap = prime["requested"]
     opening = clamped["host_start"]
     closing = clamped["host_end"]
     window = clamped["host_window"]
-    open_hosts = [stage[key] for stage in (baseline, prime, recovered) for key in ("host_start", "host_end")]
+    open_hosts = [stage[key] for stage in (baseline, prime, recovered, *additional) for key in ("host_start", "host_end")]
     open_endpoints = [(stage[key], stage["host_" + key])
                       for stage in (clamped, recovered) for key in ("start", "end")]
     checks = [
@@ -344,6 +350,8 @@ def host_findings(stages):
          "no confirmed live texture and GPU byte recovery over host-clamped residency"),
     ]
     findings.extend(message for condition, message in checks if not condition)
+    for previous, stage in zip(stages[3:-1], additional, strict=True):
+        findings.extend(stage_findings(stage, previous))
     return findings
 
 

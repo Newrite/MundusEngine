@@ -125,15 +125,20 @@ class PressureEvidenceTests(unittest.TestCase):
         self.assertFalse(result["verified"])
         self.assertIn("editor: no successful active replacement during pressure", result["findings"])
 
-    def host_route(self, transform=lambda events: None):
+    def host_route(self, transform=lambda events: None, *, extra_gpu_cap=None):
         stages = [*self.stages[:2], self.stages[3] | {"streaming_limit_bytes": None, "host_limit_bytes": 8},
                   self.stages[4]]
-        self.route.write_text(json.dumps(dict(ready_timeout_ms=1000, stages=stages)), encoding="utf-8")
         states = [(60, 40, 0, 0, 100, 0), (60, 40, 0, 0, 100, 5), (45, 25, 50, 1, 120, 2),
                   (47, 26, 53, 1, 125, 0), (60, 40, 53, 1, 150, 0)]
+        stage_charges = [(5, 1, 0), (4, 2, 2), (3, 8, 2), (1, 1, 4), (0, 0, 9)]
+        if extra_gpu_cap is not None:
+            stages.extend([self.stages[3] | {"name": "extra-shrink", "streaming_limit_bytes": extra_gpu_cap},
+                           self.stages[4] | {"name": "extra-restore"}])
+            states.extend([(40, 20, 113, 2, 170, 0), (60, 40, 113, 2, 210, 0)])
+            stage_charges.extend([(2, 1, 0), (0, 0, 9)])
+        self.route.write_text(json.dumps(dict(ready_timeout_ms=1000, stages=stages)), encoding="utf-8")
 
         def with_host(events):
-            stage_charges = ((5, 1, 0), (4, 2, 2), (3, 8, 2), (1, 1, 4), (0, 0, 9))
             for index, event in enumerate(events):
                 stage = event.get("stage")
                 pending, uploading, retained = stage_charges[index // 2]
@@ -172,6 +177,22 @@ class PressureEvidenceTests(unittest.TestCase):
         self.assertEqual(clamped["host_start"]["reserved"], 13)
         self.assertEqual(clamped["host_window"]["peak_post_carry_reserved"], 6)
         self.assertEqual(clamped["host_window"]["admitted_bytes"], 0)
+
+    def test_host_pressure_checks_an_appended_gpu_pair(self):
+        result = self.host_route(extra_gpu_cap=60)
+        self.assertTrue(result["verified"], result["findings"])
+        self.assertEqual([stage["requested"] for stage in result["runs"]["editor"]["stages"][-2:]], [60, None])
+
+        result = self.host_route(lambda events: events[10].update(limit=59), extra_gpu_cap=60)
+        self.assertFalse(result["verified"])
+        self.assertIn("editor: extra-shrink: requested cap did not bind the admission target", result["findings"])
+
+        result = self.host_route(lambda events: events[11]["host"].update(limit=8), extra_gpu_cap=60)
+        self.assertFalse(result["verified"])
+        self.assertIn("editor: host cap was active outside its pressure stage", result["findings"])
+
+        with self.assertRaisesRegex(ValueError, "GPU pressure must request a distinct cap"):
+            self.host_route(extra_gpu_cap=70)
 
     def test_host_pressure_rejects_incomplete_or_unisolated_evidence(self):
         cases = [
