@@ -25,11 +25,15 @@ def main():
     parser.add_argument("--five-degrees", action="store_true")
     parser.add_argument("--receiver-depth-m", type=float, nargs=2, metavar=("NEAR", "FAR"),
                         help="qualify bounded main C3 refinement, applied in B only")
+    parser.add_argument("--receiver-fixture", type=Path,
+                        help="authored eye, receiver and control for same-frame native depth/HDR")
     parser.add_argument("--max-groups", type=int, default=64)
     parser.add_argument("--max-added-index-references", type=int, default=1_000_000)
     parser.add_argument("--category-pack", type=Path, required=True,
                         help="published single-record pack of data/coastal-lod-categories")
     args = parser.parse_args()
+    if args.receiver_fixture and not args.receiver_depth_m:
+        parser.error("--receiver-fixture also requires --receiver-depth-m in every arm")
     if args.receiver_depth_m:
         near, far = args.receiver_depth_m
         if not (args.five_degrees and 0 < near < far and math.isfinite(far)):
@@ -61,6 +65,9 @@ def main():
             "max_groups": args.max_groups,
             "max_added_index_references": args.max_added_index_references,
         }
+    fixture = args.receiver_fixture.read_bytes() if args.receiver_fixture else None
+    if fixture is not None:
+        config["exterior_water"]["planar_mesh_lods"]["receipts"] = True
     argv = list(previous["args"])
     argv[argv.index("--config") + 1] = str(output / "config.json")
     argv[argv.index("--terrain-flight-route") + 1] = str(output / "route")
@@ -81,10 +88,17 @@ def main():
     output.mkdir(parents=True)
     if args.five_degrees:
         (output / "mask-depth").mkdir()
+    fixture_sha = None
+    if fixture is not None:
+        path = output / "receiver-fixture.json"
+        path.write_bytes(fixture)
+        env["MUNDUS_C3_RECEIVER_FIXTURE"] = str(path)
+        fixture_sha = hashlib.sha256(fixture).hexdigest()
     save(output / "config.json", config)
     save(output / "launch.json", dict(arm=args.arm, args=argv, environment=env, binary=pin,
                                       category_index_sha256=hashlib.sha256(category_index).hexdigest(),
-                                      category_payload_sha256=hashlib.sha256(authored).hexdigest()))
+                                      category_payload_sha256=hashlib.sha256(authored).hexdigest(),
+                                      receiver_fixture_sha256=fixture_sha))
     if pin:
         inherited = {k: v for k, v in os.environ.items() if not k.startswith("MUNDUS_")}
         with (output / "viewer.stdout.log").open("wb") as stdout, (output / "viewer.stderr.log").open("wb") as stderr:

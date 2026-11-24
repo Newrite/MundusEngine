@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 
 import numpy as np
 
@@ -101,7 +102,7 @@ def compare(root):
     potential = int(np.count_nonzero(may_change))
     status = ("surface_probe_needed" if potential else
               "no_receiver_comparison_can_change" if len(old) else "no_changed_c3_depth")
-    return {
+    report = {
         "status": status,
         "binary": refined["pin"],
         "flight_row": refined["flight_row"],
@@ -121,17 +122,151 @@ def compare(root):
         "d32_changed_words_reverse_z_bounds": [float(min(old.min(), new.min())), float(max(old.max(), new.max()))] if len(old) else None,
         "d32_words_that_could_change_a_receiver_compare": potential,
     }
+    if refined.get("fixture_sha256"):
+        clip_depth_guard = gradient * bias_m
+        support_radius = math.ceil(bias_m / texel) + 3
+        analyze_receiver_pair(
+            root, evidence, (a, b, repeat), world_from_view, shadow_clip,
+            clip_depth_guard, support_radius, report,
+        )
+    return report
+
+
+def analyze_receiver_pair(root, evidence, planes, camera, shadow_clip, depth_guard, radius, report):
+    roles = ("receiver", "control")
+    arms = ("A", "B", "A2")
+    wanted = load_fixture(root / "A" / "receiver-fixture.json")
+    all_samples = {}
+    for arm in arms:
+        summary = evidence["arms"][arm]
+        fixture_path = root / arm / "receiver-fixture.json"
+        require(write_digest(fixture_path) == summary["fixture_sha256"] and load_fixture(fixture_path) == wanted,
+                f"{arm} standing fixture fingerprint changed")
+        setup = load_fixture(root / arm / "route" / "flight_setup.json")["receiver_fixture"]
+        require(all(setup[key] == wanted[key] for key in ("version", "space"))
+                and all(np.array_equal(np.float32(setup[key]), np.float32(wanted[key]))
+                        for key in ("eye", *roles)), f"{arm} rendered a different fixture")
+        all_samples[arm] = submitted_pair(root / arm, summary)
+    report["surface"] = all_samples
+    metrics = {}
+    for role in roles:
+        words = [sample[role] for sample in all_samples.values()]
+        points = [np.array(word["world"]) for word in words]
+        require(all(np.linalg.norm(point - wanted[role]) <= 5. for point in points),
+                f"runtime depth hit missed the authored {role}")
+        depth = [float(np.dot(point - camera[:3, 3], -camera[:3, 2])) for point in points]
+        low, high = evidence["receiver_span_m"]
+        c2 = evidence["arms"]["B"]["split_far_m"][0]
+        require(all(max(c2, low) < value < high for value in depth),
+                f"runtime {role} is outside the authored C3-only interval")
+        require(all(word["pixel"] == words[0]["pixel"] and word["exposure"] == words[0]["exposure"]
+                    for word in words), f"{role} pixel or exposure differs between arms")
+        taps = projected_taps(shadow_clip, planes, points, depth_guard, radius)
+        rgb = np.array([word["linear_hdr"][:3] for word in words])
+        metrics[role] = {
+            "view_depth_m": depth,
+            "repeat_max_linear_rgb_delta": float(np.max(np.abs(rgb[0] - rgb[2]))),
+            "refinement_min_to_stock_max_channel_delta": min(
+                float(np.max(np.abs(rgb[1] - rgb[base]))) for base in (0, 2)
+            ),
+            "c3_taps": taps,
+        }
+    report["surface_metrics"] = metrics
+    receiver = metrics["receiver"]
+    control = metrics["control"]
+    noise = max(receiver["repeat_max_linear_rgb_delta"], control["repeat_max_linear_rgb_delta"],
+                control["refinement_min_to_stock_max_channel_delta"])
+    if not any(block["could_change_compare"] for block in receiver["c3_taps"]):
+        report["status"] = "receiver_samples_miss_changed_shadow_taps"
+    elif any(block["could_change_compare"] for block in control["c3_taps"]):
+        report["status"] = "control_intersects_changed_shadow_taps"
+    elif receiver["refinement_min_to_stock_max_channel_delta"] <= noise:
+        report["status"] = "receiver_hdr_difference_does_not_exceed_control"
+    else:
+        report["status"] = "receiver_hdr_change_and_c3_tap_support_observed"
+
+
+def load_fixture(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def submitted_pair(root, epoch):
+    log = (root / "viewer.stderr.log").read_text(encoding="utf-8-sig")
+    row, app = epoch["flight_row"], epoch["app_frame"]
+    requests = re.findall(r"c3_receiver_hdr_request flight_row=(\d+) app_frame=(\d+) id=(\d+)", log)
+    require(len(requests) == 1, f"{root.name} lacks one HDR pair request")
+    flight_row, app_frame, match_id = requests[0]
+    require((int(flight_row), int(app_frame)) == (row, app), f"{root.name} HDR request missed the D32 epoch")
+    matches = re.findall(
+        rf"c3_receiver_hdr_clip id={match_id} app_frame={app} world_from_clip=(\[.*?\])", log,
+    )
+    require(len(matches) == 1, f"{root.name} lacks an on-submit HDR projection receipt")
+    world_from_clip = json.loads(matches[0])
+    require(len(world_from_clip) == 16 and all(map(math.isfinite, world_from_clip)),
+            f"{root.name} invalid submitted HDR projection")
+    stamp = rf"viewport_hdr id={match_id} frame={app} eye=(\d+)v(\d+) role=(receiver|control)"
+    samples = {"actual_world_from_clip_col_major": world_from_clip}
+    for eye_index, eye_generation, role, px, py, exposure, depth, prepass, world, hdr in re.findall(
+        stamp + r" status=matched_opaque_depth pixel=UVec2\((\d+), (\d+)\).*?"
+        r"exposure=(\S+) main=(\S+) prepass=(\S+) opaque_world=Some\(Vec3\(([^)]+)\)\)"
+        r" scene_linear_rgba=(\[.*?\])", log,
+    ):
+        require(role not in samples and float(depth) > 0 and float(depth) == float(prepass),
+                f"{root.name} duplicate or inconsistent opaque depth")
+        # Bevy Entity's Debug prints the index/generation. Use the stock D32
+        # owner label already captured rather than assuming its binary ABI.
+        require(re.search(rf"c3_depth_probe_issue frame={epoch['mesh_frame']} owner={eye_index}v{eye_generation}\b", log),
+                f"{root.name} HDR pair used a different camera")
+        point = list(map(float, world.split(", ")))
+        color = json.loads(hdr)
+        require(len(point) == 3 and len(color) == 4 and all(map(math.isfinite, point + color)),
+                f"{root.name} invalid world or linear HDR receipt")
+        samples[role] = {"pixel": [int(px), int(py)], "exposure": float(exposure),
+                         "opaque_depth": float(depth), "world": point, "linear_hdr": color}
+    require({"receiver", "control"} <= samples.keys(), f"{root.name} opaque depth/HDR pair missing")
+    return samples
+
+
+def projected_taps(clip, planes, points, depth_guard, radius):
+    results = []
+    a, b, _ = (plane.view("<f4").reshape((2048, 2048)) for plane in planes)
+    for world in points:
+        u, v, z, _ = clip @ np.r_[world, 1.]
+        texel = [float(1024 * (1 + u)), float(1024 * (1 - v))]
+        x, y = (math.floor(p) for p in texel)
+        require(radius <= x < 2048 - radius and radius <= y < 2048 - radius,
+                "projected point is too close to the stock C3 boundary")
+        region = np.s_[y-radius:y+radius+1, x-radius:x+radius+1]
+        old, next_depth = a[region], b[region]
+        plausible = (old != next_depth) & (np.minimum(old, next_depth) <= z + depth_guard)
+        plausible &= np.maximum(old, next_depth) >= z - depth_guard
+        taps = [
+            [int(x + dx - radius), int(y + dy - radius), float(old[dy, dx]), float(next_depth[dy, dx])]
+            for dy, dx in zip(*np.where(plausible))
+        ]
+        results.append({
+            "unbiased_texel_xy": texel,
+            "unbiased_reverse_z": float(z),
+            "center_A_B_reverse_z": [float(a[y, x]), float(b[y, x])],
+            "guarded_neighbor_radius_texels": radius,
+            "could_change_compare": taps,
+        })
+    return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="matched native low-sun West qualification root")
     args = parser.parse_args()
-    report = compare(args.root)
+    try:
+        report = compare(args.root)
+    except (OSError, ValueError, KeyError, IndexError) as error:
+        report = {"status": "not_confirmed", "error": str(error)}
     output = args.root / "receiver-reprojection.json"
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"{report['status']} ({output})")
+    return report["status"] == "not_confirmed"
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
