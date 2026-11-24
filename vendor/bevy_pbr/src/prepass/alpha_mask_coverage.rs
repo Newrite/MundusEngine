@@ -1,5 +1,7 @@
 use super::*;
+use crate::render::{leased_deferred_mask_material, leased_deferred_opaque_material};
 use crate::{StandardMaterial, StaticMeshInstanceBuffers};
+use bevy_asset::{AssetId, UntypedAssetId};
 use core::convert::Infallible;
 use std::sync::OnceLock;
 
@@ -26,6 +28,7 @@ pub struct DeferredMaskCoverageCohort {
 #[doc(hidden)]
 pub fn deferred_mask_coverage_cohort(
     world: &World,
+    eye: Entity,
     view: RetainedViewEntity,
 ) -> Option<DeferredMaskCoverageCohort> {
     let inputs = PhaseInputs {
@@ -35,9 +38,13 @@ pub fn deferred_mask_coverage_cohort(
         packets: world.get_resource()?,
     };
     let (opaque_items, verified_opaque_items, _) =
-        inputs.scan::<Opaque3dDeferred>(world, view, false)?;
+        inputs.scan(world, view, false, |item: &Opaque3dDeferred| {
+            leased_deferred_opaque_material(world, eye, item)
+        })?;
     let (mask_items, marked_mask_items, packet_mask_items) =
-        inputs.scan::<AlphaMask3dDeferred>(world, view, true)?;
+        inputs.scan(world, view, true, |item: &AlphaMask3dDeferred| {
+            leased_deferred_mask_material(world, eye, item)
+        })?;
     Some(DeferredMaskCoverageCohort {
         opaque_items,
         verified_opaque_items,
@@ -60,6 +67,7 @@ impl PhaseInputs<'_> {
         world: &World,
         view: RetainedViewEntity,
         mask: bool,
+        leased_material: impl Fn(&P) -> Option<AssetId<StandardMaterial>>,
     ) -> Option<(u64, u64, u64)> {
         let phase = world
             .get_resource::<ViewBinnedRenderPhases<P>>()?
@@ -75,11 +83,18 @@ impl PhaseInputs<'_> {
             .visit_prepared::<Infallible>(world, |item, kind| {
                 visited += 1;
                 let nonmesh = kind == PreparedBinnedItemKind::NonMesh;
-                let packet = nonmesh && self.packets.primary_alias(view, item.main_entity());
-                if (!nonmesh || packet) && item.draw_function() == draw && self.covers(&item, mask)
-                {
+                let material = if item.draw_function() == draw {
+                    (!nonmesh || self.packets.primary_alias(view, item.main_entity()))
+                        .then(|| self.instances.mesh_material(item.main_entity()))
+                        .flatten()
+                } else if nonmesh {
+                    leased_material(&item).map(AssetId::untyped)
+                } else {
+                    None
+                };
+                if material.is_some_and(|id| self.covers(&item, id, mask)) {
                     verified += 1;
-                    packet_items += u64::from(packet);
+                    packet_items += u64::from(nonmesh);
                 }
                 Ok(true)
             })
@@ -87,10 +102,12 @@ impl PhaseInputs<'_> {
         complete.then_some((visited, verified, packet_items))
     }
 
-    fn covers(&self, item: &impl CachedRenderPipelinePhaseItem, mask: bool) -> bool {
-        let Some(material_id) = self.instances.mesh_material(item.main_entity()) else {
-            return false;
-        };
+    fn covers(
+        &self,
+        item: &impl CachedRenderPipelinePhaseItem,
+        material_id: UntypedAssetId,
+        mask: bool,
+    ) -> bool {
         if material_id.type_id() != TypeId::of::<StandardMaterial>() {
             return false;
         }

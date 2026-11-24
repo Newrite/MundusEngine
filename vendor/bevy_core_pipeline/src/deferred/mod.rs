@@ -23,6 +23,7 @@ pub const DEFERRED_LIGHTING_PASS_ID_DEPTH_FORMAT: TextureFormat = TextureFormat:
 type BeginMaskProbe = for<'w> fn(&'w World, Entity, &ExtractedView) -> Option<&'w QuerySet>;
 type FinishMaskProbe = fn(
     &World,
+    Entity,
     &ExtractedView,
     &ViewPrepassTextures,
     bool,

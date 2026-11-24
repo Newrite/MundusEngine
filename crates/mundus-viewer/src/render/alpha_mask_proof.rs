@@ -310,6 +310,7 @@ fn begin<'w>(
 
 fn finish(
     world: &World,
+    render_eye: Entity,
     view: &ExtractedView,
     textures: &ViewPrepassTextures,
     mask_succeeded: bool,
@@ -328,8 +329,8 @@ fn finish(
         complete(&request.progress, sample);
         return;
     }
-    let covered =
-        attachments.and_then(|()| encode_coverage(world, gpu, view, textures, ctx, &mut sample));
+    let covered = attachments
+        .and_then(|()| encode_coverage(world, gpu, render_eye, view, textures, ctx, &mut sample));
     if let Err(reason) = covered {
         sample.coverage_status = reason;
     }
@@ -405,6 +406,7 @@ fn read_counts(
 fn encode_coverage(
     world: &World,
     gpu: &Gpu,
+    render_eye: Entity,
     view: &ExtractedView,
     textures: &ViewPrepassTextures,
     ctx: &mut RenderContext<'_, '_>,
@@ -441,7 +443,7 @@ fn encode_coverage(
     let depth = textures
         .depth_only_view()
         .ok_or("copied_depth_view_missing")?;
-    let cohort = deferred_mask_coverage_cohort(world, view.retained_view_entity)
+    let cohort = deferred_mask_coverage_cohort(world, render_eye, view.retained_view_entity)
         .ok_or("phase_cohort_unobserved")?;
     sample.viewport_pixels = Some(pixels);
     sample.cohort = Some(Cohort::from(&cohort));

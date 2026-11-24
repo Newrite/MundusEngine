@@ -308,6 +308,7 @@ fn run_deferred_prepass_system(
     if let Some((probe, _)) = probe {
         (probe.finish)(
             world,
+            view_entity,
             extracted_view,
             view_prepass_textures,
             mask_succeeded,
