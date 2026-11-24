@@ -1,5 +1,6 @@
 //! One normal player-eye forest frontier backed by the current packed placement source.
 
+pub(crate) mod frontier;
 mod reflection;
 mod sparse;
 mod upper;

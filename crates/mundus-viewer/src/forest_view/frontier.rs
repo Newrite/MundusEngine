@@ -1,0 +1,832 @@
+//! Pure coverage selection for one stable 1024 m forest scope and one eye.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use bevy::prelude::Entity;
+use mundus_world::hlod::node_packet::NodeChildMembership;
+use mundus_world::hlod::selection::{
+    HlodCoverage, HlodCoverageReadiness, HlodCoverageReceipt, HlodDistance, HlodDistanceBands,
+};
+use mundus_world::hlod::{HlodLevel, HlodNode};
+use mundus_world::{Bounds, WorldError};
+
+use crate::forest_spatial::ForestTierScope;
+use crate::forest_tier_startup::CurrentForestTiers;
+
+/// The stable renderer ownership address is (eye, root). The tier stamp fences
+/// all geometry and ordinary source receipts used at that address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ForestFrontierScope {
+    pub(crate) eye: Entity,
+    pub(crate) root: HlodNode,
+    pub(crate) tier: ForestTierScope,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum ForestFrontierKind {
+    Proxy,
+    Source,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ForestFrontierMember {
+    pub(crate) node: HlodNode,
+    pub(crate) kind: ForestFrontierKind,
+}
+
+pub(crate) struct ForestFrontierReady<T> {
+    pub(crate) scope: ForestFrontierScope,
+    pub(crate) member: ForestFrontierMember,
+    /// The consumer's current complete draw/source certificate for this node.
+    pub(crate) token: Arc<T>,
+}
+
+pub(crate) enum ForestFrontierEntry<T> {
+    Drawable(ForestFrontierReady<T>),
+    Empty(HlodNode),
+}
+
+/// Exactly one nonoverlapping representation per descendant leaf. A coarse
+/// entry terminates traversal. A source entry spans a complete 128 m leaf.
+pub(crate) struct ForestFrontier<T> {
+    scope: ForestFrontierScope,
+    entries: Box<[ForestFrontierEntry<T>]>,
+}
+
+impl<T> ForestFrontier<T> {
+    pub(crate) fn scope(&self) -> ForestFrontierScope {
+        self.scope
+    }
+
+    pub(crate) fn entries(&self) -> &[ForestFrontierEntry<T>] {
+        &self.entries
+    }
+}
+
+pub(crate) enum ForestFrontierDecision<T> {
+    /// Revalidate the current coverage at application and swap the entire cut.
+    Apply(ForestFrontier<T>),
+    /// The exact previous cut is still drawable and remains applied.
+    Retain,
+    /// No complete current receipt. Keep or recover the ordinary renderer path.
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum ForestPreparation {
+    /// Request exact per-leaf membership and bounds from this canonical slab.
+    Slab,
+    Proxy,
+    Source,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum ForestPreparationIntent {
+    Current,
+    Prefetch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ForestFrontierDemand {
+    pub(crate) node: HlodNode,
+    pub(crate) preparation: ForestPreparation,
+    pub(crate) intent: ForestPreparationIntent,
+    /// Unknown slabs have an address but lack authenticated group bounds.
+    pub(crate) bounds: Option<Bounds>,
+}
+
+impl ForestFrontierDemand {
+    /// The ordinary source stream handles source demand. The tier cooker owns
+    /// proxy data and canonical slabs, with 128 m proxy poses stored in the parent.
+    pub(crate) fn cook_node(&self) -> Option<HlodNode> {
+        match self.preparation {
+            ForestPreparation::Slab => Some(self.node),
+            ForestPreparation::Source => None,
+            ForestPreparation::Proxy if self.node.level() == HlodLevel::Cell128 => {
+                self.node.parent()
+            }
+            ForestPreparation::Proxy => Some(self.node),
+        }
+    }
+}
+
+pub(crate) struct ForestFrontierSelection<T> {
+    pub(crate) decision: ForestFrontierDecision<T>,
+    /// Current requests precede advisory prefetch.
+    pub(crate) demand: Vec<ForestFrontierDemand>,
+}
+
+#[derive(Clone, Copy)]
+enum Footprint {
+    Occupied(Bounds),
+    Empty,
+    Unknown,
+}
+
+/// Rebuild on a new authenticated CPU window. The snapshot walks at most 16
+/// canonical slabs and their bucket bounds once and never reads pose rows.
+pub(crate) struct ForestFrontierFootprints {
+    scope: ForestFrontierScope,
+    nodes: BTreeMap<HlodNode, Footprint>,
+}
+
+impl ForestFrontierFootprints {
+    pub(crate) fn scope(&self) -> ForestFrontierScope {
+        self.scope
+    }
+
+    pub(crate) fn from_tiers(
+        eye: Entity,
+        root: HlodNode,
+        tiers: &CurrentForestTiers<'_>,
+    ) -> Result<Self, WorldError> {
+        if root.level() != HlodLevel::Cell1024 {
+            return Err(WorldError::Invalid(
+                "forest frontier ownership requires a 1024 m root".into(),
+            ));
+        }
+        let scope = ForestFrontierScope {
+            eye,
+            root,
+            tier: ForestTierScope {
+                room: tiers.room,
+                authority: tiers.authority,
+                request: tiers.request,
+                geometry_manifest: tiers.geometry_manifest,
+            },
+        };
+        let mut snapshot = Self {
+            scope,
+            nodes: BTreeMap::new(),
+        };
+        snapshot.read(root, tiers)?;
+        Ok(snapshot)
+    }
+
+    fn read(
+        &mut self,
+        node: HlodNode,
+        tiers: &CurrentForestTiers<'_>,
+    ) -> Result<Footprint, WorldError> {
+        let children = node.children().expect("slab or coarse node");
+        let footprints = if node.level() == HlodLevel::Cell256 {
+            let Some(slab) = tiers.slabs.get(&node) else {
+                self.nodes.insert(node, Footprint::Unknown);
+                return Ok(Footprint::Unknown);
+            };
+            let packet = slab.packet();
+            if packet.parent() != node
+                || slab.receipt().cell != node.xz()
+                || !packet.matches_request(tiers.request)
+            {
+                return Err(WorldError::Invalid(
+                    "forest frontier slab is foreign or stale".into(),
+                ));
+            }
+            let mut footprints = [Footprint::Unknown; 4];
+            for (ordinal, child) in children.into_iter().enumerate() {
+                let receipt = &packet.children()[ordinal];
+                let bounds = packet
+                    .buckets()
+                    .iter()
+                    .filter_map(|bucket| bucket.children[ordinal].bounds)
+                    .reduce(union_bounds);
+                let footprint = match (receipt.membership, bounds) {
+                    (NodeChildMembership::Empty, None) => Footprint::Empty,
+                    (NodeChildMembership::Members { .. }, Some(bounds)) => {
+                        Footprint::Occupied(bounds)
+                    }
+                    _ => {
+                        return Err(WorldError::Invalid(
+                            "forest frontier leaf bounds disagree with its membership".into(),
+                        ));
+                    }
+                };
+                if receipt.node != child {
+                    return Err(WorldError::Invalid(
+                        "forest frontier contains a foreign leaf".into(),
+                    ));
+                }
+                footprints[ordinal] = footprint;
+                self.nodes.insert(child, footprint);
+            }
+            footprints
+        } else {
+            [
+                self.read(children[0], tiers)?,
+                self.read(children[1], tiers)?,
+                self.read(children[2], tiers)?,
+                self.read(children[3], tiers)?,
+            ]
+        };
+        let footprint = roll_up(footprints);
+        self.nodes.insert(node, footprint);
+        Ok(footprint)
+    }
+
+    fn footprint(&self, node: HlodNode) -> Footprint {
+        self.nodes.get(&node).copied().unwrap_or(Footprint::Unknown)
+    }
+
+    /// Choose a whole replacement against current complete renderer receipts.
+    /// The caller pins the last applied cut and checks drawable tokens against
+    /// actual residency. An old cut remains legal while another CPU window is
+    /// incomplete as long as the authority and its tokens still match.
+    pub(crate) fn select<T>(
+        &self,
+        eye_position: [f32; 3],
+        bands: HlodDistanceBands,
+        previous: Option<&ForestFrontier<T>>,
+        mut current: impl FnMut(&ForestFrontierReady<T>) -> bool,
+        prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
+    ) -> Result<ForestFrontierSelection<T>, WorldError> {
+        if !eye_position.into_iter().all(f32::is_finite) {
+            return Err(WorldError::Invalid(
+                "invalid forest frontier eye position".into(),
+            ));
+        }
+        let previous = previous.filter(|prior| prior.scope == self.scope);
+        let previous_draws = previous
+            .into_iter()
+            .flat_map(|prior| prior.entries.iter())
+            .filter_map(|entry| match entry {
+                ForestFrontierEntry::Drawable(draw) => Some((draw.member, draw)),
+                ForestFrontierEntry::Empty(_) => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        let retain = previous.is_some() && previous_draws.values().all(|draw| current(draw));
+        let mut solver = Solver {
+            footprints: self,
+            eye_position,
+            bands,
+            has_outgoing: retain,
+            previous_draws,
+            prepare,
+            entries: Vec::new(),
+            demand: BTreeMap::new(),
+        };
+        let result = solver.cover(self.scope.root)?;
+        let decision = if retain
+            && (!result.preferred
+                || previous.is_some_and(|prior| same_members(&prior.entries, &solver.entries)))
+        {
+            ForestFrontierDecision::Retain
+        } else if result.complete {
+            ForestFrontierDecision::Apply(ForestFrontier {
+                scope: self.scope,
+                entries: solver.entries.into_boxed_slice(),
+            })
+        } else {
+            ForestFrontierDecision::Unavailable
+        };
+        let mut demand: Vec<_> = solver.demand.into_values().collect();
+        demand.sort_unstable_by_key(|entry| (entry.intent, entry.node, entry.preparation));
+        Ok(ForestFrontierSelection { decision, demand })
+    }
+}
+
+fn roll_up(children: [Footprint; 4]) -> Footprint {
+    let mut bounds = None;
+    for child in children {
+        match child {
+            Footprint::Occupied(child) => {
+                bounds = Some(bounds.map_or(child, |a| union_bounds(a, child)))
+            }
+            Footprint::Empty => {}
+            Footprint::Unknown => return Footprint::Unknown,
+        }
+    }
+    bounds.map_or(Footprint::Empty, Footprint::Occupied)
+}
+
+fn union_bounds(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        min: std::array::from_fn(|axis| a.min[axis].min(b.min[axis])),
+        max: std::array::from_fn(|axis| a.max[axis].max(b.max[axis])),
+    }
+}
+
+fn same_members<T>(a: &[ForestFrontierEntry<T>], b: &[ForestFrontierEntry<T>]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| match (a, b) {
+            (ForestFrontierEntry::Drawable(a), ForestFrontierEntry::Drawable(b)) => {
+                a.member == b.member
+            }
+            (ForestFrontierEntry::Empty(a), ForestFrontierEntry::Empty(b)) => a == b,
+            _ => false,
+        })
+}
+
+struct Solver<'a, T, F> {
+    footprints: &'a ForestFrontierFootprints,
+    eye_position: [f32; 3],
+    bands: HlodDistanceBands,
+    has_outgoing: bool,
+    previous_draws: BTreeMap<ForestFrontierMember, &'a ForestFrontierReady<T>>,
+    prepare: F,
+    entries: Vec<ForestFrontierEntry<T>>,
+    demand: BTreeMap<(HlodNode, ForestPreparation), ForestFrontierDemand>,
+}
+
+#[derive(Clone, Copy)]
+struct Coverage {
+    complete: bool,
+    preferred: bool,
+}
+
+impl Coverage {
+    const READY: Self = Self {
+        complete: true,
+        preferred: true,
+    };
+    const PENDING: Self = Self {
+        complete: false,
+        preferred: false,
+    };
+}
+
+impl<T, F> Solver<'_, T, F>
+where
+    F: FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
+{
+    fn cover(&mut self, node: HlodNode) -> Result<Coverage, WorldError> {
+        use ForestPreparationIntent::{Current, Prefetch};
+        let bounds = match self.footprints.footprint(node) {
+            Footprint::Empty => {
+                self.entries.push(ForestFrontierEntry::Empty(node));
+                return Ok(Coverage::READY);
+            }
+            Footprint::Unknown => {
+                self.find_slabs(node, Current);
+                return Ok(Coverage::PENDING);
+            }
+            Footprint::Occupied(bounds) => bounds,
+        };
+        let (proxy, adjacent) = self.policy(node, bounds)?;
+        if proxy {
+            if self.drawable(node, bounds, ForestFrontierKind::Proxy) {
+                if adjacent.is_some() {
+                    self.prefetch_finer(node, bounds)?;
+                }
+                return Ok(Coverage::READY);
+            }
+            if self.has_outgoing {
+                return Ok(Coverage::PENDING);
+            }
+        } else if adjacent == Some(HlodCoverage::Proxy) {
+            self.demand(node, ForestPreparation::Proxy, Prefetch, Some(bounds));
+        }
+
+        let mut finer = Coverage::READY;
+        if let Some(children) = node.children() {
+            for child in children {
+                let part = self.cover(child)?;
+                finer.complete &= part.complete;
+                finer.preferred &= part.preferred;
+            }
+        } else if !self.drawable(node, bounds, ForestFrontierKind::Source) {
+            finer = Coverage::PENDING;
+        }
+        finer.preferred &= !proxy;
+        Ok(finer)
+    }
+
+    fn drawable(&mut self, node: HlodNode, bounds: Bounds, kind: ForestFrontierKind) -> bool {
+        let preparation = match kind {
+            ForestFrontierKind::Proxy => ForestPreparation::Proxy,
+            ForestFrontierKind::Source => ForestPreparation::Source,
+        };
+        self.demand(
+            node,
+            preparation,
+            ForestPreparationIntent::Current,
+            Some(bounds),
+        );
+        let scope = self.footprints.scope;
+        let member = ForestFrontierMember { node, kind };
+        if self.has_outgoing
+            && let Some(previous) = self.previous_draws.get(&member)
+        {
+            self.entries
+                .push(ForestFrontierEntry::Drawable(ForestFrontierReady {
+                    scope,
+                    member,
+                    token: previous.token.clone(),
+                }));
+            return true;
+        }
+        let Some(receipt) = (self.prepare)(scope, member)
+            .filter(|receipt| receipt.scope == scope && receipt.member == member)
+        else {
+            return false;
+        };
+        self.entries.push(ForestFrontierEntry::Drawable(receipt));
+        true
+    }
+
+    fn policy(
+        &self,
+        node: HlodNode,
+        bounds: Bounds,
+    ) -> Result<(bool, Option<HlodCoverage>), WorldError> {
+        let was_proxy = self.previous_draws.contains_key(&ForestFrontierMember {
+            node,
+            kind: ForestFrontierKind::Proxy,
+        });
+        let distance = HlodDistance::to_bounds(self.eye_position, bounds)?;
+        let proxy = self
+            .bands
+            .band(node.level())
+            .wants_proxy(distance, was_proxy);
+        let previous = if was_proxy {
+            HlodCoverage::Proxy
+        } else {
+            HlodCoverage::Source
+        };
+        let request = self.footprints.scope.tier.request;
+        // Ask the existing band policy for its geometric prefetch window.
+        // Complete here models availability for that advisory result only.
+        let adjacent = self
+            .bands
+            .select(node, distance, previous, |_| HlodCoverageReadiness {
+                current: request,
+                receipt: Some(HlodCoverageReceipt::Complete(request)),
+            })
+            .prefetch;
+        Ok((proxy, adjacent))
+    }
+
+    fn prefetch_finer(&mut self, node: HlodNode, bounds: Bounds) -> Result<(), WorldError> {
+        use ForestPreparationIntent::Prefetch;
+        let Some(children) = node.children() else {
+            self.demand(node, ForestPreparation::Source, Prefetch, Some(bounds));
+            return Ok(());
+        };
+        for child in children {
+            match self.footprints.footprint(child) {
+                Footprint::Occupied(bounds) => {
+                    if self.policy(child, bounds)?.0 {
+                        self.demand(child, ForestPreparation::Proxy, Prefetch, Some(bounds));
+                    } else {
+                        self.prefetch_finer(child, bounds)?;
+                    }
+                }
+                Footprint::Unknown => self.find_slabs(child, Prefetch),
+                Footprint::Empty => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn find_slabs(&mut self, node: HlodNode, intent: ForestPreparationIntent) {
+        if !matches!(self.footprints.footprint(node), Footprint::Unknown) {
+            return;
+        }
+        if node.level() == HlodLevel::Cell256 {
+            self.demand(node, ForestPreparation::Slab, intent, None);
+        } else if let Some(children) = node.children() {
+            for child in children {
+                self.find_slabs(child, intent);
+            }
+        }
+    }
+
+    fn demand(
+        &mut self,
+        node: HlodNode,
+        preparation: ForestPreparation,
+        intent: ForestPreparationIntent,
+        bounds: Option<Bounds>,
+    ) {
+        let entry = self
+            .demand
+            .entry((node, preparation))
+            .or_insert(ForestFrontierDemand {
+                node,
+                preparation,
+                intent,
+                bounds,
+            });
+        if intent == ForestPreparationIntent::Current {
+            entry.intent = intent;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mundus_vfs::ResourceFingerprint;
+    use mundus_world::hlod::HlodRequest;
+
+    use super::*;
+
+    fn node(level: HlodLevel, x: i128, z: i128) -> HlodNode {
+        HlodNode::new(level, [x, z]).unwrap()
+    }
+
+    fn snapshot(missing: Option<HlodNode>) -> ForestFrontierFootprints {
+        fn populate(
+            nodes: &mut BTreeMap<HlodNode, Footprint>,
+            node: HlodNode,
+            missing: Option<HlodNode>,
+        ) -> Footprint {
+            let footprint = if Some(node) == missing {
+                Footprint::Unknown
+            } else if let Some(children) = node.children() {
+                roll_up(children.map(|child| populate(nodes, child, missing)))
+            } else {
+                let x = match node.xz() {
+                    [0, 0] => Some(0.0),
+                    [2, 0] => Some(300.0),
+                    [5, 0] => Some(700.0),
+                    _ => None,
+                };
+                x.map_or(Footprint::Empty, |x| {
+                    Footprint::Occupied(Bounds {
+                        min: [x, 0.0, 0.0],
+                        max: [x + 1.0, 0.0, 1.0],
+                    })
+                })
+            };
+            nodes.insert(node, footprint);
+            footprint
+        }
+
+        let root = node(HlodLevel::Cell1024, 0, 0);
+        let mut nodes = BTreeMap::new();
+        populate(&mut nodes, root, missing);
+        ForestFrontierFootprints {
+            scope: ForestFrontierScope {
+                eye: Entity::PLACEHOLDER,
+                root,
+                tier: ForestTierScope {
+                    room: Entity::PLACEHOLDER,
+                    authority: [7; 32],
+                    request: HlodRequest {
+                        source_generation: 1,
+                        sequence: 1,
+                    },
+                    geometry_manifest: ResourceFingerprint {
+                        len: 32,
+                        digest: [4; 32],
+                    },
+                },
+            },
+            nodes,
+        }
+    }
+
+    fn bands() -> HlodDistanceBands {
+        HlodDistanceBands::from_bytes(include_bytes!(
+            "../../../../data/coastal-forest-tiers/settings/forest-spatial-bands.json"
+        ))
+        .unwrap()
+    }
+
+    fn ready(
+        scope: ForestFrontierScope,
+        member: ForestFrontierMember,
+    ) -> Option<ForestFrontierReady<()>> {
+        Some(ForestFrontierReady {
+            scope,
+            member,
+            token: Arc::new(()),
+        })
+    }
+
+    fn apply(selection: ForestFrontierSelection<()>) -> ForestFrontier<()> {
+        let ForestFrontierDecision::Apply(cut) = selection.decision else {
+            panic!("expected a complete new cut");
+        };
+        cut
+    }
+
+    fn drawn(cut: &ForestFrontier<()>) -> Vec<ForestFrontierMember> {
+        cut.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ForestFrontierEntry::Drawable(draw) => Some(draw.member),
+                ForestFrontierEntry::Empty(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ordinary_and_ready_128_and_256_proxies_share_one_disjoint_cut() {
+        use ForestFrontierKind::{Proxy, Source};
+        use HlodLevel::{Cell128, Cell256};
+        let map = snapshot(None);
+        let cut = apply(
+            map.select([0.0; 3], bands(), None, |_| true, ready)
+                .unwrap(),
+        );
+        assert_eq!(
+            drawn(&cut),
+            [
+                ForestFrontierMember {
+                    node: node(Cell128, 0, 0),
+                    kind: Source
+                },
+                ForestFrontierMember {
+                    node: node(Cell128, 2, 0),
+                    kind: Proxy
+                },
+                ForestFrontierMember {
+                    node: node(Cell256, 2, 0),
+                    kind: Proxy
+                },
+            ]
+        );
+        fn ensure_cover<T>(cut: &ForestFrontier<T>, node: HlodNode) -> usize {
+            if cut.entries().iter().any(|entry| match entry {
+                ForestFrontierEntry::Drawable(draw) => draw.member.node == node,
+                ForestFrontierEntry::Empty(empty) => *empty == node,
+            }) {
+                return 1;
+            }
+            node.children()
+                .expect("every leaf must be accounted for")
+                .into_iter()
+                .map(|child| ensure_cover(cut, child))
+                .sum()
+        }
+        assert_eq!(ensure_cover(&cut, cut.scope().root), cut.entries().len());
+    }
+
+    #[test]
+    fn promotion_and_refinement_keep_the_entire_outgoing_cut_until_ready() {
+        let map = snapshot(None);
+        let near = apply(
+            map.select([0.0; 3], bands(), None, |_| true, ready)
+                .unwrap(),
+        );
+        let far = [0.0, 4000.0, 0.0];
+        let blocked = map
+            .select(
+                far,
+                bands(),
+                Some(&near),
+                |_| true,
+                |_, member| {
+                    assert_eq!(member.node, map.scope.root);
+                    None
+                },
+            )
+            .unwrap();
+        assert!(matches!(blocked.decision, ForestFrontierDecision::Retain));
+        assert_eq!(
+            blocked.demand,
+            [ForestFrontierDemand {
+                node: map.scope.root,
+                preparation: ForestPreparation::Proxy,
+                intent: ForestPreparationIntent::Current,
+                bounds: Some(Bounds {
+                    min: [0.0; 3],
+                    max: [701.0, 0.0, 1.0]
+                }),
+            }]
+        );
+        let coarse = apply(
+            map.select(far, bands(), Some(&near), |_| true, ready)
+                .unwrap(),
+        );
+        assert_eq!(
+            drawn(&coarse),
+            [ForestFrontierMember {
+                node: map.scope.root,
+                kind: ForestFrontierKind::Proxy
+            }]
+        );
+
+        let overlap = map
+            .select(
+                [0.0, 3850.0, 0.0],
+                bands(),
+                Some(&coarse),
+                |_| true,
+                |_, _| panic!("reuse the current token and only prefetch finer cells"),
+            )
+            .unwrap();
+        assert!(matches!(overlap.decision, ForestFrontierDecision::Retain));
+        assert!(
+            overlap
+                .demand
+                .iter()
+                .any(|entry| entry.node.level() == HlodLevel::Cell512
+                    && entry.preparation == ForestPreparation::Proxy
+                    && entry.intent == ForestPreparationIntent::Prefetch)
+        );
+
+        let refine = [0.0, 3700.0, 0.0];
+        let unavailable = node(HlodLevel::Cell512, 1, 0);
+        let pending = map
+            .select(
+                refine,
+                bands(),
+                Some(&coarse),
+                |_| true,
+                |scope, member| (member.node != unavailable).then(|| ready(scope, member).unwrap()),
+            )
+            .unwrap();
+        assert!(matches!(pending.decision, ForestFrontierDecision::Retain));
+        let finer = apply(
+            map.select(refine, bands(), Some(&coarse), |_| true, ready)
+                .unwrap(),
+        );
+        assert_eq!(drawn(&finer).len(), 2);
+        assert!(
+            drawn(&finer)
+                .iter()
+                .all(|draw| draw.node.level() == HlodLevel::Cell512)
+        );
+    }
+
+    #[test]
+    fn a_cold_pending_proxy_can_use_a_complete_finer_cut() {
+        let map = snapshot(None);
+        let desired = map
+            .select(
+                [0.0, 4000.0, 0.0],
+                bands(),
+                None,
+                |_| true,
+                |scope, member| {
+                    (member.node != map.scope().root).then(|| ready(scope, member).unwrap())
+                },
+            )
+            .unwrap();
+        assert!(
+            desired
+                .demand
+                .iter()
+                .any(|entry| entry.node == map.scope().root
+                    && entry.intent == ForestPreparationIntent::Current)
+        );
+        let fallback = apply(desired);
+        assert_eq!(drawn(&fallback).len(), 2);
+        assert!(
+            drawn(&fallback)
+                .iter()
+                .all(|draw| draw.node.level() == HlodLevel::Cell512)
+        );
+    }
+
+    #[test]
+    fn absent_slabs_and_foreign_receipts_never_prove_empty_or_drawable() {
+        let missing = node(HlodLevel::Cell256, 3, 3);
+        let map = snapshot(Some(missing));
+        let unknown = map
+            .select([0.0; 3], bands(), None, |_| true, ready)
+            .unwrap();
+        assert!(matches!(
+            unknown.decision,
+            ForestFrontierDecision::Unavailable
+        ));
+        assert!(
+            unknown
+                .demand
+                .iter()
+                .any(|item| item.cook_node() == Some(missing)
+                    && item.preparation == ForestPreparation::Slab
+                    && item.bounds.is_none())
+        );
+
+        let mut new = snapshot(None);
+        let old = apply(
+            new.select([0.0; 3], bands(), None, |_| true, ready)
+                .unwrap(),
+        );
+        new.scope.tier.authority = [8; 32];
+        let wrong = new
+            .select(
+                [0.0; 3],
+                bands(),
+                Some(&old),
+                |_| panic!("a foreign scope must never check old drawable tokens"),
+                |_, member| ready(old.scope(), member),
+            )
+            .unwrap();
+        assert!(matches!(
+            wrong.decision,
+            ForestFrontierDecision::Unavailable
+        ));
+
+        let mut empty = snapshot(None);
+        empty.nodes.insert(empty.scope.root, Footprint::Empty);
+        let empty_cut = apply(
+            empty
+                .select(
+                    [0.0; 3],
+                    bands(),
+                    None,
+                    |_| true,
+                    |_, _| panic!("authenticated empty coverage requires no drawable receipt"),
+                )
+                .unwrap(),
+        );
+        assert!(
+            matches!(empty_cut.entries(), [ForestFrontierEntry::Empty(root)] if *root == empty.scope.root)
+        );
+    }
+}
