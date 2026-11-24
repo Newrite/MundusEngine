@@ -27,6 +27,10 @@ Mount the far pack after the matching authored packs. The version 1 manifest is 
 
 The viewer's shared mesh stream accepts exact base and spatial level bindings from the profile. A packet bucket can reuse its poses and material after each represented base matches the packet's source and agrees on the derived binding. The consumer submits the union of current and preparing tiers across views. The stream publishes one handle per tier after VFS read, decode and render acknowledgement. Views retain old tiers through an acknowledged transition and release their handles on withdrawal. A required ordinary coarse read can reclaim the optional forest allocation. The view must drop a revoked handle and return to ready ordinary coverage. This interface leaves camera selection to the coverage owner.
 
+For one 256 m startup packet, set `main_view.parent_geometry` in the packed `settings/forest-node-packets.json` record. For Coastal use `{"profile":"forest-far","recipe":"settings/forest-far-lods.json","metadata_bytes":131072}` and mount the matching recipe and derived packs. The four 128 m children use the authenticated LOD2 bucket meshes. The parent selects the current LOD3 variants. Both use the same CPU pose allocation with separately charged GPU model bindings. The view keeps ordinary source or a ready child frontier while the parent is pending, and verifies source readiness before completing an inward return. Without `parent_geometry`, the original same-mesh overlap remains available for transaction diagnostics.
+
+For Coastal `[33,19]`, the full 1702-row packet predicts 703,038 index references in the LOD2 children and 458,514 in the LOD3 parent from the packed asset counts. This viewer path retains source candidates during overlap. Physical receipts and matched view captures establish the realized work and transition appearance.
+
 ## Registry checks
 
 With the prepared packs above, run the reader test to check current catalog identities, exact levels and rejection after a packed texture or mesh override. The viewer test exercises the same data through one shared stream allocation and simulates render acknowledgement.

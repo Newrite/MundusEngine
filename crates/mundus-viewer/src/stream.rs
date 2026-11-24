@@ -505,7 +505,7 @@ pub struct Stream {
     placement_assets: PlacementAssets,
     resident: BTreeMap<String, Resident>,
     pub(crate) static_mesh_batch_gpu_bytes: u64,
-    forest_model_reservation: Option<(Weak<()>, u64)>,
+    forest_model_reservations: Vec<(Weak<()>, u64)>,
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
     pub(crate) static_mesh_batch_spatial_lod: bool,
     pub(crate) planar_lods: bool,
@@ -755,7 +755,7 @@ impl Stream {
             placement_assets: default(),
             resident: BTreeMap::new(),
             static_mesh_batch_gpu_bytes: 0,
-            forest_model_reservation: None,
+            forest_model_reservations: Vec::new(),
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
             static_mesh_batch_spatial_lod: false,
             planar_lods: false,
@@ -1591,24 +1591,28 @@ impl Stream {
     }
 
     fn static_batch_bytes(&self) -> u64 {
-        let forest_bytes = self
-            .forest_model_reservation
-            .as_ref()
-            .filter(|(lifetime, _)| lifetime.strong_count() != 0)
-            .map_or(0, |(_, bytes)| *bytes);
-        self.resident.values().flat_map(Resident::draw_sets).fold(
-            self.static_mesh_batch_gpu_bytes
-                .saturating_sub(forest_bytes),
-            |left, draws| left.saturating_sub(draws.static_draws.reserved_bytes),
-        )
+        let left = self.forest_model_reservations.iter().fold(
+            self.static_mesh_batch_gpu_bytes,
+            |left, (lifetime, bytes)| {
+                if lifetime.strong_count() != 0 {
+                    left.saturating_sub(*bytes)
+                } else {
+                    left
+                }
+            },
+        );
+        self.resident
+            .values()
+            .flat_map(Resident::draw_sets)
+            .fold(left, |left, draws| {
+                left.saturating_sub(draws.static_draws.reserved_bytes)
+            })
     }
 
     pub(crate) fn reserve_forest_model_bytes(&mut self, bytes: u64) -> Option<Arc<()>> {
+        self.forest_model_reservations
+            .retain(|(lifetime, _)| lifetime.strong_count() != 0);
         if bytes == 0
-            || self
-                .forest_model_reservation
-                .as_ref()
-                .is_some_and(|(lifetime, _)| lifetime.strong_count() != 0)
             || bytes
                 > self
                     .static_batch_bytes()
@@ -1617,7 +1621,8 @@ impl Stream {
             return None;
         }
         let lifetime = Arc::new(());
-        self.forest_model_reservation = Some((Arc::downgrade(&lifetime), bytes));
+        self.forest_model_reservations
+            .push((Arc::downgrade(&lifetime), bytes));
         Some(lifetime)
     }
 

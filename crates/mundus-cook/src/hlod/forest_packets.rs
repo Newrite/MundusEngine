@@ -46,13 +46,29 @@ struct Record {
 struct MainViewRecord {
     parent: [i128; 2],
     distance_bands: String,
+    parent_geometry: Option<ForestParentGeometry>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestParentGeometry {
+    pub profile: String,
+    pub recipe: String,
+    pub metadata_bytes: NonZeroU64,
+}
+
+#[derive(Clone)]
 pub struct ForestMainView {
     pub parent: HlodNode,
     pub distance_bands: HlodDistanceBands,
     pub max_rows: NonZeroU32,
+    pub parent_geometry: Option<ForestParentGeometry>,
+}
+
+struct MainViewPolicy {
+    parent: HlodNode,
+    bands: String,
+    parent_geometry: Option<ForestParentGeometry>,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +90,7 @@ pub struct ForestPacketPolicy {
     bases: GroupPlacementBases,
     mesh_lod: u32,
     startup_parents: Vec<HlodNode>,
-    main_view: Option<(HlodNode, String)>,
+    main_view: Option<MainViewPolicy>,
     deferred_singletons_parent: Option<HlodNode>,
     limits: Limits,
 }
@@ -159,7 +175,15 @@ impl ForestPacketPolicy {
                 }
                 mundus_vfs::validate_key(&record.distance_bands)
                     .map_err(|error| io(&record.distance_bands, error))?;
-                Ok((parent, record.distance_bands))
+                if let Some(geometry) = &record.parent_geometry {
+                    mundus_vfs::validate_key(&geometry.recipe)
+                        .map_err(|error| io(&geometry.recipe, error))?;
+                }
+                Ok(MainViewPolicy {
+                    parent,
+                    bands: record.distance_bands,
+                    parent_geometry: record.parent_geometry,
+                })
             })
             .transpose()?;
         let deferred_singletons_parent = record
@@ -174,8 +198,8 @@ impl ForestPacketPolicy {
                 Ok(parent)
             })
             .transpose()?;
-        if let (Some((main, _)), Some(singletons)) = (&main_view, deferred_singletons_parent)
-            && *main != singletons
+        if let (Some(main), Some(singletons)) = (&main_view, deferred_singletons_parent)
+            && main.parent != singletons
         {
             return Err(invalid(
                 "deferred forest singletons must share the main-view parent",
@@ -210,7 +234,7 @@ impl ForestPacketPolicy {
     }
 
     pub fn read_main_view(&self, vfs: &Vfs) -> Result<Option<ForestMainView>, WorldError> {
-        let Some((parent, key)) = &self.main_view else {
+        let Some(main) = &self.main_view else {
             return Ok(None);
         };
         if !vfs.is_packed_snapshot() {
@@ -218,11 +242,12 @@ impl ForestPacketPolicy {
                 "main-view forest distance bands require the packed source",
             ));
         }
-        let bytes = read_record(vfs, key, DISTANCE_BANDS_BYTES)?;
+        let bytes = read_record(vfs, &main.bands, DISTANCE_BANDS_BYTES)?;
         Ok(Some(ForestMainView {
-            parent: *parent,
+            parent: main.parent,
             distance_bands: HlodDistanceBands::from_bytes(&bytes)?,
             max_rows: self.limits.max_rows_per_node,
+            parent_geometry: main.parent_geometry.clone(),
         }))
     }
 
@@ -509,6 +534,15 @@ mod tests {
             "parent": [2, 1], "distance_bands": "settings/forest-distance-bands.json"
         });
         assert_eq!(parse(&record).unwrap().target(), original.target());
+        record["main_view"]["parent_geometry"] = serde_json::json!({
+            "profile": "forest-far", "recipe": "settings/forest-far-lods.json", "metadata_bytes": 131072
+        });
+        assert_eq!(parse(&record).unwrap().target(), original.target());
+        record["main_view"]["parent_geometry"]["recipe"] =
+            serde_json::json!("../forest-far-lods.json");
+        assert!(parse(&record).is_err());
+        record["main_view"]["parent_geometry"]["recipe"] =
+            serde_json::json!("settings/forest-far-lods.json");
         record["main_view"]["parent"] = serde_json::json!([3, 1]);
         assert!(parse(&record).is_err());
         record["main_view"]["parent"] = serde_json::json!([2, 1]);

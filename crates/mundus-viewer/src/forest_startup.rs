@@ -10,13 +10,19 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use mundus_cook::hlod::forest_packets::{
     self, ForestMainView, ForestPacketPolicy, ForestPacketReport,
 };
+use mundus_vfs::Vfs;
 use mundus_world::PlacementPages;
 use mundus_world::hlod::HlodRequest;
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
+use mundus_world::hlod::forest_geometry::ForestGeometry;
 use mundus_world::hlod::node_packet::NodePacket;
 use mundus_world::hlod::selection::HlodDistanceBands;
 
-use crate::stream::{self, Stream};
+use crate::{
+    SceneIndex,
+    geometry::MeshStream,
+    stream::{self, Stream},
+};
 
 #[derive(Resource)]
 pub(crate) struct ForestStartup {
@@ -48,6 +54,7 @@ pub(crate) struct CurrentForestPacket<'a> {
     pub(crate) packet: &'a Arc<NodePacket>,
     pub(crate) bases: &'a GroupPlacementBases,
     pub(crate) distance_bands: &'a HlodDistanceBands,
+    pub(crate) distinct_parent: bool,
     pub(crate) max_rows: usize,
     pub(crate) charged_bytes: u64,
 }
@@ -89,6 +96,7 @@ impl ForestStartup {
             packet: &retained.packet,
             bases: &main.bases,
             distance_bands: &main.view.distance_bands,
+            distinct_parent: main.view.parent_geometry.is_some(),
             max_rows: main.view.max_rows.get() as usize,
             charged_bytes: retained.charged_bytes,
         }))
@@ -103,6 +111,7 @@ impl Drop for ForestStartup {
 
 pub(crate) fn install(
     app: &mut App,
+    vfs: &Arc<Vfs>,
     policy: ForestPacketPolicy,
     output: PathBuf,
 ) -> Result<(), String> {
@@ -123,6 +132,35 @@ pub(crate) fn install(
         });
     let retain = main.as_ref().map(|main| main.view.parent);
     let render_main = main.is_some();
+    if let Some(geometry) = main
+        .as_ref()
+        .and_then(|main| main.view.parent_geometry.as_ref())
+    {
+        let world = app.world().resource::<SceneIndex>().0.clone();
+        match ForestGeometry::open(
+            vfs.clone(),
+            world,
+            &geometry.profile,
+            &geometry.recipe,
+            geometry.metadata_bytes.get(),
+        ) {
+            Ok(Some(catalog)) => {
+                if let Err(error) = app
+                    .world_mut()
+                    .resource_mut::<MeshStream>()
+                    .install_forest_geometry(catalog)
+                {
+                    warn!(profile = %geometry.profile, %error, "forest parent geometry unavailable");
+                }
+            }
+            Ok(None) => {
+                warn!(profile = %geometry.profile, "forest parent geometry manifest unavailable")
+            }
+            Err(error) => {
+                warn!(profile = %geometry.profile, %error, "forest parent geometry unavailable")
+            }
+        }
+    }
     if let Some(parent) = policy.deferred_singletons_parent() {
         app.world_mut()
             .resource_mut::<Stream>()

@@ -981,7 +981,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         placements.install(&mut app)?;
     }
     if let Some((policy, output)) = forest {
-        forest_startup::install(&mut app, policy, output)?;
+        forest_startup::install(&mut app, &vfs, policy, output)?;
     }
     if let Some(policy) = settings.local_spot_shadows {
         render::local_spot_shadows::install(&mut app, policy);

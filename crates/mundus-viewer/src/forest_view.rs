@@ -20,6 +20,7 @@ use bevy::{
     core_pipeline::prepass::DeferredPrepass,
     diagnostic::FrameCount,
     light::NotShadowCaster,
+    math::Affine3A,
     pbr::{
         PrepareStaticMeshInstances, StaticMeshInstanceBuffers, StaticMeshInstanceRange,
         StaticMeshInstances, StaticMeshPacketPhases, StaticMeshPrimaryPacket,
@@ -30,7 +31,7 @@ use bevy::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         render_asset::RenderAssets,
         render_resource::{PipelineCache, TextureId},
-        renderer::RenderDevice,
+        renderer::{RenderDevice, RenderQueue},
         sync_world::RenderEntity,
         texture::GpuImage,
         view::{ExtractedView, NoIndirectDrawing},
@@ -40,7 +41,7 @@ use bevy::{
 use mundus_world::{
     BaseAlpha, Bounds,
     hlod::{
-        HlodNode, HlodRequest,
+        HlodLevel, HlodNode, HlodRequest,
         node_packet::{NodePacket, NodePacketBucket},
         selection::{
             HlodCoverage, HlodCoverageCheck, HlodCoverageReadiness, HlodCoverageReceipt,
@@ -52,7 +53,7 @@ use mundus_world::{
 use crate::{
     Pilot, SceneIndex,
     forest_startup::{CurrentForestPacket, ForestStartup},
-    geometry::MeshStream,
+    geometry::{MeshStream, forest::ForestMeshKey},
     render::MainEye,
     stream::{
         DeferredReadiness, Stream,
@@ -184,10 +185,8 @@ impl Footprint {
         };
         Some(Demand {
             coverage,
-            // The two ranges share an uploaded model roster in this packet format.
-            // Source remains available while a finer representation is warming.
-            prefetch: coverage != Coverage::Source
-                || warm_children
+            prefetch: coverage != Coverage::Source || warm_children,
+            parent_prefetch: coverage == Coverage::Parent
                 || selection.prefetch == Some(HlodCoverage::Proxy),
         })
     }
@@ -197,6 +196,41 @@ impl Footprint {
 struct Demand {
     coverage: Coverage,
     prefetch: bool,
+    parent_prefetch: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ParentBinding {
+    key: ForestMeshKey,
+    indices: u32,
+}
+
+fn parent_bindings(packet: &NodePacket, geometry: &MeshStream) -> Option<Box<[ParentBinding]>> {
+    let mut bindings = vec![None; packet.buckets().len()];
+    for base in packet.bases() {
+        let bucket = packet.buckets().get(base.bucket as usize)?;
+        let (key, variant) = geometry.forest_geometry_variant(&base.id, HlodLevel::Cell256)?;
+        let indices = variant
+            .asset
+            .mesh
+            .lods
+            .get(variant.level.variant_lod)?
+            .indices;
+        if !variant.asset.matches_bucket(bucket)
+            || variant.level.authored_lod != 3
+            || indices == 0
+            || indices >= bucket.mesh.lods.get(bucket.mesh_lod)?.indices
+        {
+            return None;
+        }
+        let selected = ParentBinding { key, indices };
+        let slot = &mut bindings[base.bucket as usize];
+        if slot.is_some_and(|binding| binding != selected) {
+            return None;
+        }
+        *slot = Some(selected);
+    }
+    bindings.into_iter().collect()
 }
 
 enum Partition {
@@ -210,6 +244,7 @@ enum Partition {
 }
 
 struct Node {
+    id: NonZeroU64,
     packet: Arc<NodePacket>,
     root: Entity,
     eye: Entity,
@@ -217,6 +252,13 @@ struct Node {
     bands: HlodDistanceBands,
     source: Partition,
     installed: Option<Arc<Installed>>,
+    applied: Arc<AtomicU8>,
+    children: Option<Arc<AliasSet>>,
+    parent: Option<Arc<AliasSet>>,
+    parent_bindings: Option<Box<[ParentBinding]>>,
+    distinct_parent: bool,
+    parent_demanded: bool,
+    model_poses: Option<Box<[Arc<[Affine3A]>]>>,
     demand: Demand,
 }
 
@@ -295,8 +337,131 @@ impl Node {
 
     fn retire(&mut self, commands: &mut Commands) {
         if let Some(installed) = self.installed.take() {
-            installed.retire(self.eye, commands);
+            installed.withdraw(self.eye, commands);
         }
+        retire_set(&mut self.children, commands);
+        retire_set(&mut self.parent, commands);
+        self.applied
+            .store(Coverage::Source as u8, Ordering::Release);
+    }
+
+    fn request_parent(&mut self, wanted: bool, geometry: &mut MeshStream) {
+        if self.parent_demanded == wanted {
+            return;
+        }
+        let bindings = self
+            .parent_bindings
+            .as_deref()
+            .filter(|_| wanted)
+            .unwrap_or_default();
+        match geometry.set_forest_geometry_demand(bindings.iter().map(|binding| binding.key)) {
+            Ok(()) => self.parent_demanded = wanted,
+            Err(error) => warn!(?error, "forest parent geometry demand unavailable"),
+        }
+    }
+
+    fn prepare_poses(&mut self) {
+        if self.model_poses.is_some() {
+            return;
+        }
+        self.model_poses = self
+            .packet
+            .buckets()
+            .iter()
+            .map(|bucket| {
+                let rows = &bucket.parent.rows;
+                let poses = self
+                    .packet
+                    .poses()
+                    .get(rows.start as usize..rows.end as usize)?;
+                Some(
+                    poses
+                        .iter()
+                        .map(|&pose| transform(pose).compute_affine())
+                        .collect(),
+                )
+            })
+            .collect();
+    }
+
+    fn sync_membership(&mut self, commands: &mut Commands, trace_frames: bool) {
+        fn same_set(a: Option<&Arc<AliasSet>>, b: Option<&Arc<AliasSet>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        if self.installed.as_ref().is_some_and(|current| {
+            same_set(current.children.as_ref(), self.children.as_ref())
+                && same_set(current.parent.as_ref(), self.parent.as_ref())
+        }) {
+            return;
+        }
+        if self.children.is_none() && self.parent.is_none() {
+            self.retire(commands);
+            return;
+        }
+        let Partition::Ready { entities, .. } = &self.source else {
+            self.retire(commands);
+            return;
+        };
+        let sources = entities.iter().copied().map(Into::into);
+        let children = self
+            .children
+            .iter()
+            .flat_map(|set| set.aliases.iter())
+            .copied()
+            .map(Into::into);
+        let packet = if self.distinct_parent {
+            let parent = self
+                .parent
+                .iter()
+                .flat_map(|set| set.aliases.iter())
+                .copied()
+                .map(Into::into);
+            StaticMeshPrimaryPacket::with_tier_aliases(self.id, sources, children, parent)
+        } else {
+            StaticMeshPrimaryPacket::new(self.id, sources, children)
+        };
+        let Some(packet) = packet else {
+            self.retire(commands);
+            return;
+        };
+        if self.installed.is_none() {
+            for &entity in entities.iter() {
+                commands.entity(entity).insert(ManagedVisibilityCandidate);
+            }
+            if trace_frames {
+                commands
+                    .entity(self.eye)
+                    .insert(CpuVisibilitySelectionStats::default());
+            }
+        }
+        commands
+            .entity(self.eye)
+            .insert((packet.clone(), packet.overlap_selection()));
+        let sets = self.children.iter().chain(&self.parent);
+        let aliases = sets.clone().map(|set| set.aliases.len()).sum::<usize>();
+        let bytes = sets.map(|set| set.model_bytes).sum::<u64>();
+        info!(
+            parent = ?self.packet.parent().xz(),
+            request = ?self.packet.request(),
+            source_draws = entities.len(),
+            aliases,
+            model_bytes = bytes,
+            parent_indices = ?self.parent.as_ref().map(|set| set.index_references),
+            "forest main packet staged"
+        );
+        self.installed = Some(Arc::new(Installed {
+            id: self.id,
+            packet,
+            source_entities: entities.clone(),
+            children: self.children.clone(),
+            parent: self.parent.clone(),
+            distinct_parent: self.distinct_parent,
+            applied: self.applied.clone(),
+        }));
     }
 }
 
@@ -349,7 +514,7 @@ fn update(
     >,
     mut stream: ResMut<Stream>,
     index: Res<SceneIndex>,
-    geometry: Res<MeshStream>,
+    mut geometry: ResMut<MeshStream>,
     textures: Res<TextureStream>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     device: Res<RenderDevice>,
@@ -381,12 +546,18 @@ fn update(
                 }) && let Some(mut old) = node.take()
                 {
                     old.retire(&mut commands);
+                    old.request_parent(false, &mut geometry);
                 }
                 if node.is_none() {
                     let Some(footprint) = Footprint::from_packet(input.packet) else {
                         return false;
                     };
+                    let far = input.distinct_parent.then(|| parent_bindings(input.packet, &geometry)).flatten();
+                    if input.distinct_parent && far.is_none() {
+                        warn!(parent = ?input.packet.parent().xz(), "forest parent has no complete current LOD3 binding");
+                    }
                     *node = Some(Node {
+                        id: *serial,
                         packet: input.packet.clone(),
                         root,
                         eye,
@@ -394,8 +565,16 @@ fn update(
                         bands: *input.distance_bands,
                         source: Partition::Idle,
                         installed: None,
+                        applied: Arc::new(AtomicU8::new(Coverage::Source as u8)),
+                        children: None,
+                        parent: None,
+                        parent_bindings: far,
+                        distinct_parent: input.distinct_parent,
+                        parent_demanded: false,
+                        model_poses: None,
                         demand: Demand::default(),
                     });
+                    *serial = serial.checked_add(1).unwrap_or(NonZeroU64::MIN);
                 }
                 let Some(state) = node.as_mut() else {
                     return false;
@@ -407,10 +586,7 @@ fn update(
                     state.retire(&mut commands);
                     state.source = Partition::Idle;
                 }
-                let applied = state
-                    .installed
-                    .as_ref()
-                    .map_or(Coverage::Source, |p| Coverage::load(&p.applied));
+                let applied = Coverage::load(&state.applied);
                 let Some(demand) = state.footprint.demand(
                     transform.translation.to_array(),
                     &state.bands,
@@ -420,7 +596,7 @@ fn update(
                     return false;
                 };
                 state.demand = demand;
-                if demand.prefetch {
+                if demand.prefetch || demand.parent_prefetch {
                     state.update_partition(&stream, &input);
                 } else if applied == Coverage::Source {
                     state.retire(&mut commands);
@@ -432,57 +608,99 @@ fn update(
     if !current {
         if let Some(mut state) = node.take() {
             state.retire(&mut commands);
+            state.request_parent(false, &mut geometry);
         }
         return;
     }
     let Some(state) = node.as_mut() else { return };
-    if let Some(installed) = &state.installed {
-        if installed
-            .bindings
-            .iter()
-            .zip(state.packet.buckets())
-            .any(|(binding, bucket)| {
-                geometry.handle(&bucket.mesh.id, bucket.mesh_lod) != Some(binding.mesh.id())
-            })
-        {
-            state.retire(&mut commands);
-        }
+    let applied = Coverage::load(&state.applied);
+    let keep_parent = state.parent_bindings.is_some()
+        && !matches!(state.source, Partition::Blocked)
+        && (state.demand.parent_prefetch || applied == Coverage::Parent);
+    state.request_parent(keep_parent, &mut geometry);
+    if !keep_parent
+        || state
+            .parent
+            .as_ref()
+            .is_some_and(|set| !set.meshes_current(&state.packet, &geometry))
+    {
+        retire_set(&mut state.parent, &mut commands);
+    }
+    if state
+        .children
+        .as_ref()
+        .is_some_and(|set| !set.meshes_current(&state.packet, &geometry))
+    {
+        retire_set(&mut state.children, &mut commands);
+    }
+    if state.partition().is_none() || (!state.demand.prefetch && !state.demand.parent_prefetch) {
+        state.sync_membership(&mut commands, *trace_frames);
         return;
     }
-    if !state.demand.prefetch {
-        return;
-    }
-    let Partition::Ready { entities, .. } = &state.source else {
-        return;
-    };
     let layers = stream.layers(&pilot.space);
-    if let Some(installed) = install_aliases(
-        state,
-        *serial,
-        &layers,
-        entities,
-        &mut stream,
-        &index,
-        &geometry,
-        &textures,
-        &mut materials,
-        &device,
-        &mut commands,
-        *trace_frames,
-    ) {
-        *serial = serial.checked_add(1).unwrap_or(NonZeroU64::MIN);
-        state.installed = Some(Arc::new(installed));
+    state.prepare_poses();
+    if state.children.is_none()
+        && let Some(aliases) = install_aliases(
+            state,
+            &layers,
+            None,
+            &mut stream,
+            &index,
+            &geometry,
+            &textures,
+            &mut materials,
+            &device,
+            &mut commands,
+        )
+    {
+        state.children = Some(Arc::new(aliases));
     }
+    if keep_parent
+        && state.parent.is_none()
+        && let Some(keys) = state.parent_bindings.as_deref()
+        && let Some(aliases) = install_aliases(
+            state,
+            &layers,
+            Some(keys),
+            &mut stream,
+            &index,
+            &geometry,
+            &textures,
+            &mut materials,
+            &device,
+            &mut commands,
+        )
+    {
+        state.parent = Some(Arc::new(aliases));
+    }
+    state.sync_membership(&mut commands, *trace_frames);
+}
+
+#[derive(Clone, Copy)]
+enum AliasMesh {
+    Ordinary { slot: usize },
+    Far(ForestMeshKey),
 }
 
 struct AliasBinding {
     mesh: Handle<Mesh>,
-    mesh_slot: usize,
+    authority: AliasMesh,
     material: Handle<StandardMaterial>,
     texture_slot: Option<usize>,
 }
 
 impl AliasBinding {
+    fn mesh_is_current(&self, bucket: &NodePacketBucket, geometry: &MeshStream) -> bool {
+        let candidate = match self.authority {
+            AliasMesh::Ordinary { slot } if !geometry.shadow_mesh_bytes_tainted(slot) => {
+                geometry.confirmed_asset(&bucket.mesh.id, bucket.mesh_lod)
+            }
+            AliasMesh::Far(key) => geometry.confirmed_forest_geometry(key),
+            _ => None,
+        };
+        candidate.is_some_and(|mesh| mesh.id() == self.mesh.id())
+    }
+
     fn image(
         &self,
         bucket: &NodePacketBucket,
@@ -490,9 +708,7 @@ impl AliasBinding {
         textures: &TextureStream,
         materials: &Assets<StandardMaterial>,
     ) -> Option<Option<(AssetId<Image>, TextureId)>> {
-        if geometry.handle(&bucket.mesh.id, bucket.mesh_lod)? != self.mesh.id()
-            || geometry.shadow_mesh_bytes_tainted(self.mesh_slot)
-        {
+        if !self.mesh_is_current(bucket, geometry) {
             return None;
         }
         let material = materials.get(&self.material)?;
@@ -517,15 +733,26 @@ struct Installed {
     id: NonZeroU64,
     packet: StaticMeshPrimaryPacket,
     source_entities: Box<[Entity]>,
-    aliases: Box<[Entity]>,
-    storage: Box<[Entity]>,
-    bindings: Box<[AliasBinding]>,
-    applied: AtomicU8,
-    _model_reservation: Arc<()>,
+    children: Option<Arc<AliasSet>>,
+    parent: Option<Arc<AliasSet>>,
+    distinct_parent: bool,
+    applied: Arc<AtomicU8>,
 }
 
 impl Installed {
-    fn retire(&self, eye: Entity, commands: &mut Commands) {
+    fn slot(&self, coverage: Coverage) -> Option<usize> {
+        match coverage {
+            Coverage::Source => None,
+            Coverage::Children => Some(0),
+            Coverage::Parent => Some(usize::from(self.distinct_parent)),
+        }
+    }
+
+    fn tiers(&self) -> [Option<&AliasSet>; 2] {
+        [self.children.as_deref(), self.parent.as_deref()]
+    }
+
+    fn withdraw(&self, eye: Entity, commands: &mut Commands) {
         if let Ok(mut eye) = commands.get_entity(eye) {
             eye.remove::<(
                 StaticMeshPrimaryPacket,
@@ -538,7 +765,31 @@ impl Installed {
                 source.remove::<ManagedVisibilityCandidate>();
             }
         }
-        despawn_aliases(commands, &self.aliases, &self.storage);
+    }
+}
+
+struct AliasSet {
+    aliases: Box<[Entity]>,
+    storage: Box<[Entity]>,
+    bindings: Box<[AliasBinding]>,
+    model_bytes: u64,
+    index_references: u64,
+    authored_lod: usize,
+    _model_reservation: Arc<()>,
+}
+
+impl AliasSet {
+    fn meshes_current(&self, packet: &NodePacket, geometry: &MeshStream) -> bool {
+        self.bindings
+            .iter()
+            .zip(packet.buckets())
+            .all(|(binding, bucket)| binding.mesh_is_current(bucket, geometry))
+    }
+}
+
+fn retire_set(set: &mut Option<Arc<AliasSet>>, commands: &mut Commands) {
+    if let Some(set) = set.take() {
+        despawn_aliases(commands, &set.aliases, &set.storage);
     }
 }
 
@@ -556,9 +807,8 @@ fn despawn_aliases(commands: &mut Commands, aliases: &[Entity], storage: &[Entit
 )]
 fn install_aliases(
     state: &Node,
-    id: NonZeroU64,
     layers: &RenderLayers,
-    sources: &[Entity],
+    far: Option<&[ParentBinding]>,
     stream: &mut Stream,
     index: &SceneIndex,
     geometry: &MeshStream,
@@ -566,14 +816,15 @@ fn install_aliases(
     materials: &mut Assets<StandardMaterial>,
     device: &RenderDevice,
     commands: &mut Commands,
-    trace_frames: bool,
-) -> Option<Installed> {
+) -> Option<AliasSet> {
     let capacity = StaticMeshInstances::capacity(device);
     let bytes = u64::try_from(state.packet.poses().len())
         .ok()?
         .checked_mul(StaticMeshInstances::instance_stride())?;
     let mut bindings = Vec::with_capacity(state.packet.buckets().len());
-    for bucket in state.packet.buckets() {
+    let mut index_references = 0u64;
+    let model_poses = state.model_poses.as_deref()?;
+    for (i, bucket) in state.packet.buckets().iter().enumerate() {
         if bucket.parent.rows.len() > capacity as usize || bucket.parent.bounds.is_none() {
             return None;
         }
@@ -581,32 +832,38 @@ fn install_aliases(
             Some((texture, _)) => Some(*index.2.textures.get(&texture.id)?),
             None => None,
         };
+        let (mesh, authority, indices) = if let Some(keys) = far {
+            let binding = keys.get(i)?;
+            (
+                geometry.confirmed_forest_geometry(binding.key)?,
+                AliasMesh::Far(binding.key),
+                binding.indices,
+            )
+        } else {
+            (
+                geometry.confirmed_asset(&bucket.mesh.id, bucket.mesh_lod)?,
+                AliasMesh::Ordinary {
+                    slot: *index.2.meshes.get(&bucket.mesh.id)?,
+                },
+                bucket.mesh.lods.get(bucket.mesh_lod)?.indices,
+            )
+        };
         let binding = AliasBinding {
-            mesh: geometry
-                .confirmed_asset(&bucket.mesh.id, bucket.mesh_lod)?
-                .clone(),
-            mesh_slot: *index.2.meshes.get(&bucket.mesh.id)?,
+            mesh: mesh.clone(),
+            authority,
             material: stream.forest_material(bucket.color, bucket.alpha, texture_slot, materials),
             texture_slot,
         };
         binding.image(bucket, geometry, textures, materials)?;
         bindings.push(binding);
+        index_references += u64::from(indices) * bucket.parent.rows.len() as u64;
     }
     let reservation = stream.reserve_forest_model_bytes(bytes)?;
     let mut prepared = Vec::with_capacity(bindings.len());
-    for bucket in state.packet.buckets() {
+    for (bucket, poses) in state.packet.buckets().iter().zip(model_poses) {
         let bounds = bucket.parent.bounds?;
         let base = bucket.parent.rows.start;
-        let poses = state
-            .packet
-            .poses()
-            .get(base as usize..bucket.parent.rows.end as usize)?;
-        let instances = StaticMeshInstances::new(
-            poses
-                .iter()
-                .map(|&pose| transform(pose).compute_affine())
-                .collect(),
-        )?;
+        let instances = StaticMeshInstances::new(poses.clone())?;
         let children = bucket
             .children
             .each_ref()
@@ -656,38 +913,17 @@ fn install_aliases(
                 .id(),
         );
     }
-    let Some(packet) = StaticMeshPrimaryPacket::new(
-        id,
-        sources.iter().copied().map(Into::into),
-        aliases.iter().copied().map(Into::into),
-    ) else {
-        despawn_aliases(commands, &aliases, &storage_entities);
-        return None;
-    };
-    for &entity in sources {
-        commands.entity(entity).insert(ManagedVisibilityCandidate);
-    }
-    let mut eye = commands.entity(state.eye);
-    eye.insert((packet.clone(), packet.overlap_selection()));
-    if trace_frames {
-        eye.insert(CpuVisibilitySelectionStats::default());
-    }
-    info!(
-        parent = ?state.packet.parent().xz(),
-        request = ?state.packet.request(),
-        source_draws = sources.len(),
-        aliases = aliases.len(),
-        model_bytes = bytes,
-        "forest main packet staged"
-    );
-    Some(Installed {
-        id,
-        packet,
-        source_entities: sources.into(),
+    Some(AliasSet {
         aliases: aliases.into_boxed_slice(),
         storage: storage_entities.into_boxed_slice(),
         bindings: bindings.into_boxed_slice(),
-        applied: AtomicU8::new(Coverage::Source as u8),
+        model_bytes: bytes,
+        index_references,
+        authored_lod: if far.is_some() {
+            3
+        } else {
+            state.packet.buckets().first()?.mesh_lod
+        },
         _model_reservation: reservation,
     })
 }
@@ -695,13 +931,19 @@ fn install_aliases(
 #[derive(Resource, Default)]
 struct RenderFrame {
     target: Option<RenderTargetPacket>,
-    assets_ready: bool,
-    images: Vec<(AssetId<Image>, TextureId)>,
+    last_published: Option<Arc<Installed>>,
+    tiers: [RenderTier; 2],
     sources: Vec<ForestSourceDraw>,
     selection: Option<Coverage>,
     wanted: Option<Coverage>,
     source_readiness: Option<(usize, usize)>,
     trace_frames: bool,
+}
+
+#[derive(Default)]
+struct RenderTier {
+    assets_ready: bool,
+    images: Vec<(AssetId<Image>, TextureId)>,
 }
 
 struct RenderTargetPacket {
@@ -727,15 +969,32 @@ fn extract(
     geometry: Extract<Res<MeshStream>>,
     textures: Extract<Res<TextureStream>>,
     materials: Extract<Res<Assets<StandardMaterial>>>,
+    queue: Res<RenderQueue>,
 ) {
     frame.target = None;
-    frame.assets_ready = false;
     frame.selection = None;
     frame.wanted = None;
     frame.source_readiness = None;
-    frame.images.clear();
+    for tier in &mut frame.tiers {
+        tier.assets_ready = false;
+        tier.images.clear();
+    }
     frame.sources.clear();
     frame.trace_frames = owner.trace_frames;
+
+    let current_binding = owner.node.as_ref().and_then(|node| node.installed.as_ref());
+    let changed = match (&frame.last_published, current_binding) {
+        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+        (None, None) => false,
+        _ => true,
+    };
+    if changed {
+        let old = std::mem::replace(&mut frame.last_published, current_binding.cloned());
+        if let Some(old) = old {
+            // Retain model charges until the queue has finished with the outgoing bindings.
+            queue.on_submitted_work_done(move || drop(old));
+        }
+    }
 
     let Some(node) = &owner.node else { return };
     let (Some(installed), Some(partition)) = (&node.installed, node.partition()) else {
@@ -756,18 +1015,23 @@ fn extract(
     {
         frame.sources.extend(sources);
     }
-    frame.assets_ready =
-        installed
-            .bindings
-            .iter()
-            .zip(node.packet.buckets())
-            .all(|(binding, bucket)| {
-                let Some(image) = binding.image(bucket, &geometry, &textures, &materials) else {
-                    return false;
-                };
-                frame.images.extend(image);
-                true
-            });
+    for (tier, aliases) in frame.tiers.iter_mut().zip(installed.tiers()) {
+        let Some(aliases) = aliases else { continue };
+        let views = &mut tier.images;
+        tier.assets_ready =
+            aliases
+                .bindings
+                .iter()
+                .zip(node.packet.buckets())
+                .all(|(binding, bucket)| {
+                    let Some(image) = binding.image(bucket, &geometry, &textures, &materials)
+                    else {
+                        return false;
+                    };
+                    views.extend(image);
+                    true
+                });
+    }
     frame.target = Some(RenderTargetPacket {
         installed: installed.clone(),
         packet: node.packet.clone(),
@@ -792,13 +1056,6 @@ fn publish(
     };
     let packet = &target.installed.packet;
     let previous = Coverage::load(&target.installed.applied);
-    let aliases_ready = frame.assets_ready
-        && view.view_ready(target.camera, &pipelines) == Ok(true)
-        && frame.images.iter().all(|&(id, gpu)| {
-            images
-                .get(id)
-                .is_some_and(|image| image.texture.id() == gpu)
-        });
     let source_readiness = if wanted == Coverage::Source && previous != Coverage::Source {
         phases.source_ready(
             target.eye,
@@ -812,21 +1069,39 @@ fn publish(
     } else {
         None
     };
-    let selected = if aliases_ready
-        && let Some(frontier) = wanted.frontier()
-        && rows.commit_primary_ranges(target.eye, packet, frontier, &phases)
+    let mut selected = Coverage::Source;
+    if view.view_ready(target.camera, &pipelines) == Ok(true)
+        && (wanted != Coverage::Source || source_readiness.is_none())
     {
-        wanted
-    } else if aliases_ready
-        && wanted != previous
-        && source_readiness.is_none()
-        && let Some(frontier) = previous.frontier()
-        && rows.commit_primary_ranges(target.eye, packet, frontier, &phases)
-    {
-        previous
-    } else {
-        Coverage::Source
-    };
+        let fallback = if wanted == Coverage::Parent || previous == Coverage::Parent {
+            Coverage::Children
+        } else {
+            Coverage::Source
+        };
+        let choices = [wanted, previous, fallback];
+        for (i, coverage) in choices.into_iter().enumerate() {
+            if choices[..i].contains(&coverage) {
+                continue;
+            }
+            let (Some(frontier), Some(slot)) =
+                (coverage.frontier(), target.installed.slot(coverage))
+            else {
+                continue;
+            };
+            let tier = &frame.tiers[slot];
+            if tier.assets_ready
+                && tier.images.iter().all(|&(id, gpu)| {
+                    images
+                        .get(id)
+                        .is_some_and(|image| image.texture.id() == gpu)
+                })
+                && rows.commit_primary_ranges(target.eye, packet, frontier, &phases)
+            {
+                selected = coverage;
+                break;
+            }
+        }
+    }
     frame.selection = Some(selected);
     frame.source_readiness = source_readiness;
 }
@@ -864,11 +1139,16 @@ fn observe(
     let mut alias_draws = [0u64; 6];
     let mut alias_indices = [0u64; 6];
     let mut instance_totals_exact = true;
-    let alias = target
+    let tiers = target.installed.tiers();
+    let alias_mesh_lod = target
         .installed
-        .aliases
-        .iter()
-        .zip(target.packet.buckets())
+        .slot(applied)
+        .and_then(|slot| tiers[slot])
+        .map(|set| set.authored_lod);
+    let alias = tiers
+        .into_iter()
+        .flatten()
+        .flat_map(|set| set.aliases.iter().zip(target.packet.buckets()))
         .filter_map(|(&entity, bucket)| {
             let receipt = rows.partition_receipt(entity.into(), target.eye)?;
             for phase in 0..6 {
@@ -908,6 +1188,7 @@ fn observe(
         visits = ?target.visits,
         source_readiness = ?frame.source_readiness,
         ?source,
+        ?alias_mesh_lod,
         ?alias_draws,
         alias_instances = ?instance_totals_exact.then_some(alias_instances),
         ?alias_indices,
