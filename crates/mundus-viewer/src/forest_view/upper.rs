@@ -1,5 +1,7 @@
 //! Prepared upper-tier bindings over the authenticated 256 m slab roster.
 
+mod models;
+
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
@@ -48,6 +50,8 @@ struct Layout {
 struct Draw {
     mesh: ForestMeshKey,
     material: Material,
+    bounds: Bounds,
+    rows: u32,
     runs: BTreeMap<(usize, usize), Run>,
 }
 
@@ -138,6 +142,8 @@ impl Layout {
                         Draw {
                             mesh,
                             material,
+                            bounds: draw.bounds,
+                            rows: binding_cursor,
                             runs,
                         },
                     )
@@ -306,25 +312,29 @@ struct Projection {
 
 struct Prepared {
     eye: Entity,
+    space: String,
     source: Weak<PlacementPages>,
     scope: ForestTierScope,
     layouts: BTreeMap<HlodNode, Option<(Layout, Option<Projection>)>>,
 }
 
+#[derive(Resource, Default)]
+struct UpperLayouts(Option<Prepared>);
+
 pub(super) fn install_evidence(app: &mut App) {
-    if std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() != Ok("1") {
+    let prepare_models = std::env::var("MUNDUS_FOREST_UPPER_MODELS").as_deref() == Ok("1");
+    if !prepare_models && std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() != Ok("1") {
         return;
     }
-    app.add_systems(
-        PostUpdate,
-        observe
-            .after(VisibilitySystems::UpdateFrusta)
-            .run_if(resource_exists::<ForestTierStartup>),
-    );
+    app.init_resource::<UpperLayouts>()
+        .add_systems(PostUpdate, observe.after(VisibilitySystems::UpdateFrusta));
+    if prepare_models {
+        models::install(app);
+    }
 }
 
 fn observe(
-    startup: Res<ForestTierStartup>,
+    startup: Option<Res<ForestTierStartup>>,
     stream: Res<Stream>,
     geometry: Res<MeshStream>,
     index: Res<SceneIndex>,
@@ -337,8 +347,13 @@ fn observe(
             With<NoIndirectDrawing>,
         ),
     >,
-    mut prepared: Local<Option<Prepared>>,
+    mut layouts: ResMut<UpperLayouts>,
 ) {
+    let prepared = &mut layouts.0;
+    let Some(startup) = startup else {
+        *prepared = None;
+        return;
+    };
     let Ok((camera, view, target, transform, frustum)) = eye.single() else {
         *prepared = None;
         return;
@@ -358,6 +373,7 @@ fn observe(
         if !same {
             *prepared = Some(Prepared {
                 eye: camera,
+                space: input.space.to_owned(),
                 source: Arc::downgrade(input.source),
                 scope: spatial.scope(),
                 layouts: BTreeMap::new(),

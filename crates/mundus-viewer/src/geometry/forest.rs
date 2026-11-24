@@ -39,6 +39,7 @@ pub(super) fn registered_asset<'a>(
 pub(super) struct ForestMeshes {
     pub(super) catalog: Arc<ForestGeometry>,
     wanted: BTreeSet<Tier>,
+    upper_wanted: BTreeSet<Tier>,
     failed: BTreeSet<Tier>,
     pub(super) loaded: BTreeMap<Tier, Loaded>,
 }
@@ -72,6 +73,7 @@ impl MeshStream {
         self.forest = Some(ForestMeshes {
             catalog: Arc::new(catalog),
             wanted: BTreeSet::new(),
+            upper_wanted: BTreeSet::new(),
             failed: BTreeSet::new(),
             loaded: BTreeMap::new(),
         });
@@ -98,13 +100,34 @@ impl MeshStream {
         ))
     }
 
-    /// Submit the union of exact tiers used or being prepared by all forest consumers.
-    /// Keep both sides requested until a view has acknowledged its coverage change.
+    /// Submit the exact tiers used or being prepared by the lower forest frontier.
     pub(crate) fn set_forest_geometry_demand(
         &mut self,
         tiers: impl IntoIterator<Item = ForestMeshKey>,
     ) -> io::Result<()> {
-        let wanted = tiers
+        let wanted = self.resolve_forest_demand(tiers)?;
+        if let Some(forest) = &mut self.forest {
+            forest.wanted = wanted;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_upper_forest_geometry_demand(
+        &mut self,
+        tiers: impl IntoIterator<Item = ForestMeshKey>,
+    ) -> io::Result<()> {
+        let wanted = self.resolve_forest_demand(tiers)?;
+        if let Some(forest) = &mut self.forest {
+            forest.upper_wanted = wanted;
+        }
+        Ok(())
+    }
+
+    fn resolve_forest_demand(
+        &self,
+        tiers: impl IntoIterator<Item = ForestMeshKey>,
+    ) -> io::Result<BTreeSet<Tier>> {
+        tiers
             .into_iter()
             .map(|key| {
                 self.current_forest_key(key)
@@ -116,11 +139,7 @@ impl MeshStream {
                         )
                     })
             })
-            .collect::<io::Result<_>>()?;
-        if let Some(forest) = &mut self.forest {
-            forest.wanted = wanted;
-        }
-        Ok(())
+            .collect()
     }
 
     pub(crate) fn confirmed_forest_geometry(&self, key: ForestMeshKey) -> Option<&Handle<Mesh>> {
@@ -129,8 +148,7 @@ impl MeshStream {
         }
         let forest = self.forest.as_ref()?;
         let loaded = forest.loaded.get(&key.tier)?;
-        (forest.wanted.contains(&key.tier) && loaded.allocation.authored_bytes_current)
-            .then_some(&loaded.mesh)
+        (forest.wants(key.tier) && loaded.allocation.authored_bytes_current).then_some(&loaded.mesh)
     }
 
     fn current_forest_key(&self, key: ForestMeshKey) -> bool {
@@ -158,7 +176,7 @@ impl MeshStream {
     pub(super) fn wants_forest_geometry(&self, tier: Tier) -> bool {
         self.forest
             .as_ref()
-            .is_some_and(|forest| forest.wanted.contains(&tier))
+            .is_some_and(|forest| forest.wants(tier))
     }
 
     pub(super) fn publish_forest_geometry(&mut self, loaded: Loaded) {
@@ -225,8 +243,7 @@ impl MeshStream {
             .loaded
             .iter()
             .filter_map(|(&tier, loaded)| {
-                (!forest.wanted.contains(&tier) || !loaded.allocation.authored_bytes_current)
-                    .then_some(tier)
+                (!forest.wants(tier) || !loaded.allocation.authored_bytes_current).then_some(tier)
             })
             .collect();
         for tier in stale {
@@ -276,19 +293,30 @@ impl MeshStream {
             return;
         };
         let free = self.budgets.gpu_bytes - self.reserved();
-        let tier = forest.wanted.iter().copied().find(|&tier| {
-            if forest.loaded.contains_key(&tier) || forest.failed.contains(&tier) {
-                return false;
-            }
-            let (_, bytes, read) = self.range_size(tier);
-            bytes <= free && read <= self.budgets.read_bytes && self.device_fits(tier)
-        });
+        let tier = forest
+            .wanted
+            .iter()
+            .chain(&forest.upper_wanted)
+            .copied()
+            .find(|&tier| {
+                if forest.loaded.contains_key(&tier) || forest.failed.contains(&tier) {
+                    return false;
+                }
+                let (_, bytes, read) = self.range_size(tier);
+                bytes <= free && read <= self.budgets.read_bytes && self.device_fits(tier)
+            });
         if let Some(tier) = tier {
             let _ = budget.run(|| {
                 self.start(tier, tier.level, Owner::Forest);
                 Some(())
             });
         }
+    }
+}
+
+impl ForestMeshes {
+    fn wants(&self, tier: Tier) -> bool {
+        self.wanted.contains(&tier) || self.upper_wanted.contains(&tier)
     }
 }
 

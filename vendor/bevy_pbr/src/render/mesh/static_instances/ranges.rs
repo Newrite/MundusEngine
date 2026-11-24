@@ -277,6 +277,27 @@ impl StaticMeshInstanceBuffers {
             .then(|| candidate.ready.clone())
             .flatten()
     }
+
+    /// Current physical binding for an exact stock model owner. A hidden owner
+    /// can upload rows while its representatives are outside the view's phases.
+    /// This does not attest a representative's phase membership or a draw.
+    pub fn prepared_model_binding(
+        &self,
+        owner: MainEntity,
+        mesh: AssetId<Mesh>,
+        material: AssetId<StandardMaterial>,
+    ) -> Option<(Range<u32>, BufferId, u64)> {
+        let group = self.groups.get(&owner)?;
+        if group.source.mesh != Some(mesh)
+            || group.source.material != Some(material)
+            || group.source.model.transform != Affine3A::IDENTITY
+        {
+            return None;
+        }
+        group.prepared.as_ref().ok()?;
+        let buffer = self.pages.get(&group.page)?.buffer.as_ref()?;
+        Some((group.range.clone(), buffer.id(), buffer.size()))
+    }
 }
 
 // The extraction runs after the previous render schedule has submitted its
