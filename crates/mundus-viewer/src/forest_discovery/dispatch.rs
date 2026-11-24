@@ -27,6 +27,7 @@ use mundus_world::{
 use super::{ForestDiscovery, ForestDiscoveryBudget, ForestDiscoveryCursor, ForestDiscoveryIntent};
 use crate::{
     Pilot,
+    config::ExteriorView,
     environment::AuthoredShadows,
     forest_tier_startup::{
         ForestTierIntent, ForestTierRequest, ForestTierRequestScope, ForestTierStartup,
@@ -45,7 +46,7 @@ const COLOR_VIEWS: usize = 2;
 const VIEW_COUNT: usize = COLOR_VIEWS + COLOR_VIEWS * FAR_CASCADES.len();
 
 pub(crate) fn install(app: &mut App) {
-    app.add_systems(
+    app.init_resource::<DirectionalForestViews>().add_systems(
         PostUpdate,
         dispatch
             .after(CameraUpdateSystems)
@@ -74,7 +75,7 @@ enum Index {
     Unavailable,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Eye {
     Main {
         camera: Entity,
@@ -103,12 +104,14 @@ struct View {
     eye: Eye,
     position: [f32; 3],
     frustum: Frustum,
+    clip_from_world: Option<[u32; 16]>,
 }
 
 impl PartialEq for View {
     fn eq(&self, other: &Self) -> bool {
         self.eye == other.eye
             && self.position == other.position
+            && self.clip_from_world == other.clip_from_world
             && self
                 .frustum
                 .half_spaces
@@ -124,6 +127,7 @@ impl View {
             eye,
             position: pose.translation().to_array(),
             frustum: *frustum,
+            clip_from_world: None,
         }
     }
 
@@ -142,6 +146,76 @@ impl View {
             return false;
         }
         self.frustum.intersects_obb_identity(&aabb)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct DirectionalForestPass {
+    pub(crate) eye: Entity,
+    pub(crate) sun: Entity,
+    pub(crate) cascade: u32,
+    mirror_revision: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DirectionalForestView {
+    pub(crate) pass: DirectionalForestPass,
+    pub(crate) position: [f32; 3],
+    pub(crate) frustum: Frustum,
+    pub(crate) clip_from_world: [u32; 16],
+}
+
+impl DirectionalForestView {
+    pub(crate) fn intersects(self, bounds: Bounds) -> bool {
+        self.intersects_aabb(&Aabb::from_min_max(
+            Vec3::from_array(bounds.min),
+            Vec3::from_array(bounds.max),
+        ))
+    }
+
+    pub(crate) fn intersects_aabb(self, bounds: &Aabb) -> bool {
+        self.frustum
+            .intersects_obb(bounds, &Affine3A::IDENTITY, false, true)
+    }
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct DirectionalForestViews {
+    scope: Option<ForestTierRequestScope>,
+    views: [Option<View>; VIEW_COUNT - COLOR_VIEWS],
+}
+
+impl DirectionalForestViews {
+    pub(crate) fn current<'a>(
+        &'a self,
+        scope: &ForestTierRequestScope,
+    ) -> impl Iterator<Item = DirectionalForestView> + 'a {
+        let current = self.scope.as_ref().is_some_and(|old| old.same(scope));
+        self.views.iter().flatten().filter_map(move |view| {
+            if !current {
+                return None;
+            }
+            let Eye::Directional {
+                camera,
+                light,
+                cascade,
+                link,
+            } = view.eye
+            else {
+                return None;
+            };
+            Some(DirectionalForestView {
+                pass: DirectionalForestPass {
+                    eye: camera,
+                    sun: light,
+                    cascade: cascade.try_into().ok()?,
+                    mirror_revision: link.map(|link| link.revision),
+                },
+                position: view.position,
+                frustum: view.frustum,
+                clip_from_world: view.clip_from_world?,
+            })
+        })
     }
 }
 
@@ -210,10 +284,10 @@ impl Cameras<'_, '_> {
         directional: bool,
     ) -> Option<Views> {
         let window = self.window.single().ok()?;
-        let (eye, (camera, target, pose, frustum), receiver) = self.main.single().ok()?;
-        if !camera.is_active
+        let (eye, (main_camera, target, pose, frustum), receiver) = self.main.single().ok()?;
+        if !main_camera.is_active
             || !matches!(target.normalize(Some(window)), Some(NormalizedRenderTarget::Window(target)) if target.entity() == window)
-            || camera.physical_viewport_size()?.min_element() == 0
+            || main_camera.physical_viewport_size()?.min_element() == 0
             || !pose.translation().is_finite()
         {
             return None;
@@ -226,8 +300,12 @@ impl Cameras<'_, '_> {
             pose,
             frustum,
         );
-        let mirror = (|| {
-            let recipe = mirror?.forest_capture()?;
+        let capture = (|| {
+            let (recipe, color) = match mirror?.forest_capture() {
+                Some(recipe) => (recipe, true),
+                None if directional => (mirror?.ordinary_capture()?, false),
+                None => return None,
+            };
             let link = recipe.link;
             if link != receiver?.0
                 || link.eye != eye
@@ -239,6 +317,7 @@ impl Cameras<'_, '_> {
             }
             let ((camera, target, pose, frustum), capture) = self.captures.get(link.mirror).ok()?;
             if !camera.is_active
+                || camera.order >= main_camera.order
                 || capture.0 != link
                 || target.as_image()?.id() != link.mirror_target
                 || camera.viewport.is_some()
@@ -248,10 +327,11 @@ impl Cameras<'_, '_> {
             {
                 return None;
             }
-            Some(View::new(Eye::Mirror(link), pose, frustum))
+            Some((View::new(Eye::Mirror(link), pose, frustum), color))
         })();
+        let mirror = capture.filter(|(_, color)| *color).map(|(view, _)| view);
         let directional = if directional {
-            self.directional(scope.room, [Some(main), mirror])
+            self.directional(scope.room, [Some(main), capture.map(|(view, _)| view)])
         } else {
             [None; VIEW_COUNT - COLOR_VIEWS]
         };
@@ -297,6 +377,12 @@ impl Cameras<'_, '_> {
                 eye,
                 position: view.position,
                 frustum: *frusta.frusta.get(&camera)?.get(cascade)?,
+                clip_from_world: Some(
+                    cascade_input
+                        .clip_from_world
+                        .to_cols_array()
+                        .map(f32::to_bits),
+                ),
             })
         })
     }
@@ -308,12 +394,15 @@ fn dispatch(
     pilot: Res<Pilot>,
     mirror: Option<Res<Mirror>>,
     runtime: Option<Res<ForestRuntime>>,
+    exterior: Option<Res<ExteriorView>>,
+    mut directional: ResMut<DirectionalForestViews>,
     cameras: Cameras,
     mut local: Local<Dispatch>,
 ) {
     let state = &mut *local;
     let Some(scope) = owner.request_scope(&stream) else {
         *state = Dispatch::default();
+        *directional = DirectionalForestViews::default();
         return;
     };
     if state.scope.as_ref().is_none_or(|old| !old.same(&scope)) {
@@ -322,10 +411,17 @@ fn dispatch(
             ..default()
         };
     }
+    let directional_enabled = runtime.is_some()
+        && exterior
+            .as_ref()
+            .and_then(|exterior| exterior.shadows)
+            .and_then(|shadows| shadows.forest_hlod)
+            .is_some();
     let views = (scope.source.space().id == pilot.space)
-        .then(|| cameras.current(mirror.as_deref(), &scope, runtime.is_some()))
+        .then(|| cameras.current(mirror.as_deref(), &scope, directional_enabled))
         .flatten();
     let Some(views) = views else {
+        *directional = DirectionalForestViews::default();
         state.sampled = None;
         state.sweep = None;
         state.staged = None;
@@ -335,6 +431,12 @@ fn dispatch(
         }
         return;
     };
+    if directional_enabled {
+        directional.scope = Some(scope.clone());
+        directional.views = views.directional;
+    } else if directional.scope.is_some() {
+        *directional = DirectionalForestViews::default();
+    }
 
     if matches!(state.index, Index::Idle) {
         let Some(bands) = owner.request_distance_bands(&stream) else {
@@ -411,8 +513,9 @@ fn dispatch(
         debug!(room = ?scope.room,
             main_visits = main.visits, main_candidates = main.candidates.len(), main_cap = ?main.cap,
             mirror_visits = mirror.visits, mirror_candidates = mirror.candidates.len(), mirror_cap = ?mirror.cap,
-            directional_visits = directional.iter().map(|scan| scan.visits).sum::<usize>(),
-            directional_candidates = directional.iter().map(|scan| scan.candidates.len()).sum::<usize>(),
+            directional = ?staged.views.directional.iter().zip(directional).filter_map(|(view, scan)| {
+                Some((view.as_ref()?.eye, scan.visits, scan.candidates.len(), scan.cap.as_ref()))
+            }).collect::<Vec<_>>(),
             offered = requests.len(), admitted, node_grant = grant,
             "forest discovery submitted shared view requests");
         state.submitted = requests;
@@ -574,11 +677,26 @@ fn advance(
 }
 
 fn union_views(scans: &[Scan], retained: &[HlodNode], grant: usize) -> Vec<ForestTierRequest> {
+    let mut offers = Vec::new();
+    let mut seen = BTreeSet::new();
+    let (color, directional) = scans.split_at(scans.len().min(COLOR_VIEWS));
+    if directional.iter().any(|scan| !scan.candidates.is_empty()) {
+        extend_views(color, retained, grant.div_ceil(2), &mut offers, &mut seen);
+    }
+    extend_views(scans, retained, grant, &mut offers, &mut seen);
+    offers
+}
+
+fn extend_views(
+    scans: &[Scan],
+    retained: &[HlodNode],
+    grant: usize,
+    offers: &mut Vec<ForestTierRequest>,
+    seen: &mut BTreeSet<HlodNode>,
+) {
     use ForestDiscoveryIntent::{Current, Near, Prefetch};
     use HlodLevel::{Cell256, Cell512, Cell1024};
 
-    let mut offers = Vec::new();
-    let mut seen = BTreeSet::new();
     let mut offer = |candidate: &Candidate| {
         if offers.len() == grant || !seen.insert(candidate.request.node) {
             return false;
@@ -641,7 +759,6 @@ fn union_views(scans: &[Scan], retained: &[HlodNode], grant: usize) -> Vec<Fores
             }
         }
     }
-    offers
 }
 
 fn distance_order(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
@@ -755,6 +872,31 @@ mod tests {
                 .all(|leaf| leaf.node.parent() != Some(offers[1].node))
         );
         assert_ne!(offers[1].node.parent(), Some(offers[0].node));
+    }
+
+    #[test]
+    fn reserves_color_requests_inside_the_shared_directional_grant() {
+        let main = candidate(Cell256, 2, Current, 900.0);
+        let mirror = candidate(Cell512, 7, Current, 1800.0);
+        let directional = candidate(Cell1024, 10, Current, 4100.0);
+        let scans = [
+            Scan {
+                candidates: vec![main],
+                ..default()
+            },
+            Scan {
+                candidates: vec![mirror],
+                ..default()
+            },
+            Scan {
+                candidates: vec![directional],
+                ..default()
+            },
+        ];
+        assert_eq!(
+            union_views(&scans, &[], 3),
+            [mirror.request, main.request, directional.request],
+        );
     }
 
     #[test]

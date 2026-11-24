@@ -3395,6 +3395,20 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .as_ref()
         .map(|(view, _)| view)
         .or(stock_observation.as_ref().map(|(view, _)| view));
+    let forest = (!IS_LATE
+        && clear
+        && !occlusion_culling
+        && !matches!(footprint, Footprint::ClearOnly)
+        && observed_view.is_none()
+        && retention.is_none()
+        && world
+            .get_resource::<ShadowDepthSeedOmissions>()
+            .is_none_or(|plan| plan.view.view != view_light_entity))
+        .then(|| {
+            world.get_resource::<ForestDirectionalCuts>()?
+                .prepare(world, view_light_entity, shadow_phase)
+        })
+        .flatten();
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(&view_light.pass_name),
         color_attachments: &[],
@@ -3441,7 +3455,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
         && world.contains_resource::<RawGpuPassSpans>()
         && tracing::enabled!(tracing::Level::DEBUG);
     let lattice = lattice.filter(|_| clear && !occlusion_culling);
-    let measure_commands = census || observe_items || measure_static_residual || lattice.is_some();
+    let measure_forest = forest.is_some() && tracing::enabled!(tracing::Level::DEBUG);
+    let measure_commands = census || observe_items || measure_static_residual
+        || lattice.is_some() || measure_forest;
     if measure_commands {
         render_pass.start_draw_census();
     }
@@ -3458,6 +3474,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
         Some(_) if matches!(footprint, Footprint::ClearOnly) => Ok(()),
         Some(items) => {
             shadow_phase.render_observed(&mut render_pass, world, view_light_entity, items)
+        }
+        None if let Some(forest) = &forest => {
+            forest.render(&mut render_pass, world, shadow_phase)
         }
         None => {
             let plan = world
@@ -3559,6 +3578,13 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let counts = measure_commands
         .then(|| render_pass.end_draw_census())
         .flatten();
+    if result.is_ok() && let (Some(forest), Some(counts)) = (&forest, &counts) {
+        tracing::debug!(frame = world.resource::<FrameCount>().0, ?view_light_entity,
+            retained = ?extracted_light_view.retained_view_entity,
+            physical_draws = counts.draws, direct_draws = counts.direct_draws,
+            stock_equivalent_draws = counts.draws.saturating_add(forest.draw_delta() as u64),
+            "directional forest pass commands");
+    }
     if result.is_ok() && let (Some(stamp), Some(counts)) = (lattice, counts.as_ref()) {
         super::shadow_c2_probe::record(world, stamp, footprint, static_depth, counts);
     }

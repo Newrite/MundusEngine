@@ -96,9 +96,10 @@ impl Mirror {
     }
 
     pub(crate) fn forest_capture(&self) -> Option<ForestCapture> {
-        if !self.forest_hlod {
-            return None;
-        }
+        self.forest_hlod.then(|| self.ordinary_capture()).flatten()
+    }
+
+    pub(crate) fn ordinary_capture(&self) -> Option<ForestCapture> {
         let request = self.request.as_ref()?;
         let owner = self.owner.as_ref()?;
         let (mirror, target, size) = self.producer.as_ref()?;

@@ -26,6 +26,10 @@ pub struct StaticMeshInstanceRange {
 
 impl StaticMeshInstanceRange {
     pub(super) fn storage_owner(&self) -> Entity { self.owner }
+    /// Canonical coverage recorded by the same gather that staged this model.
+    pub fn canonical_rows(&self) -> Option<&StaticMeshCanonicalRows> {
+        self.canonical.as_ref()
+    }
     /// Relative indices within the owner's poses, independent of page packing.
     pub fn new(
         owner: Entity,

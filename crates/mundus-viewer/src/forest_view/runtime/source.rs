@@ -44,17 +44,28 @@ impl SourceShape {
         frontier: &ForestFrontier<PreparedMember>,
         tiers: &CurrentForestTiers<'_>,
     ) -> Option<Self> {
+        Self::proxies(
+            frontier.scope().root,
+            frontier.entries().iter().filter_map(|entry| match entry {
+                ForestFrontierEntry::Drawable(draw) if draw.member.kind == ForestFrontierKind::Proxy =>
+                    Some(draw.member.node),
+                _ => None,
+            }),
+            tiers,
+        )
+    }
+
+    pub(super) fn proxies(
+        root: HlodNode,
+        nodes: impl IntoIterator<Item = HlodNode>,
+        tiers: &CurrentForestTiers<'_>,
+    ) -> Option<Self> {
         let mut masks = BTreeMap::new();
-        for entry in frontier.entries() {
-            if let ForestFrontierEntry::Drawable(draw) = entry
-                && draw.member.kind == ForestFrontierKind::Proxy
-            {
-                mark_leaves(draw.member.node, &mut masks)?;
-            }
+        for node in nodes {
+            mark_leaves(node, &mut masks)?;
         }
         let mut slabs = BTreeMap::new();
         let mut covered_rows = 0u64;
-        let root = frontier.scope().root;
         for (node, mask) in masks {
             if node.parent()?.parent()? != root {
                 return None;
@@ -241,6 +252,7 @@ impl SourceProofs {
     pub(super) fn advance(
         &mut self,
         requested: &BTreeSet<HlodNode>,
+        preferred: &BTreeSet<HlodNode>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
     ) -> SourceProgress {
@@ -328,8 +340,7 @@ impl SourceProofs {
                 }
             };
         }
-        let Some(&node) = requested
-            .iter()
+        let Some(&node) = preferred.iter().chain(requested)
             .find(|node| !self.ready.contains_key(node) && !self.paused.contains_key(node))
         else {
             return if requested.len() == self.ready.len() {
@@ -543,14 +554,30 @@ impl SourceRoster {
         stream: &Stream,
         request: HlodRequest,
     ) -> Option<Vec<ForestSourceDraw>> {
-        self.draws
-            .iter()
-            .map(|draw| draw.live(stream, request))
-            .collect()
+        self.source_inputs_where(stream, request, |_| true)
     }
 
     pub(super) fn canonical_stock(&self) -> Option<StaticMeshStockRoster> {
-        StaticMeshStockRoster::new(self.draws.iter().map(CoveredDraw::witness).collect())
+        self.canonical_stock_where(|_| true)
+    }
+
+    pub(super) fn canonical_stock_where(
+        &self,
+        material: impl Fn(AssetId<StandardMaterial>) -> bool,
+    ) -> Option<StaticMeshStockRoster> {
+        StaticMeshStockRoster::new(
+            self.draws.iter().filter(|draw| material(draw.material)).map(CoveredDraw::witness).collect(),
+        )
+    }
+
+    pub(super) fn source_inputs_where(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        material: impl Fn(AssetId<StandardMaterial>) -> bool,
+    ) -> Option<Vec<ForestSourceDraw>> {
+        self.draws.iter().filter(|draw| material(draw.material))
+            .map(|draw| draw.live(stream, request)).collect()
     }
 
     pub(super) fn delta(&self, outgoing: &Self) -> Option<SourceDelta> {
