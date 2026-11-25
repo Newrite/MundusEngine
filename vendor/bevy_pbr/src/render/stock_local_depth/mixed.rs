@@ -59,8 +59,20 @@ struct Work {
     triangles: u64,
 }
 
+struct WorkClaim {
+    frame: u32,
+    texels: u64,
+    triangles: u64,
+}
+
 impl Work {
-    fn admit(&mut self, frame: u32, texels: u64, triangles: u64, limits: [u64; 2]) -> bool {
+    fn claim(
+        &mut self,
+        frame: u32,
+        texels: u64,
+        triangles: u64,
+        limits: [u64; 2],
+    ) -> Option<WorkClaim> {
         if self.frame != Some(frame) {
             *self = Self {
                 frame: Some(frame),
@@ -70,11 +82,22 @@ impl Work {
         if texels > limits[0].saturating_sub(self.texels)
             || triangles > limits[1].saturating_sub(self.triangles)
         {
-            return false;
+            return None;
         }
         self.texels += texels;
         self.triangles += triangles;
-        true
+        Some(WorkClaim {
+            frame,
+            texels,
+            triangles,
+        })
+    }
+
+    fn refund(&mut self, claim: WorkClaim) {
+        if self.frame == Some(claim.frame) {
+            self.texels -= claim.texels;
+            self.triangles -= claim.triangles;
+        }
     }
 }
 
@@ -108,7 +131,7 @@ pub struct MixedLocalShadowSeeds {
 
 enum Selection {
     Live,
-    Build,
+    Build(WorkClaim),
     Reuse(Arc<Seed>),
 }
 
@@ -156,10 +179,12 @@ impl Bank {
                 Selection::Live
             };
         }
-        if previous.wrapping_add(1) != frame || !self.work.admit(frame, work[0], work[1], limits) {
+        if previous.wrapping_add(1) != frame {
             return Selection::Live;
         }
-        Selection::Build
+        self.work
+            .claim(frame, work[0], work[1], limits)
+            .map_or(Selection::Live, Selection::Build)
     }
 
     fn release_pressure(&mut self, mut bytes: u64) {
@@ -242,6 +267,9 @@ impl MixedLocalShadowSeeds {
         size: [u32; 2],
         frame: u32,
     ) -> Option<Arc<Seed>> {
+        if self.memory.pressure() != 0 {
+            return None;
+        }
         let mut charge = self
             .memory
             .reserve(u64::from(size[0]) * u64::from(size[1]) * 4)?;
@@ -333,16 +361,14 @@ impl MixedLocalShadowSeeds {
         let (seed, built) = match selection {
             Selection::Live => return false,
             Selection::Reuse(seed) => (seed, false),
-            Selection::Build => {
-                if self.memory.pressure() != 0 {
-                    return false;
-                }
+            Selection::Build(claim) => {
                 let Some(seed) = self.allocate(
                     ctx.render_device(),
                     pipeline,
                     [view.viewport.z, view.viewport.w],
                     frame,
                 ) else {
+                    self.bank.lock().unwrap().work.refund(claim);
                     return false;
                 };
                 let label = format!("{}_mixed_static_build", shadow.pass_name);
@@ -527,9 +553,15 @@ mod tests {
         };
         assert!(matches!(select(&mut bank, a, 10, &stamp), Selection::Live));
         assert!(matches!(select(&mut bank, b, 10, &stamp), Selection::Live));
-        assert!(matches!(select(&mut bank, a, 11, &stamp), Selection::Build));
+        assert!(matches!(
+            select(&mut bank, a, 11, &stamp),
+            Selection::Build(_)
+        ));
         assert!(matches!(select(&mut bank, b, 11, &stamp), Selection::Live));
-        assert!(matches!(select(&mut bank, b, 12, &stamp), Selection::Build));
+        assert!(matches!(
+            select(&mut bank, b, 12, &stamp),
+            Selection::Build(_)
+        ));
         stamp.projection.world_from_view[0] += 1;
         assert!(matches!(select(&mut bank, b, 13, &stamp), Selection::Live));
         stamp.roster = Roster(Arc::new(()));
@@ -538,6 +570,22 @@ mod tests {
         assert!(matches!(select(&mut bank, b, 15, &stamp), Selection::Live));
         bank.remove(b);
         assert!(!bank.entries.contains_key(&b));
+    }
+
+    #[test]
+    fn denied_seed_returns_only_its_own_frame_work_to_smaller_seeds() {
+        let mut work = Work::default();
+        let limits = [100, 200];
+        let _encoded = work.claim(10, 10, 20, limits).unwrap();
+        let denied = work.claim(10, 90, 180, limits).unwrap();
+        assert!(work.claim(10, 30, 60, limits).is_none());
+        work.refund(denied);
+        let smaller = work.claim(10, 30, 60, limits).unwrap();
+        assert_eq!((work.texels, work.triangles), (40, 80));
+
+        let _next_frame = work.claim(11, 5, 15, limits).unwrap();
+        work.refund(smaller);
+        assert_eq!((work.texels, work.triangles), (5, 15));
     }
 
     #[test]
