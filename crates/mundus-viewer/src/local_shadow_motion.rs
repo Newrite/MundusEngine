@@ -175,6 +175,7 @@ pub(crate) fn install(
         settled: 0,
         actors: None,
         pending: None,
+        last_rejected_submission: None,
         evidence: Vec::new(),
         inbox,
     })
@@ -201,6 +202,7 @@ pub(crate) struct Route {
     settled: u8,
     actors: Option<submission::Owners>,
     pending: Option<Pending>,
+    last_rejected_submission: Option<submission::Submission>,
     evidence: Vec<Observed>,
     inbox: submission::Inbox,
 }
@@ -245,6 +247,7 @@ impl Route {
         let receipt = serde_json::json!({
             "mode": self.mode, "space": self.fixture.space, "error": reason,
             "completed_stages": self.evidence, "expected_stages": self.fixture.steps.len(),
+            "last_rejected_submission": self.last_rejected_submission,
         });
         let result =
             File::create(self.directory.join("local-shadow-motion.json")).and_then(|file| {
@@ -558,30 +561,11 @@ fn read_receivers(
             );
             return;
         }
-        let ready = submission.queue.is_some()
-            && submission.timestamp_status == "ok"
-            && submission
-                .prepared
-                .iter()
-                .filter(|phase| phase.kind == "point")
-                .count()
-                == 6
-            && submission
-                .prepared
-                .iter()
-                .filter(|phase| phase.kind == "spot")
-                .count()
-                == 1
-            && submission.prepared.iter().all(|phase| {
-                submission
-                    .submitted
-                    .iter()
-                    .any(|span| span.pass == phase.pass)
-            });
-        if !ready {
+        if !submission.complete() {
             debug!(stage = %step.name, frame = submission.frame, queue = submission.queue_status,
                 timestamps = submission.timestamp_status, prepared = submission.prepared.len(),
                 submitted = submission.submitted.len(), "waiting for complete local shadow submission");
+            route.last_rejected_submission = Some(submission);
             route.settled = 0;
             return;
         }
@@ -597,6 +581,7 @@ fn read_receivers(
         };
         info!(stage = %observed.stage, id = pending.id, frame = observed.submission.frame, "local shadow motion sample");
         route.evidence.push(observed);
+        route.last_rejected_submission = None;
         route.index += 1;
         route.settled = 0;
         route.segment = None;

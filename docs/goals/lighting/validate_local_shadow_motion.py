@@ -55,7 +55,7 @@ def validate(fixture, receipt, lines, mode):
         require(applied["outside_eye"] == [True, True, True]
                 and math.dist(applied["caster"], spec["caster"]) < 0.001, f"{name}: caster not at its witness pose")
         sub = stage["submission"]
-        require(sub["queue_status"] == sub["timestamp_status"] == "ok"
+        require(sub["queue_status"] == "ok" and sub["timestamp_status"] == "mapped"
                 and sub["omitted_spans"] == 0 and sub["timestamp_period_ns"] > 0
                 and sub["frame"] >= stage["request_frame"] and sub["queue"][1] > 0,
                 f"{name}: missing submitted GPU queue evidence")
@@ -112,8 +112,9 @@ def validate(fixture, receipt, lines, mode):
                     f"{name}: {kind} GPUs did not use the applied light origin")
         records[name] = (pair(lines, stage), phases)
 
-    def rgb(stage, role, channel):
-        return records[stage][0][role][channel]
+    def signal(stage, role, channel):
+        rgb = records[stage][0][role]
+        return rgb[channel] - rgb[1]
 
     def static_matrices(first, second, kind):
         a, b = records[first][1], records[second][1]
@@ -122,39 +123,45 @@ def validate(fixture, receipt, lines, mode):
                    for field in ("world_from_view", "clip_from_view"))
 
     for kind, channel, receiver_face, blocker in (("point", 0, 4, 0), ("spot", 2, 0, 1)):
-        still, stationary_control = (rgb(f"{kind}-stationary", i, channel) for i in range(2))
+        still, stationary_control = (signal(f"{kind}-stationary", i, channel) for i in range(2))
         require(stationary_control > 1e-4 and still < stationary_control * 0.45,
                 f"{kind}: offscreen static caster did not shadow the receiver")
         require(records[f"{kind}-stationary"][1][(kind, receiver_face)]["queued"][blocker],
                 f"{kind}: offscreen blocker absent from its prepared shadow view")
-        require(rgb(f"{kind}-translate", 0, channel) > max(stationary_control * 0.45, still + 1e-4),
+        require(signal(f"{kind}-translate", 0, channel) > max(stationary_control * 0.45, still + 1e-4),
                 f"{kind}: translation did not move the static shadow")
-        require(rgb(f"{kind}-range", 1, channel) < stationary_control * 0.25,
+        require(signal(f"{kind}-range", 1, channel) < stationary_control * 0.25,
                 f"{kind}: shrinking the live range did not extinguish the receiver")
-        require(math.isclose(rgb(f"{kind}-return", 0, channel), still, rel_tol=0.06, abs_tol=1e-4),
+        require(math.isclose(signal(f"{kind}-return", 0, channel), still, rel_tol=0.06, abs_tol=1e-4),
                 f"{kind}: returned static shadow changed")
-        clear = rgb(f"{kind}-caster-clear", 0, channel)
-        blocked = rgb(f"{kind}-caster-block", 0, channel)
+        clear = signal(f"{kind}-caster-clear", 0, channel)
+        blocked = signal(f"{kind}-caster-block", 0, channel)
         require(clear > 1e-4 and blocked < clear * 0.45
                 and records[f"{kind}-caster-block"][1][(kind, receiver_face)]["queued"][2],
                 f"{kind}: moving caster did not reach the submitted shadow view and darken its receiver")
-        require(math.isclose(rgb(f"{kind}-caster-clear", 1, channel), rgb(f"{kind}-caster-block", 1, channel),
-                             rel_tol=0.05, abs_tol=1e-4), f"{kind}: unchanged lit control moved")
+        require(all(math.isclose(x, y, rel_tol=0.05, abs_tol=1e-4)
+                    for x, y in zip(records[f"{kind}-caster-clear"][0][1],
+                                    records[f"{kind}-caster-block"][0][1]))
+                and math.isclose(signal(f"{kind}-caster-clear", 1, channel),
+                                 signal(f"{kind}-caster-block", 1, channel), rel_tol=0.05, abs_tol=1e-4),
+                f"{kind}: unchanged lit control moved")
         other = "spot" if kind == "point" else "point"
         for phase in ("rotate", "translate-mid", "translate", "range", "caster-block"):
             require(static_matrices(f"{kind}-stationary", f"{kind}-{phase}", other),
                     f"{kind} {phase}: unaffected light matrices changed")
 
     require(static_matrices("point-stationary", "point-rotate", "point")
-            and all(math.isclose(rgb("point-stationary", i, 0), rgb("point-rotate", i, 0),
+            and all(math.isclose(signal("point-stationary", i, 0), signal("point-rotate", i, 0),
                                  rel_tol=0.05, abs_tol=1e-4) for i in range(2)),
             "point rotation changed the axis-aligned cubemap or affected the receiver")
     require(not static_matrices("spot-stationary", "spot-rotate", "spot")
-            and rgb("spot-rotate", 1, 2) < rgb("spot-stationary", 1, 2) * 0.25,
+            and signal("spot-rotate", 1, 2) < signal("spot-stationary", 1, 2) * 0.25,
             "spot rotation did not move the cone")
     return {"mode": mode, "stages": len(stages), "receiver_pairs": len(stages),
             "point_passes": 6 * len(stages), "spot_passes": len(stages),
             "groups": group_samples,
+            "direct_light_signal": {name: [[rgb[0] - rgb[1], rgb[2] - rgb[1]] for rgb in rgb_pairs]
+                                    for name, (rgb_pairs, _) in records.items()},
             "scene_linear_rgb": {name: rgb_pairs for name, (rgb_pairs, _) in records.items()}}
 
 

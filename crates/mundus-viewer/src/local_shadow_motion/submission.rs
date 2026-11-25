@@ -54,6 +54,46 @@ pub(super) struct Submission {
     pub submitted: Vec<Interval>,
 }
 
+impl Submission {
+    pub(super) fn complete(&self) -> bool {
+        self.queue.is_some()
+            && self.queue_status == "ok"
+            && self.timestamp_status == "mapped"
+            && self.timestamp_period_ns.is_finite()
+            && self.timestamp_period_ns > 0.0
+            && self.omitted_spans == 0
+            && self.prepared.len() == 7
+            && self.submitted.len() == 7
+            && (0..6).all(|face| {
+                self.prepared
+                    .iter()
+                    .any(|p| p.kind == "point" && p.face == face)
+            })
+            && self
+                .prepared
+                .iter()
+                .any(|p| p.kind == "spot" && p.face == 0)
+            && self.prepared.iter().all(|phase| {
+                self.submitted
+                    .iter()
+                    .filter(|span| {
+                        span.pass == phase.pass
+                            && span.begin_tick > 0
+                            && span.end_tick > span.begin_tick
+                    })
+                    .count()
+                    == 1
+            })
+            && self.submitted.iter().all(|span| {
+                self.prepared
+                    .iter()
+                    .filter(|phase| phase.pass == span.pass)
+                    .count()
+                    == 1
+            })
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Phase {
     pub light: u64,
@@ -320,4 +360,62 @@ fn local_intervals(spans: &RawGpuSpans, prepared: &[Phase]) -> Vec<Interval> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_shadow_motion_requires_mapped_frame_and_one_valid_interval_per_view() {
+        let prepared: Vec<_> = (0..7)
+            .map(|view| Phase {
+                light: 1,
+                kind: if view == 6 { "spot" } else { "point" },
+                face: view % 6,
+                view: u64::from(view),
+                pass: format!("pass-{view}"),
+                viewport: [0, 0, 1024, 1024],
+                world_from_view: [0.; 16],
+                clip_from_view: [0.; 16],
+                queued: [false; 3],
+            })
+            .collect();
+        let mut receipt = Submission {
+            request: 1,
+            frame: 32,
+            queue: Some([1, 32]),
+            queue_status: "ok",
+            timestamp_status: "mapped",
+            timestamp_period_ns: 1.,
+            omitted_spans: 0,
+            preprocessing: "culling",
+            groups: None,
+            group_draws: vec![],
+            submitted: prepared
+                .iter()
+                .map(|phase| Interval {
+                    pass: phase.pass.clone(),
+                    begin_tick: 1,
+                    end_tick: 2,
+                })
+                .collect(),
+            prepared,
+        };
+        assert!(receipt.complete());
+        receipt.timestamp_status = "ok";
+        assert!(
+            !receipt.complete(),
+            "ok is a per-span status, not a mapped-frame status"
+        );
+        receipt.timestamp_status = "mapped";
+        receipt.queue = None;
+        assert!(!receipt.complete());
+        receipt.queue = Some([1, 32]);
+        receipt.submitted[0].end_tick = 1;
+        assert!(!receipt.complete());
+        receipt.submitted[0].end_tick = 2;
+        receipt.submitted[6].pass = receipt.submitted[0].pass.clone();
+        assert!(!receipt.complete());
+    }
 }
