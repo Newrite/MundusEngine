@@ -192,13 +192,15 @@ fn live_position_edit_withdraws_directional_lod_pairs_until_replacement() {
             .add_message::<AssetEvent<Mesh>>();
         install_authored_mesh_tracking(&mut app);
 
-        let mesh = assets.get_mut(edited).unwrap();
-        let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
-            mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
-        else {
-            panic!("cube fixture has float32 positions");
-        };
-        positions[0][0] += 4.;
+        {
+            let mut mesh = assets.get_mut(edited).unwrap();
+            let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+                mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!("cube fixture has float32 positions");
+            };
+            positions[0][0] += 4.;
+        }
         app.world_mut()
             .write_message(AssetEvent::Modified { id: edited });
         app.update();
