@@ -6,8 +6,18 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
 
 from validate_local_spot_fixture import HDR_VALUE, HDR_WORLD, field, log_lines, require
+
+
+def receiver_pair_bits(points):
+    require(
+        len(points) == 2 and all(len(point) == 3 and all(map(math.isfinite, point)) for point in points),
+        "receiver pair must contain two finite XYZ points",
+    )
+    # The viewer deserializes both points as f32 before the receipt writes them.
+    return struct.pack("<6f", *(value for point in points for value in point))
 
 
 def pair(lines, record):
@@ -48,7 +58,9 @@ def validate(fixture, receipt, lines, mode):
     group_samples = {}
     for stage, spec in zip(stages, specification):
         name = stage["stage"]
-        require(name == spec["name"] and stage["receiver_points"] == spec["pair"], f"unexpected stage {name}")
+        require(name == spec["name"], f"unexpected stage {name}")
+        require(receiver_pair_bits(stage["receiver_points"]) == receiver_pair_bits(spec["pair"]),
+                f"{name}: receiver pair differs from the authored f32 coordinates")
         require(math.dist(stage["receiver_world"], spec["pair"][0]) < 0.05 and stage["receiver_depth"] > 0,
                 f"{name}: receiver depth is missing")
         applied = stage["state"]
