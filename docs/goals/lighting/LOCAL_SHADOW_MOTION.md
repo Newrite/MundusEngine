@@ -74,3 +74,25 @@ The stationary point receiver requires a submitted generated draw. The stationar
 Generate a new grouped fixture with `--grouped-cooker $cooker --retained-layer`, then use the game, editor and verifier commands above with its directory. This arm adds two closed opaque blockers behind the point light. Both occupy one model group outside the eye and spot receiver views. The first point sample requests a fresh write to the rear face, verifies its two-instance physical draw, and records the stock texture, array layer, model group and frame. Subsequent samples require nonempty reuse of that same physical face. The two stationary receiver samples continue to request fresh grouped draws for the original geometry witnesses.
 
 Each of the seven prepared views now reports its stock layer action. Raster requires one valid individual GPU interval. Retained requires a completed earlier producer and zero submitted local intervals or group draws for that view. The verifier also checks the physical content incarnation across observations, rejects retained views containing the ordinary moving actor, and reports the sampled local GPU time and count by action. The optical controls apply to both actions.
+
+## Mixed static seed crossover
+
+Generate two workloads with a current cooker. The lower and dense presets place 8 and 56 closed irregular rock meshes in each of four deterministic spatial bands near and far from the point and spot projections. The bands stay above the sampled optical rays. Within each workload, the OFF and ON arms use the same authoring root, pack, camera, lights, receiver pairs and moving caster. Their viewer configs differ by `exterior_shadows.mixed_local_seed`.
+
+```powershell
+$fixtures = 'F:/MundusEngine/local-data/mixed-local-shadows'
+foreach ($count in @(8, 56)) {
+    $fixture = "$fixtures/bands-$count"
+    python -B docs/goals/lighting/mixed_local_shadow_fixture.py $fixture --cooker $cooker --instances-per-band $count
+    & $cooker --placement-pages "$fixture/authoring" "$fixture/pack"
+}
+```
+
+Run OFF and ON serially from the same pinned viewer. For each mode use fresh output, HLOD cache and editor-layer directories. The native runner writes its usual `receipt.json` and `native.log` beside `route/local-shadow-motion.json`. Launch each arm with `--config $fixture/viewer-off.json` or `--config $fixture/viewer-on.json`, `--local-shadow-motion-fixture $fixture/motion.json`, and its own `--local-shadow-motion-route $arm/route`. Use `--pack $fixture/pack` in game or `--loose $fixture/authoring` with a fresh `--editor $arm/user` in editor. Pass the two arm directories in OFF, ON order to the verifier.
+
+```powershell
+python -B docs/goals/lighting/validate_mixed_local_shadow.py $fixture $off $on game
+python -B docs/goals/lighting/validate_mixed_local_shadow.py $fixture $offEditor $onEditor editor
+```
+
+The original 20 optical samples still cover moving lights, range changes and off-screen casters. Four extra samples per light measure a cold seed build and three reuses as the ordinary caster clears, blocks and clears the same receiver. The verifier requires the same seed across those three warm holds, zero issued static triangles on reuse, preserved residual draws, and matched receiver and control HDR. It reports stock raster time, cold static build time and restore plus residual time separately. The crossover estimate uses the median paired warm saving and the measured cold surcharge for each physical face or slice. Seed bytes are the distinct immutable D32 backing observed on sampled frames. Compare crossover across workloads on the same adapter.

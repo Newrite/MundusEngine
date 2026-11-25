@@ -85,9 +85,20 @@ def planar_blocker():
     return dict(vertices=vertices, indices=indices)
 
 
+def cook_fixture_mesh(root, source, index, cooker, mesh, stem):
+    key = mesh["key"]
+    description = root / f"{stem}-source.json"
+    product = root / f"{stem}-mesh"
+    write_json(root, description.name, mesh)
+    subprocess.run([str(cooker), "mesh", str(description), str(product)], check=True)
+    index["meshes"].append(json.loads((product / "mesh.json").read_bytes()))
+    payload = source / key
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes((product / "payload" / key).read_bytes())
+
+
 def grouped_blockers(root, source, index, scene, cooker, compact_tier, generated_tier):
-    key = f"assets/{GROUP_MESH}.mesh"
-    mesh = dict(id=GROUP_MESH, key=key)
+    mesh = dict(id=GROUP_MESH, key=f"assets/{GROUP_MESH}.mesh")
     if generated_tier:
         mesh["geometry"] = planar_blocker()
     else:
@@ -97,14 +108,8 @@ def grouped_blockers(root, source, index, scene, cooker, compact_tier, generated
         mesh["geometry"] = box_geometry(GROUP_GRIDS[0])
         mesh["authored_lods"] = [dict(geometry=box_geometry(grid), error=error)
                                  for grid, error in zip(GROUP_GRIDS[1:], errors)]
-    write_json(root, "blocker-source.json", mesh)
-    product = root / "blocker-mesh"
-    subprocess.run([str(cooker), "mesh", str(root / "blocker-source.json"), str(product)], check=True)
-    index["meshes"].append(json.loads((product / "mesh.json").read_bytes()))
+    cook_fixture_mesh(root, source, index, cooker, mesh, "blocker")
     index["base_objects"][1]["geometry"] = dict(kind="mesh", mesh=GROUP_MESH)
-    payload = source / key
-    payload.parent.mkdir(parents=True, exist_ok=True)
-    payload.write_bytes((product / "payload" / key).read_bytes())
     groups = []
     for placement in scene["placements"][1:3]:
         x, y, z = placement["pose"]["translation"]
