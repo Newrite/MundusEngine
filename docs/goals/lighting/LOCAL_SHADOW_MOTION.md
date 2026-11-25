@@ -50,3 +50,20 @@ python docs/goals/lighting/local_shadow_motion_fixture.py $fixture --grouped-coo
 ```
 
 The box silhouette and receiver positions match the grouped fixture. All three meshes cover the same surface. The authored error bounds allow the stationary point face to use compact LOD1 with 144 submitted indices and require the stationary spot slice to use compact LOD0 with 576. Both grouped source draws use LOD2 with 36 indices. Each stationary hold waits for a direct draw with the exact physical view, source handle, two model rows, compact tier and index count. That frame must have no confirmed ordinary or standby full mesh at the requested compact tier. The route and verifier continue to require the original GPU pass, rotation, translation, range, dynamic caster and optical controls.
+
+## Automatically generated opaque tier
+
+The generated-tier variant keeps the same light motion, receiver patches, companion instances and moving caster. The grouped mesh is a flat 13 × 13 grid with 288 triangles in its single authored tier. A fresh packed cook writes the V2 shadow product and its generated index count and certified surface error. Use a current viewer and cooker, fresh caches and separate game and editor route directories.
+
+```powershell
+$fixture = 'F:/MundusEngine/local-data/local-shadow-motion-generated'
+python docs/goals/lighting/local_shadow_motion_fixture.py $fixture --grouped-cooker $cooker --generated-tier
+& $cooker --placement-pages "$fixture/authoring" "$fixture/pack" *> "$fixture/cook.log"
+$options = @('--config', "$fixture/viewer.json", '--local-shadow-motion-fixture', "$fixture/motion.json")
+& $viewer --pack "$fixture/pack" --hlod-cache "$fixture/game-cache" @options --local-shadow-motion-route "$fixture/game" *> "$fixture/game.log"
+python docs/goals/lighting/validate_local_shadow_motion.py "$fixture/motion.json" "$fixture/game/local-shadow-motion.json" "$fixture/game.log" game --generated-cook-log "$fixture/cook.log"
+& $viewer --loose "$fixture/authoring" --editor "$fixture/user" @options --local-shadow-motion-route "$fixture/editor" *> "$fixture/editor.log"
+python docs/goals/lighting/validate_local_shadow_motion.py "$fixture/motion.json" "$fixture/editor/local-shadow-motion.json" "$fixture/editor.log" editor --generated-cook-log "$fixture/cook.log"
+```
+
+The stationary point receiver requires a submitted generated draw. The stationary spot receiver requires an exact draw in the tight spot slice and a generated draw from the same group and mesh handle in the farther point face of that frame. The verifier compares both physical projection limits with the cooked error, requires the exact generated index count and confirms the six point faces and spot slice reached the GPU. The original 20 optical samples still verify off-screen static casters, independent light motion, range, the moving caster, and unchanged control patches.

@@ -38,6 +38,7 @@ pub(super) struct Owners {
     pub casters: [Entity; 3],
     pub grouped: bool,
     pub(super) compact: Option<CompactWitness>,
+    pub(super) generated: bool,
 }
 
 #[derive(Serialize)]
@@ -95,38 +96,67 @@ impl Submission {
             })
     }
 
-    pub(super) fn has_compact_draw(&self, slot: usize, witness: CompactWitness) -> bool {
-        let Some(source) = self
-            .groups
-            .as_ref()
-            .and_then(|groups| groups[slot].as_ref())
-        else {
-            return false;
-        };
-        let (kind, face) = [("point", 4), ("spot", 0)][slot];
-        let Some(phase) = self
+    fn group_draw(
+        &self,
+        slot: usize,
+        kind: &str,
+        face: u32,
+    ) -> Option<(&GroupBacking, &GroupDraw)> {
+        let source = self.groups.as_ref()?[slot].as_ref()?;
+        let phase = self
             .prepared
             .iter()
-            .find(|phase| phase.kind == kind && phase.face == face)
-        else {
-            return false;
-        };
-        let expected = witness.shadows[slot];
-        phase.queued[slot]
-            && source.source_elements == witness.source.elements
-            && source.instances == 2
-            && source.compact_source.is_some_and(|source| {
-                source.tier == witness.source.tier && !source.full_target_resident
-            })
-            && self.group_draws.iter().any(|draw| {
+            .find(|phase| phase.kind == kind && phase.face == face && phase.queued[slot])?;
+        self.group_draws
+            .iter()
+            .find(|draw| {
                 draw.frame == self.frame
                     && draw.view == phase.view
                     && draw.group == source.group
                     && draw.mesh == source.mesh
-                    && draw.instances == source.instances
+                    && draw.instances == 2
+                    && source.instances == 2
+            })
+            .map(|draw| (source, draw))
+    }
+
+    pub(super) fn has_compact_draw(&self, slot: usize, witness: CompactWitness) -> bool {
+        let (kind, face) = [("point", 4), ("spot", 0)][slot];
+        let expected = witness.shadows[slot];
+        self.group_draw(slot, kind, face)
+            .is_some_and(|(source, draw)| {
+                source.source_elements == witness.source.elements
+                    && source.compact_source.is_some_and(|source| {
+                        source.tier == witness.source.tier
+                            && source.full_target_resident == Some(false)
+                    })
                     && draw.compact_tier == Some(expected.tier)
                     && draw.elements == expected.elements
             })
+    }
+
+    pub(super) fn has_generated_draws(&self, slot: usize, source_elements: u32) -> bool {
+        let matches = |kind, face, generated| {
+            self.group_draw(slot, kind, face)
+                .is_some_and(|(source, draw)| {
+                    source.source_elements == source_elements
+                        && source
+                            .compact_source
+                            .is_some_and(|source| source.tier == 0 && source.authored_tiers == 1)
+                        && draw.compact_tier.is_none()
+                        && draw.compact_generated == generated
+                        && if generated {
+                            draw.elements > 0 && draw.elements < source_elements
+                        } else {
+                            draw.elements == source_elements
+                        }
+                })
+        };
+        if slot == 0 {
+            matches("point", 4, true)
+        } else {
+            matches("spot", 0, false) && matches("point", 0, true)
+        }
     }
 }
 
@@ -164,7 +194,9 @@ pub(super) struct GroupBacking {
 #[derive(Clone, Copy, Serialize)]
 struct CompactSource {
     tier: usize,
-    full_target_resident: bool,
+    authored_tiers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_target_resident: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -243,19 +275,26 @@ fn latch(
     capture.compact_sources = [None; 2];
     capture.group_draws.lock().unwrap().clear();
     if let Some((_, _, owners)) = capture.tag.filter(|(_, _, owners)| owners.grouped) {
-        if let Some(witness) = owners.compact {
+        if owners.compact.is_some() || owners.generated {
             let mut resident = Vec::new();
             capture.compact_sources = std::array::from_fn(|slot| {
                 let mesh = source_meshes.get(owners.casters[slot]).ok()?.id();
                 let (asset, tier) = stream.caster_asset(mesh)?;
-                stream.resident_shadow_levels(&asset.id, &mut resident)?;
-                let full_target_resident = resident
-                    .iter()
-                    .any(|&(level, _, _)| level == witness.shadows[slot].tier);
+                let full_target_resident = if let Some(witness) = owners.compact {
+                    stream.resident_shadow_levels(&asset.id, &mut resident)?;
+                    Some(
+                        resident
+                            .iter()
+                            .any(|&(level, _, _)| level == witness.shadows[slot].tier),
+                    )
+                } else {
+                    None
+                };
                 Some((
                     mesh,
                     CompactSource {
                         tier,
+                        authored_tiers: asset.lods.len(),
                         full_target_resident,
                     },
                 ))

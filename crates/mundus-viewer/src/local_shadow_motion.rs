@@ -48,6 +48,8 @@ struct Fixture {
     grouped_blockers: Option<[[[f32; 3]; 2]; 2]>,
     #[serde(default)]
     compact_witness: Option<CompactWitness>,
+    #[serde(default)]
+    generated_witness: Option<GeneratedWitness>,
     caster_size: [f32; 3],
     steps: Vec<Step>,
 }
@@ -64,6 +66,14 @@ struct CompactWitness {
 struct DrawTier {
     tier: usize,
     elements: u32,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeneratedWitness {
+    source_elements: u32,
+    blocker_half_extents: [f32; 3],
+    error_texels: f32,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +139,8 @@ impl Fixture {
     fn decode(bytes: &[u8]) -> Result<Self, Box<dyn Error>> {
         let fixture: Self = serde_json::from_slice(bytes)?;
         let mut names = BTreeSet::new();
+        let needs_grouped_draws =
+            fixture.compact_witness.is_some() || fixture.generated_witness.is_some();
         if fixture.version != 1
             || fixture.point == fixture.spot
             || fixture.blockers[0] == fixture.blockers[1]
@@ -139,17 +151,29 @@ impl Fixture {
                             || poses.iter().any(|p| !Vec3::from_array(*p).is_finite())
                     })
             })
-            || fixture.compact_witness.is_some_and(|witness| {
-                fixture.grouped_blockers.is_none()
+            || (needs_grouped_draws
+                && (fixture.grouped_blockers.is_none()
                     || STATIONARY_STAGES
                         .iter()
-                        .any(|name| !fixture.steps.iter().any(|step| step.name == *name))
-                    || [witness.source, witness.shadows[0], witness.shadows[1]]
-                        .iter()
-                        .any(|draw| draw.elements == 0 || draw.elements % 3 != 0)
+                        .any(|name| !fixture.steps.iter().any(|step| step.name == *name))))
+            || fixture.compact_witness.is_some_and(|witness| {
+                [witness.source, witness.shadows[0], witness.shadows[1]]
+                    .iter()
+                    .any(|draw| draw.elements == 0 || draw.elements % 3 != 0)
                     || witness.shadows.iter().any(|draw| {
                         draw.tier == witness.source.tier || draw.elements == witness.source.elements
                     })
+            })
+            || fixture.generated_witness.is_some_and(|witness| {
+                fixture.compact_witness.is_some()
+                    || witness.source_elements < 6
+                    || witness.source_elements % 3 != 0
+                    || !witness.error_texels.is_finite()
+                    || witness.error_texels <= 0.
+                    || witness
+                        .blocker_half_extents
+                        .iter()
+                        .any(|v| !v.is_finite() || *v < 0.)
             })
             || !fixture
                 .caster_size
@@ -453,6 +477,7 @@ fn drive(mut commands: Commands, mut route: ResMut<Route>, mut scene: Scene) {
             casters: [a, b, caster],
             grouped: route.fixture.grouped_blockers.is_some(),
             compact: route.fixture.compact_witness,
+            generated: route.fixture.generated_witness.is_some(),
         });
         route.segment = Some(now);
         return;
@@ -591,12 +616,18 @@ fn read_receivers(
             );
             return;
         }
-        let compact_ready = route.fixture.compact_witness.is_none_or(|witness| {
-            STATIONARY_STAGES
-                .iter()
-                .position(|&name| name == step.name)
-                .is_none_or(|slot| submission.has_compact_draw(slot, witness))
-        });
+        let compact_ready = STATIONARY_STAGES
+            .iter()
+            .position(|&name| name == step.name)
+            .is_none_or(|slot| {
+                route
+                    .fixture
+                    .compact_witness
+                    .is_none_or(|witness| submission.has_compact_draw(slot, witness))
+                    && route.fixture.generated_witness.is_none_or(|witness| {
+                        submission.has_generated_draws(slot, witness.source_elements)
+                    })
+            });
         if !submission.complete() || !compact_ready {
             debug!(stage = %step.name, frame = submission.frame, queue = submission.queue_status,
                 timestamps = submission.timestamp_status, prepared = submission.prepared.len(),

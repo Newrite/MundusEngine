@@ -45,7 +45,35 @@ def pair(lines, record):
     return result
 
 
-def validate(fixture, receipt, lines, mode):
+def generated_product(cook, source_elements):
+    summaries = [line for line in cook if line.startswith("Shadow geometry ShadowBuild {")]
+    require(len(summaries) == 1, "expected one fresh packed shadow cook summary")
+    fields = dict(field.split(": ", 1) for field in summaries[0].split(" { ", 1)[1].removesuffix(" }").split(", "))
+    require(int(fields.get("built", 0)) == 1 and int(fields.get("generated", 0)) == 1
+            and 3 * int(fields["generated_source_triangles"]) == source_elements,
+            "cook must certify one generated tier of the single authored blocker")
+    elements = 3 * int(fields["generated_triangles"])
+    error = float(fields["max_generated_surface_error"])
+    require(0 < elements < source_elements and math.isfinite(error) and error > 0,
+            "invalid generated geometry count or surface error")
+    return elements, error
+
+
+def projection_error(phase, origins, extents, budget):
+    center = [(a + b) * 0.5 for a, b in zip(*origins)]
+    half_extents = [abs(a - b) * 0.5 + extent for a, b, extent in zip(*origins, extents)]
+    forward = [-value for value in phase["world_from_view"][8:11]]
+    light = phase["world_from_view"][12:15]
+    nearest = sum((c - eye) * f - h * abs(f) for c, eye, f, h in zip(center, light, forward, half_extents))
+    project = phase["clip_from_view"]
+    near = project[14]
+    focal_pixels = max(0.5 * extent * math.hypot(focal, 1)
+                       for extent, focal in zip(phase["viewport"][2:4], (project[0], project[5])))
+    require(0 < near < nearest and focal_pixels > 0 and budget > 0, "invalid physical caster projection")
+    return min(budget * nearest / (focal_pixels + budget), nearest - near)
+
+
+def validate(fixture, receipt, lines, mode, cook=None):
     stages = receipt["completed_stages"]
     specification = fixture["steps"]
     require(receipt["mode"] == mode and receipt["space"] == fixture["space"] and receipt["error"] is None
@@ -55,7 +83,17 @@ def validate(fixture, receipt, lines, mode):
     owners = {}
     grouped = fixture.get("grouped_blockers") is not None
     compact = fixture.get("compact_witness")
-    require(compact is None or grouped, "compact witness requires authored groups")
+    generated = fixture.get("generated_witness")
+    require((compact is None and generated is None) or grouped, "compact witness requires authored groups")
+    require(generated is None or (compact is None and cook is not None),
+            "generated witness requires the fresh V2 pack-cook log")
+    source_elements = (36, 144, 576)
+    draw_elements = source_elements
+    if generated is not None:
+        source_count = generated["source_elements"]
+        generated_count, generated_error = generated_product(cook, source_count)
+        source_elements = (source_count,)
+        draw_elements = (source_count, generated_count)
     group_owners = None
     group_samples = {}
     for stage, spec in zip(stages, specification):
@@ -86,7 +124,7 @@ def validate(fixture, receipt, lines, mode):
         if grouped:
             groups = sub.get("groups")
             require(groups and len(groups) == 2 and all(group and group["instances"] == 2
-                    and group["source_elements"] in (36, 144, 576) for group in groups),
+                    and group["source_elements"] in source_elements for group in groups),
                     f"{name}: missing two uploaded model rows in an authored group")
             resolved = [group["group"] for group in groups]
             if group_owners is None:
@@ -98,7 +136,7 @@ def validate(fixture, receipt, lines, mode):
             views = {phase["view"] for phase in phases.values()}
             require(all(draw["frame"] == sub["frame"] and draw["view"] in views
                         and draw["group"] in group_owners and draw["instances"] == 2
-                        and draw["elements"] in (36, 144, 576) for draw in physical),
+                        and draw["elements"] in draw_elements for draw in physical),
                     f"{name}: a grouped draw used unrelated geometry, model rows, view or frame")
             physical_keys = [(draw["view"], draw["group"]) for draw in physical]
             require(len(set(physical_keys)) == len(physical_keys), f"{name}: repeated grouped draw in one view")
@@ -124,6 +162,34 @@ def validate(fixture, receipt, lines, mode):
                             and draw["elements"] == target["elements"] != source["source_elements"],
                             f"{name}: missing the authored compact tier with absent full-mesh backing")
                     sample.update(source_tier=backing["tier"], full_target_resident=False)
+                if generated is not None:
+                    backing = source.get("compact_source") or {}
+                    require(backing.get("tier") == 0 and backing.get("authored_tiers") == 1,
+                            f"{name}: expected a single authored LOD0 source")
+                    projection = projection_error(view, fixture["grouped_blockers"][slot],
+                                                  generated["blocker_half_extents"], generated["error_texels"])
+                    require(draw["mesh"] == source["mesh"] and draw.get("compact_tier") is None,
+                            f"{name}: draw does not use the single authored mesh handle")
+                    if kind == "point":
+                        require(draw.get("compact_generated") is True and draw["elements"] == generated_count
+                                and generated_error <= projection,
+                                f"{name}: expected the certified generated point draw")
+                    else:
+                        require(draw.get("compact_generated") is False and draw["elements"] == source_count
+                                and projection < generated_error,
+                                f"{name}: tight spot slice does not prove its exact fallback")
+                        far = phases[("point", 0)]
+                        far_draw = next((entry for entry in physical
+                                         if entry["view"] == far["view"] and entry["group"] == draw["group"]), {})
+                        far_projection = projection_error(far, fixture["grouped_blockers"][slot],
+                                                          generated["blocker_half_extents"], generated["error_texels"])
+                        require(far["queued"][slot] and far_draw.get("mesh") == draw["mesh"]
+                                and far_draw.get("compact_generated") is True and far_draw.get("compact_tier") is None
+                                and far_draw.get("elements") == generated_count and generated_error <= far_projection,
+                                f"{name}: same group did not use the generated tier in the submitted far point face")
+                        sample["same_group_far_point_face"] = dict(**far_draw, allowed_error_m=far_projection)
+                    sample.update(source_tier=0, authored_tiers=1, allowed_error_m=projection,
+                                  certified_generated_error_m=generated_error)
                 group_samples[kind] = sample
         for kind in ("point", "spot"):
             wanted, actual = spec[kind], applied[kind]
@@ -198,6 +264,8 @@ if __name__ == "__main__":
     parser.add_argument("receipt", type=Path)
     parser.add_argument("log", type=Path)
     parser.add_argument("mode", choices=("game", "editor"))
+    parser.add_argument("--generated-cook-log", type=Path, help="fresh pack-cook log for the generated-tier witness")
     args = parser.parse_args()
     print(json.dumps(validate(json.loads(args.fixture.read_bytes()), json.loads(args.receipt.read_bytes()),
-                              log_lines(args.log), args.mode), indent=2))
+                              log_lines(args.log), args.mode,
+                              log_lines(args.generated_cook_log) if args.generated_cook_log else None), indent=2))
