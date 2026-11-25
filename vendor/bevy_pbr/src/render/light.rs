@@ -3423,7 +3423,8 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         if recorded && let Some(pass) = shared && camera == pass.mirror {
             pass.publish();
             let layer = world.get::<DirectionalShadowLayer>(view_light_entity).unwrap();
-            tracing::debug!(frame = layer.frame, ?camera, primary = ?pass.primary,
+            let seeded = directional_shadow_source::queued_seed(world.get_resource::<StaticShadowPlans>(), view_light_entity, layer.frame).is_some();
+            tracing::debug!(frame = layer.frame, seeded, ?camera, primary = ?pass.primary,
                 ?view_light_entity, cascade = extracted_light_view.retained_view_entity.subview_index,
                 layer = layer.layer, texture = ?layer.stock_texture, "shared directional layer recorded");
         }
@@ -3499,9 +3500,15 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
     use crate::opaque_snapshot::{PlanarShadowFootprints, planar_shadow_bounds::Footprint};
-    let footprint = world
-        .get_resource::<PlanarShadowFootprints>()
-        .map_or(Footprint::Full, |regions| regions.get(view_light_entity));
+    let shared_owner = world.get_resource::<crate::opaque_snapshot::shared_directional::SharedDirectionalPasses>()
+        .is_some_and(|passes| passes.owners.contains_key(&view_light_entity));
+    // A mirror-only donor footprint cannot restrict a map read by both receivers.
+    let footprint = if shared_owner {
+        Footprint::Full
+    } else {
+        world.get_resource::<PlanarShadowFootprints>()
+            .map_or(Footprint::Full, |regions| regions.get(view_light_entity))
+    };
 
     let static_depth = (!IS_LATE)
         .then(|| {
