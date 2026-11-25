@@ -401,10 +401,7 @@ impl ScopedForestProjectionCache {
             }
             Some((ScopedStandbyAttempt::Rejected(_), _)) => return None,
             _ => {
-                if usage
-                    .draws
-                    .checked_add(source.replaced_draw_count()?)?
-                    > grant.max_source_draws
+                if usage.draws.checked_add(source.replaced_draw_count()?)? > grant.max_source_draws
                     || !std::mem::take(prepare)
                 {
                     return None;

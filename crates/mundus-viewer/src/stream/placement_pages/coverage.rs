@@ -141,8 +141,8 @@ impl Volume {
                 let far = distance.min(settings.far);
                 let slope_y = f64::from((PerspectiveProjection::default().fov * 0.5).tan());
                 let sample_far = limit.map_or(far, |limit| limit.sample_cascade_far);
-                let span = f64::from(sample_far)
-                    * (1. + 2. * slope_y * (1. + f64::from(settings.aspect)));
+                let span =
+                    f64::from(sample_far) * (1. + 2. * slope_y * (1. + f64::from(settings.aspect)));
                 // Cover cascade stabilization, the normal bias, and the stock
                 // shadow filter footprint at the most distant split.
                 let margin = 16. * span / settings.shadow_map_size.max(1) as f64;

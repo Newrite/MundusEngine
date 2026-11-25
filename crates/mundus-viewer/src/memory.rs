@@ -173,19 +173,30 @@ pub(crate) fn install(app: &mut App, settings: Settings) -> (Account, Account) {
 
 pub(crate) fn install_mixed_local_seeds(app: &mut App, policy: crate::config::MixedLocalSeed) {
     use bevy::render::mesh::TrackUploadedPositionBounds;
-    use bevy::{pbr::MixedLocalShadowSeeds, render::{Render, RenderSystems}};
-    let account = app.world().resource::<Memory>().account(Consumer::Shadow, BackingKind::Dedicated);
+    use bevy::{
+        pbr::MixedLocalShadowSeeds,
+        render::{Render, RenderSystems},
+    };
+    let account = app
+        .world()
+        .resource::<Memory>()
+        .account(Consumer::Shadow, BackingKind::Dedicated);
     let budget = dedicated_render_budget(account);
     app.sub_app_mut(RenderApp)
         .insert_resource(TrackUploadedPositionBounds)
         .insert_resource(MixedLocalShadowSeeds::new(
-            budget, policy.min_static_triangles_per_megapixel,
-            policy.update_texels_per_frame, policy.update_triangles_per_frame,
+            budget,
+            policy.min_static_triangles_per_megapixel,
+            policy.update_texels_per_frame,
+            policy.update_triangles_per_frame,
         ))
-        .add_systems(Render, (
-            MixedLocalShadowSeeds::prepare_pipeline.in_set(RenderSystems::Prepare),
-            MixedLocalShadowSeeds::cleanup.in_set(RenderSystems::Cleanup),
-        ));
+        .add_systems(
+            Render,
+            (
+                MixedLocalShadowSeeds::prepare_pipeline.in_set(RenderSystems::Prepare),
+                MixedLocalShadowSeeds::cleanup.in_set(RenderSystems::Cleanup),
+            ),
+        );
 }
 
 pub(crate) fn install_mesh_budget(app: &mut App) {

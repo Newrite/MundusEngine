@@ -359,10 +359,14 @@ fn partial_projection_reuses_canonical_whole_draws_and_keeps_sibling_placements(
         .projection_peak_bytes(fixture.stream(), REQUEST)
         .unwrap();
     let available = fixture.stream().forest_host_headroom();
-    let texture = fixture.app.world().resource::<crate::memory::Memory>().account(
-        crate::memory::Consumer::Texture,
-        crate::memory::BackingKind::Dedicated,
-    );
+    let texture = fixture
+        .app
+        .world()
+        .resource::<crate::memory::Memory>()
+        .account(
+            crate::memory::Consumer::Texture,
+            crate::memory::BackingKind::Dedicated,
+        );
     {
         let _other_owner = texture.reserve_staged(0, available - peak + 1, 0).unwrap();
         assert!(matches!(
@@ -444,11 +448,19 @@ fn capture_binding_revisions_follow_the_current_page_and_its_mesh_rebinds() {
     let mut fixture = Fixture::new();
     fixture.publish();
     let mut build = fixture
-        .begin(fixture.packet(&fixture.bases), ForestSourceCoverage::Parent, 4)
+        .begin(
+            fixture.packet(&fixture.bases),
+            ForestSourceCoverage::Parent,
+            4,
+        )
         .unwrap()
         .with_canonical_rows();
     build.advance(fixture.stream(), REQUEST, 4).unwrap();
-    let partition = build.finish(fixture.stream(), REQUEST).unwrap().partition.unwrap();
+    let partition = build
+        .finish(fixture.stream(), REQUEST)
+        .unwrap()
+        .partition
+        .unwrap();
     let bindings = |stream: &Stream| {
         let mut revisions = Vec::new();
         let current = partition.visit_binding_revisions(stream, REQUEST, &mut |root, revision| {
@@ -465,7 +477,13 @@ fn capture_binding_revisions_follow_the_current_page_and_its_mesh_rebinds() {
     let page = fixture.page;
     let space = &fixture.source.space().id;
     let apply = |stream: &mut Stream, change: fn(&mut PlacementDraws)| {
-        let pages = stream.resident.get_mut(space).unwrap().pages.as_mut().unwrap();
+        let pages = stream
+            .resident
+            .get_mut(space)
+            .unwrap()
+            .pages
+            .as_mut()
+            .unwrap();
         change(&mut pages.resident.get_mut(&page).unwrap().draws);
     };
     apply(&mut stream, |draws| draws.mesh_binding_revision += 1);

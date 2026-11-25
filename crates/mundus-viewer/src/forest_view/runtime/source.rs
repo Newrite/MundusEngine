@@ -47,8 +47,11 @@ impl SourceShape {
         Self::proxies(
             frontier.scope().root,
             frontier.entries().iter().filter_map(|entry| match entry {
-                ForestFrontierEntry::Drawable(draw) if draw.member.kind == ForestFrontierKind::Proxy =>
-                    Some(draw.member.node),
+                ForestFrontierEntry::Drawable(draw)
+                    if draw.member.kind == ForestFrontierKind::Proxy =>
+                {
+                    Some(draw.member.node)
+                }
                 _ => None,
             }),
             tiers,
@@ -594,7 +597,11 @@ impl SourceRoster {
         material: impl Fn(AssetId<StandardMaterial>) -> bool,
     ) -> Option<StaticMeshStockRoster> {
         StaticMeshStockRoster::new(
-            self.draws.iter().filter(|draw| material(draw.material)).map(CoveredDraw::witness).collect(),
+            self.draws
+                .iter()
+                .filter(|draw| material(draw.material))
+                .map(CoveredDraw::witness)
+                .collect(),
         )
     }
 
@@ -609,7 +616,10 @@ impl SourceRoster {
                 return None;
             }
             for run in rows.runs() {
-                selected.entry(run.slab).or_default().push((run.rows.clone(), index));
+                selected
+                    .entry(run.slab)
+                    .or_default()
+                    .push((run.rows.clone(), index));
             }
         }
         for runs in selected.values_mut() {
@@ -626,7 +636,9 @@ impl SourceRoster {
             }
             let mut included = false;
             for run in draw.rows.runs() {
-                let Some(ranges) = selected.get(&run.slab) else { continue };
+                let Some(ranges) = selected.get(&run.slab) else {
+                    continue;
+                };
                 let start = ranges.partition_point(|(range, _)| range.end <= run.rows.start);
                 for (range, index) in &ranges[start..] {
                     if range.start >= run.rows.end {
@@ -659,8 +671,13 @@ impl SourceRoster {
         for section in &self.sections {
             // Validate the page-generation anchors once for this slab.
             // The canopy roster already identifies complete stock draws.
-            draws.extend(section.proof.partition.replaced_draws(stream, request)?
-                .filter(|draw| selected.contains(&draw.entity)));
+            draws.extend(
+                section
+                    .proof
+                    .partition
+                    .replaced_draws(stream, request)?
+                    .filter(|draw| selected.contains(&draw.entity)),
+            );
         }
         (draws.len() == selected.len()).then_some(draws)
     }
@@ -672,7 +689,10 @@ impl SourceRoster {
         mut visit: impl FnMut(Entity, u64) -> bool,
     ) -> bool {
         self.sections.iter().all(|section| {
-            section.proof.partition.visit_binding_revisions(stream, request, &mut visit)
+            section
+                .proof
+                .partition
+                .visit_binding_revisions(stream, request, &mut visit)
         })
     }
 
@@ -682,8 +702,11 @@ impl SourceRoster {
         request: HlodRequest,
         material: impl Fn(AssetId<StandardMaterial>) -> bool,
     ) -> Option<Vec<ForestSourceDraw>> {
-        self.draws.iter().filter(|draw| material(draw.material))
-            .map(|draw| draw.live(stream, request)).collect()
+        self.draws
+            .iter()
+            .filter(|draw| material(draw.material))
+            .map(|draw| draw.live(stream, request))
+            .collect()
     }
 
     pub(super) fn delta(&self, outgoing: &Self) -> Option<SourceDelta> {

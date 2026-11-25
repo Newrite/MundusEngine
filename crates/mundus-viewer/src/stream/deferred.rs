@@ -47,8 +47,10 @@ impl DeferredReadiness<'_, '_> {
     }
 
     fn geometry_ready(textures: &ViewPrepassTextures, motion: bool) -> bool {
-        textures.depth.is_some() && textures.deferred.is_some()
-            && textures.deferred_lighting_pass_id.is_some() && (!motion || textures.motion_vectors.is_some())
+        textures.depth.is_some()
+            && textures.deferred.is_some()
+            && textures.deferred_lighting_pass_id.is_some()
+            && (!motion || textures.motion_vectors.is_some())
     }
 
     pub(crate) fn geometry_view_ready(&self, eye: Entity, camera: Entity) -> bool {

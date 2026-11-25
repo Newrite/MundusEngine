@@ -11,7 +11,6 @@ use crate::texture::SubjectBounds;
 mod demand;
 pub(crate) mod local_lights;
 mod sun;
-pub(crate) use sun::apply_sun_edits;
 use crate::{
     ModelSlots, Pilot, SceneIndex,
     config::{
@@ -59,6 +58,8 @@ use bevy::{
 };
 use bevy_water::water::material::StandardWaterMaterial;
 pub(crate) use demand::{PlacementDemand, update_placement_demand};
+use forest_projection::ForestProjectionVisits;
+use forest_source::ForestPageResidual;
 use mundus_vfs::Vfs;
 use mundus_world::hlod::{HlodNode, donors::geometry::GroupPlacementBases};
 use mundus_world::{
@@ -66,8 +67,7 @@ use mundus_world::{
     Primitive, SpaceScene, Sun, TextureFormat,
 };
 use spatial::{PlacementHit, PlacementIndex, PlacementSubject};
-use forest_projection::ForestProjectionVisits;
-use forest_source::ForestPageResidual;
+pub(crate) use sun::apply_sun_edits;
 
 mod authoring;
 #[cfg(test)]
@@ -367,7 +367,10 @@ impl StaticDraws {
     fn lod_mut(&mut self, draw: usize) -> Option<&mut SpatialDraw> {
         self.lods.get_mut(draw.checked_sub(self.start)?)?.as_mut()
     }
-    fn lod_and_poses_mut(&mut self, draw: usize) -> Option<(&mut SpatialDraw, &Weak<[bevy::math::Affine3A]>)> {
+    fn lod_and_poses_mut(
+        &mut self,
+        draw: usize,
+    ) -> Option<(&mut SpatialDraw, &Weak<[bevy::math::Affine3A]>)> {
         let index = draw.checked_sub(self.start)?;
         Some((self.lods.get_mut(index)?.as_mut()?, self.poses.get(index)?))
     }
@@ -655,7 +658,10 @@ impl StartupPlacementCut {
         budget: mundus_world::PlacementResolveBudget,
     ) -> Result<Self, String> {
         Self::resolve_scoped(vfs, cache_root, max_world_bytes, budget, |_, _| {
-            Ok(scope.iter().map(|id| (id.clone(), BTreeSet::new())).collect())
+            Ok(scope
+                .iter()
+                .map(|id| (id.clone(), BTreeSet::new()))
+                .collect())
         })
     }
 
@@ -665,7 +671,10 @@ impl StartupPlacementCut {
         cache_root: &std::path::Path,
         max_world_bytes: u64,
         budget: mundus_world::PlacementResolveBudget,
-        select_rooms: impl FnOnce(&mundus_world::WorldIndex, &Vfs) -> Result<StartupPlacementRooms, String>,
+        select_rooms: impl FnOnce(
+            &mundus_world::WorldIndex,
+            &Vfs,
+        ) -> Result<StartupPlacementRooms, String>,
     ) -> Result<Self, String> {
         let source = mundus_world::PackedPlacementSource::load(&vfs, max_world_bytes)
             .map_err(|e| e.to_string())?;
@@ -796,8 +805,7 @@ impl Stream {
                 light,
                 placement_revision: room.revision,
                 sun_revision: room.sun_revision,
-            },
-        )
+            })
     }
 
     pub(crate) fn exterior_sun(&self, space: &str) -> Option<Entity> {
@@ -995,15 +1003,7 @@ impl Stream {
                     if let Some((from, to, target)) =
                         geometry.planar_lod_choice(slot, leases, source, scale * max_scale)
                     {
-                        choices.insert(
-                            entity,
-                            source,
-                            material,
-                            target,
-                            from,
-                            to,
-                            poses.clone(),
-                        );
+                        choices.insert(entity, source, material, target, from, to, poses.clone());
                     }
                 }
             }
@@ -1069,7 +1069,11 @@ impl Stream {
 
     pub(crate) fn motion_ready(&self, space: &str) -> bool {
         self.aperture_ready
-            && self.resident.get(space).and_then(Resident::motion_view).is_some()
+            && self
+                .resident
+                .get(space)
+                .and_then(Resident::motion_view)
+                .is_some()
     }
 
     pub(crate) fn placement_pick_context(
@@ -1495,7 +1499,10 @@ impl Stream {
             return None;
         }
         let draws = &room.pages.as_ref()?.resident.get(&page)?.draws;
-        let index = draws.mesh_placements.iter().position(|p| p.record.id == id)?;
+        let index = draws
+            .mesh_placements
+            .iter()
+            .position(|p| p.record.id == id)?;
         Self::bound_mesh_placement(draws, index)
     }
 
@@ -1636,12 +1643,19 @@ impl Stream {
                     if let Some(before) = before
                         && projected.is_main_space(name)
                         && let Some(receipt) = projected.trace_page(
-                            forest_projection::ForestProjectionPass::Main, id, page.draws.root,
+                            forest_projection::ForestProjectionPass::Main,
+                            id,
+                            page.draws.root,
                             forest.as_ref().filter(|_| residual.is_some()),
                         )
                     {
                         let original = page.draws.assets.len();
-                        receipt.binding(original, residual.map_or(original, |page| page.draws.len()), before, visits);
+                        receipt.binding(
+                            original,
+                            residual.map_or(original, |page| page.draws.len()),
+                            before,
+                            visits,
+                        );
                     }
                 }
             }
@@ -1787,13 +1801,15 @@ impl Stream {
         })
     }
 
-    pub(crate) fn placements_cover_motion_pose(&self, space: &str, pose: mundus_world::Pose) -> bool {
+    pub(crate) fn placements_cover_motion_pose(
+        &self,
+        space: &str,
+        pose: mundus_world::Pose,
+    ) -> bool {
         self.resident.get(space).is_none_or(|room| {
-            room.pages
-                .as_ref()
-                .is_none_or(|pages| {
-                    room.revision == room.requested_revision && pages.covered_motion_pose(pose)
-                })
+            room.pages.as_ref().is_none_or(|pages| {
+                room.revision == room.requested_revision && pages.covered_motion_pose(pose)
+            })
         })
     }
 
@@ -1951,14 +1967,16 @@ impl Stream {
     }
 
     pub(crate) fn terrain_layers(&self, space: &str) -> RenderLayers {
-        self.resident.get(space).map_or_else(RenderLayers::none, |room| {
-            let layers = RenderLayers::layer(room.layer);
-            if room.terrain_display == TerrainDisplay::Visible {
-                layers
-            } else {
-                layers.with(terrain_preview_layer(room.layer))
-            }
-        })
+        self.resident
+            .get(space)
+            .map_or_else(RenderLayers::none, |room| {
+                let layers = RenderLayers::layer(room.layer);
+                if room.terrain_display == TerrainDisplay::Visible {
+                    layers
+                } else {
+                    layers.with(terrain_preview_layer(room.layer))
+                }
+            })
     }
 
     fn layer_for_publish(&self, space: &str) -> Option<usize> {
@@ -2187,7 +2205,9 @@ fn bind_draw_geometry(
             let detail = available[1].is_some();
             let view_changed =
                 detail && (group.view_revision != Some(view) || shared_scope_changed);
-            let main_detail = main_spatial.then(|| geometry.main_detail_lod(slot)).flatten();
+            let main_detail = main_spatial
+                .then(|| geometry.main_detail_lod(slot))
+                .flatten();
             let main_visual = main_spatial
                 .then(|| geometry.main_visual_lods(&choices))
                 .flatten();
@@ -2942,7 +2962,10 @@ pub fn stream_spaces(
     mut water_materials: ResMut<Assets<StandardWaterMaterial>>,
     exterior: Option<Res<ExteriorView>>,
     local_spot_shadows: Option<Res<crate::config::LocalSpotShadows>>,
-    shadows: (Option<Res<DirectionalLightShadowMap>>, Query<&CascadeShadowConfig>),
+    shadows: (
+        Option<Res<DirectionalLightShadowMap>>,
+        Query<&CascadeShadowConfig>,
+    ),
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut grass: Option<crate::grass::GrassAssets>,
@@ -3019,10 +3042,7 @@ pub fn stream_spaces(
     // The renderer can clamp the authored shadow map size to the device limit.
     let shadow_map_size = shadow_map
         .as_ref()
-        .map_or_else(
-            || DirectionalLightShadowMap::default().size,
-            |map| map.size,
-        )
+        .map_or_else(|| DirectionalLightShadowMap::default().size, |map| map.size)
         .min(
             device
                 .as_ref()
@@ -3094,7 +3114,9 @@ pub fn stream_spaces(
             });
         // A portal destination can become the main eye on this very step.
         let mirror_height = exterior.water.and_then(|water| {
-            water.planar_height_meters.filter(|_| !room.water_draws.is_empty())
+            water
+                .planar_height_meters
+                .filter(|_| !room.water_draws.is_empty())
         });
         pages.demand(
             name,
@@ -3371,7 +3393,8 @@ pub fn stream_spaces(
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
                             stream.release_room(&load.space, previous, &mut commands);
                         }
-                        if let Some(placement_epoch) = stream.mounted_placement_authority(&load.space)
+                        if let Some(placement_epoch) =
+                            stream.mounted_placement_authority(&load.space)
                             && let Some((_, pages)) = stream.placement_page_source(&load.space)
                         {
                             info!(
@@ -3480,7 +3503,10 @@ pub fn stream_spaces(
         if let Some(scene) = e.world.scene(name) {
             Some(authoring::EditorInput::Resident(
                 scene.placements.clone(),
-                stream.resident.get(name).map(|room| room.placements.authoring_snapshot()),
+                stream
+                    .resident
+                    .get(name)
+                    .map(|room| room.placements.authoring_snapshot()),
             ))
         } else {
             match e.world.begin_scene_load(name) {
@@ -3498,11 +3524,12 @@ pub fn stream_spaces(
     let vfs = Arc::clone(&stream.vfs);
     let slots = Arc::clone(&index.2);
     let index = Arc::clone(&index.0);
-    let capacity = if input.is_some() || index.representation == mundus_world::WorldRepresentation::Cooked {
-        stream.static_batch_capacity(device.as_deref())
-    } else {
-        0
-    };
+    let capacity =
+        if input.is_some() || index.representation == mundus_world::WorldRepresentation::Cooked {
+            stream.static_batch_capacity(device.as_deref())
+        } else {
+            0
+        };
     let cell_meters = stream.static_mesh_batch_cell_meters;
     let ray_environment = stream.ray_environment.clone();
     let selected_pages = stream
@@ -3722,13 +3749,8 @@ fn spawn_placements(
         });
         if spatial_lod {
             static_draws.lods.push(
-                matches!(batch.geometry, batches::BatchGeometry::Mesh(_)).then(|| {
-                    SpatialDraw::new(
-                        batch.bounds,
-                        batch.max_member_widths,
-                        batch.count,
-                    )
-                }),
+                matches!(batch.geometry, batches::BatchGeometry::Mesh(_))
+                    .then(|| SpatialDraw::new(batch.bounds, batch.max_member_widths, batch.count)),
             );
         }
     }

@@ -4,9 +4,9 @@ pub(crate) mod frontier;
 mod reflection;
 pub(crate) use reflection::SparseMirrorWitness;
 pub(crate) mod runtime;
+pub(crate) mod shadow;
 mod sparse;
 mod upper;
-pub(crate) mod shadow;
 
 use std::{
     num::NonZeroU64,
@@ -30,10 +30,10 @@ use bevy::{
     light::NotShadowCaster,
     math::Affine3A,
     pbr::{
-        PrepareStaticMeshInstances, StaticMeshInstanceBuffers, StaticMeshInstanceRange,
-        StaticMeshInstances, StaticMeshPacketPhases, StaticMeshPrimaryPacket,
-        StaticMeshRangeFrontier, StaticMeshPrimaryIntent, StaticMeshPrimarySteady,
-        RequestStaticMeshPrimary, install_static_mesh_primary_steady,
+        PrepareStaticMeshInstances, RequestStaticMeshPrimary, StaticMeshInstanceBuffers,
+        StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
+        StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
+        StaticMeshRangeFrontier, install_static_mesh_primary_steady,
     },
     prelude::*,
     render::{
@@ -319,7 +319,10 @@ impl Node {
                                 .replaced_draws(stream, input.request)
                                 .map(|draws| draws.map(|draw| draw.entity).collect())
                         {
-                            self.source = Partition::Ready { proof: Arc::new(proof), entities };
+                            self.source = Partition::Ready {
+                                proof: Arc::new(proof),
+                                entities,
+                            };
                         }
                     }
                     Err(error) => {
@@ -440,9 +443,10 @@ impl Node {
             self.retire(commands);
             return;
         };
-        let continued = self.installed.as_ref().is_some_and(|old| {
-            packet.continue_with_added_tier(&old.packet)
-        });
+        let continued = self
+            .installed
+            .as_ref()
+            .is_some_and(|old| packet.continue_with_added_tier(&old.packet));
         if self.installed.is_none() {
             for &entity in entities.iter() {
                 commands.entity(entity).insert(ManagedVisibilityCandidate);
@@ -496,7 +500,9 @@ pub(crate) fn install(app: &mut App, steady_deferred: bool) {
         upper::install_evidence(app);
         return;
     }
-    let use_reflection = app.world().get_resource::<crate::config::ExteriorView>()
+    let use_reflection = app
+        .world()
+        .get_resource::<crate::config::ExteriorView>()
         .and_then(|exterior| exterior.water)
         .is_some_and(|water| water.planar_forest_hlod && water.compact_planar.is_none());
     let lease = (steady_deferred || use_reflection) && install_static_mesh_primary_steady(app);
@@ -504,7 +510,10 @@ pub(crate) fn install(app: &mut App, steady_deferred: bool) {
         warn!("forest deferred lease unavailable, using overlap");
     }
     if steady_deferred && lease {
-        app.add_systems(PostUpdate, issue_steady_intent.in_set(RequestStaticMeshPrimary));
+        app.add_systems(
+            PostUpdate,
+            issue_steady_intent.in_set(RequestStaticMeshPrimary),
+        );
     }
     if lease {
         sparse::install(app, steady_deferred, use_reflection);
@@ -517,7 +526,10 @@ pub(crate) fn install(app: &mut App, steady_deferred: bool) {
     });
     let update = update.after(crate::geometry::update);
     if use_reflection {
-        app.add_systems(Update, update.after(crate::render::water::PreparePlanarCamera));
+        app.add_systems(
+            Update,
+            update.after(crate::render::water::PreparePlanarCamera),
+        );
         reflection::install(app, lease);
     } else {
         app.add_systems(Update, update);
@@ -671,7 +683,9 @@ fn update(
     let applied = Coverage::load(&state.applied);
     let keep_parent = state.parent_bindings.is_some()
         && !matches!(state.source, Partition::Blocked)
-        && (state.demand.parent_prefetch || applied == Coverage::Parent || state.reflection.wants_parent());
+        && (state.demand.parent_prefetch
+            || applied == Coverage::Parent
+            || state.reflection.wants_parent());
     state.request_parent(keep_parent, &mut geometry);
     if !keep_parent
         || state
@@ -689,10 +703,18 @@ fn update(
         retire_set(&mut state.children, &mut commands);
     }
     if state.partition().is_none()
-        || (!state.demand.prefetch && !state.demand.parent_prefetch && !state.reflection.requested())
+        || (!state.demand.prefetch
+            && !state.demand.parent_prefetch
+            && !state.reflection.requested())
     {
         state.sync_membership(&mut commands, *trace_frames);
-        state.reflection.sync(state.installed.as_ref(), &state.packet, state.root, &stream.layers(&pilot.space), &mut commands);
+        state.reflection.sync(
+            state.installed.as_ref(),
+            &state.packet,
+            state.root,
+            &stream.layers(&pilot.space),
+            &mut commands,
+        );
         return;
     }
     let layers = stream.layers(&pilot.space);
@@ -732,7 +754,13 @@ fn update(
         state.parent = Some(Arc::new(aliases));
     }
     state.sync_membership(&mut commands, *trace_frames);
-    state.reflection.sync(state.installed.as_ref(), &state.packet, state.root, &layers, &mut commands);
+    state.reflection.sync(
+        state.installed.as_ref(),
+        &state.packet,
+        state.root,
+        &layers,
+        &mut commands,
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -1010,21 +1038,42 @@ fn issue_steady_intent(
     mut commands: Commands,
 ) {
     let Some(node) = &owner.node else { return };
-    let (Some(installed), Some(partition), Some(wanted)) =
-        (&node.installed, node.partition(), node.demand.coverage.frontier()) else { return };
+    let (Some(installed), Some(partition), Some(wanted)) = (
+        &node.installed,
+        node.partition(),
+        node.demand.coverage.frontier(),
+    ) else {
+        return;
+    };
     if startup.with_current_main_packet(&stream, |input| {
-        input.space == pilot.space && Arc::ptr_eq(input.packet, &node.packet)
+        input.space == pilot.space
+            && Arc::ptr_eq(input.packet, &node.packet)
             && partition.is_current(&stream, input.request)
-    }) != Some(true) { return; }
+    }) != Some(true)
+    {
+        return;
+    }
     // A cold incoming tier must not invalidate a still-current outgoing tier.
     let previous = Coverage::load(&installed.applied);
-    let outgoing = if previous == Coverage::Source { node.demand.coverage } else { previous };
+    let outgoing = if previous == Coverage::Source {
+        node.demand.coverage
+    } else {
+        previous
+    };
     let assets_ready = |coverage| {
-        installed.slot(coverage).and_then(|slot| installed.tiers()[slot]).is_some_and(|set| {
-            set.bindings.iter().zip(node.packet.buckets()).all(|(binding, bucket)| {
-                binding.image(bucket, &geometry, &textures, &materials).is_some()
+        installed
+            .slot(coverage)
+            .and_then(|slot| installed.tiers()[slot])
+            .is_some_and(|set| {
+                set.bindings
+                    .iter()
+                    .zip(node.packet.buckets())
+                    .all(|(binding, bucket)| {
+                        binding
+                            .image(bucket, &geometry, &textures, &materials)
+                            .is_some()
+                    })
             })
-        })
     };
     if !assets_ready(outgoing) {
         return;
@@ -1036,7 +1085,13 @@ fn issue_steady_intent(
     } else {
         return;
     };
-    commands.entity(node.eye).insert(StaticMeshPrimaryIntent::new(&installed.packet, frame.0, frontier));
+    commands
+        .entity(node.eye)
+        .insert(StaticMeshPrimaryIntent::new(
+            &installed.packet,
+            frame.0,
+            frontier,
+        ));
 }
 
 #[derive(Resource, Default)]
@@ -1069,19 +1124,27 @@ impl RenderTier {
         textures: &TextureStream,
         materials: &Assets<StandardMaterial>,
     ) {
-        self.assets_ready = aliases.bindings.iter().zip(packet.buckets()).all(|(binding, bucket)| {
-            let Some(image) = binding.image(bucket, geometry, textures, materials) else {
-                return false;
-            };
-            self.images.extend(image);
-            true
-        });
+        self.assets_ready =
+            aliases
+                .bindings
+                .iter()
+                .zip(packet.buckets())
+                .all(|(binding, bucket)| {
+                    let Some(image) = binding.image(bucket, geometry, textures, materials) else {
+                        return false;
+                    };
+                    self.images.extend(image);
+                    true
+                });
     }
 
     fn ready(&self, images: &RenderAssets<GpuImage>) -> bool {
-        self.assets_ready && self.images.iter().all(|&(id, gpu)| {
-            images.get(id).is_some_and(|image| image.texture.id() == gpu)
-        })
+        self.assets_ready
+            && self.images.iter().all(|&(id, gpu)| {
+                images
+                    .get(id)
+                    .is_some_and(|image| image.texture.id() == gpu)
+            })
     }
 }
 
@@ -1158,10 +1221,15 @@ fn extract(
     }
     let previous = Coverage::load(&installed.applied);
     let restore = node.demand.coverage == Coverage::Source && previous != Coverage::Source;
-    let stage = frame.steady_deferred && steady.as_deref().is_some_and(|s| !s.is_exclusive(eye, &installed.packet))
+    let stage = frame.steady_deferred
+        && steady
+            .as_deref()
+            .is_some_and(|s| !s.is_exclusive(eye, &installed.packet))
         && node.demand.coverage != Coverage::Source
-        && [node.demand.coverage, previous, Coverage::Children].into_iter()
-            .filter_map(|coverage| installed.slot(coverage)).any(|slot| frame.tiers[slot].assets_ready);
+        && [node.demand.coverage, previous, Coverage::Children]
+            .into_iter()
+            .filter_map(|coverage| installed.slot(coverage))
+            .any(|slot| frame.tiers[slot].assets_ready);
     if (restore || stage)
         && let Some(sources) = partition.replaced_draws(&stream, node.packet.request())
     {
@@ -1199,9 +1267,12 @@ fn publish(
     let geometry_ready = view.geometry_view_ready(target.eye, target.camera);
     let tier_ready = |slot: usize| {
         let tier = &frame.tiers[slot];
-        tier.assets_ready && tier.images.iter().all(|&(id, gpu)| {
-            images.get(id).is_some_and(|image| image.texture.id() == gpu)
-        })
+        tier.assets_ready
+            && tier.images.iter().all(|&(id, gpu)| {
+                images
+                    .get(id)
+                    .is_some_and(|image| image.texture.id() == gpu)
+            })
     };
     if let Some(steady) = steady.as_deref_mut()
         && let Some(active) = steady.frontier(target.eye, packet)
@@ -1210,10 +1281,15 @@ fn publish(
             StaticMeshRangeFrontier::Parent => Coverage::Parent,
             StaticMeshRangeFrontier::Children => Coverage::Children,
         };
-        let staged = geometry_ready && wanted != applied
-            && wanted.frontier().zip(target.installed.slot(wanted)).is_some_and(|(frontier, slot)| {
-                tier_ready(slot) && steady.stage_target(target.eye, packet, frontier, &rows, &phases)
-            });
+        let staged = geometry_ready
+            && wanted != applied
+            && wanted
+                .frontier()
+                .zip(target.installed.slot(wanted))
+                .is_some_and(|(frontier, slot)| {
+                    tier_ready(slot)
+                        && steady.stage_target(target.eye, packet, frontier, &rows, &phases)
+                });
         frame.selection = Some(applied);
         frame.target_staged = staged;
         frame.lighting_ready = lighting_ready;
@@ -1233,11 +1309,13 @@ fn publish(
         None
     };
     let mut selected = Coverage::Source;
-    let can_draw = if steady.is_some() { geometry_ready } else { lighting_ready };
+    let can_draw = if steady.is_some() {
+        geometry_ready
+    } else {
+        lighting_ready
+    };
     let mut staged = false;
-    if can_draw
-        && (wanted != Coverage::Source || source_readiness.is_none())
-    {
+    if can_draw && (wanted != Coverage::Source || source_readiness.is_none()) {
         let fallback = if wanted == Coverage::Parent || previous == Coverage::Parent {
             Coverage::Children
         } else {
@@ -1253,12 +1331,21 @@ fn publish(
             else {
                 continue;
             };
-            if tier_ready(slot) && rows.commit_primary_ranges(target.eye, packet, frontier, &phases) {
-                if wanted != Coverage::Source && !frame.sources.is_empty()
+            if tier_ready(slot) && rows.commit_primary_ranges(target.eye, packet, frontier, &phases)
+            {
+                if wanted != Coverage::Source
+                    && !frame.sources.is_empty()
                     && let Some(steady) = steady.as_deref_mut()
                 {
-                    staged = steady.stage(target.eye, packet, &rows, &phases, frame.sources.iter()
-                        .map(|draw| (draw.entity.into(), draw.mesh, draw.material, draw.instances)));
+                    staged = steady.stage(
+                        target.eye,
+                        packet,
+                        &rows,
+                        &phases,
+                        frame.sources.iter().map(|draw| {
+                            (draw.entity.into(), draw.mesh, draw.material, draw.instances)
+                        }),
+                    );
                 }
                 selected = coverage;
                 break;
@@ -1284,10 +1371,16 @@ fn observe(
         return;
     };
     let previous = Coverage::load(&target.installed.applied);
-    let leased = steady.as_deref().filter(|s| s.is_exclusive(target.eye, &target.installed.packet));
-    let submitted = leased.is_none_or(|s| s.submitted_current(target.eye, &target.installed.packet, &rows));
+    let leased = steady
+        .as_deref()
+        .filter(|s| s.is_exclusive(target.eye, &target.installed.packet));
+    let submitted =
+        leased.is_none_or(|s| s.submitted_current(target.eye, &target.installed.packet, &rows));
     if submitted {
-        target.installed.applied.store(applied as u8, Ordering::Release);
+        target
+            .installed
+            .applied
+            .store(applied as u8, Ordering::Release);
     }
     if submitted && previous != applied {
         info!(

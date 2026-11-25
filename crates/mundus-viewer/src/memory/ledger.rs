@@ -719,7 +719,9 @@ impl Pool {
             mesh: mesh.reserved,
             texture_coverage_need: texture.coverage_need,
             mesh_coverage_need: mesh.coverage_need,
-            confirmed: owners.iter().fold(0u64, |sum, owner| sum.saturating_add(owner.confirmed)),
+            confirmed: owners
+                .iter()
+                .fold(0u64, |sum, owner| sum.saturating_add(owner.confirmed)),
             texture_confirmed: texture.confirmed,
             mesh_confirmed: mesh.confirmed,
             owners,
@@ -951,11 +953,7 @@ impl Account {
             .expect("physical budget enabled");
         let host = state.host_reserved.load(Relaxed);
         let uncredited = backing.uncredited_host(host, observation.host_committed_released);
-        let physical = if self.owns_backing() {
-            gpu_bytes
-        } else {
-            0
-        };
+        let physical = if self.owns_backing() { gpu_bytes } else { 0 };
         let native = backing.budget.available_growth(uncredited, replacement);
         independent.min(
             backing
@@ -991,11 +989,7 @@ impl Account {
     }
 
     fn coverage_need(&self, gpu: u64, host: u64) -> CoverageNeed {
-        let physical = if self.owns_backing() {
-            gpu
-        } else {
-            0
-        };
+        let physical = if self.owns_backing() { gpu } else { 0 };
         CoverageNeed {
             gpu,
             host,

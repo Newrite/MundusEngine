@@ -1398,6 +1398,11 @@ mod tests {
 
         let shadow = &stream.jobs[&Tier { slot: 0, level: 1 }];
         assert_eq!(shadow.allocation.owner, Owner::Shadow);
-        assert!(stream.jobs.values().any(|job| job.allocation.owner == Owner::Visible));
+        assert!(
+            stream
+                .jobs
+                .values()
+                .any(|job| job.allocation.owner == Owner::Visible)
+        );
     }
 }

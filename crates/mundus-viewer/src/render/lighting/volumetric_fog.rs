@@ -1,5 +1,9 @@
 use bevy::{
-    camera::{Hdr, MainPassResolutionOverride, primitives::{Frustum, Sphere}, visibility::RenderLayers},
+    camera::{
+        Hdr, MainPassResolutionOverride,
+        primitives::{Frustum, Sphere},
+        visibility::RenderLayers,
+    },
     core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
     light::{VolumetricFog, VolumetricLight},
     pbr::{

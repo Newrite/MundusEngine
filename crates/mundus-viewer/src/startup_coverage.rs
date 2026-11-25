@@ -248,7 +248,10 @@ impl StartupCoverage {
         self.report.target_ready_ms = Some(ms);
         self.report.target_ready_generation = self.target_generation();
         self.report.target_ready_render_frame = if self.is_material_witness() {
-            self.report.material_witness.as_ref().and_then(|s| s.render_frame)
+            self.report
+                .material_witness
+                .as_ref()
+                .and_then(|s| s.render_frame)
         } else {
             self.report.current.as_ref().and_then(|s| s.render_frame)
         };
@@ -267,7 +270,11 @@ impl StartupCoverage {
         let resolution = if let Some(witness) = &self.report.material_witness {
             witness.resolution
         } else {
-            self.report.current.as_ref().expect("target evaluated").resolution
+            self.report
+                .current
+                .as_ref()
+                .expect("target evaluated")
+                .resolution
         };
         let ticket = Arc::new(ShotTicket::new(entity, generation, route_frame, resolution));
         self.shot = Some(ticket.clone());

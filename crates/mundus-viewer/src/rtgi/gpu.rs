@@ -243,9 +243,7 @@ pub(super) fn update(
     }
     if let Some(frame) = observation.as_deref_mut() {
         frame.update_seen = true;
-        cache
-            .atlas_inventory
-            .observe(&images, &dispatch, frame);
+        cache.atlas_inventory.observe(&images, &dispatch, frame);
     }
     let Some(job) = dispatch
         .0
@@ -623,7 +621,8 @@ fn finish(
         mapped_at_creation: false,
     });
     let has_albedo = trace.albedo.is_some();
-    let timing_offset = times + COUNTER_BYTES as u64 + if has_albedo { EVIDENCE_BYTES as u64 } else { 0 };
+    let timing_offset =
+        times + COUNTER_BYTES as u64 + if has_albedo { EVIDENCE_BYTES as u64 } else { 0 };
     let read = raw.create_buffer(&wgpu::BufferDescriptor {
         label: Some("room ray receipt readback"),
         size: timing_offset + if merged { 16 } else { 0 },
@@ -635,7 +634,13 @@ fn finish(
     encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, times);
     encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, COUNTER_BYTES as u64);
     if let Some(evidence) = &trace.albedo {
-        encoder.copy_buffer_to_buffer(evidence, 0, &read, times + COUNTER_BYTES as u64, EVIDENCE_BYTES as u64);
+        encoder.copy_buffer_to_buffer(
+            evidence,
+            0,
+            &read,
+            times + COUNTER_BYTES as u64,
+            EVIDENCE_BYTES as u64,
+        );
     }
     if merged {
         trace.copy_final_timestamp(encoder, &read, timing_offset);

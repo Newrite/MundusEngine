@@ -8,11 +8,12 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use bevy_grass::{
-    GrassStats, GrassSystems, set_grass_budget,
+    GrassStats, GrassSystems,
     prelude::{
         FarGrassPlugin, GrassField, GrassFieldOverrides, GrassGround, GrassPlugin, GrassSettings,
         GrassStyle,
     },
+    set_grass_budget,
 };
 use mundus_world::{GrassPatch, GrassPatchIndex, TerrainLayout, TerrainPage};
 
@@ -52,7 +53,9 @@ pub(crate) fn install(
         },
         FarGrassPlugin,
     ));
-    let account = app.world().resource::<Memory>()
+    let account = app
+        .world()
+        .resource::<Memory>()
         .account(Consumer::Vegetation, BackingKind::Dedicated);
     set_grass_budget(app, dedicated_render_budget(account));
     if evidence {

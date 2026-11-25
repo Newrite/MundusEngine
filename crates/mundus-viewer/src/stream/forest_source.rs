@@ -820,9 +820,7 @@ impl ForestSourcePartition {
         let peak = self
             .projection_peak_bytes(stream, packet.request())
             .ok_or(Invalid)?;
-        let mut reservation = stream
-            .reserve_forest_host(peak)
-            .ok_or(Budget(peak))?;
+        let mut reservation = stream.reserve_forest_host(peak).ok_or(Budget(peak))?;
         let mut projected = self
             .build_projection(stream, packet, coverage)
             .ok_or(Invalid)?;
@@ -981,13 +979,17 @@ impl ForestSourcePartition {
         mut visit: impl FnMut(Entity, u64) -> bool,
     ) -> Option<&'a PageRoom> {
         let room = self.owner.published(stream, request)?;
-        self.pages.iter().all(|page| {
-            room.resident.get(&page.id).is_some_and(|resident| {
-                let draws = &resident.draws;
-                draws.root == page.root
-                    && (page.partition.is_none() || visit(page.root, draws.mesh_binding_revision))
+        self.pages
+            .iter()
+            .all(|page| {
+                room.resident.get(&page.id).is_some_and(|resident| {
+                    let draws = &resident.draws;
+                    draws.root == page.root
+                        && (page.partition.is_none()
+                            || visit(page.root, draws.mesh_binding_revision))
+                })
             })
-        }).then_some(room)
+            .then_some(room)
     }
 
     /// Resolve current source bindings once at transition time. Dropping this plan

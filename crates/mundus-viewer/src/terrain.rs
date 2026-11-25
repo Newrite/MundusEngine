@@ -1535,7 +1535,10 @@ impl TerrainStream {
                             Visibility::Inherited,
                         ))
                         .id();
-                    commands.run_system_cached_with(spawn_grass, (grass, parent, stream.layers(&r.space)));
+                    commands.run_system_cached_with(
+                        spawn_grass,
+                        (grass, parent, stream.layers(&r.space)),
+                    );
                     parent
                 });
                 let replaced = p.fine.replace(Fine {

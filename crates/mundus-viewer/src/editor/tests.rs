@@ -36,9 +36,7 @@ fn editor_hlod_coalesces_committed_moves_and_waits_for_effective_pages() {
     let recipes = mundus_vfs::Vfs::new(vec![mundus_vfs::Mount::loose(&recipe_root).unwrap()]);
     let recipe = mundus_cook::hlod::HlodCookRecipe::read(&recipes, "recipe.json").unwrap();
     let output = temp.path().join("derived");
-    editor
-        .enable_hlod(recipe, output.clone())
-        .unwrap();
+    editor.enable_hlod(recipe, output.clone()).unwrap();
     let initial = editor.hlod.as_ref().unwrap().request();
     let mut index = SceneIndex::new(Arc::new(editor.world.index().clone()));
     let mut stream = Stream::new(source, Duration::ZERO);
@@ -77,8 +75,14 @@ fn editor_hlod_coalesces_committed_moves_and_waits_for_effective_pages() {
     assert_eq!(moved.id, original.id);
     assert_eq!(moved.pose.translation[0], 1.2);
     use mundus_world::hlod::HlodGroupCell;
-    assert_eq!(HlodGroupCell::for_placement(&original), HlodGroupCell::Cell([-1, 0]));
-    assert_eq!(HlodGroupCell::for_placement(moved), HlodGroupCell::Cell([0, 0]));
+    assert_eq!(
+        HlodGroupCell::for_placement(&original),
+        HlodGroupCell::Cell([-1, 0])
+    );
+    assert_eq!(
+        HlodGroupCell::for_placement(moved),
+        HlodGroupCell::Cell([0, 0])
+    );
 
     let invalid = editor
         .world

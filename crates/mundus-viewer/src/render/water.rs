@@ -85,7 +85,9 @@ struct MirrorProducer {
 
 impl MirrorProducer {
     fn retire(self) -> RetiredTarget {
-        let Self { target, mut lease, .. } = self;
+        let Self {
+            target, mut lease, ..
+        } = self;
         lease.retire();
         RetiredTarget {
             id: target.id(),
@@ -184,12 +186,7 @@ impl Mirror {
         })
     }
 
-    fn suspend(
-        &mut self,
-        eye: Entity,
-        has_receiver: bool,
-        commands: &mut Commands,
-    ) {
+    fn suspend(&mut self, eye: Entity, has_receiver: bool, commands: &mut Commands) {
         if self.owner.take().is_some()
             && let Some((_, _, depth)) = &self.depth
         {
@@ -225,17 +222,21 @@ impl Mirror {
         terrain: &crate::terrain::TerrainStream,
         pilot: &Pilot,
     ) -> Result<ForestCapture, &'static str> {
-        let capture = self.forest_capture().ok_or("no current ordinary mirror camera recipe")?;
+        let capture = self
+            .forest_capture()
+            .ok_or("no current ordinary mirror camera recipe")?;
         let owner = self.owner.as_ref().ok_or("no ordinary mirror owner")?;
         if owner.crossing != pilot.crossings || owner.plane != capture.link.plane_height.to_bits() {
             return Err("current mirror crossing or water plane changed");
         }
-        let room = stream.planar_source_room(
+        let room = stream
+            .planar_source_room(
                 &pilot.space,
                 capture.link.eye,
                 terrain,
                 capture.pose.translation,
-            ).ok_or("current mirror room or terrain is unready")?;
+            )
+            .ok_or("current mirror room or terrain is unready")?;
         if room != owner.room {
             return Err("current mirror room revision changed");
         }
@@ -287,15 +288,18 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
         app.add_systems(Update, screen.after(crate::terrain::update));
     }
     if water.planar_height_meters.is_some() {
-        let memory = app.world().resource::<Memory>()
+        let memory = app
+            .world()
+            .resource::<Memory>()
             .account(Consumer::Reflection, BackingKind::Dedicated);
-        app.insert_resource(Mirror::new(memory, water.planar_forest_hlod)).add_systems(
-            Update,
-            update_demand
-                .after(super::update_views)
-                .in_set(PreparePlanarDemand)
-                .before(crate::stream::update_placement_demand),
-        );
+        app.insert_resource(Mirror::new(memory, water.planar_forest_hlod))
+            .add_systems(
+                Update,
+                update_demand
+                    .after(super::update_views)
+                    .in_set(PreparePlanarDemand)
+                    .before(crate::stream::update_placement_demand),
+            );
         if let Some(policy) = water.compact_planar {
             compact::install(app, policy);
             return;
@@ -304,7 +308,10 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
             render
                 .init_resource::<PlanarTargetEpoch>()
                 .add_systems(RenderStartup, advance_target_epoch)
-                .add_systems(ExtractSchedule, observe_targets.after(AssetExtractionSystems));
+                .add_systems(
+                    ExtractSchedule,
+                    observe_targets.after(AssetExtractionSystems),
+                );
         }
         app.add_systems(
             Update,
@@ -543,17 +550,27 @@ fn update_capture(
         };
         state.budget_denied = false;
         let mut target = Image::new_uninit(
-            Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 },
+            Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
             TextureDimension::D2,
             format,
             RenderAssetUsages::default(),
         );
         target.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING
-            | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+            | TextureUsages::COPY_DST
+            | TextureUsages::RENDER_ATTACHMENT;
         target.texture_descriptor.label = Some("mundus.lighting/reflection/planar_camera_target");
         let target = images.add(target);
         trace!(target_id = ?target.id(), ?size, bytes, "admit planar target");
-        state.producer = Some(MirrorProducer { camera: None, target, size, lease });
+        state.producer = Some(MirrorProducer {
+            camera: None,
+            target,
+            size,
+            lease,
+        });
     }
     if generation_changed {
         state.generation += 1;
@@ -596,7 +613,10 @@ fn update_capture(
     };
     let mut capture = commands.entity(mirror);
     if generation_changed || exterior.is_changed() {
-        if exterior.water.is_some_and(|w| w.planar_shared_directional_shadows) {
+        if exterior
+            .water
+            .is_some_and(|w| w.planar_shared_directional_shadows)
+        {
             capture.insert(bevy::pbr::ShareDirectionalCascades);
         } else {
             capture.remove::<bevy::pbr::ShareDirectionalCascades>();
@@ -720,7 +740,10 @@ fn observe_targets(
     epoch: Res<PlanarTargetEpoch>,
     mut seen_epoch: Local<Option<u64>>,
 ) {
-    if seen_epoch.replace(epoch.0).is_some_and(|previous| previous != epoch.0) {
+    if seen_epoch
+        .replace(epoch.0)
+        .is_some_and(|previous| previous != epoch.0)
+    {
         withdraw_recovered_targets(&mut world, &mut extracted);
     }
     let mut state = world.resource_mut::<Mirror>();

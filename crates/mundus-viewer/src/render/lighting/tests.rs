@@ -5,8 +5,7 @@ use crate::{
     render::PortalEye,
 };
 use bevy::{
-    camera::visibility::RenderLayers,
-    core_pipeline::prepass::DepthPrepass,
+    camera::visibility::RenderLayers, core_pipeline::prepass::DepthPrepass,
     light::CascadeShadowConfig,
 };
 use bevy_water::water::material::StandardWaterMaterial;
@@ -35,10 +34,11 @@ fn depth_normals_only_remove_the_half_ao_owned_prepass() {
         ))
         .id();
     app.update();
-    assert!(app
-        .world()
-        .get::<DepthDerivedAmbientOcclusion>(main)
-        .is_some());
+    assert!(
+        app.world()
+            .get::<DepthDerivedAmbientOcclusion>(main)
+            .is_some()
+    );
     assert!(app.world().get::<NormalPrepass>(main).is_none());
 
     app.world_mut()
@@ -46,14 +46,16 @@ fn depth_normals_only_remove_the_half_ao_owned_prepass() {
         .ambient_occlusion
         .resolution = AmbientOcclusionResolution::Full;
     app.update();
-    assert!(app
-        .world()
-        .get::<ScreenSpaceAmbientOcclusion>(main)
-        .is_some());
-    assert!(app
-        .world()
-        .get::<DepthDerivedAmbientOcclusion>(main)
-        .is_none());
+    assert!(
+        app.world()
+            .get::<ScreenSpaceAmbientOcclusion>(main)
+            .is_some()
+    );
+    assert!(
+        app.world()
+            .get::<DepthDerivedAmbientOcclusion>(main)
+            .is_none()
+    );
     assert!(app.world().get::<NormalPrepass>(main).is_some());
 
     app.world_mut()
@@ -61,28 +63,32 @@ fn depth_normals_only_remove_the_half_ao_owned_prepass() {
         .ambient_occlusion
         .resolution = AmbientOcclusionResolution::Half;
     app.update();
-    assert!(app
-        .world()
-        .get::<DepthDerivedAmbientOcclusion>(main)
-        .is_some());
+    assert!(
+        app.world()
+            .get::<DepthDerivedAmbientOcclusion>(main)
+            .is_some()
+    );
     assert!(app.world().get::<NormalPrepass>(main).is_none());
 
     app.world_mut().entity_mut(main).insert(NormalPrepass);
     app.update();
-    assert!(app
-        .world()
-        .get::<ScreenSpaceAmbientOcclusion>(main)
-        .is_some());
-    assert!(app
-        .world()
-        .get::<DepthDerivedAmbientOcclusion>(main)
-        .is_none());
+    assert!(
+        app.world()
+            .get::<ScreenSpaceAmbientOcclusion>(main)
+            .is_some()
+    );
+    assert!(
+        app.world()
+            .get::<DepthDerivedAmbientOcclusion>(main)
+            .is_none()
+    );
     app.insert_resource(LightingSettings::default());
     app.update();
-    assert!(app
-        .world()
-        .get::<ScreenSpaceAmbientOcclusion>(main)
-        .is_none());
+    assert!(
+        app.world()
+            .get::<ScreenSpaceAmbientOcclusion>(main)
+            .is_none()
+    );
     assert!(app.world().get::<NormalPrepass>(main).is_some());
 }
 
@@ -213,10 +219,11 @@ fn lighting_settings_reach_main_eye_and_authored_sun() {
         .entity_mut(main)
         .insert((Msaa::Off, NormalPrepass));
     app.update();
-    assert!(app
-        .world()
-        .get::<ScreenSpaceAmbientOcclusion>(main)
-        .is_some());
+    assert!(
+        app.world()
+            .get::<ScreenSpaceAmbientOcclusion>(main)
+            .is_some()
+    );
 
     // Existing route controls disable all direct shadows, including the contact refinement.
     app.world_mut()

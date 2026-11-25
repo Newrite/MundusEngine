@@ -388,14 +388,19 @@ fn compact_planar_version<'de, D: Deserializer<'de>>(de: D) -> Result<u32, D::Er
 }
 
 impl ExteriorWater {
-    pub(crate) fn resolve_compact_planar(&mut self, world: &mundus_vfs::Vfs) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn resolve_compact_planar(
+        &mut self,
+        world: &mundus_vfs::Vfs,
+    ) -> Result<(), Box<dyn Error>> {
         const KEY: &str = "settings/compact-planar.json";
         if self.compact_planar.is_some() && self.planar_height_meters.is_none() {
             return Err("compact planar donor requires a configured planar water height".into());
         }
         if self.planar_height_meters.is_some() && self.compact_planar.is_none() {
             self.compact_planar = quality::optional(world, KEY)?
-                .as_deref().map(|bytes| quality::parse(KEY, bytes)).transpose()?;
+                .as_deref()
+                .map(|bytes| quality::parse(KEY, bytes))
+                .transpose()?;
         }
         Ok(())
     }
@@ -407,7 +412,9 @@ impl ExteriorWater {
         const KEY: &str = "settings/planar-mesh-lods.json";
         if self.planar_height_meters.is_some() && self.planar_mesh_lods.is_none() {
             self.planar_mesh_lods = quality::optional(world, KEY)?
-                .as_deref().map(|bytes| quality::parse(KEY, bytes)).transpose()?;
+                .as_deref()
+                .map(|bytes| quality::parse(KEY, bytes))
+                .transpose()?;
         }
         Ok(())
     }
@@ -869,7 +876,9 @@ impl CookedShadowC2Restore {
         upload: CookedShadowUpload,
     ) -> Option<(CookedShadowUpload, CookedShadowUpload)> {
         let raster = upload.raster?;
-        let early = raster.receiver.filter(|receiver| receiver.early_complete_c3)?;
+        let early = raster
+            .receiver
+            .filter(|receiver| receiver.early_complete_c3)?;
         if c3.c2_resident_layers.is_some()
             || c3.c2_in_flight_layers.is_some()
             || c3.c2_read_window_ms.is_some()
@@ -885,8 +894,8 @@ impl CookedShadowC2Restore {
             return None;
         }
         let resolve_bytes = u64::from(early.table_bytes.get()) + 80;
-        let c2_bytes = u64::from(self.atlas_bytes.get())
-            .checked_add(self.source.staging_bytes.get())?;
+        let c2_bytes =
+            u64::from(self.atlas_bytes.get()).checked_add(self.source.staging_bytes.get())?;
         let c3_bytes = u64::from(upload.gpu_bytes.get())
             .checked_sub(c2_bytes)?
             .checked_sub((1 + u64::from(self.linked_mirror)) * resolve_bytes)?;
@@ -1307,9 +1316,11 @@ impl Overrides {
         }) {
             return Err("exterior_water.planar_mesh_lods requires planar_height_meters".into());
         }
-        if settings.exterior_view.water.is_some_and(|water| {
-            water.planar_forest_hlod && water.planar_height_meters.is_none()
-        }) {
+        if settings
+            .exterior_view
+            .water
+            .is_some_and(|water| water.planar_forest_hlod && water.planar_height_meters.is_none())
+        {
             return Err("exterior_water.planar_forest_hlod requires planar_height_meters".into());
         }
         if settings.exterior_view.water.is_some_and(|water| {
@@ -1337,13 +1348,16 @@ impl Overrides {
             water.planar_sealed_terrain_bounds && water.planar_donor_bounds_us.is_none()
         }) {
             return Err(
-                "exterior_water.planar_sealed_terrain_bounds requires planar_donor_bounds_us".into(),
+                "exterior_water.planar_sealed_terrain_bounds requires planar_donor_bounds_us"
+                    .into(),
             );
         }
         if settings.exterior_view.water.is_some_and(|water| {
             water.planar_surface_shadows && water.planar_height_meters.is_none()
         }) {
-            return Err("exterior_water.planar_surface_shadows requires planar_height_meters".into());
+            return Err(
+                "exterior_water.planar_surface_shadows requires planar_height_meters".into(),
+            );
         }
         if settings.exterior_view.water.is_some_and(|water| {
             (water.screen_reflections || water.planar_height_meters.is_some())
@@ -1354,13 +1368,17 @@ impl Overrides {
         if settings.exterior_view.shadows.is_some_and(|shadows| {
             !shadows.local_lod_error_texels.is_finite() || shadows.local_lod_error_texels <= 0.
         }) {
-            return Err("exterior_shadows.local_lod_error_texels must be finite and positive".into());
+            return Err(
+                "exterior_shadows.local_lod_error_texels must be finite and positive".into(),
+            );
         }
         if settings.exterior_view.shadows.is_some_and(|shadows| {
             !shadows.directional_lod_error_texels.is_finite()
                 || shadows.directional_lod_error_texels <= 0.
         }) {
-            return Err("exterior_shadows.directional_lod_error_texels must be finite and positive".into());
+            return Err(
+                "exterior_shadows.directional_lod_error_texels must be finite and positive".into(),
+            );
         }
         if let Some(lod) = &settings.static_shadow_lod {
             if lod.forest_shadow_packet.is_some() && !lod.primary_c3_lod_before_queue {
@@ -1387,12 +1405,18 @@ impl Overrides {
                     return Err("selected_opaque_c3 requires a packed writer, early C3 LOD, early receiver and a bounded GPU partition".into());
                 }
             }
-            if lod.cooked_c2_restore.as_ref().is_some_and(|c2| {
-                c2.source.shadow_tail_retention_bytes.is_some()
-            }) || lod.cooked_restore.as_ref().is_some_and(|restore| {
-                restore.c2_resident_layers.is_some() && restore.shadow_tail_retention_bytes.is_some()
-            }) {
-                return Err("shadow_tail_retention_bytes applies only to a restored C3 source".into());
+            if lod
+                .cooked_c2_restore
+                .as_ref()
+                .is_some_and(|c2| c2.source.shadow_tail_retention_bytes.is_some())
+                || lod.cooked_restore.as_ref().is_some_and(|restore| {
+                    restore.c2_resident_layers.is_some()
+                        && restore.shadow_tail_retention_bytes.is_some()
+                })
+            {
+                return Err(
+                    "shadow_tail_retention_bytes applies only to a restored C3 source".into(),
+                );
             }
             if let Some(c2) = &lod.cooked_c2_restore
                 && lod
@@ -1412,7 +1436,8 @@ impl Overrides {
             }
             if lod.cooked_restore.as_ref().is_some_and(|restore| {
                 restore.c2_resident_layers.is_none()
-                    && (restore.c2_in_flight_layers.is_some() || restore.c2_read_window_ms.is_some())
+                    && (restore.c2_in_flight_layers.is_some()
+                        || restore.c2_read_window_ms.is_some())
             }) {
                 return Err("C2 upload and read window settings require C2 residency".into());
             }
@@ -1750,15 +1775,27 @@ mod tests {
         let directory = temp.path().join("settings");
         fs::create_dir(&directory).unwrap();
         let vfs = mundus_vfs::Vfs::new(vec![mundus_vfs::Mount::loose(temp.path()).unwrap()]);
-        let mut water = ExteriorWater { planar_height_meters: Some(0.), ..Default::default() };
+        let mut water = ExteriorWater {
+            planar_height_meters: Some(0.),
+            ..Default::default()
+        };
         water.resolve_planar_mesh_lods(&vfs).unwrap();
         assert_eq!(water.planar_mesh_lods, None);
         let record = directory.join("planar-mesh-lods.json");
         fs::write(&record, br#"{"enabled":true}"#).unwrap();
         water.resolve_planar_mesh_lods(&vfs).unwrap();
-        assert_eq!(water.planar_mesh_lods, Some(PlanarMeshLodSettings { enabled: true, receipts: false }));
+        assert_eq!(
+            water.planar_mesh_lods,
+            Some(PlanarMeshLodSettings {
+                enabled: true,
+                receipts: false
+            })
+        );
         fs::write(&record, br#"{"unknown":true}"#).unwrap();
-        let control = PlanarMeshLodSettings { enabled: false, receipts: true };
+        let control = PlanarMeshLodSettings {
+            enabled: false,
+            receipts: true,
+        };
         water.planar_mesh_lods = Some(control);
         water.resolve_planar_mesh_lods(&vfs).unwrap();
         assert_eq!(water.planar_mesh_lods, Some(control));
@@ -1768,7 +1805,11 @@ mod tests {
 
     #[test]
     fn local_spot_shadows_are_opt_in_and_allow_zero_depth_only() {
-        let resolve = |json: &[u8]| Overrides::from_json(json).unwrap().resolve(None, false, false);
+        let resolve = |json: &[u8]| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, false)
+        };
         assert!(resolve(br#"{}"#).unwrap().local_spot_shadows.is_none());
         let zero_depth = br#"{"local_spot_shadows":{
             "active_depth_bytes":0,"selection_budget_us":100,"minimum_residency_ms":0,
@@ -1883,7 +1924,10 @@ mod tests {
         .unwrap()
         .lighting
         .volumetric_fog;
-        assert_eq!(quarter.resolution, lighting::VolumetricFogResolution::Quarter);
+        assert_eq!(
+            quarter.resolution,
+            lighting::VolumetricFogResolution::Quarter
+        );
         assert!(quarter.transparent_water);
     }
 
@@ -2085,7 +2129,10 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(opaque.far_opaque_error_texels, Some(0.5));
-        assert!(parse(r#"{"static_shadow_lod":{"max_error_texels":1.0,"far_opaque_error_texels":0}}"#).is_err());
+        assert!(
+            parse(r#"{"static_shadow_lod":{"max_error_texels":1.0,"far_opaque_error_texels":0}}"#)
+                .is_err()
+        );
         assert!(
             parse(r#"{"static_shadow_lod":{"category":"forest-tree","max_error_texels":0.5,"c3_max_error_texels":0}}"#)
                 .is_err()
@@ -2351,7 +2398,13 @@ mod tests {
         assert!(water.screen_reflections);
         assert_eq!(water.screen_history.unwrap().estimated_ns_per_pixel, 4);
         assert_eq!(water.planar_height_meters, Some(0.));
-        assert_eq!(water.planar_mesh_lods, Some(PlanarMeshLodSettings { enabled: true, receipts: false }));
+        assert_eq!(
+            water.planar_mesh_lods,
+            Some(PlanarMeshLodSettings {
+                enabled: true,
+                receipts: false
+            })
+        );
         let shadows = scenic.exterior_view.shadows.unwrap();
         assert_eq!(shadows.cascade_count, 1);
         assert_eq!(shadows.first_cascade_far_meters, 50.0);
@@ -2571,7 +2624,11 @@ mod tests {
 
     #[test]
     fn lighting_allocator_is_an_explicit_timed_route_mode() {
-        let resolve = |json: &[u8], route| Overrides::from_json(json).unwrap().resolve(None, false, route);
+        let resolve = |json: &[u8], route| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, route)
+        };
         assert!(!resolve(br#"{}"#, true).unwrap().lighting_allocator);
         assert!(resolve(br#"{"profiling":{"lighting_allocator":true}}"#, true).is_err());
         let enabled = br#"{"profiling":{"lighting_allocator":true,"gpu_pass_rows":true,"gpu_frame_timing":true}}"#;

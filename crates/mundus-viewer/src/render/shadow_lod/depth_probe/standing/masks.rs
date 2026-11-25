@@ -114,7 +114,9 @@ impl Capture {
             paired,
             cooked,
             stock_only: self.stock_only,
-            camera: main.get::<GlobalTransform>(owner.0).map(GlobalTransform::compute_transform),
+            camera: main
+                .get::<GlobalTransform>(owner.0)
+                .map(GlobalTransform::compute_transform),
         });
     }
 }
@@ -123,13 +125,14 @@ pub(super) fn install(app: &mut SubApp, receipt: Option<PathBuf>, depth: Option<
     let stock_only = depth.is_some()
         && std::env::var_os("MUNDUS_C3_MASK_D32_STOCK_ONLY").as_deref() == Some("1".as_ref());
     if depth.is_some() {
-        app.insert_resource(d32::ControlPipelines::new(stock_only)).add_systems(
-            Render,
-            d32::prepare_opaque_pipelines
-                .after(super::super::super::PrepareShadowLods)
-                .after(super::super::super::prepare_paired)
-                .before(capture),
-        );
+        app.insert_resource(d32::ControlPipelines::new(stock_only))
+            .add_systems(
+                Render,
+                d32::prepare_opaque_pipelines
+                    .after(super::super::super::PrepareShadowLods)
+                    .after(super::super::super::prepare_paired)
+                    .before(capture),
+            );
     }
     app.insert_resource(Capture {
         receipt,
@@ -309,7 +312,12 @@ fn inspect(world: &World, pending: &Pending) -> Option<Inspected> {
                     && let Some(inputs) = &pending.cooked
                 {
                     cases[family as usize].consider(
-                        inputs, family, item, receipt, total, pending.stock_only,
+                        inputs,
+                        family,
+                        item,
+                        receipt,
+                        total,
+                        pending.stock_only,
                     );
                 }
             }

@@ -366,12 +366,7 @@ fn update(
         let generation =
             SceneCubeGeneration::allocate(&mut images, size, center, crate::portal::MAIN_NEAR)
                 .expect("validated cubemap size");
-        let mut target = Image::new_target_texture(
-            size,
-            size,
-            TextureFormat::Rgba16Float,
-            None,
-        );
+        let mut target = Image::new_target_texture(size, size, TextureFormat::Rgba16Float, None);
         target.texture_descriptor.label = Some("mundus.lighting/environment/face_target");
         let target = images.add(target);
         let capture = SceneCubeFace {
@@ -413,7 +408,12 @@ fn update(
         }
         state.serial += 1;
         let id = state.serial;
-        let entity = cam.insert(CaptureOwner { eye: owner.eye, generation: id }).id();
+        let entity = cam
+            .insert(CaptureOwner {
+                eye: owner.eye,
+                generation: id,
+            })
+            .id();
         state.job = Some(Job {
             owner,
             generation,

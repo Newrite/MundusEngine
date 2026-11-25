@@ -106,18 +106,29 @@ impl Window<'_> {
                             return Ok(None);
                         }
                         match store.reopen_canopy(
-                            source, plan, &report.geometry, self.policy.node_tier_grant(),
+                            source,
+                            plan,
+                            &report.geometry,
+                            self.policy.node_tier_grant(),
                         ) {
-                            Ok(Some(canopy)) => { canopies.insert(node, Arc::new(canopy)); }
+                            Ok(Some(canopy)) => {
+                                canopies.insert(node, Arc::new(canopy));
+                            }
                             Ok(None) => {}
-                            Err(error) => bevy::log::debug!(?node, %error, "cached canopy unavailable"),
+                            Err(error) => {
+                                bevy::log::debug!(?node, %error, "cached canopy unavailable")
+                            }
                         }
                     }
                 }
                 Err(error) => bevy::log::debug!(%error, "canopy store unavailable"),
             }
         }
-        Ok(Some(Prepared { report, slabs, canopies }))
+        Ok(Some(Prepared {
+            report,
+            slabs,
+            canopies,
+        }))
     }
 }
 

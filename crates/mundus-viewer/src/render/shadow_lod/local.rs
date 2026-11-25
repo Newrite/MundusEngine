@@ -129,7 +129,13 @@ fn prepare(
             continue;
         };
         choices.add_view(entity);
-        compact.begin_layer(frame.0, entity, light_entity, view.retained_view_entity, phase);
+        compact.begin_layer(
+            frame.0,
+            entity,
+            light_entity,
+            view.retained_view_entity,
+            phase,
+        );
         for ((batch, key), bin) in &phase.non_mesh_items {
             if !commands.is_group(batch.draw_function) {
                 compact.reject_layer(entity);
@@ -175,7 +181,18 @@ fn prepare(
                         .or_else(|| compact.generated_preference(group.source.mesh, error_limit))
                 });
                 compact.prepare(
-                    entity, main, render, light_entity, view.retained_view_entity, batch, key, preferred, &choices, &groups, &meshes, &allocator,
+                    entity,
+                    main,
+                    render,
+                    light_entity,
+                    view.retained_view_entity,
+                    batch,
+                    key,
+                    preferred,
+                    &choices,
+                    &groups,
+                    &meshes,
+                    &allocator,
                 );
             }
         }

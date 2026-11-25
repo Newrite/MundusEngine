@@ -122,7 +122,9 @@ pub(crate) struct Guard {
 
 impl Guard {
     pub(crate) fn admitted(&self, pages: &RayPageSet) -> bool {
-        pages.owns(&self.ticket.set) && self.ticket.ready() && self.ticket.exact_lod0.get() == Some(&true)
+        pages.owns(&self.ticket.set)
+            && self.ticket.ready()
+            && self.ticket.exact_lod0.get() == Some(&true)
     }
     fn matches(
         &self,
@@ -839,7 +841,14 @@ mod tests {
             .get_mut(material)
             .unwrap()
             .base_color_texture = Some(old_texture);
-        for mutation in ["transform", "hidden", "caster_disabled", "skin/instances", "portal", "despawn"] {
+        for mutation in [
+            "transform",
+            "hidden",
+            "caster_disabled",
+            "skin/instances",
+            "portal",
+            "despawn",
+        ] {
             let (set, ticket) = register(&mut render);
             assert!(ticket.accept());
             let mut w = render.resource_mut::<MainWorld>();
@@ -852,7 +861,9 @@ mod tests {
                 "hidden" => {
                     *w.get_mut::<InheritedVisibility>(draw).unwrap() = InheritedVisibility::HIDDEN
                 }
-                "caster_disabled" => { w.entity_mut(draw).insert(NotShadowCaster); }
+                "caster_disabled" => {
+                    w.entity_mut(draw).insert(NotShadowCaster);
+                }
                 "skin/instances" => {
                     w.entity_mut(draw).insert(
                         StaticMeshInstances::new(Arc::from([bevy::math::Affine3A::IDENTITY]))

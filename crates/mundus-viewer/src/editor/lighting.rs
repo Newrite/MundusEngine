@@ -498,7 +498,9 @@ fn save_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::lighting::{AppliedAmbientOcclusion, AppliedLighting, VolumetricFogCapabilities};
+    use crate::config::lighting::{
+        AppliedAmbientOcclusion, AppliedLighting, VolumetricFogCapabilities,
+    };
     use mundus_vfs::{Mount, Vfs};
     use std::{ffi::OsString, fs, io};
 
@@ -702,17 +704,24 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         fs::create_dir(dir.join("settings")).unwrap();
-        fs::write(dir.join("settings/lighting-presets.json"), r#"{
+        fs::write(
+            dir.join("settings/lighting-presets.json"),
+            r#"{
             "version":1, "low":{}, "balanced":{
                 "contact_shadows":{"enabled":true,"linear_steps":37},
                 "raster_shadow_filter":"hardware_2x2"
             }, "high":{}
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         fs::write(dir.join(PROFILE_KEY), r#"{"version":1,"base":"balanced"}"#).unwrap();
         let loose = Vfs::new(vec![Mount::loose(dir).unwrap()]);
         let (_, requested) = QualityProfile::open(&loose, None, None).unwrap();
         assert_eq!(requested.contact_shadows.linear_steps, 37);
-        assert_eq!(requested.raster_shadow_filter, Some(RasterShadowFilter::Hardware2x2));
+        assert_eq!(
+            requested.raster_shadow_filter,
+            Some(RasterShadowFilter::Hardware2x2)
+        );
         for bad in [
             r#"{"version":0,"base":"balanced"}"#,
             r#"{"version":2,"base":"balanced"}"#,

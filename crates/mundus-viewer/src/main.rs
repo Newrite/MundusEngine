@@ -8,13 +8,13 @@ mod forest_spatial;
 mod forest_startup;
 mod forest_tier_startup;
 mod forest_view;
+mod frame_budget;
+mod geometry;
+mod grass;
 mod launch;
 mod local_shadow_motion;
-mod frame_budget;
-mod placement_startup;
-mod geometry;
 mod memory;
-mod grass;
+mod placement_startup;
 mod portal;
 mod render;
 mod residency;
@@ -200,7 +200,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if hlod_editor_base.is_some() && (user_dir.is_none() || hlod_cache.is_none()) {
         return Err("--hlod-editor-base requires --editor and --hlod-cache".into());
     }
-    if user_dir.is_some() && hlod_editor_base.is_none()
+    if user_dir.is_some()
+        && hlod_editor_base.is_none()
         && (hlod_recipe_root.is_some() || hlod_cache.is_some())
     {
         return Err("editor HLOD cache and recipe options require --hlod-editor-base".into());
@@ -265,8 +266,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .as_deref()
         .map(spawn_capture::Fixture::read)
         .transpose()?;
-    let (vfs, mut author, authored_mounts) =
-        launch::open_inputs(&sources, user_dir.as_deref())?;
+    let (vfs, mut author, authored_mounts) = launch::open_inputs(&sources, user_dir.as_deref())?;
     let texture_retention = config::texture_retention::TextureRetention::open(
         &vfs,
         user_dir.as_deref(),
@@ -289,9 +289,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if capture_spawn_wait_sun_fog
         && (!lighting.volumetric_fog.enabled || lighting.volumetric_fog.extinction_per_meter == 0.0)
     {
-        return Err("--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into());
+        return Err(
+            "--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into(),
+        );
     }
-    let mut water_settings = settings.exterior_view.water
+    let mut water_settings = settings
+        .exterior_view
+        .water
         .filter(|water| water.planar_height_meters.is_some() || water.screen_reflections);
     if let Some(water) = &mut water_settings {
         if author.is_none() {
@@ -314,10 +318,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 .chain(hlod_recipe_root.as_deref())
                 .collect();
             let output = mundus_cook::hlod::dedicated_output(cache, authored.iter().copied())?;
-            let forest = mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_editor_optional(
-                &vfs,
-                hlod_recipe_root.as_deref(),
-            )?;
+            let forest =
+                mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_editor_optional(
+                    &vfs,
+                    hlod_recipe_root.as_deref(),
+                )?;
             let recipe = match mundus_cook::hlod::HlodCookRecipe::read_overlay(
                 &vfs,
                 hlod_recipe_root.as_deref(),
@@ -325,7 +330,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             ) {
                 Ok(recipe) => Some(recipe),
                 Err(mundus_world::WorldError::Io { source, .. })
-                    if source.kind() == io::ErrorKind::NotFound && forest.is_some() => None,
+                    if source.kind() == io::ErrorKind::NotFound && forest.is_some() =>
+                {
+                    None
+                }
                 Err(error) => return Err(error.into()),
             };
             let forest = forest
@@ -337,7 +345,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             editor.enable_hlod_products(recipe, forest, output)?;
             editor.attach_hlod_base(pack, source, vfs.clone())?;
         }
-        (Arc::new(editor.world.index().clone()), None, None, None, None)
+        (
+            Arc::new(editor.world.index().clone()),
+            None,
+            None,
+            None,
+            None,
+        )
     } else {
         let base = sources
             .first()
@@ -348,7 +362,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .chain(sources.is_empty().then_some(base))
             .chain(hlod_recipe_root.as_deref())
             .collect();
-        let policy = water_settings.and_then(|water| water.compact_planar).map(|p| p.donor_cache);
+        let policy = water_settings
+            .and_then(|water| water.compact_planar)
+            .map(|p| p.donor_cache);
         if hlod_recipe_root.is_some() && policy.is_none() {
             return Err("game --hlod-recipe-root requires a compact donor cache policy".into());
         }
@@ -361,10 +377,14 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .filter(|policy| forest_tiers.is_some() || !policy.startup_parents().is_empty())
             .map(Arc::new);
         if let Some(tiers) = &forest_tiers {
-            let lower = forest.as_ref().ok_or("forest tiers require the canonical forest packet policy")?;
+            let lower = forest
+                .as_ref()
+                .ok_or("forest tiers require the canonical forest packet policy")?;
             let target = lower.target();
             if tiers.scope() != (target.world.as_str(), target.space.as_str()) {
-                return Err("forest tier and canonical packet policies must select the same room".into());
+                return Err(
+                    "forest tier and canonical packet policies must select the same room".into(),
+                );
             }
         }
         let forest_source = forest.as_ref().map(|policy| {
@@ -376,8 +396,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             }
         });
         let placements = placement_startup::Startup::prepare_game(
-            vfs.clone(), base, &authored, hlod_cache.as_deref(),
-            target.as_ref().map(|t| (t.world.as_str(), t.space.as_str())),
+            vfs.clone(),
+            base,
+            &authored,
+            hlod_cache.as_deref(),
+            target
+                .as_ref()
+                .map(|t| (t.world.as_str(), t.space.as_str())),
             forest_source,
         )?;
         if hlod_cache.is_some() && placements.cut.is_none() {
@@ -387,8 +412,14 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         }
         let donor = if let Some((recipe, policy)) = recipe.zip(policy) {
             Some(render::water::cache::Startup::prepare(
-                placements.cut.as_ref().ok_or("missing packed donor room")?, recipe,
-                placements.products.as_deref().ok_or("missing packed donor store")?, policy)?)
+                placements.cut.as_ref().ok_or("missing packed donor room")?,
+                recipe,
+                placements
+                    .products
+                    .as_deref()
+                    .ok_or("missing packed donor store")?,
+                policy,
+            )?)
         } else {
             None
         };
@@ -406,9 +437,17 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .zip(forest.as_ref())
             .map(|(policy, (lower, output))| (policy, lower.clone(), output.clone()));
         let forest = forest.filter(|(policy, _)| !policy.startup_parents().is_empty());
-        (placements.world.clone(), Some(placements), donor, forest, forest_tiers)
+        (
+            placements.world.clone(),
+            Some(placements),
+            donor,
+            forest,
+            forest_tiers,
+        )
     };
-    let vfs = placements.as_ref().map_or(vfs, |startup| startup.vfs.clone());
+    let vfs = placements
+        .as_ref()
+        .map_or(vfs, |startup| startup.vfs.clone());
     if let Some(lod) = &mut settings.static_shadow_lod
         && let Some(id) = &lod.category
     {
@@ -482,7 +521,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if cooked_restore.is_some()
         && (!vfs.is_packed_snapshot() || author.is_some() || shadow_atlas_export.is_some())
     {
-        return Err("shadow atlas restore requires an immutable packed world without export or editing".into());
+        return Err(
+            "shadow atlas restore requires an immutable packed world without export or editing"
+                .into(),
+        );
     }
     let edit_route = edit_evidence
         .as_deref()
@@ -626,14 +668,17 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         crossings: 0,
         blocked: 0,
     })
-    .insert_resource(texture::TextureStream::new(
-        vfs.clone(),
-        &index.textures,
-        settings.texture,
-        settings.texture_read_ahead,
-        settings.load_delay,
-        output,
-    )?.with_memory(texture_memory))
+    .insert_resource(
+        texture::TextureStream::new(
+            vfs.clone(),
+            &index.textures,
+            settings.texture,
+            settings.texture_read_ahead,
+            settings.load_delay,
+            output,
+        )?
+        .with_memory(texture_memory),
+    )
     .insert_resource(texture_retention)
     .add_systems(
         PostUpdate,
@@ -795,7 +840,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             && shadow_atlas_export.is_none()
             && settings.shadow_mask_bypass_cascade.is_none()
             && settings.ray_irradiance.is_none()
-            && !settings.exterior_view.water.is_some_and(|water| water.planar_height_meters.is_some())
+            && !settings
+                .exterior_view
+                .water
+                .is_some_and(|water| water.planar_height_meters.is_some())
             && settings.static_shadow_lod.as_ref().is_none_or(|lod| {
                 lod.cooked_upload.is_none()
                     && lod.selected_opaque_c3.is_none()
@@ -815,7 +863,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .map(|(config, upload, c2)| {
             let index = app.world().resource::<SceneIndex>().0.clone();
             render::shadow_lod::tile_restore::install(
-                &mut app, config, upload, c2, &vfs, &index, !verify_restored_atlas,
+                &mut app,
+                config,
+                upload,
+                c2,
+                &vfs,
+                &index,
+                !verify_restored_atlas,
             )
         })
         .transpose()
@@ -837,7 +891,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         render::shadow_lod::install(&mut app, policy, terrain_omission, cull_receivers);
     }
     let mut compact_paths = render::shadow_lod::products::Paths {
-        authored: sources.iter().map(|source| source.path().to_owned()).collect(),
+        authored: sources
+            .iter()
+            .map(|source| source.path().to_owned())
+            .collect(),
         prewarmed: sources
             .iter()
             .rev()
@@ -855,10 +912,18 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         compact_paths.prewarmed.push(default_pack);
     }
     compact_paths.authored.extend(
-        user_dir.iter().chain(&hlod_editor_base).chain(&hlod_recipe_root).cloned(),
+        user_dir
+            .iter()
+            .chain(&hlod_editor_base)
+            .chain(&hlod_recipe_root)
+            .cloned(),
     );
     let shadow_policy = settings.exterior_view.shadows.unwrap_or_default();
-    render::shadow_lod::products::install(&mut app, compact_paths, shadow_policy.directional_lod_error_texels);
+    render::shadow_lod::products::install(
+        &mut app,
+        compact_paths,
+        shadow_policy.directional_lod_error_texels,
+    );
     render::shadow_lod::local::install(&mut app, shadow_policy.local_lod_error_texels);
     if let Some(policy) = shadow_policy.mixed_local_seed {
         memory::install_mixed_local_seeds(&mut app, policy);
@@ -903,7 +968,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 )
                     .chain(),
             );
-            if output.is_none() && capture_spawn.is_none() && local_shadow_motion_evidence.is_none() {
+            if output.is_none() && capture_spawn.is_none() && local_shadow_motion_evidence.is_none()
+            {
                 render::viewport_depth::install(&mut app);
                 app.add_systems(
                     PostUpdate,
@@ -1034,7 +1100,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         let directory = flight_evidence
             .as_ref()
             .ok_or("missing atmosphere proof flight directory")?;
-        Some(render::atmosphere_proof::install(&mut app, directory, row.get()))
+        Some(render::atmosphere_proof::install(
+            &mut app,
+            directory,
+            row.get(),
+        ))
     } else {
         None
     };
@@ -1049,13 +1119,19 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         None
     };
     let memory_writer = if settings.lighting_allocator {
-        let directory = flight_evidence.as_deref().ok_or("missing memory evidence directory")?;
-        Some(render::gpu_frame_timing::pass_rows::memory::install(&mut app, directory)?)
+        let directory = flight_evidence
+            .as_deref()
+            .ok_or("missing memory evidence directory")?;
+        Some(render::gpu_frame_timing::pass_rows::memory::install(
+            &mut app, directory,
+        )?)
     } else {
         None
     };
     let shadow_fragment_proof = render::shadow_fragment_proof::install(
-        &mut app, alpha_evidence.as_deref(), settings.gpu_frame_timing || settings.gpu_pass_rows,
+        &mut app,
+        alpha_evidence.as_deref(),
+        settings.gpu_frame_timing || settings.gpu_pass_rows,
     )?;
     let alpha_mask_proof = render::alpha_mask_proof::install(
         &mut app,
@@ -1086,7 +1162,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         writer.join().map_err(|_| "GPU pass writer panicked")??;
     }
     if let Some(writer) = memory_writer {
-        writer.join().map_err(|_| "lighting memory writer panicked")??;
+        writer
+            .join()
+            .map_err(|_| "lighting memory writer panicked")??;
     }
     if let Some(proof) = atmosphere_proof {
         proof.save()?;

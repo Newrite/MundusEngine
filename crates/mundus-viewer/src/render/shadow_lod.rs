@@ -1,35 +1,59 @@
 //! Optional rigid geometry selection for camera-owned far exterior sun cascades.
 pub(crate) mod depth_probe;
-pub(crate) mod products;
 pub(crate) mod local;
 pub(super) mod near_receiver;
+pub(crate) mod products;
 mod tile_arena;
-#[allow(dead_code, reason = "static receiver publication requires a certified overlay")]
+#[allow(
+    dead_code,
+    reason = "static receiver publication requires a certified overlay"
+)]
 mod tile_atlas;
-#[allow(dead_code, reason = "static receiver publication requires a certified overlay")]
+#[allow(
+    dead_code,
+    reason = "static receiver publication requires a certified overlay"
+)]
 mod tile_atlas_gpu;
-#[allow(dead_code, reason = "the tile producer consumes the live atlas after uploader warm-up")]
+#[allow(
+    dead_code,
+    reason = "the tile producer consumes the live atlas after uploader warm-up"
+)]
 mod tile_coverage;
 mod tile_draws;
 pub(crate) mod tile_export;
 mod tile_geometry;
 mod tile_group_proofs;
 mod tile_optics;
-#[allow(dead_code, reason = "the raster producer consumes the acknowledged upload census")]
+#[allow(
+    dead_code,
+    reason = "the raster producer consumes the acknowledged upload census"
+)]
 mod tile_pages;
-#[allow(dead_code, reason = "the raster producer consumes the acknowledged upload census")]
-#[allow(dead_code, reason = "the raster producer consumes prepared current caster generations")]
+#[allow(
+    dead_code,
+    reason = "the raster producer consumes the acknowledged upload census"
+)]
+#[allow(
+    dead_code,
+    reason = "the raster producer consumes prepared current caster generations"
+)]
 mod tile_payload;
 mod tile_pipeline;
 mod tile_producer;
-mod tile_selected;
-#[allow(dead_code, reason = "the complete live overlay owns receiver-table activation")]
+#[allow(
+    dead_code,
+    reason = "the complete live overlay owns receiver-table activation"
+)]
 mod tile_receiver;
 pub(crate) mod tile_restore;
 mod tile_runtime;
+mod tile_selected;
 mod tile_timing;
 mod tile_transfer;
-#[allow(dead_code, reason = "the raster producer consumes the published caster arena")]
+#[allow(
+    dead_code,
+    reason = "the raster producer consumes the published caster arena"
+)]
 mod tile_upload;
 use super::Surface;
 use crate::{
@@ -146,15 +170,19 @@ pub(crate) fn install(
     cull_receivers: bool,
 ) {
     crate::geometry::install_authored_mesh_tracking(app);
-    let spatial_shadows = app.world().get_resource::<crate::config::ExteriorView>()
-        .and_then(|view| view.shadows).is_some_and(|shadows| shadows.forest_hlod.is_some());
+    let spatial_shadows = app
+        .world()
+        .get_resource::<crate::config::ExteriorView>()
+        .and_then(|view| view.shadows)
+        .is_some_and(|shadows| shadows.forest_hlod.is_some());
     let selects_opaque = policy.far_opaque_error_texels.is_some();
     configure_lod_schedule(
         app.sub_app_mut(RenderApp),
         policy.primary_c3_lod_before_queue || spatial_shadows || selects_opaque,
     );
     if terrain_omission {
-        app.sub_app_mut(RenderApp).insert_resource(bevy::pbr::LateDirectionalShadowRefinement);
+        app.sub_app_mut(RenderApp)
+            .insert_resource(bevy::pbr::LateDirectionalShadowRefinement);
         depth_probe::install_terrain_omission(app);
     }
     depth_probe::install(app);
@@ -185,11 +213,16 @@ pub(crate) fn install(
     app.sub_app_mut(RenderApp)
         .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
     if policy.far_cascade_lods || spatial_shadows || selects_opaque {
-        app.sub_app_mut(RenderApp)
-            .add_systems(Render, prepare_main_far.in_set(SelectPrimaryShadowLod).after(prepare));
+        app.sub_app_mut(RenderApp).add_systems(
+            Render,
+            prepare_main_far
+                .in_set(SelectPrimaryShadowLod)
+                .after(prepare),
+        );
     }
     if policy.far_cascade_lods || policy.c3_max_error_texels.is_some() || selects_opaque {
-        app.sub_app_mut(RenderApp).add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
+        app.sub_app_mut(RenderApp)
+            .add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
     }
     if policy.prepares_paired_masks() {
         app.sub_app_mut(RenderApp)
@@ -227,7 +260,10 @@ pub(crate) fn install(
         })
         .init_resource::<StaticMeshShadowLods>()
         .add_systems(ExtractSchedule, extract.in_set(ExtractShadowCandidates));
-    app.sub_app_mut(RenderApp).world_mut().resource_mut::<StaticMeshShadowLods>().register_directional_selector();
+    app.sub_app_mut(RenderApp)
+        .world_mut()
+        .resource_mut::<StaticMeshShadowLods>()
+        .register_directional_selector();
 }
 
 fn extract(
@@ -350,7 +386,9 @@ fn extract(
         );
         cards.declare_category_c2_candidates(c.paired_c2_category.keys().filter_map(|&mesh| {
             let pair = c.paired_sources.get(&mesh)?;
-            c.paired_c2.contains(&mesh).then_some((scope(eye, 2), mesh, pair.certificate))
+            c.paired_c2
+                .contains(&mesh)
+                .then_some((scope(eye, 2), mesh, pair.certificate))
         }));
     }
 }
@@ -632,12 +670,25 @@ fn prepare(
         }
         let (owner, _, assigned) = cameras.iter().find(|(_, id, _)| id.id() == main)?;
         assigned.lights.iter().find_map(|&entity| {
-            let (LightEntity::Directional { light_entity, cascade_index: 3 }, view) =
-                views.get(entity).ok()? else { return None };
+            let (
+                LightEntity::Directional {
+                    light_entity,
+                    cascade_index: 3,
+                },
+                view,
+            ) = views.get(entity).ok()?
+            else {
+                return None;
+            };
             if !owned_fourth_cascade(view.retained_view_entity, main, sun) {
                 return None;
             }
-            let cascade = lights.get(*light_entity).ok()?.cascades.get(&owner)?.get(3)?;
+            let cascade = lights
+                .get(*light_entity)
+                .ok()?
+                .cascades
+                .get(&owner)?
+                .get(3)?;
             Some((entity, view, cascade.texel_size))
         })
     });
@@ -673,15 +724,24 @@ fn set_opaque_error(
     entity: Entity,
     view: &ExtractedView,
 ) {
-    let Some(limit) = c.policy.far_opaque_error_texels else { return };
+    let Some(limit) = c.policy.far_opaque_error_texels else {
+        return;
+    };
     let retained = view.retained_view_entity;
     let main_eye = c.camera_sun.is_some_and(|(main, _)| {
-        retained.auxiliary_entity.is_some_and(|eye| eye.id() == main)
+        retained
+            .auxiliary_entity
+            .is_some_and(|eye| eye.id() == main)
     });
     if main_eye {
         let fixed_geometry = match retained.subview_index {
-            2 => c.policy.cooked_c2_restore.is_some() || c.policy.cooked_restore.as_ref()
-                .is_some_and(|restore| restore.c2_resident_layers.is_some()),
+            2 => {
+                c.policy.cooked_c2_restore.is_some()
+                    || c.policy
+                        .cooked_restore
+                        .as_ref()
+                        .is_some_and(|restore| restore.c2_resident_layers.is_some())
+            }
             3 => c.policy.cooked_upload.is_some() || c.refines_main_c3,
             _ => true,
         };
@@ -742,8 +802,13 @@ fn prepare_main_far(
 ) {
     world.resource_scope(|world, mut choices: Mut<StaticMeshShadowLods>| {
         let c = world.resource::<Candidates>();
-        let Some((main, sun)) = c.camera_sun else { return };
-        if let Some(camera) = cameras.iter(world).find(|(_, view, _, _)| owns_camera(view.retained_view_entity, main)) {
+        let Some((main, sun)) = c.camera_sun else {
+            return;
+        };
+        if let Some(camera) = cameras
+            .iter(world)
+            .find(|(_, view, _, _)| owns_camera(view.retained_view_entity, main))
+        {
             select_far_cascades(world, c, &mut choices, camera, sun, 2..=2);
         }
     });
@@ -769,21 +834,31 @@ fn prepare_far(
             return;
         };
         if let Some(mirror) = linked_mirror_camera(world, main, main_view.0, mirrors) {
-            let first = if c.policy.far_cascade_lods || c.policy.far_opaque_error_texels.is_some() { 2 } else { 3 };
+            let first = if c.policy.far_cascade_lods || c.policy.far_opaque_error_texels.is_some() {
+                2
+            } else {
+                3
+            };
             select_far_cascades(world, c, &mut choices, mirror, sun, first..=3);
         }
     });
 }
 
-fn select_far_cascades(world: &World, c: &Candidates, choices: &mut StaticMeshShadowLods,
-    camera: ShadowCamera<'_>, sun: Entity, indices: std::ops::RangeInclusive<u32>) {
+fn select_far_cascades(
+    world: &World,
+    c: &Candidates,
+    choices: &mut StaticMeshShadowLods,
+    camera: ShadowCamera<'_>,
+    sun: Entity,
+    indices: std::ops::RangeInclusive<u32>,
+) {
     let meshes = world.resource::<RenderAssets<RenderMesh>>();
     let allocator = world.resource::<MeshAllocator>();
     for (view, cascade, texel) in far_cascades(world, camera, sun, indices) {
         // An empty current map explicitly leaves this eye's C2 on its source
         // meshes when the spatial selector owns the cut but Asset LOD is off.
-        let select_asset_lods = c.policy.far_cascade_lods
-            || (cascade == 3 && c.policy.c3_max_error_texels.is_some());
+        let select_asset_lods =
+            c.policy.far_cascade_lods || (cascade == 3 && c.policy.c3_max_error_texels.is_some());
         let added = choices.add_view(view);
         if let Some(extracted) = world.get::<ExtractedView>(view) {
             set_opaque_error(c, choices, view, extracted);
@@ -853,35 +928,30 @@ fn select_view(
     let mut attempted = 0;
     let mut admitted = 0;
     for (i, levels) in &c.assets {
-        select(
-            levels,
-            texel,
-            error_texels,
-            |source, target| {
-                attempted += 1;
-                let accepted = choices.try_insert(view, source, target, meshes, allocator);
-                admitted += usize::from(accepted);
-                if accepted && let Some(frame) = capture_frame {
-                    let error = |id| {
-                        levels
-                            .iter()
-                            .flatten()
-                            .find(|(mesh, _)| *mesh == id)
-                            .unwrap()
-                            .1
-                    };
-                    info!(
-                        "spawn capture shadow mesh_frame={frame} mesh={} cascade=3 source={} effective={} source_error_m={} target_error_m={} texel_m={texel}",
-                        c.policy.mesh_ids[*i],
-                        crate::geometry::handle_text(source),
-                        crate::geometry::handle_text(target),
-                        error(source),
-                        error(target)
-                    );
-                }
-                accepted
-            },
-        );
+        select(levels, texel, error_texels, |source, target| {
+            attempted += 1;
+            let accepted = choices.try_insert(view, source, target, meshes, allocator);
+            admitted += usize::from(accepted);
+            if accepted && let Some(frame) = capture_frame {
+                let error = |id| {
+                    levels
+                        .iter()
+                        .flatten()
+                        .find(|(mesh, _)| *mesh == id)
+                        .unwrap()
+                        .1
+                };
+                info!(
+                    "spawn capture shadow mesh_frame={frame} mesh={} cascade=3 source={} effective={} source_error_m={} target_error_m={} texel_m={texel}",
+                    c.policy.mesh_ids[*i],
+                    crate::geometry::handle_text(source),
+                    crate::geometry::handle_text(target),
+                    error(source),
+                    error(target)
+                );
+            }
+            accepted
+        });
     }
     if let Some(frame) = c.capture_frame {
         info!(

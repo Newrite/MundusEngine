@@ -421,7 +421,10 @@ fn extract(
                 break;
             }
         }
-        if upload.admission.retry_bytes.is_none() && !state.preparing.is_empty() && state.preparing.len() == state.targets.len() {
+        if upload.admission.retry_bytes.is_none()
+            && !state.preparing.is_empty()
+            && state.preparing.len() == state.targets.len()
+        {
             let active = Arc::new(SelectedOpaqueCohort::new(
                 std::mem::take(&mut state.preparing),
                 limit,

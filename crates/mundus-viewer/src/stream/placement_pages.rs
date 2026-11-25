@@ -1607,7 +1607,9 @@ pub(super) fn schedule(
             let available = jobs - stream.page_work.loads.len();
             for page in candidates.by_ref() {
                 if current.includes(page.bounds)
-                    || attempted.as_ref().is_some_and(|volume| volume.includes(page.bounds))
+                    || attempted
+                        .as_ref()
+                        .is_some_and(|volume| volume.includes(page.bounds))
                 {
                     foreground.push(page);
                     if foreground.len() == available {
@@ -2504,11 +2506,11 @@ mod tests {
 
     #[test]
     fn loose_editor_shares_page_cuts_and_reuses_grouped_draws_across_pose_history() {
+        use super::super::authoring::tests::{test_app, until};
         use bevy::{
             light::shadow_spatial::ShadowCasterPage,
             transform::{TransformPlugin, TransformSystems},
         };
-        use super::super::authoring::tests::{test_app, until};
         use std::{fs, path::Path};
 
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");

@@ -775,7 +775,8 @@ mod tests {
                     .collect(),
             ))
         };
-        let ordinary = Startup::prepare(mounts(&[&base]), &base, &[&base], None, None, None).unwrap();
+        let ordinary =
+            Startup::prepare(mounts(&[&base]), &base, &[&base], None, None, None).unwrap();
         assert!(ordinary.cut.is_none());
         assert!(
             mounts(&[&base])
@@ -878,12 +879,14 @@ mod tests {
         let coincident = packed("coincident", &[(scene, "new scene"), (&index, "new index")]);
         let mounts = Vfs::new(vec![base.clone(), coincident]);
         assert!(
-            selected_rooms(&world, &mounts, Some(budget), &[]).unwrap()["observatory"].contains(&index)
+            selected_rooms(&world, &mounts, Some(budget), &[]).unwrap()["observatory"]
+                .contains(&index)
         );
         let body_only = packed("body-only", &[(&body, "orphan")]);
         let mounts = Vfs::new(vec![base, body_only]);
         assert!(
-            selected_rooms(&world, &mounts, Some(budget), &[]).unwrap()["observatory"].contains(&body)
+            selected_rooms(&world, &mounts, Some(budget), &[]).unwrap()["observatory"]
+                .contains(&body)
         );
     }
 }

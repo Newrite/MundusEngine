@@ -46,7 +46,8 @@ struct Owner {
 
 #[derive(Clone)]
 struct Geometry {
-    caster_receiver_region: Option<std::sync::Arc<bevy::light::shadow_spatial::ProjectedShadowReceivers>>,
+    caster_receiver_region:
+        Option<std::sync::Arc<bevy::light::shadow_spatial::ProjectedShadowReceivers>>,
     owner: Owner,
     corners: [Vec3; 8],
     stock: Mat4,
@@ -83,7 +84,11 @@ impl Geometry {
         let pixel_guard_m = corners[4].distance(corners[7]) / owner.viewport.x as f32
             + corners[4].distance(corners[5]) / owner.viewport.y as f32;
         let xy = (filter_texels * texel + bias_m + pixel_guard_m) * (2. / width);
-        let margin = Vec3::new(xy, xy, (bias_m + pixel_guard_m) * guarded.clip_from_cascade.z_axis.z);
+        let margin = Vec3::new(
+            xy,
+            xy,
+            (bias_m + pixel_guard_m) * guarded.clip_from_cascade.z_axis.z,
+        );
         let geometry = Self {
             caster_receiver_region: None,
             owner,

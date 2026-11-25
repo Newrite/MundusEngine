@@ -847,14 +847,22 @@ impl TextureStream {
         let mut changes = Vec::new();
         let [main_floor, reflected_floor] = forest_floors;
         let floor = |slot: usize| {
-            main_floor.and_then(|floors| floors.get(&slot)).copied()
-                .max(reflected_floor.and_then(|floors| floors.get(&slot)).copied())
+            main_floor
+                .and_then(|floors| floors.get(&slot))
+                .copied()
+                .max(
+                    reflected_floor
+                        .and_then(|floors| floors.get(&slot))
+                        .copied(),
+                )
         };
         let extra = main_floor
             .into_iter()
             .flat_map(|floors| floors.keys())
             .chain(
-                reflected_floor.into_iter().flat_map(|floors| floors.keys())
+                reflected_floor
+                    .into_iter()
+                    .flat_map(|floors| floors.keys())
                     .filter(|&slot| main_floor.is_none_or(|floors| !floors.contains_key(slot))),
             )
             .filter(|&slot| !projected.textures.contains_key(slot));
@@ -865,10 +873,7 @@ impl TextureStream {
                 .map_or((None, None), |pixels| (pixels.main_room(), pixels.portal));
             let meta = &self.metadata[slot];
             let mut next = Demand::default();
-            for (main, size) in [
-                (true, main_pixels.max(floor(slot))),
-                (false, portal_pixels),
-            ] {
+            for (main, size) in [(true, main_pixels.max(floor(slot))), (false, portal_pixels)] {
                 if let Some(size) = size {
                     next.add(main, size, meta.mip(size));
                 }
@@ -1111,7 +1116,10 @@ impl TextureStream {
     }
 
     fn reclaim_memory(&mut self) {
-        let pressure = self.memory.as_ref().map_or(0, crate::memory::Account::pressure);
+        let pressure = self
+            .memory
+            .as_ref()
+            .map_or(0, crate::memory::Account::pressure);
         if pressure == 0 {
             return;
         }
@@ -1123,7 +1131,10 @@ impl TextureStream {
             self.held_textures.nonterminal -= usize::from(!old.tier.terminal);
             self.retire(old, Retire::OrdinaryPressure);
         } else if let Some(slot) = self.idle_shadow_tails.slots.pop() {
-            let old = self.resident.remove(&slot).expect("resident idle mask tail");
+            let old = self
+                .resident
+                .remove(&slot)
+                .expect("resident idle mask tail");
             self.idle_shadow_tails.bytes -= old.tier.bytes;
             self.idle_shadow_tails.nonterminal -= usize::from(!old.tier.terminal);
             self.retire(old, Retire::ShadowPressure);

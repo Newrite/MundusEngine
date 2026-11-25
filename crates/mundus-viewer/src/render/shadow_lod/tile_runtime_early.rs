@@ -792,7 +792,10 @@ fn cascade(
     index: u32,
 ) -> Option<ShadowOverlayView> {
     let lights = world.get::<ViewLightEntities>(camera)?;
-    let eye = world.get::<ExtractedView>(camera)?.retained_view_entity.main_entity;
+    let eye = world
+        .get::<ExtractedView>(camera)?
+        .retained_view_entity
+        .main_entity;
     let mut matching = lights.lights.iter().filter_map(|&entity| {
         let view = ShadowOverlayView::current(world, entity)?;
         (view.retained.main_entity.id() == sun

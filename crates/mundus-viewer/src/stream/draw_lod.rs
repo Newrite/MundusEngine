@@ -144,11 +144,7 @@ pub(super) struct SpatialDraw {
 }
 
 impl SpatialDraw {
-    pub fn new(
-        bounds: Aabb,
-        widths: Vec3,
-        count: u32,
-    ) -> Self {
+    pub fn new(bounds: Aabb, widths: Vec3, count: u32) -> Self {
         let mut draw = Self {
             bounds: [Vec3::ZERO; 2],
             widths: Vec3::ZERO,

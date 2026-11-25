@@ -537,7 +537,8 @@ fn capture(
         exit.write(AppExit::error());
         return;
     }
-    if proof.stage == 27 && proof.frames >= 8
+    if proof.stage == 27
+        && proof.frames >= 8
         && let Some(witness) = &proof.shadow_draws
     {
         witness.request(scene.link.mirror, scene.blocker);
@@ -948,13 +949,15 @@ fn capture(
                 commands.entity(scene.blocker).insert(Visibility::Visible);
                 if proof.shadow_draws.is_some() {
                     // Keep this real caster queued for the distant cascade receipt.
-                    commands.entity(scene.blocker)
+                    commands
+                        .entity(scene.blocker)
                         .insert(bevy::camera::visibility::NoFrustumCulling);
                 }
             }
             28 => {
                 if proof.shadow_draws.is_some() {
-                    commands.entity(scene.blocker)
+                    commands
+                        .entity(scene.blocker)
                         .remove::<bevy::camera::visibility::NoFrustumCulling>();
                 }
                 commands
@@ -1068,11 +1071,15 @@ fn capture(
                     })));
             }
             42 => {
-                commands.entity(scene.blocker).insert(MeshMaterial3d(materials.add(StandardMaterial::default())));
+                commands
+                    .entity(scene.blocker)
+                    .insert(MeshMaterial3d(materials.add(StandardMaterial::default())));
             }
             43 => {
                 let sun = suns.single().expect("fixture sun");
-                commands.entity(sun).insert(Transform::IDENTITY.looking_to(-Vec3::new(-2.5, 0.4, 1.6), Vec3::Y));
+                commands
+                    .entity(sun)
+                    .insert(Transform::IDENTITY.looking_to(-Vec3::new(-2.5, 0.4, 1.6), Vec3::Y));
             }
             _ => {
                 exit.write(AppExit::Success);

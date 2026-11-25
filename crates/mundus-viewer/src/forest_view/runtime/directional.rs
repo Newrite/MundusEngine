@@ -1,7 +1,7 @@
 //! Independently choose whole directional groups from the shared forest bank.
 
-mod capture;
 mod canopy;
+mod capture;
 pub(super) mod visibility;
 
 use std::{

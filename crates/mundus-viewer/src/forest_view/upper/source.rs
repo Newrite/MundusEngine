@@ -187,8 +187,7 @@ impl SlabPartitions {
             census,
         } = completed;
         let parent = slab.packet().parent();
-        let Some(reservation) = stream.retain_forest_host(census.retained_bytes as u64)
-        else {
+        let Some(reservation) = stream.retain_forest_host(census.retained_bytes as u64) else {
             self.blocked.insert(parent);
             bevy::log::debug!(
                 ?parent,

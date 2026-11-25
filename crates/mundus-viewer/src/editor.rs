@@ -218,7 +218,10 @@ impl Editor {
     pub(crate) fn enable_hlod_products(
         &mut self,
         recipe: Option<mundus_cook::hlod::HlodCookRecipe>,
-        forest: Option<(mundus_cook::hlod::forest_packets::ForestPacketPolicy, PathBuf)>,
+        forest: Option<(
+            mundus_cook::hlod::forest_packets::ForestPacketPolicy,
+            PathBuf,
+        )>,
         output: PathBuf,
     ) -> Result<(), WorldError> {
         if self.hlod.is_some() {

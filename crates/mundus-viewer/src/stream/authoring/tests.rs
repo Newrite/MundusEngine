@@ -42,10 +42,18 @@ fn authored_pose_edit_rebuilds_only_the_affected_static_instance_group() {
     assert_eq!(plan.groups.len(), 2);
     let snapshot = DrawSnapshot {
         layout: Some(Arc::new(DrawLayout::new(&plan))),
-        poses: plan.groups.iter().map(|group| group.instances.pose_lifetime()).collect(),
+        poses: plan
+            .groups
+            .iter()
+            .map(|group| group.instances.pose_lifetime())
+            .collect(),
         ray: None,
     };
-    assert!(snapshot.refresh_batches(&prepared.records, &index.0).is_empty());
+    assert!(
+        snapshot
+            .refresh_batches(&prepared.records, &index.0)
+            .is_empty()
+    );
 
     prepared.records[1].pose.translation[0] = 260.0;
     let mut updates = snapshot.refresh_batches(&prepared.records, &index.0);

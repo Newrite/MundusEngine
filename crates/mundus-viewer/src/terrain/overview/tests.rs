@@ -250,7 +250,10 @@ fn initial_main_cover_publishes_before_full_view_readiness() {
     f.upload(1, 0, true);
     f.poll();
     assert!(f.terrain.initial_cover_available("yard", root));
-    assert!(!f.terrain.initial_cover_available("yard", Entity::PLACEHOLDER));
+    assert!(
+        !f.terrain
+            .initial_cover_available("yard", Entity::PLACEHOLDER)
+    );
     assert!(!f.terrain.rooms["yard"].ready);
 }
 

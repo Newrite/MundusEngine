@@ -22,11 +22,12 @@ use bevy::{
     diagnostic::FrameCount,
     ecs::system::SystemParam,
     pbr::{
-        ForestDirectionalCuts, PlanarBinding, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
-        PrepareStaticMeshInstances, PrepareStockPlanarLods, RequestStaticMeshPrimary, StaticMeshCutScope,
-        StaticMeshInstanceBuffers, StaticMeshPacketPhases, StaticMeshPrimaryCut,
-        StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
-        StaticMeshRangeFrontier, StaticMeshSourceRecipes, StaticMeshSubmittedCover,
+        ForestDirectionalCuts, PlanarBinding, PlanarWaterCapture, PlanarWaterLink,
+        PlanarWaterReceiver, PrepareStaticMeshInstances, PrepareStockPlanarLods,
+        RequestStaticMeshPrimary, StaticMeshCutScope, StaticMeshInstanceBuffers,
+        StaticMeshPacketPhases, StaticMeshPrimaryCut, StaticMeshPrimaryIntent,
+        StaticMeshPrimaryPacket, StaticMeshPrimarySteady, StaticMeshRangeFrontier,
+        StaticMeshSourceRecipes, StaticMeshSubmittedCover,
     },
     prelude::*,
     render::{
@@ -68,8 +69,7 @@ use super::{
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope, ForestRuntime,
     PendingCut, PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
-    directional,
-    grazing, mirror,
+    directional, grazing, mirror,
     models::{GeometryGate, ModelProbe, Models},
     promotion::{ExtractedPreview, Preview},
 };
@@ -243,7 +243,9 @@ impl Attachment {
 }
 
 pub(super) fn install(app: &mut App, trace: bool) {
-    let directional_policy = app.world().get_resource::<ExteriorView>()
+    let directional_policy = app
+        .world()
+        .get_resource::<ExteriorView>()
         .and_then(|view| view.shadows)
         .and_then(|shadows| shadows.forest_hlod);
     crate::geometry::install_authored_mesh_tracking(app);

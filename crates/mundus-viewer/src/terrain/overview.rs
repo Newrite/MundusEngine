@@ -596,7 +596,10 @@ impl Overview {
         self.rooms.get(space).is_some_and(|(root, cut)| {
             *root == room.root
                 && (!cut.active.is_empty()
-                    || cut.proposal.as_ref().is_none_or(|p| !p.admitted && p.held_at.is_some()))
+                    || cut
+                        .proposal
+                        .as_ref()
+                        .is_none_or(|p| !p.admitted && p.held_at.is_some()))
         })
     }
 

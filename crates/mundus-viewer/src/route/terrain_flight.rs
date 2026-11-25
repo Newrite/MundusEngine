@@ -334,8 +334,7 @@ impl FlightPath {
             return Err(INVALID_PATH);
         }
         if let Some(span) = camera.span {
-            const INVALID_SPAN: &str =
-                "--flight-span-meters must span at least one terrain page and fit within the full flight route";
+            const INVALID_SPAN: &str = "--flight-span-meters must span at least one terrain page and fit within the full flight route";
             if camera.profile.is_standing() {
                 return Err("--flight-span-meters requires a moving flight profile");
             }
@@ -672,22 +671,32 @@ impl TerrainFlightRoute {
             setup["receiver_fixture"] = serde_json::to_value(fixture)?;
             setup["receiver_fixture_pose"] = serde_json::to_value(pose(fixture.camera()))?;
         }
-        let (standing_hold, standing_depth_after) = if let Some(seconds) = std::env::var_os("MUNDUS_STATIC_SUN_OPTICAL_HOLD_SECONDS") {
-            let seconds: u64 = seconds.to_str().ok_or("invalid optical hold seconds")?.parse()?;
-            if camera.profile != FlightProfile::ValleyStill || !(16..=120).contains(&seconds) {
-                return Err("the optical proof hold requires valley-still and 16–120 seconds".into());
-            }
-            (Duration::from_secs(seconds), Duration::from_secs(seconds - 6))
-        } else {
-            (STANDING_HOLD, Duration::from_secs(4))
-        };
+        let (standing_hold, standing_depth_after) =
+            if let Some(seconds) = std::env::var_os("MUNDUS_STATIC_SUN_OPTICAL_HOLD_SECONDS") {
+                let seconds: u64 = seconds
+                    .to_str()
+                    .ok_or("invalid optical hold seconds")?
+                    .parse()?;
+                if camera.profile != FlightProfile::ValleyStill || !(16..=120).contains(&seconds) {
+                    return Err(
+                        "the optical proof hold requires valley-still and 16–120 seconds".into(),
+                    );
+                }
+                (
+                    Duration::from_secs(seconds),
+                    Duration::from_secs(seconds - 6),
+                )
+            } else {
+                (STANDING_HOLD, Duration::from_secs(4))
+            };
         let standing_events = if camera.profile.is_standing() {
             setup["hold_seconds"] = serde_json::json!(standing_hold.as_secs());
             if let Some(hold) = camera.west_hold {
                 setup["west_hold_seconds"] = serde_json::json!(hold.0.as_secs());
             }
             if standing_hold != STANDING_HOLD {
-                setup["depth_capture_after_seconds"] = serde_json::json!(standing_depth_after.as_secs());
+                setup["depth_capture_after_seconds"] =
+                    serde_json::json!(standing_depth_after.as_secs());
             }
             let mut file = BufWriter::new(File::create(directory.join("standing_events.csv"))?);
             writeln!(file, "flight_row,elapsed_ms,event,hold,direction,cut")?;
@@ -1318,7 +1327,10 @@ impl TerrainFlightRoute {
                     "accepted" if allowed => self.last_progress = Instant::now(),
                     "held" if !allowed => {}
                     "stationary" => {}
-                    _ => return Err(format!("flight motion guard disagreed with coverage ({outcome}, allowed={allowed})").into()),
+                    _ => return Err(format!(
+                        "flight motion guard disagreed with coverage ({outcome}, allowed={allowed})"
+                    )
+                    .into()),
                 }
                 if !captured && x == self.path.midpoint() {
                     self.request_capture(commands, camera.translation, None)?;
@@ -1629,7 +1641,10 @@ mod tests {
         sample.placement_ready = true;
         assert!(hold.observe_pose(proposed, &sample, before).is_err());
         assert_eq!(hold.observe_pose(proposed, &sample, proposed), Ok(true));
-        assert_eq!(hold.boundary(Instant::now(), STANDING_HOLD), Some("hold_started"));
+        assert_eq!(
+            hold.boundary(Instant::now(), STANDING_HOLD),
+            Some("hold_started")
+        );
         sample.turn_ready = false;
         assert!(hold.observe_pose(proposed, &sample, before).is_err());
     }
@@ -1664,7 +1679,13 @@ mod tests {
         let fixture = ReceiverFixture::read(&fixture, &space).unwrap();
         let witness = fixture.material_witness.as_ref().unwrap();
         assert_eq!(witness.placement, "streaming-prop-000410");
-        assert_eq!(witness.page, mundus_world::PlacementPageId { cell: [7, 22], shard: 0 });
+        assert_eq!(
+            witness.page,
+            mundus_world::PlacementPageId {
+                cell: [7, 22],
+                shard: 0
+            }
+        );
         assert_eq!(fixture.camera().translation.to_array(), fixture.eye);
     }
 
@@ -1721,10 +1742,16 @@ mod tests {
                 let now = observed + Duration::from_secs(u64::from(number) * 13);
                 assert_eq!(hold.boundary(now, STANDING_HOLD), Some("hold_started"));
                 assert_eq!(
-                    hold.boundary(now + STANDING_HOLD - Duration::from_millis(1), STANDING_HOLD),
+                    hold.boundary(
+                        now + STANDING_HOLD - Duration::from_millis(1),
+                        STANDING_HOLD
+                    ),
                     None
                 );
-                assert_eq!(hold.boundary(now + STANDING_HOLD, STANDING_HOLD), Some("hold_finished"));
+                assert_eq!(
+                    hold.boundary(now + STANDING_HOLD, STANDING_HOLD),
+                    Some("hold_finished")
+                );
                 eyes.push(eye);
             }
             directions.push(eyes);
@@ -1763,11 +1790,15 @@ mod tests {
             assert_eq!(path.max_step, full.max_step);
             assert_eq!(path.sweep_top, full.sweep_top);
             assert_eq!(
-                path.step(west, Leg(1), false, f32::MAX, camera).translation.x,
+                path.step(west, Leg(1), false, f32::MAX, camera)
+                    .translation
+                    .x,
                 west + path.max_step,
             );
             assert_eq!(
-                path.step(east, Leg(2), false, f32::MAX, camera).translation.x,
+                path.step(east, Leg(2), false, f32::MAX, camera)
+                    .translation
+                    .x,
                 east - path.max_step,
             );
             assert_eq!(path.endpoint(Leg(1)), east);
@@ -1776,7 +1807,9 @@ mod tests {
         for span in [-1., 0., 7.99, 456.001, f64::NAN, f64::INFINITY] {
             assert!(read(span).is_err());
         }
-        let standing = FlightProfile::ValleyStill.with_pitch(None).with_span(Some(128.));
+        let standing = FlightProfile::ValleyStill
+            .with_pitch(None)
+            .with_span(Some(128.));
         assert!(FlightPath::new(&space, layout, standing).is_err());
     }
 
@@ -1999,7 +2032,9 @@ mod tests {
             );
             assert_eq!(setup["span_meters"], serde_json::json!(span));
             assert_eq!(
-                setup.get("requested_span_meters").and_then(serde_json::Value::as_f64),
+                setup
+                    .get("requested_span_meters")
+                    .and_then(serde_json::Value::as_f64),
                 camera.span,
             );
             assert_eq!(

@@ -162,10 +162,13 @@ impl ControlPipelines {
             });
             cache.queue_render_pipeline(control)
         });
-        self.variants.insert(id, Controls {
-            opaque: cache.queue_render_pipeline(opaque),
-            all_discard,
-        });
+        self.variants.insert(
+            id,
+            Controls {
+                opaque: cache.queue_render_pipeline(opaque),
+                all_discard,
+            },
+        );
     }
 }
 
@@ -756,7 +759,11 @@ struct DepthReadback {
 }
 
 impl DepthReadback {
-    fn new(device: &RenderDevice, [width, height]: [u32; 2], arms: u64) -> Result<Self, &'static str> {
+    fn new(
+        device: &RenderDevice,
+        [width, height]: [u32; 2],
+        arms: u64,
+    ) -> Result<Self, &'static str> {
         let row_bytes = width.checked_mul(4).ok_or("invalid depth width")?;
         let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let stride = row_bytes

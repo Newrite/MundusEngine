@@ -18,8 +18,8 @@ use bevy::{
     material::OpaqueRendererMethod,
     math::Affine3A,
     pbr::{
-        ForestDirectionalAlpha, ForestDirectionalModel, OpaqueShadowSource, PrepareStaticMeshInstances,
-        StaticMeshCanonicalRows, StaticMeshInstanceBuffers,
+        ForestDirectionalAlpha, ForestDirectionalModel, OpaqueShadowSource,
+        PrepareStaticMeshInstances, StaticMeshCanonicalRows, StaticMeshInstanceBuffers,
         StaticMeshInstanceRange, StaticMeshInstances,
     },
     prelude::*,
@@ -114,23 +114,26 @@ impl ModelAllocation {
         }
         let alpha = match (self.recipe.alpha, image) {
             (BaseAlpha::Opaque {}, _) => ForestDirectionalAlpha::Opaque,
-            (BaseAlpha::Mask { cutoff }, ModelImage::Texture(image, texture)) =>
-                ForestDirectionalAlpha::Mask { image, texture, cutoff_bits: cutoff.to_bits() },
+            (BaseAlpha::Mask { cutoff }, ModelImage::Texture(image, texture)) => {
+                ForestDirectionalAlpha::Mask {
+                    image,
+                    texture,
+                    cutoff_bits: cutoff.to_bits(),
+                }
+            }
             _ => return None,
         };
-        (canonical.row_count() == self.rows).then(|| {
-            ForestDirectionalModel {
-                authored_binding: self.authored_binding,
-                storage: self.storage.into(),
-                source: OpaqueShadowSource {
-                    mesh: self.mesh.id(),
-                    material: self.material.id(),
-                    members: self.rows,
-                },
-                poses: poses.clone(),
-                canonical,
-                alpha,
-            }
+        (canonical.row_count() == self.rows).then(|| ForestDirectionalModel {
+            authored_binding: self.authored_binding,
+            storage: self.storage.into(),
+            source: OpaqueShadowSource {
+                mesh: self.mesh.id(),
+                material: self.material.id(),
+                members: self.rows,
+            },
+            poses: poses.clone(),
+            canonical,
+            alpha,
         })
     }
 
