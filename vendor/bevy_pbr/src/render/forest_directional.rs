@@ -26,6 +26,9 @@ use std::sync::{
 mod queue;
 pub use queue::{LateDirectionalShadowRefinement, QueuedDirectionalForest};
 pub(crate) use queue::DrawQueuedDirectionalForest;
+#[path = "forest_directional_canopy.rs"]
+mod canopy;
+pub use canopy::{ForestCanopyGeometry, ForestCanopySource, ForestDirectionalCanopy, ForestDirectionalCanopyOffer};
 
 /// Shared model storage, equivalent to the current ordinary canonical rows.
 pub struct ForestDirectionalModel {
@@ -223,12 +226,30 @@ impl ForestDirectionalOrder {
 pub struct ForestDirectionalCuts {
     max_source_draws: usize,
     offers: Vec<ForestDirectionalOffer>,
+    canopies: Vec<ForestDirectionalCanopyOffer>,
 }
 
 impl ForestDirectionalCuts {
     pub fn replace(&mut self, max_source_draws: usize, offers: Vec<ForestDirectionalOffer>) {
         self.max_source_draws = max_source_draws;
         self.offers = offers;
+    }
+
+    pub fn replace_canopies(&mut self, canopies: Vec<ForestDirectionalCanopyOffer>) {
+        self.canopies = canopies;
+    }
+
+    fn canopies_for(
+        &self,
+        view: RetainedViewEntity,
+        clip_from_world: [u32; 16],
+    ) -> impl Iterator<Item = &ForestDirectionalCanopyOffer> {
+        self.canopies.iter().filter(move |offer| {
+            view.subview_index == 3
+                && Some(offer.eye) == view.auxiliary_entity
+                && offer.sun == view.main_entity
+                && offer.clip_from_world == clip_from_world
+        })
     }
 
     fn offers_for(

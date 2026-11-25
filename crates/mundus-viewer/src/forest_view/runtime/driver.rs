@@ -284,7 +284,14 @@ pub(super) fn install(app: &mut App, trace: bool) {
             ),
         );
     if directional_policy.is_some() {
+        let account = app.world().resource::<crate::memory::Memory>().account(
+            crate::memory::Consumer::Shadow,
+            crate::memory::BackingKind::Dedicated,
+        );
         app.sub_app_mut(RenderApp)
+            .insert_resource(bevy::pbr::ForestCanopyGeometry::new(
+                crate::memory::dedicated_render_budget(account),
+            ))
             .init_resource::<ForestDirectionalCuts>()
             .add_systems(ExtractSchedule, directional::extract);
     }
@@ -506,6 +513,7 @@ fn update(
                         models: &driver.models,
                         stream: &input.stream,
                         geometry: &input.geometry,
+                        index: &input.index,
                     },
                 ),
                 _ => directional::Demand::default(),

@@ -1,0 +1,342 @@
+//! A region's immutable crown mesh and the exact stock rows it can replace.
+
+use super::*;
+use bevy_asset::{Handle, load_embedded_asset};
+use bevy_math::{Mat4, Vec3};
+use bevy_mesh::VertexBufferLayout;
+use bevy_render::{
+    dedicated_memory::{DedicatedGpuBudget, DedicatedGpuReservation},
+    render_resource::{
+        BufferInitDescriptor, BufferUsages, CompareFunction, DepthBiasState, DepthStencilState,
+        PrimitiveState, StencilState, VertexAttribute, VertexFormat, VertexState,
+    },
+    renderer::RenderQueue,
+};
+use std::collections::BTreeMap;
+
+/// A current masked material covered by an opaque canopy product.
+pub struct ForestCanopySource {
+    pub members: Box<[ForestShadowMember]>,
+    pub alpha: ForestDirectionalAlpha,
+    pub layers: RenderLayers,
+}
+
+/// Certified source coverage is independent of the proxy's single physical row.
+pub struct ForestDirectionalCanopy {
+    pub(super) sources: Box<[ForestCanopySource]>,
+    fingerprint: [u8; 32],
+    bytes: Arc<[u8]>,
+    index_offset: u64,
+    index_count: u32,
+    min_texel: f64,
+    light_elevation: [f64; 2],
+    pub receipt: Arc<ForestDirectionalReceipt>,
+}
+
+impl ForestDirectionalCanopy {
+    /// The ordered logical runs come from the current cooked canopy product.
+    /// The upload contains world-space float32x3 positions followed by u32 indices.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "complete regional source and geometry certificate"
+    )]
+    pub fn new(
+        sources: Box<[ForestCanopySource]>,
+        roster: &StaticMeshStockRoster,
+        logical: &[(AssetId<StandardMaterial>, StaticMeshCanonicalRows)],
+        fingerprint: [u8; 32],
+        bytes: Arc<[u8]>,
+        vertex_count: u32,
+        index_count: u32,
+        min_texel: f64,
+        light_elevation: [f64; 2],
+        receipt: Arc<ForestDirectionalReceipt>,
+    ) -> Option<Self> {
+        let mut ids = MainEntityHashSet::default();
+        let index_offset = u64::from(vertex_count) * 12;
+        let [min, max] = light_elevation;
+        if vertex_count < 3
+            || index_count == 0
+            || !index_count.is_multiple_of(3)
+            || index_offset + u64::from(index_count) * 4 != bytes.len() as u64
+            || !min_texel.is_finite()
+            || min_texel <= 0.
+            || !(0. ..=90.).contains(&min)
+            || !(min..=90.).contains(&max)
+            || sources.iter().any(|source| {
+                let Some(first) = source.members.first() else {
+                    return true;
+                };
+                !matches!(source.alpha, ForestDirectionalAlpha::Mask { .. })
+                    || source.members.iter().any(|member| {
+                        !ids.insert(member.main)
+                            || member.poses.is_none()
+                            || member.source.material != first.source.material
+                            || !roster.binding(
+                                member.main,
+                                member.source.material,
+                                member.source.members,
+                            )
+                    })
+            })
+            || ids.is_empty()
+            || !roster.permits(&ids)
+            || !roster.matches_rows(logical.iter().map(|(material, rows)| (*material, rows)))
+        {
+            return None;
+        }
+        Some(Self {
+            sources,
+            fingerprint,
+            bytes,
+            index_offset,
+            index_count,
+            min_texel,
+            light_elevation,
+            receipt,
+        })
+    }
+
+    pub(super) fn index_count(&self) -> u32 {
+        self.index_count
+    }
+
+    pub(super) fn eligible(&self, world: &World, stamp: &ShadowOverlayView) -> Option<()> {
+        let clip = Mat4::from_cols_array(&stamp.clip_from_world.map(f32::from_bits));
+        let projection = clip.transpose();
+        let [width, height] = stamp.size;
+        let x = 2. / (projection.x_axis.truncate().length() * width as f32);
+        let y = 2. / (projection.y_axis.truncate().length() * height as f32);
+        let LightEntity::Directional { light_entity, .. } = world.get::<LightEntity>(stamp.view)?
+        else {
+            return None;
+        };
+        let light = world.get::<ExtractedDirectionalLight>(*light_entity)?;
+        let up = light.transform.back().dot(Vec3::Y);
+        let elevation = f64::from(up.clamp(-1., 1.)).asin().to_degrees();
+        (x.is_finite()
+            && y.is_finite()
+            && f64::from(x.min(y)) >= self.min_texel
+            && (self.light_elevation[0]..=self.light_elevation[1]).contains(&elevation))
+        .then_some(())
+    }
+}
+
+/// The canopy offer is tied to one exact physical C3 projection.
+pub struct ForestDirectionalCanopyOffer {
+    pub eye: MainEntity,
+    pub sun: MainEntity,
+    pub clip_from_world: [u32; 16],
+    pub canopy: Arc<ForestDirectionalCanopy>,
+}
+
+/// Resident opaque region meshes use the shared shadow memory account.
+#[derive(Resource)]
+pub struct ForestCanopyGeometry {
+    budget: DedicatedGpuBudget,
+    resident: BTreeMap<[u8; 32], Arc<Resident>>,
+    pipeline: Option<CachedRenderPipelineId>,
+    uploaded: bool,
+}
+
+pub(super) struct Resident {
+    pub(super) buffer: Buffer,
+    pub(super) index_offset: u64,
+    pub(super) index_count: u32,
+    _reservation: DedicatedGpuReservation,
+}
+
+impl ForestCanopyGeometry {
+    pub fn new(budget: DedicatedGpuBudget) -> Self {
+        Self {
+            budget,
+            resident: BTreeMap::new(),
+            pipeline: None,
+            uploaded: false,
+        }
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        world: &World,
+        requested: impl Iterator<Item = [u8; 32]> + Clone,
+    ) {
+        self.uploaded = false;
+        if self.budget.pressure() > 0 {
+            self.resident
+                .retain(|key, _| requested.clone().any(|request| &request == key));
+        }
+        if self.budget.pressure() > 0 {
+            self.resident.clear();
+        }
+        if let Some(queue) = world.get_resource::<RenderQueue>() {
+            self.budget.fence_retired(queue);
+        }
+    }
+
+    pub(super) fn pipeline(
+        &mut self,
+        world: &World,
+    ) -> Option<(CachedRenderPipelineId, RenderPipeline)> {
+        let cache = world.get_resource::<PipelineCache>()?;
+        let prepass = world.get_resource::<PrepassPipeline>()?;
+        if !prepass.depth_clip_control_supported {
+            return None;
+        }
+        let id = match self.pipeline {
+            Some(id) => id,
+            None => {
+                let shader: Handle<Shader> =
+                    load_embedded_asset!(world, "forest_directional_canopy.wesl");
+                let id = cache.queue_render_pipeline(RenderPipelineDescriptor {
+                    label: Some("directional_canopy_depth".into()),
+                    layout: vec![prepass.view_layout_no_motion_vectors.clone()],
+                    vertex: VertexState {
+                        shader,
+                        buffers: vec![VertexBufferLayout {
+                            array_stride: 12,
+                            step_mode: VertexStepMode::Vertex,
+                            attributes: vec![VertexAttribute {
+                                format: VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            }],
+                        }],
+                        ..Default::default()
+                    },
+                    primitive: PrimitiveState {
+                        cull_mode: Some(Face::Back),
+                        unclipped_depth: true,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(DepthStencilState {
+                        format: CORE_3D_SHADOW_MAP_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(CompareFunction::GreaterEqual),
+                        stencil: StencilState::default(),
+                        bias: DepthBiasState::default(),
+                    }),
+                    ..Default::default()
+                });
+                self.pipeline = Some(id);
+                id
+            }
+        };
+        Some((id, cache.get_render_pipeline(id)?.clone()))
+    }
+
+    pub(super) fn resident(
+        &mut self,
+        device: &RenderDevice,
+        canopy: &ForestDirectionalCanopy,
+    ) -> Option<Arc<Resident>> {
+        if let Some(resident) = self.resident.get(&canopy.fingerprint) {
+            return Some(resident.clone());
+        }
+        if self.uploaded
+            || self.budget.pressure() > 0
+            || canopy.bytes.len() as u64 > device.limits().max_buffer_size
+        {
+            return None;
+        }
+        let mut reservation = self.budget.reserve(canopy.bytes.len() as u64)?;
+        reservation.begin_allocation();
+        let buffer = device.create_buffer_with_data(&BufferInitDescriptor {
+            label: Some("regional canopy shadow geometry"),
+            contents: &canopy.bytes,
+            usage: BufferUsages::VERTEX | BufferUsages::INDEX,
+        });
+        let retired = buffer.clone();
+        reservation.destroy_after_use(move || retired.destroy());
+        reservation.confirm();
+        let resident = Arc::new(Resident {
+            buffer,
+            index_offset: canopy.index_offset,
+            index_count: canopy.index_count,
+            _reservation: reservation,
+        });
+        self.resident.insert(canopy.fingerprint, resident.clone());
+        self.uploaded = true;
+        Some(resident)
+    }
+}
+
+impl ForestDirectionalCanopyOffer {
+    pub(super) fn fingerprint(&self) -> [u8; 32] {
+        self.canopy.fingerprint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        StaticMeshCanonicalRun, StaticMeshCoverageBasis, StaticMeshCoverageSlab,
+        StaticMeshStockCoverage,
+    };
+
+    #[test]
+    fn canopy_requires_complete_masked_stock_rows_and_a_separate_physical_mesh() {
+        let basis = StaticMeshCoverageBasis::new(Box::new([StaticMeshCoverageSlab {
+            identity: [7; 32],
+            rows: 8.try_into().unwrap(),
+        }]))
+        .unwrap();
+        let rows = |end| {
+            StaticMeshCanonicalRows::new(
+                &basis,
+                Box::new([StaticMeshCanonicalRun {
+                    slab: 0,
+                    rows: 0..end,
+                }]),
+            )
+            .unwrap()
+        };
+        let mut world = World::new();
+        let draw = world.spawn_empty().id();
+        let material = AssetId::default();
+        let stock = StaticMeshStockRoster::new(Box::new([StaticMeshStockCoverage {
+            draw: draw.into(),
+            material,
+            rows: rows(8),
+        }]))
+        .unwrap();
+        let poses: Arc<[Affine3A]> = Arc::from([Affine3A::IDENTITY; 8]);
+        let mask = ForestDirectionalAlpha::Mask {
+            image: AssetId::default(),
+            texture: TextureId::new(),
+            cutoff_bits: 0.5_f32.to_bits(),
+        };
+        let offer = |alpha, selected_rows, count| {
+            ForestDirectionalCanopy::new(
+                Box::new([ForestCanopySource {
+                    members: Box::new([ForestShadowMember {
+                        main: draw.into(),
+                        render: draw,
+                        source: OpaqueShadowSource {
+                            mesh: AssetId::default(),
+                            material,
+                            members: 8,
+                        },
+                        poses: Some(Arc::downgrade(&poses)),
+                    }]),
+                    alpha,
+                    layers: RenderLayers::default(),
+                }]),
+                &stock,
+                &[(material, rows(selected_rows))],
+                [1; 32],
+                Arc::from([0; 48]),
+                3,
+                count,
+                6.,
+                [5., 60.],
+                Arc::default(),
+            )
+        };
+        assert!(offer(mask, 8, 3).is_some());
+        assert!(offer(mask, 7, 3).is_none());
+        assert!(offer(mask, 8, 4).is_none());
+        assert!(offer(ForestDirectionalAlpha::Opaque, 8, 3).is_none());
+    }
+}

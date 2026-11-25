@@ -1,0 +1,366 @@
+//! Join a current canopy product to whole masked stock draws before extraction.
+
+use super::*;
+use bevy::{
+    pbr::{
+        ForestCanopySource, ForestDirectionalCanopy, ForestDirectionalCanopyOffer,
+        StaticMeshCanonicalRows,
+    },
+    tasks::{IoTaskPool, Task, block_on, poll_once},
+};
+use mundus_world::{
+    WorldError,
+    hlod::{HlodRequest, forest_canopy::ForestCanopyProxy},
+};
+
+use crate::memory::{BackingKind, Consumer, Lease, Memory};
+
+use super::super::super::upper::{
+    Material, material_from_bucket,
+    models::{ModelImage, material_image},
+};
+use super::super::{canonical::CanonicalSlabs, driver::stable_root, source::SourceRoster};
+
+#[derive(Default)]
+pub(super) struct Regions {
+    plans: BTreeMap<HlodNode, Arc<Plan>>,
+    views: BTreeMap<DirectionalForestPass, Vec<Arc<Plan>>>,
+}
+
+impl Regions {
+    pub(super) fn begin(&mut self) {
+        self.views.clear();
+    }
+
+    pub(super) fn select(
+        &mut self,
+        view: DirectionalForestView,
+        bands: HlodDistanceBands,
+        input: &Inputs<'_>,
+        slabs: &mut BTreeSet<HlodNode>,
+    ) {
+        if !view.pass.is_main() || view.pass.cascade != 3 {
+            return;
+        }
+        let mut candidates: Vec<_> = input
+            .tiers
+            .canopies
+            .iter()
+            .filter_map(|(&node, product)| {
+                let tier = input.tiers.plans.get(&node)?;
+                let bounds = tier.bounds()?;
+                let distance = HlodDistance::to_bounds(view.position, bounds).ok()?;
+                let retained = self
+                    .plans
+                    .get(&node)
+                    .is_some_and(|plan| plan.receipt.frame().is_some());
+                (view.intersects(bounds)
+                    && bands.band(node.level()).wants_proxy(distance, retained))
+                .then_some((node, product))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(node, _)| (std::cmp::Reverse(node.level()), *node));
+        let offered = self.views.entry(view.pass).or_default();
+        for (node, product) in candidates {
+            let root = stable_root(node);
+            let Some(shape) = SourceShape::proxies(root, [node], input.tiers) else {
+                continue;
+            };
+            slabs.extend(shape.requests());
+            let cached = self.plans.get(&node).filter(|old| {
+                old.product.fingerprint() == product.fingerprint()
+                    && old.product.request() == input.tiers.request
+                    && old.source.matches_window(input.tiers)
+                    && old.source.current(input.stream, input.tiers.request)
+            });
+            if let Some(plan) = cached {
+                offered.push(plan.clone());
+            } else if let Some(plan) = Plan::new(root, product.clone(), &shape, input).map(Arc::new)
+            {
+                self.plans.insert(node, plan.clone());
+                offered.push(plan);
+            }
+        }
+    }
+
+    pub(super) fn finish(&mut self) {
+        let views = &self.views;
+        self.plans.retain(|node, _| {
+            views
+                .values()
+                .flatten()
+                .any(|plan| plan.product.node() == *node)
+        });
+    }
+
+    pub(super) fn current(&self, pass: DirectionalForestPass) -> impl Iterator<Item = &Plan> {
+        self.views.get(&pass).into_iter().flatten().map(Arc::as_ref)
+    }
+}
+
+pub(super) struct Plan {
+    pub(super) product: Arc<ForestCanopyProxy>,
+    source: SourceRoster,
+    logical: Vec<(AssetId<StandardMaterial>, StaticMeshCanonicalRows)>,
+    materials: BTreeMap<AssetId<StandardMaterial>, Material>,
+    stock: StaticMeshStockRoster,
+    selected: BTreeSet<Entity>,
+    receipt: Arc<ForestDirectionalReceipt>,
+}
+
+impl Plan {
+    fn new(
+        root: HlodNode,
+        product: Arc<ForestCanopyProxy>,
+        shape: &SourceShape,
+        input: &Inputs<'_>,
+    ) -> Option<Self> {
+        let tier = input.tiers.plans.get(&product.node())?;
+        if tier.request() != product.request() {
+            return None;
+        }
+        let basis = CanonicalSlabs::from_receipts(root, input.tiers, tier.slabs().iter().copied())?;
+        let source = input
+            .source
+            .roster(shape, &basis, input.stream, input.tiers.request)?;
+        let mut recipes = Vec::new();
+        let mut logical = Vec::new();
+        for &ordinal in &product.source_draws {
+            let draw = tier.draws().get(ordinal as usize)?;
+            let run = draw.runs.first()?;
+            let slab = tier.slabs().get(run.slab as usize)?;
+            let slab = HlodNode::new(HlodLevel::Cell256, slab.cell).ok()?;
+            let bucket = input
+                .tiers
+                .slabs
+                .get(&slab)?
+                .packet()
+                .buckets()
+                .iter()
+                .find(|bucket| {
+                    bucket.parent.rows.start <= run.rows.start
+                        && bucket.parent.rows.end >= run.rows.end
+                        && bucket.material_fingerprint == draw.binding.material
+                })?;
+            recipes.push(material_from_bucket(bucket, input.index)?);
+            logical.push(
+                basis.rows(
+                    draw.runs
+                        .iter()
+                        .map(|run| (&tier.slabs()[run.slab as usize], run.rows.clone())),
+                )?,
+            );
+        }
+        let (stock, materials) = source.canopy_stock(&logical)?;
+        let mut by_material = BTreeMap::new();
+        for (&asset, recipe) in materials.iter().zip(recipes) {
+            if by_material
+                .insert(asset, recipe)
+                .is_some_and(|old| old != recipe)
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            product,
+            source,
+            logical: materials.into_iter().zip(logical).collect(),
+            materials: by_material,
+            selected: stock.draws().map(|draw| draw.id()).collect(),
+            stock,
+            receipt: Arc::default(),
+        })
+    }
+
+    pub(super) fn offer(
+        &self,
+        view: DirectionalForestView,
+        live: &capture::Live,
+        layers: &RenderLayers,
+        bytes: Arc<[u8]>,
+    ) -> Option<ForestDirectionalCanopyOffer> {
+        let proxy = &self.product;
+        let mesh = &proxy.mesh;
+        let bounds = Bounds {
+            min: core::array::from_fn(|axis| mesh.origin[axis] + mesh.bounds.min[axis]),
+            max: core::array::from_fn(|axis| mesh.origin[axis] + mesh.bounds.max[axis]),
+        };
+        if proxy.request() != live.request || !view.intersects(bounds) {
+            return None;
+        }
+        let mut by_material = BTreeMap::<_, Vec<_>>::new();
+        for draw in
+            self.source
+                .source_inputs_for_stock(live.stream, live.request, &self.selected)?
+        {
+            if live.geometry.shadow_mesh_bytes_tainted(draw.mesh_slot?) {
+                return None;
+            }
+            let poses = draw.poses?;
+            let source = OpaqueShadowSource {
+                mesh: draw.mesh?,
+                material: draw.material,
+                members: draw.instances,
+            };
+            let (_, _, _, _, _, _, actual_layers) = live.stock.get(draw.entity).ok()?;
+            if actual_layers.unwrap_or_default() != layers {
+                return None;
+            }
+            by_material
+                .entry(draw.material)
+                .or_default()
+                .push(ForestShadowMember {
+                    main: draw.entity.into(),
+                    render: capture::stock_render(live.stock, draw.entity, &poses, source).ok()?,
+                    source,
+                    poses: Some(poses),
+                });
+        }
+        let sources = by_material
+            .into_iter()
+            .map(|(material, members)| {
+                let recipe = *self.materials.get(&material)?;
+                let mundus_world::BaseAlpha::Mask { cutoff } = recipe.alpha else {
+                    return None;
+                };
+                let ModelImage::Texture(image, texture) =
+                    material_image(recipe, material, live.textures, live.materials)?
+                else {
+                    return None;
+                };
+                Some(ForestCanopySource {
+                    members: members.into_boxed_slice(),
+                    alpha: bevy::pbr::ForestDirectionalAlpha::Mask {
+                        image,
+                        texture,
+                        cutoff_bits: cutoff.to_bits(),
+                    },
+                    layers: layers.clone(),
+                })
+            })
+            .collect::<Option<Box<[_]>>>()?;
+        let canopy = ForestDirectionalCanopy::new(
+            sources,
+            &self.stock,
+            &self.logical,
+            proxy.fingerprint().digest,
+            bytes,
+            mesh.vertices,
+            mesh.indices,
+            proxy.quality.min_world_units_per_texel,
+            proxy.quality.light_elevation_degrees,
+            self.receipt.clone(),
+        )?;
+        Some(ForestDirectionalCanopyOffer {
+            eye: view.pass.eye.into(),
+            sun: view.pass.sun.into(),
+            clip_from_world: view.clip_from_world,
+            canopy: Arc::new(canopy),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Loader {
+    generation: Option<HlodRequest>,
+    worker: Option<([u8; 32], Task<Result<Loaded, WorldError>>)>,
+    loaded: BTreeMap<[u8; 32], Loaded>,
+    failed: BTreeSet<[u8; 32]>,
+}
+
+struct Loaded {
+    bytes: Arc<[u8]>,
+    _lease: Lease,
+}
+
+impl Loader {
+    pub(super) fn begin(&mut self, request: HlodRequest) {
+        if self.generation != Some(request) {
+            *self = Self {
+                generation: Some(request),
+                ..Self::default()
+            };
+        }
+        if let Some((key, worker)) = &mut self.worker
+            && let Some(result) = block_on(poll_once(worker))
+        {
+            let key = *key;
+            self.worker = None;
+            match result {
+                Ok(loaded) => {
+                    debug!(canopy = ?key, bytes = loaded.bytes.len(), "regional canopy payload ready");
+                    self.loaded.insert(key, loaded);
+                }
+                Err(error) => {
+                    debug!(canopy = ?key, %error, "regional canopy payload unavailable");
+                    self.failed.insert(key);
+                }
+            }
+        }
+    }
+
+    pub(super) fn loaded(&self, product: &ForestCanopyProxy) -> Option<Arc<[u8]>> {
+        Some(
+            self.loaded
+                .get(&product.fingerprint().digest)?
+                .bytes
+                .clone(),
+        )
+    }
+
+    pub(super) fn request(
+        &mut self,
+        startup: &ForestTierStartup,
+        memory: &Memory,
+        demand: BTreeMap<[u8; 32], Arc<ForestCanopyProxy>>,
+    ) {
+        let account = memory.account(Consumer::Shadow, BackingKind::Dedicated);
+        if account.pressure() > 0 {
+            self.loaded.retain(|key, _| demand.contains_key(key));
+        }
+        if self.worker.is_some() || account.pressure() > 0 {
+            return;
+        }
+        for (key, proxy) in demand {
+            if self.loaded.contains_key(&key) || self.failed.contains(&key) {
+                continue;
+            }
+            let bytes = proxy.mesh.body.len;
+            let Some(host_peak) = bytes.checked_mul(3) else {
+                continue;
+            };
+            let Some(mut lease) = account.reserve_staged(0, host_peak, 0) else {
+                continue;
+            };
+            let reader = startup.canopy_reader();
+            self.worker = Some((
+                key,
+                IoTaskPool::get().spawn(async move {
+                    let geometry = reader.read(&proxy)?;
+                    let mut data = Vec::with_capacity(bytes as usize);
+                    for position in geometry.positions {
+                        for (offset, origin) in position.into_iter().zip(proxy.mesh.origin) {
+                            let position = offset + origin;
+                            if !position.is_finite() {
+                                return Err(WorldError::Invalid(
+                                    "regional canopy world position is out of range".into(),
+                                ));
+                            }
+                            data.extend_from_slice(&position.to_le_bytes());
+                        }
+                    }
+                    for index in geometry.indices {
+                        data.extend_from_slice(&index.to_le_bytes());
+                    }
+                    let bytes = Arc::<[u8]>::from(data);
+                    lease.confirm_upload(bytes.len() as u64, 0);
+                    Ok(Loaded {
+                        bytes,
+                        _lease: lease,
+                    })
+                }),
+            ));
+            break;
+        }
+    }
+}

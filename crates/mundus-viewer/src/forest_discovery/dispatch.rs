@@ -275,6 +275,12 @@ pub(crate) struct DirectionalForestPass {
     mirror_revision: Option<u64>,
 }
 
+impl DirectionalForestPass {
+    pub(crate) fn is_main(self) -> bool {
+        self.mirror_revision.is_none()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DirectionalForestView {
     pub(crate) pass: DirectionalForestPass,

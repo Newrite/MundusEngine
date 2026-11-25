@@ -1,6 +1,7 @@
 //! Independently choose whole directional groups from the shared forest bank.
 
 mod capture;
+mod canopy;
 pub(super) mod visibility;
 
 use std::{
@@ -10,7 +11,7 @@ use std::{
 };
 
 use bevy::{
-    camera::visibility::VisibilityRange,
+    camera::visibility::{RenderLayers, VisibilityRange},
     diagnostic::FrameCount,
     light::NotShadowCaster,
     math::Affine3A,
@@ -63,6 +64,7 @@ pub(super) struct Directional {
     incumbents: BTreeMap<(DirectionalForestPass, HlodNode), Arc<Cut>>,
     groups: BTreeMap<HlodNode, Arc<Group>>,
     refused: BTreeMap<(DirectionalForestPass, HlodNode), u32>,
+    canopy: canopy::Regions,
 }
 
 // Give a smaller ready branch time to submit before retrying an unprofitable
@@ -108,6 +110,7 @@ pub(super) struct Inputs<'a> {
     pub(super) models: &'a Models,
     pub(super) stream: &'a Stream,
     pub(super) geometry: &'a MeshStream,
+    pub(super) index: &'a crate::SceneIndex,
 }
 
 impl Directional {
@@ -124,9 +127,11 @@ impl Directional {
         let mut cuts = BTreeMap::new();
         let mut incumbents = BTreeMap::new();
         let mut asked = BTreeSet::new();
+        self.canopy.begin();
         self.refused
             .retain(|_, refused| frame.wrapping_sub(*refused) < REFUSAL_RETRY_FRAMES);
         for view in views {
+            self.canopy.select(view, bands, input, &mut demand.slabs);
             let started = Instant::now();
             let mut visited = 0;
             let mut offered = 0;
@@ -288,6 +293,7 @@ impl Directional {
                 selection_us = started.elapsed().as_micros() as u64,
                 "directional forest selection");
         }
+        self.canopy.finish();
         self.cuts = cuts;
         self.incumbents = incumbents;
         self.groups.retain(|node, _| asked.contains(node));
@@ -443,6 +449,7 @@ type Stock<'w, 's> = Query<
         &'static InheritedVisibility,
         &'static Mesh3d,
         &'static MeshMaterial3d<StandardMaterial>,
+        Option<&'static RenderLayers>,
     ),
     (
         Without<NotShadowCaster>,
@@ -511,16 +518,19 @@ pub(super) fn extract(
     geometry: Extract<Res<MeshStream>>,
     textures: Extract<Res<TextureStream>>,
     materials: Extract<Res<Assets<StandardMaterial>>>,
+    memory: Extract<Res<crate::memory::Memory>>,
     stock: Extract<Stock>,
     storage: Extract<capture::Storage>,
     mut cuts: ResMut<ForestDirectionalCuts>,
     mut rejections: Local<ExtractionRejections>,
+    mut canopy_loader: Local<canopy::Loader>,
 ) {
     let Some(policy) = driver.directional_policy() else {
         return;
     };
     let limit = policy.max_source_draws.get() as usize;
     let mut offers = Vec::new();
+    let mut canopy_offers = Vec::new();
     if let Some(scope) = startup.request_scope(&stream) {
         let live = capture::Live {
             stream: &stream,
@@ -532,6 +542,9 @@ pub(super) fn extract(
             materials: &materials,
         };
         let mut groups = BTreeMap::new();
+        let mut demand = BTreeMap::new();
+        canopy_loader.begin(scope.request);
+        let layers = stream.layers(&scope.source.space().id);
         for view in views.current(&scope) {
             let mut remaining = limit;
             let mut checked = BTreeSet::new();
@@ -618,10 +631,19 @@ pub(super) fn extract(
                     standby,
                 });
             }
+            for canopy in driver.directional().canopy.current(view.pass) {
+                demand.insert(canopy.product.fingerprint().digest, canopy.product.clone());
+                let Some(bytes) = canopy_loader.loaded(&canopy.product) else { continue };
+                if let Some(offer) = canopy.offer(view, &live, &layers, bytes) {
+                    canopy_offers.push(offer);
+                }
+            }
             debug!(?view.pass, bounded_source_checks = limit - remaining, certified, reused, "directional forest extraction");
         }
+        canopy_loader.request(&startup, &memory, demand);
     }
     cuts.replace(limit, offers);
+    cuts.replace_canopies(canopy_offers);
 }
 
 #[cfg(test)]

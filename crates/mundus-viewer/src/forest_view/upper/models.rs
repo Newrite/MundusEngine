@@ -255,7 +255,7 @@ pub(in crate::forest_view) enum ModelImage {
 
 pub(in crate::forest_view) fn material_image(
     recipe: Material,
-    material: &Handle<StandardMaterial>,
+    material: impl Into<AssetId<StandardMaterial>>,
     textures: &TextureStream,
     materials: &Assets<StandardMaterial>,
 ) -> Option<ModelImage> {

@@ -58,6 +58,7 @@ pub use forest_shadow_packet::{ForestShadowHeld, ForestShadowMember, ForestShado
 #[path = "forest_directional.rs"]
 mod forest_directional;
 pub use forest_directional::{
+    ForestCanopyGeometry, ForestCanopySource, ForestDirectionalCanopy, ForestDirectionalCanopyOffer,
     ForestDirectionalAlpha, ForestDirectionalCuts, ForestDirectionalGroup,
     ForestDirectionalModel, ForestDirectionalOffer, ForestDirectionalOrder, ForestDirectionalReceipt,
     ForestDirectionalSelection, LateDirectionalShadowRefinement, QueuedDirectionalForest,

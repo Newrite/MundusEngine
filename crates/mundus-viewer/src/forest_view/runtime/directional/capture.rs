@@ -103,13 +103,13 @@ impl Certified {
     }
 }
 
-fn stock_render(
+pub(super) fn stock_render(
     stock: &Stock,
     entity: Entity,
     poses: &Weak<[Affine3A]>,
     source: OpaqueShadowSource,
 ) -> Result<Entity, Rejection> {
-    let (render, rows, pose, visible, mesh, material) = stock
+    let (render, rows, pose, visible, mesh, material, _) = stock
         .get(entity)
         .map_err(|_| Rejection::StockQuery(entity))?;
     if !visible.get() {

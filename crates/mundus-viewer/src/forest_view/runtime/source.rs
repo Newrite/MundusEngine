@@ -598,6 +598,67 @@ impl SourceRoster {
         )
     }
 
+    pub(super) fn canopy_stock(
+        &self,
+        logical: &[StaticMeshCanonicalRows],
+    ) -> Option<(StaticMeshStockRoster, Vec<AssetId<StandardMaterial>>)> {
+        let basis = logical.first()?.basis();
+        let mut selected = BTreeMap::<_, Vec<(Range<u32>, usize)>>::new();
+        for (index, rows) in logical.iter().enumerate() {
+            if !basis.same_basis(rows.basis()) {
+                return None;
+            }
+            for run in rows.runs() {
+                selected.entry(run.slab).or_default().push((run.rows.clone(), index));
+            }
+        }
+        for runs in selected.values_mut() {
+            runs.sort_unstable_by_key(|(run, _)| run.start);
+            if runs.windows(2).any(|pair| pair[0].0.end > pair[1].0.start) {
+                return None;
+            }
+        }
+        let mut assigned = vec![None; logical.len()];
+        let mut stock = Vec::new();
+        for draw in &self.draws {
+            if !basis.same_basis(draw.rows.basis()) {
+                return None;
+            }
+            let mut included = false;
+            for run in draw.rows.runs() {
+                let Some(ranges) = selected.get(&run.slab) else { continue };
+                let start = ranges.partition_point(|(range, _)| range.end <= run.rows.start);
+                for (range, index) in &ranges[start..] {
+                    if range.start >= run.rows.end {
+                        break;
+                    }
+                    let material = assigned[*index].get_or_insert(draw.material);
+                    if *material != draw.material {
+                        return None;
+                    }
+                    included = true;
+                }
+            }
+            if included {
+                stock.push(draw.witness());
+            }
+        }
+        Some((
+            StaticMeshStockRoster::new(stock.into_boxed_slice())?,
+            assigned.into_iter().collect::<Option<_>>()?,
+        ))
+    }
+
+    pub(super) fn source_inputs_for_stock(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        selected: &BTreeSet<Entity>,
+    ) -> Option<Vec<ForestSourceDraw>> {
+        self.draws.iter().filter(|draw| selected.contains(&draw.entity))
+            .map(|draw| draw.live(stream, request)).collect()
+    }
+
     pub(super) fn visit_binding_revisions(
         &self,
         stream: &Stream,

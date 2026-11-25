@@ -12,6 +12,8 @@ use mundus_cook::hlod::forest_packets::ForestPacketPolicy;
 use mundus_cook::hlod::forest_tiers::ForestTierPolicy;
 use mundus_vfs::{ResourceFingerprint, Vfs};
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
+use mundus_world::hlod::forest_canopy::{ForestCanopyMeshData, ForestCanopyProxy};
+use mundus_world::hlod::service::{HlodProductService, HlodProductTarget, HlodPublicationGrant};
 use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
 use mundus_world::hlod::selection::HlodDistanceBands;
 use mundus_world::hlod::{HlodNode, HlodRequest};
@@ -66,6 +68,7 @@ struct ReadyTiers {
     spatial: Option<ForestSpatialIndex>,
     plans: BTreeMap<HlodNode, NodeTierPlan>,
     slabs: BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+    canopies: BTreeMap<HlodNode, Arc<ForestCanopyProxy>>,
     slab_working_bytes: u64,
     warm_tiers: usize,
     planned_rows: u64,
@@ -92,10 +95,42 @@ pub(crate) struct CurrentForestTiers<'a> {
     pub(crate) spatial: Option<ForestSpatialTiers<'a>>,
     pub(crate) plans: &'a BTreeMap<HlodNode, NodeTierPlan>,
     pub(crate) slabs: &'a BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+    pub(crate) canopies: &'a BTreeMap<HlodNode, Arc<ForestCanopyProxy>>,
     pub(crate) slab_working_bytes: u64,
 }
 
+pub(crate) struct ForestCanopyReader {
+    output: PathBuf,
+    target: HlodProductTarget,
+    grant: HlodPublicationGrant,
+    current: Arc<AtomicBool>,
+}
+
+impl ForestCanopyReader {
+    pub(crate) fn read(
+        self,
+        proxy: &ForestCanopyProxy,
+    ) -> Result<ForestCanopyMeshData, WorldError> {
+        let store = HlodProductService::open_node_packets_if_current(
+            &self.output,
+            self.target,
+            self.grant,
+            || self.current.load(Ordering::Acquire),
+        )?;
+        store.read_canopy_mesh(proxy, proxy.mesh.body.len)
+    }
+}
+
 impl ForestTierStartup {
+    pub(crate) fn canopy_reader(&self) -> ForestCanopyReader {
+        ForestCanopyReader {
+            output: self.job.output.clone(),
+            target: self.job.lower.target().clone(),
+            grant: self.job.policy.publication_grant(self.job.lower.publication_grant()),
+            current: self.current.clone(),
+        }
+    }
+
     fn selected_source_is_current(&self, stream: &Stream) -> bool {
         stream
             .selected_placement_source(&self.space)
@@ -147,6 +182,7 @@ impl ReadyTiers {
             }),
             plans: &self.plans,
             slabs: &self.slabs,
+            canopies: &self.canopies,
             slab_working_bytes: self.slab_working_bytes,
         }
     }
@@ -347,7 +383,7 @@ fn prepare_tiers(
     shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     current: impl Fn() -> bool,
 ) -> Result<Option<ReadyTiers>, WorldError> {
-    let Some(cook::Prepared { report, slabs }) = (cook::Window {
+    let Some(cook::Prepared { report, slabs, canopies }) = (cook::Window {
         policy: &job.policy,
         lower: &job.lower,
         output: &job.output,
@@ -368,6 +404,7 @@ fn prepare_tiers(
         spatial,
         plans: report.plans,
         slabs: slabs.by_node,
+        canopies,
         slab_working_bytes: slabs.working_bytes,
         warm_tiers: report.warm,
         planned_rows: report.planned_rows,

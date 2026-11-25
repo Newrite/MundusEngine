@@ -9,6 +9,7 @@ use mundus_cook::hlod::forest_tiers::{
     ForestTierPolicy, ForestTierProgress, ForestTierReport, ForestTierWork,
 };
 use mundus_world::hlod::donors::DonorResolver;
+use mundus_world::hlod::forest_canopy::{FOREST_CANOPY_RECIPE_KEY, ForestCanopyProxy};
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::node_packet::tier::NodeTierSlab;
 use mundus_world::hlod::service::HlodProductService;
@@ -25,6 +26,7 @@ pub(crate) struct Window<'a> {
 pub(crate) struct Prepared {
     pub(crate) report: ForestTierReport,
     pub(super) slabs: Slabs,
+    pub(super) canopies: BTreeMap<HlodNode, Arc<ForestCanopyProxy>>,
 }
 
 impl Prepared {
@@ -95,7 +97,27 @@ impl Window<'_> {
         }
         drop(store);
         let report = work.publish(open, verify_source, &current)?;
-        Ok(Some(Prepared { report, slabs }))
+        let mut canopies = BTreeMap::new();
+        if assets.resource_len(FOREST_CANOPY_RECIPE_KEY).is_ok() {
+            match open() {
+                Ok(store) => {
+                    for (&node, plan) in &report.plans {
+                        if !current() {
+                            return Ok(None);
+                        }
+                        match store.reopen_canopy(
+                            source, plan, &report.geometry, self.policy.node_tier_grant(),
+                        ) {
+                            Ok(Some(canopy)) => { canopies.insert(node, Arc::new(canopy)); }
+                            Ok(None) => {}
+                            Err(error) => bevy::log::debug!(?node, %error, "cached canopy unavailable"),
+                        }
+                    }
+                }
+                Err(error) => bevy::log::debug!(%error, "canopy store unavailable"),
+            }
+        }
+        Ok(Some(Prepared { report, slabs, canopies }))
     }
 }
 

@@ -435,7 +435,7 @@ fn bind_run(
     Some(((key, material_from_bucket(bucket, index)?), rows))
 }
 
-fn material_from_bucket(bucket: &NodePacketBucket, index: &SceneIndex) -> Option<Material> {
+pub(super) fn material_from_bucket(bucket: &NodePacketBucket, index: &SceneIndex) -> Option<Material> {
     if matches!(bucket.alpha, BaseAlpha::Blend { .. }) {
         return None;
     }
