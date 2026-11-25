@@ -100,6 +100,11 @@ impl MeshStream {
         Some((lod.vertices, lod.indices))
     }
 
+    pub(crate) fn caster_asset_id(&self, handle: AssetId<Mesh>) -> Option<&str> {
+        let tier = self.compact_shadow_sources.as_ref()?.get(&handle)?.tier;
+        Some(&self.index.meshes.get(tier.slot)?.id)
+    }
+
     pub(crate) fn compact_shadow_ticket(&self, id: AssetId<Mesh>) -> Option<ShadowMeshTicket> {
         let source = self.compact_shadow_sources.as_ref()?.get(&id)?.clone();
         Some(ShadowMeshTicket {

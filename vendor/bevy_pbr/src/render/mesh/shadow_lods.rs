@@ -1,5 +1,5 @@
 use super::*;
-use crate::{RenderMaterialInstances, StandardMaterial, WarmOpaqueShadowDraw};
+use crate::{OpaqueShadowSource, RenderMaterialInstances, StandardMaterial, WarmOpaqueShadowDraw};
 use bevy_asset::UntypedAssetId;
 use bevy_ecs::entity::EntityHashMap;
 use bevy_render::mesh::allocator::MeshBufferSlice;
@@ -154,7 +154,11 @@ impl<'a> ShadowDrawGeometry<'a> {
     }
 }
 
-type ShadowLodTargets = HashMap<AssetId<Mesh>, AssetId<Mesh>>;
+#[derive(Default)]
+struct ShadowLodTargets {
+    meshes: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
+    groups: HashMap<MainEntity, ShadowGroupLod>,
+}
 
 struct ShadowGroupLod {
     source: AssetId<Mesh>,
@@ -199,7 +203,6 @@ pub struct StaticMeshShadowLods {
     // Reuse target maps by registration slot. View identities belong to the
     // current frame, so new entities do not leave unused maps behind.
     view_targets: Vec<ShadowLodTargets>,
-    primary_groups: Option<HashMap<MainEntity, ShadowGroupLod>>,
 }
 
 impl StaticMeshShadowLods {
@@ -211,23 +214,28 @@ impl StaticMeshShadowLods {
     /// Primary view geometry before per-draw material validation.
     pub fn effective_candidate(&self, source: AssetId<Mesh>) -> AssetId<Mesh> {
         self.primary
-            .and_then(|view| self.view(view)?.get(&source).copied())
+            .and_then(|view| self.view(view)?.meshes.get(&source).copied())
             .unwrap_or(source)
     }
 
     /// Discard last frame's eligibility, including when a camera or demand disappears.
     pub fn begin(&mut self, frame: u32, view: Option<Entity>) {
         for targets in &mut self.view_targets[..self.view_slots.len()] {
-            targets.clear();
+            targets.meshes.clear();
+            targets.groups.clear();
         }
         self.view_slots.clear();
-        if let Some(groups) = &mut self.primary_groups {
-            groups.clear();
-        }
         self.frame = Some(frame);
         self.primary = view;
         if let Some(view) = view {
             self.add_view(view);
+        }
+    }
+
+    /// Open this frame if no directional selector has done so already.
+    pub fn begin_if_needed(&mut self, frame: u32) {
+        if self.frame != Some(frame) {
+            self.begin(frame, None);
         }
     }
 
@@ -238,9 +246,8 @@ impl StaticMeshShadowLods {
     pub(crate) fn has_receiver_refinement(&self, view: Entity, frame: u32) -> bool {
         self.primary_current(view, frame)
             && self
-                .primary_groups
-                .as_ref()
-                .is_some_and(|groups| !groups.is_empty())
+                .view(view)
+                .is_some_and(|targets| !targets.groups.is_empty())
     }
 
     /// The early selector sealed this exact view in this frame, including a source fallback.
@@ -254,7 +261,7 @@ impl StaticMeshShadowLods {
             return None;
         }
         let targets = self.view(view)?;
-        Some(targets.get(&source).copied().unwrap_or(source))
+        Some(targets.meshes.get(&source).copied().unwrap_or(source))
     }
 
     /// Register a prepared render view for the frame opened by `begin`.
@@ -286,7 +293,7 @@ impl StaticMeshShadowLods {
     ) -> impl Iterator<Item = (AssetId<Mesh>, AssetId<Mesh>)> + '_ {
         self.view(view)
             .into_iter()
-            .flatten()
+            .flat_map(|targets| &targets.meshes)
             .map(|(&source, &target)| (source, target))
     }
 
@@ -384,7 +391,45 @@ impl StaticMeshShadowLods {
         {
             return false;
         }
-        self.view_targets[slot].insert(source, target);
+        self.view_targets[slot].meshes.insert(source, target);
+        true
+    }
+
+    /// Install a ready authored tier for a current direct rigid caster group.
+    /// The caller certifies the light-space error and supplies the source
+    /// tuple obtained from the prepared model owner.
+    pub fn try_insert_caster_group(
+        &mut self,
+        view: Entity,
+        entity: MainEntity,
+        source: OpaqueShadowSource,
+        target: AssetId<Mesh>,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+    ) -> bool {
+        let Some(&slot) = self.view_slots.get(&view) else {
+            return false;
+        };
+        let Some(original) = meshes.get(source.mesh) else {
+            return false;
+        };
+        let Some(alternate) = meshes.get(target) else {
+            return false;
+        };
+        if source.mesh == target
+            || !compatible_static_layout(original, alternate)
+            || !Self::resident_geometry_ready(target, meshes, allocator)
+        {
+            return false;
+        }
+        self.view_targets[slot].groups.insert(
+            entity,
+            ShadowGroupLod {
+                source: source.mesh,
+                material: source.material,
+                target,
+            },
+        );
         true
     }
 
@@ -400,12 +445,10 @@ impl StaticMeshShadowLods {
     ) -> Option<u64> {
         let view = proof.observed_view();
         let draw = proof.observed_draw();
+        let &slot = self.view_slots.get(&view.view)?;
         if !self.primary_current(view.view, view.frame)
             || view.retained.subview_index != 3
-            || self
-                .primary_groups
-                .as_ref()
-                .is_some_and(|groups| groups.contains_key(&draw.entity))
+            || self.view_targets[slot].groups.contains_key(&draw.entity)
             || self.effective_candidate(draw.mesh) != draw.effective_mesh
             || !Self::resident_geometry_ready(target, meshes, allocator)
         {
@@ -425,7 +468,7 @@ impl StaticMeshShadowLods {
             u32::try_from(draw.instances.len()).ok()?,
             remaining_index_references,
         )?;
-        self.primary_groups.get_or_insert_default().insert(
+        self.view_targets[slot].groups.insert(
             draw.entity,
             ShadowGroupLod {
                 source: draw.mesh,
@@ -452,17 +495,13 @@ impl StaticMeshShadowLods {
         if material.type_id() != TypeId::of::<StandardMaterial>() {
             return None;
         }
-        if self.primary == Some(view)
-            && let Some(group) = self
-                .primary_groups
-                .as_ref()
-                .and_then(|groups| groups.get(&entity))
+        if let Some(group) = choices.groups.get(&entity)
             && group.matches(source, material)
             && let Some(geometry) = ShadowDrawGeometry::get(group.target, meshes, allocator)
         {
             return Some(geometry);
         }
-        ShadowDrawGeometry::get(*choices.get(&source)?, meshes, allocator)
+        ShadowDrawGeometry::get(*choices.meshes.get(&source)?, meshes, allocator)
     }
 }
 
@@ -524,13 +563,13 @@ mod tests {
         assert!(!lods.primary_current(extra[6], 8));
         assert!(!lods.add_view(primary));
         let primary_slot = lods.view_slots[&primary];
-        lods.view_targets[primary_slot].insert(source, primary_target);
+        lods.view_targets[primary_slot].meshes.insert(source, primary_target);
         for (index, view) in extra.into_iter().enumerate() {
             assert!(lods.add_view(view));
             assert_eq!(lods.current_candidate(view, 8, fallback), Some(fallback));
             let target = mesh(index as u128 + 4);
             let slot = lods.view_slots[&view];
-            lods.view_targets[slot].insert(source, target);
+            lods.view_targets[slot].meshes.insert(source, target);
             assert!(!lods.add_view(view));
             assert_eq!(lods.current_candidate(view, 8, source), Some(target));
             assert_eq!(lods.current_candidate(view, 9, source), None);
@@ -540,7 +579,11 @@ mod tests {
         assert_eq!(lods.effective_candidate(source), primary_target);
         let mut previous = [primary; 8];
         previous[1..].copy_from_slice(&extra);
-        let capacity: Vec<_> = lods.view_targets.iter().map(HashMap::capacity).collect();
+        let capacity: Vec<_> = lods
+            .view_targets
+            .iter()
+            .map(|targets| targets.meshes.capacity())
+            .collect();
         for frame in 9..=12 {
             lods.begin(frame, None);
             assert_eq!(lods.prepared_view(), None);
@@ -561,7 +604,7 @@ mod tests {
                 lods.view_targets
                     .iter()
                     .zip(&capacity)
-                    .all(|(targets, &capacity)| targets.capacity() == capacity)
+                    .all(|(targets, &capacity)| targets.meshes.capacity() == capacity)
             );
         }
         lods.begin(13, Some(previous[7]));

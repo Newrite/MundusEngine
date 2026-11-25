@@ -1216,6 +1216,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         user_dir.iter().chain(&hlod_editor_base).chain(&hlod_recipe_root).cloned(),
     );
     render::shadow_lod::products::install(&mut app, compact_paths);
+    render::shadow_lod::local::install(
+        &mut app,
+        settings.exterior_view.shadows.unwrap_or_default().local_lod_error_texels,
+    );
     let shadow_atlas_export = shadow_atlas_export
         .map(|request| {
             let index = app.world().resource::<SceneIndex>().0.clone();

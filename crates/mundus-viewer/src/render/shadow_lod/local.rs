@@ -1,0 +1,216 @@
+//! Independent authored geometry for the physical point faces and spot slices.
+
+use bevy::{
+    camera::primitives::Aabb,
+    diagnostic::FrameCount,
+    math::{Affine3A, Vec3A},
+    pbr::{
+        ExtractedPointLight, LightEntity, LocalShadowGroupCommands, Shadow,
+        StaticMeshInstanceBuffers, StaticMeshShadowLods,
+    },
+    platform::collections::{HashMap, HashSet},
+    prelude::*,
+    render::{
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        mesh::{RenderMesh, allocator::MeshAllocator},
+        render_asset::RenderAssets,
+        render_phase::ViewBinnedRenderPhases,
+        view::ExtractedView,
+    },
+};
+
+use crate::geometry::MeshStream;
+
+#[derive(Resource)]
+struct Casters {
+    budget_texels: f64,
+    requested: HashSet<AssetId<Mesh>>,
+    resident: HashMap<AssetId<Mesh>, Vec<(usize, AssetId<Mesh>, f32)>>,
+}
+
+pub(crate) fn install(app: &mut App, budget_texels: f32) {
+    app.sub_app_mut(RenderApp)
+        .init_resource::<StaticMeshShadowLods>()
+        .insert_resource(Casters {
+            budget_texels: f64::from(budget_texels),
+            requested: HashSet::default(),
+            resident: HashMap::default(),
+        })
+        .add_systems(ExtractSchedule, extract)
+        .add_systems(
+            Render,
+            prepare
+                .after(RenderSystems::Prepare)
+                .after(super::PrepareShadowLods)
+                .before(RenderSystems::Render),
+        );
+}
+
+fn extract(meshes: Extract<Res<MeshStream>>, mut casters: ResMut<Casters>) {
+    let Casters {
+        requested,
+        resident,
+        ..
+    } = &mut *casters;
+    resident.retain(|source, _| requested.contains(source));
+    for &source in requested.iter() {
+        if let Some(id) = meshes.caster_asset_id(source) {
+            let levels = resident.entry(source).or_default();
+            meshes.resident_shadow_levels(id, levels);
+            if !levels.iter().any(|&(_, handle, _)| handle == source) {
+                levels.clear();
+            }
+        } else {
+            resident.remove(&source);
+        }
+    }
+}
+
+fn prepare(
+    views: Query<(Entity, &LightEntity, &ExtractedView)>,
+    lights: Query<&ExtractedPointLight>,
+    frame: Res<FrameCount>,
+    phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    commands: Res<LocalShadowGroupCommands>,
+    groups: Res<StaticMeshInstanceBuffers>,
+    meshes: Res<RenderAssets<RenderMesh>>,
+    allocator: Res<MeshAllocator>,
+    mut choices: ResMut<StaticMeshShadowLods>,
+    mut casters: ResMut<Casters>,
+) {
+    choices.begin_if_needed(frame.0);
+    let Casters {
+        budget_texels,
+        requested,
+        resident,
+    } = &mut *casters;
+    requested.clear();
+    for (entity, light, view) in &views {
+        let light = match light {
+            LightEntity::Point { light_entity, .. } | LightEntity::Spot { light_entity } => {
+                *light_entity
+            }
+            LightEntity::Directional { .. } => continue,
+        };
+        let Ok(light) = lights.get(light) else {
+            continue;
+        };
+        let Some(phase) = phases.get(&view.retained_view_entity) else {
+            continue;
+        };
+        choices.add_view(entity);
+        for ((batch, _), bin) in &phase.non_mesh_items {
+            if !commands.is_group(batch.draw_function) {
+                continue;
+            }
+            for &main in bin.entities.keys() {
+                let Some(group) = groups.local_shadow_group(main) else {
+                    continue;
+                };
+                requested.insert(group.source.mesh);
+                let Some(levels) = resident.get(&group.source.mesh) else {
+                    continue;
+                };
+                let Some(error_limit) = allowed_error(
+                    view,
+                    light.shadow_map_near_z,
+                    &group.aabb,
+                    &group.world_from_local,
+                    group.max_scale,
+                    *budget_texels,
+                ) else {
+                    continue;
+                };
+                for &(_, target, error) in levels {
+                    if f64::from(error) > error_limit {
+                        continue;
+                    }
+                    if target == group.source.mesh {
+                        break;
+                    }
+                    if choices.try_insert_caster_group(
+                        entity,
+                        main,
+                        group.source,
+                        target,
+                        &meshes,
+                        &allocator,
+                    ) {
+                        debug!(frame = frame.0, ?entity, ?main, source = ?group.source.mesh, ?target,
+                            error_m = error, error_limit_m = error_limit, "selected local caster tier");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn allowed_error(
+    view: &ExtractedView,
+    near: f32,
+    bounds: &Aabb,
+    world_from_local: &Affine3A,
+    scale: f64,
+    budget_texels: f64,
+) -> Option<f64> {
+    let forward = Vec3A::from(*view.world_from_view.forward());
+    let center = world_from_local.transform_point3a(bounds.center);
+    let direction_local = world_from_local.matrix3.transpose() * forward;
+    let support = direction_local
+        .abs()
+        .as_dvec3()
+        .dot(bounds.half_extents.as_dvec3());
+    let center_depth =
+        (center.as_dvec3() - view.world_from_view.translation().as_dvec3()).dot(forward.as_dvec3());
+    let nearest = center_depth - support;
+    let focal = [view.clip_from_view.x_axis.x, view.clip_from_view.y_axis.y].map(f64::from);
+    let extent = [view.viewport.z, view.viewport.w].map(f64::from);
+    let max_world_error = world_error(nearest, f64::from(near), focal, extent, budget_texels)?;
+    let error_limit = max_world_error / scale;
+    (error_limit.is_finite() && error_limit >= 0. && scale > 0.).then_some(error_limit)
+}
+
+fn world_error(
+    nearest: f64,
+    near: f64,
+    focal: [f64; 2],
+    extent: [f64; 2],
+    texels: f64,
+) -> Option<f64> {
+    if !nearest.is_finite()
+        || !near.is_finite()
+        || nearest <= near
+        || near <= 0.
+        || !focal
+            .iter()
+            .chain(&extent)
+            .all(|v| v.is_finite() && *v > 0.)
+    {
+        return None;
+    }
+    // Bound perspective displacement per screen axis at the edge of the
+    // shadow frustum. An error d contributes at most
+    // (focal_pixels * sqrt(1 + tan(half_fov)^2)) * d / (nearest - d).
+    let factor = (0..2)
+        .map(|axis| 0.5 * extent[axis] * focal[axis].hypot(1.))
+        .fold(0., f64::max);
+    Some((texels * nearest / (factor + texels)).min(nearest - near))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perspective_error_respects_physical_map_depth_resolution_and_cone() {
+        let limit = |depth, focal, resolution| {
+            world_error(depth, 0.2, [focal; 2], [resolution; 2], 0.5).unwrap()
+        };
+        assert!(limit(20., 1., 1024.) > limit(5., 1., 1024.));
+        assert!(limit(20., 1., 1024.) > limit(20., 1., 2048.));
+        assert!(limit(20., 1., 1024.) > limit(20., 4., 1024.));
+        assert!(limit(0.20001, 1., 1024.) < 0.000011);
+        assert_eq!(world_error(0.1, 0.2, [1.; 2], [1024.; 2], 0.5), None);
+    }
+}

@@ -460,6 +460,7 @@ pub struct ExteriorShadows {
     pub first_cascade_far_meters: f32,
     pub c3_receiver_culling: bool,
     pub hardware_2x2_main_eye: bool,
+    pub(crate) local_lod_error_texels: f32,
     pub(crate) forest_hlod: Option<DirectionalForestHlod>,
 }
 
@@ -480,6 +481,7 @@ impl Default for ExteriorShadows {
             first_cascade_far_meters: 40.0,
             c3_receiver_culling: false,
             hardware_2x2_main_eye: false,
+            local_lod_error_texels: 0.5,
             forest_hlod: None,
         }
     }
@@ -1284,6 +1286,11 @@ impl Overrides {
                 && settings.exterior_view.atmosphere.is_none()
         }) {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
+        }
+        if settings.exterior_view.shadows.is_some_and(|shadows| {
+            !shadows.local_lod_error_texels.is_finite() || shadows.local_lod_error_texels <= 0.
+        }) {
+            return Err("exterior_shadows.local_lod_error_texels must be finite and positive".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
             if lod.forest_shadow_packet.is_some() && !lod.primary_c3_lod_before_queue {
