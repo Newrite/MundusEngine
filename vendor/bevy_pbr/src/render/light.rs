@@ -3818,7 +3818,6 @@ fn view_shadow_pass<const IS_LATE: bool>(
                     && !occlusion_culling
                     && matches!(footprint, Footprint::Full)
                     && static_depth.is_none()
-                    && fragment_receipt.is_none()
                     && lattice.is_none()
                     && !census
                     && plan.is_none()
