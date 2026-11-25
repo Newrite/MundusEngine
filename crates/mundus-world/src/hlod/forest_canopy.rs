@@ -42,6 +42,7 @@ pub struct ForestCanopyProxy {
     node: HlodNode,
     request: HlodRequest,
     fingerprint: ResourceFingerprint,
+    recipe_fingerprint: ResourceFingerprint,
 }
 
 impl ForestCanopyProxy {
@@ -55,6 +56,10 @@ impl ForestCanopyProxy {
 
     pub fn fingerprint(&self) -> ResourceFingerprint {
         self.fingerprint
+    }
+
+    pub fn recipe_fingerprint(&self) -> ResourceFingerprint {
+        self.recipe_fingerprint
     }
 }
 
@@ -238,6 +243,7 @@ impl CanopyRecord {
             node: plan.node(),
             request: plan.request(),
             fingerprint,
+            recipe_fingerprint: recipe,
         })))
     }
 }

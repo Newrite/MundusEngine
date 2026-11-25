@@ -1,6 +1,7 @@
 //! Cook a sun-independent opaque canopy from the current canonical forest slabs.
 
 mod donors;
+mod memory;
 mod occupancy;
 mod projection;
 
@@ -107,6 +108,21 @@ impl ForestCanopyRecipe {
             ..ordinary
         }
     }
+
+    pub fn fingerprint(&self) -> ResourceFingerprint {
+        self.fingerprint
+    }
+
+    /// Incremental host staging bound for one authenticated node job. The
+    /// caller already owns the canonical slabs and current tier plan.
+    pub fn working_bytes(
+        &self,
+        plan: &NodeTierPlan,
+        slabs: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+    ) -> Option<u64> {
+        let slabs = checked_slabs(plan, slabs).ok()?;
+        memory::working_bytes(plan, &slabs, &self.record)
+    }
 }
 
 impl Recipe {
@@ -157,6 +173,12 @@ impl Recipe {
             .fold([90.0, 0.0], |[min, max], &[_, elevation]| {
                 [min.min(elevation), max.max(elevation)]
             })
+    }
+
+    fn mesh_triangle_limit(&self, ordinary_alpha_triangles: u64) -> u64 {
+        // Round upward so this bound cannot decline a candidate on the
+        // numerical boundary. Qualification still compares the exact counts.
+        (ordinary_alpha_triangles as f64 * (1.0 - self.min_triangle_reduction)).ceil() as u64
     }
 }
 

@@ -12,6 +12,11 @@ use mundus_world::{BaseAlpha, Pose, TextureFormat, WorldError};
 
 use super::{ForestCanopyDiagnostics, Recipe, invalid, io};
 
+const CROWN_SAMPLE_STEPS: u32 = 8;
+pub(super) const CROWN_SAMPLES_PER_TRIANGLE: u32 =
+    CROWN_SAMPLE_STEPS * (CROWN_SAMPLE_STEPS + 1) / 2;
+pub(super) type CornerKey = ([u64; 3], [u64; 2]);
+
 pub(super) struct Donor {
     pub draw: u32,
     pub poses: Vec<Pose>,
@@ -137,7 +142,7 @@ pub(super) fn load(
                 uv: DVec2::from_array(v.uv.map(f64::from)),
             })
             .collect::<Vec<_>>();
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeSet<[CornerKey; 3]> = BTreeSet::new();
         let triangles = mesh
             .indices
             .chunks_exact(3)
@@ -189,14 +194,13 @@ fn fit_crown(
 ) -> Option<Crown> {
     // Sample the silhouette through the actual cutoff in donor space. The fit
     // does not observe any of the regional held-out sun directions.
-    const STEPS: u32 = 8;
     let mut samples = Vec::new();
     for &face in triangles {
         let [a, b, c] = face.map(|corner| vertices[corner]);
-        for row in 0..STEPS {
-            for column in 0..(STEPS - row) {
-                let u = (f64::from(row) + 0.25) / f64::from(STEPS);
-                let v = (f64::from(column) + 0.25) / f64::from(STEPS);
+        for row in 0..CROWN_SAMPLE_STEPS {
+            for column in 0..(CROWN_SAMPLE_STEPS - row) {
+                let u = (f64::from(row) + 0.25) / f64::from(CROWN_SAMPLE_STEPS);
+                let v = (f64::from(column) + 0.25) / f64::from(CROWN_SAMPLE_STEPS);
                 let uv = a.uv + u * (b.uv - a.uv) + v * (c.uv - a.uv);
                 if alpha.is_none_or(|alpha| alpha.contains(uv)) {
                     samples.push(

@@ -68,7 +68,13 @@ pub(super) fn build(
         }
     }
     diagnostics.occupied_cells = cells.len();
-    let mesh = surface(&cells, spacing, recipe.max_mesh_bytes.get(), current);
+    let mesh = surface(
+        &cells,
+        spacing,
+        recipe.max_mesh_bytes.get(),
+        recipe.mesh_triangle_limit(diagnostics.tier_alpha_triangles),
+        current,
+    );
     if let Some(mesh) = &mesh {
         diagnostics.proxy_vertex_count = mesh.positions.len();
         diagnostics.proxy_triangles = mesh.indices.len() / 3;
@@ -89,6 +95,7 @@ fn surface(
     cells: &BTreeSet<Cell>,
     spacing: DVec3,
     max_bytes: u64,
+    max_triangles: u64,
     current: &impl Fn() -> bool,
 ) -> Option<ForestCanopyMeshData> {
     let mut mesh = Surface {
@@ -97,6 +104,7 @@ fn surface(
         indices: Vec::new(),
         spacing,
         max_bytes,
+        max_triangles,
     };
     // Visit one orientation at a time. Each sparse face layer contains only
     // occupied cells that actually face an empty neighbour.
@@ -167,10 +175,14 @@ struct Surface {
     indices: Vec<u32>,
     spacing: DVec3,
     max_bytes: u64,
+    max_triangles: u64,
 }
 
 impl Surface {
     fn push(&mut self, corners: [Cell; 4], positive: bool) -> Option<()> {
+        if self.indices.len() as u64 / 3 + 2 > self.max_triangles {
+            return None;
+        }
         let mut face = [0; 4];
         for (index, corner) in face.iter_mut().zip(corners) {
             let count = u32::try_from(self.positions.len()).ok()?;
@@ -202,12 +214,13 @@ mod tests {
     #[test]
     fn adjacent_cells_merge_and_detached_cells_leave_the_gap_open() {
         let cells = BTreeSet::from([[0, 0, 0], [1, 0, 0], [4, 0, 0]]);
-        let mesh = surface(&cells, DVec3::ONE, 1 << 20, &|| true).unwrap();
+        let mesh = surface(&cells, DVec3::ONE, 1 << 20, 24, &|| true).unwrap();
         assert_eq!(mesh.indices.len() / 3, 24);
         assert_eq!(mesh.positions.len(), 16);
         for face in mesh.indices.chunks_exact(3) {
             let corners = [face[0], face[1], face[2]].map(|i| mesh.positions[i as usize]);
             assert!(corners.iter().all(|p| p[0] <= 2.0) || corners.iter().all(|p| p[0] >= 4.0));
         }
+        assert!(surface(&cells, DVec3::ONE, 1 << 20, 23, &|| true).is_none());
     }
 }
