@@ -1,0 +1,22 @@
+# VFS implementation and pack v1
+
+- [lib.rs](lib.rs) owns portable key validation, mount precedence, namespace conflict checks, fingerprinting and checked resource reads. Keys are lowercase ASCII, slash-separated, and reject empty or unrepresentable components and DOS device names. Loose mounts require trusted roots and stable input directories during publication.
+- [catalog.rs](catalog.rs) owns the versioned index codec, catalog validation, and content-addressed shard identity.
+- [publish.rs](publish.rs) owns full publication and manifest-checked delta publication, including private repair and atomic commit. [Pack CLI](bin/README.md)
+
+Use half-open, resource-relative byte ranges. `read_range_exact_measured` checks the declared resource length and reads on the same open handle. Measured reads count requested loose bytes or whole verification blocks touched by packed requests. Metadata, read-ahead and physical device traffic fall outside the counter. `range_read_bound` estimates the payload cost without I/O.
+
+## Pack layout
+
+All integers are unsigned little-endian. Digests are 32 raw BLAKE3 bytes.
+
+| `active.idx` field | Encoding |
+| --- | --- |
+| Header | Magic `MUNDUSPK`, version u32, entry count u64 |
+| Entry, sorted by key | Key length u16, key bytes, shard digest, offset u64, length u64, resource digest |
+| Integrity for resources over 64 KiB | Digest per consecutive block of at most 64 KiB within the resource |
+| Footer | Digest of all preceding catalog bytes, followed by EOF |
+
+A shard concatenates raw resource bodies and is named `<blake3-hex>.raw`. Resource identity is independent of shard layout. Each touched verification block is checked. Publication writes changed bytes to immutable shard names before atomically replacing `active.idx`. Repack rehashes inputs and validates retained bytes before reusing extents. Previously mounted readers retain their old catalog and require its referenced shards. The publisher leaves prior shards available. Ship the empty `catalog.lock` with the active index and its referenced shards.
+
+The raw layout supports checked subresource reads and incremental snapshots with stable offsets for retained entries. ZIP STORE offered faster measured warm whole-entry reads in the early probe, using one open handle per worker and CRC checking. A ZIP backend would need a cross-archive catalog and publication protocol for equivalent incremental snapshots. SQLite BLOBs were considered qualitatively. [Probe methodology and historical results](../examples/README.md#historical-results)

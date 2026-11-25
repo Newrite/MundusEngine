@@ -1,0 +1,11 @@
+# Cooker implementation
+
+- [main.rs](main.rs) owns CLI dispatch, temporary staging, validated payload copies, and loose or packed publication. [lib.rs](lib.rs) exposes reusable native compilers and the staged file helper.
+- [cache.rs](cache.rs) stores verified products under source-content keys. The [world cook](../../mundus-world/src/authoring/README.md) owns source validation and the keys for scene and terrain products.
+- [source_provenance.rs](source_provenance.rs) records source identities as the cooker reads them for later editor validation.
+- [texture.rs](texture.rs) cooks base color with linear-light, alpha-weighted filtering, normal XY with vector renormalization, and metallic/roughness as linear channels. The [world layout](../../mundus-world/src/texture.rs) supplies exact byte ranges.
+- [mesh.rs](mesh.rs) converts source meshes, derives LODs and writes checked binary assets. [Mesh compilers](mesh/README.md)
+- [forest_world.rs](forest_world.rs) assembles and verifies forest-enabled placement packs from the effective source.
+- [hlod.rs](hlod.rs) builds and verifies native HLOD products. [Forest and HLOD compilers](hlod/README.md)
+- [hlod_command.rs](hlod_command.rs) loads a recipe and dispatches HLOD publishing. [forest_canopy_command.rs](forest_canopy_command.rs) prepares inputs for canopy products and can limit the request to one node.
+- [sun_horizon.rs](sun_horizon.rs) stages independent terrain-cell certificates, either for one cell or a batch. Bake correctness and source keys belong to [mundus-world](../../mundus-world/src/sun_horizon/README.md).

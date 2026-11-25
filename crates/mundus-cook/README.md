@@ -1,0 +1,27 @@
+# Mundus cooker
+
+Converts asset sources and stages a checked authoring world for publication. A packed cook can reuse checked scene and terrain products. A loose cook publishes a fresh directory. Published runtime inputs use the same world and VFS types as the viewer. [Source map](src/README.md) · [Integration tests](tests/README.md) · [Fixture generators](examples/README.md)
+
+Run from the repository root.
+
+```powershell
+cargo run --locked -p mundus-cook -- data/portal-lab local-data/portal-lab
+cargo run --locked -p mundus-cook -- --loose data/portal-lab local-data/portal-lab-loose
+cargo run --locked -p mundus-cook -- --placement-pages data/portal-lab local-data/portal-lab-paged
+```
+
+Pass a separate user-layer directory as the optional final argument. `--authoring-provenance` requires an unedited cook to a pack with `--placement-pages` and records the source identity for the editor. See [main.rs](src/main.rs) for CLI dispatch and compiled product commands.
+
+```powershell
+cargo run --locked -p mundus-cook -- texture base_color_srgb data/portal-lab-texture-sources/mosaic.png data/portal-lab/world/portal-lab/textures/mosaic.rgba8
+cargo run --locked -p mundus-cook -- texture base_color_srgb data/portal-lab-texture-sources/solar.png data/portal-lab/world/portal-lab/textures/solar.rgba8
+```
+
+For remote sun visibility, use the same ordered source pack stack as the viewer, including any spawn override. Mount the generated pack after its sources and enable the opt-in `ray_irradiance.far_sun` setting. Missing or stale certificates leave remote sunlight unknown. [Horizon certificate](../mundus-world/src/sun_horizon/README.md)
+
+```text
+mundus-cook sun-horizon FRESH_PACK SPACE PAGE_X PAGE_Z BIN_METERS TABLE_BYTES SOURCE_PACK [OVERLAY_PACK ...]
+mundus-cook sun-horizon-batch FRESH_PACK SPACE PAGES.json BIN_METERS TABLE_BYTES SOURCE_PACK [OVERLAY_PACK ...]
+```
+
+The [VFS packer](../mundus-vfs/README.md) publishes an already prepared namespace without transforming records.

@@ -1,0 +1,12 @@
+# Shared spatial HLOD
+
+[hlod.rs](../hlod.rs) builds checked spatial membership and reconciles placement shards. Derived products carry source evidence so the viewer can check whether they still cover the current authored inputs. Selection policy and coverage proof are distinct from render allocation.
+
+- [node.rs](node.rs) defines aligned spatial addresses.
+- [placement_contributions.rs](placement_contributions.rs) derives 128 m leaf membership from authored static placements. [cache.rs](cache.rs) serializes reconciled shard inputs.
+- [selection.rs](selection.rs) applies distance bands to the tree using current child or proxy readiness receipts.
+- [donors.rs](donors.rs) resolves effective geometry and material inputs against the packed stack. [Donor geometry](donors/README.md)
+- [forest_geometry.rs](forest_geometry.rs) checks shared per-asset forest geometry variants and their effective input fingerprints. [forest_canopy.rs](forest_canopy.rs) defines a position-only opaque canopy product authenticated by a forest tier.
+- [node_packet.rs](node_packet.rs) owns node membership, draw buckets and source proofs. [Packet format and tiers](node_packet/README.md)
+- [service.rs](service.rs) reconciles current inputs and publishes native derived products. [Publication](service/README.md)
+- [tests.rs](tests.rs) exercises spatial membership and reuse across override and source changes. [Packet integration tests](tests/README.md)
