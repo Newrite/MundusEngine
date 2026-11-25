@@ -266,20 +266,17 @@ impl MeshStream {
         );
     }
 
-    pub(super) fn reconcile_forest_geometry(&mut self) {
-        let Some(forest) = self.forest.as_mut() else {
-            return;
+    pub(super) fn invalidate_forest_mesh(&mut self, id: AssetId<Mesh>) -> bool {
+        let Some(tier) = self.forest.as_ref().and_then(|forest| {
+            forest
+                .loaded
+                .iter()
+                .find_map(|(&tier, loaded)| (loaded.mesh.id() == id).then_some(tier))
+        }) else {
+            return false;
         };
-        let stale: Vec<_> = forest
-            .loaded
-            .iter()
-            .filter_map(|(&tier, loaded)| {
-                (!forest.wants(tier) || !loaded.allocation.authored_bytes_current).then_some(tier)
-            })
-            .collect();
-        for tier in stale {
-            self.retire_forest_geometry(tier);
-        }
+        self.retire_forest_geometry(tier);
+        true
     }
 
     /// Existing ordinary coverage has first claim on the common GPU budget.
@@ -287,9 +284,12 @@ impl MeshStream {
         let Some(forest) = self.forest.as_ref() else {
             return false;
         };
+        let candidates = forest.loaded.iter().rev();
+        let unused = candidates.clone().filter(|(tier, _)| !forest.wants(**tier));
+        let used = candidates.filter(|(tier, _)| forest.wants(**tier));
         let mut released = 0;
         let mut tiers = Vec::new();
-        for (&tier, loaded) in forest.loaded.iter().rev() {
+        for (&tier, loaded) in unused.chain(used) {
             if released >= bytes {
                 break;
             }
@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the Coastal packs and the regenerated recipe and far-geometry overlays"]
-    fn packed_forest_mesh_is_shared_withdrawn_and_keeps_ordinary_lod2() {
+    fn packed_forest_mesh_is_shared_reused_and_keeps_ordinary_lod2() {
         let root =
             PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
         let authored = PathBuf::from(
@@ -657,7 +657,18 @@ mod tests {
 
         stream.set_forest_geometry_demand([]).unwrap();
         assert!(stream.confirmed_forest_geometry(key).is_none());
-        stream.reconcile_forest_geometry();
+        stream.reconcile();
+        assert!(stream.retired.is_empty());
+        stream.set_forest_geometry_demand([key]).unwrap();
+        assert_eq!(stream.confirmed_forest_geometry(key).unwrap().id(), id);
+        stream.schedule_forest_geometry(&mut budget);
+        assert!(
+            stream.jobs.is_empty(),
+            "restored demand requeued a resident mesh"
+        );
+
+        stream.set_forest_geometry_demand([]).unwrap();
+        assert!(stream.release_forest_bytes(expected));
         assert_eq!(stream.retired[0].1, id);
         assert_eq!(
             stream.reserved(),

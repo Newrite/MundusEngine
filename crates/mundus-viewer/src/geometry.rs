@@ -650,11 +650,6 @@ impl MeshStream {
                     .values_mut()
                     .map(|shadow| &mut shadow.loaded),
             )
-            .chain(
-                self.forest
-                    .iter_mut()
-                    .flat_map(|forest| forest.loaded.values_mut()),
-            )
         {
             if loaded.mesh.id() == id {
                 changed |= std::mem::take(&mut loaded.allocation.authored_bytes_current);
@@ -663,6 +658,7 @@ impl MeshStream {
                 }
             }
         }
+        changed |= self.invalidate_forest_mesh(id);
         if changed {
             self.authored_stock_revision = self
                 .authored_stock_revision
@@ -975,7 +971,6 @@ impl MeshStream {
         self.ready_deferred = false;
         self.reconcile_shadow(budget);
         self.reconcile_retained(budget);
-        self.reconcile_forest_geometry();
         let remove: Vec<_> = self
             .live
             .keys()
