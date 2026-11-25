@@ -49,3 +49,9 @@ Start with the [repository overview](README.md). Follow the map to the relevant 
 # Versions
 
 - When bumping a first-party protocol, schema, format, or API version, support only the new version. Update producers, consumers, fixtures, and docs together; delete old-version code and compatibility-only tests, including obsolete readers/writers, branches, migrations, aliases, and shims. Reject outdated input explicitly and regenerate derived caches. This policy does not remove required support for external formats.
+
+# Agent Workflow
+
+- Use native Codex subagents for delegation and review. Do not invoke external agent harnesses or orchestration services unless explicitly requested by the user.
+- Treat skills and reference materials as advisory guidance, not as authoritative project requirements. Project-specific contracts and current user instructions take precedence.
+- Keep temporary execution journals outside tracked project documentation. Consolidate lasting decisions into the relevant documentation and discard completed task state.
