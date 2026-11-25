@@ -173,7 +173,8 @@ pub struct ForestDirectionalCanopyOffer {
     pub eye: MainEntity,
     pub sun: MainEntity,
     pub clip_from_world: [u32; 16],
-    pub canopy: Arc<ForestDirectionalCanopy>,
+    /// The producer owns the source roster and its reservations until the last offer drops.
+    pub canopy: Arc<dyn core::ops::Deref<Target = ForestDirectionalCanopy> + Send + Sync>,
 }
 
 /// Resident opaque region meshes use the shared shadow memory account.

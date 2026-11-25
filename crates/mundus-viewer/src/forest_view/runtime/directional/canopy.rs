@@ -12,6 +12,7 @@ use mundus_world::{
     WorldError,
     hlod::{HlodRequest, forest_canopy::ForestCanopyProxy},
 };
+use std::{mem::size_of_val, sync::Weak};
 
 use crate::memory::{BackingKind, Consumer, Lease, Memory};
 
@@ -186,6 +187,7 @@ impl Plan {
         live: &capture::Live,
         layers: &RenderLayers,
         payload: &mut Loaded,
+        memory: &Memory,
     ) -> Result<ForestDirectionalCanopyOffer, Rejection> {
         let proxy = &self.product;
         let mesh = &proxy.mesh;
@@ -199,13 +201,14 @@ impl Plan {
         if !view.intersects(bounds) {
             return Err(Rejection::ProxyOutsideFrustum);
         }
-        let canopy = match &payload.binding {
-            Some(binding) if binding.current(self, live, layers)? => binding.canopy.clone(),
+        // The prior render offer remains alive until this extraction publishes its cuts.
+        // Dropping the last offer releases all members, including their weak pose references.
+        let canopy = match payload.binding.upgrade() {
+            Some(binding) if binding.current(self, live, layers)? => binding,
             _ => {
-                let binding = self.capture(live, layers, payload.bytes.clone())?;
-                let canopy = binding.canopy.clone();
-                payload.binding = Some(binding);
-                canopy
+                let binding = Arc::new(self.capture(live, layers, payload, memory)?);
+                payload.binding = Arc::downgrade(&binding);
+                binding
             }
         };
         Ok(ForestDirectionalCanopyOffer {
@@ -220,7 +223,8 @@ impl Plan {
         &self,
         live: &capture::Live,
         layers: &RenderLayers,
-        bytes: Arc<[u8]>,
+        payload: &Loaded,
+        memory: &Memory,
     ) -> Result<Binding, Rejection> {
         let mut pages = Vec::new();
         if !self
@@ -232,6 +236,17 @@ impl Plan {
         {
             return Err(Rejection::StockRoster);
         }
+        let pages = pages.into_boxed_slice();
+        let retained_bytes = |slots, cohorts| {
+            binding_bytes(pages.len(), slots, self.selected.len(), cohorts, layers)
+                .ok_or(Rejection::SourceMemory)
+        };
+        // At most one mesh slot per member and one cohort per authored material.
+        let upper = retained_bytes(self.selected.len(), self.materials.len())?;
+        let mut lease = memory
+            .account(Consumer::Shadow, BackingKind::Dedicated)
+            .reserve_staged(0, upper, 0)
+            .ok_or(Rejection::SourceMemory)?;
         let mut mesh_slots = Vec::new();
         let mut by_material = BTreeMap::<_, Vec<_>>::new();
         let draws = self
@@ -286,11 +301,12 @@ impl Plan {
             .collect::<Result<Box<[_]>, Rejection>>()?;
         let proxy = &self.product;
         let mesh = &proxy.mesh;
+        let cohort_count = sources.len();
         let canopy = ForestDirectionalCanopy::new(
             sources,
             &self.stock,
             proxy.fingerprint().digest,
-            bytes,
+            payload.bytes.clone(),
             mesh.vertices,
             mesh.indices,
             proxy.quality.min_world_units_per_texel,
@@ -300,17 +316,23 @@ impl Plan {
         .ok_or(Rejection::Coverage)?;
         mesh_slots.sort_unstable();
         mesh_slots.dedup();
+        let mesh_slots = mesh_slots.into_boxed_slice();
+        let retained = retained_bytes(mesh_slots.len(), cohort_count)?;
+        lease.confirm_upload(retained, 0);
         debug!(
             node = ?proxy.node(),
             sources = self.selected.len(),
             pages = pages.len(),
             mesh_slots = mesh_slots.len(),
+            retained_bytes = retained,
             "captured regional canopy source bindings"
         );
         Ok(Binding {
-            canopy: Arc::new(canopy),
+            canopy,
             pages,
             mesh_slots,
+            _sources: lease,
+            _body: payload.lease.clone(),
         })
     }
 
@@ -358,11 +380,44 @@ impl Plan {
     }
 }
 
-/// Kept with the loaded body so pressure evicts its source bindings with its bytes.
+// Count boxed slices at their final length. Layer words include any inline words
+// so the charge also covers views whose RenderLayers spills onto the heap.
+fn binding_bytes(
+    pages: usize,
+    slots: usize,
+    members: usize,
+    cohorts: usize,
+    layers: &RenderLayers,
+) -> Option<u64> {
+    let cohort_size = size_of::<ForestCanopySource>().checked_add(size_of_val(layers.bits()))?;
+    let bytes = [
+        size_of::<Binding>() + ARC_COUNTS,
+        size_of::<(Entity, u64)>().checked_mul(pages)?,
+        size_of::<usize>().checked_mul(slots)?,
+        size_of::<ForestShadowMember>().checked_mul(members)?,
+        cohort_size.checked_mul(cohorts)?,
+    ]
+    .into_iter()
+    .try_fold(0usize, usize::checked_add)?;
+    u64::try_from(bytes).ok()
+}
+
+const ARC_COUNTS: usize = 2 * size_of::<usize>();
+
 struct Binding {
-    canopy: Arc<ForestDirectionalCanopy>,
-    pages: Vec<(Entity, u64)>,
-    mesh_slots: Vec<usize>,
+    canopy: ForestDirectionalCanopy,
+    pages: Box<[(Entity, u64)]>,
+    mesh_slots: Box<[usize]>,
+    _sources: Lease,
+    _body: Arc<Lease>,
+}
+
+impl std::ops::Deref for Binding {
+    type Target = ForestDirectionalCanopy;
+
+    fn deref(&self) -> &Self::Target {
+        &self.canopy
+    }
 }
 
 impl Binding {
@@ -424,6 +479,7 @@ pub(super) enum Rejection {
     RequestChanged,
     ProxyOutsideFrustum,
     StockRoster,
+    SourceMemory,
     SourceMeshSlot(Entity),
     TaintedMesh(usize),
     SourcePoses(Entity),
@@ -447,8 +503,8 @@ pub(in crate::forest_view::runtime) struct Loader {
 
 pub(super) struct Loaded {
     bytes: Arc<[u8]>,
-    binding: Option<Binding>,
-    _lease: Lease,
+    binding: Weak<Binding>,
+    lease: Arc<Lease>,
 }
 
 impl Loader {
@@ -504,7 +560,13 @@ impl Loader {
                 continue;
             }
             let bytes = proxy.mesh.body.len;
-            let Some(host_peak) = bytes.checked_mul(3) else {
+            // The weak cache can retain one Arc allocation after its members are dropped.
+            // The body lease outlives eviction while the renderer still holds an offer.
+            let overhead = (size_of::<Binding>() + size_of::<Lease>() + 2 * ARC_COUNTS) as u64;
+            let Some(host_peak) = bytes
+                .checked_mul(3)
+                .and_then(|peak| peak.checked_add(overhead))
+            else {
                 continue;
             };
             let Some(mut lease) = account.reserve_staged(0, host_peak, 0) else {
@@ -531,11 +593,11 @@ impl Loader {
                         data.extend_from_slice(&index.to_le_bytes());
                     }
                     let bytes = Arc::<[u8]>::from(data);
-                    lease.confirm_upload(bytes.len() as u64, 0);
+                    lease.confirm_upload(bytes.len() as u64 + overhead, 0);
                     Ok(Loaded {
-                        binding: None,
+                        binding: Weak::new(),
                         bytes,
-                        _lease: lease,
+                        lease: Arc::new(lease),
                     })
                 }),
             ));
@@ -548,6 +610,21 @@ impl Loader {
 mod tests {
     use super::*;
     use bevy::ecs::system::SystemState;
+
+    #[test]
+    fn binding_charge_covers_distinct_mesh_slots_members_and_layer_words() {
+        let layers = RenderLayers::default();
+        let multi = layers.clone().with(130);
+        let base = binding_bytes(0, 0, 0, 0, &layers).unwrap();
+        let actual = binding_bytes(2, 3, 7, 2, &multi).unwrap();
+        let arrays = 2 * size_of::<(Entity, u64)>()
+            + 3 * size_of::<usize>()
+            + 7 * size_of::<ForestShadowMember>()
+            + 2 * (size_of::<ForestCanopySource>() + size_of_val(multi.bits()));
+        assert_eq!(actual - base, arrays as u64);
+        assert!(actual <= binding_bytes(2, 7, 7, 4, &multi).unwrap());
+        assert_eq!(binding_bytes(1, 1, usize::MAX, 1, &layers), None);
+    }
 
     #[test]
     fn retained_canopy_observes_stock_remaps_and_raster_overrides() {

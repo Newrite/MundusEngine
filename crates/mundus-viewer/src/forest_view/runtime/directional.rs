@@ -641,11 +641,11 @@ pub(super) fn extract(
             let mut canopy_payloads = 0;
             for canopy in driver.directional().canopy.current(view.pass) {
                 demand.push(canopy.product.clone());
-                let Some(bytes) = canopy_loader.loaded(&canopy.product) else {
+                let Some(payload) = canopy_loader.loaded(&canopy.product) else {
                     canopy_payload_pending += 1;
                     continue;
                 };
-                match canopy.offer(view, &live, &layers, bytes) {
+                match canopy.offer(view, &live, &layers, payload, &memory) {
                     Ok(offer) => {
                         canopy_payloads += 1;
                         canopy_offers.push(offer);
