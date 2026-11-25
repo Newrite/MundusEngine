@@ -60,32 +60,37 @@ impl StockSourceView<'_> {
 struct SourceProbe<'a> {
     render: Entity,
     visible: bool,
-    stock: Option<(&'a ForestShadowMember, Option<ProvenStockSource>)>,
+    // The visibility probe pays for this claim. The stock result is filled on demand.
+    claim: &'a ForestShadowMember,
+    stock: Option<Option<ProvenStockSource>>,
 }
 
 impl<'source> SourceProbe<'source> {
     fn prove(
         &mut self,
         member: &'source ForestShadowMember,
+        grant: &mut SourceGrant,
         stats: &mut Option<SourceProofStats>,
         check: impl FnOnce() -> Option<ProvenStockSource>,
     ) -> Option<&ProvenStockSource> {
         if !self.visible || self.render != member.render {
             return None;
         }
-        let shared = self
-            .stock
-            .as_ref()
-            .is_some_and(|(tested, _)| same_claim(tested, member));
+        let changed = !same_claim(self.claim, member);
+        if changed && !grant.fresh_check() {
+            return None;
+        }
+        let shared = !changed && self.stock.is_some();
         if let Some(stats) = stats {
             stats.stock_requests += 1;
             stats.stock_checks += usize::from(!shared);
-            stats.changed_claims += usize::from(!shared && self.stock.is_some());
+            stats.changed_claims += usize::from(changed && self.stock.is_some());
         }
         if !shared {
-            self.stock = Some((member, check()));
+            self.claim = member;
+            self.stock = Some(check());
         }
-        self.stock.as_ref()?.1.as_ref()
+        self.stock.as_ref()?.as_ref()
     }
 }
 
@@ -108,61 +113,203 @@ pub(super) struct SourceProofStats {
     changed_claims: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GrantLimit {
+    Nominal,
+    Fresh,
+    Traversal,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct GrantRefusals {
+    nominal: usize,
+    fresh: usize,
+    traversal: usize,
+}
+
+impl GrantRefusals {
+    pub(super) fn record(&mut self, limit: GrantLimit) {
+        match limit {
+            GrantLimit::Nominal => self.nominal += 1,
+            GrantLimit::Fresh => self.fresh += 1,
+            GrantLimit::Traversal => self.traversal += 1,
+        }
+    }
+}
+
+pub(super) struct SourceGrant {
+    fresh_mode: bool,
+    limit: usize,
+    remaining: usize,
+    visits_remaining: usize,
+    refusal: Option<GrantLimit>,
+}
+
+impl SourceGrant {
+    fn new(limit: usize, fresh_mode: bool) -> Self {
+        Self {
+            fresh_mode,
+            limit,
+            remaining: limit,
+            // The configured grant bounds fresh source work. One further grant
+            // of member visits allows reuse without walking every overlapping roster.
+            visits_remaining: limit.saturating_add(limit),
+            refusal: None,
+        }
+    }
+
+    pub(super) fn begin_candidate(
+        &mut self,
+        nominal_cost: impl FnOnce() -> usize,
+    ) -> Result<(), GrantLimit> {
+        self.refusal = None;
+        if self.fresh_mode {
+            if self.visits_remaining == 0 {
+                return Err(GrantLimit::Traversal);
+            }
+        } else {
+            let cost = nominal_cost();
+            let Some(remaining) = self.remaining.checked_sub(cost) else {
+                return Err(GrantLimit::Nominal);
+            };
+            self.remaining = remaining;
+        }
+        Ok(())
+    }
+
+    pub(super) fn visit(&mut self) -> bool {
+        if self.fresh_mode {
+            let Some(remaining) = self.visits_remaining.checked_sub(1) else {
+                self.refusal = Some(GrantLimit::Traversal);
+                return false;
+            };
+            self.visits_remaining = remaining;
+        }
+        true
+    }
+
+    fn fresh_check(&mut self) -> bool {
+        if self.fresh_mode {
+            let Some(remaining) = self.remaining.checked_sub(1) else {
+                self.refusal = Some(GrantLimit::Fresh);
+                return false;
+            };
+            self.remaining = remaining;
+        }
+        true
+    }
+
+    pub(super) fn refusal(&self) -> Option<GrantLimit> {
+        self.refusal
+    }
+
+    pub(super) fn nominal_checks(&self) -> usize {
+        if self.fresh_mode {
+            0
+        } else {
+            self.limit - self.remaining
+        }
+    }
+
+    pub(super) fn fresh_checks(&self) -> usize {
+        if self.fresh_mode {
+            self.limit - self.remaining
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn bounded_visits(&self) -> usize {
+        if self.fresh_mode {
+            self.limit.saturating_add(self.limit) - self.visits_remaining
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn mode(&self) -> &'static str {
+        if self.fresh_mode { "fresh" } else { "nominal" }
+    }
+}
+
 pub(super) struct SourceProofs<'source, 'view> {
     view: StockSourceView<'view>,
     probes: MainEntityHashMap<SourceProbe<'source>>,
     shared: bool,
     direct: Option<ProvenStockSource>,
     pub stats: Option<SourceProofStats>,
+    pub grant: SourceGrant,
 }
 
 impl<'source, 'view> SourceProofs<'source, 'view> {
-    pub(super) fn new(view: StockSourceView<'view>, measure: bool) -> Self {
-        // Compare the identical queue and diagnostics with direct checks.
+    pub(super) fn new(view: StockSourceView<'view>, limit: usize, measure: bool) -> Self {
         static SHARED: LazyLock<bool> = LazyLock::new(|| {
-            std::env::var("MUNDUS_FOREST_VIEW_SOURCE_PROOF").as_deref() != Ok("0")
+            std::env::var("MUNDUS_FOREST_VIEW_SOURCE_PROOF").as_deref() == Ok("1")
         });
+        static FRESH_GRANT: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("MUNDUS_FOREST_SOURCE_GRANT").as_deref() == Ok("fresh"));
+        let fresh_grant = *FRESH_GRANT;
         Self {
             view,
             probes: MainEntityHashMap::default(),
-            shared: *SHARED,
+            shared: fresh_grant || *SHARED,
             direct: None,
             stats: measure.then(SourceProofStats::default),
+            grant: SourceGrant::new(limit, fresh_grant),
         }
     }
 
-    pub(super) fn visible(&mut self, member: &ForestShadowMember) -> bool {
-        if let Some(stats) = &mut self.stats {
-            stats.visibility_requests += 1;
-        }
+    pub(super) fn visible(&mut self, member: &'source ForestShadowMember) -> Option<bool> {
         if let Some(probe) = self.probes.get(&member.main)
             && probe.render == member.render
         {
-            return probe.visible;
+            if let Some(stats) = &mut self.stats {
+                stats.visibility_requests += 1;
+            }
+            return Some(probe.visible);
+        }
+        if !self.grant.fresh_check() {
+            return None;
+        }
+        if let Some(stats) = &mut self.stats {
+            stats.visibility_requests += 1;
+            stats.visibility_checks += 1;
         }
         let visible = self
             .view
             .visible
             .entity_pair_is_visible(member.render, member.main);
         if !self.shared {
-            if let Some(stats) = &mut self.stats {
-                stats.visibility_checks += 1;
-            }
-            return visible;
+            return Some(visible);
         }
         let previous = self.probes.insert(
             member.main,
             SourceProbe {
                 render: member.render,
                 visible,
+                claim: member,
                 stock: None,
             },
         );
         if let Some(stats) = &mut self.stats {
-            stats.visibility_checks += 1;
             stats.render_remaps += usize::from(previous.is_some());
         }
-        visible
+        Some(visible)
+    }
+
+    pub(super) fn next_visible(
+        &mut self,
+        members: &mut impl Iterator<Item = &'source ForestShadowMember>,
+    ) -> Option<Option<&'source ForestShadowMember>> {
+        for member in members {
+            if !self.grant.visit() {
+                return None;
+            }
+            if self.visible(member)? {
+                return Some(Some(member));
+            }
+        }
+        Some(None)
     }
 
     pub(super) fn prove(
@@ -180,7 +327,9 @@ impl<'source, 'view> SourceProofs<'source, 'view> {
         let view = &self.view;
         self.probes
             .get_mut(&member.main)?
-            .prove(member, &mut self.stats, || view.prove(member))
+            .prove(member, &mut self.grant, &mut self.stats, || {
+                view.prove(member)
+            })
     }
 }
 
@@ -222,13 +371,20 @@ mod tests {
         let mut probe = SourceProbe {
             render,
             visible: true,
+            claim: &stale_pose,
             stock: None,
         };
+        let mut grant = SourceGrant::new(2, true);
+        assert!(grant.fresh_check()); // The first exact pair needed a visibility probe.
         let mut stats = Some(SourceProofStats::default());
-        assert!(probe.prove(&stale_pose, &mut stats, || None).is_none());
         assert!(
             probe
-                .prove(&same_stale_pose, &mut stats, || panic!(
+                .prove(&stale_pose, &mut grant, &mut stats, || None)
+                .is_none()
+        );
+        assert!(
+            probe
+                .prove(&same_stale_pose, &mut grant, &mut stats, || panic!(
                     "rechecked exact rejection"
                 ))
                 .is_none()
@@ -248,12 +404,15 @@ mod tests {
             })
         };
         assert_eq!(
-            probe.prove(&current, &mut stats, ready).unwrap().effective,
+            probe
+                .prove(&current, &mut grant, &mut stats, ready)
+                .unwrap()
+                .effective,
             AssetId::invalid()
         );
         assert_eq!(
             probe
-                .prove(&current, &mut stats, || panic!(
+                .prove(&current, &mut grant, &mut stats, || panic!(
                     "rechecked exact ready proof"
                 ))
                 .unwrap()
@@ -262,12 +421,33 @@ mod tests {
         );
         assert!(
             probe
-                .prove(&other_render, &mut stats, || panic!(
+                .prove(&other_render, &mut grant, &mut stats, || panic!(
                     "inspected a different render pair"
                 ))
                 .is_none()
         );
-        assert!(probe.prove(&other_material, &mut stats, || None).is_none());
+        assert_eq!(grant.refusal(), None);
+        assert!(
+            probe
+                .prove(&other_material, &mut grant, &mut stats, || {
+                    panic!("ran stock proof after fresh grant exhaustion")
+                })
+                .is_none()
+        );
+        assert_eq!(grant.refusal(), Some(GrantLimit::Fresh));
+        assert_eq!(grant.fresh_checks(), 2);
+        assert_eq!(
+            grant.begin_candidate(|| panic!("read nominal cost in fresh mode")),
+            Ok(())
+        );
+        assert!(
+            probe
+                .prove(&current, &mut grant, &mut stats, || {
+                    panic!("budget refusal displaced an exact proof")
+                })
+                .is_some()
+        );
+        assert_eq!(grant.refusal(), None);
         let stats = stats.unwrap();
         assert_eq!(
             (
@@ -275,7 +455,33 @@ mod tests {
                 stats.stock_checks,
                 stats.changed_claims
             ),
-            (5, 3, 2)
+            (5, 2, 1)
         );
+    }
+
+    #[test]
+    fn grants_bound_fresh_work_and_replay_without_debiting_skipped_nominal_offers() {
+        let mut nominal = SourceGrant::new(2, false);
+        assert_eq!(nominal.begin_candidate(|| 3), Err(GrantLimit::Nominal));
+        assert_eq!(nominal.begin_candidate(|| 2), Ok(()));
+        assert_eq!(nominal.nominal_checks(), 2);
+        assert_eq!(nominal.begin_candidate(|| 1), Err(GrantLimit::Nominal));
+
+        let mut fresh = SourceGrant::new(2, true);
+        assert_eq!(fresh.begin_candidate(|| 3), Ok(()));
+        assert!(fresh.visit());
+        assert!(fresh.fresh_check());
+        assert!(fresh.visit());
+        assert!(fresh.fresh_check());
+        assert!(fresh.visit());
+        assert!(!fresh.fresh_check());
+        assert_eq!(fresh.refusal(), Some(GrantLimit::Fresh));
+        assert_eq!(fresh.begin_candidate(|| 3), Ok(()));
+        assert!(fresh.visit());
+        assert!(!fresh.visit());
+        assert_eq!(fresh.refusal(), Some(GrantLimit::Traversal));
+        assert_eq!(fresh.begin_candidate(|| 3), Err(GrantLimit::Traversal));
+        assert_eq!(fresh.fresh_checks(), 2);
+        assert_eq!(fresh.bounded_visits(), 4);
     }
 }

@@ -294,14 +294,17 @@ pub(super) fn install(app: &mut App, trace: bool) {
             .insert_resource(bevy::pbr::ForestCanopyGeometry::new(
                 crate::memory::dedicated_render_budget(account),
             ))
-            .init_resource::<ForestDirectionalCuts>()
-            .add_systems(
-                ExtractSchedule,
-                directional::extract.after(bevy::pbr::ExtractStaticMeshInstances),
-            );
+            .init_resource::<ForestDirectionalCuts>();
         // The whole-world publisher is available for timed comparisons.
         if std::env::var("MUNDUS_FOREST_PAGE_PROOF").as_deref() == Ok("1") {
-            render.init_resource::<bevy::pbr::StaticShadowCasterPageRevisions>();
+            render
+                .init_resource::<bevy::pbr::StaticShadowCasterPageRevisions>()
+                .add_systems(
+                    ExtractSchedule,
+                    directional::extract.after(bevy::pbr::ExtractStaticMeshInstances),
+                );
+        } else {
+            render.add_systems(ExtractSchedule, directional::extract);
         }
     }
     if directional_policy.is_some() {
