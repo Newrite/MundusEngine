@@ -1,6 +1,8 @@
 mod shadow_fragments;
 pub use shadow_fragments::ShadowFragmentProbe;
 mod directional_shadow_source;
+mod directional_history;
+pub use directional_history::{DirectionalDepthHistory, DirectionalDepthSampling, DirectionalDepthWrite};
 mod fog;
 mod gpu_preprocess;
 mod light;

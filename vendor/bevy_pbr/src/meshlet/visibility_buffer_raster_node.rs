@@ -2,7 +2,7 @@ use super::{
     pipelines::MeshletPipelines,
     resource_manager::{MeshletViewBindGroups, MeshletViewResources, ResourceManager},
 };
-use crate::{LightEntity, ShadowView};
+use crate::{DirectionalDepthHistory, DirectionalShadowLayer, LightEntity, ShadowView};
 use bevy_color::LinearRgba;
 use bevy_core_pipeline::prepass::PreviousViewUniformOffset;
 use bevy_ecs::prelude::*;
@@ -18,7 +18,7 @@ use bevy_render::{
 ///
 /// Rasterize meshlets into a depth buffer, and optional visibility buffer + material depth buffer for shading passes.
 // TODO: Reuse compute/render passes between logical passes where possible, as they're expensive
-pub fn meshlet_visibility_buffer_raster(
+pub(super) fn meshlet_visibility_buffer_raster(
     world: &World,
     view: ViewQuery<(
         &ExtractedCamera,
@@ -31,6 +31,7 @@ pub fn meshlet_visibility_buffer_raster(
     view_light_query: Query<(
         &ShadowView,
         &LightEntity,
+        Option<&DirectionalShadowLayer>,
         &ViewUniformOffset,
         &PreviousViewUniformOffset,
         &MeshletViewBindGroups,
@@ -195,6 +196,7 @@ pub fn meshlet_visibility_buffer_raster(
     for (
         shadow_view,
         light_type,
+        directional_layer,
         view_offset,
         previous_view_offset,
         meshlet_view_bind_groups,
@@ -290,6 +292,12 @@ pub fn meshlet_visibility_buffer_raster(
         );
         ctx.command_encoder().pop_debug_group();
 
+        if let Some(layer) = directional_layer
+            && let Some(history) = world.get_resource::<DirectionalDepthHistory>()
+        {
+            // This resolve writes the stock layer outside the ordinary shadow phase.
+            let _ = history.begin_write(layer.stock_texture, layer.layer, None);
+        }
         resolve_depth(
             &mut ctx,
             shadow_view.depth_attachment.get_attachment(StoreOp::Store),

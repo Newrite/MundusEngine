@@ -366,7 +366,13 @@ fn calculate_cascade(
 
     Cascade {
         receiver_corners: finite_receivers.then_some(receiver_corners),
-        ..cascade_from_bounds(min, max, cascade_diameter, cascade_texture_size, world_from_light)
+        ..cascade_from_bounds(
+            min,
+            max,
+            cascade_diameter,
+            cascade_texture_size,
+            world_from_light,
+        )
     }
 }
 
@@ -509,8 +515,8 @@ mod tests {
         assert_eq!(main.clone().receiver_corners, Some(expected[0]));
         assert_eq!(mirror.clone().receiver_corners, Some(expected[1]));
 
-        let [guarded_main, guarded_mirror] = [&main, &mirror]
-            .map(|cascade| cascade.with_receiver_guard(size as u32, 32.).unwrap());
+        let [guarded_main, guarded_mirror] =
+            [&main, &mirror].map(|cascade| cascade.with_receiver_guard(size as u32, 32.).unwrap());
         assert_eq!(guarded_main.clip_from_world, guarded_mirror.clip_from_world);
         assert!(guarded_main.texel_size > main.texel_size);
         for (guarded, corners) in [guarded_main, guarded_mirror].into_iter().zip(expected) {

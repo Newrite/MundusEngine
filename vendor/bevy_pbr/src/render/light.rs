@@ -1230,7 +1230,11 @@ pub(super) fn stock_shadow_extent(size: u32, maps: usize, layers_per_map: u32) -
 
 pub fn prepare_lights(
     mut commands: Commands,
-    (mut stock, stock_budget): (ResMut<StockShadowTargets>, Option<Res<StockShadowBudget>>),
+    (mut stock, stock_budget, history): (
+        ResMut<StockShadowTargets>,
+        Option<Res<StockShadowBudget>>,
+        Option<Res<DirectionalDepthHistory>>,
+    ),
     (render_device, render_queue): (Res<RenderDevice>, Res<RenderQueue>),
     mut global_clusterable_object_meta: ResMut<GlobalClusterableObjectMeta>,
     mut light_meta: ResMut<LightMeta>,
@@ -1319,6 +1323,9 @@ pub fn prepare_lights(
         .iter()
         .any(|camera| views.contains(camera.entity))
     {
+        if let Some(history) = &history {
+            history.select(None);
+        }
         // Local shadows are independent root views. Withdraw them, and all sampled
         // bindings, before allowing the shared owner to retire these textures.
         if stock.withdraw_bindings() {
@@ -1351,6 +1358,9 @@ pub fn prepare_lights(
             .get_writer(views_count, &render_device, &render_queue)
     else {
         stock.clear_requests();
+        if let Some(history) = &history {
+            history.select(None);
+        }
         return;
     };
 
@@ -1532,6 +1542,9 @@ pub fn prepare_lights(
     }
 
     if !stock.ensure_bindings(stock_budget.as_deref(), &render_device) {
+        if let Some(history) = &history {
+            history.select(None);
+        }
         warn_once!("Insufficient physical memory for the minimum stock depth bindings");
         return;
     }
@@ -1543,6 +1556,9 @@ pub fn prepare_lights(
         point_light_shadow_maps_count,
         false,
     ) else {
+        if let Some(history) = &history {
+            history.select(None);
+        }
         return;
     };
     let Some((directional_light_depth_texture, usable_layers)) = stock.prepare(
@@ -1554,6 +1570,9 @@ pub fn prepare_lights(
             .min(max_texture_array_layers),
         retain_mirror_depth,
     ) else {
+        if let Some(history) = &history {
+            history.select(None);
+        }
         return;
     };
     let num_directional_cascades_enabled = num_directional_cascades_enabled.min(usable_layers);
@@ -1561,6 +1580,13 @@ pub fn prepare_lights(
         spot_light_shadow_maps_count.min(usable_layers - num_directional_cascades_enabled);
     let point_size = point_light_depth_texture.texture.width();
     let directional_size = directional_light_depth_texture.texture.width();
+    if let Some(history) = &history {
+        history.select(Some((
+            directional_light_depth_texture.texture.id(),
+            directional_size,
+            num_directional_cascades_enabled,
+        )));
+    }
     let point_texel_scale = point_light_shadow_map.size as f32 / point_size as f32;
     let directional_texel_scale = directional_light_shadow_map.size as f32 / directional_size as f32;
 
@@ -2109,6 +2135,13 @@ pub fn prepare_lights(
                         far_bound: *bound,
                     };
 
+                if history.is_some() && matches!(cascade_index, 2 | 3) {
+                    let uniform = &gpu_lights.directional_lights[light_index];
+                    commands.entity(view_light_entity).insert(DirectionalDepthSampling {
+                        texel_size: uniform.cascades[cascade_index].texel_size,
+                        dir_to_light: uniform.dir_to_light,
+                    });
+                }
                 let physical_layer = directional_depth_texture_array_index;
                 let depth_texture_view =
                     directional_light_depth_texture
@@ -3624,6 +3657,24 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let retention = mirror.and_then(|view| {
         super::mirror_depth::candidate(world, view_light_entity, view, shadow_phase, footprint)
     });
+    // Every path from here writes the attachment (restore, clear or raster).
+    // Begin before restore and before ClearOnly can end the pass early.
+    let history_write = world.get_resource::<DirectionalDepthHistory>().and_then(|history| {
+        let layer = world.get::<DirectionalShadowLayer>(view_light_entity)?;
+        let full = !IS_LATE && clear && !occlusion_culling && static_depth.is_none()
+            && matches!(footprint, Footprint::Full)
+            && matches!(extracted_light_view.retained_view_entity.subview_index, 2 | 3)
+            && world.get_resource::<ShadowDepthSeedOmissions>()
+                .is_none_or(|plan| plan.view.view != view_light_entity);
+        let candidate = full.then(|| {
+            let producer = ShadowOverlayView::current(world, view_light_entity)?;
+            let sampling = *world.get::<DirectionalDepthSampling>(view_light_entity)?;
+            (sampling.texel_size.is_finite() && sampling.texel_size > 0.0
+                && sampling.dir_to_light.is_normalized())
+                .then_some(DirectionalDepthWrite { producer, sampling })
+        }).flatten();
+        history.begin_write(layer.stock_texture, layer.layer, candidate)
+    });
     if let Some(candidate) = &retention
         && stock_observation.is_none()
         && !world.contains_resource::<ShadowLayerDrawProbe>()
@@ -3988,6 +4039,11 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
     drop(render_pass);
+    if result.is_ok() && let Some(complete) = history_write {
+        ctx.command_encoder().on_submitted_work_done(move || {
+            complete.store(true, core::sync::atomic::Ordering::Release);
+        });
+    }
     if let (Some(probe), Some(items), Some(commands)) = (local_census, &observed_items, &counts)
         && result.is_ok() && clear && super::stock_local_depth::recorded_all(items, commands)
     {
