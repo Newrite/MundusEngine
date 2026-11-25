@@ -257,7 +257,7 @@ impl Plan {
 }
 
 #[derive(Default)]
-pub(super) struct Loader {
+pub(in crate::forest_view::runtime) struct Loader {
     generation: Option<HlodRequest>,
     worker: Option<([u8; 32], Task<Result<Loaded, WorldError>>)>,
     loaded: BTreeMap<[u8; 32], Loaded>,
