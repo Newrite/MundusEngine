@@ -870,5 +870,48 @@ mod tests {
             app.world().get::<ShadowSpatialGeneration>(room).unwrap().0,
             generation
         );
+
+        // Feed the real page index four independent near lanes and two fitted far lanes.
+        // No published cuts remain after the previous visibility check, so the first
+        // pass supplies the stock reference for these exact camera frusta.
+        app.world_mut()
+            .get_mut::<CascadesFrusta>(sun)
+            .unwrap()
+            .frusta
+            .get_mut(&mirror)
+            .unwrap()[2] = frustum(100.);
+        let maps = [(eye, mirror), (mirror, eye)].map(|(camera, peer)| {
+            let mut cascades = vec![bevy::light::cascade::Cascade::default(); 4];
+            for far in &mut cascades[2..] {
+                far.shared_with = Some(peer);
+            }
+            (camera, cascades)
+        });
+        app.world_mut()
+            .entity_mut(sun)
+            .insert(bevy::light::Cascades {
+                cascades: maps.into_iter().collect(),
+            });
+        app.world_mut()
+            .run_system_once(check_dir_light_mesh_visibility)
+            .unwrap();
+        let fitted_stock = lists(app.world());
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(lists(app.world()), fitted_stock);
+        let stats = app.world().resource::<DirectionalShadowCandidateScopes>();
+        let work = [eye, mirror].map(|camera| {
+            stats
+                .stats(DirectionalShadowView { camera, light: sun })
+                .unwrap()
+        });
+        assert!(work.iter().all(|s| s.paired));
+        assert_eq!(
+            work.iter().map(|s| s.spatial_member_visits).sum::<usize>(),
+            2
+        );
+        assert_eq!(
+            work.iter().map(|s| s.spatial_fallback_pages).sum::<usize>(),
+            0
+        );
     }
 }
