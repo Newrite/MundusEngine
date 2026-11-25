@@ -6,4 +6,10 @@
 - [offline.rs](offline.rs) prewarms the shared cache for packed inputs.
 - [tests.rs](tests.rs) covers exact coverage, alpha seams, source overrides, interruption, and retry behavior.
 
-[World caster schema](../../../../mundus-world/src/shadow_geometry.rs)
+Packed cooking publishes the source pack before prewarming `<source-pack>.shadow-geometry-v2`. To build or retry the cache independently, run the following command with the same ordered overlays as the viewer. Keep the cache path separate from the sources.
+
+```text
+mundus-cook shadow-geometry <private-pack> <source-pack> [overlay-pack ...]
+```
+
+A packed capture pins the source catalogs. A loose or mixed capture takes an immutable copy of the winning mesh. An edit can leave derived bytes reusable, but installation still checks the current source revision and stock tier fingerprint. [Source capture](../../../../mundus-world/src/shadow_geometry/source.rs) · [World caster schema](../../../../mundus-world/src/shadow_geometry.rs) · [Shadow selection and fallback](../../../../../docs/lighting/shadows.md)

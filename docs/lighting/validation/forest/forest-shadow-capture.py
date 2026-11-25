@@ -17,7 +17,7 @@ def save(path, value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", type=Path, help="lod3-held-5032714d-01/B directory")
+    parser.add_argument("baseline", type=Path, help="compatible held fixture directory containing launch.json")
     parser.add_argument("arm", choices=["A", "B", "A2", "R"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--cache", type=Path, required=True, help="shared writable forest cache for this proof")

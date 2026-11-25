@@ -4,4 +4,4 @@
 - [placement_pages.rs](placement_pages.rs) checks nonoverlapping home ownership, cooked metadata, and independently readable pages.
 - [mesh_converter.rs](mesh_converter.rs) verifies generated LODs, tangents, skin bounds and the input checks.
 - [texture_converter.rs](texture_converter.rs) covers filtering and byte layout across texture formats.
-- [hlod.rs](hlod.rs) checks derived publication and source identity.
+- [hlod.rs](hlod.rs) checks derived publication and source identity. [Coastal fixture inputs](../../../data/README.md#opt-in-coastal-regression-inputs)

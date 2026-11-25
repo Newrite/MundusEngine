@@ -14,6 +14,8 @@ Before omitting a draw, the current traversal must physically issue its mandator
 
 ## Verification
 
-Use the exact native release and the frozen PostPair Coastal configuration for A1/A2/B/R/P. A1/A2 mount no policy. B must omit the historically observed opaque 3,919 draws and 35,632,266 indices in the fixed view while matching all D32 words. R revokes the current nominated groups at the readback frame. P withholds a mandatory terrain receipt on that frame. Both issue full stock draws. Verify moving/cut frames separately. The archived 7,156-group run includes masked omissions and has a different scope.
+Use the same release viewer, Coastal mounts, settled camera pose, sun and raster settings. Capture stock A1 and A2 without the VFS record and B with the enabled record. Require matched complete primary C3 D32 and physically issued omission of the nominated opaque commands. Keep masked work and the linked mirror's own path in the comparison. A change in candidate counts alone establishes no omitted work.
 
-See the integration receipt under `artifacts/lighting/recovery/c3-terrain-omission/terrain-opaque-main-ebaaa62` for the pinned launcher and reducer. Run the viewer tests filtered by `c3_terrain_omission`, `terrain_omission` and `geometry::shadow::tests`, and the vendored PBR test `opaque_depth_proof_requires_the_exact_stock_program_and_raster`.
+Use a separate capture for each forced fallback. Set **MUNDUS_C3_TERRAIN_OMISSION_REVOKE=1** for a group revocation and **MUNDUS_C3_TERRAIN_OMISSION_REJECT_PREFIX=1** for a missing required terrain writer. Both cases must issue the affected stock work. Exercise turns and cuts separately. The [terrain omission probe](../../../../crates/mundus-viewer/src/render/shadow_lod/depth_probe/terrain_omission.rs) defines the trace and failure controls. Keep receipt collection separate from quiet measurements.
+
+Run the viewer tests filtered by **c3_terrain_omission**, **terrain_omission** and **geometry::shadow::tests** and the vendored PBR test **opaque_depth_proof_requires_the_exact_stock_program_and_raster**.

@@ -12,11 +12,7 @@ These runners compare main-eye native scene-linear HDR against muted or withdraw
 
 ## Coastal receiver
 
-Run the held 3440×1440 fixture with the three pinned packs. The script verifies the active indexes from the local data root and records executable, DLL and config hashes.
-
-```powershell
-pwsh -File docs/lighting/validation/gi/capture_hdr.ps1 -Viewer $Viewer -DataRoot $DataRoot -OutputDirectory $OutputDirectory
-```
+Use a freshly cooked Coastal mount set and a fixed 3440×1440 camera that can see both an in-field diffuse receiver and a stable outside control. Start from the receiver capture settings in [coastal-hdr.json](coastal-hdr.json). Recheck donor, sun, field and both pixel anchors against current content. Capture separate muted/normal/normal/muted releases using the same config and mounts, changing only **ray_irradiance.receiver.hdr_mute_probe_rgb** and the output path. Pass the four corresponding logs to [compare_hdr.py](compare_hdr.py) in that order. Record the executable, DLL, effective config and ordered pack hashes with the results.
 
 The muted/normal/normal/muted arms hold the same ray field configuration and visibility. Muting changes rendered probe intensity. Match completed lit trace, publication, same-eye raster binding and actual HDR/depth for a currently supported inside pixel and unrelated outside control. The reducer validates matching jitter phases and expects a measurable positive receiver channel without a changed outside pixel. Report the magnitude and rejected samples. A stored receiver anchor can outlive its actual unoccluded visibility. Contemporary visibility needs a newly matched physical depth and HDR pair.
 

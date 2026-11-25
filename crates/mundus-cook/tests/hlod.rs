@@ -6,19 +6,16 @@ use std::sync::Arc;
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{BaseGeometry, PlacementPages, WORLD_INDEX_KEY, WorldIndex};
 
-const PACKS: [&str; 3] = [
-    "target/cooked-placement-pages/coastal-pack",
-    "artifacts/rtgi-120/far-sun-runtime/spawn-pack",
-    "artifacts/rtgi-120/sun-horizon-wide/union-pack",
-];
 const PRODUCT: &str =
     "hlod/coastal-highlands/coastal-highlands/coastal-shore/groups/cell/37/19.bin";
 
 #[test]
 #[ignore = "requires pinned Coastal packs under MUNDUS_COASTAL_INPUTS"]
 fn coastal_cli_reuses_current_products_and_reconciles_authored_overrides() {
-    let root = PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
-    let source = PACKS.map(|path| root.join(path));
+    let root = PathBuf::from(
+        std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("Coastal fixture directory"),
+    );
+    let source = [root.join("world-pack")];
     let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/coastal-shore");
     let run = tempfile::tempdir().unwrap();
     let derived = run.path().join("derived");

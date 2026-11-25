@@ -1,12 +1,10 @@
 # Сравнение вложенных уровней леса
 
-На одном и том же участке сравниваются четыре готовых дочерних HLOD и один родитель. Выполнить каждый переход отдельно: 128↔256, 256↔512 и 512↔1024 м. Использовать один обычный собранный pack, бинарник, профиль, разрешение и фиксированное окружение. Плечи A и A2 входят в полосу hysteresis со стороны детей, B со стороны родителя. Режимы `MUNDUS_FOREST_UPPER_DRAW` и `MUNDUS_NODE_PACKET_FIXTURE` относятся к старым диагностическим прогонам.
+На одном и том же участке сравниваются четыре готовых дочерних HLOD и один родитель. Выполнить каждый переход отдельно: 128↔256, 256↔512 и 512↔1024 м. Использовать один обычный собранный pack, бинарник, профиль, разрешение и фиксированное окружение. Плечи A и A2 входят в полосу hysteresis со стороны детей, B со стороны родителя.
 
-## Точки на Coastal
+## Построение маршрута
 
-Западный корень `1024 [6,1]` уже найден в штатном pack. Его подтверждённые bounds `[[6137.5103,82.23414,1013.97925],[7177.012,317.02753,2058.0376]]` дают начальное удержание сверху в `[6657.26115,4167.02753,1536.008425]` для полосы 3700–4000 м. При проходе снизу ближайшая точка должна оставаться дальше порога дочернего уровня. Для меньших участков в этом корне сначала проверить полные дочерние membership и framing с текущим каталогом. Кандидаты для обхода `512 [12,2]` и `256 [24,4]` пока не являются физически принятой парой.
-
-Второй воспроизводимый набор из прежних нативных прогонов лежит у `x=8576,z=5100`. Там `256 [33,19]` входит в `512 [16,9]`, а тот в `1024 [8,4]`. Исходные ориентиры по высотам для hysteresis и выхода наружу составляют примерно 541/760, 1570/1850 и 4000/4800 м. Записанные AABB, повороты и фактические переходы этих прогонов годятся для выбора маршрута. Их числа stock→proxy не подтверждают сравнение двух соседних HLOD.
+Выбрать узел с полным составом дочерних ячеек по текущему каталогу в том же pack. Положение камеры должно оставлять весь участок в поле зрения на удержании с обеих сторон переключения.
 
 Сгенерировать три файла маршрута по одному JSON с `bounds`, `enter_meters` и `exit_meters` из текущего каталога и политики:
 
@@ -28,9 +26,9 @@ python tools/verify_forest_nested_capture.py route west-station.json --arm A2 > 
 
 - `phases` хранит физические `draws` и `indices` для opaque/mask prepass, deferred и forward. Треугольники цветовых фаз считаются из индексов, prepass показан отдельно.
 - `covered_cpu` и `representative_cpu` хранят фактические посещения в `demand`, `visibility`, `extraction`, `specialization` и `queue` внутри того же footprint. `demand_rebuilt` подтверждает измерение пересчёта. Эти числа являются посещениями, времена CPU измеряются отдельно.
-- `alpha` хранит scoped `invocations` и `visible_pixels` для каждого реально исполненного основного masked пути `deferred` и `forward`. Формат оставляет пустой путь пустым. Старая проба всего deferred-кадра полезна отдельно, если в исходном участке были forward-команды.
+- `alpha` хранит scoped `invocations` и `visible_pixels` для каждого реально исполненного основного masked пути `deferred` и `forward`. Формат оставляет пустой путь пустым. Проба всего deferred-кадра полезна отдельно, если в исходном участке были forward-команды.
 
-`python tools/verify_forest_nested_capture.py cross case.json` проверяет `capture`, `pins`, `footprint`, `frames`, `main_width` и `reflected_width`. Зеркальная строка дополнительно несёт `link` с `receiver`, `capture`, `generation`, `gpu_submission` и положительным `sampled` на той же отправке. Требуется участок с видимой водой, где принимающая камера действительно использует этот отражённый проход. Один только West hold может не иметь такого вклада. Пара обычных и отражённых строк показывает независимый выбор уровней. Для количественного A/B каждую камеру сравнивают с её собственным контролем.
+`python tools/verify_forest_nested_capture.py cross case.json` проверяет `capture`, `pins`, `footprint`, `frames`, `main_width` и `reflected_width`. Зеркальная строка дополнительно несёт `link` с `receiver`, `capture`, `generation`, `gpu_submission` и положительным `sampled` на той же отправке. Требуется участок с видимой водой, где принимающая камера действительно использует этот отражённый проход. Пара обычных и отражённых строк показывает независимый выбор уровней. Для количественного A/B каждую камеру сравнивают с её собственным контролем.
 
 Для полного `compare` ещё нужны непрерывные физические квитанции promoted cut, привязка счётчиков covered/representative к одному footprint и scoped alpha для выбранных путей. Для `cross` нужна присоединённая квитанция водного сэмплирования. Текущий `inventory` сохраняет доступные результаты без замены недостающих измерений.
 
@@ -52,28 +50,14 @@ python tools/verify_forest_nested_capture.py route west-station.json --arm A2 > 
 
 Для измерительного повтора собрать одно частное калибровочное размещение из тех же авторских записей. В точной ячейке оставить весь подтверждённый forest source, его геометрию, alpha cutoff, текстуры и позы. Из остальной сцены убрать только другие целевые forest группы и посторонние masked размещения, сохраняя пригодные opaque фон и terrain. Собрать placement pages и forest geometry один раз для обоих плеч. Для 256/512/1024 аналогично изолируется полный выбранный родитель. Сохранять исходный room transform и camera projection. Калибровочный pack показывает фактические invocations и passing-пиксели раннего G-buffer с этим фоном. Время кадра, взаимное заслонение независимых крон и видимость в полном pack требуют собственного измерения.
 
-Для Coastal v2 калибровку `128 [66,39]` подготавливает `tools/prepare_coastal_forest_alpha.py`. При сверке исходной сцены с двумя shards страницы `256 [33,19]` получены 219 авторских крон и 219 стволов. У крон четырёх пород cutoff 0.45. Записаны точные ID и позы, BLAKE3 геометрии и исходных текстур, хеш исходной сцены и отдельный набор настроек без профилирования GPU. Общая конечная позиция камеры сверху — `[8512.373046875, 512.2996826171875, 5056.00927734375]`. Маршрут проходит внутри комнаты. Диагностическая копия сохраняет terrain и opaque окружение. Из неё исключены остальные деревья, сторонние masked размещения и grass patches.
-
-Для повторной подготовки из опубликованного комплекта `ordinary-coastal-v2-provenance-01` использовать новый каталог:
+Подготовить 128-метровую ячейку текущим генератором. Передать полный pack, соответствующий ему источник и координаты ячейки в сетке 128 м. Затем собрать диагностический pack.
 
 ```powershell
-$evidence = 'F:/MundusEngine/artifacts/lighting/recovery'
-$v2 = "$evidence/ordinary-coastal-v2-provenance-01"
-$case = "$evidence/coastal-alpha-calibration-v2-66-39"
-cargo build --locked --release -p mundus-cook --example forest_alpha_fixture
-python -B tools/prepare_coastal_forest_alpha.py prepare --v2 $v2 --case $case --utility target/release/examples/forest_alpha_fixture.exe --config config/viewer-coastal-continental.json
-& "$v2/mundus-cook.exe" --placement-pages --authoring-provenance "$case/authoring" "$case/pack"
+cargo run --locked --release -p mundus-cook --example forest_alpha_fixture -- $fullPack $authoring $privateAuthoring $cellX $cellZ
+& $Cook --placement-pages --authoring-provenance $privateAuthoring $privatePack
 ```
 
-Последняя команда собирает один калибровочный pack на все три плеча. Файл `case.json` фиксирует argv и отпечатки входов. Использовать `binary.json` сборки с физической квитанцией scoped alpha из `f0e2c788` или её потомка. Команда без `--execute` выводит argv и окружение. Для отдельного контекстного кадра и двух разведочных повторов:
-
-```powershell
-python -B tools/prepare_coastal_forest_alpha.py launch --case $case --binary-pin $binary --arm context --execute
-python -B tools/prepare_coastal_forest_alpha.py launch --case $case --binary-pin $binary --arm scout-stock --execute
-python -B tools/prepare_coastal_forest_alpha.py launch --case $case --binary-pin $binary --arm scout-hlod --execute
-```
-
-Плечо `context` запускает только неизменённый полный v2 pack. Остальные запускают только калибровочный pack. В разведочных логах выбрать кадры устойчивого удержания с положительными квитанциями `scoped_stock` для A/A2 и `render_admission` для B. Передать их как `--frames app:...` при запуске `--arm A`, `--arm B` и `--arm A2`. Абсолютные номера кадров могут сдвигаться при повторном запуске. При промахе использовать новый общий `--run NAME` и проверенные кадры. После трёх прогонов выполнить `python -B tools/prepare_coastal_forest_alpha.py reduce --case $case` с тем же `--run`, если он задан. Редуктор сверит зарегистрированные кадры, камеры, footprint и фактические пути отрисовки.
+Генератор проверяет совпадение авторских размещений, материалов и страниц pack. Для верхних уровней подготовить целое дерево покрытия на том же принципе. Выбрать кадры устойчивого удержания по фактическим квитанциям в разведочном запуске.
 
 На удержании сначала найти точные спокойные кадры с `MUNDUS_FOREST_MAIN_RECEIPTS=1` и `MUNDUS_FOREST_FOOTPRINT_CPU=128:66:39`. Для калибровочных повторов включить `MUNDUS_ALPHA_MASK_FOOTPRINT=1` и `MUNDUS_ALPHA_MASK_SAMPLES=app:FRAME,FRAME`. В A и A2 использовать `MUNDUS_FOREST_FOOTPRINT_STOCK_ONLY=main`, в B обычный принятый HLOD. При `--capture-spawn <ARM>/capture.png` квитанция `main-alpha-mask-proof.json` сохраняется в папке кадра. Снимать GPU timing отдельным прогоном.
 

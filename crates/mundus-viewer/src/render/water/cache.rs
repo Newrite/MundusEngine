@@ -102,14 +102,10 @@ mod tests {
     #[test]
     #[ignore = "requires current Coastal packs in MUNDUS_COASTAL_INPUTS"]
     fn coastal_cache_reopens_current_receipt_without_placement_reads() {
-        let root =
-            PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
-        let packs = [
-            "target/cooked-placement-pages/coastal-pack",
-            "artifacts/rtgi-120/far-sun-runtime/spawn-pack",
-            "artifacts/rtgi-120/sun-horizon-wide/union-pack",
-        ]
-        .map(|pack| root.join(pack));
+        let root = PathBuf::from(
+            std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("Coastal fixture directory"),
+        );
+        let packs = [root.join("world-pack")];
         let temp = tempfile::tempdir().unwrap();
         let recipes = temp.path().join("recipes");
         let key = recipes.join(RECIPE_KEY);

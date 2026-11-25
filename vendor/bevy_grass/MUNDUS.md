@@ -9,6 +9,12 @@ the other packing precision. The field, chunk and scene tables admit data up to
 the device's storage binding limit and report any fields that do not fit.
 Placement, wind, visibility, shadows and distance LOD come from bevy-grass.
 
+[Field rebuilds](src/fields.rs) size the output before writing. Unchanged
+fields reuse encoded rows and changed fields write directly into the new
+table. The render world can still hold the previous snapshot, so published
+fields, slots and images have shared ownership. Temporary planning data lives
+only for the rebuild.
+
 Each view generates grass only for its Bevy render layers. Directional grass
 shadow draws use the owning view's Bevy light views. The upstream grass culling
 margin and deferred sun direction use one scene-wide sun, which limits

@@ -15,8 +15,8 @@ The selection performs two constant-time ECS lookups per source check. It adds 4
 Run from this checkout with a freshly built pinned viewer and production cooker. Supply a fresh output directory. The runner fingerprints the executables, DLSS library, source records, packed active indexes, both configs and reduction scripts.
 
 ```powershell
-pwsh -File docs/lighting/validation/gi/capture_spot.ps1 -Viewer <release-dir>/mundus-viewer.exe -Cook F:/MundusEngine/target/cooked-placement-pages/release/mundus-cook.exe -OutputDirectory <fresh-output>
-python -B docs/lighting/validation/gi/compare_spot.py <fresh-output>
+pwsh -File docs/lighting/validation/gi/capture_spot.ps1 -Viewer $Viewer -Cook $Cook -OutputDirectory $Output
+python -B docs/lighting/validation/gi/compare_spot.py $Output
 ```
 
 Each of the three spaces uses the same offscreen white donor and the same two deferred witness pixels. The 5,000,000 lm source points along +X toward the donor, has a 9 m range and a 28°–45° cone. A black opaque plate intercepts the source/donor segment in the blocked control. Rotating the same source away from the donor gives the off-cone control. Both witness pixels receive zero direct spot light. The independent ray-box integration over the trilinear +Z probe lobe predicts additional incident RGB of [117.2021, 61.2406, 25.0861] for the open geometry and zero for both controls.

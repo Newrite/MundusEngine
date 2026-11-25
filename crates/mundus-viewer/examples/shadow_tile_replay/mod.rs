@@ -1,5 +1,4 @@
-// Inputs recorded by c3-post-lod-turn/fixed-footprint.py and actual-footprint-witness.json.
-// These describe the replay only. The coverage API accepts arbitrary sun, views and grids.
+// Sun, projection and tile-grid parameters for the fixed Coastal replay.
 pub const SUN_DIRECTION: [f64; 3] = [0.76, -0.37, 0.53];
 pub const TEXEL_METERS: f64 = 6.076171875;
 pub const GUARD_METERS: f64 = 49.22881385815013;

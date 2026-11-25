@@ -430,20 +430,12 @@ mod tests {
     #[test]
     #[ignore = "requires the Coastal packs and the regenerated recipe and far-geometry overlays"]
     fn forest_geometry_reopens_current_packed_variants() {
-        let root =
-            PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
         let authored = PathBuf::from(
             std::env::var_os("MUNDUS_FOREST_FAR_PACKS")
-                .expect("recipe-pack and far-pack directory"),
+                .expect("source-pack, recipe-pack and far-pack directory"),
         );
-        let mounts = [
-            root.join("target/cooked-placement-pages/coastal-pack"),
-            root.join("artifacts/rtgi-120/far-sun-runtime/spawn-pack"),
-            root.join("artifacts/rtgi-120/sun-horizon-wide/union-pack"),
-            authored.join("recipe-pack"),
-            authored.join("far-pack"),
-        ]
-        .map(|path| Mount::packed(&path).unwrap());
+        let mounts = ["source-pack", "recipe-pack", "far-pack"]
+            .map(|path| Mount::packed(&authored.join(path)).unwrap());
         let vfs = Arc::new(Vfs::new(mounts.to_vec()));
         let world =
             Arc::new(WorldIndex::from_bytes(&vfs.read(crate::WORLD_INDEX_KEY).unwrap()).unwrap());
@@ -486,7 +478,7 @@ mod tests {
             assert_eq!(trunk.level.variant_lod, crown.level.variant_lod + 1);
         }
         assert!(
-            open(Arc::new(Vfs::new(mounts[..4].to_vec())), grant)
+            open(Arc::new(Vfs::new(mounts[..2].to_vec())), grant)
                 .unwrap()
                 .is_none()
         );
@@ -520,12 +512,10 @@ mod tests {
                 Err(WorldError::Invalid(_))
             ));
         }
-        let changed = vfs.read(manifest).unwrap();
-        let mut text = String::from_utf8(changed).unwrap();
-        assert!(text.contains(r#""version": 2"#));
-        text = text.replacen(r#""version": 2"#, r#""version": 1"#, 1);
+        let mut outdated = ForestGeometryManifest::decode(&vfs.read(manifest).unwrap()).unwrap();
+        outdated.version = FOREST_GEOMETRY_VERSION - 1;
         assert!(matches!(
-            stale(manifest, text.into_bytes()),
+            stale(manifest, serde_json::to_vec_pretty(&outdated).unwrap()),
             Err(WorldError::Version { .. })
         ));
     }

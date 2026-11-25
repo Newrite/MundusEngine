@@ -1,4 +1,4 @@
-"""Prepare or run a pinned Continental directional-geometry arm on the archived West hold."""
+"""Prepare or run a pinned Continental directional-geometry arm from a matched held launch."""
 import argparse
 import hashlib
 import json
@@ -18,7 +18,7 @@ def save(path, value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("recovery", type=Path)
+    parser.add_argument("baseline", type=Path, help="directory with held launch.json and config.json")
     parser.add_argument("arm", choices=("A", "B", "A2"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--run-pin", type=Path, help="execute only when a verified binary.json is supplied")
@@ -41,10 +41,9 @@ def main():
         if not (0 < args.max_groups <= 2**32 - 1 and 0 < args.max_added_index_references <= 2**64 - 1):
             parser.error("receiver caps need positive group and index budgets")
     repo = Path(__file__).resolve().parents[4]
-    baseline = args.recovery / "selected-oak-cohort/composed-09eb-optics/A1"
+    baseline = args.baseline.resolve()
     previous = read(baseline / "launch.json")
-    previous_config = read(baseline / "config.json")
-    config = read(repo / "config/viewer-coastal-continental.json")
+    config = read(baseline / "config.json")
     category = args.category_pack.resolve()
     authored = (repo / "data/coastal-lod-categories/lod-categories/coastal-highlands.json").read_bytes()
     shards = list(category.glob("*.raw"))
@@ -54,11 +53,10 @@ def main():
     if b"lod-categories/coastal-highlands.json" not in category_index:
         raise ValueError("The pack index is missing the Coastal category VFS key")
     output = args.output.resolve()
-    for name in ("profiling", "dlaa", "exterior_water"):
-        config[name] = previous_config[name]
     shadow = config["static_shadow_lod"]
     shadow.update(primary_c3_lod_before_queue=True, far_cascade_lods=True,
                   independent_resident_lods=bool(args.receiver_depth_m) or args.arm == "B")
+    shadow.pop("near_receiver_refinement", None)
     if args.receiver_depth_m and args.arm == "B":
         shadow["near_receiver_refinement"] = {
             "receiver_depth_m": args.receiver_depth_m,
@@ -74,6 +72,8 @@ def main():
     at = argv.index("--config")
     argv[at:at] = ["--pack", str(category)]
     env = dict(previous["environment"])
+    for key in ("MUNDUS_C3_MASK_D32", "MUNDUS_C3_MASK_D32_FIVE_DEGREES", "MUNDUS_C3_RECEIVER_FIXTURE"):
+        env.pop(key, None)
     env.update(MUNDUS_C3_DEPTH_PROBE=str(output / "c3-depth.d32"),
                MUNDUS_C3_VALLEY_STILL_PNG=str(output / "settled.png"))
     if args.five_degrees:
@@ -107,8 +107,8 @@ def main():
         save(output / "exit.json", {"exit_code": result.returncode})
         result.check_returncode()
         log = (output / "viewer.stderr.log").read_text(encoding="utf-8-sig")
-        if any(token not in log for token in ("RTX 4070", "backend: Vulkan", "mode=DLAA render=3440x1440 output=3440x1440", "terrain flight completed")):
-            raise ValueError("Capture lacks a completed native Coastal route on the pinned device")
+        if "terrain flight completed" not in log:
+            raise ValueError("Capture lacks a completed native Coastal route")
 
 
 if __name__ == "__main__":

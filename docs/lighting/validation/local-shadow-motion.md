@@ -7,9 +7,9 @@ Each light starts stationary. The route rotates it, restores it, translates it t
 Generate a fresh fixture and cook the packed game from that source. Use a current release viewer and Vulkan or DX12 for GPU timestamps. The example selects Vulkan. Run the game and editor separately.
 
 ```powershell
-$fixture = 'F:/MundusEngine/local-data/local-shadow-motion'
-$viewer = 'F:/MundusEngine/target/release/mundus-viewer.exe'
-$cooker = 'F:/MundusEngine/target/release/mundus-cook.exe'
+$fixture = 'local-data/local-shadow-motion'
+$viewer = 'target/release/mundus-viewer.exe'
+$cooker = 'target/release/mundus-cook.exe'
 python docs/lighting/validation/local_shadow_motion_fixture.py $fixture
 & $cooker --placement-pages "$fixture/authoring" "$fixture/pack"
 $env:WGPU_BACKEND = 'vulkan'
@@ -30,7 +30,7 @@ The fixed-camera fixture samples 20 holds, including a midpoint for each transla
 Generate a second fixture with the same motion and optical controls. Pass `--grouped-cooker` when running the generator, then cook and run both modes using the commands above with the second fixture root.
 
 ```powershell
-$fixture = 'F:/MundusEngine/local-data/local-shadow-motion-grouped'
+$fixture = 'local-data/local-shadow-motion-grouped'
 python docs/lighting/validation/local_shadow_motion_fixture.py $fixture --grouped-cooker $cooker
 & $cooker --placement-pages "$fixture/authoring" "$fixture/pack"
 ```
@@ -44,7 +44,7 @@ The grouped verifier matches both authored transforms to one exact group, checks
 Generate a third fixture and run the same game and editor commands with this root and fresh caches.
 
 ```powershell
-$fixture = 'F:/MundusEngine/local-data/local-shadow-motion-compact'
+$fixture = 'local-data/local-shadow-motion-compact'
 python docs/lighting/validation/local_shadow_motion_fixture.py $fixture --grouped-cooker $cooker --compact-tier
 & $cooker --placement-pages "$fixture/authoring" "$fixture/pack"
 ```
@@ -56,7 +56,7 @@ The box silhouette and receiver positions match the grouped fixture. All three m
 The generated-tier variant keeps the same light motion, receiver patches, companion instances and moving caster. The grouped mesh is a flat 13 × 13 grid with 288 triangles in its single authored tier. A fresh packed cook writes the V2 shadow product and its generated index count and certified surface error. Use a current viewer and cooker, fresh caches and separate game and editor route directories.
 
 ```powershell
-$fixture = 'F:/MundusEngine/local-data/local-shadow-motion-generated'
+$fixture = 'local-data/local-shadow-motion-generated'
 python docs/lighting/validation/local_shadow_motion_fixture.py $fixture --grouped-cooker $cooker --generated-tier
 & $cooker --placement-pages "$fixture/authoring" "$fixture/pack" *> "$fixture/cook.log"
 $options = @('--config', "$fixture/viewer.json", '--local-shadow-motion-fixture', "$fixture/motion.json")
@@ -67,7 +67,6 @@ python docs/lighting/validation/validate_local_shadow_motion.py "$fixture/motion
 ```
 
 The stationary point receiver requires a submitted generated draw. The stationary spot receiver requires an exact draw in the tight spot slice and a generated draw from the same group and mesh handle in the farther point face of that frame. The verifier compares both physical projection limits with the cooked error, requires the exact generated index count and confirms the six point faces and spot slice reached the GPU. The original 20 optical samples still verify off-screen static casters, independent light motion, range, the moving caster, and unchanged control patches.
-
 
 ## Completed static local layers
 
@@ -80,7 +79,7 @@ Each of the seven prepared views now reports its stock layer action. Raster requ
 Generate two workloads with a current cooker. The lower and dense presets place 8 and 56 closed irregular rock meshes in each of four deterministic spatial bands near and far from the point and spot projections. The bands stay above the sampled optical rays. Within each workload, the OFF and ON arms use the same authoring root, pack, camera, lights, receiver pairs and moving caster. Their viewer configs differ by `exterior_shadows.mixed_local_seed`.
 
 ```powershell
-$fixtures = 'F:/MundusEngine/local-data/mixed-local-shadows'
+$fixtures = 'local-data/mixed-local-shadows'
 foreach ($count in @(8, 56)) {
     $fixture = "$fixtures/bands-$count"
     python -B docs/lighting/validation/mixed_local_shadow_fixture.py $fixture --cooker $cooker --instances-per-band $count

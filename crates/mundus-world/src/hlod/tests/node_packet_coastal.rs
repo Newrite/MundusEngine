@@ -21,11 +21,6 @@ use crate::{
     WORLD_INDEX_KEY, WorldIndex,
 };
 
-const MOUNTS: [&str; 3] = [
-    "target/cooked-placement-pages/coastal-pack",
-    "artifacts/rtgi-120/far-sun-runtime/spawn-pack",
-    "artifacts/rtgi-120/sun-horizon-wide/union-pack",
-];
 const FOREST_BASES: [&str; 12] = [
     "alpine-snag-crown",
     "alpine-snag-trunk",
@@ -45,10 +40,12 @@ const MESH_LOD: usize = 2;
 #[test]
 #[ignore = "requires the pinned Coastal packs via MUNDUS_COASTAL_INPUTS"]
 fn cooked_coastal_forest_packet_batch_reconciles_packed_mod_pair() {
-    let root = PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
-    let temp = tempfile::tempdir_in(root.join("target")).unwrap();
+    let root = PathBuf::from(
+        std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("Coastal fixture directory"),
+    );
+    let temp = tempfile::tempdir_in(&root).unwrap();
     let space = "coastal-highlands";
-    let mounts = MOUNTS.map(|path| Mount::packed(&root.join(path)).unwrap());
+    let mounts = [Mount::packed(&root.join("world-pack")).unwrap()];
     let vfs = Vfs::new(mounts.clone().into());
     let placement_source = PackedPlacementSource::load(&vfs, 8 << 20).unwrap();
     let resolve_grant = PlacementResolveBudget {
@@ -307,8 +304,10 @@ fn coastal_pair_override(
 #[test]
 #[ignore = "requires the pinned Coastal packs via MUNDUS_COASTAL_INPUTS"]
 fn cooked_coastal_forest_node_packets() {
-    let root = PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
-    let roots = MOUNTS.map(|path| root.join(path));
+    let root = PathBuf::from(
+        std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("Coastal fixture directory"),
+    );
+    let roots = [root.join("world-pack")];
     let vfs = Vfs::new(
         roots
             .iter()
@@ -333,7 +332,7 @@ fn cooked_coastal_forest_node_packets() {
 
     // Give the warm snapshot its own catalogs and temporary links to the real
     // immutable shards. Load its placement index, then remove every body link.
-    let temporary = tempfile::tempdir_in(root.join("target")).unwrap();
+    let temporary = tempfile::tempdir_in(&root).unwrap();
     let warm_pages = coastal_catalogs_without_bodies(temporary.path(), roots, world.clone());
     let (warm_vfs, warm_world) = warm_pages.source();
     let warm_resolver = DonorResolver::new(warm_vfs, warm_world);
@@ -488,7 +487,7 @@ fn cooked_coastal_forest_node_packets() {
 
 fn coastal_catalogs_without_bodies(
     temporary: &Path,
-    roots: [PathBuf; 3],
+    roots: [PathBuf; 1],
     world: Arc<WorldIndex>,
 ) -> PlacementPages {
     let mut links = Vec::new();

@@ -278,7 +278,7 @@ impl MeshView {
         let offset = match self {
             Self::Near | Self::Culled => Vec3::new(0.0, 0.25, 2.4),
             Self::Far => {
-                // The archived 600 px view clears the wall and requests a
+                // At 600 pixels this view clears the wall and requests a
                 // simplified tier. Keep its pixel footprint when resolution rises.
                 let scale = (viewport_height as f32 / 600.0).max(1.0);
                 Vec3::new(0.0, 0.50, 1.0).normalize() * (37.0 * scale)

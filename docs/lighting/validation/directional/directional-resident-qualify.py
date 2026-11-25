@@ -137,10 +137,12 @@ def capture(root):
     require(binary and all(binary[k]["sha256"] for k in ("viewer", "dll")), "missing binary pin")
     config = read(root / "config.json")
     log = (root / "viewer.stderr.log").read_text(encoding="utf-8-sig")
+    adapter = one(set(re.findall(r"(AdapterInfo \{[^\r\n]+\})", log)), "render adapter")
     require(all(needle in log for needle in (
-        "RTX 4070", "backend: Vulkan", "mode=DLAA render=3440x1440 output=3440x1440",
+        "mode=DLAA render=3440x1440 output=3440x1440",
         "terrain flight completed",
-    )) and not re.search(r"\bERROR\b|panicked at", log), "native optical hold did not complete")
+    )) and "backend: Vulkan" in adapter and not re.search(r"\bERROR\b|panicked at", log),
+            "native Vulkan/DLAA optical hold did not complete")
     mesh_frame, shadow_view, width, height, clip = one(re.findall(
         r"c3_depth_probe_issue frame=(\d+).*?view=([^ ]+).*?size=(\d+)x(\d+) clip_from_world=(\[.*?\])", log,
     ), "stock C3 D32 request")
@@ -200,6 +202,7 @@ def capture(root):
                 "same-frame planar receipt recorded no static indexed draws")
     summary = dict(
         pin=[binary["source"], binary["tree"], binary["viewer"]["sha256"], binary["dll"]["sha256"]],
+        adapter=adapter,
         category=[launch["category_index_sha256"], launch["category_payload_sha256"]],
         flight_row=frame, mesh_frame=int(mesh_frame), app_frame=app_frame, shadow_view=shadow_view,
         pose=pose, clip=clip, sun_elevation_degrees=elevation, epoch=epoch,
@@ -221,7 +224,7 @@ def depth_changes(a, b):
 
 
 def shared_inputs(a, b):
-    for field in ("pin", "category", "pose", "clip", "split_far_m", "fixture_sha256"):
+    for field in ("pin", "adapter", "category", "pose", "clip", "split_far_m", "fixture_sha256"):
         require(a["summary"][field] == b["summary"][field], f"arms mismatch on {field}")
     # Compare launch arguments and mode keys, ignoring the per-arm output destinations.
     def inputs(launch):

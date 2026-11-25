@@ -21,9 +21,3 @@ Retention eligibility is about source validity, compatible detail and safe fallb
 ## Space and portals
 
 Stable placement keys refer to a space and local pose. Portal sides carry a rigid frame and opening dimensions, with positive local Z on the room side. The camera transform is `target * rotate_y(pi) * inverse(source) * camera`. A prepared crossing from positive to negative local Z inside the aperture transforms the remaining movement. The guard prevents recrossing during the same transition. A cold or failed destination holds motion on the available side. The extra view uses its own clipping/projection and target and composites through the aperture with main-view occlusion. Two reusable layers cover the resident pair. The viewer limits the extra view to one level.
-
-## Design notes from source comparisons
-
-Per-view visibility and simple async asset examples leave publication generations, lifetime and range admission to the engine. Flax and the streaming talks illustrate shared asset residency with per-view detail and a separation of I/O, preparation and activation. A floating origin can address coordinate precision when required by world extents. It leaves catalog admission and redundant instance uploads as separate costs. See the [reference index](references/INDEX.md).
-
-Terrain flight observations separated boundary waits caused by scheduling from those awaiting actual GPU coverage. Early publication and directional prefetch can reduce the former. The motion guard still checks current confirmed coverage. The archived matched A–B–B–A comparison at `89a6dfd` showed fewer held rows with early publication and similar display tails for comparable moving samples. Retain that distinction when testing new scheduling changes. See `git show d87c85c4:docs/goals/tamriel/TERRAIN_HOLD_EVIDENCE.md`.

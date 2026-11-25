@@ -25,10 +25,14 @@ adapter. Keep generated captures and reports under the ignored `artifacts/`.
 
 - [c3_tile_footprint.rs](c3_tile_footprint.rs) computes receiver footprint
   movement using flight records. [Coverage math](shadow_tile_replay/README.md)
-- [c3_tile_pages.rs](c3_tile_pages.rs) joins flight views with packed placement
-  page and texture admissions.
-- [c3_tile_payload.rs](c3_tile_payload.rs) checks packed caster payload ranges
-  and their coverage inputs.
+- [c3_tile_pages.rs](c3_tile_pages.rs) replays page and texture receipts at a
+  fixed Coastal pose. It requires the packed Coastal scene and the exact
+  `placement-pages.csv` and `textures.csv` headers checked by the program.
+  The replay counts observations and pending work. Use current flight
+  verifiers for submission-correlated checks.
+- [c3_tile_payload.rs](c3_tile_payload.rs) checks packed Coastal caster payload
+  ranges for that same receiver footprint. Its cascade, grid and admission
+  grants belong to the fixture.
 - [c3_tile_lookup.rs](c3_tile_lookup.rs) checks atlas lookup and sampling
   against known depth values.
 - [c3_tile_stage.rs](c3_tile_stage.rs) stages stock draw data and compares a

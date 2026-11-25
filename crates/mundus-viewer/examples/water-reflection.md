@@ -1,76 +1,22 @@
-# Отражения воды
+# Water reflection fixtures
 
-В viewer параметры `exterior_water.screen_reflections` и `exterior_water.planar_height_meters` включают независимые источники для HDR-камеры с `exterior_atmosphere`. При включении обоих SSR имеет приоритет. Остаток веса переходит к planar и затем к обычной prefiltered environment map. BRDF получает одну смешанную incident radiance. Шероховатость ослабляет общее доверие к геометрическим источникам один раз.
-
-```json
-{
-  "exterior_atmosphere": { "exposure_ev100": 13.0 },
-  "exterior_water": {
-    "roughness": 0.24,
-    "screen_reflections": true,
-    "planar_height_meters": 0.0
-  }
-}
-```
-
-Значение высоты выбирает горизонтальные поверхности из текущего space. Валидация записей мира проверяет треугольники, а подготовка воды вычисляет границы и равенство высот всех вершин. Видимые патчи на одной высоте делят одну камеру. Portal aperture занимает слой 0, зеркало видит только геометрию своей комнаты. После CPU culling список Mesh3d зеркала исключает воду. Ближняя процедурная трава отключена через `NoGrass`. Обычные меши, маскированная геометрия, terrain, deferred-геометрия при соответствующем режиме и стандартные тени используют отдельный reflected view.
-
-Радиус загрузки placement pages и центр terrain residency зависят от XZ. Горизонтальное отражение сохраняет эти координаты и far distance. Для выбора LOD мешей и текстур учитывается ещё одна ориентированная область с собственной высотой кадра и отсечением ниже воды. MainEye получает planar только после готовности комнаты. Камера применяет отражённые forward/up с обычным winding и oblique reverse-Z near plane. Render world проверяет пару camera/target, поколение, актуальные позы, плоскость, размер и порядок. Перед камерами GPU очищает экспорт. Только выполненный в этом кадре opaque export пишет положительную глубину. При промахе, смене владельца или пропуске записи сэмплер отдаёт оставшийся вес следующему источнику. Глубина позволяет отличить чёрную поверхность от пропущенного сэмпла. RGB делится на экспозицию продюсера.
-
-## Проверка
-
-Запускать на выделенном GPU. Пример создаёт каталог для результатов, сохраняет два кадра на сценарий и проверяет средние значения sRGB8 в фиксированных областях. Ненулевой код завершения означает отказ контроля или тайм-аут. 26 сценариев проверяют SSR, IBL, обструкцию, cut, offset viewport, resize, roughness, внеэкранный маркер, сторону и глубину clip plane, чёрный материал, пропуск экспорта, несовместимую ревизию/цель, смену экспозиции, смешанный режим, движение и устаревшую позу. При смене позиции ROI пересчитывается из отражённого луча. В двух заключительных сценариях близкий зелёный SSR-донор и дальний красный planar-донор покрывают одну область воды. Сравнение с SSR-only проверяет, что полный SSR hit сохраняет свой цвет при подключении второго источника. Вторая камера остаётся независимым контролем.
+[water-reflection.rs](water-reflection.rs) runs without a window and requires a Vulkan adapter. Create the output parent and supply a fresh directory for each run. The fixture compares screen-space, planar, and hybrid water against independent readbacks. It exercises clipping, occlusion, roughness, exposure, target changes, stale exports and fallback. Its image thresholds apply to the controlled scenes.
 
 ```powershell
-cargo test --offline --locked -j2 -p mundus-viewer --bin mundus-viewer render::water::tests
-cargo test --offline --locked -j2 -p mundus-viewer --example water-reflection
-cargo run --release --offline --locked -j2 -p mundus-viewer --example water-reflection -- artifacts/lighting/reflections/fixture-01
+cargo test --locked -p mundus-viewer --bin mundus-viewer render::water::tests
+cargo test --locked -p mundus-viewer --example water-reflection
+cargo run --locked --release -p mundus-viewer --example water-reflection -- artifacts/water-reflection
 ```
 
-Для Coastal использовать тот же frozen binary, графический конфиг, mounts и параметры `sea-still`/`snap-turn` для всех четырёх вариантов источников. Подтвердить изменение изображения в воде, исчезновение устаревшего маркера после поворота, сохранение геометрии вне основного кадра и возврат к probe/sky для высокой roughness. Выводит идентификатор поколения, корень пространства, размер камеры и высоту плоскости при смене владельца. GPU spans `opaque_snapshot`, `planar_water_invalidate` и `planar_water_export` покрывают копии/очистку. Отдельно учитывать обычные проходы и тени зеркальной камеры. 1720×720 RGBA16F export занимает 9.45 MiB без HDR-поверхностей камеры и depth. В режиме hybrid есть также snapshot MainEye.
+Add one of these controls after the output directory.
 
-## Границы реализации
+| Control | Coverage |
+| --- | --- |
+| `--history` | Confirms temporal radiance work for a screen-space hit and compares the reflection against an independent view. The [SSR history fixture](ssr-history.rs) isolates depth rejection, camera cuts, and budget fallback. |
+| `--shadow-footprint` | Compares stock and restricted mirror cascades using a caster outside the mirror receiver footprint. |
+| `--donor-bounds` | Tests receiver bounds, empty caster queues, and fallback for unsupported draw bounds. |
+| `--shadow-draw-receipt` | Observes encoded mirror shadow command work. |
+| `--shadow-retention` | Checks reuse of mirror shadow depth. |
+| `--planar-transition` | Checks mirror ownership and render receipts across view transitions. |
 
-Опциональный `exterior_water.planar_donor_bounds_us` задаёт CPU-бюджет проверки реальных получателей теней выбранной плоскости. Требуется `planar_surface_shadows`. Перед растеризацией проверяются текущие forward/deferred opaque/mask очереди зеркальной камеры после queue sweep, обрезающая матрица и консервативные границы жёстких мешей. Для каждого draw должны совпасть штатная draw-функция, конкретный pipeline камеры, ID mesh и StandardMaterial и экземпляр рендера. Сгруппированные StaticMeshInstances, ручные границы NoAutoAabb, terrain SurfaceMaterial, multidraw и non-mesh очереди не дают доказательства. Каскад только очищается, если его диапазона с учётом перекрытия не достигает ни один донор. Объект вне основного кадра продолжает отбрасывать тень на любой доказанный получатель. При неизвестном доноре, неподдерживаемом шейдинге или исчерпании времени действует обычный путь `planar_surface_shadows`. Каждый кадр имеет собственное доказательство; сохранённые кадры и карты теней здесь не переиспользуются.
-
-Контроль `water-reflection NEW_OUTPUT_DIRECTORY --donor-bounds` включает 34 сценария. Последние четыре сравнивают красный освещённый и затенённый донор со штатными эталонами, пустую очередь с независимой камерой и возврат штатной тени для объекта без сертифицированных границ. На Coastal для A/B оставить одинаковыми плоскость и `planar_surface_shadows=true`, в кандидате добавить `"planar_donor_bounds_us": 200`. Сравнить реальные `_mirror_clear` / `_mirror_scissor` по C2/C3, camera_schedule и изображения. 200 мкс — лимит этой проверки для эксперимента. Пресет Balanced требует отдельного измерения.
-
-SSR использует до 40 шагов на 32 м и пять уточнений по половинной HDR color/depth поверхности. Инвалидные texels, края изображения и ошибка depth ослабляют доверие. Planar снимает непрозрачные поверхности каждый активный кадр c половинным разрешением. Ближняя трава, translucent donors, динамические локальные cubemaps, фильтрация шероховатых planar mip и калибровка стоимости на Coastal требуют отдельной проверки. Установленный atmosphere cubemap даёт sky fallback. Для local probe используется уже опубликованная environment map Bevy.
-
-### История SSR
-
-Поле `exterior_water.screen_history` включает фильтрацию яркости непрозрачной поверхности, в которую попадает отражённый луч. Образец настройки для сравнения на одном frozen binary:
-
-```json
-{"screen_reflections":true,"screen_history":{"max_bytes":16777216,"max_gpu_us":2000,"estimated_ns_per_pixel":4}}
-```
-
-Коэффициент стоимости подлежит калибровке. Учитываются все пиксели фактического половинного render target, вторая поверхность RGBA16F и копия uniform камеры. Если размер или оценка GPU-времени превышает лимит одного глаза, остаётся обычный SSR текущего кадра. При 3440×1440 дополнительная поверхность занимает 9.45 MiB, а оценка при 4 нс/пиксель составляет 4.954 мс, поэтому приведённый лимит в 2 мс отклонит историю для такого окна.
-
-Репроекция использует точные матрицы, экспозицию и viewport предыдущего успешного экспорта. Четыре bilinear taps проверяются по линейной глубине, а диапазон яркости задают текущие соседи на близкой глубине. Фильтр сохраняет текущую глубину и допускает до 65% проверенной истории. Пропуск кадра, смена пространства, цели, размера, проекции, сдвиг глаза на 2 м или поворот от 90° сбрасывают накопление. Для независимо движущихся объектов используются проверки глубины и цвета. Объектные motion vectors пока не учитываются. Луч, нормаль воды, roughness и выбор planar/probe/sky используют текущий кадр.
-
-```powershell
-cargo run --release --offline --locked -p mundus-viewer --example ssr-history
-cargo run --release --offline --locked -p mundus-viewer --example water-reflection -- artifacts/lighting/reflections/history-01 --history
-```
-
-Первый пример читает HDR-яркость и глубину одного texel после реального raster и экспорта. Для каждого чтения он также проверяет работу, закодированную продюсером в этом кадре. При малом движении ближняя поверхность перемещается в центр с боковой части кадра. Тест требует сохранённой фильтрации. При открытии дальней стены reprojection выполняется и отбрасывает старую поверхность по глубине. После camera cut или смены поколения история заполняется заново; при исчерпании бюджета текущий кадр экспортируется без выделения истории. Второй пример с `--history` требует выполненного temporal draw для первого SSR hit основной камеры и проверяет изображение воды в сравнении с независимой камерой. В отчёте сопоставлять `ssr_history_reproject` с `opaque_snapshot` и общим временем графа на одинаковых маршрутах.
-
-### Область теней зеркальной камеры
-
-Параметр `exterior_water.planar_surface_shadows` включает эксперимент для зеркала с `planar_height_meters`. Для каждого направленного каскада он ограничивает растеризацию областью, которую могут читать видимые поверхности зеркала. Область включает переход к соседнему каскаду, смещение нормали и глубины и ядро PCF. Отбор кастеров, матрицы, размер карт и очистка D32 остаются штатными. При отсутствии видимых получателей каскад только очищается. При PCSS, temporal PCF, объёмном тумане зеркала, независимых transmissive-получателях или неподтверждённой паре камер используется полная карта. Эксперимент рассчитан на штатные поверхностные шейдеры.
-
-Для отдельного headless контроля добавить `--shadow-footprint` после нового каталога вывода примера. Четыре дополнительных сценария сравнивают отражение освещённого красного маркера с боковым кастером и без него для штатных и ограниченных каскадов. Проверяется цвет второй камеры и реально подготовленное ненулевое число сокращённых карт.
-
-Для Coastal на одном release повторить `sea-still` (pitch −4°, altitude 250 м) с исходным `reflection-planar.json` для 6285304 и его копией с единственным изменением `exterior_water.planar_surface_shadows=true`. В `gpu_view_rows.csv` строки `confirmed_view` содержат фактическую камеру, поколение, идентификатор подтверждённой отправки и интервал GPU внутри `camera_schedule`. Отдельная предкамерная очистка имеет статус `confirmed_job`. Сравнивать интервалы зеркала для строк удержания 238–566 с одинаковой работой и изображением; пересекающиеся родительские и дочерние интервалы не суммировать. Суффиксы `_mirror_scissor` и `_mirror_clear` подтверждают применённую политику. Неподтверждённые или пропущенные строки не участвуют в оценке.
-
-
-Принцип confidence/fallback взят из AMD FidelityFX SSSR из локального пакета материалов. Отражённый второй view и его стоимость сопоставлены с Epic Planar Reflections и исходным `fbede27`. Это проверяют внеэкранный маркер, угловое отсечение, планарная матрица и пропущенный экспорт. Сценарии A/B и source review старой ветки дают контрольные условия; их прежние CPU/GPU результаты относятся к соответствующим историческим бинарникам.
-
-## Геометрия штатного зеркала
-
-Для зеркала с заданным `planar_height_meters` запись VFS `settings/planar-mesh-lods.json` принимает объект `{"enabled":true}`. Тот же объект в `exterior_water.planar_mesh_lods` конфигурации viewer имеет приоритет. Для сравнения на готовом мире используйте этот параметр в копии исходного `--config`. Такой запуск сохраняет порядок и содержимое мировых mount и их `packed_input_digest`. При отсутствии обеих настроек зеркало использует исходную геометрию.
-
-Штатные проходы глубины, G-buffer и цвета выбирают один и тот же резидентный авторский LOD для статической группы. Проверка учитывает полную матрицу поз, отраженную проекцию и сумму ошибок исходного и выбранного уровней с пределом в один пиксель самого зеркала. При потере текущей привязки камеры, mesh, material или GPU-диапазона группа использует исходный mesh. Предел геометрической ошибки сам по себе не оценивает цвет и покрытие прорезей alpha mask.
-
-Для физического учета задайте `"receipts":true` в том же объекте. При `"enabled":false` учитывается штатная исходная геометрия, при `true` — примененные уровни. Событие `stock planar static indexed draws recorded` содержит кадр, камеру, поколение, время CPU на подготовку и для каждой фазы число записанных статических команд, инстансов, исходных и фактических ссылок на индексы. Пары уровней учитывают фактическую замену. В обычном запуске учет выключен.
+[Viewer reflection configuration and ownership](../src/render/water/README.md) · [Validation helpers](water-reflection/README.md)

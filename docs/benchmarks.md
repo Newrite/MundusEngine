@@ -1,6 +1,6 @@
 # Benchmark workloads
 
-Run from the repository root. Use a fresh output directory per run. Rebuild world data with the pinned toolchain when its format changes. Check the [measurement procedure](performance.md) before comparing results.
+Run from the repository root. Use a fresh output directory per run. Rebuild derived world data with the pinned toolchain when its format changes. These original corpora exercise selected production paths for development and regression checks. Milestone workloads and acceptance targets are specified in the [project requirements](requirements.md). Use the [measurement procedure](performance.md) when comparing runs.
 
 ## Portal Lab
 
@@ -13,11 +13,11 @@ cargo run --locked --release -p mundus-viewer -- --loose data/portal-lab --edito
 cargo run --locked --release -p mundus-cook -- data/portal-lab local-data/portal-lab local-data/portal-edits
 ```
 
-Use the Portal Lab verifier corresponding to the texture, geometry, environment or terrain route. See [tools](../tools/) and the [viewer](../crates/mundus-viewer/README.md) for available capture and editor commands.
+Use the Portal Lab verifier for the texture, geometry, environment or terrain evidence collected. The delay argument injects late readiness into the portal control. Include it in matched comparisons only when the comparison calls for an injected delay. [Capture tools](../tools/README.md) · [Viewer](../crates/mundus-viewer/README.md)
 
 ## Exterior stress
 
-The generator varies placement and texture counts without changing the engine. Compare `--placements 5000` and `--placements 200000` at the same seed. The optional skinned arm takes a converted skin fixture and a specified number of replacements. Use separate destinations for arm and output. Publication and verification for the packed arm use the ordinary world readers.
+Use the generator to vary placement and texture counts. Compare `--placements 5000` and `--placements 200000` with the same seed and options. To include skinned placements, pass `--skinned-placements` with `--skinned-mesh` pointing to a converted mesh product. Give each arm its own fresh directories.
 
 ```powershell
 $scene = 'local-data/exterior-200k'
@@ -26,11 +26,11 @@ cargo run --locked --release -p mundus-cook -- --placement-pages "$scene/source"
 cargo run --locked --release -p mundus-viewer -- --pack "$scene/pack" --config config/viewer-exterior-stress.json --terrain-flight-route "$scene/flight" --flight-pitch 0 --flight-laps 3 --resolution 3440x1440
 ```
 
-For a packed versus cooked-loose comparison, cook the identical source and give each route a new destination. Use the same placement paging mode and verify the mounted products independently before comparing timings.
+For a packed versus cooked-loose comparison, cook the same source with the same placement paging mode. Pass `--loose` to the cooker for the loose output and mount it with the viewer's `--loose` option. Verify the mounted products independently and give each route a fresh output directory.
 
 ## Coastal Highlands
 
-The original Continental scene covers about 80 km² of dry terrain within a 10,240 m square. Its forest, grass, ridges and sea expose the rendering and residency costs of long views. The checked-in [Continental profile](../config/viewer-coastal-continental.json) specifies the runtime preset and the selected forest policy. Use a local Blender executable via its path or `PATH`.
+Coastal Highlands uses forest, grass, ridges and sea to expose the rendering and residency costs of long views. Use the checked-in [Continental profile](../config/viewer-coastal-continental.json) for the runtime settings and forest policy. Use a local Blender executable via its path or `PATH`.
 
 ```powershell
 cargo build --locked --release -p mundus-cook --bin mundus-cook --example coastal_streaming_corpus
@@ -44,7 +44,7 @@ blender --background --factory-startup --disable-autoexec --threads 1 --python-e
 & "$bin/examples/placement_page_probe.exe" packed "$scene/pack" verify
 ```
 
-The Expanded generator adds bounded, seeded asset pairs and associated placements to an existing authoring mount. Its defaults add 3,072 distinct meshes and 4,608 base, normal and metallic/roughness textures across 12 resolutions. The validator checks digests, LOD and mip layouts, and placement references through packed VFS. Preserve the generated manifest and the catalog digest when a timing uses this workload.
+The Expanded generator adds seeded meshes, textures and placements to an existing authoring mount. Its `--help` lists the default scale and available overrides. The validator checks digests, LOD and mip layouts, and placement references through packed VFS. Record `generation.json` and the catalog digest with the run.
 
 ```powershell
 $expanded = 'local-data/coastal-expanded'
@@ -53,7 +53,7 @@ $expanded = 'local-data/coastal-expanded'
 & "$bin/examples/coastal_streaming_corpus.exe" verify "$expanded/authoring" "$expanded/pack"
 ```
 
-The `straight` route follows the terrain axis. The `sweep` variant varies heading, pitch and altitude. `snap-turn` holds at the eastern endpoint and alternates views. These commands launch the Original game sweep and the Expanded editor. For a startup comparison, run the same world, view, mode and cache state on each revision and record the same readiness endpoint.
+The `straight` route follows the terrain axis. The `sweep` variant varies heading, pitch and altitude. `snap-turn` holds at the eastern endpoint and alternates views. These commands launch the base scene for a game sweep and the Expanded scene in the editor.
 
 ```powershell
 $config = 'config/viewer-coastal-continental.json'
@@ -61,11 +61,11 @@ $config = 'config/viewer-coastal-continental.json'
 & "$bin/mundus-viewer.exe" --loose "$expanded/authoring" --config $config --editor "$expanded/edits" --hlod-editor-base "$expanded/pack" --hlod-cache "$expanded/hlod-cache"
 ```
 
-When enabled in the route profile, `profiling.startup_coverage` holds the initial pose until the required terrain cut, mesh LOD and texture mip are confirmed. It records the coarse and target readbacks separately. `profiling.gpu_frame_timing` records submission-correlated GPU and CPU timing sidecars. `python -B tools/verify_frame_timeline.py <route>` checks timeline joins.
+Use a copy of the viewer configuration for profiling. `profiling.startup_coverage` holds the initial pose through confirmation of the required terrain cut, mesh LODs and texture mips, and records coarse and target readbacks. `profiling.gpu_frame_timing` records submission-correlated GPU and CPU sidecars. Validate the latter with `python -B tools/verify_frame_timeline.py <route>`.
 
 ## Terrain coverage control
 
-The smaller original 1025×1025 regression corpus exercises travel under a deliberately small GPU budget. The validator checks coverage and the route's duration using the corpus layout.
+This control exercises travel under a deliberately small GPU budget. The validator checks coverage and duration against the original 1025×1025 corpus layout.
 
 ```powershell
 cargo run --locked --release -p mundus-world --example terrain_corpus -- local-data/terrain-corpus 1025 1025
@@ -76,4 +76,4 @@ python -B tools/verify_terrain_flight.py artifacts/terrain-flight --laps 3 --res
 
 ## Pressure stages
 
-Set the process environment variable `MUNDUS_MEMORY_PRESSURE_SCRIPT` to a stage JSON for ordinary game/editor or terrain flight. Match scene, camera, budgets, stage durations and eligible observations across arms. During a moving route, only accepted position changes advance `hold_frames`. Standing profiles count observations of a held pose. `hold_ms` specifies a separate minimum elapsed duration. The run must finish both the route and all stages. In the logs, join the `memory pressure route` stage markers to `flight.csv` by one-based row, then confirm completion in `flight_events.csv`. Use [the adaptive-memory verifier](../tools/verify_adaptive_memory.py) for matched stationary logs.
+Set `MUNDUS_MEMORY_PRESSURE_SCRIPT` to a stage JSON for an ordinary game or editor run, optionally with terrain flight. Match scene, camera, budgets, stage durations and eligible observations across arms. During a moving route, accepted position changes advance `hold_frames`. Standing profiles count observations of a held pose. `hold_ms` specifies a separate minimum elapsed duration. For flight, join `memory pressure route` log markers to `flight.csv` by one-based row and confirm that both the stages and the route finish. Check the route completion in `flight_events.csv`. For matched stationary game and editor logs, use `verify_adaptive_memory.py pressure` or `host-pressure` with `--route`, `--game` and `--editor`. [Stage schema](../crates/mundus-viewer/src/memory/pressure_route.rs) · [Adaptive-memory verifier](../tools/verify_adaptive_memory.py)

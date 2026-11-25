@@ -4,9 +4,11 @@ import argparse
 from collections import Counter, defaultdict
 import csv
 import json
-from math import ceil, gcd
+from math import gcd
 from pathlib import Path
 import re
+
+from lighting_gpu_timing import quantiles
 
 
 REPLAY = re.compile(r"ao(?:_inclusive)?_replay_(deferred|opaque|transparent)_(?:enabled|compiled_off)_[01]")
@@ -27,11 +29,6 @@ BASELINE_PATHS = (
 def csv_rows(path):
     with path.open(encoding="utf-8-sig", newline="") as stream:
         yield from csv.DictReader(stream, strict=True)
-
-
-def quantiles(values):
-    ordered = sorted(values)
-    return {f"p{q}": round(ordered[ceil(len(ordered) * q / 100) - 1], 5) for q in (50, 95, 99)}
 
 
 def interval(row):

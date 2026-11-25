@@ -13,3 +13,22 @@ A mount root contains logical VFS keys such as `world/portal-lab/index.json` and
 | `viewer-quality` | Built-in lighting preset catalog, also usable as a VFS mount. |
 
 A cooked loose directory and a pack can represent the same world. Use a fresh destination for loose output. Source converters run through `mundus-cook mesh` and `mundus-cook texture`. Generated corpora, editor layers and derived packs belong under `local-data/`. [Build and run](../README.md) · [Larger workloads](../docs/benchmarks.md)
+
+## Opt-in Coastal regression inputs
+
+Point `MUNDUS_COASTAL_INPUTS` at a writable fixture directory such as
+`local-data/fixtures/coastal`. Cook the original Coastal authoring fixture as
+`world-pack` using `mundus-cook --placement-pages --authoring-provenance`.
+World, cooker and viewer regressions open that pack through the ordinary VFS.
+These cases check specific placements within the original corpus. The shore
+donor test uses the checked-in Continental terrain palette. [Generate Coastal Highlands](../docs/benchmarks.md#coastal-highlands) · [Continental viewer settings](../config/viewer-coastal-continental.json)
+
+The forest-geometry regression takes `source-pack`, `recipe-pack` and
+`far-pack` from the directory at `MUNDUS_FOREST_FAR_PACKS`. Cook a private
+copy of the original authoring fixture with `--placement-pages` as `source-pack`, leaving out
+`settings/forest-tiers.json` to disable automatic far-geometry publication.
+Build `recipe-pack` with `mundus-pack pack data/coastal-forest-lods RECIPE_PACK`.
+Build `far-pack` with
+`mundus-cook forest-lods FAR_PACK settings/forest-far-lods.json SOURCE_PACK RECIPE_PACK`.
+The regression checks that far geometry remains unavailable until the last pack
+is mounted and rejects altered donor data.

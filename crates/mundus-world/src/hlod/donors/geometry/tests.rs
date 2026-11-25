@@ -253,20 +253,16 @@ fn preview_and_budget_cannot_claim_complete_source_coverage() {
 }
 
 #[test]
-#[ignore = "requires the pinned Coastal packs and viewer configuration via MUNDUS_COASTAL_INPUTS"]
+#[ignore = "requires the original Coastal fixture via MUNDUS_COASTAL_INPUTS"]
 fn cooked_coastal_shore_scope() {
     use std::path::PathBuf;
 
     use crate::{BaseGeometry, WORLD_INDEX_KEY, WorldIndex};
 
-    let root = PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
-    let mounts = [
-        "target/cooked-placement-pages/coastal-pack",
-        "artifacts/rtgi-120/far-sun-runtime/spawn-pack",
-        "artifacts/rtgi-120/sun-horizon-wide/union-pack",
-    ]
-    .map(|path| Mount::packed(&root.join(path)).unwrap());
-    let vfs = Vfs::new(mounts.into());
+    let root = PathBuf::from(
+        std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("Coastal fixture directory"),
+    );
+    let vfs = Vfs::new(vec![Mount::packed(&root.join("world-pack")).unwrap()]);
     let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
     let pages = PlacementPages::read(&vfs, world.clone(), "coastal-highlands").unwrap();
     let space = pages.space().bounds;
@@ -274,12 +270,8 @@ fn cooked_coastal_shore_scope() {
         min: [9472.0, space.min[1], 4864.0],
         max: [9728.0, space.max[1], 5120.0],
     };
-    let config =
-        fs::read(root.join(
-            "artifacts/lighting/recovery/resume-v2/c2-overlap-3-native-01/viewer-config.json",
-        ))
-        .unwrap();
-    let settings: serde_json::Value = serde_json::from_slice(&config).unwrap();
+    let config = include_bytes!("../../../../../../config/viewer-coastal-continental.json");
+    let settings: serde_json::Value = serde_json::from_slice(config).unwrap();
     let colors: BTreeMap<u16, [f32; 3]> =
         serde_json::from_value(settings["terrain_colors"].clone()).unwrap();
     let colors = colors
@@ -324,7 +316,7 @@ fn cooked_coastal_shore_scope() {
             appearance: TerrainAppearance {
                 colors_linear: &colors,
                 grass_halo_meters: 16.0,
-                source_fingerprint: *blake3::hash(&config).as_bytes(),
+                source_fingerprint: *blake3::hash(config).as_bytes(),
             },
         }),
         &mut metadata_budget,

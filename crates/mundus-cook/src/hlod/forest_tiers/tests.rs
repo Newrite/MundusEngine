@@ -62,7 +62,7 @@ fn a_move_marks_both_paths_and_coalesces_shared_ancestors() {
 }
 
 #[test]
-#[ignore = "requires the Coastal packs and the native far-geometry pack"]
+#[ignore = "requires a Coastal pack with current forest products via MUNDUS_COASTAL_INPUTS"]
 fn coastal_tiers_cook_once_and_reopen_from_the_canonical_store() {
     use std::path::PathBuf;
 
@@ -74,18 +74,12 @@ fn coastal_tiers_cook_once_and_reopen_from_the_canonical_store() {
 
     use crate::hlod::forest_packets::{self, ForestPacketPolicy};
 
-    let root = PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
-    let far = PathBuf::from(
-        std::env::var_os("MUNDUS_FOREST_FAR_PACK").expect("native far-geometry pack"),
+    let root = PathBuf::from(
+        std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("Coastal fixture directory"),
     );
     let code = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let temp = tempfile::tempdir().unwrap();
-    let mut mounts: Vec<_> = [
-        "target/cooked-placement-pages/coastal-pack",
-        "artifacts/rtgi-120/far-sun-runtime/spawn-pack",
-        "artifacts/rtgi-120/sun-horizon-wide/union-pack",
-        "artifacts/lighting/recovery/resume-v2/main-lod-census/forest-cec9d88/forest-startup-inputs/policy-pack",
-    ].into_iter().map(|path| Mount::packed(&root.join(path)).unwrap()).collect();
+    let mut mounts = vec![Mount::packed(&root.join("world-pack")).unwrap()];
     for data in [
         "coastal-lod-categories",
         "coastal-forest-lods",
@@ -96,7 +90,6 @@ fn coastal_tiers_cook_once_and_reopen_from_the_canonical_store() {
         publish(&Vfs::new(vec![loose]), &output).unwrap();
         mounts.push(Mount::packed(&output).unwrap());
     }
-    mounts.push(Mount::packed(&far).unwrap());
     let vfs = Vfs::new(mounts);
     let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
     let lower = ForestPacketPolicy::read_optional(&vfs).unwrap().unwrap();

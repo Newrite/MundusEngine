@@ -2,7 +2,7 @@
 
 ## Ownership and admission
 
-The application memory pool admits GPU backing and host working memory separately. It observes native device and host headroom. On unified memory it also evaluates the combined physical cost. A consumer holds a lease from admission through preparation, confirmed residency and queue-fenced retirement. Reuse keeps the existing lease and physical identity. The synthetic streaming cap applies to reclaimable and ordinary streaming backing. Active stock shadow attachments count toward device usage as pinned reservations. A dormant attachment becomes reclaimable on the same lease.
+The application memory pool admits GPU backing and host working memory separately and accounts for combined physical cost on unified memory. Owners retain leases through preparation, confirmed residency and queue-fenced retirement. Reuse keeps the existing lease and physical identity. The configurable streaming cap is a diagnostic control over reclaimable and ordinary streaming backing. Active stock shadow attachments count toward device usage as pinned reservations. A dormant attachment becomes reclaimable on the same lease. [Memory source](../crates/mundus-viewer/src/memory/README.md)
 
 | Owner | Admission unit | Reuse and reclamation |
 | --- | --- | --- |
@@ -28,28 +28,18 @@ Private placement packs keep independently addressable canonical and effective k
 
 ## Specialized ownership
 
-The shared broker covers the live shadow producer's caster buffers and alpha mip tails. The opt-in producer's small D32 atlas remains locally bounded. Withdrawal of the producer releases the atlas with its confirmed backing. Terrain retains specialized topology, and far grass keeps fixed draw support separate from its reclaimable source and view data. The authored editor retains its CPU scene for edits and uses its existing disk forest product builder. Its active draw pages share the residency broker with the other ordinary scene consumers.
+The shared broker covers the live shadow producer's caster buffers and alpha mip tails. The optional producer owns a locally bounded D32 atlas and releases it with its confirmed backing when the producer withdraws. Far grass owns fixed draw support and separately admits reclaimable source and view data. The editor retains its authored CPU scene and uses the disk forest product builder. Its active draw pages use the shared residency broker.
 
-## Verification and historical scale
+## Residency diagnostics
 
-Keep logical charge, allocator growth, sampled device usage and host commitment distinct. Compare cold and warm starts on the original world, then traverse the distinct cooked assets in the Expanded world. Include holds, turns and repeated visits, memory pressure and recovery, game and editor, queue latency, reads/reuse/uploads, bound detail, retirement and frame-critical CPU. Match the view and submitted work across arms. [Workloads](benchmarks.md) · [Measurement](performance.md)
-
-Historical Windows RTX 4070 release measurements at `b5f4f326` used these workloads. Startup was timed from process launch to the viewer’s `GPU ready` marker. Cold and warm describe the private application caches. OS file-cache state and complete target-detail coverage were outside that measurement. The original startup comparison at `5fce4266` measured 8.375/4.531 s cold/warm in the game and 4.046/3.437 s in the editor.
-
-| Workload at b5f4f326 | Observation |
-| --- | --- |
-| Original Coastal at 3440×1440 | Game startup 5.250/2.829 s cold/warm, editor 3.328/3.125 s. Game and editor requested 829 and 832 startup pages. |
-| Expanded game, fixed 160 MiB interval, four 4,800 m laps | Peak managed charge 167,772,140 B. At seven late leg boundaries the device-local sample was 1,636,720,640 B. The last six legs had zero placement coverage holds. |
-| Expanded ordinary editor, 96 MiB pressure cycle | Streaming charge 127,206,486 → 100,663,282 → 159,796,028 B. Outstanding retirement drained by recovery. |
-
-Receipts are local under `artifacts/unified-residency/wave-native-033241/`. The unrestricted traversal continued warming after recovery. Large-scene pressure tests found other eligible resources before forcing an offscreen model-page detach. Coverage of that path and device invalidation includes CPU tests. The repeated standby experiment left an unattributed offset under 0.16 ms p95. These observations apply to the specified runs.
+Match the view and submitted work when comparing residency. Use Coastal Highlands for startup and the Expanded scene to exercise a larger set of distinct cooked assets. Use holds, turns, repeated visits and pressure stages as appropriate to the path under test. Inspect queue latency, read and upload bytes, exact reuse, bound detail and retirement through recovery. Cross-check safe fallback and actual release of backing under pressure. The `GPU ready` log identifies room and view readiness. The startup coverage probe provides separate readbacks for coarse and target detail. [Workloads](benchmarks.md) · [Measurement](performance.md)
 
 ## Material witness
 
-The receiver fixture targets one opaque placement in the packed V8 Coastal streaming corpus. It resolves the placement through its cooked page and observes its ordinary draw. The renderer verifies the queued main-view mesh and tangent layout, the material instance, and the three prepared texture view and sampler bindings.
+The material witness checks the ordinary draw of one opaque placement in the packed Expanded Coastal corpus. It resolves the placement through its cooked page. The renderer verifies the queued main-view mesh and tangent layout, the material instance, and the three prepared texture view and sampler bindings.
 
 Set `MUNDUS_C3_RECEIVER_FIXTURE` to the [receiver fixture](../tools/fixtures/coastal-v8-material-witness.json). Use the expanded pack and a Coastal viewer configuration with `profiling.startup_coverage` enabled. Run the terrain-flight route with `--flight-profile valley-still` and `--resolution 1280x720`. Clear the fixture environment variable before running other routes.
 
 A complete run writes `startup-target.png` and `startup_coverage.json`. The `material_witness` entry identifies the placement, draw, material and mesh. Its three texture entries must have distinct GPU image IDs, sufficient resident mips, and both `cpu_matches` and `render_matches` set. The scoped generation must match the ready `target_capture` receipt for the screenshot.
 
-The scoped proof waits for the nearby terrain and the named draw. Room-wide coverage and traversal have their own acceptance runs.
+The fixture waits for nearby terrain and the named draw. Use the full startup coverage probe and representative traversal to assess wider readiness and persistence.

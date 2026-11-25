@@ -13,7 +13,7 @@
 __pycache__/
 
 # Local game-derived data, caches and raw captures.
-# Keep authored records, schemas and compact verification reports tracked.
+# Authored fixtures, schemas and reusable validators are tracked.
 /local-data/
 /.local/
 /artifacts/

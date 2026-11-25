@@ -1,4 +1,4 @@
-//! Replay cooked page coverage and observed stream events for the archived C3 turn.
+//! Replay cooked page coverage and observed stream events for the fixed Coastal C3 turn.
 
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{BaseAlpha, PlacementPageId, PlacementPages, WORLD_INDEX_KEY, WorldIndex};
@@ -16,13 +16,19 @@ mod shadow_tile_replay;
 use shadow_tile_replay::{GUARD_METERS, SUN_DIRECTION, TEXEL_METERS, TILE_LIMIT, receiver_corners};
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "the archive lacks physical completion proofs")
+    allow(
+        dead_code,
+        reason = "the replay inputs lack physical completion receipts"
+    )
 )]
 #[path = "../src/render/shadow_lod/tile_coverage.rs"]
 mod tile_coverage;
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "the archive lacks physical completion proofs")
+    allow(
+        dead_code,
+        reason = "the replay inputs lack physical completion receipts"
+    )
 )]
 #[path = "../src/render/shadow_lod/tile_pages.rs"]
 mod tile_pages;
@@ -60,7 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let vfs = Vfs::new(vec![Mount::packed(Path::new(&pack))?]);
     let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
     let source = PlacementPages::read(&vfs, world.clone(), "coastal-highlands")?;
-    // Archive-specific policy. Its bound applies to index entries, independently of GPU work.
+    // The replay's bound applies to index entries independently of GPU work.
     let grid = TileGrid::new(SUN_DIRECTION, TEXEL_METERS, 128, TILE_LIMIT)?;
     let started = Instant::now();
     let index_limit = 65_536;
@@ -170,8 +176,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
     )?;
 
-    // A1/route/flight.csv, accepted return row 1958. The page and texture traces
-    // come from a separate flight and supply observations, never same-frame proof.
+    // Replay a fixed receiver pose. The independent page and texture traces
+    // supply observations at their own frames.
     let corners = receiver_corners(
         [10013.977, 250.00008, 5152.],
         [-0.024828957, 0.7060107, 0.024782583, 0.7073318],

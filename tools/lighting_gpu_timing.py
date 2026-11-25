@@ -25,6 +25,11 @@ def union_ticks(intervals):
     return sum(end - begin for begin, end in merge_ordered_intervals(sorted(intervals)))
 
 
+def quantiles(values):
+    ordered = sorted(values)
+    return {f"p{q}": round(ordered[math.ceil(len(ordered) * q / 100) - 1], 5) for q in (50, 95, 99)}
+
+
 def summarize_cost(database):
     # One temporary on-disk sample table keeps exact percentiles without retaining
     # every frame and stage in Python memory on long runs.

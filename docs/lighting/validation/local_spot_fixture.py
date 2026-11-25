@@ -76,6 +76,40 @@ def make_fixture(target, spawn, rooms, fog=False):
     write_json(target, INDEX_KEY, index)
 
 
+def prepare_capture_inputs(directory):
+    for name in ("stock", "zero-plane", "one-plane", "two-planes", "one-plane-fade", "one-plane-fog"):
+        settings = json.loads((directory / f"{name}.json").read_text(encoding="utf-8"))
+        settings["exterior_atmosphere"]["exposure_ev100"] = 2.0
+        if name == "one-plane-fog":
+            settings["local_spot_shadows"]["fade_ms"] = 250
+        write_json(directory, f"optics-{name}.json", settings)
+
+    write_json(directory, "optical-fixture.json", {
+        "version": 1,
+        "settle_ms": 2000,
+        "hdr_pairs": [
+            [[-4, 1.7, -11.9], [-5.65, 1.7, -11.9]],
+            [[4, 1.7, -11.9], [5.65, 1.7, -11.9]],
+            [[0, 1.7, -11.9], [-5.65, 1.7, -11.9]],
+        ],
+    })
+    lateral_motion = [
+        {"duration_ms": duration, **pose(x, 1.7, 0)}
+        for x in (2.8, -2.8)
+        for duration in (1700, 1200)
+    ]
+    for name, destination, transit in (
+        ("handoff", pose(-2.8, 1.7, 0, backwards=True), 1000),
+        ("fog", pose(11.5, 1.7, -10.8), 1600),
+    ):
+        write_json(directory, f"{name}-fixture.json", {
+            "version": 1,
+            "settle_ms": 2000,
+            "motion": [*lateral_motion, {"duration_ms": transit, **destination},
+                       {"duration_ms": 1200, **destination}],
+        })
+
+
 def prepare(directory):
     directory.mkdir(parents=True, exist_ok=False)
     make_fixture(directory / "left", pose(-2.8, 1.7, 0), ["room-a"])
@@ -113,6 +147,7 @@ def prepare(directory):
         "local_light_budget": 1,
     }}
     write_json(directory, "one-plane-fog.json", settings)
+    prepare_capture_inputs(directory)
 
 
 if __name__ == "__main__":

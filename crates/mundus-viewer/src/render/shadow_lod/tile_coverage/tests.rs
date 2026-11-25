@@ -21,7 +21,7 @@ fn texel_aligned_demand_covers_negative_coordinates_and_filter_seams() {
 
 #[test]
 fn keeps_the_archived_five_degree_up_sun_terrain_hit_and_trunk() {
-    // c3-post-lod-turn/actual-footprint-witness.json, world positions on a sun ray.
+    // Fixed Coastal receiver and caster positions along a low sun ray.
     let grid = TileGrid::new(
         [0.817123439440078, -0.08715574274765817, 0.5698360827674228],
         6.076171875,

@@ -1,12 +1,16 @@
-"""Reduce same-submission timing pairs for lighting draws over frozen inputs."""
+"""Reduce frozen AO or contact draws from a completed viewer valley-still capture."""
 
 import argparse
 from collections import Counter, defaultdict
+import csv
+import json
+import math
 from pathlib import Path
 import re
-import runpy
 import struct
-import sys
+
+from lighting_gpu_timing import quantiles
+from verify_frame_timeline import f32, require
 
 
 PARENT = "render/deferred_lighting"
@@ -30,6 +34,76 @@ AO_SPANS = {"render/ssao": "dedicated_ms",
             "render/ssao/ssao_reconstruct_half": "ao_reconstruct_ms"}
 NORMAL_SPAN = re.compile(r"render/normal_replay_(forward|deferred)_(enabled|compiled_off)_([01])")
 NORMAL_PHASES = ("forward", "deferred")
+POSE_FIELDS = tuple(f"actual_{axis}" for axis in ("x", "y", "z", "qx", "qy", "qz", "qw"))
+
+
+def rows(path):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        yield from csv.DictReader(stream, strict=True)
+
+
+def interval(row):
+    return int(row["begin_tick"]), int(row["end_tick"])
+
+
+def sample_distribution(values):
+    return {"n": len(values), **quantiles(values)}
+
+
+def graph_clock(graph):
+    if graph is None or graph["status"] != "ok" or graph["submitted"] != "true":
+        return None
+    begin, end = interval(graph)
+    period = f32(graph["period_ns"])
+    if 0 < begin < end and math.isfinite(period) and period > 0:
+        return (begin, end), period
+    return None
+
+
+def valid_span(span, frame, graph, period):
+    if span["status"] != "ok" or span["render_serial"] != frame["render_serial"]:
+        return False
+    submit = span["queue_id"], span["submission_id"]
+    if (span["submission_status"], submit) not in (
+        ("unattributed", ("", "")), ("confirmed", (frame["queue_id"], frame["submission_id"]))
+    ):
+        return False
+    begin, end = interval(span)
+    return (graph[0] <= begin < end <= graph[1] and int(span["delta_tick"]) == end - begin
+            and f32(span["period_ns"]) == f32(frame["period_ns"]) == period
+            and math.isclose(float(span["elapsed_ns"]), (end - begin) * period, rel_tol=2e-15))
+
+
+def standing_rows(route, flight):
+    setup = json.loads((route / "flight_setup.json").read_bytes())
+    require(setup["profile"] == "valley-still", "Expected a valley-still route")
+    events = list(rows(route / "standing_events.csv"))
+    require(len(events) == 2, "Expected one complete standing hold")
+    start, end = events
+    first, last = (int(event["flight_row"]) for event in events)
+    elapsed_start, elapsed_end = (float(event["elapsed_ms"]) for event in events)
+    require(start["event"] == "hold_started" and end["event"] == "hold_finished"
+            and all(event["hold"] == "1" and event["direction"] == "west" for event in events)
+            and 0 < first < last <= len(flight) and start["cut"] == "false"
+            and start["elapsed_ms"] == flight[first - 1]["elapsed_ms"]
+            and end["elapsed_ms"] == flight[last - 1]["elapsed_ms"]
+            and math.isfinite(elapsed_start) and math.isfinite(elapsed_end)
+            and setup["hold_seconds"] > 0 and elapsed_end - elapsed_start >= setup["hold_seconds"] * 1000 - 1,
+            "Invalid standing hold boundary")
+    require(any(event["event"] == "completed" for event in rows(route / "flight_events.csv")),
+            "Flight did not complete")
+    pose = tuple(flight[first - 1][key] for key in POSE_FIELDS)
+    require(all(math.isfinite(float(coordinate)) for coordinate in pose), "Invalid hold pose")
+    for index in range(first, last + 1):
+        row = flight[index - 1]
+        elapsed = float(row["elapsed_ms"])
+        require(elapsed_start <= elapsed <= elapsed_end and float(row["speed"]) == 0
+                and all(row[key] == coordinate for key, coordinate in zip(POSE_FIELDS, pose)),
+                f"Camera changed during the hold on row {index}")
+        if elapsed >= elapsed_start + 1000:
+            require(row["room_ready"] == "true" and row["guard"] == "stationary"
+                    and int(row["required"]) == int(row["confirmed"]) > 0, f"Unready hold row {index}")
+            yield index
 
 
 def by_row(rows):
@@ -42,7 +116,7 @@ def by_row(rows):
     return values
 
 
-def compare_spans(spans, frame, graph, period, join):
+def compare_spans(spans, frame, graph, period):
     """Accept one complete, nonoverlapping, order-balanced parent and four draws."""
     found = {}
     for span in spans:
@@ -53,17 +127,11 @@ def compare_spans(spans, frame, graph, period, join):
             label = path.rsplit("/", 1)[-1]
         else:
             continue
-        status = join["classify"](span, frame, graph, period)
-        if status != "ok":
-            return None, f"{label}_{status}"
-        if span["submission_status"] == "confirmed" and any(span[key] != frame[key] for key in ("queue_id", "submission_id")):
-            return None, f"{label}_submission_mismatch"
+        if not valid_span(span, frame, graph, period):
+            return None, f"invalid_{label}_span"
         if label in found:
             return None, f"duplicate_{label}"
-        begin, end = join["interval"](span)
-        if end <= begin:
-            return None, f"nonpositive_{label}"
-        found[label] = (begin, end)
+        found[label] = interval(span)
     if set(found) != {"parent", *OFF, *ON}:
         return None, "incomplete_paired_draws"
     start, end = found.pop("parent")
@@ -79,7 +147,7 @@ def compare_spans(spans, frame, graph, period, join):
             "off_repeat_ms": abs(off_a - off_b), "on_repeat_ms": abs(on_a - on_b)}, "ok"
 
 
-def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False, control_effect=None):
+def compare_phases(spans, frame, graph, period, ao=False, inclusive=False, control_effect=None):
     phases = defaultdict(dict)
     validated = {}
     dedicated = {}
@@ -87,13 +155,11 @@ def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False,
     jitter_receipts = {}
     for span in spans:
         path = span["path"]
-        same_submit = span["submission_status"] != "confirmed" or all(span[k] == frame[k] for k in ("queue_id", "submission_id"))
         if ao and path in AO_SPANS:
             key = AO_SPANS[path]
-            if (key in dedicated or span["kind"] != "encoder" or not same_submit
-                    or join["classify"](span, frame, graph, period) != "ok"):
+            if key in dedicated or span["kind"] != "encoder" or not valid_span(span, frame, graph, period):
                 return None, f"invalid_{key}"
-            dedicated[key] = join["interval"](span)
+            dedicated[key] = interval(span)
             continue
         if ao and path == "render/main_transmissive_pass_3d":
             return None, "unreplayed_transmissive_draws"
@@ -103,12 +169,11 @@ def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False,
         if seed is not None and seed[1] == effect:
             _, phase, coverage, jitter = seed.groups()
             if (phase in validated or span["kind"] != "encoder"
-                    or join["classify"](span, frame, graph, period) != "ok"
-                    or not same_submit):
+                    or not valid_span(span, frame, graph, period)):
                 return None, f"invalid_{phase}_receipt"
             if coverage == "no_receiver":
                 return None, f"missing_{phase}_receiver_draw"
-            validated[phase] = join["interval"](span)
+            validated[phase] = interval(span)
             if jitter is not None:
                 jitter_receipts[phase] = jitter
             continue
@@ -120,14 +185,9 @@ def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False,
         _, phase, mode, index = matched.groups()
         key = mode, int(index)
         kind = "encoder" if phase == "deferred" else "render"
-        if (kind != span["kind"] or key in phases[phase]
-                or join["classify"](span, frame, graph, period) != "ok"
-                or not same_submit):
+        if kind != span["kind"] or key in phases[phase] or not valid_span(span, frame, graph, period):
             return None, f"invalid_{phase}_replay_span"
-        begin, end = join["interval"](span)
-        if end <= begin:
-            return None, f"nonpositive_{phase}_draw"
-        phases[phase][key] = begin, end
+        phases[phase][key] = interval(span)
     if set(phases) != set(PHASES):
         return None, "incomplete_phases"
     if set(validated) != {"opaque", "transparent"}:
@@ -198,23 +258,20 @@ def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False,
     return record, "ok"
 
 
-def compare_normal_prepasses(spans, frame, graph, period, join, order):
+def compare_normal_prepasses(spans, frame, graph, period, order):
     items = defaultdict(dict)
     ao_begin = None
     for span in spans:
         if span["path"] == "render/ssao":
-            ao_begin = join["interval"](span)[0]  # certified by compare_phases
+            ao_begin = interval(span)[0]  # certified by compare_phases
         match = NORMAL_SPAN.fullmatch(span["path"])
         if match is None:
             continue
         stage, mode, slot = match.groups()
         key = mode, int(slot)
-        if (span["kind"] != "encoder" or key in items[stage]
-                or join["classify"](span, frame, graph, period) != "ok"
-                or (span["submission_status"] == "confirmed"
-                    and any(span[k] != frame[k] for k in ("queue_id", "submission_id")))):
+        if span["kind"] != "encoder" or key in items[stage] or not valid_span(span, frame, graph, period):
             return None, f"invalid_normal_{stage}_arm"
-        items[stage][key] = join["interval"](span)
+        items[stage][key] = interval(span)
     first, last = ("enabled", "compiled_off") if order == "enabled_first" else ("compiled_off", "enabled")
     expected = ((first, 0), (last, 0), (last, 1), (first, 1))
     if ao_begin is None:
@@ -267,44 +324,28 @@ def control_balance(pairs):
     return balance
 
 
-def summarize_placebo(pairs, quant):
+def summarize_placebo(pairs):
     summary = {}
     for order in AO_ORDERS:
         cohort = [row for row in pairs if row["order"] == order]
         summary[order] = {
             "n": len(cohort),
-            "placebo_delta_ms": quant([row["application_ms"] for row in cohort]),
-            "abs_placebo_delta_ms": quant([abs(row["application_ms"]) for row in cohort]),
+            "placebo_delta_ms": sample_distribution([row["application_ms"] for row in cohort]),
+            "abs_placebo_delta_ms": sample_distribution([abs(row["application_ms"]) for row in cohort]),
             "phases": {
-                phase: {name: quant([row["phases"][phase][name] for row in cohort])
+                phase: {name: sample_distribution([row["phases"][phase][name] for row in cohort])
                         for name in ("application_ms", "enabled_repeat_ms", "compiled_off_repeat_ms")}
                 for phase in PHASES},
         }
     return summary
 
 
-def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_prepass=False, inclusive=False,
+def reduce(run, log_path, source, forward=False, ao=False, normal_prepass=False, inclusive=False,
            depth_normals=False, ao_replay_control=False):
     normal_prepass = normal_prepass or inclusive
     ao = ao or normal_prepass or depth_normals
-    root = fixed_path.resolve().parents[2]
-    scripts = root / "lighting/integration-base/c3"
-    sys.path.insert(0, str(scripts))
-    from native_proof import read, require, sha, verify_run
-    from native_timing import sampled_focus
-
-    fixed = read(fixed_path)
-    binary = read(pin_path)
-    for name in ("source", "tree"):
-        require(re.fullmatch(r"[0-9a-f]{40}", binary[name]), f"Invalid pinned {name}")
-    for file in (binary["viewer"], binary["dll"]):
-        require(sha(file["path"]) == file["sha256"], f"Wrong pinned resource {file['path']}")
-    require(binary["dll"]["sha256"] == fixed["dll_sha256"], "Wrong native DLAA runtime")
-    require(sha(run / "binary.json") == sha(pin_path), "Wrong captured binary pin")
-    config_sha = sha(config)
-    metadata, log = verify_run(run, config, config_sha, binary, fixed)
-    require(metadata["presentmon_exit"] is None and metadata["presentmon_sha256"] is None
-            and not (run / "presentation.csv").exists(), "Expected engine-only timing")
+    log = log_path.read_text(encoding="utf-8-sig")
+    require(not re.search(r"\bERROR\b|Validation Error|panicked at", log), "Viewer reported an error")
     settings = [line for line in log.splitlines() if "main view lighting settings" in line]
     if ao:
         marker = ("frozen ambient occlusion and normal consumer timing probe enabled" if inclusive
@@ -313,11 +354,11 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                         else "added_normal_prepass: true")
         require(len(settings) == 1 and re.search(r"ambient_occlusion: Vbao\(.*quality: Low, resolution: Half,", settings[0])
                 and "contact_shadows: Disabled" in settings[0] and normal_owner in settings[0]
-                and marker in log
-                and "mode=DLAA render=3440x1440 output=3440x1440" in log, "Required low half AO view unavailable")
+                and marker in log, "Required low half AO view unavailable")
         require(("frozen ambient occlusion replay control enabled" in log) == ao_replay_control,
                 "AO replay control does not match the selected reducer")
         if ao_replay_control:
+            require("mode=DLAA " in log, "Jitter replay control requires native DLAA")
             require("frozen ao replay draw sequence diverged" not in log,
                     "Prepared draws diverged during the AO replay control")
         if depth_normals:
@@ -339,45 +380,32 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                 and any("kind=\"transparent\"" in line and re.search(r"replay_draw_tags: [23]\b", line) for line in receipts),
                 "Missing active terrain receiver or authored-water variants")
 
-    standing_path = root / "rtgi-120/standing-camera-presets/compare.py"
-    join_path = root / "rtgi-120/gpu-pass-row-reducer/reduce.py"
-    standing, join = (runpy.run_path(str(path)) for path in (standing_path, join_path))
-    rows = standing["read"]
     route = run / "route"
-    flight = rows(route / "flight.csv")
-    position, (hold,) = standing["hold_windows"](route, flight, "valley-still")
-    require(position == (10016., 250., 5152.), "Wrong standing pose")
-    if normal_prepass or depth_normals:
-        require(read(route / "flight_setup.json")["hold_seconds"] == 32
-                and hold["end_ms"] - hold["start_ms"] >= 31999.0, "Wrong matched AO hold duration")
-    focused, focus = sampled_focus(run, metadata, log, rows)
-    task = rows(route / "gpu_pass_rows.csv")
-    frames = by_row(row for row in task if row["record"] == "frame")
+    flight = list(rows(route / "flight.csv"))
+    hold = list(standing_rows(route, flight))
+    pass_rows = list(rows(route / "gpu_pass_rows.csv"))
+    frames = by_row(row for row in pass_rows if row["record"] == "frame")
     graphs = by_row(rows(route / "gpu_frame_timing.csv"))
     spans = defaultdict(list)
-    for row in task:
+    for row in pass_rows:
         if row["record"] == "span":
             spans[int(row["flight_row"])].append(row)
     submissions = [(entry["queue_id"], entry["submission_id"]) for entry in frames.values()
                    if entry["submission_status"] == "confirmed"]
-    require(len(set(submissions)) == len(submissions), "Duplicate confirmed submission identity")
+    require(all(queue and submit for queue, submit in submissions) and len(set(submissions)) == len(submissions),
+            "Missing or duplicate confirmed submission identity")
 
     selected, rejected = [], Counter()
-    for index in range(hold["first_row"], hold["last_row"] + 1):
-        flight_row = flight[index - 1]
-        elapsed = float(flight_row["elapsed_ms"])
-        if not hold["steady_start_ms"] <= elapsed <= hold["end_ms"] or not focused(elapsed):
-            continue
-        require(flight_row["room_ready"] == "true" and flight_row["guard"] == "stationary"
-                and int(flight_row["required"]) == int(flight_row["confirmed"]) > 0, f"Unready hold row {index}")
+    for index in hold:
         frame = frames.get(index)
-        graph, bounds, period = join["graph_clock"](graphs.get(index))
-        if not frame or frame["submission_status"] != "confirmed" or graph != "ok":
+        clock = graph_clock(graphs.get(index))
+        if not frame or frame["submission_status"] != "confirmed" or not frame["render_serial"] or clock is None:
             rejected["missing_confirmed_graph_or_submission"] += 1
             continue
-        if (frame["status"] not in ("mapped", "partial_timestamps") or int(frame["omitted_spans"]) > 0
-                or len(spans[index]) != int(frame["span_count"])
-                or len({span["ordinal"] for span in spans[index]}) != len(spans[index])):
+        bounds, period = clock
+        if (frame["status"] not in ("mapped", "partial_timestamps") or int(frame["omitted_spans"]) != 0
+                or {int(span["ordinal"]) for span in spans[index]} != set(range(len(spans[index])))
+                or len(spans[index]) != int(frame["span_count"])):
             rejected["incomplete_recorder"] += 1
             continue
         control_effect = None
@@ -385,9 +413,9 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
             app_frame = int(frame["app_frame"])
             jitter_phase, control_effect, expected_order = control_assignment(app_frame)
         if ao or forward:
-            pair, reason = compare_phases(spans[index], frame, bounds, period, join, ao, inclusive, control_effect)
+            pair, reason = compare_phases(spans[index], frame, bounds, period, ao, inclusive, control_effect)
         else:
-            pair, reason = compare_spans(spans[index], frame, bounds, period, join)
+            pair, reason = compare_spans(spans[index], frame, bounds, period)
         if pair is None:
             require(not ao_replay_control, f"Invalid AO control on complete frame {index}: {reason}")
             rejected[reason] += 1
@@ -399,7 +427,7 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                     f"Wrong replay order or physical jitter on frame {index}: {pair['order']}, {jitter}")
             pair.update(control_effect=control_effect, jitter_phase=jitter_phase, app_frame=app_frame)
         if normal_prepass:
-            prep, reason = compare_normal_prepasses(spans[index], frame, bounds, period, join, pair["order"])
+            prep, reason = compare_normal_prepasses(spans[index], frame, bounds, period, pair["order"])
             if prep is None:
                 rejected[reason] += 1
                 continue
@@ -428,7 +456,7 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
             for row in cohort:
                 row.pop("dedicated_plus_application_ms")
                 row.pop("dedicated_plus_application_with_repeat_spread_ms")
-            placebos[effect] = {"summary": summarize_placebo(cohort, standing["QUANT"]), "pairs": cohort}
+            placebos[effect] = {"summary": summarize_placebo(cohort), "pairs": cohort}
         selected = [row for row in selected if row["control_effect"] == "ao_paired"]
     summary = {}
     for order in (AO_ORDERS if forward or ao else ORDERED.values()):
@@ -438,41 +466,41 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
             summary[order] = {"n": len(pairs)}
             for name in (*AO_SPANS.values(), "application_ms", "dedicated_plus_application_ms",
                          "dedicated_plus_application_with_repeat_spread_ms"):
-                summary[order][name] = standing["QUANT"]([row[name] for row in pairs])
+                summary[order][name] = sample_distribution([row[name] for row in pairs])
             summary[order]["phases"] = {
-                phase: {name: standing["QUANT"]([row["phases"][phase][name] for row in pairs])
+                phase: {name: sample_distribution([row["phases"][phase][name] for row in pairs])
                         for name in ("application_ms", "enabled_repeat_ms", "compiled_off_repeat_ms")}
                 for phase in PHASES}
             if inclusive or depth_normals:
                 for name in ("inclusive_ao_ms", "inclusive_ao_with_repeat_spread_ms", "inclusive_ao_minus_repeat_spread_ms"):
-                    summary[order][name] = standing["QUANT"]([row[name] for row in pairs])
+                    summary[order][name] = sample_distribution([row[name] for row in pairs])
             if normal_prepass:
-                summary[order]["normal_prepass_ms"] = standing["QUANT"]([row["normal_prepass_ms"] for row in pairs])
+                summary[order]["normal_prepass_ms"] = sample_distribution([row["normal_prepass_ms"] for row in pairs])
                 if not inclusive:
                     for name in ("dedicated_application_and_prepass_ms", "partial_with_repeat_spread_ms"):
-                        summary[order][name] = standing["QUANT"]([row[name] for row in pairs])
+                        summary[order][name] = sample_distribution([row[name] for row in pairs])
                 summary[order]["normal_prepasses"] = {
-                    stage: {name: standing["QUANT"]([row["normal_prepasses"][stage][name] for row in pairs])
+                    stage: {name: sample_distribution([row["normal_prepasses"][stage][name] for row in pairs])
                             for name in ("delta_ms", "repeat_spread_ms")}
                     for stage in NORMAL_PHASES}
         elif forward:
             summary[order] = {"n": len(pairs), "compiled_off_n": sum("both_ms" in row for row in pairs),
-                              "trace_ms": standing["QUANT"]([row["trace_ms"] for row in pairs]),
+                              "trace_ms": sample_distribution([row["trace_ms"] for row in pairs]),
                               "phases": {phase: {} for phase in PHASES}}
             for name in ("off_permutation_ms", "both_ms", "both_with_repeat_spread_ms"):
                 values = [row[name] for row in pairs if name in row]
-                summary[order][name] = standing["QUANT"](values) if len(values) >= MIN_PER_ORDER else None
+                summary[order][name] = sample_distribution(values) if len(values) >= MIN_PER_ORDER else None
             for phase in PHASES:
                 for name in ("trace_ms", "off_permutation_ms", "both_ms", "enabled_repeat_ms", "steps_zero_repeat_ms", "compiled_off_repeat_ms"):
                     values = [row["phases"][phase][name] for row in pairs if name in row["phases"][phase]]
-                    summary[order]["phases"][phase][name] = standing["QUANT"](values) if len(values) >= MIN_PER_ORDER else None
+                    summary[order]["phases"][phase][name] = sample_distribution(values) if len(values) >= MIN_PER_ORDER else None
         else:
-            summary[order] = {key: standing["QUANT"]([row[key] for row in pairs])
+            summary[order] = {key: sample_distribution([row[key] for row in pairs])
                               for key in ("off_ms", "on_ms", "delta_ms", "off_repeat_ms", "on_repeat_ms")}
     if depth_normals:
         scope = "Dedicated half VBAO using the real native depth geometry and exact paired AO shading. The view has no normal attachment and each combined duration comes from one confirmed submission."
     elif inclusive:
-        scope = "Dedicated half VBAO, matched normal attachment prepasses and combined AO application and normal-dependent shading. Every addition is formed inside one confirmed submission. Scope is the pinned Coastal route."
+        scope = "Dedicated half VBAO, matched normal attachment prepasses and combined AO application and normal-dependent shading. Every addition is formed inside one confirmed submission."
     elif normal_prepass:
         scope = "Dedicated half VBAO, AO application replay on the original prepass and separately paired forward and deferred prepasses with and without the normal attachment. The normal-dependent changes elsewhere in shading remain unresolved."
     elif ao:
@@ -481,12 +509,9 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
         scope = "Prepared deferred, opaque and transparent shading. Identical draws, three contact modes. Probe copies and view-uniform preparation are outside the comparison."
     else:
         scope = "Prepared deferred G-buffer, contact-capable shader on/off step uniform. Forward/transparent and off permutation overhead are outside this control."
-    result = {"scope": scope,
-            "source": binary["source"], "tree": binary["tree"], "binary_pin_sha256": sha(pin_path),
-            "viewer_sha256": binary["viewer"]["sha256"], "config_sha256": config_sha,
-            "fixed_inputs_sha256": sha(fixed_path), "standing_helper_sha256": sha(standing_path),
-            "submission_helper_sha256": sha(join_path), "reducer_sha256": sha(Path(__file__)),
-            "focus": focus, "draw_receipts": receipts, "invalid_joins": rejected, "summary": summary, "pairs": selected}
+    result = {"scope": scope, "source": source, "hold_rows": len(hold),
+              "focus_measured": False, "display_timing_measured": False,
+              "draw_receipts": receipts, "invalid_joins": rejected, "summary": summary, "pairs": selected}
     if ao_replay_control:
         result.update(jitter_balance=balance, placebos=placebos)
     if inclusive:
@@ -498,26 +523,17 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
             for phase in row["phases"].values():
                 phase["combined_ao_and_normal_shading_ms"] = phase.pop("application_ms")
     if inclusive or depth_normals:
-        result["inclusive_ao_budget_ms"] = 0.45
         upper_p95 = max(stats["inclusive_ao_with_repeat_spread_ms"]["p95"] for stats in summary.values())
         lower_p95 = min(stats["inclusive_ao_minus_repeat_spread_ms"]["p95"] for stats in summary.values())
         result["observed_p95_range_ms"] = [lower_p95, upper_p95]
-        result["inclusive_ao_budget_status"] = ("within" if upper_p95 <= 0.45 else
-                                                "over" if lower_p95 > 0.45 else "unresolved_repeat_spread")
-    elif ao:
-        result["inclusive_ao_budget_status"] = (
-            "unresolved_normal_consumers" if normal_prepass else "unresolved_normal_prepass_and_other_consumers")
     return result
 
 
 def main():
-    import json
-
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run", type=Path)
-    parser.add_argument("--binary-pin", type=Path, required=True)
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--fixed-inputs", type=Path, required=True)
+    parser.add_argument("run", type=Path, help="capture directory containing route/ from a valley-still flight")
+    parser.add_argument("--log", type=Path, required=True, help="viewer log containing the active probe receipts")
+    parser.add_argument("--source", help="optional source revision or binary identifier for the report")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--forward", action="store_true", help="reduce all three frozen contact shading phases")
     modes.add_argument("--ao", action="store_true", help="reduce dedicated AO and frozen AO application")
@@ -528,8 +544,11 @@ def main():
     args = parser.parse_args()
     if args.ao_replay_control and not args.depth_normals:
         parser.error("--ao-replay-control requires --depth-normals")
-    result = reduce(args.run.resolve(), args.binary_pin.resolve(), args.config.resolve(), args.fixed_inputs.resolve(),
-                    args.forward, args.ao, args.normal_prepass, args.inclusive_ao, args.depth_normals, args.ao_replay_control)
+    try:
+        result = reduce(args.run, args.log, args.source, args.forward, args.ao, args.normal_prepass,
+                        args.inclusive_ao, args.depth_normals, args.ao_replay_control)
+    except (OSError, ValueError, KeyError) as error:
+        parser.exit(2, f"{args.run}: {error}\n")
     report = ("ao-depth-normals-control-report.json" if args.ao_replay_control else
               "ao-depth-normals-report.json" if args.depth_normals else
               "ao-inclusive-report.json" if args.inclusive_ao else

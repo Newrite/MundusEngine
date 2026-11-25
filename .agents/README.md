@@ -4,5 +4,5 @@
 
 - [Bevy router](skills/bevy/SKILL.md) selects a specific Bevy skill. Check the resolved engine source and local fork before applying upstream examples. [Dependency patch map](../vendor/README.md)
 - Rust, engineering and UX skills live beside the Bevy skills. Their examples and references are read when an assignment needs the corresponding technique.
-- [Pragmatic orchestration](skills/pragmatic-orchestration/SKILL.md) describes delegation and independent review when authorized. [Coordinator Mode](skills/coordinator-mode/SKILL.md) applies on explicit request.
+- Use native Codex subagents for delegation and review. The [orchestration skill](skills/pragmatic-orchestration/SKILL.md) gives guidance on scoping assignments and checking results. External harnesses and [Coordinator Mode](skills/coordinator-mode/SKILL.md) require an explicit user request.
 - Codex reads the current root policy at context restoration and subagent startup. The hook resolves the active checkout through Git, so each worktree uses its own `AGENTS.md`. [Hook configuration](../.codex/hooks.json)

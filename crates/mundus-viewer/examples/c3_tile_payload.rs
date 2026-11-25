@@ -1,4 +1,4 @@
-//! Replay reusable rigid caster packets for the archived turn footprint.
+//! Replay reusable rigid caster packets for the fixed Coastal turn footprint.
 
 use mundus_vfs::{Mount, Vfs};
 use std::{

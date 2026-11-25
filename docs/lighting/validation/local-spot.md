@@ -58,23 +58,33 @@ The fade receipt lists light entity, desired state, visibility in [0, 255] and c
 
 Save the live viewer log and run `python docs/lighting/validation/validate_local_spot_fixture.py --fade-log <log>` to check a complete same-room west-to-east weight sequence, the reported GPU-write readiness, and a later active view with no selected or prepared spot. The camera turn remains an input to this proof.
 
-## Historical pinned EV100 2 optical repeat
+## Automated HDR, handoff and fog witnesses
 
-The cooker outputs pinned in `artifacts/lighting/local-shadow-priority/native-fixture-bc5d1fa` contain version 1 local-light records and require their historical viewer. For the current viewer, regenerate the fixture sources and packs using the native controls above before capturing them. The verifier requires Python with Pillow.
+Use the packs generated above. The same generator writes the EV100 2 configurations, the three paired HDR points and two camera routes. Run serially on a free Vulkan adapter with a fresh output directory.
 
 ```powershell
-$fixtures = 'F:/MundusEngine/artifacts/lighting/local-shadow-priority/native-fixture-bc5d1fa'
-$runner = 'F:/MundusEngine/docs/lighting/validation/run_local_spot_optics.ps1'
-& $runner -BinaryPin $pin -Fixtures $fixtures -Output $freshOutput -PrepareOnly
-# Use a different fresh output directory for the native pass.
-& $runner -BinaryPin $pin -Fixtures $fixtures -Output $freshNativeOutput
+$capture = (New-Item -ItemType Directory -Path "$out/optical-captures").FullName
+$env:WGPU_BACKEND = 'vulkan'
+$env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
+$env:NO_COLOR = '1'
+$policies = [ordered]@{stock='stock'; zero='zero-plane'; one='one-plane'; two='two-planes'}
+foreach ($side in 'left','right') {
+    foreach ($arm in $policies.Keys) {
+        $config = $policies[$arm]
+        & $viewer --pack "$out/$side-pack" --config "$out/optics-$config.json" --capture-spawn "$capture/$side-$arm.png" --capture-spawn-fixture "$out/optical-fixture.json" *> "$capture/$side-$arm.log"
+        if ($LASTEXITCODE -ne 0) { throw "Capture failed in $side-$arm" }
+    }
+}
+& $viewer --pack "$out/left-pack" --config "$out/optics-one-plane-fade.json" --capture-spawn "$capture/handoff.png" --capture-spawn-fixture "$out/handoff-fixture.json" *> "$capture/handoff.log"
+if ($LASTEXITCODE -ne 0) { throw 'Handoff capture failed' }
+& $viewer --pack "$out/fog-pack" --config "$out/optics-one-plane-fog.json" --capture-spawn "$capture/fog.png" --capture-spawn-fixture "$out/fog-fixture.json" --capture-spawn-wait-sun-fog *> "$capture/fog.log"
+if ($LASTEXITCODE -ne 0) { throw 'Fog capture failed' }
+
+$verify = 'docs/lighting/validation/validate_local_spot_fixture.py'
+python -B $verify $capture
+python -B $verify $capture --optical
+python -B $verify --fade-log "$capture/handoff.log" --round-trip
+python -B $verify --fog-log "$capture/fog.log"
 ```
 
-The runner verifies the held binary and all five pack indexes through the existing pinned-input checker. It creates new configs at EV100 2 and waits for the ordinary mesh, texture and stream readiness gates to hold for at least two seconds. Each endpoint compares stock, zero, one and two planes with the same pack and camera pose. Keep the prepared-pass and screenshot evidence in the same invocation.
-
-- The PNG gate retains the five projected 7×7 controls and the original eight-code minimum visible difference. It matches the capture frame to the exact selected/prepared light entities and D32 backing.
-- The separate HDR gate uses the existing paired viewport readback after the main pass. It requires the recorded EV100, pre-tonemap exposure, eye pose, reconstructed opaque receiver and exact render-frame prepared maps. It compares each blocked control, the unaffected lit patches and the off-cone center. Stock HDR supplies a reference without admission receipts.
-- In the handoff arm, the normal camera advances continuously from X = −2.8 to +2.8 and back, then rotates 180° in place. Both holds last 1.2 s, the transits take 1.7 s and the turn takes 1 s. The verifier requires a complete handoff in each direction and a prepared-map-free final backwards capture.
-- The fog arm repeats the lateral motion with a volumetric west spot. The actual fog donor must keep its full plane charge and prepared pass through both directions. The final leg faces −Z at (11.5, 1.7, −10.8), just inside the backdrop's right edge. The west source's fog sphere and both spot cones miss that view. The wall edge keeps the final screenshot nonuniform while the native sun fog pass continues. Use the runner's `-FogOnly` switch to repeat this arm independently.
-
-A nonzero reducer exit preserves the native logs and the independent optical, handoff and fog reports. The handoff report certifies requested visibility, completion receipts and charged slots through motion. The paired HDR controls certify before/after surface response at the holds. The fog report certifies the actual applied donor and a native fog timing span. These runs leave continuous per-frame pixel readback and per-light draw census for separate diagnostics.
+The HDR verifier joins the pre-tonemap pairs and opaque receiver depths to the selected eye and prepared lights. The handoff route crosses both endpoints before turning away from both cones. The fog route repeats the lateral motion and finishes at the backdrop edge outside both cones, where the spot slot must be retired while the native sun fog pass continues. Keep the fog donor, prepared map and native pass receipts from that same run. Use the separate [medium response control](volumetric-fog.md#authored-spotlight) to isolate spotlight in-scattering.

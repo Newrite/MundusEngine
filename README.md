@@ -32,6 +32,8 @@ cargo run --locked -p mundus-cook -- data/portal-lab local-data/portal-lab local
 
 ## Verify
 
+Choose checks for the affected crates and tools. The commands below cover the workspace. For full-world acceptance, use the [milestone targets and workloads](docs/requirements.md#world-milestone-acceptance).
+
 ```powershell
 cargo fmt -p mundus-vfs -p mundus-world -p mundus-cook -p mundus-viewer -- --check
 cargo check --locked --workspace --all-targets

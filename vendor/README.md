@@ -4,15 +4,15 @@
 
 ## Bevy 0.20.1
 
-The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e472a97`](https://github.com/bevyengine/bevy/tree/a0577b5c6a7b208719dd761c5c6a7a539e472a97). The package VCS metadata and both upstream licenses are stored in each crate. Import commits point to the first local snapshot. The Render import already contains a diagnostic ordering change.
+The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e472a97`](https://github.com/bevyengine/bevy/tree/a0577b5c6a7b208719dd761c5c6a7a539e472a97). Each crate contains the package VCS metadata and upstream licenses.
 
-| Crate and first local import | Local contract | Verification when changing the fork |
+| Crate | Local contract | Verification when changing the fork |
 | --- | --- | --- |
-| [Camera](bevy_camera), `2343ca02` | Per-view candidates feed visibility for managed placements. Standby candidates can return through stock culling, and diagnostics count work for each executed scope. | Exercise main, portal and planar views with changing placement and camera visibility. |
-| [Light](bevy_light), `a59b8e4c` | Spatial pages supply eligible point, spot and directional candidates. Fitted directional cascades can share work across compatible eyes. Held candidates still depend on current stock eligibility and scoped scene changes. | Compare fitted and fallback cascade coverage and local-light caster lists during motion, publication and invalidation. |
-| [Core Pipeline](bevy_core_pipeline/UPSTREAM.md), `42f307cf` | Forward and deferred prepasses expose timing at their attachment boundaries. AO replay records normal-on and normal-off variants on scratch attachments before the stock pass. | Use `run_contact_trace_probe.ps1 -InclusiveAo` to check paired attachment, draw and submission receipts. |
-| [PBR](bevy_pbr), `4bf1f3c6` | Exact shader/layout keys reuse stock material and prepass pipelines. Direct rigid instance groups, prepared forest and compact shadow geometry, and retained local or directional depth extend stock passes. Effects include contact shadows, full and half VBAO, atmosphere/probe reuse, opaque exports, SSR history and fog. | Check indexed and non-indexed instance draws, LOD replacement, shadows and reflection readbacks. Match optical and GPU checks to the pass affected. |
-| [Render](bevy_render), `5799c9e9` | Managed mesh preparation and dedicated GPU backing pass through physical memory admission. Prepared draw ranges, capture receipts and render timestamps preserve exact asset, view and submission identity. | Confirm admission, reuse, rejection and fenced retirement under shared pressure. Validate ordinary and Tracy timestamp joins and phase coverage. |
+| [Camera](bevy_camera) | Per-view candidates feed visibility for managed placements. Standby candidates can return through stock culling, and diagnostics count work for each executed scope. | Exercise main, portal and planar views with changing placement and camera visibility. |
+| [Light](bevy_light) | Spatial pages supply eligible point, spot and directional candidates. Fitted directional cascades can share work across compatible eyes. Held candidates still depend on current stock eligibility and scoped scene changes. | Compare fitted and fallback cascade coverage and local-light caster lists during motion, publication and invalidation. |
+| [Core Pipeline](bevy_core_pipeline/UPSTREAM.md) | Forward and deferred prepasses expose timing at their attachment boundaries. AO replay records normal-on and normal-off variants on scratch attachments before the stock pass. | Check paired attachment, draw and submission receipts in a [contact trace](../tools/verify_contact_trace_probe.py). |
+| [PBR](bevy_pbr) | Exact shader/layout keys reuse stock material and prepass pipelines. Direct rigid instance groups, prepared forest and compact shadow geometry, and retained local or directional depth extend stock passes. Effects include contact shadows, full and half VBAO, atmosphere/probe reuse, opaque exports, SSR history and fog. | Check indexed and non-indexed instance draws, LOD replacement, shadows and reflection readbacks. Match optical and GPU checks to the pass affected. |
+| [Render](bevy_render) | Managed mesh preparation and dedicated GPU backing pass through physical memory admission. Prepared draw ranges, capture receipts and render timestamps preserve exact asset, view and submission identity. | Confirm admission, reuse, rejection and fenced retirement under shared pressure. Validate ordinary and Tracy timestamp joins and phase coverage. |
 
 ## Exterior renderers and allocator
 
@@ -38,4 +38,4 @@ Registry archive SHA-256 values below are from the existing import records and p
 | `bevy_water` | `ca0ac215ef93ff22443af4e0102853ebc3214f9c0a1c14689b3ee628127b8f2` |
 | `offset-allocator` | `e234d535da3521eb95106f40f0b73483d80bfb3aacf27c40d7e2b72f1a3e00a2` |
 
-Compare the relevant directory against its import with `git diff <import> HEAD -- vendor/<crate>`. On upgrade, compare with the verified upstream archive to include changes already present at import. Import new upstream source in a separate commit with its provenance and licenses, then carry forward the local changes still required. Run locked ordinary and Tracy builds plus the targeted checks above. [Diagnostic tools](../tools/README.md)
+For an upgrade, compare the local directory with the verified upstream source to identify patches to carry forward. Preserve provenance and licenses and verify each affected contract. [Diagnostic tools](../tools/README.md)

@@ -1,4 +1,4 @@
-//! Replay the archived Coastal Highlands camera sweep with fixed directional tiles.
+//! Replay a Coastal Highlands camera sweep with the fixture's directional tile grid.
 //! The measured counts describe geometric demand and exclude cache validity and GPU work.
 
 use std::{error::Error, fs, path::PathBuf};
