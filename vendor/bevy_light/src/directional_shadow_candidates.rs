@@ -752,9 +752,9 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
     }
 }
 
-fn traversal_timer() -> Option<std::time::Instant> {
+fn traversal_timer() -> Option<bevy_platform::time::Instant> {
     tracing::enabled!(target: "bevy_light::directional_shadow_candidates", tracing::Level::DEBUG)
-        .then(std::time::Instant::now)
+        .then(bevy_platform::time::Instant::now)
 }
 
 /// The forest policy is orthogonal to spatial membership. Evaluate aggregate
