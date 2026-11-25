@@ -67,3 +67,10 @@ python docs/goals/lighting/validate_local_shadow_motion.py "$fixture/motion.json
 ```
 
 The stationary point receiver requires a submitted generated draw. The stationary spot receiver requires an exact draw in the tight spot slice and a generated draw from the same group and mesh handle in the farther point face of that frame. The verifier compares both physical projection limits with the cooked error, requires the exact generated index count and confirms the six point faces and spot slice reached the GPU. The original 20 optical samples still verify off-screen static casters, independent light motion, range, the moving caster, and unchanged control patches.
+
+
+## Completed static local layers
+
+Generate a new grouped fixture with `--grouped-cooker $cooker --retained-layer`, then use the game, editor and verifier commands above with its directory. This arm adds two closed opaque blockers behind the point light. Both occupy one model group outside the eye and spot receiver views. The first point sample requests a fresh write to the rear face, verifies its two-instance physical draw, and records the stock texture, array layer, model group and frame. Subsequent samples require nonempty reuse of that same physical face. The two stationary receiver samples continue to request fresh grouped draws for the original geometry witnesses.
+
+Each of the seven prepared views now reports its stock layer action. Raster requires one valid individual GPU interval. Retained requires a completed earlier producer and zero submitted local intervals or group draws for that view. The verifier also checks the physical content incarnation across observations, rejects retained views containing the ordinary moving actor, and reports the sampled local GPU time and count by action. The optical controls apply to both actions.

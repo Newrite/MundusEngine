@@ -114,7 +114,7 @@ def grouped_blockers(root, source, index, scene, cooker, compact_tier, generated
     return groups
 
 
-def prepare(root, cooker=None, compact_tier=False, generated_tier=False):
+def prepare(root, cooker=None, compact_tier=False, generated_tier=False, retained_layer=False):
     root.mkdir(parents=True, exist_ok=False)
     source = root / "authoring"
     index = json.loads((SOURCE / INDEX_KEY).read_text(encoding="utf-8"))
@@ -176,6 +176,15 @@ def prepare(root, cooker=None, compact_tier=False, generated_tier=False):
     step("settled-return", spot_pair)
 
     groups = grouped_blockers(root, source, index, scene, cooker, compact_tier, generated_tier) if cooker else None
+    if retained_layer:
+        # Closed boxes behind the point light, outside both the main eye and the spot cone.
+        # A different material keeps this independently identified pair in its own group.
+        base = deepcopy(index["base_objects"][1])
+        base.update(id="retained-control", color=[0.035] * 3)
+        index["base_objects"].append(base)
+        control = [[POINT[0], POINT[1] - 0.19, 1.87], [POINT[0], POINT[1] + 0.19, 1.87]]
+        for i, location in enumerate(control):
+            scene["placements"].append(dict(id=f"retained-control-{i}", base=base["id"], pose=pose(*location)))
     write_json(source, INDEX_KEY, index)
     write_json(source, scene_key, scene)
     write_json(source, f"local-lights/{SPACE}.json", lights)
@@ -190,6 +199,8 @@ def prepare(root, cooker=None, compact_tier=False, generated_tier=False):
     if groups is not None:
         motion["grouped_blockers"] = groups
         viewer.update(static_mesh_batch=True, static_mesh_batch_cell_meters=16)
+    if retained_layer:
+        motion["retained_control"] = control
     if compact_tier:
         tiers = [dict(tier=level, elements=36 * grid ** 2) for level, grid in enumerate(GROUP_GRIDS)]
         motion["compact_witness"] = dict(source=tiers[2], shadows=[tiers[1], tiers[0]])
@@ -209,7 +220,8 @@ if __name__ == "__main__":
     tier_arm = parser.add_mutually_exclusive_group()
     tier_arm.add_argument("--compact-tier", action="store_true", help="require independent authored compact tiers")
     tier_arm.add_argument("--generated-tier", action="store_true", help="require an automatic compact tier and exact fallback")
+    tier_arm.add_argument("--retained-layer", action="store_true", help="require a completed nonempty stock point face")
     args = parser.parse_args()
-    if (args.compact_tier or args.generated_tier) and args.grouped_cooker is None:
-        parser.error("--compact-tier and --generated-tier require --grouped-cooker")
-    prepare(args.directory, args.grouped_cooker, args.compact_tier, args.generated_tier)
+    if (args.compact_tier or args.generated_tier or args.retained_layer) and args.grouped_cooker is None:
+        parser.error("local tier and retained-layer witnesses require --grouped-cooker")
+    prepare(args.directory, args.grouped_cooker, args.compact_tier, args.generated_tier, args.retained_layer)

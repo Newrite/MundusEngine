@@ -6,7 +6,8 @@ use bevy::{
     diagnostic::FrameCount,
     pbr::{
         CompactShadowProductTier, LightEntity, LocalShadowGroupDraw, LocalShadowGroupDrawProbe,
-        RenderMeshInstances, Shadow, ShadowView, StaticMeshInstanceBuffers,
+        LocalShadowLayerAction, RenderMeshInstances, Shadow, ShadowView, StaticMeshInstanceBuffers,
+        StockLocalDepth,
     },
     prelude::*,
     render::{
@@ -37,6 +38,7 @@ pub(super) struct Owners {
     pub lights: [Entity; 2],
     pub casters: [Entity; 3],
     pub grouped: bool,
+    pub control: Option<Entity>,
     pub(super) compact: Option<CompactWitness>,
     pub(super) generated: bool,
 }
@@ -66,7 +68,6 @@ impl Submission {
             && self.timestamp_period_ns > 0.0
             && self.omitted_spans == 0
             && self.prepared.len() == 7
-            && self.submitted.len() == 7
             && (0..6).all(|face| {
                 self.prepared
                     .iter()
@@ -77,15 +78,33 @@ impl Submission {
                 .iter()
                 .any(|p| p.kind == "spot" && p.face == 0)
             && self.prepared.iter().all(|phase| {
-                self.submitted
-                    .iter()
-                    .filter(|span| {
-                        span.pass == phase.pass
-                            && span.begin_tick > 0
-                            && span.end_tick > span.begin_tick
-                    })
-                    .count()
-                    == 1
+                let Some(layer) = &phase.depth else {
+                    return false;
+                };
+                let mut spans = self.submitted.iter().filter(|span| span.pass == phase.pass);
+                if layer.texture == 0 || layer.frame != self.frame {
+                    return false;
+                }
+                match layer.action {
+                    "raster" => {
+                        layer.producer_frame.is_none()
+                            && spans.next().is_some_and(|span| {
+                                span.begin_tick > 0 && span.end_tick > span.begin_tick
+                            })
+                            && spans.next().is_none()
+                    }
+                    "retained" => {
+                        spans.next().is_none()
+                            && layer.static_groups.is_some()
+                            && layer.producer_frame.is_some_and(|origin| {
+                                origin < self.frame
+                                    && layer.content_frame.is_some_and(|first| first <= origin)
+                            })
+                            && !phase.queued[2]
+                            && !self.group_draws.iter().any(|draw| draw.view == phase.view)
+                    }
+                    _ => false,
+                }
             })
             && self.submitted.iter().all(|span| {
                 self.prepared
@@ -172,8 +191,21 @@ pub(super) struct Phase {
     pub viewport: [u32; 4],
     pub world_from_view: [f32; 16],
     pub clip_from_view: [f32; 16],
+    pub depth: Option<LayerDepth>,
+    pub control_group: Option<u64>,
     /// Prepared membership in point blocker, spot blocker, dynamic caster order.
     pub queued: [bool; 3],
+}
+
+#[derive(Serialize)]
+pub(super) struct LayerDepth {
+    frame: u32,
+    texture: u32,
+    layer: u32,
+    action: &'static str,
+    producer_frame: Option<u32>,
+    content_frame: Option<u32>,
+    static_groups: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -224,6 +256,7 @@ struct Capture {
     groups: Option<[Option<GroupBacking>; 2]>,
     compact_sources: [Option<(AssetId<Mesh>, CompactSource)>; 2],
     preprocessing: &'static str,
+    stationary_draw: Option<usize>,
     group_draws: Arc<Mutex<Vec<LocalShadowGroupDraw>>>,
 }
 
@@ -268,6 +301,14 @@ fn latch(
     capture.tag = route
         .observation()
         .map(|(request, owners)| (request, frame.0, owners));
+    capture.stationary_draw = capture
+        .tag
+        .filter(|(_, _, owners)| owners.grouped)
+        .and_then(|_| {
+            super::STATIONARY_STAGES
+                .iter()
+                .position(|&name| name == route.fixture.steps[route.index].name)
+        });
     capture.start = capture
         .tag
         .map(|_| PendingSubmitBoundary::observe(&mut queue, &mut pending));
@@ -304,7 +345,11 @@ fn latch(
         }
         let draws = capture.group_draws.clone();
         commands.insert_resource(LocalShadowGroupDrawProbe::new(
-            [owners.casters[0], owners.casters[1]].map(MainEntity::from),
+            owners.casters[..2]
+                .iter()
+                .copied()
+                .chain(owners.control)
+                .map(MainEntity::from),
             move |draw| {
                 let mut draws = draws.lock().unwrap();
                 if draws.len() < 32 {
@@ -319,7 +364,13 @@ fn latch(
 
 fn observe(
     mut capture: ResMut<Capture>,
-    views: Query<(Entity, &LightEntity, &ExtractedView, &ShadowView)>,
+    views: Query<(
+        Entity,
+        &LightEntity,
+        &ExtractedView,
+        &ShadowView,
+        &StockLocalDepth,
+    )>,
     phases: Res<ViewBinnedRenderPhases<Shadow>>,
     preprocess: Res<GpuPreprocessingSupport>,
     meshes: Res<RenderAssets<RenderMesh>>,
@@ -354,7 +405,7 @@ fn observe(
             })
         }));
     }
-    for (entity, kind, view, shadow) in &views {
+    for (entity, kind, view, shadow, depth) in &views {
         let light = view.retained_view_entity.main_entity.id();
         if !owners.lights.contains(&light) || view.retained_view_entity.auxiliary_entity.is_some() {
             continue;
@@ -372,8 +423,26 @@ fn observe(
             LightEntity::Spot { .. } if light == owners.lights[1] => "spot",
             _ => continue,
         };
+        // These existing two stationary witnesses require a new physical draw. The remaining
+        // samples, including the returned poses, observe production retention without intervention.
+        let face = view.retained_view_entity.subview_index;
+        if matches!(
+            (capture.stationary_draw, kind, face),
+            (Some(0), "point", 4) | (Some(1), "spot", 0)
+        ) || owners.generated
+            && matches!((capture.stationary_draw, kind, face), (Some(1), "point", 0))
+            || owners.control.is_some()
+                && matches!((capture.stationary_draw, kind, face), (Some(0), "point", 5))
+        {
+            depth.request_raster();
+        }
         capture.prepared.push(Phase {
             light: light.to_bits(),
+            depth: None,
+            control_group: owners
+                .control
+                .filter(|e| phase.queued_batch(MainEntity::from(*e)).is_some())
+                .map(Entity::to_bits),
             kind,
             face: view.retained_view_entity.subview_index,
             view: entity.to_bits(),
@@ -393,10 +462,29 @@ fn observe(
 
 fn before_submit(
     mut capture: ResMut<Capture>,
+    layers: Query<&StockLocalDepth>,
     queue: Res<RenderQueue>,
     pending: Res<PendingCommandBuffers>,
 ) {
-    if capture.tag.is_some() {
+    if let Some((_, frame, _)) = capture.tag {
+        for phase in &mut capture.prepared {
+            phase.depth = layers
+                .get(Entity::from_bits(phase.view))
+                .ok()
+                .and_then(|layer| layer.receipt(frame))
+                .map(|receipt| LayerDepth {
+                    frame: receipt.frame,
+                    texture: std::num::NonZeroU32::from(receipt.texture).get(),
+                    layer: receipt.layer,
+                    action: match receipt.action {
+                        LocalShadowLayerAction::Raster => "raster",
+                        LocalShadowLayerAction::Retained => "retained",
+                    },
+                    producer_frame: receipt.producer_frame,
+                    content_frame: receipt.content_frame,
+                    static_groups: receipt.static_groups,
+                });
+        }
         capture.before = PendingSubmitBoundary::snapshot(&queue, &pending);
     }
 }
@@ -490,6 +578,16 @@ mod tests {
         let prepared: Vec<_> = (0..7)
             .map(|view| Phase {
                 light: 1,
+                control_group: None,
+                depth: Some(LayerDepth {
+                    frame: 32,
+                    texture: 1,
+                    layer: view,
+                    action: "raster",
+                    producer_frame: None,
+                    content_frame: None,
+                    static_groups: None,
+                }),
                 kind: if view == 6 { "spot" } else { "point" },
                 face: view % 6,
                 view: u64::from(view),
@@ -534,7 +632,27 @@ mod tests {
         receipt.submitted[0].end_tick = 1;
         assert!(!receipt.complete());
         receipt.submitted[0].end_tick = 2;
-        receipt.submitted[6].pass = receipt.submitted[0].pass.clone();
-        assert!(!receipt.complete());
+        let removed = receipt.submitted.pop().unwrap();
+        assert!(
+            !receipt.complete(),
+            "a missing interval by itself cannot authorize reuse"
+        );
+        let layer = receipt.prepared[6].depth.as_mut().unwrap();
+        layer.action = "retained";
+        layer.static_groups = Some(1);
+        layer.producer_frame = Some(31);
+        layer.content_frame = Some(30);
+        assert!(receipt.complete());
+        receipt.prepared[6].queued[2] = true;
+        assert!(
+            !receipt.complete(),
+            "a dynamic caster disallows a retained receipt"
+        );
+        receipt.prepared[6].queued[2] = false;
+        receipt.submitted.push(removed);
+        assert!(
+            !receipt.complete(),
+            "a retained layer cannot also claim a submitted raster"
+        );
     }
 }

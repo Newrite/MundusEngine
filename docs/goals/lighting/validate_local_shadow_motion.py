@@ -73,6 +73,58 @@ def projection_error(phase, origins, extents, budget):
     return min(budget * nearest / (focal_pixels + budget), nearest - near)
 
 
+def layer_actions(name, sub, phases, previous):
+    frame = sub["frame"]
+    require(len(phases) == len(sub["prepared"]) == 7, f"{name}: duplicate or missing physical phase")
+    require(all(span["end_tick"] > span["begin_tick"] > 0 for span in sub["submitted"]),
+            f"{name}: invalid GPU interval")
+    spans = Counter(span["pass"] for span in sub["submitted"])
+    expected = Counter()
+    current = {}
+    counts = Counter()
+    for key, phase in phases.items():
+        depth = phase.get("depth") or {}
+        require(depth.get("frame") == frame and depth.get("texture", 0) > 0
+                and isinstance(depth.get("layer"), int) and depth["layer"] >= 0,
+                f"{name}: stock layer lacks its current physical receipt")
+        address = depth["texture"], depth["layer"]
+        require(address not in current, f"{name}: two phases claim the same physical layer")
+        groups, origin = depth.get("static_groups"), depth.get("producer_frame")
+        require(groups is None or isinstance(groups, int) and groups >= 0,
+                f"{name}: invalid number of certified static groups")
+        first = depth.get("content_frame")
+        require((first is None and groups is None) or (groups is not None and isinstance(first, int) and 0 <= first <= frame),
+                f"{name}: physical content incarnation disagrees with the certified group count")
+        action = depth.get("action")
+        if action == "raster":
+            require(origin is None, f"{name}: raster claims a historical producer")
+            expected[phase["pass"]] += 1
+        elif action == "retained":
+            require(isinstance(origin, int) and groups is not None and first <= origin < frame
+                    and not phase["queued"][2] and not any(d["view"] == phase["view"] for d in sub["group_draws"]),
+                    f"{name}: retained depth lacks complete static provenance")
+            require(groups >= sum(phase["queued"][:2]) + int(phase.get("control_group") is not None),
+                    f"{name}: retained depth omits a visible grouped caster")
+            if address in previous:
+                old_frame, old_key, old_phase = previous[address]
+                if origin <= old_frame:
+                    old = old_phase["depth"]
+                    require(old_key == key and phase["light"] == old_phase["light"] and phase["view"] == old_phase["view"]
+                            and all(phase[field] == old_phase[field] for field in ("viewport", "world_from_view", "clip_from_view", "queued", "control_group"))
+                            and old["static_groups"] == groups
+                            and old["content_frame"] == first and (old["action"] == "raster" or old["producer_frame"] == origin),
+                            f"{name}: retained producer contradicts the prior physical observation")
+        else:
+            raise ValueError(f"{name}: no stock-layer action")
+        current[address] = frame, key, phase
+        counts[(key[0], action)] += 1
+    require(spans == expected, f"{name}: retained/raster actions disagree with individual GPU intervals")
+    point = [phases[("point", face)]["depth"] for face in range(6)]
+    require(all(p["texture"] == point[0]["texture"] and p["layer"] == point[0]["layer"] + face
+                for face, p in enumerate(point)), f"{name}: point faces did not address one cubemap")
+    return current, counts
+
+
 def validate(fixture, receipt, lines, mode, cook=None):
     stages = receipt["completed_stages"]
     specification = fixture["steps"]
@@ -96,6 +148,11 @@ def validate(fixture, receipt, lines, mode, cook=None):
         draw_elements = (source_count, generated_count)
     group_owners = None
     group_samples = {}
+    layer_history = {}
+    layer_counts = Counter()
+    control_origin = None
+    control_reuse = []
+    measured_ms = 0.0
     for stage, spec in zip(stages, specification):
         name = stage["stage"]
         require(name == spec["name"], f"unexpected stage {name}")
@@ -118,9 +175,24 @@ def validate(fixture, receipt, lines, mode, cook=None):
         phases = {(phase["kind"], phase["face"]): phase for phase in sub["prepared"]}
         require(set(phases) == {("point", face) for face in range(6)} | {("spot", 0)},
                 f"{name}: expected all six point faces and one spot")
-        passes = Counter(span["pass"] for span in sub["submitted"] if span["end_tick"] > span["begin_tick"] > 0)
-        require(passes == Counter(phase["pass"] for phase in phases.values()),
-                f"{name}: prepared shadow phases lack individual GPU intervals")
+        layer_history, counts = layer_actions(name, sub, phases, layer_history)
+        layer_counts.update(counts)
+        measured_ms += sum(span["end_tick"] - span["begin_tick"] for span in sub["submitted"]) * sub["timestamp_period_ns"] / 1e6
+        if fixture.get("retained_control") is not None:
+            rear = phases[("point", 5)]
+            control = rear["control_group"]
+            depth = rear["depth"]
+            if name == "point-stationary":
+                draws = [draw for draw in sub["group_draws"]
+                         if draw["view"] == rear["view"] and draw["group"] == control]
+                require(control is not None and depth["action"] == "raster" and depth["static_groups"] == 1
+                        and len(draws) == 1 and draws[0]["instances"] == 2 and draws[0]["elements"] > 0,
+                        "rear-point control lacks an actual two-instance cold producer")
+                control_origin = (control, depth["texture"], depth["layer"], sub["frame"])
+            elif depth["action"] == "retained" and control is not None and depth["static_groups"] == 1:
+                require(control_origin is not None and (control, depth["texture"], depth["layer"]) == control_origin[:3]
+                        and depth["producer_frame"] >= control_origin[3], f"{name}: retained unrelated control")
+                control_reuse.append(dict(stage=name, frame=sub["frame"], producer=depth["producer_frame"]))
         if grouped:
             groups = sub.get("groups")
             require(groups and len(groups) == 2 and all(group and group["instances"] == 2
@@ -135,7 +207,8 @@ def validate(fixture, receipt, lines, mode, cook=None):
             physical = sub.get("group_draws", [])
             views = {phase["view"] for phase in phases.values()}
             require(all(draw["frame"] == sub["frame"] and draw["view"] in views
-                        and draw["group"] in group_owners and draw["instances"] == 2
+                        and (draw["group"] in group_owners or any(p.get("control_group") == draw["group"]
+                            and p["view"] == draw["view"] for p in phases.values())) and draw["instances"] == 2
                         and draw["elements"] in draw_elements for draw in physical),
                     f"{name}: a grouped draw used unrelated geometry, model rows, view or frame")
             physical_keys = [(draw["view"], draw["group"]) for draw in physical]
@@ -252,8 +325,12 @@ def validate(fixture, receipt, lines, mode, cook=None):
     require(not static_matrices("spot-stationary", "spot-rotate", "spot")
             and signal("spot-rotate", 1, 2) < signal("spot-stationary", 1, 2) * 0.25,
             "spot rotation did not move the cone")
+    if fixture.get("retained_control") is not None:
+        require(control_reuse, "no completed nonempty control layer was retained")
     return {"mode": mode, "stages": len(stages), "receiver_pairs": len(stages),
-            "point_passes": 6 * len(stages), "spot_passes": len(stages),
+            "point_passes": layer_counts["point", "raster"], "spot_passes": layer_counts["spot", "raster"],
+            "point_retained": layer_counts["point", "retained"], "spot_retained": layer_counts["spot", "retained"],
+            "sampled_local_gpu_ms": measured_ms, "nonempty_control_reuse": control_reuse,
             "groups": group_samples,
             "direct_light_signal": {name: [[rgb[0] - rgb[1], rgb[2] - rgb[1]] for rgb in rgb_pairs]
                                     for name, (rgb_pairs, _) in records.items()},

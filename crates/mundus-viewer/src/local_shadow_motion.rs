@@ -47,6 +47,8 @@ struct Fixture {
     #[serde(default)]
     grouped_blockers: Option<[[[f32; 3]; 2]; 2]>,
     #[serde(default)]
+    retained_control: Option<[[f32; 3]; 2]>,
+    #[serde(default)]
     compact_witness: Option<CompactWitness>,
     #[serde(default)]
     generated_witness: Option<GeneratedWitness>,
@@ -139,8 +141,9 @@ impl Fixture {
     fn decode(bytes: &[u8]) -> Result<Self, Box<dyn Error>> {
         let fixture: Self = serde_json::from_slice(bytes)?;
         let mut names = BTreeSet::new();
-        let needs_grouped_draws =
-            fixture.compact_witness.is_some() || fixture.generated_witness.is_some();
+        let needs_grouped_draws = fixture.compact_witness.is_some()
+            || fixture.generated_witness.is_some()
+            || fixture.retained_control.is_some();
         if fixture.version != 1
             || fixture.point == fixture.spot
             || fixture.blockers[0] == fixture.blockers[1]
@@ -150,6 +153,9 @@ impl Fixture {
                         poses[0] == poses[1]
                             || poses.iter().any(|p| !Vec3::from_array(*p).is_finite())
                     })
+            })
+            || fixture.retained_control.is_some_and(|poses| {
+                poses[0] == poses[1] || poses.iter().any(|p| !Vec3::from_array(*p).is_finite())
             })
             || (needs_grouped_draws
                 && (fixture.grouped_blockers.is_none()
@@ -457,6 +463,14 @@ fn drive(mut commands: Commands, mut route: ResMut<Route>, mut scene: Scene) {
         let [Some(a), Some(b)] = blockers else {
             return;
         };
+        let control = if let Some(poses) = route.fixture.retained_control {
+            let Some(group) = grouped(poses) else {
+                return;
+            };
+            Some(group)
+        } else {
+            None
+        };
         let caster = commands
             .spawn((
                 DynamicCaster,
@@ -475,6 +489,7 @@ fn drive(mut commands: Commands, mut route: ResMut<Route>, mut scene: Scene) {
         route.actors = Some(submission::Owners {
             lights: [point, spot],
             casters: [a, b, caster],
+            control,
             grouped: route.fixture.grouped_blockers.is_some(),
             compact: route.fixture.compact_witness,
             generated: route.fixture.generated_witness.is_some(),

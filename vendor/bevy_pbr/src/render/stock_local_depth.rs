@@ -92,6 +92,7 @@ struct Projection {
 }
 
 struct Cached {
+    first_frame: u32,
     projection: Projection,
     members: Arc<()>,
     // Zero is unsubmitted. The callback publishes the producing frame plus one.
@@ -119,6 +120,8 @@ pub struct LocalShadowLayerReceipt {
     pub layer: u32,
     pub action: LocalShadowLayerAction,
     pub producer_frame: Option<u32>,
+    /// First cold recording for this incarnation, including equivalent writes still in flight.
+    pub content_frame: Option<u32>,
     /// Certified model groups in the completed layer, when its entire phase was proved.
     pub static_groups: Option<usize>,
 }
@@ -207,6 +210,7 @@ impl StockLocalDepth {
         });
         if changed {
             history.cached = Some(Cached {
+                first_frame: frame,
                 projection,
                 members: inputs.revision.clone(),
                 producer: Arc::default(),
@@ -224,6 +228,7 @@ impl StockLocalDepth {
                 layer: self.layer,
                 action: LocalShadowLayerAction::Retained,
                 producer_frame: Some(origin),
+                content_frame: history.cached.as_ref().map(|cached| cached.first_frame),
                 static_groups: Some(inputs.members),
             });
         }
@@ -255,6 +260,7 @@ impl StockLocalDepth {
             layer: self.layer,
             action: LocalShadowLayerAction::Raster,
             producer_frame: None,
+            content_frame: history.cached.as_ref().map(|cached| cached.first_frame),
             static_groups,
         });
     }
