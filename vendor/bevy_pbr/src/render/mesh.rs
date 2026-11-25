@@ -4956,6 +4956,11 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
             params,
             pass,
             |source, static_group, meshes, allocator, pipelines| {
+                if let (Some(owner), Some(choice)) = (compact, local)
+                    && let Some(geometry) = owner.bind_local(view, choice, meshes, allocator, pipelines, cards)
+                {
+                    return Some(geometry);
+                }
                 let alternate = if static_group {
                     DrawShadowMesh::geometry_override(
                         item, view, source, lods.as_deref(), cards,
@@ -4964,6 +4969,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                 } else {
                     None
                 };
+                if LOCAL_GROUP { return alternate; }
                 let Some(compact) = compact else { return alternate; };
                 let effective = alternate.as_ref().map_or(source, |geometry| geometry.id);
                 if item.bin_key.asset_id != source.untyped()
@@ -4973,11 +4979,9 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                 }
                 let mut geometry = alternate
                     .or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
-                geometry.compact = if LOCAL_GROUP {
-                    local.and_then(|selection| compact.bind_local(view, geometry.id, selection, pipelines))
-                } else {
-                    compact.select(view, geometry.id, geometry.mesh, item, &materials, &prepared, pipelines)
-                };
+                geometry.compact = compact.select(
+                    view, geometry.id, geometry.mesh, item, &materials, &prepared, pipelines,
+                );
                 Some(geometry)
             },
             |mesh, elements, instances, compact_tier| {

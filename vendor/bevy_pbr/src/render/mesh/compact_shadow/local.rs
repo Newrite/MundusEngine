@@ -32,6 +32,22 @@ pub enum LocalShadowGeometry {
     Compact(ReadyCompactShadow),
 }
 
+impl LocalShadowGeometry {
+    fn full(geometry: &ShadowDrawGeometry, pipeline: RenderPipelineId) -> Option<Self> {
+        let indexed = geometry.prepared_indexed()?;
+        Some(Self::Full {
+            mesh: geometry.id,
+            pipeline,
+            vertex_buffer: indexed.vertex.buffer.id(),
+            vertices: indexed.vertex.range.clone(),
+            vertex_stride: indexed.mesh.layout.0.layout().array_stride,
+            index_buffer: indexed.index_buffer,
+            indices: indexed.indices,
+            index_format: indexed.index_format,
+        })
+    }
+}
+
 /// The current group's desired product and ready geometry can differ while an alternate prepares.
 #[derive(Clone)]
 pub struct PreparedLocalShadowGeometry {
@@ -110,8 +126,7 @@ impl CompactShadowGeometry {
             return None;
         }
         let choice = self.local.groups.get(&(view, main))?;
-        if !matches!(choice.effective, LocalShadowGeometry::Compact(_))
-            || choice.batch != item.batch_set_key
+        if choice.batch != item.batch_set_key
             || item.bin_key.asset_id != choice.source.mesh.untyped()
             || !choice.matches_model(groups.depth_source(main)?, &groups.depth_generation(main)?)
         {
@@ -123,17 +138,29 @@ impl CompactShadowGeometry {
     pub(in crate::render::mesh) fn bind_local<'a>(
         &'a self,
         view: Entity,
-        fallback: AssetId<Mesh>,
         choice: &PreparedLocalShadowGeometry,
+        meshes: &'a RenderAssets<RenderMesh>,
+        allocator: &'a MeshAllocator,
         pipelines: &'a PipelineCache,
-    ) -> Option<CompactDraw<'a>> {
-        let LocalShadowGeometry::Compact(ready) = choice.effective else {
-            return None;
-        };
-        if choice.fallback != fallback {
+        cards: Option<&PairedShadowCards>,
+    ) -> Option<ShadowDrawGeometry<'a>> {
+        if cards.is_some_and(|owner| owner.owns(view, choice.fallback)) {
             return None;
         }
-        self.bind(view, choice.batch.pipeline, ready, pipelines)
+        let mut geometry = ShadowDrawGeometry::get(choice.fallback, meshes, allocator)?;
+        match choice.effective {
+            LocalShadowGeometry::Compact(ready) => {
+                geometry.compact =
+                    Some(self.bind(view, choice.batch.pipeline, ready, pipelines)?);
+            }
+            LocalShadowGeometry::Full { .. } => {
+                let pipeline = pipelines.get_render_pipeline(choice.batch.pipeline)?;
+                if LocalShadowGeometry::full(&geometry, pipeline.id())? != choice.effective {
+                    return None;
+                }
+            }
+        }
+        Some(geometry)
     }
 }
 
@@ -206,7 +233,7 @@ impl PrepareLocalShadowGeometry<'_> {
         {
             return;
         }
-        let Some(indexed) = geometry.prepared_indexed() else {
+        let Some(full) = LocalShadowGeometry::full(&geometry, stock.id()) else {
             return;
         };
         let Some(generation) = groups.depth_generation(main) else {
@@ -225,19 +252,9 @@ impl PrepareLocalShadowGeometry<'_> {
                 desired.get_or_insert(key);
             },
         );
-        let effective = ready.map_or_else(
-            || LocalShadowGeometry::Full {
-                mesh: geometry.id,
-                pipeline: stock.id(),
-                vertex_buffer: indexed.vertex.buffer.id(),
-                vertices: indexed.vertex.range.clone(),
-                vertex_stride: indexed.mesh.layout.0.layout().array_stride,
-                index_buffer: indexed.index_buffer,
-                indices: indexed.indices,
-                index_format: indexed.index_format,
-            },
-            |(signature, _)| LocalShadowGeometry::Compact(signature),
-        );
+        let effective = ready.map_or(full, |(signature, _)| {
+            LocalShadowGeometry::Compact(signature)
+        });
         owner.local.insert(
             view,
             main,
