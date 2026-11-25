@@ -26,15 +26,19 @@ use std::path::PathBuf;
 struct StandingShot {
     path: PathBuf,
     requested_row: Option<u64>,
+    scoped_receiver: bool,
 }
 
 pub(super) fn install(app: &mut App, path: PathBuf) {
-    if std::env::var_os(RECEIVER_FIXTURE_ENV).is_some() {
+    let has_fixture = std::env::var_os(RECEIVER_FIXTURE_ENV).is_some();
+    if has_fixture {
         viewport_depth::install(app);
     }
     app.insert_resource(StandingShot {
         path,
         requested_row: None,
+        scoped_receiver: has_fixture
+            && std::env::var_os("MUNDUS_C3_RECEIVER_SCOPED_CAPTURE").as_deref() == Some("1".as_ref()),
     })
     .add_systems(
         Update,
@@ -84,20 +88,37 @@ fn request(
     frame: Res<FrameCount>,
     camera: Single<(Entity, &Camera, &GlobalTransform, &Transform), With<MainEye>>,
     mut viewport: Option<ResMut<ViewportDepth>>,
-    (meshes, textures, terrain, pilot): (
+    (meshes, textures, terrain, pilot, stream): (
         Res<MeshStream>,
         Res<crate::texture::TextureStream>,
         Res<crate::terrain::TerrainStream>,
         Res<crate::Pilot>,
+        Res<crate::stream::Stream>,
     ),
+    coverage: Option<Res<crate::startup_coverage::StartupCoverage>>,
 ) {
     let row = route.recorded_rows();
     let (eye, optics, global, transform) = camera.into_inner();
-    if route.valley_depth_row() != Some(row)
-        || !meshes.settled()
+    if route.valley_depth_row() != Some(row) || shot.requested_row.is_some() {
+        return;
+    }
+    // Request evidence for this eye while other assets stream. The rendered
+    // receiver/control depths, HDR colors and physical C3 write establish the result.
+    if shot.scoped_receiver {
+        if route.receiver_fixture().is_none()
+            || !optics.is_active
+            || stream.ready_forest_room(&pilot.space, eye).is_none()
+            || !terrain.startup_coverage(&pilot.space, transform.translation).ready
+            || (route.material_witness().is_some()
+                && !coverage.as_deref().is_some_and(|p| {
+                    p.is_material_witness() && p.target_generation().is_some()
+                }))
+        {
+            return;
+        }
+    } else if !meshes.settled()
         || !textures.settled()
         || !terrain.spawn_capture_ready(&pilot.space, transform.translation)
-        || !take_row(&mut shot.requested_row, row, Some(row))
     {
         return;
     }
@@ -118,6 +139,17 @@ fn request(
                 return;
             }
         }
+    }
+    // A transiently unavailable projection has consumed no sample. Retry at
+    // the next eligible row of this same standing hold.
+    shot.requested_row = Some(row);
+    if shot.scoped_receiver {
+        info!(
+            flight_row = row, app_frame = frame.0,
+            meshes_settled = meshes.settled(), textures_settled = textures.settled(),
+            material_generation = ?coverage.as_deref().filter(|p| p.is_material_witness()).and_then(|p| p.target_generation()),
+            "scoped C3 receiver capture requested"
+        );
     }
     let path = shot.path.clone();
     let pose = crate::pose(*transform);
@@ -194,6 +226,17 @@ fn extract_standing(
     let meshes = main.resource::<MeshStream>();
     let mesh_frame = meshes.frame();
     c.capture_frame = Some(mesh_frame);
+    if main.resource::<StandingShot>().scoped_receiver
+        && let Some((eye, sun)) = c.camera_sun
+        && let Some(light) = main.get::<GlobalTransform>(sun)
+    {
+        let rays = light.rotation() * Vec3::NEG_Z;
+        info!(
+            flight_row = row, app_frame = main.resource::<FrameCount>().0,
+            ?eye, ?sun, rays = ?rays.to_array(), elevation_degrees = (-rays.y).asin().to_degrees(),
+            "scoped C3 receiver light extracted"
+        );
+    }
     snapshot.capture(
         row,
         main.resource::<StandingShot>()
