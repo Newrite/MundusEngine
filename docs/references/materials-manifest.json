@@ -1,9 +1,10 @@
 {
-  "scope": "Ten supplied local materials in the primary checkout. SHA-256 hashes verified on 2026-11-25. See INDEX.md for local checkout and reference-bundle navigation.",
+  "scope": "Ten supplied local materials in the primary checkout. SHA-256 hashes verified on 2026-11-25. Paths are relative to the repository root. See INDEX.md for the topical collections and reference checkouts.",
   "range_convention": "PDF ranges are one-based PDF leaf positions. Plain-text references use one-based line numbers. Transcript ranges may also cite video timestamps. Notes inside some slide decks use a different numbering scheme.",
   "materials": [
     {
       "filename": "Streaming the world of Horizon Zero Dawn.pdf",
+      "path": "materials/world-streaming-hlod/supplied/Streaming the world of Horizon Zero Dawn.pdf",
       "sha256": "e7865c1c3f2ac165a745156406f42f5a5eb38c15b9f1b8b51aea0b0b17e18647",
       "page_count": 107,
       "title": "Streaming the World of Horizon Zero Dawn",
@@ -50,6 +51,7 @@
     },
     {
       "filename": "Ruskin_Elan_SunsetOverdriveStreaming.pdf",
+      "path": "materials/world-streaming-hlod/supplied/Ruskin_Elan_SunsetOverdriveStreaming.pdf",
       "sha256": "c540fa24a96c5ef2f5945acf9de483d6d9d212d5030fc9d3de4ddbb9a197f175",
       "page_count": 185,
       "title": "Streaming Sunset Overdrive’s Open World",
@@ -95,6 +97,7 @@
     },
     {
       "filename": "ghost_streaming_gdc2021.pdf",
+      "path": "materials/world-streaming-hlod/supplied/ghost_streaming_gdc2021.pdf",
       "sha256": "ff1eaa0370fc73b14c11824f7d78286a31c2b8bcd4fa086ca1a37f3555d8c8a6",
       "page_count": 117,
       "title": "Zen of Streaming: Building and Loading Ghost of Tsushima",
@@ -140,6 +143,7 @@
     },
     {
       "filename": "Scaling+Tools+for_Marcelis_David.pdf",
+      "path": "materials/world-streaming-hlod/supplied/Scaling+Tools+for_Marcelis_David.pdf",
       "sha256": "7c4ba126a98945af73b3095278ef87ee4a7ba693da0198cbac998ff1567a89f1",
       "page_count": 89,
       "title": "Scaling Tools for Millions of Assets for Horizon Forbidden West",
@@ -186,6 +190,7 @@
     },
     {
       "filename": "gpugcm.pdf",
+      "path": "materials/geometry-and-terrain/terrain/gpugcm.pdf",
       "sha256": "c9dc3eb32aa69e91b341f28b486b7d1f27c6bf0446a675c6fc075a86bb32af74",
       "page_count": 19,
       "title": "Terrain Rendering Using GPU-Based Geometry Clipmaps",
@@ -221,6 +226,7 @@
     },
     {
       "filename": "GPU-dirven-instancing.txt",
+      "path": "materials/geometry-and-terrain/gpu-driven/GPU-driven-instancing.txt",
       "sha256": "51337dcba73e0e45b70aa80334e667ab3aa81a2641e34febf5932f5219346fe9",
       "page_count": null,
       "line_count": 211,
@@ -261,6 +267,7 @@
     },
     {
       "filename": "The Visibility Buffer A Cache-Friendly.pdf",
+      "path": "materials/geometry-and-terrain/gpu-driven/The Visibility Buffer A Cache-Friendly.pdf",
       "sha256": "95399037fe9fa65ea0fbcbf2b92dfed5f338fcaf1a89f94aff4939ae58b8225e",
       "page_count": 15,
       "title": "The Visibility Buffer: A Cache-Friendly Approach to Deferred Shading",
@@ -295,6 +302,7 @@
     },
     {
       "filename": "GDCEU2016-Engel.pdf",
+      "path": "materials/geometry-and-terrain/gpu-driven/GDCEU2016-Engel.pdf",
       "sha256": "f72fbd8c6287d5bdf075a3c1e26081f60c8e084a8673b4c19296244038010807",
       "page_count": 68,
       "title": "The filtered and culled Visibility Buffer",
@@ -335,6 +343,7 @@
     },
     {
       "filename": "The Road to 60 fps in The Witcher 4 Unreal Engine 5.txt",
+      "path": "materials/unreal-fest-and-rendering/talks/witcher4-road-to-60fps-root-transcript.txt",
       "sha256": "04595a4d5a19ac456d6b8df3889b6be174b3fff13afeb4d8b21e6136b7a55b7c",
       "title": "The Road to 60 fps in The Witcher 4 Unreal Engine 5 Tech Demo",
       "line_count": 368,
@@ -375,6 +384,7 @@
     },
     {
       "filename": "bevy_streaming.txt",
+      "path": "materials/world-streaming-hlod/supplied/bevy_streaming.txt",
       "sha256": "a1ab8f82309ca3233d7c2c83bc4268d64071a3927586668a3d5466e3bc78bf74",
       "line_count": 285,
       "title": "World streaming in Bevy, project notes and two video transcripts",

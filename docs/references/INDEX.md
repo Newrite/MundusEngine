@@ -6,27 +6,28 @@ The ignored `materials/` and `examples/` directories belong to the primary check
 
 | File in `materials/` | When to read |
 | --- | --- |
-| `Streaming the world of Horizon Zero Dawn.pdf` | Asset graphs, shared residency, independent pack products and asynchronous job stages. |
-| `Ruskin_Elan_SunsetOverdriveStreaming.pdf` | Zones, stand-ins, activation and teardown spikes, teleport and soak workloads. |
-| `ghost_streaming_gdc2021.pdf` | Offline terrain conversion, seams, packing and independent mesh LOD and mip reads. |
-| `Scaling+Tools+for_Marcelis_David.pdf` | Dependency-aware cook caches and shared editor/runtime asset metadata. |
-| `gpugcm.pdf` | Nested elevation sampling and boundaries between terrain LODs. |
-| `GPU-dirven-instancing.txt` | Preserving selection identity through retained and compacted draws. |
-| `The Visibility Buffer A Cache-Friendly.pdf` | Triangle/instance visibility keys, deferred material lookup and bandwidth trade-offs. |
-| `GDCEU2016-Engel.pdf` | Cluster filtering and shared geometry input for independently culled views. |
-| `The Road to 60 fps in The Witcher 4 Unreal Engine 5.txt` | CPU/Render/GPU critical paths, command finalization, foliage, and bounded RT. |
-| `bevy_streaming.txt` | Terrain and coordinate examples. Use the pinned source comparison in the research notes before using API or lifecycle claims. |
+| [Streaming the world of Horizon Zero Dawn.pdf](../../materials/world-streaming-hlod/supplied/Streaming%20the%20world%20of%20Horizon%20Zero%20Dawn.pdf) | Asset graphs, shared residency, independent pack products and asynchronous job stages. |
+| [Ruskin_Elan_SunsetOverdriveStreaming.pdf](../../materials/world-streaming-hlod/supplied/Ruskin_Elan_SunsetOverdriveStreaming.pdf) | Zones, stand-ins, activation and teardown spikes, teleport and soak workloads. |
+| [ghost_streaming_gdc2021.pdf](../../materials/world-streaming-hlod/supplied/ghost_streaming_gdc2021.pdf) | Offline terrain conversion, seams, packing and independent mesh LOD and mip reads. |
+| [Scaling+Tools+for_Marcelis_David.pdf](../../materials/world-streaming-hlod/supplied/Scaling%2BTools%2Bfor_Marcelis_David.pdf) | Dependency-aware cook caches and shared editor/runtime asset metadata. |
+| [gpugcm.pdf](../../materials/geometry-and-terrain/terrain/gpugcm.pdf) | Nested elevation sampling and boundaries between terrain LODs. |
+| [GPU-driven-instancing.txt](../../materials/geometry-and-terrain/gpu-driven/GPU-driven-instancing.txt) | Preserving selection identity through retained and compacted draws. |
+| [The Visibility Buffer A Cache-Friendly.pdf](../../materials/geometry-and-terrain/gpu-driven/The%20Visibility%20Buffer%20A%20Cache-Friendly.pdf) | Triangle/instance visibility keys, deferred material lookup and bandwidth trade-offs. |
+| [GDCEU2016-Engel.pdf](../../materials/geometry-and-terrain/gpu-driven/GDCEU2016-Engel.pdf) | Cluster filtering and shared geometry input for independently culled views. |
+| [The Road to 60 fps in The Witcher 4 Unreal Engine 5.txt](../../materials/unreal-fest-and-rendering/talks/witcher4-road-to-60fps-root-transcript.txt) | CPU/Render/GPU critical paths, command finalization, foliage, and bounded RT. |
+| [bevy_streaming.txt](../../materials/world-streaming-hlod/supplied/bevy_streaming.txt) | Terrain and coordinate examples. Use the pinned source comparison in the research notes before using API or lifecycle claims. |
 
-## Local reference bundles
+## Topical collections
 
-| Directory in `materials/` | Entry points and when to read |
+The [local materials index](../../materials/README.md) links offline publications, slides, videos, transcripts, code, licenses and publisher URLs. The collection is local to the primary checkout.
+
+| Collection | Entry points |
 | --- | --- |
-| `lighting-2026-11-23/` | `READING_MAP_RU.md` routes CSM, terrain shadows, AO, GI, reflections and timing questions to source papers and bundled offline references. |
-| `lighting-recovery-2026-11-23/` | `READING_MAP_RU.md` maps three Unreal Fest talks to hitch diagnosis, shadow geometry, streaming and queue budgets. The accompanying `transcripts/` contain supplied text with transcription uncertainty. `README_lightningGoal.md` and `evidence/README.md` are the original offline audit and reducer entry points. They use the local report ZIP under `artifacts/handoffs/`. |
-| `lighting-resume-2026-11-23/` | `references/INDEX.md` identifies primary publications and source versions. Use `05_RESEARCH_MAP_RU.md` for applicability to engine problems and `07_FLAX_STREAMING_RU.md` for Flax texture allocations, upload handoff and priority. |
-| `hlod-addendum-2026-11-24/` | `references/SOURCES_RU.md` collects source references for HLOD, impostors, derivation caches, Stride and mesh processing. `02_DESIGN_NOTES_RU.md` discusses local rebuild and invalidation after edits and mods. |
-
-These bundles contain earlier design notes and measurements. Follow the active [lighting documentation](../lighting/README.md) for current contracts and status.
+| [World streaming and HLOD](../../materials/world-streaming-hlod/README.md) | World Partition, impostors, derived data, Stride's build pipeline, Flax streaming and cluster LOD generation. |
+| [Geometry and terrain](../../materials/geometry-and-terrain/README.md) | GPU-driven pipelines, visibility buffers, clipmaps, vegetation representation and streaming terrain shadows. |
+| [Lighting](../../materials/lighting/README.md) | DDGI, denoising, FidelityFX, ray tracing, shadow maps, ambient occlusion and volumetric lighting. |
+| [Unreal Fest and rendering](../../materials/unreal-fest-and-rendering/README.md) | The Witcher 4 streaming and frame-time talks, hitch diagnosis, virtual shadow maps and planar reflections. |
+| [Frame profiling](../../materials/profiling/README.md) | PresentMon's command-line capture and interpretation of presentation metrics. |
 
 ## Local checkouts
 
