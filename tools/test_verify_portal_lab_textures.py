@@ -1,6 +1,6 @@
 import unittest
 
-from verify_portal_lab_textures import replay
+from verify_portal_lab_textures import observatory_departed, replay
 
 
 def row(frame, event, texture, gpu="", reserved=0, *, main="0", portal="", mip="0",
@@ -42,6 +42,15 @@ def pressure_request():
 
 
 class TexturePipelineTests(unittest.TestCase):
+    def test_observatory_must_use_then_unbind_its_gpu_image(self):
+        used = row(1, "material_portal", "solar", "A", main="", portal="0")
+        leave = row(2, "texture_standby", "solar", "A", main="")
+        for event in ("texture_standby", "evict"):
+            self.assertTrue(observatory_departed([used, {**leave, "event": event}]))
+        for events in ([], [leave], [used], [used, {**leave, "gpu_texture": "B"}],
+                       [used, {**leave, "portal_mip": "1"}], [used, leave, {**used, "event": "texture_reuse"}]):
+            self.assertFalse(observatory_departed(events))
+
     def test_overlapping_distinct_slots_and_unfinished_cut(self):
         rows = paired_trace()
         result = replay(rows, "pair", require_settled=True)
@@ -95,6 +104,9 @@ class TexturePipelineTests(unittest.TestCase):
         self.assertEqual(result["tiers"], {("a", "downgrade")})
         self.assertEqual(result["limited"], set())
         self.assertEqual(result["peak_reserved"], 16)
+        request = level_zero(12, "request", reserved=16, portal="0")
+        warm = replay([*rows, request], "upgrade from an incumbent")
+        self.assertFalse(warm["pending_reads"][0]["after_release"])
 
         rows[-1]["gpu_reserved_bytes"] = "17"
         with self.assertRaisesRegex(SystemExit, "reservations disagree"):

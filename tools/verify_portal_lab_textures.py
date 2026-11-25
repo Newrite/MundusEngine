@@ -45,13 +45,14 @@ def replay(rows, path, *, require_settled=False):
     cold_reloads = set()
     stale_reads = set()
     retried_reads = set()
-    released = set()
+    released_mips = {}
 
     def check(condition, message):
         if not condition:
             raise SystemExit(f"{path}: line {line}: {message}")
 
     def record_publication(texture, old, mip, job=None):
+        released_mips.pop(texture, None)
         if old is not None and old != mip:
             tiers.add((texture, "upgrade" if old > mip else "downgrade"))
         if job is None:
@@ -156,7 +157,8 @@ def replay(rows, path, *, require_settled=False):
                 check(event == "request" or (views[0] is not None and not incumbent and levels == 1),
                       "limited read-ahead requires minimum main-view coverage")
                 overlap_count += 1
-            reads[texture] = Job(texture, mip, desired, incumbent, pressure, texture in released)
+            after_release = not incumbent and mip in released_mips.get(texture, ()) and (texture, mip) not in standby
+            reads[texture] = Job(texture, mip, desired, incumbent, pressure, after_release)
             requested_frame = frame
             reserved += logical
             peak_read = max(peak_read, read_bound)
@@ -246,7 +248,7 @@ def replay(rows, path, *, require_settled=False):
             del live[gpu]
             reserved -= logical
             releasing += logical
-            released.add(texture)
+            released_mips.setdefault(texture, set()).add(mip)
         elif event in HOLD or event in {"material_main", "material_portal"}:
             check(gpu and bound.get(texture) == gpu and live.get(gpu) == tail,
                   "bound-image witness lacks its current GPU image")
@@ -282,6 +284,23 @@ def replay(rows, path, *, require_settled=False):
                 retried_reads=retried_reads)
 
 
+def observatory_departed(rows):
+    material = None
+    departed = False
+    for row in rows:
+        if row["texture"] != "solar":
+            continue
+        event, gpu = row["event"], row["gpu_texture"]
+        if event in PUBLICATION or event == "texture_reuse":
+            material, departed = None, False
+        elif event in {"material_main", "material_portal"}:
+            material = gpu
+        elif event == "texture_standby" or event in BOUND_RETIRE:
+            departed = bool(material and gpu == material and not row["main_mip"] and not row["portal_mip"])
+            material = None
+    return departed
+
+
 def verify(path, limited):
     with path.open(encoding="utf-8", newline="") as trace:
         rows = list(csv.DictReader(trace))
@@ -292,6 +311,7 @@ def verify(path, limited):
             raise SystemExit(f"{path}: {message}")
 
     require(result["read_bytes"] > 0, "no measured texture reads")
+    require(observatory_departed(rows), "observatory texture did not leave its material binding after use")
     material_views = {}
     shared_demand = shared_image = False
     for row in rows:
