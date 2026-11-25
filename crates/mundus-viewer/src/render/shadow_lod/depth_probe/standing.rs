@@ -102,17 +102,20 @@ fn request(
     if route.valley_depth_row() != Some(row) || shot.requested_row.is_some() {
         return;
     }
+    // After the startup material shot, its retained generation is historical.
+    // Only a live witness can relax the ordinary material streaming gate.
+    let live_material = coverage.as_deref().filter(|p| {
+        p.is_material_witness() && !p.witness_captured()
+    });
+    let scoped = shot.scoped_receiver && (route.material_witness().is_none() || live_material.is_some());
     // Request evidence for this eye while other assets stream. The rendered
     // receiver/control depths, HDR colors and physical C3 write establish the result.
-    if shot.scoped_receiver {
+    if scoped {
         if route.receiver_fixture().is_none()
             || !optics.is_active
             || stream.ready_forest_room(&pilot.space, eye).is_none()
             || !terrain.startup_coverage(&pilot.space, transform.translation).ready
-            || (route.material_witness().is_some()
-                && !coverage.as_deref().is_some_and(|p| {
-                    p.is_material_witness() && p.target_generation().is_some()
-                }))
+            || live_material.is_some_and(|p| p.target_generation().is_none())
         {
             return;
         }
@@ -143,11 +146,11 @@ fn request(
     // A transiently unavailable projection has consumed no sample. Retry at
     // the next eligible row of this same standing hold.
     shot.requested_row = Some(row);
-    if shot.scoped_receiver {
+    if scoped {
         info!(
             flight_row = row, app_frame = frame.0,
             meshes_settled = meshes.settled(), textures_settled = textures.settled(),
-            material_generation = ?coverage.as_deref().filter(|p| p.is_material_witness()).and_then(|p| p.target_generation()),
+            material_generation = ?live_material.and_then(|p| p.target_generation()),
             "scoped C3 receiver capture requested"
         );
     }
