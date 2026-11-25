@@ -120,7 +120,7 @@ pub(crate) fn install(
         ..default()
     }));
     let order = match std::env::var_os("MUNDUS_SHADOW_FOREST_ORDER").as_deref() {
-        None => ForestDirectionalOrder::Anchored,
+        None => ForestDirectionalOrder::default(),
         Some(value) if value == "anchored" => ForestDirectionalOrder::Anchored,
         Some(value) if value == "suffix" => ForestDirectionalOrder::Suffix,
         _ => return Err("expected MUNDUS_SHADOW_FOREST_ORDER=anchored or suffix".into()),

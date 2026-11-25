@@ -180,8 +180,8 @@ mod tests {
 /// Functional control for comparing two recording orders of the same prepared cut.
 #[derive(Resource, Default, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForestDirectionalOrder {
-    #[default]
     Anchored,
+    #[default]
     Suffix,
 }
 
@@ -529,7 +529,11 @@ impl PreparedForestDirectional<'_> {
     ) -> Result<(), DrawError> {
         let started = Instant::now();
         let mut omitted = 0;
-        let mut emitted = vec![false; self.cohorts.len()];
+        let mut emitted = if self.order == ForestDirectionalOrder::Anchored {
+            vec![false; self.cohorts.len()]
+        } else {
+            Vec::new()
+        };
         let record = |pass: &mut TrackedRenderPass<'w>, draws: &'w [PreparedDraw<'w>]| {
             // The same tracked pass sees every proxy binding. Following stock
             // commands rebind their own pipeline, groups and buffers normally.
