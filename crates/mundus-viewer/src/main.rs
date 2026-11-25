@@ -1218,6 +1218,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let shadow_policy = settings.exterior_view.shadows.unwrap_or_default();
     render::shadow_lod::products::install(&mut app, compact_paths, shadow_policy.directional_lod_error_texels);
     render::shadow_lod::local::install(&mut app, shadow_policy.local_lod_error_texels);
+    if let Some(policy) = shadow_policy.mixed_local_seed {
+        memory::install_mixed_local_seeds(&mut app, policy);
+    }
     let shadow_atlas_export = shadow_atlas_export
         .map(|request| {
             let index = app.world().resource::<SceneIndex>().0.clone();

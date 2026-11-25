@@ -84,9 +84,39 @@ struct Step {
     name: String,
     pair: [[f32; 3]; 2],
     motion_ms: u32,
+    #[serde(default)]
+    mixed_seed_build: Option<MixedBuild>,
     point: LightPose,
     spot: LightPose,
     caster: [f32; 3],
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LocalKind {
+    Point,
+    Spot,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixedBuild {
+    kind: LocalKind,
+    face: u32,
+}
+impl MixedBuild {
+    fn matches(self, kind: &str, face: u32) -> bool {
+        self.face == face
+            && matches!(
+                (self.kind, kind),
+                (LocalKind::Point, "point") | (LocalKind::Spot, "spot")
+            )
+    }
+    fn valid(self) -> bool {
+        match self.kind {
+            LocalKind::Point => self.face < 6,
+            LocalKind::Spot => self.face == 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -191,6 +221,11 @@ impl Fixture {
                 !names.insert(step.name.as_str())
                     || step.name.is_empty()
                     || step.motion_ms > 5000
+                    || step.mixed_seed_build.is_some_and(|request| {
+                        !request.valid()
+                            || fixture.grouped_blockers.is_none()
+                            || STATIONARY_STAGES.contains(&step.name.as_str())
+                    })
                     || !step.point.valid()
                     || !step.spot.valid()
                     || !Vec3::from_array(step.caster).is_finite()

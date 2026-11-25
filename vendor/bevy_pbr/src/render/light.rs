@@ -3147,8 +3147,18 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         None
     };
     let local = world.get::<super::StockLocalDepth>(view_light_entity);
+    let force_raster = !IS_LATE && local.is_some_and(|local| local.take_raster_request());
     let seed = local.filter(|_| !IS_LATE).and_then(|local| local.plan(world, view_light_entity, extracted_light_view, occlusion_culling));
     if seed.as_ref().is_some_and(|seed| seed.hit) { return; }
+    if !IS_LATE && !force_raster && seed.is_none()
+        && let Some(local) = local
+        && let Some(owner) = world.get_resource::<crate::MixedLocalShadowSeeds>()
+        && let Some(phase) = shadow_render_phases.get(&extracted_light_view.retained_view_entity)
+        && owner.render(world, view_light_entity, view_light, extracted_light_view, local, occlusion_culling, phase, &mut ctx)
+    {
+        local.raster(world.resource::<FrameCount>().0, None);
+        return;
+    }
     let recorded = view_shadow_pass::<IS_LATE>(
         view_light_entity,
         view_light,
@@ -3534,7 +3544,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
             .get_resource::<ShadowPassTimeProbe>()
             .and_then(|probe| probe.0.as_ref())
             .is_some_and(|(view, _)| *view == view_light_entity);
-    let observe_items = observed_view.is_some() || retention.is_some() || local_seed.is_some();
+    let local_census = local.and_then(|_| world.get_resource::<crate::LocalShadowGroupDrawProbe>())
+        .filter(|probe| probe.observes_stock());
+    let observe_items = observed_view.is_some() || retention.is_some() || local_seed.is_some() || local_census.is_some();
     let measure_static_residual = static_depth.is_some()
         && world.contains_resource::<RawGpuPassSpans>()
         && tracing::enabled!(tracing::Level::DEBUG);
@@ -3722,6 +3734,11 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
     drop(render_pass);
+    if let (Some(probe), Some(items), Some(commands)) = (local_census, &observed_items, &counts)
+        && result.is_ok() && clear && super::stock_local_depth::recorded_all(items, commands)
+    {
+        probe.stock(world.resource::<FrameCount>().0, view_light_entity, items.issued_success, commands.draws);
+    }
     if let Some(local) = local {
         let complete = local_seed.filter(|_| result.is_ok() && clear && matches!(footprint, Footprint::Full))
             .and_then(|seed| seed.completion(observed_items.as_ref()?, counts.as_ref()?));

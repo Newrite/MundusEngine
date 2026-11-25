@@ -64,11 +64,12 @@ pub struct LocalShadowGroupDraw {
     pub instances: u32,
 }
 
-/// Optional targeted diagnostics. The callback runs after encoding the draw.
+/// Optional observations of physical local group draws and completed ordinary stock passes.
 #[derive(Resource)]
 pub struct LocalShadowGroupDrawProbe {
-    groups: MainEntityHashSet,
+    groups: Option<MainEntityHashSet>,
     record: Box<dyn Fn(LocalShadowGroupDraw) + Send + Sync>,
+    stock: Option<Box<dyn Fn(u32, Entity, u64, u64) + Send + Sync>>,
 }
 
 impl LocalShadowGroupDrawProbe {
@@ -77,14 +78,40 @@ impl LocalShadowGroupDrawProbe {
         record: impl Fn(LocalShadowGroupDraw) + Send + Sync + 'static,
     ) -> Self {
         Self {
-            groups: groups.into_iter().collect(),
+            groups: Some(groups.into_iter().collect()),
             record: Box::new(record),
+            stock: None,
+        }
+    }
+
+    pub fn observe_all(
+        record: impl Fn(LocalShadowGroupDraw) + Send + Sync + 'static,
+        stock: impl Fn(u32, Entity, u64, u64) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            groups: None,
+            record: Box::new(record),
+            stock: Some(Box::new(stock)),
         }
     }
 
     pub(super) fn record(&self, draw: LocalShadowGroupDraw) {
-        if self.groups.contains(&draw.group) {
+        if self
+            .groups
+            .as_ref()
+            .is_none_or(|groups| groups.contains(&draw.group))
+        {
             (self.record)(draw);
+        }
+    }
+
+    pub(super) fn observes_stock(&self) -> bool {
+        self.stock.is_some()
+    }
+
+    pub(super) fn stock(&self, frame: u32, view: Entity, items: u64, draws: u64) {
+        if let Some(record) = &self.stock {
+            record(frame, view, items, draws);
         }
     }
 }

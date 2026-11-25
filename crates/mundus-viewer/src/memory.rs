@@ -171,6 +171,21 @@ pub(crate) fn install(app: &mut App, settings: Settings) -> (Account, Account) {
     accounts
 }
 
+pub(crate) fn install_mixed_local_seeds(app: &mut App, policy: crate::config::MixedLocalSeed) {
+    use bevy::{pbr::MixedLocalShadowSeeds, render::{Render, RenderSystems}};
+    let account = app.world().resource::<Memory>().account(Consumer::Shadow, BackingKind::Dedicated);
+    let budget = dedicated_render_budget(account);
+    app.sub_app_mut(RenderApp)
+        .insert_resource(MixedLocalShadowSeeds::new(
+            budget, policy.min_static_triangles_per_megapixel,
+            policy.update_texels_per_frame, policy.update_triangles_per_frame,
+        ))
+        .add_systems(Render, (
+            MixedLocalShadowSeeds::prepare_pipeline.in_set(RenderSystems::Prepare),
+            MixedLocalShadowSeeds::cleanup.in_set(RenderSystems::Cleanup),
+        ));
+}
+
 pub(crate) fn install_mesh_budget(app: &mut App) {
     let pool = app.world().resource::<Memory>().pool.clone();
     let shadow = pool.account(Consumer::Shadow, BackingKind::Dedicated);

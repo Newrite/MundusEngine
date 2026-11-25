@@ -1,4 +1,6 @@
 //! Completed content in an exclusively bound stock point face or spot slice.
+pub(crate) mod mixed;
+
 use super::spot_shadow_fade::SpotShadowTarget;
 use crate::opaque_snapshot::{PlanarShadowFootprints, planar_shadow_bounds::Footprint};
 use crate::{CompactShadowGeometry, PreparedLocalShadowGeometry};
@@ -22,6 +24,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub(crate) struct LayerInputs {
     pub(crate) frame: u32,
     expected: Option<usize>,
+    mixed: bool,
+    triangles: u64,
     visited: usize,
     members: usize,
     changed: bool,
@@ -35,6 +39,8 @@ impl LayerInputs {
     pub(crate) fn begin(&mut self, frame: u32, expected: Option<usize>) {
         self.frame = frame;
         self.expected = expected;
+        self.mixed = false;
+        self.triangles = 0;
         self.visited = 0;
         self.members = 0;
         self.changed = false;
@@ -42,14 +48,30 @@ impl LayerInputs {
         *self.issued.get_mut() = 0;
     }
 
+    pub(crate) fn allow_mixed(&mut self) {
+        self.mixed = true;
+    }
+
+    pub(crate) fn mixed(&self) -> bool {
+        self.mixed
+            && self.sealed
+            && self.members > 0
+            && self.visited == self.members
+            && !self.complete()
+    }
+
     pub(crate) fn visit(&mut self) {
         self.visited += 1;
     }
     pub(crate) fn reject(&mut self) {
         self.expected = None;
+        self.mixed = false;
     }
 
     pub(crate) fn member(&mut self, entity: MainEntity, choice: &PreparedLocalShadowGeometry) {
+        if self.mixed {
+            self.triangles = self.triangles.saturating_add(choice.triangles());
+        }
         let index = self.members;
         self.members += 1;
         if let Some((previous, old)) = self.roster.get_mut(index) {
@@ -81,7 +103,7 @@ impl LayerInputs {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Projection {
     retained: RetainedViewEntity,
     world_from_view: [u32; 16],
@@ -132,6 +154,7 @@ pub struct StockLocalDepth {
     texture: TextureId,
     layer: u32,
     history: Mutex<History>,
+    fresh: core::sync::atomic::AtomicBool,
 }
 
 impl StockLocalDepth {
@@ -140,6 +163,7 @@ impl StockLocalDepth {
             texture,
             layer,
             history: Mutex::new(History::default()),
+            fresh: Default::default(),
         }
     }
 
@@ -159,47 +183,57 @@ impl StockLocalDepth {
         occlusion: bool,
     ) -> Option<Plan<'a>> {
         let frame = world.resource::<FrameCount>().0;
-        let current = (|| {
-            if world
-                .get_resource::<PlanarShadowFootprints>()
-                .is_some_and(|regions| !matches!(regions.get(entity), Footprint::Full))
-                || occlusion
-                || view.invert_culling
-                || view.clip_from_world.is_some()
-                || world
-                    .get::<SpotShadowTarget>(entity)
-                    .is_some_and(|target| target.awaiting_write())
-                || view.viewport.x != 0
-                || view.viewport.y != 0
-                || view.viewport.z == 0
-                || view.viewport.w == 0
-            {
-                return None;
-            }
-            let inputs = world
-                .get_resource::<CompactShadowGeometry>()?
-                .local_layer(frame, entity)?;
-            let world_from_view = view.world_from_view.to_matrix();
-            if !world_from_view.is_finite() || !view.clip_from_view.is_finite() {
-                return None;
-            }
-            let projection = Projection {
-                retained: view.retained_view_entity,
-                world_from_view: world_from_view.to_cols_array().map(f32::to_bits),
-                clip_from_view: view.clip_from_view.to_cols_array().map(f32::to_bits),
-                viewport: view.viewport.to_array(),
-                layers: world.get::<RenderLayers>(entity)?.clone(),
-                mesh_generation: world
-                    .get_resource::<MeshAllocator>()?
-                    .content_generation()?,
-            };
-            Some((projection, inputs))
-        })();
+        let current = world
+            .get_resource::<CompactShadowGeometry>()
+            .and_then(|owner| owner.local_layer(frame, entity))
+            .and_then(|inputs| {
+                Self::projection(world, entity, view, occlusion)
+                    .map(|projection| (projection, inputs))
+            });
         let Some((projection, inputs)) = current else {
             self.withdraw();
             return None;
         };
         Some(self.select(frame, projection, inputs))
+    }
+
+    fn projection(
+        world: &World,
+        entity: Entity,
+        view: &ExtractedView,
+        occlusion: bool,
+    ) -> Option<Projection> {
+        if world
+            .get_resource::<PlanarShadowFootprints>()
+            .is_some_and(|regions| !matches!(regions.get(entity), Footprint::Full))
+            || occlusion
+            || view.invert_culling
+            || view.clip_from_world.is_some()
+            || world
+                .get::<SpotShadowTarget>(entity)
+                .is_some_and(|target| target.awaiting_write())
+            || view.viewport.x != 0
+            || view.viewport.y != 0
+            || view.viewport.z == 0
+            || view.viewport.w == 0
+        {
+            return None;
+        }
+        let world_from_view = view.world_from_view.to_matrix();
+        if !world_from_view.is_finite() || !view.clip_from_view.is_finite() {
+            return None;
+        }
+        let projection = Projection {
+            retained: view.retained_view_entity,
+            world_from_view: world_from_view.to_cols_array().map(f32::to_bits),
+            clip_from_view: view.clip_from_view.to_cols_array().map(f32::to_bits),
+            viewport: view.viewport.to_array(),
+            layers: world.get::<RenderLayers>(entity)?.clone(),
+            mesh_generation: world
+                .get_resource::<MeshAllocator>()?
+                .content_generation()?,
+        };
+        Some(projection)
     }
 
     fn select<'a>(&self, frame: u32, projection: Projection, inputs: &'a LayerInputs) -> Plan<'a> {
@@ -246,7 +280,12 @@ impl StockLocalDepth {
 
     /// Request physical commands when a diagnostic needs to observe a fresh producer.
     pub fn request_raster(&self) {
+        self.fresh.store(true, Ordering::Release);
         self.withdraw();
+    }
+
+    pub(super) fn take_raster_request(&self) -> bool {
+        self.fresh.swap(false, Ordering::AcqRel)
     }
 
     pub(super) fn raster(&self, frame: u32, static_groups: Option<usize>) {
@@ -287,15 +326,8 @@ impl Plan<'_> {
         if items.issued_success != expected
             || commands.draws != expected
             || commands.direct_draws != expected
-            || commands.raw_accesses != 0
+            || !recorded_all(items, commands)
             || self.inputs.issued.load(Ordering::Relaxed) as u64 != expected
-            || items.skipped != 0
-            || items.skipped_after_draw != 0
-            || items.missing != 0
-            || items.failed != 0
-            || items.untracked != 0
-            || items.unreported != 0
-            || items.success_without_draw != 0
         {
             return None;
         }
@@ -305,6 +337,17 @@ impl Plan<'_> {
             let _ = producer.compare_exchange(0, frame, Ordering::Release, Ordering::Relaxed);
         })
     }
+}
+
+pub(super) fn recorded_all(items: &PreparedDrawOutcomes, commands: &DrawCommandCensus) -> bool {
+    commands.raw_accesses == 0
+        && items.skipped == 0
+        && items.skipped_after_draw == 0
+        && items.failed == 0
+        && items.untracked == 0
+        && items.missing == 0
+        && items.unreported == 0
+        && items.success_without_draw == 0
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ pub use shadow_terrain::TerrainDepthMember;
 mod spot_shadow_fade;
 pub(crate) mod stock_shadow;
 pub(crate) mod stock_local_depth;
+pub use stock_local_depth::mixed::{MixedLocalShadowSeeds, MixedLocalShadowReceipt};
 pub use stock_local_depth::{LocalShadowLayerAction, LocalShadowLayerReceipt, StockLocalDepth};
 pub use stock_shadow::{StockShadowBudget, StockShadowTargets};
 pub(crate) mod skin;

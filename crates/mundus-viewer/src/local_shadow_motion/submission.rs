@@ -1,13 +1,13 @@
 //! Opt-in observation of the ordinary local shadow phases and submitted GPU intervals.
 
-use super::{CompactWitness, Route};
+use super::{CompactWitness, MixedBuild, Route};
 use crate::geometry::MeshStream;
 use bevy::{
     diagnostic::FrameCount,
     pbr::{
         CompactShadowProductTier, LightEntity, LocalShadowGroupDraw, LocalShadowGroupDrawProbe,
-        LocalShadowLayerAction, RenderMeshInstances, Shadow, ShadowView, StaticMeshInstanceBuffers,
-        StockLocalDepth,
+        LocalShadowLayerAction, MixedLocalShadowSeeds, RenderMeshInstances, Shadow, ShadowView,
+        StaticMeshInstanceBuffers, StockLocalDepth,
     },
     prelude::*,
     render::{
@@ -57,6 +57,7 @@ pub(super) struct Submission {
     pub group_draws: Vec<GroupDraw>,
     pub prepared: Vec<Phase>,
     pub submitted: Vec<Interval>,
+    pub mixed_build_spans: Vec<Interval>,
 }
 
 impl Submission {
@@ -82,6 +83,48 @@ impl Submission {
                     return false;
                 };
                 let mut spans = self.submitted.iter().filter(|span| span.pass == phase.pass);
+                if phase.requested_build
+                    && !phase
+                        .mixed
+                        .as_ref()
+                        .is_some_and(|m| m.built && m.producer_frame == self.frame)
+                {
+                    return false;
+                }
+                let build_spans = self
+                    .mixed_build_spans
+                    .iter()
+                    .filter(|s| {
+                        s.pass.strip_suffix("_mixed_static_build") == Some(&phase.pass)
+                            && s.begin_tick > 0
+                            && s.end_tick > s.begin_tick
+                    })
+                    .count();
+                if build_spans != usize::from(phase.mixed.as_ref().is_some_and(|m| m.built)) {
+                    return false;
+                }
+                if let Some(m) = &phase.mixed
+                    && (layer.action != "raster"
+                        || m.frame != self.frame
+                        || m.texture != layer.texture
+                        || m.layer != layer.layer
+                        || m.seed_texture == 0
+                        || m.seed_texture == m.texture
+                        || m.seed_bytes
+                            != u64::from(phase.viewport[2]) * u64::from(phase.viewport[3]) * 4
+                        || m.groups == 0
+                        || m.static_triangles == 0
+                        || m.residual_draws == 0
+                        || m.residual_items == 0
+                        || m.built
+                            && (m.producer_frame != self.frame
+                                || m.groups as u64 != phase.direct_static.draws
+                                || m.static_triangles != phase.direct_static.triangles)
+                        || !m.built
+                            && (m.producer_frame >= self.frame || phase.direct_static.draws != 0))
+                {
+                    return false;
+                }
                 if layer.texture == 0 || layer.frame != self.frame {
                     return false;
                 }
@@ -100,11 +143,21 @@ impl Submission {
                                 origin < self.frame
                                     && layer.content_frame.is_some_and(|first| first <= origin)
                             })
+                            && phase.direct_static.draws == 0
                             && !phase.queued[2]
                             && !self.group_draws.iter().any(|draw| draw.view == phase.view)
                     }
                     _ => false,
                 }
+            })
+            && self.mixed_build_spans.iter().all(|span| {
+                span.end_tick > span.begin_tick
+                    && span.begin_tick > 0
+                    && self.prepared.iter().any(|phase| {
+                        phase.mixed.as_ref().is_some_and(|m| m.built)
+                            && span.pass.strip_suffix("_mixed_static_build")
+                                == Some(phase.pass.as_str())
+                    })
             })
             && self.submitted.iter().all(|span| {
                 self.prepared
@@ -193,8 +246,38 @@ pub(super) struct Phase {
     pub clip_from_view: [f32; 16],
     pub depth: Option<LayerDepth>,
     pub control_group: Option<u64>,
+    pub direct_static: DirectStatic,
+    pub stock_commands: Option<StockCommands>,
+    pub mixed: Option<Mixed>,
+    #[serde(skip)]
+    requested_build: bool,
     /// Prepared membership in point blocker, spot blocker, dynamic caster order.
     pub queued: [bool; 3],
+}
+
+#[derive(Default, Clone, Copy, Serialize)]
+pub(super) struct DirectStatic {
+    draws: u64,
+    triangles: u64,
+}
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct StockCommands {
+    items: u64,
+    draws: u64,
+}
+#[derive(Serialize)]
+pub(super) struct Mixed {
+    frame: u32,
+    texture: u32,
+    layer: u32,
+    seed_texture: u32,
+    seed_bytes: u64,
+    producer_frame: u32,
+    built: bool,
+    groups: usize,
+    static_triangles: u64,
+    residual_items: u64,
+    residual_draws: u64,
 }
 
 #[derive(Serialize)]
@@ -246,6 +329,13 @@ pub(super) struct GroupDraw {
     compact_generated: bool,
 }
 
+#[derive(Default)]
+struct DrawLog {
+    witness: Vec<LocalShadowGroupDraw>,
+    groups: std::collections::HashMap<(u32, Entity), DirectStatic>,
+    stock: std::collections::HashMap<(u32, Entity), StockCommands>,
+}
+
 #[derive(Resource, Default)]
 struct Capture {
     tag: Option<(u64, u32, Owners)>,
@@ -257,7 +347,8 @@ struct Capture {
     compact_sources: [Option<(AssetId<Mesh>, CompactSource)>; 2],
     preprocessing: &'static str,
     stationary_draw: Option<usize>,
-    group_draws: Arc<Mutex<Vec<LocalShadowGroupDraw>>>,
+    mixed_build: Option<MixedBuild>,
+    group_draws: Arc<Mutex<DrawLog>>,
 }
 
 pub(super) fn install(app: &mut App, inbox: Inbox) {
@@ -309,6 +400,9 @@ fn latch(
                 .iter()
                 .position(|&name| name == route.fixture.steps[route.index].name)
         });
+    capture.mixed_build = capture
+        .tag
+        .and_then(|_| route.fixture.steps[route.index].mixed_seed_build);
     capture.start = capture
         .tag
         .map(|_| PendingSubmitBoundary::observe(&mut queue, &mut pending));
@@ -316,7 +410,12 @@ fn latch(
     capture.prepared.clear();
     capture.groups = None;
     capture.compact_sources = [None; 2];
-    capture.group_draws.lock().unwrap().clear();
+    {
+        let mut log = capture.group_draws.lock().unwrap();
+        log.witness.clear();
+        log.groups.clear();
+        log.stock.clear();
+    }
     if let Some((_, _, owners)) = capture.tag.filter(|(_, _, owners)| owners.grouped) {
         if owners.compact.is_some() || owners.generated {
             let mut resident = Vec::new();
@@ -344,17 +443,26 @@ fn latch(
             });
         }
         let draws = capture.group_draws.clone();
-        commands.insert_resource(LocalShadowGroupDrawProbe::new(
-            owners.casters[..2]
-                .iter()
-                .copied()
-                .chain(owners.control)
-                .map(MainEntity::from),
+        let passes = draws.clone();
+        commands.insert_resource(LocalShadowGroupDrawProbe::observe_all(
             move |draw| {
-                let mut draws = draws.lock().unwrap();
-                if draws.len() < 32 {
-                    draws.push(draw);
+                let mut log = draws.lock().unwrap();
+                let total = log.groups.entry((draw.frame, draw.view)).or_default();
+                total.draws += 1;
+                total.triangles += u64::from(draw.elements / 3) * u64::from(draw.instances);
+                if (owners.casters[..2].contains(&draw.group.id())
+                    || owners.control == Some(draw.group.id()))
+                    && log.witness.len() < 32
+                {
+                    log.witness.push(draw);
                 }
+            },
+            move |frame, view, items, draws| {
+                passes
+                    .lock()
+                    .unwrap()
+                    .stock
+                    .insert((frame, view), StockCommands { items, draws });
             },
         ));
     } else {
@@ -376,6 +484,7 @@ fn observe(
     meshes: Res<RenderAssets<RenderMesh>>,
     mesh_instances: Res<RenderMeshInstances>,
     model_rows: Res<StaticMeshInstanceBuffers>,
+    mixed: Option<Res<MixedLocalShadowSeeds>>,
 ) {
     let Some((_, _, owners)) = capture.tag else {
         return;
@@ -436,7 +545,18 @@ fn observe(
         {
             depth.request_raster();
         }
+        let requested_build = capture
+            .mixed_build
+            .is_some_and(|request| request.matches(kind, face))
+            && mixed.is_some();
+        if requested_build && let Some(mixed) = mixed.as_deref() {
+            mixed.request_build(entity);
+        }
         capture.prepared.push(Phase {
+            direct_static: Default::default(),
+            stock_commands: None,
+            mixed: None,
+            requested_build,
             light: light.to_bits(),
             depth: None,
             control_group: owners
@@ -463,11 +583,33 @@ fn observe(
 fn before_submit(
     mut capture: ResMut<Capture>,
     layers: Query<&StockLocalDepth>,
+    seeds: Option<Res<MixedLocalShadowSeeds>>,
     queue: Res<RenderQueue>,
     pending: Res<PendingCommandBuffers>,
 ) {
     if let Some((_, frame, _)) = capture.tag {
+        let shared = capture.group_draws.clone();
+        let log = shared.lock().unwrap();
         for phase in &mut capture.prepared {
+            let view = Entity::from_bits(phase.view);
+            phase.direct_static = log.groups.get(&(frame, view)).copied().unwrap_or_default();
+            phase.stock_commands = log.stock.get(&(frame, view)).copied();
+            phase.mixed = seeds
+                .as_ref()
+                .and_then(|s| s.receipt(view, frame))
+                .map(|r| Mixed {
+                    frame: r.frame,
+                    texture: std::num::NonZeroU32::from(r.texture).get(),
+                    layer: r.layer,
+                    producer_frame: r.producer_frame,
+                    built: r.built,
+                    groups: r.groups,
+                    static_triangles: r.static_triangles,
+                    seed_texture: std::num::NonZeroU32::from(r.seed_texture).get(),
+                    seed_bytes: r.seed_bytes,
+                    residual_items: r.residual_items,
+                    residual_draws: r.residual_draws,
+                });
             phase.depth = layers
                 .get(Entity::from_bits(phase.view))
                 .ok()
@@ -510,6 +652,7 @@ fn submitted(
         .group_draws
         .lock()
         .unwrap()
+        .witness
         .drain(..)
         .filter_map(|row| {
             (row.frame == frame).then(|| GroupDraw {
@@ -529,7 +672,8 @@ fn submitted(
         .collect();
     let inbox = capture.inbox.clone();
     recorder.observe_submitted_gpu_spans(move |spans| {
-        let submitted = local_intervals(&spans, &prepared);
+        let submitted = local_intervals(&spans, &prepared, false);
+        let mixed_build_spans = local_intervals(&spans, &prepared, true);
         let mut inbox = inbox.lock().unwrap();
         if inbox.len() == 32 {
             inbox.pop_front();
@@ -545,19 +689,25 @@ fn submitted(
             preprocessing,
             groups,
             group_draws,
+            mixed_build_spans,
             prepared,
             submitted,
         });
     });
 }
 
-fn local_intervals(spans: &RawGpuSpans, prepared: &[Phase]) -> Vec<Interval> {
+fn local_intervals(spans: &RawGpuSpans, prepared: &[Phase], build: bool) -> Vec<Interval> {
     spans
         .spans
         .iter()
         .filter_map(|span| {
             let pass = span.path.rsplit('/').next()?;
-            if span.status != "ok" || !prepared.iter().any(|phase| phase.pass == pass) {
+            let root = if build {
+                pass.strip_suffix("_mixed_static_build")?
+            } else {
+                pass
+            };
+            if span.status != "ok" || !prepared.iter().any(|phase| phase.pass == root) {
                 return None;
             }
             Some(Interval {
@@ -579,6 +729,10 @@ mod tests {
             .map(|view| Phase {
                 light: 1,
                 control_group: None,
+                direct_static: Default::default(),
+                stock_commands: None,
+                mixed: None,
+                requested_build: false,
                 depth: Some(LayerDepth {
                     frame: 32,
                     texture: 1,
@@ -609,6 +763,7 @@ mod tests {
             preprocessing: "culling",
             groups: None,
             group_draws: vec![],
+            mixed_build_spans: vec![],
             submitted: prepared
                 .iter()
                 .map(|phase| Interval {
@@ -654,5 +809,51 @@ mod tests {
             !receipt.complete(),
             "a retained layer cannot also claim a submitted raster"
         );
+        let phase = &mut receipt.prepared[6];
+        let layer = phase.depth.as_mut().unwrap();
+        layer.action = "raster";
+        layer.producer_frame = None;
+        layer.content_frame = None;
+        layer.static_groups = None;
+        phase.direct_static = DirectStatic {
+            draws: 1,
+            triangles: 48,
+        };
+        phase.requested_build = true;
+        phase.mixed = Some(Mixed {
+            frame: 32,
+            texture: 1,
+            layer: 6,
+            seed_texture: 2,
+            seed_bytes: 4 * 1024 * 1024,
+            producer_frame: 32,
+            built: true,
+            groups: 1,
+            static_triangles: 48,
+            residual_items: 1,
+            residual_draws: 1,
+        });
+        assert!(
+            !receipt.complete(),
+            "cold seed requires its own mapped GPU interval"
+        );
+        receipt.mixed_build_spans.push(Interval {
+            pass: "pass-6_mixed_static_build".into(),
+            begin_tick: 10,
+            end_tick: 20,
+        });
+        assert!(receipt.complete());
+        let phase = &mut receipt.prepared[6];
+        phase.requested_build = false;
+        let mixed = phase.mixed.as_mut().unwrap();
+        mixed.built = false;
+        mixed.producer_frame = 31;
+        receipt.mixed_build_spans.clear();
+        assert!(
+            !receipt.complete(),
+            "warm reuse cannot issue the covered group's draw"
+        );
+        receipt.prepared[6].direct_static = DirectStatic::default();
+        assert!(receipt.complete());
     }
 }

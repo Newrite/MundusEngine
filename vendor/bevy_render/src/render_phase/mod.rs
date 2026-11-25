@@ -1476,7 +1476,22 @@ where
         view: Entity,
         outcomes: &mut PreparedDrawOutcomes,
     ) -> Result<(), DrawError> {
-        self.with_prepared_draws(world, |functions, item, _| {
+        self.render_observed_if(render_pass, world, view, outcomes, |_, _| true)
+    }
+
+    /// Observe selected physical commands while preserving stock ordering and outcomes.
+    pub fn render_observed_if<'w>(
+        &self,
+        render_pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        outcomes: &mut PreparedDrawOutcomes,
+        mut include: impl FnMut(&BPI, PreparedBinnedItemKind) -> bool,
+    ) -> Result<(), DrawError> {
+        self.with_prepared_draws(world, |functions, item, kind| {
+            if !include(item, kind) {
+                return Ok(true);
+            }
             let Some(draw) = functions.get_mut(item.draw_function()) else {
                 outcomes.missing += 1;
                 return Ok(true);

@@ -463,6 +463,16 @@ pub struct ExteriorShadows {
     pub(crate) local_lod_error_texels: f32,
     pub(crate) directional_lod_error_texels: f32,
     pub(crate) forest_hlod: Option<DirectionalForestHlod>,
+    pub(crate) mixed_local_seed: Option<MixedLocalSeed>,
+}
+
+/// Calibration of the admitted static work and per-frame seed build cost.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MixedLocalSeed {
+    pub min_static_triangles_per_megapixel: NonZeroU64,
+    pub update_texels_per_frame: NonZeroU64,
+    pub update_triangles_per_frame: NonZeroU64,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -485,6 +495,7 @@ impl Default for ExteriorShadows {
             local_lod_error_texels: 0.5,
             directional_lod_error_texels: 0.5,
             forest_hlod: None,
+            mixed_local_seed: None,
         }
     }
 }

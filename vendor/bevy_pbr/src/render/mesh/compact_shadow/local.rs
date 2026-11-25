@@ -62,6 +62,14 @@ pub struct PreparedLocalShadowGeometry {
 }
 
 impl PreparedLocalShadowGeometry {
+    pub(crate) fn triangles(&self) -> u64 {
+        let indices = match &self.effective {
+            LocalShadowGeometry::Full { indices, .. } => indices.end - indices.start,
+            LocalShadowGeometry::Compact(ready) => ready.certificate.indices,
+        };
+        u64::from(indices / 3) * u64::from(self.source.members)
+    }
+
     pub(crate) fn same_depth(&self, other: &Self) -> bool {
         self.source == other.source
             && self.batch == other.batch
@@ -109,6 +117,13 @@ impl CompactShadowGeometry {
             .layers
             .get(&view)
             .filter(|layer| layer.frame == frame && layer.complete())
+    }
+
+    pub(crate) fn mixed_layer(&self, frame: u32, view: Entity) -> Option<&LayerInputs> {
+        self.local
+            .layers
+            .get(&view)
+            .filter(|layer| layer.frame == frame && layer.mixed())
     }
 
     /// Geometry choices are available only for the current publication of this physical phase.
@@ -190,6 +205,8 @@ pub struct PrepareLocalShadowGeometry<'w, 's> {
     owner: Option<ResMut<'w, CompactShadowGeometry>>,
     visibility: Query<'w, 's, &'static RenderShadowMapVisibleEntities>,
     prepass: Res<'w, crate::PrepassPipeline>,
+    mixed_seeds: Option<Res<'w, crate::MixedLocalShadowSeeds>>,
+    group_commands: Res<'w, crate::LocalShadowGroupCommands>,
     instances: Res<'w, RenderMeshInstances>,
     materials: Res<'w, RenderMaterialInstances>,
     prepared: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
@@ -243,12 +260,29 @@ impl PrepareLocalShadowGeometry<'_, '_> {
                 }
                 Some(_) => None,
             });
-        owner
-            .local
-            .layers
-            .entry(view)
-            .or_default()
-            .begin(frame, expected);
+        let layer = owner.local.layers.entry(view).or_default();
+        layer.begin(frame, expected);
+        if self.mixed_seeds.is_some() && !phase.non_mesh_items.is_empty() {
+            let mut residual = phase
+                .multidrawable_meshes
+                .keys()
+                .chain(phase.batchable_meshes.keys().map(|(batch, _)| batch))
+                .chain(phase.unbatchable_meshes.keys().map(|(batch, _)| batch))
+                .peekable();
+            if residual.peek().is_some()
+                && residual.all(|batch| {
+                    self.group_commands.direct(batch.draw_function).is_some()
+                        && self.pipelines.get_render_pipeline(batch.pipeline).is_some()
+                        && crate::render::shadow_tile_overlay::stock_rigid_depth_pipeline(
+                            self.pipelines
+                                .get_render_pipeline_descriptor(batch.pipeline),
+                            self.prepass.default_prepass_shader.id(),
+                        )
+                })
+            {
+                layer.allow_mixed();
+            }
+        }
     }
 
     /// A custom phase command denies certification, including one outside mesh visibility.

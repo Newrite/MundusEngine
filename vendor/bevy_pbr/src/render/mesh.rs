@@ -4995,7 +4995,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
             },
             |mesh, elements, instances, compact_tier| {
                 if bound_prepared_local.get() && local.is_some_and(|choice| choice.source.members == instances)
-                    && let Some(layer) = compact.and_then(|owner| owner.local_layer(frame.0, view))
+                    && let Some(layer) = compact.and_then(|owner| owner.local_layer(frame.0, view).or_else(|| owner.mixed_layer(frame.0, view)))
                 {
                     layer.issued();
                 }
