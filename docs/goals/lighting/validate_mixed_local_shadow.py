@@ -133,7 +133,8 @@ def compare_hold(off_sub, on_sub, kind, hold):
                 residual_items_on=mixed["residual_items"], seed_bytes=mixed["seed_bytes"],
                 seed=[mixed["seed_texture"], mixed["producer_frame"]],
                 stock_us=stock_us, restore_and_residual_us=compose_us, static_build_us=build_us,
-                total_on_us=compose_us + build_us, static_triangles_per_megapixel=counts["triangles"] * 1e6 / (width * height))
+                total_on_us=compose_us + build_us,
+                static_triangles_per_megapixel=counts["triangles"] * 1024 ** 2 / (width * height))
 
 
 def verify(fixture, workload, off_receipt, off_log, on_receipt, on_log, mode):
