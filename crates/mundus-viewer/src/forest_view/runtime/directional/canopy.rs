@@ -42,54 +42,48 @@ impl Regions {
         if !view.pass.is_main() || view.pass.cascade != 3 {
             return;
         }
-        let mut candidates: Vec<_> = input
-            .tiers
-            .canopies
-            .iter()
-            .filter_map(|(&node, product)| {
-                let tier = input.tiers.plans.get(&node)?;
-                let bounds = tier.bounds()?;
-                let distance = HlodDistance::to_bounds(view.position, bounds).ok()?;
-                let retained = self
-                    .plans
-                    .get(&node)
-                    .is_some_and(|plan| plan.receipt.frame().is_some());
-                (view.intersects(bounds)
-                    && bands.band(node.level()).wants_proxy(distance, retained))
-                .then_some((node, product))
-            })
-            .collect();
-        candidates.sort_unstable_by_key(|(node, _)| (std::cmp::Reverse(node.level()), *node));
-        let offered = self.views.entry(view.pass).or_default();
-        for (node, product) in candidates {
+        self.plans.retain(|node, plan| {
+            plan.product.request() == input.tiers.request
+                && input
+                    .tiers
+                    .canopies
+                    .get(node)
+                    .is_none_or(|current| current.fingerprint() == plan.product.fingerprint())
+                && plan.source.matches_window(input.tiers)
+                && plan.source.current(input.stream, input.tiers.request)
+        });
+        let eligible = |node: HlodNode, bounds: Bounds, retained: bool| {
+            view.intersects(bounds)
+                && HlodDistance::to_bounds(view.position, bounds)
+                    .is_ok_and(|distance| bands.band(node.level()).wants_proxy(distance, retained))
+        };
+        for (&node, product) in input.tiers.canopies {
+            if self.plans.contains_key(&node) {
+                continue;
+            }
+            let Some(bounds) = input.tiers.plans.get(&node).and_then(|tier| tier.bounds()) else {
+                continue;
+            };
+            if !eligible(node, bounds, false) {
+                continue;
+            }
             let root = stable_root(node);
             let Some(shape) = SourceShape::proxies(root, [node], input.tiers) else {
                 continue;
             };
             slabs.extend(shape.requests());
-            let cached = self.plans.get(&node).filter(|old| {
-                old.product.fingerprint() == product.fingerprint()
-                    && old.product.request() == input.tiers.request
-                    && old.source.matches_window(input.tiers)
-                    && old.source.current(input.stream, input.tiers.request)
-            });
-            if let Some(plan) = cached {
-                offered.push(plan.clone());
-            } else if let Some(plan) = Plan::new(root, product.clone(), &shape, input).map(Arc::new)
-            {
-                self.plans.insert(node, plan.clone());
-                offered.push(plan);
+            if let Some(plan) = Plan::new(root, product.clone(), &shape, input).map(Arc::new) {
+                self.plans.insert(node, plan);
             }
         }
-    }
-
-    pub(super) fn finish(&mut self) {
-        let views = &self.views;
-        self.plans.retain(|node, _| {
-            views
-                .values()
-                .flatten()
-                .any(|plan| plan.product.node() == *node)
+        let offered = self.views.entry(view.pass).or_default();
+        offered.extend(self.plans.iter().filter_map(|(&node, plan)| {
+            let retained = plan.receipt.frame().is_some();
+            eligible(node, plan.bounds, retained).then(|| plan.clone())
+        }));
+        offered.sort_unstable_by_key(|plan| {
+            let node = plan.product.node();
+            (std::cmp::Reverse(node.level()), node)
         });
     }
 
@@ -100,6 +94,7 @@ impl Regions {
 
 pub(super) struct Plan {
     pub(super) product: Arc<ForestCanopyProxy>,
+    bounds: Bounds,
     source: SourceRoster,
     logical: Vec<(AssetId<StandardMaterial>, StaticMeshCanonicalRows)>,
     materials: BTreeMap<AssetId<StandardMaterial>, Material>,
@@ -163,6 +158,7 @@ impl Plan {
         }
         Some(Self {
             product,
+            bounds: tier.bounds()?,
             source,
             logical: materials.into_iter().zip(logical).collect(),
             materials: by_material,
@@ -312,16 +308,21 @@ impl Loader {
         &mut self,
         startup: &ForestTierStartup,
         memory: &Memory,
-        demand: BTreeMap<[u8; 32], Arc<ForestCanopyProxy>>,
+        demand: Vec<Arc<ForestCanopyProxy>>,
     ) {
         let account = memory.account(Consumer::Shadow, BackingKind::Dedicated);
         if account.pressure() > 0 {
-            self.loaded.retain(|key, _| demand.contains_key(key));
+            let wanted: BTreeSet<_> = demand
+                .iter()
+                .map(|proxy| proxy.fingerprint().digest)
+                .collect();
+            self.loaded.retain(|key, _| wanted.contains(key));
         }
         if self.worker.is_some() || account.pressure() > 0 {
             return;
         }
-        for (key, proxy) in demand {
+        for proxy in demand {
+            let key = proxy.fingerprint().digest;
             if self.loaded.contains_key(&key) || self.failed.contains(&key) {
                 continue;
             }

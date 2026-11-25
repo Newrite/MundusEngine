@@ -293,7 +293,6 @@ impl Directional {
                 selection_us = started.elapsed().as_micros() as u64,
                 "directional forest selection");
         }
-        self.canopy.finish();
         self.cuts = cuts;
         self.incumbents = incumbents;
         self.groups.retain(|node, _| asked.contains(node));
@@ -542,7 +541,7 @@ pub(super) fn extract(
             materials: &materials,
         };
         let mut groups = BTreeMap::new();
-        let mut demand = BTreeMap::new();
+        let mut demand = Vec::new();
         canopy_loader.begin(scope.request);
         let layers = stream.layers(&scope.source.space().id);
         for view in views.current(&scope) {
@@ -635,7 +634,7 @@ pub(super) fn extract(
             let mut canopy_sources_refused = 0;
             let mut canopy_payloads = 0;
             for canopy in driver.directional().canopy.current(view.pass) {
-                demand.insert(canopy.product.fingerprint().digest, canopy.product.clone());
+                demand.push(canopy.product.clone());
                 let Some(bytes) = canopy_loader.loaded(&canopy.product) else {
                     canopy_payload_pending += 1;
                     continue;
