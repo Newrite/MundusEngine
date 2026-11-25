@@ -226,19 +226,11 @@ impl Plan {
         payload: &Loaded,
         memory: &Memory,
     ) -> Result<Binding, Rejection> {
-        let mut pages = Vec::new();
-        if !self
-            .source
-            .visit_binding_revisions(live.stream, live.request, |root, revision| {
-                pages.push((root, revision));
-                true
-            })
-        {
-            return Err(Rejection::StockRoster);
-        }
-        let pages = pages.into_boxed_slice();
+        let mut pages =
+            capture::SourcePages::capture(&self.source, live).ok_or(Rejection::StockRoster)?;
+        let page_count = pages.len();
         let retained_bytes = |slots, cohorts| {
-            binding_bytes(pages.len(), slots, self.selected.len(), cohorts, layers)
+            binding_bytes(page_count, slots, self.selected.len(), cohorts, layers)
                 .ok_or(Rejection::SourceMemory)
         };
         // At most one mesh slot per member and one cohort per authored material.
@@ -269,20 +261,16 @@ impl Plan {
                 material: draw.material,
                 members: draw.instances,
             };
-            let render = capture::stock_render_with_layers(
-                live.stock,
-                draw.entity,
-                &poses,
-                source,
-                Some(layers),
-            )
-            .map_err(Rejection::Stock)?;
+            let current =
+                capture::stock_render(live.stock, draw.entity, &poses, source, Some(layers))
+                    .map_err(Rejection::Stock)?;
+            pages.observe(current.page);
             by_material
                 .entry(draw.material)
                 .or_default()
                 .push(ForestShadowMember {
                     main: draw.entity.into(),
-                    render,
+                    render: current.render,
                     source,
                     poses: Some(poses),
                 });
@@ -392,7 +380,7 @@ fn binding_bytes(
     let cohort_size = size_of::<ForestCanopySource>().checked_add(size_of_val(layers.bits()))?;
     let bytes = [
         size_of::<Binding>() + ARC_COUNTS,
-        size_of::<(Entity, u64)>().checked_mul(pages)?,
+        size_of::<capture::SourcePage>().checked_mul(pages)?,
         size_of::<usize>().checked_mul(slots)?,
         size_of::<ForestShadowMember>().checked_mul(members)?,
         cohort_size.checked_mul(cohorts)?,
@@ -406,7 +394,7 @@ const ARC_COUNTS: usize = 2 * size_of::<usize>();
 
 struct Binding {
     canopy: ForestDirectionalCanopy,
-    pages: Box<[(Entity, u64)]>,
+    pages: capture::SourcePages,
     mesh_slots: Box<[usize]>,
     _sources: Lease,
     _body: Arc<Lease>,
@@ -427,17 +415,12 @@ impl Binding {
         live: &capture::Live,
         layers: &RenderLayers,
     ) -> Result<bool, Rejection> {
-        let mut pages = self.pages.iter();
-        if !Arc::ptr_eq(&plan.receipt, &self.canopy.receipt)
-            || !plan
-                .source
-                .visit_binding_revisions(live.stream, live.request, |root, revision| {
-                    pages.next() == Some(&(root, revision))
-                })
-            || pages.next().is_some()
-        {
+        if !Arc::ptr_eq(&plan.receipt, &self.canopy.receipt) {
             return Ok(false);
         }
+        let Some(page_certified) = self.pages.current(&plan.source, live) else {
+            return Ok(false);
+        };
         for &slot in &self.mesh_slots {
             if live.geometry.shadow_mesh_bytes_tainted(slot) {
                 return Err(Rejection::TaintedMesh(slot));
@@ -447,10 +430,15 @@ impl Binding {
             let material = cohort.members[0].source.material;
             if &cohort.layers != layers
                 || (cohort.cutoff_bits, cohort.mask_binding) != plan.mask_binding(material, live)?
-                || !render_entities_current(&cohort.members, live.stock, layers)?
+                || (!page_certified
+                    && !render_entities_current(&cohort.members, live.stock, layers)?)
             {
                 return Ok(false);
             }
+        }
+        if page_certified {
+            live.reused_source_rows
+                .set(live.reused_source_rows.get() + plan.selected.len());
         }
         Ok(true)
     }
@@ -464,10 +452,9 @@ fn render_entities_current(
     for member in members {
         let main = member.main.id();
         let poses = member.poses.as_ref().ok_or(Rejection::SourcePoses(main))?;
-        let render =
-            capture::stock_render_with_layers(stock, main, poses, member.source, Some(layers))
-                .map_err(Rejection::Stock)?;
-        if render != member.render {
+        let current = capture::stock_render(stock, main, poses, member.source, Some(layers))
+            .map_err(Rejection::Stock)?;
+        if current.render != member.render {
             return Ok(false);
         }
     }
@@ -617,7 +604,7 @@ mod tests {
         let multi = layers.clone().with(130);
         let base = binding_bytes(0, 0, 0, 0, &layers).unwrap();
         let actual = binding_bytes(2, 3, 7, 2, &multi).unwrap();
-        let arrays = 2 * size_of::<(Entity, u64)>()
+        let arrays = 2 * size_of::<capture::SourcePage>()
             + 3 * size_of::<usize>()
             + 7 * size_of::<ForestShadowMember>()
             + 2 * (size_of::<ForestCanopySource>() + size_of_val(multi.bits()));

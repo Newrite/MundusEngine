@@ -1,9 +1,12 @@
 //! The source roster and model allocations own the immutable row proof. Mutable
 //! ECS eligibility and physical material/texture bindings are live at extraction.
-use std::sync::{Mutex, Weak};
+use std::{
+    cell::Cell,
+    sync::{Mutex, Weak},
+};
 
 use super::*;
-use bevy::pbr::ForestDirectionalModel;
+use bevy::pbr::{ForestDirectionalModel, StaticShadowCasterPageRevisions};
 use mundus_world::hlod::HlodRequest;
 
 pub(super) type Storage<'w, 's> =
@@ -14,6 +17,8 @@ pub(super) struct Live<'a, 'w, 's> {
     pub request: HlodRequest,
     pub stock: &'a Stock<'w, 's>,
     pub storage: &'a Storage<'w, 's>,
+    pub source_pages: Option<&'a StaticShadowCasterPageRevisions>,
+    pub reused_source_rows: Cell<usize>,
     pub geometry: &'a MeshStream,
     pub textures: &'a TextureStream,
     pub white_placeholder_current: bool,
@@ -25,7 +30,7 @@ pub(super) struct Capture(Mutex<Option<Certified>>);
 
 struct Certified {
     group: Arc<ForestDirectionalGroup>,
-    pages: Vec<(Entity, u64)>,
+    pages: SourcePages,
     mesh_slots: Vec<usize>,
 }
 
@@ -78,31 +83,95 @@ impl Capture {
 
 impl Certified {
     fn current(&self, group: &Group, part: &MaterialGroup, live: &Live) -> bool {
-        let mut pages = self.pages.iter();
-        group
-            .source
-            .visit_binding_revisions(live.stream, live.request, |root, rev| {
-                pages.next() == Some(&(root, rev))
-            })
-            && pages.next().is_none()
-            && self
-                .mesh_slots
-                .iter()
-                .all(|&slot| !live.geometry.shadow_mesh_bytes_tainted(slot))
-            && self.group.sources().iter().all(|member| {
-                member.poses.as_ref().is_some_and(|poses| {
-                    stock_render(live.stock, member.main.id(), poses, member.source)
-                        == Ok(member.render)
-                })
-            })
+        let Some(page_certified) = self.pages.current(&group.source, live) else {
+            return false;
+        };
+        let sources = self.group.sources();
+        let current = self
+            .mesh_slots
+            .iter()
+            .all(|&slot| !live.geometry.shadow_mesh_bytes_tainted(slot))
+            && (page_certified
+                || sources.iter().all(|member| {
+                    member.poses.as_ref().is_some_and(|poses| {
+                        stock_render(live.stock, member.main.id(), poses, member.source, None)
+                            .is_ok_and(|current| current.render == member.render)
+                    })
+                }))
             && part
                 .models
                 .iter()
                 .zip(self.group.models())
                 .all(|(owner, expected)| {
                     model_binding(owner, live).is_ok_and(|actual| actual.alpha == expected.alpha)
-                })
+                });
+        if current && page_certified {
+            live.reused_source_rows
+                .set(live.reused_source_rows.get() + sources.len());
+        }
+        current
     }
+}
+
+pub(super) struct SourcePage {
+    root: Entity,
+    binding: u64,
+    raster: Option<u64>,
+}
+
+/// Page generations cover mutable raster inputs only after every member has
+/// been checked against the same placement roots during exact capture.
+pub(super) struct SourcePages {
+    pages: Box<[SourcePage]>,
+    complete: bool,
+}
+
+impl SourcePages {
+    pub(super) fn capture(source: &SourceRoster, live: &Live) -> Option<Self> {
+        let mut pages = Vec::new();
+        if !source.visit_binding_revisions(live.stream, live.request, |root, binding| {
+            pages.push(SourcePage {
+                root,
+                binding,
+                raster: live.source_pages.and_then(|pages| pages.get(root)),
+            });
+            true
+        }) {
+            return None;
+        }
+        Some(Self {
+            complete: !pages.is_empty() && pages.iter().all(|page| page.raster.is_some()),
+            pages: pages.into_boxed_slice(),
+        })
+    }
+
+    pub(super) fn observe(&mut self, page: Option<Entity>) {
+        self.complete &= page.is_some_and(|root| self.pages.iter().any(|page| page.root == root));
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// A mismatched generation requires exact capture again. A source with no
+    /// complete page proof keeps its existing per-member validation.
+    pub(super) fn current(&self, source: &SourceRoster, live: &Live) -> Option<bool> {
+        let mut pages = self.pages.iter();
+        let current = source.visit_binding_revisions(live.stream, live.request, |root, binding| {
+            pages.next().is_some_and(|page| {
+                page.root == root
+                    && page.binding == binding
+                    && (!self.complete
+                        || live.source_pages.and_then(|pages| pages.get(root)) == page.raster)
+            })
+        });
+        (current && pages.next().is_none()).then_some(self.complete)
+    }
+}
+
+pub(super) struct StockRender {
+    pub(super) render: Entity,
+    pub(super) page: Option<Entity>,
 }
 
 pub(super) fn stock_render(
@@ -110,18 +179,9 @@ pub(super) fn stock_render(
     entity: Entity,
     poses: &Weak<[Affine3A]>,
     source: OpaqueShadowSource,
-) -> Result<Entity, Rejection> {
-    stock_render_with_layers(stock, entity, poses, source, None)
-}
-
-pub(super) fn stock_render_with_layers(
-    stock: &Stock,
-    entity: Entity,
-    poses: &Weak<[Affine3A]>,
-    source: OpaqueShadowSource,
     layers: Option<&RenderLayers>,
-) -> Result<Entity, Rejection> {
-    let (render, rows, pose, visible, mesh, material, actual_layers) = stock
+) -> Result<StockRender, Rejection> {
+    let (render, rows, pose, visible, mesh, material, actual_layers, page) = stock
         .get(entity)
         .map_err(|_| Rejection::StockQuery(entity))?;
     if !visible.get() {
@@ -143,7 +203,10 @@ pub(super) fn stock_render_with_layers(
         return Err(Rejection::StockLayersChanged(entity));
     }
     // Unsynced mesh instances use this same render ID in Bevy's cascade list.
-    Ok(render.map_or(Entity::PLACEHOLDER, |render| render.id()))
+    Ok(StockRender {
+        render: render.map_or(Entity::PLACEHOLDER, |render| render.id()),
+        page: page.map(|page| page.0),
+    })
 }
 
 fn model_binding(
@@ -173,16 +236,8 @@ fn model_binding(
 }
 
 fn certify(group: &Group, part: &MaterialGroup, live: &Live) -> Result<Certified, Rejection> {
-    let mut pages = Vec::new();
-    if !group
-        .source
-        .visit_binding_revisions(live.stream, live.request, |root, rev| {
-            pages.push((root, rev));
-            true
-        })
-    {
-        return Err(Rejection::SourcePageBindings);
-    }
+    let mut pages =
+        SourcePages::capture(&group.source, live).ok_or(Rejection::SourcePageBindings)?;
     let mut mesh_slots = Vec::new();
     let sources = group
         .source
@@ -202,9 +257,11 @@ fn certify(group: &Group, part: &MaterialGroup, live: &Live) -> Result<Certified
                 material: draw.material,
                 members: draw.instances,
             };
+            let current = stock_render(live.stock, draw.entity, &poses, source, None)?;
+            pages.observe(current.page);
             Ok(ForestShadowMember {
                 main: draw.entity.into(),
-                render: stock_render(live.stock, draw.entity, &poses, source)?,
+                render: current.render,
                 source,
                 poses: Some(poses),
             })
@@ -238,6 +295,31 @@ mod tests {
     use bevy::ecs::system::SystemState;
 
     #[test]
+    fn page_proof_requires_every_captured_stock_member_to_be_owned() {
+        let mut world = World::new();
+        let root = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let tracked = || SourcePages {
+            pages: Box::new([SourcePage {
+                root,
+                binding: 2,
+                raster: Some(3),
+            }]),
+            complete: true,
+        };
+        let mut proof = tracked();
+        proof.observe(Some(root));
+        assert!(proof.complete);
+        proof.observe(Some(other));
+        proof.observe(Some(root));
+        assert!(!proof.complete);
+
+        let mut proof = tracked();
+        proof.observe(None);
+        assert!(!proof.complete);
+    }
+
+    #[test]
     fn retained_stock_binding_rechecks_raster_eligibility_and_exact_poses() {
         let mut world = World::new();
         let render = world.spawn_empty().id();
@@ -261,8 +343,10 @@ mod tests {
             ))
             .id();
         let mut state = SystemState::<Stock>::new(&mut world);
-        let mut check =
-            |world: &mut World| stock_render(&state.get(world).unwrap(), main, &poses, source);
+        let mut check = |world: &mut World| {
+            stock_render(&state.get(world).unwrap(), main, &poses, source, None)
+                .map(|current| current.render)
+        };
         assert_eq!(check(&mut world), Ok(Entity::PLACEHOLDER));
         world.entity_mut(main).insert(RenderEntity::from(render));
         assert_eq!(check(&mut world), Ok(render));

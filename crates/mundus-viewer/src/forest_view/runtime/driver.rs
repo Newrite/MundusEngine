@@ -289,12 +289,20 @@ pub(super) fn install(app: &mut App, trace: bool) {
             crate::memory::Consumer::Shadow,
             crate::memory::BackingKind::Dedicated,
         );
-        app.sub_app_mut(RenderApp)
+        let render = app.sub_app_mut(RenderApp);
+        render
             .insert_resource(bevy::pbr::ForestCanopyGeometry::new(
                 crate::memory::dedicated_render_budget(account),
             ))
             .init_resource::<ForestDirectionalCuts>()
-            .add_systems(ExtractSchedule, directional::extract);
+            .add_systems(
+                ExtractSchedule,
+                directional::extract.after(bevy::pbr::ExtractStaticMeshInstances),
+            );
+        // Same-binary control for measuring the whole producer and consumer.
+        if std::env::var("MUNDUS_FOREST_PAGE_PROOF").as_deref() != Ok("0") {
+            render.init_resource::<bevy::pbr::StaticShadowCasterPageRevisions>();
+        }
     }
     if directional_policy.is_some() {
         directional::visibility::install(app);

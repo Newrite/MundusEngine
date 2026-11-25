@@ -5,6 +5,8 @@
 //! same rows. The selected assets must resolve on every frame. A change to the
 //! material slot or metadata index rewrites the rows. Changing only the
 //! metadata buffer needs a new bind group.
+mod page_revisions;
+pub use page_revisions::StaticShadowCasterPageRevisions;
 mod primary;
 pub use primary::{
     StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch, StaticMeshStockWorkItem,
@@ -442,7 +444,7 @@ impl Group {
         self.prepared = Err(reason);
     }
 
-    fn update_source(&mut self, source: Source, poses: &Arc<[Affine3A]>) {
+    fn update_source(&mut self, source: Source, poses: &Arc<[Affine3A]>) -> bool {
         let pose_changed = self.source.model != source.model || !Arc::ptr_eq(&self.poses, poses);
         if pose_changed {
             self.local_policy_scale.take();
@@ -455,10 +457,11 @@ impl Group {
         } else if pose_changed {
             self.invalidate(UploadReason::OtherSource);
         } else {
-            return;
+            return false;
         }
         self.source = source;
         self.poses = poses.clone();
+        true
     }
 }
 
@@ -795,6 +798,10 @@ pub(super) fn local_vertex_stream(
 pub(super) fn extract(
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
     mut scales: Option<ResMut<StaticShadowCasterScales>>,
+    frame: Extract<Option<Res<FrameCount>>>,
+    mut revisions: Option<ResMut<StaticShadowCasterPageRevisions>>,
+    page_roles: Extract<page_revisions::PageRoles>,
+    mut withdrawn: Extract<RemovedComponents<bevy_light::shadow_spatial::ShadowCasterPage>>,
     queue: Res<RenderQueue>,
     mut removed: Extract<RemovedComponents<StaticMeshInstances>>,
     synced: Extract<Query<RenderEntity>>,
@@ -812,6 +819,13 @@ pub(super) fn extract(
         )>,
     >,
 ) {
+    let started = tracing::enabled!(tracing::Level::DEBUG).then(bevy_platform::time::Instant::now);
+    if let Some(revisions) = revisions.as_deref_mut() {
+        revisions.begin();
+        for main in withdrawn.read() {
+            revisions.remove(main.into());
+        }
+    }
     let StaticMeshInstanceBuffers {
         groups,
         pages,
@@ -829,6 +843,9 @@ pub(super) fn extract(
     };
     for entity in removed.read() {
         let entity = MainEntity::from(entity);
+        if let Some(revisions) = revisions.as_deref_mut() {
+            revisions.remove(entity);
+        }
         if let Some(group) = groups.remove(&entity) {
             role_changed(entity);
             if let Some(scales) = scales.as_deref_mut() {
@@ -848,6 +865,7 @@ pub(super) fn extract(
                 PageKey::Room(Arc::as_ptr(&page.plan) as usize)
             });
         let range = instances.instance_range();
+        let has_transform = transform.is_some();
         let transform = transform.copied().unwrap_or(GlobalTransform::IDENTITY);
         // Frustum culling happens on the representative's union bounds. The
         // direct model uniforms are never inputs to GPU instance culling.
@@ -862,7 +880,7 @@ pub(super) fn extract(
                 tag: tag.map(|t| t.value),
             },
         };
-        match groups.entry(entity) {
+        let source_changed = match groups.entry(entity) {
             Entry::Occupied(mut entry) => {
                 let group = entry.get_mut();
                 group.aabb = aabb.copied();
@@ -886,7 +904,7 @@ pub(super) fn extract(
                     group.shadow_scale =
                         scales.insert(source.mesh, &source.model.transform, instances);
                 }
-                group.update_source(source, &instances.poses);
+                group.update_source(source, &instances.poses)
             }
             Entry::Vacant(entry) => {
                 role_changed(entity);
@@ -905,8 +923,40 @@ pub(super) fn extract(
                     resident_rows: None,
                     prepared: Err(UploadReason::Initial),
                 });
+                true
             }
+        };
+        if let Some(revisions) = revisions.as_deref_mut()
+            && let Ok((page, inherited, layers, render, no_cast, ranged, skinned, morphed)) =
+                page_roles.get(entity.id())
+        {
+            let eligible = has_transform
+                && inherited.is_some_and(|v| v.get())
+                && !no_cast
+                && !ranged
+                && !skinned
+                && !morphed;
+            revisions.observe(
+                entity,
+                page.0,
+                render.map_or(Entity::PLACEHOLDER, |r| r.id()),
+                eligible,
+                layers.unwrap_or_default(),
+                source_changed,
+            );
         }
+    }
+    let tracked = revisions.as_deref_mut().map_or(0, |r| r.finish());
+    if let Some(started) = started {
+        tracing::debug!(
+            frame = frame.as_deref().map(|count| count.0),
+            page_revisions = revisions.is_some(),
+            static_groups = groups.len(),
+            tracked_groups = tracked,
+            tracked_pages = revisions.as_deref().map_or(0, |r| r.page_count()),
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "static instance extraction"
+        );
     }
 }
 
