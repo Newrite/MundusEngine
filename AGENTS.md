@@ -32,6 +32,25 @@ Start with the [repository overview](README.md). Follow the map to the relevant 
 - Use matched, representative measurements to establish causality for performance changes. Investigate material regressions and their causes; weigh measured costs and benefits against the goal instead of rejecting every measurable difference. Do not hide correctness failures or regressions.
 - Keep planning, instrumentation, tests, and reviews proportional to risk. Stop repeating experiments once the evidence is sufficient to make the decision. Prioritize resolving the largest proven bottlenecks and completing the current goal over polishing incidental metrics or expanding scope.
 
+# Reference-Guided Engineering
+
+- Use `materials/README.md` and `docs/references/INDEX.md` as active engineering reference indexes throughout development. Consult the relevant local materials and reference implementations before significant architectural, algorithmic, rendering, streaming, or performance decisions.
+- Inspect relevant primary sources and actual implementation details, not merely their summaries or README files. Understand the algorithms, data structures, ownership, scheduling, resource lifecycles, and performance trade-offs before deciding how they apply to MundusEngine.
+- Revisit relevant references when entering a new implementation phase, discovering a bottleneck, encountering unexpected results, or when repeated attempts fail to produce meaningful progress.
+- Do not assume the existing MundusEngine architecture is the best available approach. Reconsider underlying mechanisms when established implementations or research suggest a more effective design.
+- Treat external implementations as technical references, not mandatory architectural templates. Their assumptions, limitations, hardware targets, budgets, and experimental conditions are not project requirements.
+- Use references selectively and proportionally to the task. Do not repeatedly read unrelated materials or produce unnecessary research reports. Preserve only technical insights that remain relevant to the current project.
+- Resolve ignored reference directories from the primary checkout when working in linked Git worktrees. Do not duplicate the reference library into individual worktrees.
+
+# External References and Dependencies
+
+- Proactively discover and obtain relevant external research, technical documentation, and source implementations when the existing reference library is insufficient. Agents may clone relevant repositories into the primary checkout's ignored `examples/` directory and add useful technical materials to `materials/` without separate confirmation.
+- Do not limit architectural decisions to the public APIs or existing capabilities of dependencies. Extend, modify, replace, or locally fork libraries when necessary to implement functionality, improve architecture, eliminate bottlenecks, or achieve project performance and quality requirements.
+- Prefer coherent changes at the appropriate architectural layer over unnecessary workarounds imposed by dependency limitations.
+- Keep production dependency forks and patches reproducible and integrated through Cargo. Preserve upstream provenance, licenses, and attribution. Document the purpose and relevant contracts of local modifications concisely in `vendor/README.md`.
+- Keep reference checkouts separate from production dependencies. Update the relevant reference indexes when adding lasting resources. Do not commit external reference repositories or downloaded research materials into the main repository.
+- Respect upstream license terms. Do not publish external forks or modify upstream repositories without explicit authorization.
+
 # Documentation and Navigation
 
 - Keep documentation concise, current, and focused on lasting project knowledge.
