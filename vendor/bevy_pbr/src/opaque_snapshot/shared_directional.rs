@@ -90,7 +90,6 @@ pub(super) fn fit(
         };
         if !eye_camera.is_active
             || !mirror_camera.is_active
-            || eye_layers.unwrap_or_default() != mirror_layers.unwrap_or_default()
             || !matches!(eye_projection, Projection::Perspective(_))
             || !matches!(mirror_projection, Projection::Perspective(_))
         {
@@ -100,6 +99,7 @@ pub(super) fn fit(
             let layers = light_layers.unwrap_or_default();
             if !light.shadow_maps_enabled
                 || !layers.intersects(eye_layers.unwrap_or_default())
+                || !layers.intersects(mirror_layers.unwrap_or_default())
                 || ranged
                     .iter()
                     .any(|r| layers.intersects(r.unwrap_or_default()))
