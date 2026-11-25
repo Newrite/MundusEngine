@@ -17,6 +17,7 @@
   "static_shadow_lod": {
     "category": "forest-tree",
     "max_error_texels": 0.5,
+    "c3_max_error_texels": 2.5,
     "prefetch": true,
     "retain_ready_tiers": true
   },
