@@ -1,40 +1,41 @@
-# Bevy PBR
+# Local dependency patches
 
-The workspace selects `vendor/bevy_pbr` through its Cargo registry patch. This is Bevy PBR 0.20.1 from upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e472a97`. The registry archive SHA-256 is `1138d6ed9bbcc43a4d83878062869c20d4292f1112b177acfc1a20cf6ae14f3e`. The import includes the published source, normalized manifest, upstream README, VCS provenance and both upstream licenses. [Upstream repository](https://github.com/bevyengine/bevy/tree/a0577b5c6a7b208719dd761c5c6a7a539e472a97/crates/bevy_pbr)
+[Workspace Cargo patches](../Cargo.toml) select the local Bevy crates and `offset-allocator` for registry dependencies. The [viewer manifest](../crates/mundus-viewer/Cargo.toml) selects Grass, Water and Wilderness by path. Keep these crates on the same resolved Bevy API and shader contracts.
 
-`base_specialize` first looks up the complete material pipeline key and canonical vertex layout in Bevy's shared pipeline cache. Hits return the existing pipeline ID. Misses continue into the upstream specialization path. The neighboring `prepass_specialize` uses the same lookup pattern for its own cache.
+## Bevy 0.20.1
 
-`StaticMeshInstances` opts one opaque, rigid standard-material mesh into multiple native PBR instances. Its transforms are local to the entity. Callers provide enclosing bounds, check device capacity and select direct drawing on each camera and shadow view. The component requires `NoAutoAabb` and `NoAutomaticBatching`. Extraction keeps the full main-entity generation, and render preparation encodes standard mesh uniforms with the current material slot and mesh metadata. The regular main, portal and shadow draw commands bind this model buffer and draw its instance count when ready. The render-world `StaticMeshInstanceBuffers` reports prepared counts for exact meshes and total instance storage bytes. Validate both indexed and non-indexed meshes, room retirement, LOD replacement and portal/shadow readbacks when updating these hooks.
+The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e472a97`](https://github.com/bevyengine/bevy/tree/a0577b5c6a7b208719dd761c5c6a7a539e472a97). The package VCS metadata and both upstream licenses are stored in each crate. Import commits point to the first local snapshot. The Render import already contains a diagnostic ordering change.
 
-To inspect the local source delta, compare against the pristine source tree from the registry import.
+| Crate and first local import | Local contract | Verification when changing the fork |
+| --- | --- | --- |
+| [Camera](bevy_camera), `2343ca02` | Per-view candidates feed visibility for managed placements. Standby candidates can return through stock culling, and diagnostics count work for each executed scope. | Exercise main, portal and planar views with changing placement and camera visibility. |
+| [Light](bevy_light), `a59b8e4c` | Spatial pages supply eligible point, spot and directional candidates. Fitted directional cascades can share work across compatible eyes. Held candidates still depend on current stock eligibility and scoped scene changes. | Compare fitted and fallback cascade coverage and local-light caster lists during motion, publication and invalidation. |
+| [Core Pipeline](bevy_core_pipeline/UPSTREAM.md), `42f307cf` | Forward and deferred prepasses expose timing at their attachment boundaries. AO replay records normal-on and normal-off variants on scratch attachments before the stock pass. | Use `run_contact_trace_probe.ps1 -InclusiveAo` to check paired attachment, draw and submission receipts. |
+| [PBR](bevy_pbr), `4bf1f3c6` | Exact shader/layout keys reuse stock material and prepass pipelines. Direct rigid instance groups, prepared forest and compact shadow geometry, and retained local or directional depth extend stock passes. Effects include contact shadows, full and half VBAO, atmosphere/probe reuse, opaque exports, SSR history and fog. | Check indexed and non-indexed instance draws, LOD replacement, shadows and reflection readbacks. Match optical and GPU checks to the pass affected. |
+| [Render](bevy_render), `5799c9e9` | Managed mesh preparation and dedicated GPU backing pass through physical memory admission. Prepared draw ranges, capture receipts and render timestamps preserve exact asset, view and submission identity. | Confirm admission, reuse, rejection and fenced retirement under shared pressure. Validate ordinary and Tracy timestamp joins and phase coverage. |
 
-```sh
-git diff 50090c3101580e6b644b57e98f4ec006faa45a90 HEAD:vendor/bevy_pbr/src
-```
+## Exterior renderers and allocator
 
-When upgrading Bevy, verify the new published archive against its registry checksum, import the upstream files as a separate commit, and check whether upstream already performs this lookup. If the local change is still needed, reapply it to the verified source and record the new upstream revision, checksum and pristine tree here. Validate the locked ordinary and Tracy builds, then repeat the horizon flight and portal readbacks.
+| Crate and source | Local contract | Verification when changing the fork |
+| --- | --- | --- |
+| [Bevy Grass](bevy_grass) 0.20.6, [`6e93deb8`](https://github.com/GEMI/bevy-grass/tree/6e93deb85e623bcbd2b0212ba11e22c893f4446b) | Authored placement fields drive shared GPU source data and per-view backing. RTGI source ownership depends on the exact field and submission revision. | Test cold and retained admission, editor revisions, portal and planar views, and grass clearance where RTGI is enabled. |
+| [Bevy Water](bevy_water) 0.20.0, [`8968963c`](https://github.com/Neopallium/bevy_water/tree/8968963c40cd011fa6c85cffc2ce508b8545b017) | Authored finite surfaces compose current SSR and their room's planar reflection and consume the available fog prefix. Reflection backing follows viewer and render-world ownership. | Run the viewer's `water-reflection` readback and exercise room invalidation and fallback. |
+| [Bevy Wilderness](bevy_wilderness/UPSTREAM.md) 0.1.0, [`324ef095`](https://github.com/stevesloan/bevy_wilderness/tree/324ef095dd759e49ad4f0c3431a6892584760d4d) | `StreamedTerrainPlugin` renders independently resident page cuts. Surface displacement agrees across forward, prepass and shadow draws. Terrain evaluates screen-space AO once after resolving albedo and rejects its own receiver plane in contact rays. | Run `wilderness_shader`, the terrain editor and traversal readbacks, and the contact slope and blocker controls. |
+| [Offset Allocator](offset-allocator/README.md) 0.2.0, [`9449d4d8`](https://github.com/pcwalton/offset-allocator/tree/9449d4d81be91396938b05894fad443f63093077) | `allocate_within` reuses free nodes wholly inside committed backing. Bounded search may inspect eligible bins when the ordinary allocation points outside that range. | Run the allocator's in-crate tests and the managed mesh reuse and pressure tests. |
 
-# Bevy Core Pipeline
+## Provenance and updates
 
-The workspace patches Bevy Core Pipeline 0.20.1 from the same
-upstream revision as Bevy PBR. The pristine archive checksum,
-VCS metadata and licenses are in [the vendored crate](bevy_core_pipeline/UPSTREAM.md).
+Registry archive SHA-256 values below are from the existing import records and pre-patch lockfiles. Wilderness comes from the source revision above with its MIT license.
 
-The early forward and deferred prepasses expose an opt-in timing
-hook at their actual attachment boundaries. Mundus uses the hook to
-compare normal-on and normal-off variants on scratch attachments
-before the stock prepass records. The ordinary path keeps its own
-queues and attachments. When updating the fork, verify the paired
-attachment, draw and submission receipts with `-InclusiveAo`.
+| Package | Archive SHA-256 |
+| --- | --- |
+| `bevy_camera` | `bf4437e702d23468c52a80b5dab68409b41aad7e4973c09e15b2388530704704` |
+| `bevy_core_pipeline` | [Core Pipeline import record](bevy_core_pipeline/UPSTREAM.md) |
+| `bevy_grass` | `54ff7d7dec21b801fc3a147e4005448b6c011d7142045d9e57af8e4ed1929b07` |
+| `bevy_light` | `a8454efb3391cff0b059470779e6bd4f2147c549833fa36e489f9b51019d7a0a` |
+| `bevy_pbr` | `1138d6ed9bbcc43a4d83878062869c20d4292f1112b177acfc1a20cf6ae14f3e` |
+| `bevy_render` | `0c74591faf8ff1b84beb59e93f05b233a03c62d1cbc446874bd2231b72dde184` |
+| `bevy_water` | `ca0ac215ef93ff22443af4e0102853ebc3214f9c0a1c14689b3ee628127b8f2` |
+| `offset-allocator` | `e234d535da3521eb95106f40f0b73483d80bfb3aacf27c40d7e2b72f1a3e00a2` |
 
-# Exterior renderers
-
-- `bevy_wilderness` is based on revision `324ef095dd759e49ad4f0c3431a6892584760d4d`. Its streamed terrain plug-in uses the upstream grid builder and terrain shader on indexed, independently resident pages. [Upstream source](https://github.com/stevesloan/bevy_wilderness/tree/324ef095dd759e49ad4f0c3431a6892584760d4d)
-- `bevy_water` 0.20.0 is based on revision `8968963c40cd011fa6c85cffc2ce508b8545b017`. Its water material renders finite authored surfaces. The published crate SHA-256 is `ca0ac215ef93ff22443af4e0102853ebc3214f9c0a1c14689b3ee628127b8f2`. [Upstream source](https://github.com/Neopallium/bevy_water/tree/8968963c40cd011fa6c85cffc2ce508b8545b017)
-- `bevy_grass` 0.20.6 is based on revision `6e93deb85e623bcbd2b0212ba11e22c893f4446b`. Its GPU pass renders fields from authored placement data. The published crate SHA-256 is `54ff7d7dec21b801fc3a147e4005448b6c011d7142045d9e57af8e4ed1929b07`. [Upstream source](https://github.com/GEMI/bevy-grass/tree/6e93deb85e623bcbd2b0212ba11e22c893f4446b)
-
-The viewer uses these path dependencies with the workspace's Bevy version and patches. Check each fork's provenance when updating it. Verify the ordinary and Tracy builds, then rerun the horizon flight, portal views and terrain editor round trip.
-
-The streamed Wilderness surface sets `MATERIAL_HANDLES_SSAO` on its forward material shader. Bevy's material input leaves the screen-space visibility for the terrain lighting function, which samples it once after resolving the terrain albedo. This uses the existing view texture and the terrain's displaced depth and normals. Streamed terrain uses Bevy's contact ray for eligible directional lights and rejects point depth samples on the receiving triangle's projected plane. The terrain ray starts at the rasterized fragment and uses the actual main-pass viewport. `tools/verify_terrain_contact.py` checks the smooth-slope and independent-blocker cases.
-
-Half-resolution VBAO uses the native depth mip chain and normal attachment. Each 2×2 tile stores one visibility sample together with the selected pixel's RGB10 normal, reversed depth and location. Reconstruction weights four neighboring samples by depth, normal and position and publishes the ordinary full-size visibility texture. The new path uses 19,350 evaluation workgroups at 3440×1440, compared with 77,400 for full resolution. Its pass costs require labelled native captures including prepass and receiver shading. `tools/verify_half_vbao.py` checks packed normals, thin foreground selection, spatial variation and guide rejection.
+Compare the relevant directory against its import with `git diff <import> HEAD -- vendor/<crate>`. On upgrade, compare with the verified upstream archive to include changes already present at import. Import new upstream source in a separate commit with its provenance and licenses, then carry forward the local changes still required. Run locked ordinary and Tracy builds plus the targeted checks above. [Diagnostic tools](../tools/README.md)
