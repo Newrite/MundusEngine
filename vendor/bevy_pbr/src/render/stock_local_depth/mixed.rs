@@ -115,6 +115,9 @@ pub struct MixedLocalShadowReceipt {
     pub static_triangles: u64,
     pub residual_items: u64,
     pub residual_draws: u64,
+    pub restored_rect: [u32; 4],
+    pub residual_rect: Option<[u32; 4]>,
+    pub residual_bounds_cpu_ns: u64,
 }
 
 /// Installed only with a measured/calibration policy. The stock depth allocation stays pinned
@@ -323,6 +326,7 @@ impl MixedLocalShadowSeeds {
         stock: &StockLocalDepth,
         occlusion: bool,
         phase: &BinnedRenderPhase<Shadow>,
+        previous: Option<MixedWrite>,
         ctx: &mut RenderContext,
     ) -> bool {
         let frame = world.resource::<FrameCount>().0;
@@ -411,7 +415,25 @@ impl MixedLocalShadowSeeds {
         let Some(ops) = target.depth_ops.as_mut() else {
             return false;
         };
-        ops.load = LoadOp::Clear(0.);
+        let full = [0, 0, view.viewport.z, view.viewport.w];
+        let bounds_started = bevy_platform::time::Instant::now();
+        let residual_rect = footprint::residual_rect(world, entity, view, phase);
+        let residual_bounds_cpu_ns = bounds_started
+            .elapsed()
+            .as_nanos()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let restore = Resolve {
+            pipeline,
+            seed: &seed.group,
+            scissor: previous.and_then(|write| write.restore_rect(frame, seed.texture, full)),
+            full,
+        };
+        ops.load = if restore.scissor.is_some() {
+            LoadOp::Load
+        } else {
+            LoadOp::Clear(0.)
+        };
         let Some((items, commands)) = render_subset(
             world,
             ctx,
@@ -419,7 +441,7 @@ impl MixedLocalShadowSeeds {
             phase,
             &shadow.pass_name,
             target,
-            Some((pipeline, &seed.group)),
+            Some(restore),
         ) else {
             return false;
         };
@@ -444,9 +466,43 @@ impl MixedLocalShadowSeeds {
             static_triangles: inputs.triangles,
             residual_items: items.issued_success,
             residual_draws: commands.draws,
+            restored_rect: restore.scissor.unwrap_or(full),
+            residual_rect,
+            residual_bounds_cpu_ns,
         });
+        stock.raster(
+            frame,
+            None,
+            residual_rect.map(|residual| MixedWrite {
+                frame,
+                seed: seed.texture,
+                residual,
+            }),
+        );
         true
     }
+}
+
+impl MixedWrite {
+    fn restore_rect(self, frame: u32, seed: TextureId, full: [u32; 4]) -> Option<[u32; 4]> {
+        let [x, y, width, height] = self.residual;
+        (self.frame.wrapping_add(1) == frame
+            && self.seed == seed
+            && self.residual != full
+            && width > 0
+            && height > 0
+            && x.checked_add(width)? <= full[2]
+            && y.checked_add(height)? <= full[3])
+            .then_some(self.residual)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Resolve<'a> {
+    pipeline: &'a RenderPipeline,
+    seed: &'a BindGroup,
+    scissor: Option<[u32; 4]>,
+    full: [u32; 4],
 }
 
 fn render_subset(
@@ -456,7 +512,7 @@ fn render_subset(
     phase: &BinnedRenderPhase<Shadow>,
     label: &str,
     target: RenderPassDepthStencilAttachment<'_>,
-    resolve: Option<(&RenderPipeline, &BindGroup)>,
+    resolve: Option<Resolve<'_>>,
 ) -> Option<(PreparedDrawOutcomes, DrawCommandCensus)> {
     let diagnostics = (cfg!(feature = "trace") || world.contains_resource::<RawGpuPassSpans>())
         .then(|| ctx.diagnostic_recorder())
@@ -472,10 +528,17 @@ fn render_subset(
     let span = diagnostics
         .as_deref()
         .map(|d| d.pass_span(&mut pass, label.to_owned()));
-    if let Some((pipeline, group)) = resolve {
-        pass.set_render_pipeline(pipeline);
-        pass.set_bind_group(0, group, &[]);
+    if let Some(restore) = resolve {
+        pass.set_render_pipeline(restore.pipeline);
+        pass.set_bind_group(0, restore.seed, &[]);
+        if let Some([x, y, width, height]) = restore.scissor {
+            pass.set_scissor_rect(x, y, width, height);
+        }
         pass.draw(0..3, 0..1);
+        if restore.scissor.is_some() {
+            let [x, y, width, height] = restore.full;
+            pass.set_scissor_rect(x, y, width, height);
+        }
     }
     pass.start_draw_census();
     let mut items = PreparedDrawOutcomes::default();
@@ -526,6 +589,43 @@ fn resolve_pipeline(device: &RenderDevice) -> RenderPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_restore_requires_the_previous_physical_write_and_same_seed() {
+        let seed = TextureId::new();
+        let full = [0, 0, 64, 64];
+        let write = MixedWrite {
+            frame: 7,
+            seed,
+            residual: [14, 19, 5, 6],
+        };
+        assert_eq!(write.restore_rect(8, seed, full), Some([14, 19, 5, 6]));
+        assert_eq!(write.restore_rect(9, seed, full), None);
+        assert_eq!(write.restore_rect(8, TextureId::new(), full), None);
+        assert_eq!(
+            MixedWrite {
+                residual: full,
+                ..write
+            }
+            .restore_rect(8, seed, full),
+            None
+        );
+        assert_eq!(
+            MixedWrite {
+                residual: [63, 1, 2, 1],
+                ..write
+            }
+            .restore_rect(8, seed, full),
+            None
+        );
+        let stock = StockLocalDepth::new(TextureId::new(), 4);
+        stock.raster(7, None, Some(write));
+        assert!(stock.take_mixed_write().is_some());
+        assert!(stock.take_mixed_write().is_none());
+        stock.raster(7, None, Some(write));
+        stock.raster(8, None, None);
+        assert!(stock.take_mixed_write().is_none());
+    }
 
     #[test]
     fn mixed_seed_requires_stable_inputs_and_charges_shared_update_work_once() {

@@ -116,8 +116,12 @@ impl Submission {
                         || m.static_triangles == 0
                         || m.residual_draws == 0
                         || m.residual_items == 0
+                        || !rect_in_view(m.restored_rect, phase.viewport)
+                        || m.residual_rect
+                            .is_some_and(|rect| !rect_in_view(rect, phase.viewport))
                         || m.built
                             && (m.producer_frame != self.frame
+                                || m.restored_rect != phase.viewport
                                 || m.groups as u64 != phase.direct_static.draws
                                 || m.static_triangles != phase.direct_static.triangles)
                         || !m.built
@@ -278,6 +282,20 @@ pub(super) struct Mixed {
     static_triangles: u64,
     residual_items: u64,
     residual_draws: u64,
+    restored_rect: [u32; 4],
+    residual_rect: Option<[u32; 4]>,
+    residual_bounds_cpu_ns: u64,
+}
+
+fn rect_in_view(rect: [u32; 4], view: [u32; 4]) -> bool {
+    let [x, y, width, height] = rect;
+    view[0] == 0
+        && view[1] == 0
+        && width > 0
+        && height > 0
+        && x.checked_add(width).is_some_and(|right| right <= view[2])
+        && y.checked_add(height)
+            .is_some_and(|bottom| bottom <= view[3])
 }
 
 #[derive(Serialize)]
@@ -630,6 +648,9 @@ fn before_submit(
                     seed_bytes: r.seed_bytes,
                     residual_items: r.residual_items,
                     residual_draws: r.residual_draws,
+                    restored_rect: r.restored_rect,
+                    residual_rect: r.residual_rect,
+                    residual_bounds_cpu_ns: r.residual_bounds_cpu_ns,
                 });
             phase.depth = layers
                 .get(Entity::from_bits(phase.view))
@@ -866,6 +887,9 @@ mod tests {
             static_triangles: 48,
             residual_items: 1,
             residual_draws: 1,
+            restored_rect: [0, 0, 1024, 1024],
+            residual_rect: Some([4, 8, 64, 99]),
+            residual_bounds_cpu_ns: 550,
         });
         assert!(
             !receipt.complete(),

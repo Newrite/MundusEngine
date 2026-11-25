@@ -3147,16 +3147,21 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         None
     };
     let local = world.get::<super::StockLocalDepth>(view_light_entity);
+    let mixed = world.get_resource::<crate::MixedLocalShadowSeeds>();
+    // The early pass owns all writes to an exact mixed slice. Entering a
+    // write-capable pass consumes the receipt, including the stock fallback.
+    let previous_mixed = local
+        .filter(|_| mixed.is_some() && (!IS_LATE || occlusion_culling))
+        .and_then(super::StockLocalDepth::take_mixed_write);
     let force_raster = !IS_LATE && local.is_some_and(|local| local.take_raster_request());
     let seed = local.filter(|_| !IS_LATE).and_then(|local| local.plan(world, view_light_entity, extracted_light_view, occlusion_culling));
     if seed.as_ref().is_some_and(|seed| seed.hit) { return; }
     if !IS_LATE && !force_raster && seed.is_none()
         && let Some(local) = local
-        && let Some(owner) = world.get_resource::<crate::MixedLocalShadowSeeds>()
+        && let Some(owner) = mixed
         && let Some(phase) = shadow_render_phases.get(&extracted_light_view.retained_view_entity)
-        && owner.render(world, view_light_entity, view_light, extracted_light_view, local, occlusion_culling, phase, &mut ctx)
+        && owner.render(world, view_light_entity, view_light, extracted_light_view, local, occlusion_culling, phase, previous_mixed, &mut ctx)
     {
-        local.raster(world.resource::<FrameCount>().0, None);
         return;
     }
     let recorded = view_shadow_pass::<IS_LATE>(
@@ -3742,7 +3747,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if let Some(local) = local {
         let complete = local_seed.filter(|_| result.is_ok() && clear && matches!(footprint, Footprint::Full))
             .and_then(|seed| seed.completion(observed_items.as_ref()?, counts.as_ref()?));
-        local.raster(world.resource::<FrameCount>().0, local_seed.filter(|_| complete.is_some()).map(|seed| seed.members()));
+        local.raster(world.resource::<FrameCount>().0, local_seed.filter(|_| complete.is_some()).map(|seed| seed.members()), None);
         if let Some(complete) = complete { ctx.command_encoder().on_submitted_work_done(complete); }
     }
     if let Some((view, finish, counts)) = fragment_receipt {

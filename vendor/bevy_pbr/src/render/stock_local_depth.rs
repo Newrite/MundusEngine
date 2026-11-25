@@ -1,4 +1,5 @@
 //! Completed content in an exclusively bound stock point face or spot slice.
+mod footprint;
 pub(crate) mod mixed;
 
 use super::spot_shadow_fade::SpotShadowTarget;
@@ -124,6 +125,15 @@ struct Cached {
 struct History {
     cached: Option<Cached>,
     receipt: Option<LocalShadowLayerReceipt>,
+    mixed_write: Option<MixedWrite>,
+}
+
+/// Previous successful writer of this physical layer, ordered on the render queue.
+#[derive(Clone, Copy)]
+pub(super) struct MixedWrite {
+    frame: u32,
+    seed: TextureId,
+    residual: [u32; 4],
 }
 
 /// What the renderer did with this physical layer for this render frame.
@@ -289,11 +299,21 @@ impl StockLocalDepth {
         self.fresh.swap(false, Ordering::AcqRel)
     }
 
-    pub(super) fn raster(&self, frame: u32, static_groups: Option<usize>) {
+    pub(super) fn take_mixed_write(&self) -> Option<MixedWrite> {
+        self.history.lock().unwrap().mixed_write.take()
+    }
+
+    pub(super) fn raster(
+        &self,
+        frame: u32,
+        static_groups: Option<usize>,
+        mixed_write: Option<MixedWrite>,
+    ) {
         let mut history = self.history.lock().unwrap();
         if static_groups.is_none() {
             history.cached = None;
         }
+        history.mixed_write = mixed_write;
         history.receipt = Some(LocalShadowLayerReceipt {
             frame,
             texture: self.texture,
@@ -424,7 +444,7 @@ mod tests {
         assert!(stock.receipt(12).is_none());
         let rebound = StockLocalDepth::new(stock.texture, 6);
         assert!(!rebound.select(14, projection(1), &inputs).hit);
-        stock.raster(14, None);
+        stock.raster(14, None, None);
         assert!(!stock.select(15, projection(1), &inputs).hit);
     }
 }

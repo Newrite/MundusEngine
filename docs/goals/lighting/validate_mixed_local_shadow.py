@@ -94,6 +94,16 @@ def verify_seed(frame, phase, seeds):
             "mixed cache does not identify its exact destination and immutable D32 source")
     require(isinstance(mixed["built"], bool) and 0 <= producer <= frame
             and (producer == frame) == mixed["built"], "mixed seed claims an invalid producer frame")
+    full = [0, 0, width, height]
+    restored = mixed.get("restored_rect", full)
+    for rect in (restored, mixed.get("residual_rect")):
+        if rect is not None:
+            x, y, w, h = rect
+            require(all(type(component) is int for component in rect)
+                    and min(x, y) >= 0 and min(w, h) > 0
+                    and x + w <= width and y + h <= height,
+                    "mixed rectangle is outside the physical attachment")
+    require(not mixed["built"] or restored == full, "cold seed did not initialize the full attachment")
     key = address, producer
     signature = tuple(phase[k] for k in ("kind", "face", "light", "view", *PROJECTION)) + (
         mixed["texture"], mixed["layer"], mixed["groups"], mixed["static_triangles"],
@@ -127,11 +137,15 @@ def compare_hold(off_sub, on_sub, kind, hold):
     build_us = duration_us(on_sub, intervals, build_pass) if cold else 0
     require(cold or not any(s["pass"] == build_pass for s in intervals), f"{name}: warm reuse timed another build")
     width, height = on["viewport"][2:4]
+    restored = mixed.get("restored_rect", [0, 0, width, height])
     return dict(hold=hold, viewport=[width, height], static_draws_off=counts["draws"],
                 static_triangles_off=counts["triangles"], static_draws_on=on["direct_static"]["draws"],
                 static_triangles_on=on["direct_static"]["triangles"], residual_draws=off_residual,
                 residual_items_on=mixed["residual_items"], seed_bytes=mixed["seed_bytes"],
                 seed=[mixed["seed_texture"], mixed["producer_frame"]],
+                restored_rect=restored, restored_texels=restored[2] * restored[3],
+                residual_rect=mixed.get("residual_rect"),
+                residual_bounds_cpu_ns=mixed.get("residual_bounds_cpu_ns"),
                 stock_us=stock_us, restore_and_residual_us=compose_us, static_build_us=build_us,
                 total_on_us=compose_us + build_us,
                 static_triangles_per_megapixel=counts["triangles"] * 1024 ** 2 / (width * height))
