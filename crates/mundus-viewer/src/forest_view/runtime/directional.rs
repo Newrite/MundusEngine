@@ -34,7 +34,7 @@ use mundus_world::{
 use crate::{
     config::DirectionalForestHlod,
     forest_discovery::dispatch::{
-        DirectionalForestPass, DirectionalForestView, DirectionalForestViews,
+        DirectionalForestPass, DirectionalForestView, DirectionalForestViews, is_in_tier,
     },
     forest_tier_startup::{CurrentForestTiers, ForestTierStartup},
     geometry::MeshStream,
@@ -101,7 +101,7 @@ struct MaterialGroup {
 pub(super) struct Demand {
     pub(super) models: Vec<(ForestPreparationIntent, HlodNode)>,
     pub(super) slabs: BTreeSet<HlodNode>,
-    pub(super) coarse_nodes: Vec<HlodNode>,
+    pub(super) lead_nodes: Vec<HlodNode>,
 }
 
 pub(super) struct Inputs<'a> {
@@ -218,12 +218,12 @@ impl Directional {
                             SourceShape::proxies(scope.root, [item.node], input.tiers)
                     {
                         demand.slabs.extend(shape.requests());
-                        if item.node.level() >= HlodLevel::Cell512
+                        if item.node.level() >= HlodLevel::Cell256
                             && input.tiers.plans.contains_key(&item.node)
                             && !self.refused.contains_key(&(view.pass, item.node))
-                            && !demand.coarse_nodes.contains(&item.node)
+                            && !demand.lead_nodes.contains(&item.node)
                         {
-                            demand.coarse_nodes.push(item.node);
+                            demand.lead_nodes.push(item.node);
                         }
                     }
                 }
@@ -373,12 +373,12 @@ impl Directional {
             .filter_map(|(&(_, root), cut)| cut.receipt.frame().is_some().then_some(root))
     }
 
-    pub(super) fn offered_groups(&self, root: HlodNode) -> usize {
+    pub(super) fn offered_groups(&self, tier: HlodNode) -> usize {
         self.cuts
-            .iter()
-            .filter(|((_, node), _)| *node == root)
-            .map(|(_, cut)| cut.groups.len())
-            .sum()
+            .values()
+            .flat_map(|cut| &cut.groups)
+            .filter(|group| is_in_tier(group.node, tier))
+            .count()
     }
 
     pub(super) fn rosters<'a>(

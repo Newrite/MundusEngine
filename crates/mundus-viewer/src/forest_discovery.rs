@@ -376,6 +376,64 @@ impl ForestDiscovery {
         Ok(report)
     }
 
+    /// Only complete stock groups can be replaced. Nominate a wider tier when
+    /// its occupied slabs all intersect the current caster prism and have their
+    /// required stock pages. Emit smaller choices for the shared work grant and
+    /// for regions where only some branches can currently be replaced.
+    fn directional_subtrees(
+        &self,
+        root: HlodNode,
+        eye: [f32; 3],
+        max_rows: u64,
+        mut visible: impl FnMut(Bounds) -> bool,
+        mut ready: impl FnMut(PlacementPageId) -> bool,
+        mut visit: impl FnMut(ForestDiscoveryCandidate<'_>, u64),
+    ) {
+        let mut slabs = BTreeMap::new();
+        for slab in slab_nodes(root) {
+            let Some(source) = self.nodes.get(&slab) else {
+                continue;
+            };
+            let current = visible(source.bounds)
+                && self.shards[source.shards.clone()]
+                    .iter()
+                    .copied()
+                    .all(&mut ready);
+            slabs.insert(slab, current);
+        }
+
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            let Some(source) = self.nodes.get(&node) else {
+                continue;
+            };
+            if !visible(source.bounds) {
+                continue;
+            }
+            let Ok(distance) = HlodDistance::to_bounds(eye, source.bounds) else {
+                continue;
+            };
+            // A canonical 256 m slab also supplies the lower 128 m tier.
+            let level = if node.level() == HlodLevel::Cell256 {
+                HlodLevel::Cell128
+            } else {
+                node.level()
+            };
+            if source.rows_upper_bound <= max_rows
+                && self.bands.band(level).wants_proxy(distance, true)
+                && slab_nodes(node).all(|slab| slabs.get(&slab).copied().unwrap_or(true))
+            {
+                visit(
+                    self.candidate(node, ForestDiscoveryIntent::Current, distance),
+                    source.rows_upper_bound,
+                );
+            }
+            if node.level() > HlodLevel::Cell256 {
+                pending.extend(node.children().expect("an upper forest tier has children"));
+            }
+        }
+    }
+
     fn visit_root(
         &self,
         index: usize,

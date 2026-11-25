@@ -114,6 +114,21 @@ impl Node {
 }
 
 impl Models {
+    pub(super) fn directional_preparing(
+        &self,
+        geometry: &MeshStream,
+        mut wanted: impl FnMut(HlodNode) -> bool,
+    ) -> bool {
+        self.nodes.iter().any(|(&node, model)| {
+            wanted(node)
+                && model.layout.draws.values().any(|draw| {
+                    draw.mesh
+                        .far_key()
+                        .is_some_and(|key| geometry.upper_forest_geometry_preparing(key))
+                })
+        })
+    }
+
     pub(super) fn gate(
         &self,
         node: HlodNode,

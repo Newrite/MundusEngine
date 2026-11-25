@@ -9,12 +9,16 @@ as stock directional culling does, including sunward casters outside the
 color view. The planar shadow selection uses the reciprocal camera recipe
 independently of its color forest setting.
 
-Discovery uses the authored 128, 256, 512 and 1024 metre hierarchy. The first
-half of the shared node request grant goes to the color eyes when they can
-use it. Directional and remaining color demand share the rest. All consumers
-reuse the same slab source proofs, mesh and material residency, model
-allocations, and installation budgets. An oversized group remains available
-through its smaller authored branches and through the ordinary renderer.
+Discovery uses the authored 128, 256, 512 and 1024 metre hierarchy. Directional
+discovery first visits stable roots in the caster prism. The preparation window
+selects disjoint compiler tiers whose occupied canonical slabs intersect a
+current prism and have ready shadow placement pages. A branch that exceeds the
+authored row or dependency grant can contribute smaller branches. Each active
+shadow view gets a turn to nominate tiers within the shared node grant, which
+also leaves room for current color work. The selected tiers get a turn in the
+shared source proof and model schedules. Geometry work for unrelated color
+tiers does not keep a directional wave open. All consumers reuse the same slab
+proofs, mesh and material residency, model allocations, and installation budgets.
 
 The direct pass qualifies all required material groups in a spatial cut. It compares
 canonical placement row coverage, tests the current prepared stock items,
@@ -31,11 +35,12 @@ material group must qualify for the cut to issue or advance its distance-band
 history. A pending successor keeps its still-current incumbent available.
 Current primary C3 receiver refinement keeps ownership of that physical view.
 
-Debug logs include discovery visits by eye, sun and cascade, selection and
-qualification time, source draws checked and omitted, and proxy commands
-and index references. The pass command census reports the issued total,
-the exact seed command and the stock-equivalent residual. These counters measure
-work reduction in encoding and rasterization.
+Debug logs include discovery visits and ready compiler tier counts by eye,
+sun and cascade. The requested tier addresses and placement row upper bounds
+describe preparation demand. Physical command and index counters report
+source draws omitted and proxy work issued after qualification. The pass
+command census reports the issued total, the exact seed command and the
+stock-equivalent residual.
 
 `visibility_replay` optionally reuses positive stock visibility for physically
 drawn groups. It tests an enclosing world-space box once per chosen cascade.

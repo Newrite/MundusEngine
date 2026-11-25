@@ -227,6 +227,10 @@ impl ForestTierPolicy {
         self.limits.max_nodes.get()
     }
 
+    pub fn max_rows_per_node(&self) -> u32 {
+        self.limits.max_rows_per_node.get()
+    }
+
     /// Ordered, deduplicated roots and local dependencies within the authored grant.
     pub fn dependency_window(
         &self,

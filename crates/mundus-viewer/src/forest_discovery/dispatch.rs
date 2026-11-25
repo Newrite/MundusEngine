@@ -74,9 +74,10 @@ struct Dispatch {
     submitted: Vec<ForestTierRequest>,
     room_ready: bool,
     shadow_view_turn: usize,
-    tried_shadow_roots: BTreeSet<HlodNode>,
-    deferred_shadow_roots: BTreeMap<HlodNode, ShadowRetry>,
+    tried_shadow_tiers: BTreeMap<HlodNode, Bounds>,
+    deferred_shadow_tiers: BTreeMap<HlodNode, ShadowRetry>,
     shadow_waiting: bool,
+    shadow_page_revision: Option<u64>,
     shadow_wave: Option<ShadowWave>,
 }
 
@@ -85,8 +86,7 @@ struct Dispatch {
 const SHADOW_WAVE_STALL: Duration = Duration::from_secs(1);
 
 struct ShadowWave {
-    root: HlodNode,
-    candidate: Candidate,
+    candidates: Vec<Candidate>,
     since: Instant,
     published: bool,
     progress: u64,
@@ -94,40 +94,55 @@ struct ShadowWave {
 
 #[derive(Resource, Default)]
 pub(crate) struct DirectionalForestProgress {
-    root: Option<HlodNode>,
     progress: u64,
-    offers: usize,
-    pages: BTreeSet<PlacementPageId>,
-    host_bytes: u64,
+    tiers: BTreeMap<HlodNode, BranchProgress>,
     mesh_work: bool,
 }
 
+#[derive(Default)]
+struct BranchProgress {
+    offers: usize,
+    pages: BTreeSet<PlacementPageId>,
+    host_bytes: u64,
+}
+
 impl DirectionalForestProgress {
-    pub(crate) fn advanced(&mut self, root: HlodNode) {
-        if self.root == Some(root) {
+    pub(crate) fn advanced(&mut self, node: HlodNode) {
+        if self.wants(node) {
             self.progress = self.progress.saturating_add(1);
         }
     }
 
-    pub(crate) fn offered(&mut self, count: impl FnOnce(HlodNode) -> usize) {
-        if let Some(root) = self.root {
-            let count = count(root);
-            if count > self.offers {
-                self.offers = count;
-                self.advanced(root);
+    pub(crate) fn offered(&mut self, mut count: impl FnMut(HlodNode) -> usize) {
+        for (&node, branch) in &mut self.tiers {
+            let count = count(node);
+            if count > branch.offers {
+                branch.offers = count;
+                self.progress = self.progress.saturating_add(1);
             }
         }
     }
 
-    pub(crate) fn waiting_for_page(&mut self, root: HlodNode, page: PlacementPageId) {
-        if self.root == Some(root) {
-            self.pages.insert(page);
+    pub(crate) fn wants(&self, node: HlodNode) -> bool {
+        std::iter::successors(Some(node), |node| node.parent())
+            .any(|node| self.tiers.contains_key(&node))
+    }
+
+    fn branch(&mut self, node: HlodNode) -> Option<&mut BranchProgress> {
+        let tier = std::iter::successors(Some(node), |node| node.parent())
+            .find(|tier| self.tiers.contains_key(tier))?;
+        self.tiers.get_mut(&tier)
+    }
+
+    pub(crate) fn waiting_for_page(&mut self, node: HlodNode, page: PlacementPageId) {
+        if let Some(branch) = self.branch(node) {
+            branch.pages.insert(page);
         }
     }
 
-    pub(crate) fn waiting_for_host(&mut self, root: HlodNode, bytes: u64) {
-        if self.root == Some(root) {
-            self.host_bytes = bytes;
+    pub(crate) fn waiting_for_host(&mut self, node: HlodNode, bytes: u64) {
+        if let Some(branch) = self.branch(node) {
+            branch.host_bytes = bytes;
         }
     }
 
@@ -135,8 +150,8 @@ impl DirectionalForestProgress {
         self.mesh_work = preparing;
     }
 
-    pub(crate) fn texture_work(&mut self, root: HlodNode) {
-        if self.root == Some(root) {
+    pub(crate) fn texture_work(&mut self, node: HlodNode) {
+        if self.wants(node) {
             self.mesh_work = true;
         }
     }
@@ -525,7 +540,7 @@ fn dispatch(
             .is_some();
     let room_ready = stream.ready(&pilot.space);
     if room_ready && !state.room_ready {
-        state.tried_shadow_roots.clear();
+        state.tried_shadow_tiers.clear();
         state.shadow_waiting = false;
         state.sampled = None;
     }
@@ -539,8 +554,8 @@ fn dispatch(
         state.sweep = None;
         state.staged = None;
         state.shadow_wave = None;
-        state.tried_shadow_roots.clear();
-        state.deferred_shadow_roots.clear();
+        state.tried_shadow_tiers.clear();
+        state.deferred_shadow_tiers.clear();
         state.shadow_waiting = false;
         *shadow_progress = DirectionalForestProgress::default();
         state.previous.iter_mut().for_each(BTreeSet::clear);
@@ -637,51 +652,35 @@ fn dispatch(
     };
     let host_headroom = stream.forest_host_headroom();
     let gpu_ready = stream.allows_new_forest_standby();
-    let mut resumed = Vec::new();
-    state.deferred_shadow_roots.retain(|_, retry| {
-        if !views
+    let shadow_visible = |bounds| {
+        views
             .directional
             .iter()
             .flatten()
-            .any(|view| view.visible(retry.candidate.request.bounds))
-        {
+            .any(|view| view.visible(bounds))
+    };
+    let mut resumed = false;
+    state.deferred_shadow_tiers.retain(|_, retry| {
+        if !shadow_visible(retry.candidate.request.bounds) {
             return false;
         }
         if retry.can_resume(&page_ready, host_headroom, gpu_ready, room_ready) {
-            resumed.push(retry.candidate);
+            resumed = true;
             return false;
         }
         true
     });
-    if state.shadow_waiting && resumed.is_empty() {
+    let revision = pages.as_ref().map(|pages| pages.revision());
+    if state.shadow_waiting && !resumed && state.shadow_page_revision == revision {
         return;
     }
     state.shadow_waiting = false;
-    for (view, scan) in staged
-        .views
-        .directional
-        .iter()
-        .copied()
-        .zip(&mut staged.scans[COLOR_VIEWS..])
-    {
-        let Some(view) = view else { continue };
-        for &candidate in &resumed {
-            if view.visible(candidate.request.bounds)
-                && !scan
-                    .candidates
-                    .iter()
-                    .any(|c| c.request.node == candidate.request.node)
-            {
-                scan.candidates.push(candidate);
-            }
-        }
-    }
+    state.shadow_page_revision = revision;
     if let Some(wave) = state.shadow_wave.as_mut() {
-        let visible = staged.scans[COLOR_VIEWS..].iter().any(|scan| {
-            scan.candidates
-                .iter()
-                .any(|candidate| candidate.request.node == wave.root)
-        });
+        let visible = wave
+            .candidates
+            .iter()
+            .any(|candidate| shadow_visible(candidate.request.bounds));
         let published = state
             .submitted
             .iter()
@@ -694,14 +693,14 @@ fn dispatch(
         if shadow_progress.mesh_work {
             wave.since = now;
         }
-        if shadow_progress.host_bytes != 0 && host_headroom >= shadow_progress.host_bytes {
-            shadow_progress.host_bytes = 0;
-            wave.since = now;
-        }
-        if !shadow_progress.pages.is_empty() {
-            let pending = shadow_progress.pages.len();
-            shadow_progress.pages.retain(|page| !page_ready(*page));
-            if shadow_progress.pages.len() != pending {
+        for branch in shadow_progress.tiers.values_mut() {
+            if branch.host_bytes != 0 && host_headroom >= branch.host_bytes {
+                branch.host_bytes = 0;
+                wave.since = now;
+            }
+            let pending = branch.pages.len();
+            branch.pages.retain(|page| !page_ready(*page));
+            if branch.pages.len() != pending {
                 wave.since = now;
             }
         }
@@ -712,108 +711,137 @@ fn dispatch(
         {
             return;
         }
-        if visible {
+        for candidate in wave.candidates.iter().copied() {
+            if !shadow_visible(candidate.request.bounds) {
+                continue;
+            }
+            let node = candidate.request.node;
+            let branch = shadow_progress.tiers.remove(&node).unwrap_or_default();
             let retry = ShadowRetry {
-                candidate: wave.candidate,
-                pages: std::mem::take(&mut shadow_progress.pages),
-                host_bytes: shadow_progress.host_bytes,
+                candidate,
+                pages: branch.pages,
+                host_bytes: branch.host_bytes,
                 gpu_pressure: !gpu_ready,
                 room_pending: !room_ready,
             };
             if !rejected && retry.is_blocked() {
-                state.deferred_shadow_roots.insert(wave.root, retry);
+                state.deferred_shadow_tiers.insert(node, retry);
             } else {
-                state.tried_shadow_roots.insert(wave.root);
+                state
+                    .tried_shadow_tiers
+                    .insert(node, candidate.request.bounds);
             }
         }
         state.shadow_wave = None;
     }
     let (color, shadow) = staged.scans.split_at(COLOR_VIEWS);
-    let visible_roots: BTreeSet<_> = shadow
-        .iter()
-        .flat_map(|scan| scan.candidates.iter())
-        .map(|candidate| candidate.request.node)
-        .collect();
     state
-        .tried_shadow_roots
-        .retain(|node| visible_roots.contains(node));
+        .tried_shadow_tiers
+        .retain(|_, bounds| shadow_visible(*bounds));
     let excluded = state
-        .tried_shadow_roots
-        .iter()
+        .tried_shadow_tiers
+        .keys()
         .copied()
-        .chain(state.deferred_shadow_roots.keys().copied())
+        .chain(state.deferred_shadow_tiers.keys().copied())
         .collect();
+    let mut page_readiness = BTreeMap::new();
+    let mut directional = Vec::new();
+    if pages.is_some() {
+        let max_rows = owner.request_max_rows_per_node();
+        for ((frozen, current), scan) in staged
+            .views
+            .directional
+            .iter()
+            .zip(views.directional)
+            .zip(shadow)
+        {
+            let mut candidates = Vec::new();
+            if let Some(view) =
+                current.filter(|current| frozen.is_some_and(|frozen| frozen.eye == current.eye))
+            {
+                for candidate in &scan.candidates {
+                    index.directional_subtrees(
+                        candidate.request.node,
+                        view.position,
+                        max_rows,
+                        |bounds| view.visible(bounds),
+                        |page| {
+                            *page_readiness
+                                .entry(page)
+                                .or_insert_with(|| page_ready(page))
+                        },
+                        |candidate, directional_rows| {
+                            candidates.push(Candidate::directional(candidate, directional_rows))
+                        },
+                    );
+                }
+            }
+            directional.push(candidates);
+        }
+    }
     let wave = directional_window(
         color,
-        shadow,
+        &directional,
         retained,
         &excluded,
         &mut state.shadow_view_turn,
         grant,
         |node| owner.request_dependencies(node),
     );
-    let candidate = wave.as_ref().and_then(|(_, root)| {
-        shadow
-            .iter()
-            .flat_map(|scan| &scan.candidates)
-            .find(|candidate| candidate.request.node == *root)
-            .copied()
-    });
-    let (requests, shadow_root) = match wave {
-        Some((requests, root)) => (requests, Some(root)),
+    let (requests, selected) = match wave {
+        Some(wave) => wave,
         None => {
             // A scan that exhausted its work grant keeps its cursor. Advance
             // the rest after the admitted batch, including on a fixed pose.
-            match staged.resume_directional(index, grant) {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(error) => warn!(%error, "forest directional discovery continuation rejected"),
+            if pages.is_some() {
+                match staged.resume_directional(index, grant) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!(%error, "forest directional discovery continuation rejected")
+                    }
+                }
             }
             (
                 color_window(&staged.scans[..COLOR_VIEWS], retained, grant),
-                None,
+                Vec::new(),
             )
         }
     };
-    if requests == state.submitted && shadow_root.is_none() {
-        state.shadow_waiting = !state.deferred_shadow_roots.is_empty();
-        if !state.shadow_waiting {
-            state.staged = None;
-        }
+    if requests == state.submitted && selected.is_empty() {
+        state.shadow_waiting = true;
         *shadow_progress = DirectionalForestProgress::default();
         return;
     }
     if let Some(admitted) = owner.set_requests(&stream, &scope, requests.iter().copied()) {
-        let [main, mirror, directional @ ..] = &staged.scans;
+        let [main, mirror, shadow @ ..] = &staged.scans;
         debug!(room = ?scope.room,
             main_visits = main.visits, main_candidates = main.candidates.len(), main_cap = ?main.cap,
             mirror_visits = mirror.visits, mirror_candidates = mirror.candidates.len(), mirror_cap = ?mirror.cap,
-            directional = ?staged.views.directional.iter().zip(directional).filter_map(|(view, scan)| {
-                Some((view.as_ref()?.eye, scan.visits, scan.candidates.len(), scan.cap.as_ref()))
+            directional = ?staged.views.directional.iter().zip(shadow).zip(&directional).filter_map(|((view, scan), subtrees)| {
+                Some((view.as_ref()?.eye, scan.visits, scan.candidates.len(), subtrees.len(), scan.cap.as_ref()))
             }).collect::<Vec<_>>(),
-            ?shadow_root,
+            shadow_tiers = ?selected.iter().map(|candidate| (candidate.request.node, candidate.directional_rows)).collect::<Vec<_>>(),
             offered = requests.len(), admitted, node_grant = grant,
             "forest discovery submitted shared view requests");
         state.submitted = requests;
-        if let Some(candidate) = candidate {
-            let root = candidate.request.node;
+        if selected.is_empty() {
+            state.shadow_waiting = true;
+            *shadow_progress = DirectionalForestProgress::default();
+        } else {
+            *shadow_progress = DirectionalForestProgress {
+                tiers: selected
+                    .iter()
+                    .map(|candidate| (candidate.request.node, BranchProgress::default()))
+                    .collect(),
+                ..default()
+            };
             state.shadow_wave = Some(ShadowWave {
-                root,
-                candidate,
+                candidates: selected,
                 since: now,
                 published: false,
                 progress: 0,
             });
-            *shadow_progress = DirectionalForestProgress {
-                root: Some(root),
-                ..default()
-            };
-        } else {
-            state.shadow_waiting = !state.deferred_shadow_roots.is_empty();
-            if !state.shadow_waiting {
-                state.staged = None;
-            }
-            *shadow_progress = DirectionalForestProgress::default();
         }
     }
 }
@@ -824,6 +852,21 @@ struct Candidate {
     intent: ForestDiscoveryIntent,
     distance: HlodDistance,
     directional_rows: u64,
+}
+
+impl Candidate {
+    fn directional(candidate: super::ForestDiscoveryCandidate<'_>, directional_rows: u64) -> Self {
+        Self {
+            request: ForestTierRequest {
+                node: candidate.node,
+                bounds: candidate.bounds,
+                intent: ForestTierIntent::Current,
+            },
+            intent: candidate.intent,
+            distance: candidate.distance,
+            directional_rows,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1031,76 +1074,75 @@ fn color_window(scans: &[Scan], retained: &[HlodNode], grant: usize) -> Vec<Fore
 
 fn directional_window(
     color: &[Scan],
-    shadow: &[Scan],
+    shadow: &[Vec<Candidate>],
     retained: &[HlodNode],
     tried: &BTreeSet<HlodNode>,
     turn: &mut usize,
     grant: usize,
     mut dependencies: impl FnMut(HlodNode) -> Option<Vec<HlodNode>>,
-) -> Option<(Vec<ForestTierRequest>, HlodNode)> {
-    for offset in 0..shadow.len() {
-        let slot = (*turn + offset) % shadow.len();
-        let Some(candidate) = shadow[slot]
-            .candidates
+) -> Option<(Vec<ForestTierRequest>, Vec<Candidate>)> {
+    if shadow.is_empty() {
+        return None;
+    }
+    let color_current = color.iter().any(|scan| {
+        scan.candidates
             .iter()
-            .filter(|candidate| !tried.contains(&candidate.request.node))
-            .max_by(|left, right| {
-                left.directional_rows
-                    .cmp(&right.directional_rows)
-                    .then_with(|| distance_order(right, left))
-            })
-        else {
-            continue;
-        };
-        let root = candidate.request.node;
-        let children = root.children()?;
-        // Cook the same complete slab basis as the stable root. The renderer
-        // can keep finer groups when a whole 1024 m plan exceeds its row limit.
-        let mut window = DependencyWindow::default();
-        let color_current = color.iter().any(|scan| {
-            scan.candidates
+            .any(|candidate| candidate.request.intent == ForestTierIntent::Current)
+    });
+    let limit = grant.saturating_sub(usize::from(color_current));
+    let mut window = DependencyWindow::default();
+    let mut selected = Vec::<Candidate>::new();
+    let mut ranked = shadow
+        .iter()
+        .map(|candidates| {
+            let mut ordered = candidates
                 .iter()
-                .any(|candidate| candidate.request.intent == ForestTierIntent::Current)
-        });
-        let limit = grant.saturating_sub(usize::from(color_current));
-        let complete = children.into_iter().all(|node| {
-            window.offer(
-                ForestTierRequest {
-                    node,
-                    ..candidate.request
-                },
-                limit,
-                &mut dependencies,
-            )
-        });
-        if !complete {
-            // Smaller authored work grants can prepare disjoint leaves using
-            // the ordinary source for every unresolved sibling.
-            window = DependencyWindow::default();
-            for node in children
-                .into_iter()
-                .flat_map(|child| child.children().unwrap())
-            {
-                window.offer(
-                    ForestTierRequest {
-                        node,
-                        ..candidate.request
-                    },
-                    limit,
-                    &mut dependencies,
-                );
-            }
-            if window.offers.is_empty() {
-                continue;
+                .copied()
+                .filter(|candidate| !tried.contains(&candidate.request.node))
+                .collect::<Vec<_>>();
+            ordered.sort_unstable_by(|left, right| {
+                right
+                    .directional_rows
+                    .cmp(&left.directional_rows)
+                    .then_with(|| right.request.node.level().cmp(&left.request.node.level()))
+                    .then_with(|| distance_order(left, right))
+            });
+            ordered.into_iter()
+        })
+        .collect::<Vec<_>>();
+    loop {
+        let mut added = false;
+        let start = *turn;
+        for offset in 0..ranked.len() {
+            let slot = (start + offset) % ranked.len();
+            let next = ranked[slot].find(|candidate| {
+                let node = candidate.request.node;
+                !selected.iter().any(|other| {
+                    let other = other.request.node;
+                    is_in_tier(node, other) || is_in_tier(other, node)
+                }) && window.offer(candidate.request, limit, &mut dependencies)
+            });
+            if let Some(next) = next {
+                selected.push(next);
+                *turn = (slot + 1) % ranked.len();
+                added = true;
             }
         }
-        extend_views(color, retained, |candidate| {
-            window.offer(candidate.request, grant, &mut dependencies)
-        });
-        *turn = (slot + 1) % shadow.len();
-        return Some((window.offers, root));
+        if !added || window.nodes.len() == limit {
+            break;
+        }
     }
-    None
+    if selected.is_empty() {
+        return None;
+    }
+    extend_views(color, retained, |candidate| {
+        window.offer(candidate.request, grant, &mut dependencies)
+    });
+    Some((window.offers, selected))
+}
+
+pub(crate) fn is_in_tier(node: HlodNode, tier: HlodNode) -> bool {
+    std::iter::successors(Some(node), |node| node.parent()).any(|node| node == tier)
 }
 
 #[derive(Default)]
@@ -1322,108 +1364,67 @@ mod tests {
     }
 
     #[test]
-    fn heavy_stable_roots_from_independent_views_advance_with_current_color_work() {
+    fn a_shared_window_admits_independent_directional_tiers_and_current_color() {
         let policy = mundus_cook::hlod::forest_tiers::ForestTierPolicy::from_bytes(include_bytes!(
             "../../../../data/coastal-forest-tiers/settings/forest-tiers.json"
         ))
         .unwrap();
-        let grant = policy.max_nodes();
-        let wide_color = candidate(Cell1024, 0, Current, 4100.);
-        let color = (20..60).map(|x| candidate(Cell256, x, Current, 700. + x as f64));
-        let mut c2 = candidate(Cell1024, 30, Current, 4200.);
-        c2.directional_rows = 24_000;
-        let mut c3 = candidate(Cell1024, 60, Current, 7100.);
-        c3.directional_rows = 28_000;
-        let mut closer = candidate(Cell1024, 31, Current, 1500.);
-        closer.directional_rows = 1_000;
-        let scans = [
-            Scan {
-                candidates: std::iter::once(wide_color).chain(color).collect(),
+        let color = candidate(Cell256, 2, Current, 700.);
+        let mut c2 = candidate(Cell512, 23, Current, 1500.);
+        c2.directional_rows = 1700;
+        let mut c3 = candidate(Cell1024, 3, Current, 4100.);
+        c3.directional_rows = 5700;
+        let sibling = candidate(Cell256, 27, Current, 800.);
+        let overlapping = candidate(Cell512, 7, Current, 1500.);
+        let (offered, selected) = directional_window(
+            &[Scan {
+                candidates: vec![color],
                 ..default()
-            },
-            Scan::default(),
-            Scan {
-                candidates: vec![closer, c2],
-                ..default()
-            },
-            Scan {
-                candidates: vec![c3],
-                ..default()
-            },
-        ];
-        let mut turn = 0;
-        let mut tried = BTreeSet::new();
-        let mut retained = Vec::new();
-        for expected in [c2, c3, closer] {
-            let (offered, root) = directional_window(
-                &scans[..2],
-                &scans[2..],
-                &retained,
-                &tried,
-                &mut turn,
-                grant,
-                |node| policy.dependency_window([node]).ok(),
-            )
-            .unwrap();
-            assert_eq!(root, expected.request.node);
-            assert_eq!(
-                offered[..4].iter().map(|r| r.node).collect::<Vec<_>>(),
-                root.children().unwrap()
-            );
-            assert!(
-                offered
-                    .iter()
-                    .any(|r| scans[0].candidates.iter().any(|c| c.request == *r))
-            );
-            assert!(!offered.contains(&wide_color.request));
-            let dependencies = policy
-                .dependency_window(offered.iter().map(|request| request.node))
-                .unwrap();
-            assert_eq!(dependencies.len(), grant);
-            tried.insert(root);
-            retained = offered.iter().map(|r| r.node).collect();
-            retained.sort_unstable();
-        }
+            }],
+            &[vec![c2, sibling], vec![c3, overlapping]],
+            &[],
+            &BTreeSet::new(),
+            &mut 0,
+            policy.max_nodes(),
+            |node| policy.dependency_window([node]).ok(),
+        )
+        .unwrap();
+        let nodes = |candidates: &[Candidate]| {
+            candidates
+                .iter()
+                .map(|candidate| candidate.request.node)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(nodes(&selected), nodes(&[c2, c3, sibling]));
+        assert_eq!(
+            offered,
+            [c2.request, c3.request, sibling.request, color.request]
+        );
         assert!(
-            directional_window(
-                &scans[..2],
-                &scans[2..],
-                &[],
-                &tried,
-                &mut turn,
-                grant,
-                |_| None
-            )
-            .is_none()
+            policy
+                .dependency_window(offered.iter().map(|request| request.node))
+                .unwrap()
+                .len()
+                <= policy.max_nodes()
         );
     }
 
     #[test]
-    fn a_small_grant_uses_disjoint_slabs_and_counts_a_shared_color_leaf_once() {
+    fn a_small_grant_uses_the_ready_child_when_the_wide_tier_will_not_fit() {
         let policy = mundus_cook::hlod::forest_tiers::ForestTierPolicy::from_bytes(include_bytes!(
             "../../../../data/coastal-forest-tiers/settings/forest-tiers.json"
         ))
         .unwrap();
-        let wide = candidate(Cell1024, 0, Current, 4100.);
-        let leaf = candidate(Cell256, 0, Current, 700.);
-        let scans = [
-            Scan {
-                candidates: vec![leaf],
+        let mut wide = candidate(Cell1024, 1, Current, 4100.);
+        wide.directional_rows = 21;
+        let leaf = candidate(Cell256, 4, Current, 700.);
+        let color = candidate(Cell256, 0, Near, 250.);
+        let (offered, selected) = directional_window(
+            &[Scan {
+                candidates: vec![color],
                 ..default()
-            },
-            Scan::default(),
-            Scan {
-                candidates: vec![wide],
-                ..default()
-            },
-            Scan {
-                candidates: vec![wide],
-                ..default()
-            },
-        ];
-        let (offered, root) = directional_window(
-            &scans[..2],
-            &scans[2..],
+            }],
+            &[vec![wide, leaf], vec![wide]],
             &[],
             &BTreeSet::new(),
             &mut 0,
@@ -1431,16 +1432,9 @@ mod tests {
             |node| policy.dependency_window([node]).ok(),
         )
         .unwrap();
-        assert_eq!(root, wide.request.node);
-        assert_eq!(
-            offered
-                .iter()
-                .filter(|request| **request == leaf.request)
-                .count(),
-            1
-        );
-        assert_eq!(offered.len(), 4);
-        assert!(offered.iter().all(|r| r.node.level() == Cell256));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].request, leaf.request);
+        assert_eq!(offered, [leaf.request, color.request]);
     }
 
     #[test]

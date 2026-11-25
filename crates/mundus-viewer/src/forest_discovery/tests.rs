@@ -86,6 +86,38 @@ fn directional_discovery_visits_an_off_eye_heavy_root_with_no_color_budget() {
 }
 
 #[test]
+fn directional_subtrees_leave_unready_and_outside_siblings_in_stock() {
+    let ready_near = shard([24, 0], 0, 6200.0, 6210.0);
+    let same_branch = shard([25, 0], 0, 6450.0, 6460.0);
+    let unready = shard([26, 0], 0, 6700.0, 6710.0);
+    let outside = shard([27, 0], 0, 6950.0, 6960.0);
+    let index = index([ready_near, same_branch, unready, outside]).unwrap();
+    let root = HlodNode::new(Cell1024, [6, 0]).unwrap();
+    let collect = |max_rows, all_ready: bool, clip: f32| {
+        let mut choices = BTreeMap::new();
+        index.directional_subtrees(
+            root,
+            [0.; 3],
+            max_rows,
+            |bounds| bounds.min[0] < clip,
+            |id| all_ready || id != unready.0,
+            |candidate, rows| {
+                choices.insert(candidate.node, rows);
+            },
+        );
+        choices
+    };
+    let partial = collect(20, false, 6800.);
+    assert_eq!(partial[&HlodNode::new(Cell512, [12, 0]).unwrap()], 8);
+    assert!(!partial.contains_key(&root));
+    assert!(!partial.contains_key(&HlodNode::new(Cell512, [13, 0]).unwrap()));
+    assert!(!partial.contains_key(&HlodNode::new(Cell256, [26, 0]).unwrap()));
+    assert!(!partial.contains_key(&HlodNode::new(Cell256, [27, 0]).unwrap()));
+    assert_eq!(collect(20, true, 7000.)[&root], 16);
+    assert!(!collect(15, true, 7000.).contains_key(&root));
+}
+
+#[test]
 fn preserves_canonical_shards_and_negative_root_order() {
     let first = shard([-4, -4], 0, -1030.0, -1000.0);
     let second = shard([-4, -4], 2, -1020.0, -995.0);

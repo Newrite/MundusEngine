@@ -151,13 +151,8 @@ impl MeshStream {
         Ok(())
     }
 
-    pub(crate) fn upper_forest_geometry_preparing(&self) -> bool {
-        self.forest.as_ref().is_some_and(|forest| {
-            forest
-                .upper_wanted
-                .iter()
-                .any(|tier| self.jobs.contains_key(tier))
-        })
+    pub(crate) fn upper_forest_geometry_preparing(&self, key: ForestMeshKey) -> bool {
+        self.current_forest_key(key) && self.jobs.contains_key(&key.tier)
     }
 
     fn resolve_forest_demand(

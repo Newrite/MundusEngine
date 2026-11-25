@@ -158,6 +158,10 @@ impl ForestTierStartup {
         self.job.policy.max_nodes()
     }
 
+    pub(crate) fn request_max_rows_per_node(&self) -> u64 {
+        u64::from(self.job.policy.max_rows_per_node())
+    }
+
     pub(crate) fn request_dependencies(&self, root: HlodNode) -> Option<Vec<HlodNode>> {
         self.job.policy.dependency_window([root]).ok()
     }

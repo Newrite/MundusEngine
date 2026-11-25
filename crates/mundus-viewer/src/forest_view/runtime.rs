@@ -132,6 +132,7 @@ impl ForestRuntime {
         &mut self,
         incoming: impl IntoIterator<Item = &'a ForestFrontier<PreparedMember>>,
         directional: impl IntoIterator<Item = HlodNode>,
+        shadow_leads: BTreeSet<HlodNode>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
     ) -> SourceProgress {
@@ -152,7 +153,8 @@ impl ForestRuntime {
                 self.source.share(&cut.cut.roster);
             }
         }
-        self.source.advance(&requested, &preferred, tiers, stream)
+        self.source
+            .advance(&requested, &shadow_leads, &preferred, tiers, stream)
     }
 
     pub(super) fn compose(

@@ -264,6 +264,7 @@ impl SourceProofs {
     pub(super) fn advance(
         &mut self,
         requested: &BTreeSet<HlodNode>,
+        shadow_leads: &BTreeSet<HlodNode>,
         preferred: &BTreeSet<HlodNode>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
@@ -352,7 +353,10 @@ impl SourceProofs {
                 }
             };
         }
-        let Some(&node) = preferred.iter().chain(requested)
+        let Some(&node) = shadow_leads
+            .iter()
+            .chain(preferred)
+            .chain(requested)
             .find(|node| !self.ready.contains_key(node) && !self.paused.contains_key(node))
         else {
             return if requested.len() == self.ready.len() {

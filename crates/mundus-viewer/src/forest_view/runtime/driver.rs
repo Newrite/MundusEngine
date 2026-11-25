@@ -304,7 +304,11 @@ fn update(
 ) {
     let driver = &mut *driver;
     if let Some(progress) = shadow_progress.as_deref_mut() {
-        progress.mesh_work(input.geometry.upper_forest_geometry_preparing());
+        progress.mesh_work(
+            driver
+                .models
+                .directional_preparing(&input.geometry, |node| progress.wants(node)),
+        );
     }
     let selected = input
         .startup
@@ -421,7 +425,7 @@ fn update(
 
     let mut demand = [Vec::new(), Vec::new()];
     let mut stages = Vec::new();
-    let mut coarse_directional = Vec::new();
+    let mut directional_leads = Vec::new();
     let mut completed = None;
     let mut shadow_roots = BTreeSet::new();
     let frozen_roots: BTreeSet<_> = driver
@@ -506,14 +510,27 @@ fn update(
             for roster in driver.directional.rosters(&visible) {
                 owner.source.share(roster);
             }
-            coarse_directional = shadow_demand.coarse_nodes;
+            directional_leads = shadow_demand.lead_nodes;
+            directional_leads.sort_by_key(|node| {
+                (
+                    !shadow_progress
+                        .as_ref()
+                        .is_some_and(|progress| progress.wants(*node)),
+                    std::cmp::Reverse(node.level()),
+                )
+            });
             // A current main request precedes a current mirror request. Both
             // take precedence over speculative requests in either view.
             let mut ordered = demand[0]
                 .iter()
                 .map(|&(intent, node)| (intent, 0, node))
                 .chain(demand[1].iter().map(|&(intent, node)| (intent, 1, node)))
-                .chain(shadow_demand.models.into_iter().map(|(intent, node)| (intent, 2, node)))
+                .chain(
+                    shadow_demand
+                        .models
+                        .into_iter()
+                        .map(|(intent, node)| (intent, 2, node)),
+                )
                 .collect::<Vec<_>>();
             ordered.sort_unstable();
             let mut seen = BTreeSet::new();
@@ -523,15 +540,12 @@ fn update(
                     .filter_map(|(_, _, node)| seen.insert(node).then_some(node)),
             );
             driver.models.resolve_one(
-                coarse_directional
-                    .iter()
-                    .chain(&stages)
-                    .filter_map(|&node| {
-                        Some((
-                            node,
-                            driver.canonical.get(&stable_root(node))?.basis()?.clone(),
-                        ))
-                    }),
+                directional_leads.iter().chain(&stages).filter_map(|&node| {
+                    Some((
+                        node,
+                        driver.canonical.get(&stable_root(node))?.basis()?.clone(),
+                    ))
+                }),
                 &tiers,
                 &input.geometry,
                 &input.index,
@@ -541,16 +555,33 @@ fn update(
                 .iter()
                 .flat_map(|eye| eye.roots.values())
                 .filter_map(|root| root.incoming.as_deref());
-            match owner.prepare_sources(requested, shadow_demand.slabs, &tiers, &input.stream) {
+            let preferred_shadows =
+                shadow_progress
+                    .as_ref()
+                    .map_or_else(BTreeSet::new, |progress| {
+                        shadow_demand
+                            .slabs
+                            .iter()
+                            .copied()
+                            .filter(|node| progress.wants(*node))
+                            .collect()
+                    });
+            match owner.prepare_sources(
+                requested,
+                shadow_demand.slabs,
+                preferred_shadows,
+                &tiers,
+                &input.stream,
+            ) {
                 SourceProgress::Prepared(proof) => completed = Some(proof),
                 SourceProgress::Advanced(node) => {
                     if let Some(progress) = shadow_progress.as_deref_mut() {
-                        progress.advanced(stable_root(node));
+                        progress.advanced(node);
                     }
                 }
                 SourceProgress::PagePending(node, page) => {
                     if let Some(progress) = shadow_progress.as_deref_mut() {
-                        progress.waiting_for_page(stable_root(node), page);
+                        progress.waiting_for_page(node, page);
                     }
                 }
                 _ => {}
@@ -574,14 +605,14 @@ fn update(
         });
     }
     if let Some(proof) = completed {
-        let root = stable_root(proof.node());
+        let node = proof.node();
         let bytes = proof.needed_bytes();
         let admitted = owner.admit_source(proof, &mut input.stream);
         if let Some(progress) = shadow_progress.as_deref_mut() {
             if admitted {
-                progress.advanced(root);
+                progress.advanced(node);
             } else if input.stream.forest_host_headroom() < bytes {
-                progress.waiting_for_host(root, bytes);
+                progress.waiting_for_host(node, bytes);
             }
         }
     }
@@ -617,7 +648,7 @@ fn update(
     );
     let staged = driver.models.stage_one(
         stages,
-        coarse_directional,
+        directional_leads,
         scope.room,
         &mut input.geometry,
         &mut input.stream,
@@ -628,10 +659,10 @@ fn update(
     );
     if let Some(progress) = shadow_progress.as_deref_mut() {
         if let Some(node) = staged.staged {
-            progress.advanced(stable_root(node));
+            progress.advanced(node);
         }
         if let Some(node) = staged.waiting_texture {
-            progress.texture_work(stable_root(node));
+            progress.texture_work(node);
         }
     }
 }
