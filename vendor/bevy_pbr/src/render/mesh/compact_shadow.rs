@@ -254,14 +254,34 @@ impl CompactShadowGeometry {
         view: Entity,
         mesh: AssetId<Mesh>,
         groups: &StaticMeshInstanceBuffers,
-        item: &Shadow,
+        main: MainEntity,
     ) -> Option<(AssetId<Mesh>, CompactShadowTier)> {
         let world_error = self.directional_errors.get(&view)?;
         let tier = self.generated_tier(mesh)?;
-        let group = groups.local_shadow_group(item.main_entity())?;
+        let group = groups.local_shadow_group(main)?;
         (group.source.mesh == mesh
             && f64::from(tier.surface_error) * group.max_scale <= *world_error)
             .then_some((mesh, CompactShadowTier::Generated))
+    }
+
+    /// The generated stream may win at recording, including when its already
+    /// requested pipeline finishes compiling between queueing and rendering.
+    pub(crate) fn reserves_generated_directional(
+        &self,
+        view: Entity,
+        mesh: AssetId<Mesh>,
+        main: MainEntity,
+        pipeline: CachedRenderPipelineId,
+        groups: &StaticMeshInstanceBuffers,
+    ) -> bool {
+        let key = CompactShadowKey {
+            mesh,
+            layout: CompactShadowLayout::Position,
+            tier: CompactShadowTier::Generated,
+        };
+        self.aliases.contains_key(&key)
+            && self.prepared_variant(pipeline, key.layout).is_some()
+            && self.directional_preference(view, mesh, groups, main).is_some()
     }
 
     /// Exact-geometry consumers keep the live draw when it uses a distinct
@@ -275,7 +295,7 @@ impl CompactShadowGeometry {
         material: &PreparedMaterial,
         pipelines: &PipelineCache,
     ) -> bool {
-        let Some(preferred) = self.directional_preference(view, geometry.id, groups, item) else {
+        let Some(preferred) = self.directional_preference(view, geometry.id, groups, item.main_entity()) else {
             return false;
         };
         let layout = CompactShadowLayout::Position;
@@ -468,8 +488,9 @@ impl CompactShadowGeometry {
         if material.type_id() != TypeId::of::<StandardMaterial>() {
             return None;
         }
-        let preferred =
-            groups.and_then(|groups| self.directional_preference(view, effective, groups, item));
+        let preferred = groups.and_then(|groups| {
+            self.directional_preference(view, effective, groups, item.main_entity())
+        });
         let (_, draw) = self.resolve(
             view,
             effective,

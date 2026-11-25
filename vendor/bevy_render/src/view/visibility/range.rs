@@ -53,7 +53,7 @@ impl Plugin for RenderVisibilityRangePlugin {
             .add_systems(ExtractSchedule, extract_visibility_ranges)
             .add_systems(
                 Render,
-                write_render_visibility_ranges.in_set(RenderSystems::PrepareResourcesFlush),
+                write_render_visibility_ranges.in_set(RenderSystems::PrepareViews),
             );
     }
 }

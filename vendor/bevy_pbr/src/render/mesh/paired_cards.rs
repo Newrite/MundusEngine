@@ -123,6 +123,7 @@ impl IndexBudget {
 /// Frame-local selections backed by immutable, source-identified GPU index buffers.
 #[derive(Resource, Default)]
 pub struct PairedShadowCards {
+    queue_candidates: Option<HashSet<(RetainedViewEntity, AssetId<Mesh>)>>,
     primary_bind_at_draw: bool,
     primary: Option<(Entity, AssetId<Mesh>)>,
     direct: [DirectCards; 3],
@@ -168,6 +169,21 @@ fn qualifies(desc: &RenderPipelineDescriptor) -> bool {
 }
 
 impl PairedShadowCards {
+    /// Declare the complete possible ownership before queueing. The late phase
+    /// narrows these nominations to ready binaries, buffers, and current bins.
+    pub fn declare_queue_candidates(
+        &mut self,
+        candidates: impl IntoIterator<Item = (RetainedViewEntity, AssetId<Mesh>)>,
+    ) {
+        let set = self.queue_candidates.get_or_insert_with(Default::default);
+        set.clear();
+        set.extend(candidates);
+    }
+
+    pub(crate) fn may_own_at_draw(&self, view: RetainedViewEntity, mesh: AssetId<Mesh>) -> bool {
+        self.queue_candidates.as_ref().is_none_or(|set| set.contains(&(view, mesh)))
+    }
+
     /// Cached alternate used by the paired card draw when it is ready.
     pub fn cached_variant(&self, stock: CachedRenderPipelineId) -> Option<CachedRenderPipelineId> {
         Some(self.variants.get(&stock)?.cached)
@@ -497,6 +513,30 @@ impl<'a> CardDraw<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_declared_meshes_in_the_same_physical_view_wait_for_late_cards() {
+        let mut world = World::new();
+        let sun = world.spawn_empty().id().into();
+        let eye = world.spawn_empty().id().into();
+        let mirror = world.spawn_empty().id().into();
+        let c2 = RetainedViewEntity::new(sun, Some(eye), 2);
+        let c3 = RetainedViewEntity::new(sun, Some(eye), 3);
+        let reflected = RetainedViewEntity::new(sun, Some(mirror), 3);
+        let mesh = AssetId::default();
+        let other = AssetId::Uuid {
+            uuid: bevy_asset::uuid::Uuid::from_u128(42),
+        };
+        let mut cards = PairedShadowCards::default();
+        assert!(cards.may_own_at_draw(c2, mesh));
+        cards.declare_queue_candidates([(c2, mesh), (reflected, other)]);
+        assert!(cards.may_own_at_draw(c2, mesh));
+        assert!(cards.may_own_at_draw(reflected, other));
+        assert!(!cards.may_own_at_draw(c3, mesh));
+        assert!(!cards.may_own_at_draw(c2, other));
+        cards.declare_queue_candidates([]);
+        assert!(!cards.may_own_at_draw(c2, mesh));
+    }
 
     #[test]
     fn strict_scopes_defer_only_their_views_and_leave_legacy_c3_policy_available() {

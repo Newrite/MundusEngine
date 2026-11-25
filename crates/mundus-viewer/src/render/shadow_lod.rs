@@ -175,10 +175,12 @@ pub(crate) fn install(
     }
     app.sub_app_mut(RenderApp)
         .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
-    if policy.far_cascade_lods {
+    if policy.far_cascade_lods || spatial_shadows {
         app.sub_app_mut(RenderApp)
-            .add_systems(Render, prepare_main_far.in_set(SelectPrimaryShadowLod).after(prepare))
-            .add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
+            .add_systems(Render, prepare_main_far.in_set(SelectPrimaryShadowLod).after(prepare));
+    }
+    if policy.far_cascade_lods {
+        app.sub_app_mut(RenderApp).add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
     }
     if policy.has_paired_mask() {
         app.sub_app_mut(RenderApp)
@@ -223,6 +225,8 @@ fn extract(
     capture: Extract<Option<Res<crate::spawn_capture::SpawnCapture>>>,
     mut refinement: Option<ResMut<near_receiver::NearReceiverRefinement>>,
     mut candidates: ResMut<Candidates>,
+    receivers: Extract<Query<&PlanarWaterReceiver>>,
+    mut cards: Option<ResMut<PairedShadowCards>>,
 ) {
     let c = &mut *candidates;
     c.assets.clear();
@@ -285,6 +289,24 @@ fn extract(
                 },
             )
         }));
+    if let Some(cards) = cards.as_deref_mut() {
+        let Some((eye, sun)) = c.camera_sun else {
+            cards.declare_queue_candidates([]);
+            return;
+        };
+        let scope = |camera: Entity, cascade| {
+            bevy::render::view::RetainedViewEntity::new(sun.into(), Some(camera.into()), cascade)
+        };
+        let mirror = receivers.get(eye).ok().filter(|link| link.0.eye == eye)
+            .map(|link| link.0.mirror);
+        let main_c2 = c.paired_c2.iter().map(|&mesh| (scope(eye, 2), mesh));
+        let main_c3 = c.paired_c3.iter().copied().chain(c.paired)
+            .map(|mesh| (scope(eye, 3), mesh));
+        let mirror_c3 = c.paired_mirror_c3.iter()
+            .filter_map(|&mesh| Some((scope(mirror?, 3), mesh)));
+        cards.declare_queue_candidates(main_c2.chain(main_c3).chain(mirror_c3)
+            .filter(|(_, mesh)| c.paired_sources.contains_key(mesh)));
+    }
 }
 
 fn stage_primary_cards(world: &World, c: &Candidates, cards: &mut PairedShadowCards) {
@@ -620,7 +642,6 @@ fn prepare_main_far(
     world.resource_scope(|world, mut choices: Mut<StaticMeshShadowLods>| {
         let c = world.resource::<Candidates>();
         let Some((main, sun)) = c.camera_sun else { return };
-        if c.assets.is_empty() { return; }
         if let Some(camera) = cameras.iter(world).find(|(_, view, _, _)| owns_camera(view.retained_view_entity, main)) {
             select_far_cascades(world, c, &mut choices, camera, sun, 2..=2);
         }
@@ -657,7 +678,11 @@ fn select_far_cascades(world: &World, c: &Candidates, choices: &mut StaticMeshSh
     let meshes = world.resource::<RenderAssets<RenderMesh>>();
     let allocator = world.resource::<MeshAllocator>();
     for (view, texel) in far_cascades(world, camera, sun, indices) {
-        if choices.add_view(view) { select_view(c, choices, view, texel, meshes, allocator); }
+        // An empty current map explicitly leaves this eye's C2 on its source
+        // meshes when the spatial selector owns the cut but Asset LOD is off.
+        if choices.add_view(view) && c.policy.far_cascade_lods {
+            select_view(c, choices, view, texel, meshes, allocator);
+        }
     }
 }
 

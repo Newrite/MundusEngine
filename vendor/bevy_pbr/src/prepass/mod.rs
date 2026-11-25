@@ -103,6 +103,9 @@ impl Plugin for PrepassPipelinePlugin {
             .add_systems(
                 Render,
                 prepare_prepass_view_bind_group.in_set(RenderSystems::PrepareBindGroups),
+                prepare_no_motion_prepass_view_bind_group
+                    .after(bevy_render::view::prepare_view_uniforms)
+                    .before(RenderSystems::Queue),
             )
             .init_gpu_resource::<SpecializedMeshPipelines<PrepassPipelineSpecializer>>();
     }
@@ -837,6 +840,7 @@ pub struct PreviousTemporalJitter {
 pub struct PrepassViewBindGroup {
     pub motion_vectors: Option<BindGroup>,
     pub no_motion_vectors: Option<BindGroup>,
+    pub(crate) no_motion_frame: Option<u32>,
     pub empty_bind_group: BindGroup,
 }
 
@@ -854,8 +858,37 @@ pub fn init_prepass_view_bind_group(
     commands.insert_resource(PrepassViewBindGroup {
         motion_vectors: None,
         no_motion_vectors: None,
+        no_motion_frame: None,
         empty_bind_group,
     });
+}
+
+fn prepare_no_motion_prepass_view_bind_group(
+    render_device: Res<RenderDevice>,
+    pipeline_cache: Res<PipelineCache>,
+    prepass_pipeline: Res<PrepassPipeline>,
+    view_uniforms: Res<ViewUniforms>,
+    globals_buffer: Res<GlobalsBuffer>,
+    visibility_ranges: Res<RenderVisibilityRanges>,
+    mut prepass_view_bind_group: ResMut<PrepassViewBindGroup>,
+) {
+    prepass_view_bind_group.no_motion_frame = None;
+    if let (Some(view_binding), Some(globals_binding), Some(visibility_ranges_buffer)) = (
+        view_uniforms.uniforms.binding(),
+        globals_buffer.buffer.binding(),
+        visibility_ranges.buffer().buffer(),
+    ) {
+        prepass_view_bind_group.no_motion_vectors = Some(render_device.create_bind_group(
+            "prepass_view_no_motion_vectors_bind_group",
+            &pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_no_motion_vectors),
+            &BindGroupEntries::with_indices((
+                (0, view_binding),
+                (1, globals_binding),
+                (14, visibility_ranges_buffer.as_entire_binding()),
+            )),
+        ));
+        prepass_view_bind_group.no_motion_frame = view_uniforms.prepared_frame;
+    }
 }
 
 pub fn prepare_prepass_view_bind_group(
@@ -873,16 +906,6 @@ pub fn prepare_prepass_view_bind_group(
         globals_buffer.buffer.binding(),
         visibility_ranges.buffer().buffer(),
     ) {
-        prepass_view_bind_group.no_motion_vectors = Some(render_device.create_bind_group(
-            "prepass_view_no_motion_vectors_bind_group",
-            &pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_no_motion_vectors),
-            &BindGroupEntries::with_indices((
-                (0, view_binding.clone()),
-                (1, globals_binding.clone()),
-                (14, visibility_ranges_buffer.as_entire_binding()),
-            )),
-        ));
-
         if let Some(previous_view_uniforms_binding) = previous_view_uniforms.uniforms.binding() {
             prepass_view_bind_group.motion_vectors = Some(render_device.create_bind_group(
                 "prepass_view_motion_vectors_bind_group",

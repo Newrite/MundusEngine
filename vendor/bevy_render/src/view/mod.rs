@@ -206,7 +206,9 @@ impl Plugin for ViewPlugin {
                         .after(prepare_windows)
                         .after(crate::render_asset::prepare_assets::<GpuImage>)
                         .ambiguous_with(crate::camera::sort_cameras), // doesn't use `sorted_camera_index_for_target`
-                    prepare_view_uniforms.in_set(RenderSystems::PrepareResources),
+                    prepare_view_uniforms
+                        .after(RenderSystems::PrepareViews)
+                        .before(RenderSystems::Queue),
                     collect_visible_cpu_culled_entities.in_set(RenderSystems::PrepareAssets),
                 ),
             );
@@ -760,6 +762,8 @@ pub struct ViewUniform {
 #[derive(Resource)]
 pub struct ViewUniforms {
     pub uniforms: DynamicUniformBuffer<ViewUniform>,
+    /// Frame in which all current extracted views received an offset into this allocation.
+    pub prepared_frame: Option<u32>,
 }
 
 impl FromWorld for ViewUniforms {
@@ -774,7 +778,7 @@ impl FromWorld for ViewUniforms {
             uniforms.add_usages(BufferUsages::STORAGE);
         }
 
-        Self { uniforms }
+        Self { uniforms, prepared_frame: None }
     }
 }
 
@@ -1218,6 +1222,7 @@ pub fn prepare_view_uniforms(
     }
     let view_iter = views.iter();
     let view_count = view_iter.len();
+    view_uniforms.prepared_frame = None;
     let Some(mut writer) =
         view_uniforms
             .uniforms
@@ -1342,6 +1347,8 @@ pub fn prepare_view_uniforms(
         }
         commands.entity(entity).insert(view_uniforms);
     }
+    drop(writer);
+    view_uniforms.prepared_frame = Some(frame_count.0);
 }
 
 #[derive(Clone)]

@@ -557,6 +557,13 @@ mod tests {
         lods.begin(8, Some(eye));
         assert_eq!(lods.queue_candidate(eye, 8, source), Some(source));
         assert_eq!(lods.queue_candidate(mirror, 8, source), None);
+        // A source-only main C2 is a sealed current choice in its own view.
+        let c2 = world.spawn_empty().id();
+        assert!(lods.add_view(c2));
+        assert_eq!(lods.queue_candidate(c2, 8, source), Some(source));
+        assert_eq!(lods.candidates(c2).count(), 0);
+        assert_eq!(lods.queue_candidate(mirror, 8, source), None);
+        assert_eq!(lods.queue_candidate(c2, 9, source), None);
         assert_eq!(lods.queue_candidate(eye, 9, source), None);
     }
 

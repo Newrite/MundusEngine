@@ -39,11 +39,30 @@ struct Selection {
 }
 
 pub(crate) struct View {
-    frame: u32,
-    committed: bool,
+    ownership: Ownership,
+    view_group: BindGroup,
+    view_offset: u32,
+    empty_group: BindGroup,
     pub(crate) covered: Arc<CoveredShadowCasters>,
     selections: MainEntityHashMap<Selection>,
+}
+
+struct Ownership {
+    frame: u32,
+    committed: bool,
     refused: Vec<Arc<ForestDirectionalReceipt>>,
+}
+
+impl Ownership {
+    fn commit(&mut self, frame: u32, available: bool) -> bool {
+        self.committed = self.frame == frame && available;
+        if self.committed {
+            for receipt in &self.refused {
+                receipt.refuse(frame);
+            }
+        }
+        self.committed
+    }
 }
 
 impl View {
@@ -77,7 +96,7 @@ impl View {
             .filter(|s| s.issued.load(Ordering::Acquire))
             .map(|s| s.receipt.clone())
             .collect();
-        let frame = self.frame;
+        let frame = self.ownership.frame;
         if tracing::enabled!(tracing::Level::DEBUG) {
             let omitted_indices = self.selections.values()
                 .filter(|s| s.issued.load(Ordering::Acquire))
@@ -124,18 +143,12 @@ impl QueuedDirectionalForest {
     pub(crate) fn committed(&self, view: Entity, frame: u32) -> Option<&View> {
         self.0
             .get(&view)
-            .filter(|plan| plan.frame == frame && plan.committed)
+            .filter(|plan| plan.ownership.frame == frame && plan.ownership.committed)
     }
 
     pub(crate) fn commit(&mut self, view: Entity, frame: u32, available: bool) -> Option<&View> {
-        let plan = self.0.get_mut(&view).filter(|plan| plan.frame == frame)?;
-        plan.committed = available;
-        if available {
-            for receipt in &plan.refused {
-                receipt.refuse(frame);
-            }
-        }
-        available.then_some(plan)
+        let plan = self.0.get_mut(&view)?;
+        plan.ownership.commit(frame, available).then_some(plan)
     }
 
     pub(crate) fn prepare(world: &mut World) {
@@ -202,6 +215,12 @@ impl QueuedDirectionalForest {
             .offers_for(stamp.retained, stamp.clip_from_world)
             .peekable();
         offers.peek()?;
+        let prepass_bindings = world.get_resource::<PrepassViewBindGroup>()?;
+        if prepass_bindings.no_motion_frame != Some(stamp.frame) {
+            return None;
+        }
+        let view_offset = world.get::<ViewUniformOffset>(stamp.view)?.offset;
+        let view_group = prepass_bindings.no_motion_vectors.as_ref()?;
         let lods = world.get_resource::<StaticMeshShadowLods>();
         if lods.is_some_and(|lods| lods.primary_current(stamp.view, stamp.frame))
             && world.contains_resource::<LateDirectionalShadowRefinement>()
@@ -241,9 +260,7 @@ impl QueuedDirectionalForest {
             .get_resource::<PrepassPipeline>()?
             .default_prepass_shader
             .id();
-        let empty = &world
-            .get_resource::<PrepassViewBindGroup>()?
-            .empty_bind_group;
+        let empty = &prepass_bindings.empty_bind_group;
         let mut covered = CoveredShadowCasters::default();
         let mut selections = MainEntityHashMap::default();
         let mut refused = Vec::new();
@@ -326,6 +343,27 @@ impl QueuedDirectionalForest {
                                 None => member.source.mesh,
                             };
                             let mesh = meshes.get(effective)?;
+                            let has_stock_override = match first.alpha {
+                                ForestDirectionalAlpha::Opaque => world
+                                    .get_resource::<crate::CompactShadowGeometry>()
+                                    .is_some_and(|owner| {
+                                        owner.reserves_generated_directional(
+                                            stamp.view,
+                                            effective,
+                                            member.main,
+                                            batch.pipeline,
+                                            models,
+                                        )
+                                    }),
+                                ForestDirectionalAlpha::Mask { .. } => world
+                                    .get_resource::<PairedShadowCards>()
+                                    .is_some_and(|cards| {
+                                        cards.may_own_at_draw(stamp.retained, effective)
+                                    }),
+                            };
+                            if has_stock_override {
+                                return None;
+                            }
                             let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info
                             else {
                                 return None;
@@ -464,11 +502,16 @@ impl QueuedDirectionalForest {
             }
         }
         (!selections.is_empty()).then(|| View {
-            frame: stamp.frame,
-            committed: false,
+            ownership: Ownership {
+                frame: stamp.frame,
+                committed: false,
+                refused,
+            },
+            view_group: view_group.clone(),
+            view_offset,
+            empty_group: empty.clone(),
             covered: Arc::new(covered),
             selections,
-            refused,
         })
     }
 }
@@ -479,63 +522,49 @@ mod tests {
 
     #[test]
     fn only_current_hlod_ownership_reports_a_rejected_selection() {
-        let entity = World::new().spawn_empty().id();
         let receipt = Arc::new(ForestDirectionalReceipt::default());
-        let mut plans = QueuedDirectionalForest::default();
-        plans.0.insert(
-            entity,
-            View {
-                frame: 17,
-                committed: false,
-                covered: Arc::default(),
-                selections: Default::default(),
-                refused: vec![receipt.clone()],
-            },
-        );
-        assert!(plans.commit(entity, 16, true).is_none());
-        assert!(plans.commit(entity, 17, false).is_none());
+        let mut owner = Ownership {
+            frame: 17,
+            committed: false,
+            refused: vec![receipt.clone()],
+        };
+        assert!(!owner.commit(16, true));
+        assert!(!owner.commit(17, false));
         assert_eq!(receipt.refusal_frame(), None);
-        assert!(plans.commit(entity, 17, true).is_some());
+        assert!(owner.commit(17, true));
         assert_eq!(receipt.refusal_frame(), Some(17));
     }
 }
 
-/// A regular non-mesh phase item can own several indexed ranges. Only the
-/// stock view binding and its dynamic offset depend on post-queue preparation.
+/// A regular non-mesh phase item owns its ready view binding and indexed ranges.
 pub(crate) struct DrawQueuedDirectionalForest;
 impl RenderCommand<Shadow> for DrawQueuedDirectionalForest {
-    type Param = (
-        SRes<QueuedDirectionalForest>,
-        SRes<PrepassViewBindGroup>,
-        SRes<FrameCount>,
-    );
-    type ViewQuery = (Entity, &'static ViewUniformOffset);
+    type Param = (SRes<QueuedDirectionalForest>, SRes<FrameCount>);
+    type ViewQuery = Entity;
     type ItemQuery = ();
 
     fn render<'w>(
         item: &Shadow,
-        (view, offset): (Entity, &'w ViewUniformOffset),
+        view: Entity,
         _: Option<()>,
-        (plans, prepass, frame): SystemParamItem<'w, '_, Self::Param>,
+        (plans, frame): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some(selection) = plans
-            .into_inner()
-            .committed(view, frame.0)
-            .and_then(|plan| plan.selections.get(&item.main_entity()))
-            .filter(|s| s.carrier.0 == item.entity())
-        else {
+        let Some(plan) = plans.into_inner().committed(view, frame.0) else {
             return RenderCommandResult::Skip;
         };
-        let prepass = prepass.into_inner();
-        let Some(view_group) = prepass.no_motion_vectors.as_ref() else {
+        let Some(selection) = plan
+            .selections
+            .get(&item.main_entity())
+            .filter(|s| s.carrier.0 == item.entity())
+        else {
             return RenderCommandResult::Skip;
         };
         pass.with_forest_proxy_draws(|pass| {
             for draw in &selection.draws {
                 pass.set_item_pipeline(draw.pipeline_id, &draw.pipeline);
-                pass.set_bind_group(0, view_group, &[offset.offset]);
-                pass.set_bind_group(1, &prepass.empty_bind_group, &[]);
+                pass.set_bind_group(0, &plan.view_group, &[plan.view_offset]);
+                pass.set_bind_group(1, &plan.empty_group, &[]);
                 pass.set_bind_group(2, &draw.model, &[]);
                 pass.set_bind_group(3, &draw.material, &[]);
                 pass.set_vertex_buffer(0, draw.vertex.slice(draw.vertex_offset..));

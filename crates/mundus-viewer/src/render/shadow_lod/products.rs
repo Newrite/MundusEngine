@@ -55,8 +55,7 @@ pub(crate) fn install(app: &mut App, paths: Paths, directional_error_texels: f32
             Render,
             publish
                 .in_set(PublishCompactShadow)
-                .after(RenderSystems::Prepare)
-                .before(RenderSystems::Render),
+                .in_set(RenderSystems::PrepareViews),
         );
 }
 

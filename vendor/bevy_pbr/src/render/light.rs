@@ -2885,8 +2885,14 @@ pub fn queue_shadows(
         static_coverage.keep(extracted_view_light.retained_view_entity);
         // A carrier can be a covered source in a different incoming selection.
         // Remove its old custom item even if the source coverage itself is identical.
+        let mut previous_spatial_items_removed = 0;
         if let Some(carriers) = previous_carriers.remove(&extracted_view_light.retained_view_entity) {
-            for main in carriers { shadow_phase.remove(main); }
+            for main in carriers {
+                if shadow_phase.queued_batch(main).is_some() {
+                    shadow_phase.remove(main);
+                    previous_spatial_items_removed += 1;
+                }
+            }
         }
         let Some(view_specialized_material_pipeline_cache) =
             specialized_material_pipeline_cache.get(&extracted_view_light.retained_view_entity)
@@ -2959,7 +2965,7 @@ pub fn queue_shadows(
         let mut queue = |render_entity, main_entity| {
             if directional_shadow_source::covered(coverage.map(|map| &**map), main_entity, render_entity) {
                 skipped += 1;
-                return;
+                return false;
             }
             match queue_inputs.classify(
                 main_entity,
@@ -2979,29 +2985,34 @@ pub fn queue_shadows(
                         kind = BinnedRenderPhaseType::NonMesh;
                     }
                     shadow_phase.add(batch, bin, (render_entity, main_entity), uniform, kind);
+                    true
                 }
                 StockShadowQueueResult::Pending => {
                     pending.insert((render_entity, main_entity));
+                    false
                 }
-                StockShadowQueueResult::Ineligible => {}
+                StockShadowQueueResult::Ineligible => false,
             }
         };
 
         // Normal visibility and material deltas still drive the stock phase.
         // Coverage withdrawal also requeues unchanged visible entity pairs.
+        let mut restored_visible = 0_usize;
+        let mut restored_queued = 0_usize;
         for (&render_entity, &main_entity) in dirty_specializations.iter_to_queue(
             extracted_view_light.retained_view_entity,
             visible_entities,
             &view_pending_shadow_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         ) {
-            restored.remove(&main_entity);
-            queue(render_entity, main_entity);
+            let was_restored = restored.remove(&main_entity).is_some();
+            let added = queue(render_entity, main_entity);
+            restored_visible += usize::from(was_restored);
+            restored_queued += usize::from(was_restored && added);
         }
-        let mut restored_visible = 0_usize;
         for (&main, &render) in restored.iter() {
             if visible_entities.entity_pair_is_visible(render, main) {
-                queue(render, main);
+                restored_queued += usize::from(queue(render, main));
                 restored_visible += 1;
             }
         }
@@ -3016,7 +3027,8 @@ pub fn queue_shadows(
                 generation = ?ready.map(|(_, generation)| generation.revision),
                 approximate_forest = forest_coverage.is_some(), spatial_sources_excluded = spatial.map_or(0, |p| p.covered.len()),
                 spatial_phase_items = spatial.map_or(0, |p| p.carriers().count()),
-                removed_binned, skipped, restored_visible, "directional C{cascade} source queue");
+                previous_spatial_items_removed, removed_binned, skipped, restored_visible, restored_queued,
+                "directional C{cascade} source queue");
         }
     }
     static_coverage.finish();
