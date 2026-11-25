@@ -3691,8 +3691,12 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let lattice = lattice.filter(|_| clear && !occlusion_culling);
     let measure_forest = (forest.is_some() || queued_forest.is_some())
         && tracing::enabled!(tracing::Level::DEBUG);
+    let measure_directional = !IS_LATE
+        && world.contains_resource::<RawGpuPassSpans>()
+        && matches!(world.get::<LightEntity>(view_light_entity), Some(LightEntity::Directional { .. }))
+        && tracing::enabled!(tracing::Level::DEBUG);
     let measure_commands = census || observe_items || measure_static_residual
-        || lattice.is_some() || measure_forest;
+        || lattice.is_some() || measure_forest || measure_directional;
     if measure_commands {
         render_pass.start_draw_census();
     }
@@ -3853,6 +3857,16 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let counts = measure_commands
         .then(|| render_pass.end_draw_census())
         .flatten();
+    if measure_directional && let Some(counts) = &counts {
+        tracing::debug!(frame = world.resource::<FrameCount>().0, view = ?view_light_entity,
+            cascade = extracted_light_view.retained_view_entity.subview_index,
+            physical_draws = counts.draws, direct_draws = counts.direct_draws,
+            raw_pass_accesses = counts.raw_accesses,
+            direct_index_references = counts.direct_index_references,
+            direct_vertex_references = counts.direct_vertex_references,
+            seeded = static_depth.is_some(), complete = result.is_ok(),
+            "directional shadow pass census");
+    }
     if result.is_ok() && let (Some(forest), Some(counts)) = (&forest, &counts) {
         let atlas_seed_draws = u64::from(static_depth.is_some());
         tracing::debug!(frame = world.resource::<FrameCount>().0, ?view_light_entity,
