@@ -1,4 +1,6 @@
-# Инвентаризация локальной установки
+# Deferred import scope
+
+The world milestone is deferred. The inventory below records the local installation examined during the foundation stage. Verify the installation and regenerate hashes before using it as an import input. See [requirements](requirements.md#import-and-world-identity).
 
 По указанному в цели пути `S:\SteamLib\steamapps\common\Skyrim AE`
 доступен `SkyrimSE.exe` версии файла и продукта `1.6.1170.0`. Рядом
