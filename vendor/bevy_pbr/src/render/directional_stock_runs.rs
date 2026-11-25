@@ -249,7 +249,12 @@ pub(crate) fn render_directional_stock_runs<'w>(
         return None;
     }
     let pipelines = draws.pipelines?;
-    let started = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
+    let observing = tracing::enabled!(tracing::Level::DEBUG);
+    let owns_census = observing && pass.draw_census().is_none();
+    if owns_census {
+        pass.start_draw_census();
+    }
+    let started = observing.then(std::time::Instant::now);
     let mut runs = Runs::new();
     let mut bin = None;
     let mut pipeline = None;
@@ -284,7 +289,7 @@ pub(crate) fn render_directional_stock_runs<'w>(
     if result.is_ok() {
         issued.flush(&mut runs, &bindings, pass);
     }
-    if let Some(started) = started {
+    if let (Some(started), Some(census)) = (started, pass.draw_census()) {
         tracing::debug!(
             frame = world.resource::<FrameCount>().0,
             cascade = *cascade_index,
@@ -295,10 +300,18 @@ pub(crate) fn render_directional_stock_runs<'w>(
             saved_draws = issued.sources - issued.commands,
             index_references = issued.index_references,
             fallback_items = fallbacks,
+            physical_draws = census.draws,
+            direct_draws = census.direct_draws,
+            raw_pass_accesses = census.raw_accesses,
+            direct_index_references = census.direct_index_references,
+            direct_vertex_references = census.direct_vertex_references,
             encode_us = started.elapsed().as_micros() as u64,
             complete = result.is_ok(),
             "directional stock run commands"
         );
+    }
+    if owns_census {
+        pass.end_draw_census();
     }
     Some(result.map(|_| ()))
 }

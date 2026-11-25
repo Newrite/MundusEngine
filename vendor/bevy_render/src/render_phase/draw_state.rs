@@ -138,6 +138,8 @@ pub struct DrawCommandCensus {
     pub pipeline_sets: u64,
     pub raw_accesses: u64,
     pub direct_draws: u64,
+    pub direct_index_references: u64,
+    pub direct_vertex_references: u64,
     pub direct_order: u64,
     pub indexed_indirect_draws: u64,
     pub replay_order: u64,
@@ -156,6 +158,8 @@ impl Default for DrawCommandCensus {
             pipeline_sets: 0,
             raw_accesses: 0,
             direct_draws: 0,
+            direct_index_references: 0,
+            direct_vertex_references: 0,
             direct_order: 0xcbf29ce484222325,
             indexed_indirect_draws: 0,
             replay_order: 0xcbf29ce484222325,
@@ -232,6 +236,11 @@ impl<'a> TrackedRenderPass<'a> {
         self.draw_census = Some(Box::default());
     }
 
+    /// Read the current counters without changing an outer observer's lifetime.
+    pub fn draw_census(&self) -> Option<&DrawCommandCensus> {
+        self.draw_census.as_deref()
+    }
+
     pub(super) fn command_cursor(&self) -> Option<(u64, u64)> {
         self.draw_census.as_ref().map(|c| (c.draws, c.raw_accesses))
     }
@@ -294,6 +303,14 @@ impl<'a> TrackedRenderPass<'a> {
             }
             if let Some(words) = direct {
                 census.direct_draws += 1;
+                let references = u64::from(words[2].saturating_sub(words[1]))
+                    * u64::from(words[5].saturating_sub(words[4]));
+                let total = if words[0] == 1 {
+                    &mut census.direct_index_references
+                } else {
+                    &mut census.direct_vertex_references
+                };
+                *total = total.saturating_add(references);
                 for word in words {
                     census.direct_order =
                         (census.direct_order ^ u64::from(word)).wrapping_mul(0x100000001b3);
