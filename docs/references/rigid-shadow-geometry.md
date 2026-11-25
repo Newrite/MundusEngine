@@ -1,5 +1,7 @@
 # Rigid shadow geometry
 
+The [world format](../../crates/mundus-world/src/shadow_geometry.rs) owns validation and the [cooker compiler](../../crates/mundus-cook/src/mesh/shadow.rs) owns derived products. See [shadow status](../lighting/shadows.md) for deployment and native measurements.
+
 An ordinary packed world cook also prewarms a sibling pack named `<base-pack>.shadow-geometry-v2`. The base world commits first. The optional prewarm uses independent atomic VFS transactions. A prewarm failure is reported separately. A cold reader can draw the source mesh immediately and can recover missing acceleration data on a worker. The loose authoring export emits editable source records.
 
 The standalone command prewarms or retries the same compiler against a packed base and its current overlays.
@@ -36,7 +38,7 @@ The viewer has separate `exterior_shadows` error allowances for directional and 
 
 ## Historical Coastal V1 verification
 
-Two consecutive standalone runs against each pinned V8 source produced these receipts. Cold staging includes the private store marker. Packed source reads include integrity blocks that intersect a tier. Warm runs still inspect product headers.
+The V1 compiler recorded two consecutive standalone runs against each then-pinned World V8 source. Treat these as V1 I/O controls. See `git show 759490e1:docs/references/rigid-shadow-geometry.md`. Cold staging includes the private store marker. Packed source reads include integrity blocks that intersect a tier. Warm runs still inspect product headers.
 
 | Packed Coastal source | Cold products | Cold source bytes | Cold staged bytes | Warm hits | Warm source / staged bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |

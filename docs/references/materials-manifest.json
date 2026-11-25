@@ -1,5 +1,5 @@
 {
-  "scope": "Index of ten materials supplied for Mundus Engine. Paths are relative to the project root; originals remain in Git-ignored materials/.",
+  "scope": "Ten supplied local materials in the primary checkout. SHA-256 hashes verified on 2026-11-25. See INDEX.md for local checkout and reference-bundle navigation.",
   "range_convention": "PDF ranges are one-based PDF leaf positions. Plain-text references use one-based line numbers. Transcript ranges may also cite video timestamps. Notes inside some slide decks use a different numbering scheme.",
   "materials": [
     {
@@ -409,39 +409,7 @@
           "mundus": "Keep canonical space and cell ownership separate from view-relative precision. Use a measured gate before adding a floating-origin dependency."
         }
       ],
-      "limitations": "The surrounding notes include older APIs and assumptions the primary sources do not support. Public project descriptions cannot establish a private implementation. Current code, native trace, pinned source ledger and headless compatibility evidence are recorded in docs/goals/tamriel/BEVY_STREAMING_AUDIT.md."
+      "limitations": "The surrounding notes include older APIs. Public descriptions do not establish a private implementation. See RESEARCH.md for the findings. Pinned sources, the native trace and the headless compatibility probe are recorded in git show d87c85c4:docs/goals/tamriel/BEVY_STREAMING_AUDIT.md."
     }
-  ],
-  "reading_priority": {
-    "streaming": [
-      "Streaming the world of Horizon Zero Dawn.pdf pp. 15–57, 96–104",
-      "Ruskin_Elan_SunsetOverdriveStreaming.pdf pp. 124–134, 150–175",
-      "ghost_streaming_gdc2021.pdf pp. 89–109",
-      "bevy_streaming.txt lines 1–285 with the pinned source and Mundus trace comparison"
-    ],
-    "cooker": [
-      "Scaling+Tools+for_Marcelis_David.pdf pp. 24–32, 36–50, 59–71",
-      "Streaming the world of Horizon Zero Dawn.pdf pp. 5–14, 28–33, 44–57",
-      "ghost_streaming_gdc2021.pdf pp. 45–49 and 89–104"
-    ],
-    "editor": [
-      "Scaling+Tools+for_Marcelis_David.pdf pp. 10–32, 75–85",
-      "Ruskin_Elan_SunsetOverdriveStreaming.pdf pp. 56–74, 164–166",
-      "GPU-dirven-instancing.txt lines 127–147, 158–185"
-    ],
-    "terrain_and_rendering": [
-      "ghost_streaming_gdc2021.pdf pp. 41–44, 68–87",
-      "gpugcm.pdf pp. 1–17",
-      "GPU-dirven-instancing.txt lines 30–185",
-      "The Visibility Buffer A Cache-Friendly.pdf pp. 4–13 and GDCEU2016-Engel.pdf pp. 23–62 when profiling identifies a corresponding GPU cost",
-      "The Road to 60 fps in The Witcher 4 Unreal Engine 5.txt lines 45–178 for CPU/render/submit critical-path and queue overlap"
-    ]
-  },
-  "examples_status": "The supplied archive contained no examples directory. The 17 bootstrap reference checkouts are documented in docs/references/RESEARCH.md. Five additional Bevy reference checkouts are documented by remote and pinned revision in docs/goals/tamriel/BEVY_STREAMING_AUDIT.md. The eight bootstrap materials matched their SHA-256 values.",
-  "cross_source_application": [
-    "Instrument the prior failure points separately. Record startup index reads and first visible frame, cold and warm cook stage timings and files per second, traversal p95/p99 frame-thread I/O dispatch, publication and teardown, and CPU and GPU residency and upload counts.",
-    "Preserve stable plugin/base/placement identities in the record layer, with cell and draw references to them. Run native editor selection and an authored override round trip against the same VFS and record resolver as runtime.",
-    "Keep logical mod identity independent of physical pack/shard count, exercise over 64 chunks under the same logical mod, and compare deterministic package digests across worker counts. This is a project regression test informed by general packaging patterns.",
-    "Use Windows installed data and a full exterior cook as the acceptance corpus. Small generated inputs and representative dense routes can expose failures early and make local iteration cheaper."
   ]
 }
