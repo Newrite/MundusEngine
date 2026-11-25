@@ -6,6 +6,7 @@ use crate::{
     mesh::allocator::{ElementClass, MeshAllocationKey, MeshAllocator, MeshSlabId},
     render_asset::{
         prepare_assets, AssetExtractionError, PrepareAssetError, RenderAsset, RenderAssetPlugin,
+        RenderAssets,
     },
     render_resource::Buffer,
     renderer::{RenderDevice, RenderQueue},
@@ -15,7 +16,7 @@ use crate::{
 use allocator::MeshAllocatorPlugin;
 use bevy_app::{App, Plugin};
 use bevy_asset::{AssetId, Assets, Handle, RenderAssetUsages};
-use bevy_camera::primitives::MeshAabb;
+use bevy_camera::primitives::{Aabb, MeshAabb};
 use bevy_ecs::{
     prelude::*,
     system::{
@@ -27,6 +28,7 @@ use bevy_encase_derive::ShaderType;
 pub use bevy_mesh::*;
 use bevy_shader::load_shader_library;
 use bytemuck::{Pod, Zeroable};
+use core::num::NonZeroU64;
 use glam::{Vec3, Vec4};
 use wgpu::IndexFormat;
 
@@ -136,6 +138,8 @@ pub struct RenderMesh {
     /// The 3D center of the mesh in model space.
     pub aabb_center: Vec3,
 
+    uploaded_bounds: Option<UploadedPositionBounds>,
+
     /// Information about the mesh data buffers, including whether the mesh uses
     /// indices or not.
     pub buffer_info: RenderMeshBufferInfo,
@@ -148,6 +152,83 @@ pub struct RenderMesh {
     /// Combined with [`RenderMesh::buffer_info`], this specifies the complete
     /// layout of the buffers associated with this mesh.
     pub layout: MeshVertexBufferLayoutRef,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UploadedPositionBounds {
+    generation: NonZeroU64,
+    min: Vec3,
+    max: Vec3,
+}
+
+/// Requests source-verified position bounds when preparing retained CPU meshes with raw positions.
+/// Install before preparation. Streamed assets with precomputed bounds take their usual fast path.
+#[derive(Resource)]
+pub struct TrackUploadedPositionBounds;
+
+impl RenderAssets<RenderMesh> {
+    /// Local-space extrema of the rigid vertex positions in this mesh's current upload.
+    /// Every source index is in range. Unverified source bounds and externally writable
+    /// backing cannot certify a footprint.
+    pub fn uploaded_position_bounds(
+        &self,
+        mesh: AssetId<Mesh>,
+        allocator: &MeshAllocator,
+    ) -> Option<(Vec3, Vec3)> {
+        // This collection is drained on device recovery. A retained RenderMesh clone cannot
+        // supply old bounds when a replacement allocator restarts its generation counter.
+        let bounds = self.get(mesh)?.uploaded_bounds?;
+        bounds.for_upload(allocator.mesh_content_generation(mesh)?)
+    }
+}
+
+impl UploadedPositionBounds {
+    fn for_upload(self, generation: u64) -> Option<(Vec3, Vec3)> {
+        (self.generation.get() == generation).then_some((self.min, self.max))
+    }
+}
+
+fn prepare_position_bounds(
+    mesh: &Mesh,
+    vertex_count: usize,
+    generation: Option<NonZeroU64>,
+) -> (Vec3, Option<UploadedPositionBounds>) {
+    // Preserve sorting's fast precomputed-box path. The transferred box does not witness the
+    // index domain, and a retained CPU mesh may carry a user-supplied box.
+    let Some(generation) = generation.filter(|_| {
+        mesh.asset_usage.contains(RenderAssetUsages::MAIN_WORLD) && mesh.final_aabb.is_none()
+    }) else {
+        return (
+            mesh.get_aabb().map_or(Vec3::ZERO, |b| b.center.into()),
+            None,
+        );
+    };
+    let Ok(VertexAttributeValues::Float32x3(positions)) =
+        mesh.try_attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return (Vec3::ZERO, None);
+    };
+    let mut finite = true;
+    let Some((min, max)) = Aabb::enclosing_extents(positions.iter().map(|p| {
+        let point = Vec3::from_array(*p);
+        finite &= point.is_finite();
+        point
+    })) else {
+        return (Vec3::ZERO, None);
+    };
+    let center = (min + max) * 0.5;
+    // The draw binds its shared vertex slab. An out-of-range index can reach another mesh.
+    let bounds = (finite
+        && positions.len() == vertex_count
+        && mesh
+            .indices()
+            .is_none_or(|indices| indices.iter().all(|i| i < vertex_count)))
+    .then_some(UploadedPositionBounds {
+        min,
+        max,
+        generation,
+    });
+    (center, bounds)
 }
 
 impl RenderMesh {
@@ -196,6 +277,8 @@ impl RenderAsset for RenderMesh {
         SRes<RenderDevice>,
         SRes<RenderQueue>,
         SResMut<MeshVertexBufferLayouts>,
+        SRes<MeshAllocator>,
+        Option<SRes<TrackUploadedPositionBounds>>,
         (),
     );
     #[cfg(feature = "morph")]
@@ -203,6 +286,8 @@ impl RenderAsset for RenderMesh {
         SRes<RenderDevice>,
         SRes<RenderQueue>,
         SResMut<MeshVertexBufferLayouts>,
+        SRes<MeshAllocator>,
+        Option<SRes<TrackUploadedPositionBounds>>,
         SResMut<RenderMorphTargetAllocator>,
     );
 
@@ -235,11 +320,13 @@ impl RenderAsset for RenderMesh {
     /// Converts the extracted mesh into a [`RenderMesh`].
     fn prepare_asset(
         mesh: Self::SourceAsset,
-        _mesh_id: AssetId<Self::SourceAsset>,
+        mesh_id: AssetId<Self::SourceAsset>,
         (
             _render_device,
             _render_queue,
             mesh_vertex_buffer_layouts,
+            mesh_allocator,
+            track_bounds,
             _render_morph_targets_allocator,
         ): &mut SystemParamItem<Self::Param>,
         _: Option<&Self>,
@@ -275,18 +362,22 @@ impl RenderAsset for RenderMesh {
             _render_morph_targets_allocator.allocate(
                 _render_device,
                 _render_queue,
-                _mesh_id,
+                mesh_id,
                 morph_targets,
                 mesh.count_vertices(),
             );
         }
 
+        let vertex_count = mesh.count_vertices();
+        let generation = track_bounds
+            .as_ref()
+            .and_then(|_| NonZeroU64::new(mesh_allocator.mesh_content_generation(mesh_id)?));
+        let (aabb_center, uploaded_bounds) =
+            prepare_position_bounds(&mesh, vertex_count, generation);
         Ok(RenderMesh {
-            vertex_count: mesh.count_vertices() as u32,
-            aabb_center: match mesh.get_aabb() {
-                Some(aabb) => aabb.center.into(),
-                None => Vec3::ZERO,
-            },
+            vertex_count: vertex_count as u32,
+            aabb_center,
+            uploaded_bounds,
             buffer_info,
             key_bits,
             layout: mesh_vertex_buffer_layout,
@@ -295,10 +386,103 @@ impl RenderAsset for RenderMesh {
 
     fn unload_asset(
         _mesh_id: AssetId<Self::SourceAsset>,
-        (_, _, _, _render_morph_targets_allocator): &mut SystemParamItem<Self::Param>,
+        (_, _, _, _, _, _render_morph_targets_allocator): &mut SystemParamItem<Self::Param>,
     ) {
         // Free the morph target images if necessary.
         #[cfg(feature = "morph")]
         _render_morph_targets_allocator.free(_mesh_id);
+    }
+}
+
+#[cfg(test)]
+mod position_bounds_tests {
+    use super::*;
+
+    fn source() -> Mesh {
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.125, -7., 3.], [1e12, 5., 1.], [16., 4., 9.]],
+        )
+    }
+
+    #[test]
+    fn exact_extrema_follow_the_upload_and_check_both_index_widths() {
+        let generation = NonZeroU64::new(7);
+        let min = Vec3::new(0.125, -7., 1.);
+        let max = Vec3::new(1e12, 5., 9.);
+        for indices in [
+            None,
+            Some(Indices::U16(vec![0, 2, 1])),
+            Some(Indices::U32(vec![1, 0, 2])),
+        ] {
+            let mut mesh = source();
+            if let Some(indices) = indices {
+                mesh.insert_indices(indices);
+            }
+            let (center, receipt) =
+                prepare_position_bounds(&mesh, mesh.count_vertices(), generation);
+            assert_eq!(center, Vec3::from(mesh.get_aabb().unwrap().center));
+            let receipt = receipt.unwrap();
+            assert_eq!(receipt.for_upload(7), Some((min, max)));
+            assert!(receipt.for_upload(8).is_none());
+            assert!(
+                prepare_position_bounds(&mesh, mesh.count_vertices(), None)
+                    .1
+                    .is_none()
+            );
+        }
+        for indices in [
+            Indices::U16(vec![0, 3, 1]),
+            Indices::U32(vec![0, u32::MAX, 2]),
+        ] {
+            let mesh = source().with_inserted_indices(indices);
+            assert!(
+                prepare_position_bounds(&mesh, mesh.count_vertices(), generation)
+                    .1
+                    .is_none()
+            );
+        }
+        let mut mesh = source();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 0., 1.]; 2]);
+        assert!(
+            prepare_position_bounds(&mesh, mesh.count_vertices(), generation)
+                .1
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn precomputed_and_invalid_sources_preserve_sorting_without_certifying_the_slab() {
+        let generation = NonZeroU64::new(7);
+        let mut mesh = source();
+        mesh.final_aabb = Some(bevy_shape::Aabb3d::new(Vec3::splat(42.), Vec3::ONE));
+        assert_eq!(
+            prepare_position_bounds(&mesh, 3, generation).0,
+            Vec3::splat(42.)
+        );
+        assert!(prepare_position_bounds(&mesh, 3, generation).1.is_none());
+        mesh.asset_usage = RenderAssetUsages::RENDER_WORLD;
+        let transferred = mesh.take_gpu_data().unwrap();
+        let (center, receipt) = prepare_position_bounds(&transferred, 3, generation);
+        assert_ne!(center, Vec3::splat(42.));
+        assert!(receipt.is_none());
+
+        let mut mesh = source();
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.; 3], [f32::NAN; 3], [1.; 3]],
+        );
+        assert!(prepare_position_bounds(&mesh, 3, generation).1.is_none());
+        let mut compressed = source();
+        compressed.compress_positions().unwrap();
+        assert!(
+            prepare_position_bounds(&compressed, 3, generation)
+                .1
+                .is_none()
+        );
     }
 }

@@ -91,14 +91,22 @@ impl Aabb {
     /// assert_eq!(bb.max(), Vec3A::new(1.0, 0.0, 2.0));
     /// ```
     pub fn enclosing<T: Borrow<Vec3>>(iter: impl IntoIterator<Item = T>) -> Option<Self> {
-        let mut iter = iter.into_iter().map(|p| *p.borrow());
-        let mut min = iter.next()?;
-        let mut max = min;
-        for v in iter {
-            min = Vec3::min(min, v);
-            max = Vec3::max(max, v);
-        }
+        let (min, max) = Self::enclosing_extents(iter)?;
         Some(Self::from_min_max(min, max))
+    }
+
+    /// Raw minima and maxima of the specified points, before conversion to center and half extents.
+    pub fn enclosing_extents<T: Borrow<Vec3>>(
+        iter: impl IntoIterator<Item = T>,
+    ) -> Option<(Vec3, Vec3)> {
+        let mut points = iter.into_iter().map(|p| *p.borrow());
+        let mut min = points.next()?;
+        let mut max = min;
+        for point in points {
+            min = min.min(point);
+            max = max.max(point);
+        }
+        Some((min, max))
     }
 
     /// Calculate the relative radius of the AABB with respect to a plane
