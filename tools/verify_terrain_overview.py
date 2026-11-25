@@ -1,4 +1,4 @@
-"""Verify the original 1025x1025 V6 terrain flight against its disabled-overview control.
+"""Verify the 1025x1025 terrain flight against its disabled-overview control.
 
 The trace describes published ownership and allocator state. The paired window
 readbacks sample rendered output separately from the trace.

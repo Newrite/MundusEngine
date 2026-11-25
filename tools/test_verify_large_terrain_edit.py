@@ -109,10 +109,10 @@ class LargeTerrainEditControls(unittest.TestCase):
             ("overview", *FAR): {"old_handle": "far-old", "new_handle": "far-new"},
         }
         near = [
-            dict(event="retire", lod="fine", page_x="31", page_z="32", mesh_handle="fine-old"),
-            dict(event="downgrade", lod="coarse", page_x="31", page_z="32", mesh_handle="coarse-new"),
+            dict(event="retire", lod="fine", page_x="31", page_z="32", material_handle="fine-old"),
+            dict(event="downgrade", lod="coarse", page_x="31", page_z="32", material_handle="coarse-new"),
         ]
-        overview = [dict(event=event, mesh_handle=mesh, level="1", tile_x="17", tile_z="18",
+        overview = [dict(event=event, material_handle=mesh, level="1", tile_x="17", tile_z="18",
                          stitch_mask="2") for event, mesh in (
                             ("retire", "far-old"), ("hide", "far-old"), ("show", "far-new"))]
         ledger.verify_replacement_frame(90, near, overview, replacements)
