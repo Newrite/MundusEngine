@@ -355,7 +355,7 @@ impl ForestDiscovery {
                             if self
                                 .bands
                                 .band(HlodLevel::Cell128)
-                                .wants_proxy(distance, true)
+                                .wants_proxy(distance, false)
                             {
                                 rows = rows.saturating_add(slab.rows_upper_bound);
                             }
@@ -380,6 +380,8 @@ impl ForestDiscovery {
     /// its occupied slabs all intersect the current caster prism and have their
     /// required stock pages. Emit smaller choices for the shared work grant and
     /// for regions where only some branches can currently be replaced.
+    /// Discovery has no physical receipt for a new proxy. The draw consumer
+    /// owns the exit band for a confirmed incumbent.
     fn directional_subtrees(
         &self,
         root: HlodNode,
@@ -420,7 +422,7 @@ impl ForestDiscovery {
                 node.level()
             };
             if source.rows_upper_bound <= max_rows
-                && self.bands.band(level).wants_proxy(distance, true)
+                && self.bands.band(level).wants_proxy(distance, false)
                 && slab_nodes(node).all(|slab| slabs.get(&slab).copied().unwrap_or(true))
             {
                 visit(

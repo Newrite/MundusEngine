@@ -1438,6 +1438,97 @@ mod tests {
     }
 
     #[test]
+    fn directional_window_spends_wide_closure_only_after_cold_entry() {
+        let policy = mundus_cook::hlod::forest_tiers::ForestTierPolicy::from_bytes(include_bytes!(
+            "../../../../data/coastal-forest-tiers/settings/forest-tiers.json"
+        ))
+        .unwrap();
+        let bands = HlodDistanceBands::from_bytes(include_bytes!(
+            "../../../../data/coastal-forest-tiers/settings/forest-spatial-bands.json"
+        ))
+        .unwrap();
+        let first = HlodNode::new(Cell1024, [4, 0]).unwrap();
+        let farther = HlodNode::new(Cell1024, [6, 0]).unwrap();
+        let index = ForestDiscovery::from_shards(
+            ResourceFingerprint {
+                len: 0,
+                digest: [0; 32],
+            },
+            [1; 32],
+            HlodRequest {
+                source_generation: 1,
+                sequence: 1,
+            },
+            bands,
+            [(16, 18_308), (24, 12_108)].map(|(x, rows)| {
+                let min_x = 256. * x as f32;
+                (
+                    PlacementPageId {
+                        cell: [x, 0],
+                        shard: 0,
+                    },
+                    Bounds {
+                        min: [min_x, 0., 0.],
+                        max: [min_x + 20., 20., 20.],
+                    },
+                    rows,
+                    16,
+                )
+            }),
+        )
+        .unwrap();
+        let current_color = candidate(Cell256, 0, Near, 100.);
+        let color = [Scan {
+            candidates: vec![current_color],
+            ..default()
+        }];
+        let window = |x| {
+            let mut nominations = Vec::new();
+            for root in [first, farther] {
+                index.directional_subtrees(
+                    root,
+                    [x, 0., 0.],
+                    u64::from(policy.max_rows_per_node()),
+                    |_| true,
+                    |_| true,
+                    |candidate, rows| nominations.push(Candidate::directional(candidate, rows)),
+                );
+            }
+            directional_window(
+                &color,
+                &[nominations],
+                &[],
+                &BTreeSet::new(),
+                &mut 0,
+                policy.max_nodes(),
+                |node| policy.dependency_window([node]).ok(),
+            )
+            .unwrap()
+        };
+        let (offered, selected) = window(256.);
+        assert_eq!(
+            selected.iter().map(|c| c.request.node).collect::<Vec<_>>(),
+            [HlodNode::new(Cell512, [8, 0]).unwrap(), farther]
+        );
+        assert!(offered.contains(&current_color.request));
+        assert_eq!(
+            policy
+                .dependency_window(offered.iter().map(|r| r.node))
+                .unwrap()
+                .len(),
+            27
+        );
+
+        let (_, selected) = window(96.);
+        assert_eq!(selected[0].request.node, first);
+        assert!(
+            !selected
+                .iter()
+                .any(|candidate| candidate.request.node == farther)
+        );
+    }
+
+    #[test]
     fn a_parked_wave_requires_its_actual_page_or_budget_to_change() {
         let candidate = candidate(Cell1024, 1, Current, 4100.);
         let page = PlacementPageId {
