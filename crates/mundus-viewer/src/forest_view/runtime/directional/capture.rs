@@ -28,13 +28,35 @@ struct Certified {
     mesh_slots: Vec<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rejection {
+    SourcePageBindings,
+    CanonicalDrawBindings,
+    StockPoseMissing(Entity),
+    StockMeshSlotMissing(Entity),
+    StockMeshMissing(Entity),
+    StockQuery(Entity),
+    StockHidden(Entity),
+    StockTransform(Entity),
+    StockRowsChanged(Entity),
+    StockMeshChanged(Entity),
+    StockMaterialChanged(Entity),
+    StockMeshTainted(usize),
+    ModelStorage(Entity),
+    ModelTransform(Entity),
+    ModelMeshBinding(Entity),
+    ModelMaterialBinding(Entity),
+    ModelRows(Entity),
+    RosterMismatch,
+}
+
 impl Capture {
     pub(super) fn resolve(
         &self,
         group: &Group,
         part: &MaterialGroup,
         live: &Live,
-    ) -> Option<(Arc<ForestDirectionalGroup>, bool)> {
+    ) -> Result<(Arc<ForestDirectionalGroup>, bool), Rejection> {
         let mut cached = self
             .0
             .lock()
@@ -42,10 +64,13 @@ impl Capture {
         if let Some(proof) = cached.as_ref()
             && proof.current(group, part, live)
         {
-            return Some((proof.group.clone(), true));
+            return Ok((proof.group.clone(), true));
         }
-        *cached = certify(group, part, live);
-        cached.as_ref().map(|proof| (proof.group.clone(), false))
+        *cached = None;
+        let proof = certify(group, part, live)?;
+        let resolved = proof.group.clone();
+        *cached = Some(proof);
+        Ok((resolved, false))
     }
 }
 
@@ -65,7 +90,7 @@ impl Certified {
             && self.group.sources().iter().all(|member| {
                 member.poses.as_ref().is_some_and(|poses| {
                     stock_render(live.stock, member.main.id(), poses, member.source)
-                        == Some(member.render)
+                        == Ok(member.render)
                 })
             })
             && part
@@ -73,7 +98,7 @@ impl Certified {
                 .iter()
                 .zip(self.group.models())
                 .all(|(owner, expected)| {
-                    model_binding(owner, live).is_some_and(|actual| actual.alpha == expected.alpha)
+                    model_binding(owner, live).is_ok_and(|actual| actual.alpha == expected.alpha)
                 })
     }
 }
@@ -83,26 +108,55 @@ fn stock_render(
     entity: Entity,
     poses: &Weak<[Affine3A]>,
     source: OpaqueShadowSource,
-) -> Option<Entity> {
-    let (render, rows, pose, visible, mesh, material) = stock.get(entity).ok()?;
-    (visible.get()
-        && pose.affine() == Affine3A::IDENTITY
-        && poses.ptr_eq(&rows.pose_lifetime())
-        && mesh.id() == source.mesh
-        && material.id() == source.material)
-        .then(|| render.id())
-}
-
-fn model_binding(model: &ModelAllocation, live: &Live) -> Option<ForestDirectionalModel> {
-    let (rows, pose) = live.storage.get(model.storage()).ok()?;
-    if pose.affine() != Affine3A::IDENTITY {
-        return None;
+) -> Result<Entity, Rejection> {
+    let (render, rows, pose, visible, mesh, material) = stock
+        .get(entity)
+        .map_err(|_| Rejection::StockQuery(entity))?;
+    if !visible.get() {
+        return Err(Rejection::StockHidden(entity));
     }
-    let image = model.confirmed_image(live.geometry, live.textures, live.materials)?;
-    model.directional_model(rows, image)
+    if pose.affine() != Affine3A::IDENTITY {
+        return Err(Rejection::StockTransform(entity));
+    }
+    if !poses.ptr_eq(&rows.pose_lifetime()) {
+        return Err(Rejection::StockRowsChanged(entity));
+    }
+    if mesh.id() != source.mesh {
+        return Err(Rejection::StockMeshChanged(entity));
+    }
+    if material.id() != source.material {
+        return Err(Rejection::StockMaterialChanged(entity));
+    }
+    Ok(render.id())
 }
 
-fn certify(group: &Group, part: &MaterialGroup, live: &Live) -> Option<Certified> {
+fn model_binding(
+    model: &ModelAllocation,
+    live: &Live,
+) -> Result<ForestDirectionalModel, Rejection> {
+    let entity = model.storage();
+    let (rows, pose) = live
+        .storage
+        .get(entity)
+        .map_err(|_| Rejection::ModelStorage(entity))?;
+    if pose.affine() != Affine3A::IDENTITY {
+        return Err(Rejection::ModelTransform(entity));
+    }
+    let image = model
+        .confirmed_image(live.geometry, live.textures, live.materials)
+        .ok_or_else(|| {
+            if model.mesh_current(live.geometry) {
+                Rejection::ModelMaterialBinding(entity)
+            } else {
+                Rejection::ModelMeshBinding(entity)
+            }
+        })?;
+    model
+        .directional_model(rows, image)
+        .ok_or(Rejection::ModelRows(entity))
+}
+
+fn certify(group: &Group, part: &MaterialGroup, live: &Live) -> Result<Certified, Rejection> {
     let mut pages = Vec::new();
     if !group
         .source
@@ -111,46 +165,52 @@ fn certify(group: &Group, part: &MaterialGroup, live: &Live) -> Option<Certified
             true
         })
     {
-        return None;
+        return Err(Rejection::SourcePageBindings);
     }
     let mut mesh_slots = Vec::new();
     let sources = group
         .source
         .source_inputs_where(live.stream, live.request, |material| {
             part.material == material
-        })?
+        })
+        .ok_or(Rejection::CanonicalDrawBindings)?
         .into_iter()
         .map(|draw| {
-            let poses = draw.poses?;
-            mesh_slots.push(draw.mesh_slot?);
+            let poses = draw.poses.ok_or(Rejection::StockPoseMissing(draw.entity))?;
+            mesh_slots.push(
+                draw.mesh_slot
+                    .ok_or(Rejection::StockMeshSlotMissing(draw.entity))?,
+            );
             let source = OpaqueShadowSource {
-                mesh: draw.mesh?,
+                mesh: draw.mesh.ok_or(Rejection::StockMeshMissing(draw.entity))?,
                 material: draw.material,
                 members: draw.instances,
             };
-            Some(ForestShadowMember {
+            Ok(ForestShadowMember {
                 main: draw.entity.into(),
                 render: stock_render(live.stock, draw.entity, &poses, source)?,
                 source,
                 poses: Some(poses),
             })
         })
-        .collect::<Option<Box<[_]>>>()?;
+        .collect::<Result<Box<[_]>, Rejection>>()?;
     mesh_slots.sort_unstable();
     mesh_slots.dedup();
-    if mesh_slots
+    if let Some(&slot) = mesh_slots
         .iter()
-        .any(|&slot| live.geometry.shadow_mesh_bytes_tainted(slot))
+        .find(|&&slot| live.geometry.shadow_mesh_bytes_tainted(slot))
     {
-        return None;
+        return Err(Rejection::StockMeshTainted(slot));
     }
     let models = part
         .models
         .iter()
         .map(|model| model_binding(model, live))
-        .collect::<Option<Box<[_]>>>()?;
-    Some(Certified {
-        group: Arc::new(ForestDirectionalGroup::new(sources, &part.stock, models)?),
+        .collect::<Result<Box<[_]>, Rejection>>()?;
+    let group = ForestDirectionalGroup::new(sources, &part.stock, models)
+        .ok_or(Rejection::RosterMismatch)?;
+    Ok(Certified {
+        group: Arc::new(group),
         pages,
         mesh_slots,
     })
@@ -188,17 +248,17 @@ mod tests {
         let mut state = SystemState::<Stock>::new(&mut world);
         let mut check =
             |world: &mut World| stock_render(&state.get(world).unwrap(), main, &poses, source);
-        assert_eq!(check(&mut world), Some(render));
+        assert_eq!(check(&mut world), Ok(render));
         world.entity_mut(main).insert(NotShadowCaster);
-        assert!(check(&mut world).is_none());
+        assert_eq!(check(&mut world), Err(Rejection::StockQuery(main)));
         world
             .entity_mut(main)
             .remove::<NotShadowCaster>()
             .insert(InheritedVisibility::HIDDEN);
-        assert!(check(&mut world).is_none());
+        assert_eq!(check(&mut world), Err(Rejection::StockHidden(main)));
         world.entity_mut(main).insert(InheritedVisibility::VISIBLE);
-        assert_eq!(check(&mut world), Some(render));
+        assert_eq!(check(&mut world), Ok(render));
         world.entity_mut(main).insert(rows());
-        assert!(check(&mut world).is_none());
+        assert_eq!(check(&mut world), Err(Rejection::StockRowsChanged(main)));
     }
 }

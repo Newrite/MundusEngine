@@ -4,7 +4,7 @@ mod capture;
 pub(super) mod visibility;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::Instant,
 };
@@ -448,6 +448,38 @@ type Stock<'w, 's> = Query<
     ),
 >;
 
+#[derive(Default)]
+pub(super) struct ExtractionRejections(VecDeque<ExtractionRejection>);
+
+#[derive(PartialEq, Eq)]
+struct ExtractionRejection {
+    pass: DirectionalForestPass,
+    node: HlodNode,
+    material: AssetId<StandardMaterial>,
+    reason: capture::Rejection,
+}
+
+impl ExtractionRejections {
+    fn record(&mut self, frame: u32, rejection: ExtractionRejection) {
+        if !bevy::log::tracing::enabled!(bevy::log::Level::DEBUG) || self.0.contains(&rejection) {
+            return;
+        }
+        const RECENT_REJECTIONS: usize = 256;
+        if self.0.len() == RECENT_REJECTIONS {
+            self.0.pop_front();
+        }
+        debug!(
+            frame,
+            pass = ?rejection.pass,
+            node = ?rejection.node,
+            material = ?rejection.material,
+            reason = ?rejection.reason,
+            "directional forest extraction rejected"
+        );
+        self.0.push_back(rejection);
+    }
+}
+
 pub(super) fn extract(
     driver: Extract<Res<Driver>>,
     startup: Extract<Res<ForestTierStartup>>,
@@ -460,6 +492,7 @@ pub(super) fn extract(
     stock: Extract<Stock>,
     storage: Extract<capture::Storage>,
     mut cuts: ResMut<ForestDirectionalCuts>,
+    mut rejections: Local<ExtractionRejections>,
 ) {
     let Some(policy) = driver.directional_policy() else {
         return;
@@ -497,19 +530,35 @@ pub(super) fn extract(
                     .flat_map(|group| group.materials.iter().map(move |part| (group, part)));
                 let payloads = parts
                     .map(|(group, part)| {
-                        groups
+                        let result = groups
                             .entry(std::ptr::from_ref(part).addr())
                             .or_insert_with(|| {
-                                part.capture.resolve(group, part, &live).map(|(payload, retained)| {
-                                    if retained {
-                                        reused += 1;
-                                    } else {
-                                        certified += 1;
-                                    }
-                                    payload
-                                })
-                            })
-                            .clone()
+                                part.capture.resolve(group, part, &live).map(
+                                    |(payload, retained)| {
+                                        if retained {
+                                            reused += 1;
+                                        } else {
+                                            certified += 1;
+                                        }
+                                        payload
+                                    },
+                                )
+                            });
+                        match result {
+                            Ok(payload) => Some(payload.clone()),
+                            Err(reason) => {
+                                rejections.record(
+                                    frame.0,
+                                    ExtractionRejection {
+                                        pass: view.pass,
+                                        node: group.node,
+                                        material: part.material,
+                                        reason: *reason,
+                                    },
+                                );
+                                None
+                            }
+                        }
                     })
                     .collect::<Option<Box<[_]>>>();
                 let Some(payloads) = payloads else {
