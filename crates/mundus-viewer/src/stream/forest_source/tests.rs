@@ -440,6 +440,41 @@ fn partial_projection_reuses_canonical_whole_draws_and_keeps_sibling_placements(
 }
 
 #[test]
+fn capture_binding_revisions_follow_the_current_page_and_its_mesh_rebinds() {
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let mut build = fixture
+        .begin(fixture.packet(&fixture.bases), ForestSourceCoverage::Parent, 4)
+        .unwrap()
+        .with_canonical_rows();
+    build.advance(fixture.stream(), REQUEST, 4).unwrap();
+    let partition = build.finish(fixture.stream(), REQUEST).unwrap().partition.unwrap();
+    let bindings = |stream: &Stream| {
+        let mut revisions = Vec::new();
+        let current = partition.visit_binding_revisions(stream, REQUEST, &mut |root, revision| {
+            revisions.push((root, revision));
+            true
+        });
+        current.then_some(revisions)
+    };
+    let first = bindings(fixture.stream()).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(bindings(fixture.stream()).unwrap(), first);
+
+    let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+    let page = fixture.page;
+    let space = &fixture.source.space().id;
+    let apply = |stream: &mut Stream, change: fn(&mut PlacementDraws)| {
+        let pages = stream.resident.get_mut(space).unwrap().pages.as_mut().unwrap();
+        change(&mut pages.resident.get_mut(&page).unwrap().draws);
+    };
+    apply(&mut stream, |draws| draws.mesh_binding_revision += 1);
+    assert_eq!(bindings(&stream).unwrap(), [(first[0].0, first[0].1 + 1)]);
+    apply(&mut stream, |draws| draws.root = Entity::PLACEHOLDER);
+    assert!(bindings(&stream).is_none());
+}
+
+#[test]
 fn partial_projection_rejects_a_stock_draw_crossing_two_children() {
     let mut fixture = Fixture::new();
     fixture.publish();

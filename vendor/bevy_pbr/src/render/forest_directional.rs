@@ -67,6 +67,16 @@ pub struct ForestDirectionalGroup {
 }
 
 impl ForestDirectionalGroup {
+    /// Read the immutable bindings so extraction can revalidate live representatives.
+    pub fn sources(&self) -> &[ForestShadowMember] {
+        &self.sources
+    }
+
+    /// Read the certified model pose and alpha bindings for the same group.
+    pub fn models(&self) -> &[ForestDirectionalModel] {
+        &self.models
+    }
+
     /// Validate placement equivalence once per complete extracted group before
     /// any of its physical views test prepared GPU bindings.
     pub fn new(

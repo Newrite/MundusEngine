@@ -247,6 +247,9 @@ pub(super) fn apply_poses(
         placements: updates,
         batches,
     } = refresh;
+    if !batches.is_empty() {
+        room.mesh_binding_revision += 1;
+    }
     for update in batches {
         let draw = room.static_draws.start + update.batch;
         let entity = room.assets[draw].0;

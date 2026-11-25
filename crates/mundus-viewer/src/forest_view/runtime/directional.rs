@@ -1,5 +1,6 @@
 //! Independently choose whole directional groups from the shared forest bank.
 
+mod capture;
 pub(super) mod visibility;
 
 use std::{
@@ -93,6 +94,7 @@ struct MaterialGroup {
     material: AssetId<StandardMaterial>,
     models: Vec<Arc<ModelAllocation>>,
     stock: StaticMeshStockRoster,
+    capture: capture::Capture,
 }
 
 #[derive(Default)]
@@ -322,6 +324,7 @@ impl Directional {
                     material,
                     models,
                     stock,
+                    capture: capture::Capture::default(),
                 })
             })
             .collect();
@@ -445,12 +448,6 @@ type Stock<'w, 's> = Query<
     ),
 >;
 
-struct Bindings<'a> {
-    geometry: &'a MeshStream,
-    textures: &'a TextureStream,
-    materials: &'a Assets<StandardMaterial>,
-}
-
 pub(super) fn extract(
     driver: Extract<Res<Driver>>,
     startup: Extract<Res<ForestTierStartup>>,
@@ -461,23 +458,29 @@ pub(super) fn extract(
     textures: Extract<Res<TextureStream>>,
     materials: Extract<Res<Assets<StandardMaterial>>>,
     stock: Extract<Stock>,
-    storage: Extract<Query<(&StaticMeshInstances, &GlobalTransform), With<NotShadowCaster>>>,
+    storage: Extract<capture::Storage>,
     mut cuts: ResMut<ForestDirectionalCuts>,
 ) {
     let Some(policy) = driver.directional_policy() else {
         return;
     };
     let limit = policy.max_source_draws.get() as usize;
-    let bindings = Bindings {
-        geometry: &geometry,
-        textures: &textures,
-        materials: &materials,
-    };
     let mut offers = Vec::new();
     if let Some(scope) = startup.request_scope(&stream) {
+        let live = capture::Live {
+            stream: &stream,
+            request: scope.request,
+            stock: &stock,
+            storage: &storage,
+            geometry: &geometry,
+            textures: &textures,
+            materials: &materials,
+        };
         let mut groups = BTreeMap::new();
         for view in views.current(&scope) {
             let mut remaining = limit;
+            let mut certified = 0;
+            let mut reused = 0;
             let mut capture_selection = |cut: &Cut| {
                 if cut.source_draws > remaining
                     || cut
@@ -495,17 +498,16 @@ pub(super) fn extract(
                 let payloads = parts
                     .map(|(group, part)| {
                         groups
-                            .entry((group.node, part.material))
+                            .entry(std::ptr::from_ref(part).addr())
                             .or_insert_with(|| {
-                                capture(
-                                    group,
-                                    part,
-                                    &stream,
-                                    scope.request,
-                                    &stock,
-                                    &storage,
-                                    &bindings,
-                                )
+                                part.capture.resolve(group, part, &live).map(|(payload, retained)| {
+                                    if retained {
+                                        reused += 1;
+                                    } else {
+                                        certified += 1;
+                                    }
+                                    payload
+                                })
                             })
                             .clone()
                     })
@@ -539,64 +541,8 @@ pub(super) fn extract(
                     standby,
                 });
             }
-            debug!(?view.pass, bounded_source_checks = limit - remaining, "directional forest extraction");
+            debug!(?view.pass, bounded_source_checks = limit - remaining, certified, reused, "directional forest extraction");
         }
     }
     cuts.replace(limit, offers);
-}
-
-fn capture(
-    group: &Group,
-    part: &MaterialGroup,
-    stream: &Stream,
-    request: mundus_world::hlod::HlodRequest,
-    stock: &Stock<'_, '_>,
-    storage: &Query<(&StaticMeshInstances, &GlobalTransform), With<NotShadowCaster>>,
-    bindings: &Bindings<'_>,
-) -> Option<Arc<ForestDirectionalGroup>> {
-    let sources = group
-        .source
-        .source_inputs_where(stream, request, |material| part.material == material)?
-        .into_iter()
-        .map(|draw| {
-            let (render, rows, pose, visible, mesh, material) = stock.get(draw.entity).ok()?;
-            let poses = draw.poses?;
-            if !visible.get()
-                || pose.affine() != Affine3A::IDENTITY
-                || !poses.ptr_eq(&rows.pose_lifetime())
-                || bindings.geometry.shadow_mesh_bytes_tainted(draw.mesh_slot?)
-                || mesh.id() != draw.mesh?
-                || material.id() != draw.material
-            {
-                return None;
-            }
-            Some(ForestShadowMember {
-                main: draw.entity.into(),
-                render: render.id(),
-                source: OpaqueShadowSource {
-                    mesh: mesh.id(),
-                    material: draw.material,
-                    members: draw.instances,
-                },
-                poses: Some(poses),
-            })
-        })
-        .collect::<Option<Box<[_]>>>()?;
-    let models = part
-        .models
-        .iter()
-        .map(|model| {
-            let (rows, pose) = storage.get(model.storage()).ok()?;
-            let image =
-                model.confirmed_image(bindings.geometry, bindings.textures, bindings.materials)?;
-            (pose.affine() == Affine3A::IDENTITY)
-                .then(|| model.directional_model(rows, image))
-                .flatten()
-        })
-        .collect::<Option<Box<[_]>>>()?;
-    Some(Arc::new(ForestDirectionalGroup::new(
-        sources,
-        &part.stock,
-        models,
-    )?))
 }

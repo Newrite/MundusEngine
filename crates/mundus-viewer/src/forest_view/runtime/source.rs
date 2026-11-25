@@ -582,6 +582,17 @@ impl SourceRoster {
         )
     }
 
+    pub(super) fn visit_binding_revisions(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        mut visit: impl FnMut(Entity, u64) -> bool,
+    ) -> bool {
+        self.sections.iter().all(|section| {
+            section.proof.partition.visit_binding_revisions(stream, request, &mut visit)
+        })
+    }
+
     pub(super) fn source_inputs_where(
         &self,
         stream: &Stream,

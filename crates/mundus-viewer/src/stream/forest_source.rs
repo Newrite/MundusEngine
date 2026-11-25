@@ -960,16 +960,34 @@ impl ForestSourcePartition {
     }
 
     fn published<'a>(&self, stream: &'a Stream, current: HlodRequest) -> Option<&'a PageRoom> {
-        let published = self.owner.published(stream, current)?;
-        self.pages
-            .iter()
-            .all(|page| {
-                published
-                    .resident
-                    .get(&page.id)
-                    .is_some_and(|draws| draws.draws.root == page.root)
+        self.with_page_bindings(stream, current, |_, _| true)
+    }
+
+    /// Visit current source page roots and mutable draw bindings in partition order.
+    /// Sources and placement rows remain owned by the ordinary page publisher.
+    pub(crate) fn visit_binding_revisions(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        visit: &mut impl FnMut(Entity, u64) -> bool,
+    ) -> bool {
+        self.with_page_bindings(stream, request, visit).is_some()
+    }
+
+    fn with_page_bindings<'a>(
+        &self,
+        stream: &'a Stream,
+        request: HlodRequest,
+        mut visit: impl FnMut(Entity, u64) -> bool,
+    ) -> Option<&'a PageRoom> {
+        let room = self.owner.published(stream, request)?;
+        self.pages.iter().all(|page| {
+            room.resident.get(&page.id).is_some_and(|resident| {
+                let draws = &resident.draws;
+                draws.root == page.root
+                    && (page.partition.is_none() || visit(page.root, draws.mesh_binding_revision))
             })
-            .then_some(published)
+        }).then_some(room)
     }
 
     /// Resolve current source bindings once at transition time. Dropping this plan
