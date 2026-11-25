@@ -391,6 +391,7 @@ type Caster<'w> = (
     bool,
     bool,
     Option<&'w DirectionalShadowCandidateOf>,
+    Option<&'w DirectionalShadowWarmup>,
 );
 
 type CasterData = (
