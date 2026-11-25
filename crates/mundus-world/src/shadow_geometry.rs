@@ -170,11 +170,12 @@ impl<'a> ShadowRecipe<'a> {
             return Err(invalid("shadow products need an immutable packed snapshot"));
         }
         let key = self.key();
-        let len = match store.resource_len(&key) {
-            Ok(len) => len,
+        let fingerprint = match store.resource_fingerprint(&key, 0) {
+            Ok(found) => found.fingerprint,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(resource_io(&key, e)),
         };
+        let len = fingerprint.len;
         let mut offset = self.header_len() as u64;
         let header = read_range(store, &key, len, 0..offset, read_grant)?;
         if &header[..8] != MAGIC || &header[8..PREFIX_BYTES] != self.digest.as_bytes() {
@@ -208,7 +209,7 @@ impl<'a> ShadowRecipe<'a> {
             store: store.clone(),
             layout: self.layout,
             bounds: self.mesh.bounds,
-            len,
+            fingerprint,
             tiers,
         }))
     }
@@ -248,7 +249,7 @@ pub struct ShadowProduct {
     store: Vfs,
     layout: ShadowLayout,
     bounds: Bounds,
-    len: u64,
+    fingerprint: ResourceFingerprint,
     tiers: Vec<ShadowTier>,
 }
 
@@ -262,10 +263,14 @@ pub struct ShadowTier {
 
 impl ShadowProduct {
     pub fn header_read_bound(&self) -> u64 {
-        Vfs::range_read_bound(0..self.tiers[0].bytes.start, self.len).unwrap()
+        Vfs::range_read_bound(0..self.tiers[0].bytes.start, self.fingerprint.len).unwrap()
     }
     pub fn key(&self) -> &str {
         &self.key
+    }
+    /// Fingerprint of the winning immutable VFS payload, including authored overrides.
+    pub fn fingerprint(&self) -> ResourceFingerprint {
+        self.fingerprint
     }
     pub fn layout(&self) -> ShadowLayout {
         self.layout
@@ -274,7 +279,7 @@ impl ShadowProduct {
         &self.tiers
     }
     pub fn read_bound(&self, level: usize) -> Option<u64> {
-        Vfs::range_read_bound(self.tiers.get(level)?.bytes.clone(), self.len)
+        Vfs::range_read_bound(self.tiers.get(level)?.bytes.clone(), self.fingerprint.len)
     }
 
     /// Validated interleaved little-endian vertices followed by little-endian u32 triangles.
@@ -286,7 +291,7 @@ impl ShadowProduct {
         let bytes = read_range(
             &self.store,
             &self.key,
-            self.len,
+            self.fingerprint.len,
             tier.bytes.clone(),
             read_grant,
         )?;

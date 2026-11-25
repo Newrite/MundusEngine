@@ -146,6 +146,58 @@ fn exact_streams_preserve_winding_uv_seams_and_authored_lod_errors() {
 }
 
 #[test]
+fn same_recipe_packed_override_identifies_its_actual_payload() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = pack(
+        temp.path(),
+        "base",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&world()).unwrap()),
+            (MESH_KEY, &mesh()),
+        ],
+    );
+    let compiler = open(&[&base]);
+    let mut cache =
+        ShadowCache::open(&temp.path().join("cache"), [base.as_path()], || true).unwrap();
+    let layout = ShadowLayout::Position;
+    let recipe = compiler.recipe("receiver-panel", layout).unwrap().unwrap();
+    compiler
+        .reconcile(&mut cache, [("receiver-panel", layout)], WORK, || true)
+        .unwrap();
+    let standard = compiler.lookup(&recipe, &cache, 1 << 20).unwrap().unwrap();
+    let mut authored_bytes = cache
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .read(standard.key())
+        .unwrap();
+    let tier = &standard.tiers()[0];
+    let indices = tier.bytes.start as usize + tier.vertices as usize * layout.stride();
+    // Rotate the starting vertex while preserving the first triangle's geometry and winding.
+    authored_bytes[indices..indices + 12].rotate_left(4);
+    let overlay = pack(
+        temp.path(),
+        "override",
+        &[(standard.key(), &authored_bytes)],
+    );
+    let overridden = open(&[&base, &overlay]);
+    let recipe = overridden
+        .recipe("receiver-panel", layout)
+        .unwrap()
+        .unwrap();
+    let authored = overridden
+        .lookup(&recipe, &cache, 1 << 20)
+        .unwrap()
+        .unwrap();
+    assert_eq!(standard.key(), authored.key());
+    assert_ne!(standard.fingerprint(), authored.fingerprint());
+    assert_eq!(
+        authored.fingerprint().digest,
+        *blake3::hash(&authored_bytes).as_bytes()
+    );
+}
+
+#[test]
 fn interrupted_and_denied_prewarm_retry_and_overlays_resolve_changed_products() {
     let temp = tempfile::tempdir().unwrap();
     let mut record = world();

@@ -381,7 +381,7 @@ fn prepare(
     };
     let certificate = CompactShadowCertificate {
         generation: ticket.generation(),
-        product: *blake3::hash(product.key().as_bytes()).as_bytes(),
+        product: product.fingerprint().digest,
         tier: level,
         vertices: tier.vertices,
         indices: tier.indices,
