@@ -392,6 +392,7 @@ impl QueuedDirectionalForest {
         let meshes: &RenderAssets<RenderMesh> = world.get_resource()?;
         let models: &StaticMeshInstanceBuffers = world.get_resource()?;
         let pipelines: &PipelineCache = world.get_resource()?;
+        let paired = world.get_resource::<PairedShadowCards>();
         let allocators: &MaterialBindGroupAllocators = world.get_resource()?;
         let prepass = world
             .get_resource::<PrepassPipeline>()?
@@ -490,30 +491,41 @@ impl QueuedDirectionalForest {
                                 None => member.source.mesh,
                             };
                             let mesh = meshes.get(effective)?;
-                            let has_stock_override = match first.alpha {
-                                ForestDirectionalAlpha::Opaque => world
-                                    .get_resource::<crate::CompactShadowGeometry>()
-                                    .is_some_and(|owner| {
-                                        owner.reserves_generated_directional(
-                                            stamp.view,
-                                            effective,
-                                            member.main,
-                                            batch.pipeline,
-                                            models,
-                                        )
-                                    }),
-                                ForestDirectionalAlpha::Mask { .. } => world
-                                    .get_resource::<PairedShadowCards>()
-                                    .is_some_and(|cards| {
-                                        cards.may_own_at_draw(stamp.retained, effective)
-                                    }),
-                            };
-                            if has_stock_override {
-                                return None;
-                            }
                             let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info
                             else {
                                 return None;
+                            };
+                            let count = match first.alpha {
+                                ForestDirectionalAlpha::Opaque => {
+                                    if world
+                                        .get_resource::<crate::CompactShadowGeometry>()
+                                        .is_some_and(|owner| {
+                                            owner.reserves_generated_directional(
+                                                stamp.view,
+                                                effective,
+                                                member.main,
+                                                batch.pipeline,
+                                                models,
+                                            )
+                                        })
+                                    {
+                                        return None;
+                                    }
+                                    count
+                                }
+                                ForestDirectionalAlpha::Mask { .. } => {
+                                    if let Some(cards) = paired.filter(|cards| {
+                                        cards.may_own_at_draw(stamp.retained, effective)
+                                    }) {
+                                        cards.category_c2_stock_index_floor(
+                                            stamp.retained,
+                                            effective,
+                                            count,
+                                        )?
+                                    } else {
+                                        count
+                                    }
+                                }
                             };
                             stock_indices = stock_indices
                                 .checked_add(u64::from(count) * u64::from(member.source.members))?;
@@ -757,12 +769,9 @@ impl QueuedDirectionalForest {
                                 )?,
                                 None => member.source.mesh,
                             };
-                            if world
-                                .get_resource::<PairedShadowCards>()
-                                .is_some_and(|cards| {
-                                    cards.may_own_at_draw(stamp.retained, effective)
-                                })
-                            {
+                            if paired.is_some_and(|cards| {
+                                cards.may_own_at_draw(stamp.retained, effective)
+                            }) {
                                 return None;
                             }
                             let count = *source_meshes
