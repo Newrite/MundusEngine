@@ -82,15 +82,17 @@ pub(super) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
     for &node in nodes {
         let mut work = ForestTierWork::start(&policy, source, [node], request)?
             .ok_or("effective far forest geometry pack is missing")?;
-        forest_packets::reconcile(
-            &pages,
-            &lower,
-            work.required_slabs(),
-            &output,
-            request,
-            || true,
-            || true,
-        )?;
+        for &lower_node in work.required_slabs() {
+            forest_packets::reconcile(
+                &pages,
+                &lower,
+                &[lower_node],
+                &output,
+                request,
+                || true,
+                || true,
+            )?;
+        }
         let mut slabs = BTreeMap::new();
         let store = open()?;
         for &lower_node in work.required_slabs() {
