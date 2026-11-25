@@ -448,7 +448,12 @@ mod tests {
         let vfs = Arc::new(Vfs::new(vec![Mount::packed(&path).unwrap()]));
         let index = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
         IoTaskPool::get_or_init(TaskPool::default);
-        for (covered, lead) in [(false, false), (true, false), (false, true)] {
+        for (covered, lead, all_projected) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
             let catalog = ForestGeometry::open(
                 vfs.clone(),
                 index.clone(),
@@ -496,7 +501,7 @@ mod tests {
                     slot,
                     Demand {
                         main: Some(0),
-                        main_projected: lead && slot == projected,
+                        main_projected: all_projected || (lead && slot == projected),
                         ..default()
                     },
                 );
@@ -519,17 +524,25 @@ mod tests {
                 assert_eq!(job.admission_priority, ManagedMeshPriority::Ordinary);
                 assert!(!stream.jobs.contains_key(&earlier_key.tier));
                 assert_eq!(stream.jobs.len(), preparation_slots);
-                assert_eq!(stream.jobs[&projected].allocation.generation, 1);
-                assert_eq!(stream.jobs[&broad].allocation.generation, 2);
-                assert_eq!(job.allocation.generation, 3);
+                if all_projected {
+                    assert_eq!(job.allocation.generation, preparation_slots as u64 - 1);
+                    assert!(stream.jobs.values().any(|coverage| {
+                        coverage.admission_priority == ManagedMeshPriority::Coverage
+                            && coverage.allocation.generation > job.allocation.generation
+                    }));
+                } else {
+                    assert_eq!(stream.jobs[&projected].allocation.generation, 1);
+                    assert_eq!(stream.jobs[&broad].allocation.generation, 2);
+                    assert_eq!(job.allocation.generation, 3);
+                    assert_eq!(
+                        stream
+                            .ordered_jobs_for_apply(Some(forest.tier))
+                            .take(3)
+                            .collect::<Vec<_>>(),
+                        [projected, broad, forest.tier]
+                    );
+                }
                 assert_eq!(stream.forest_lead_for_apply(), Some(forest.tier));
-                assert_eq!(
-                    stream
-                        .ordered_jobs_for_apply(Some(forest.tier))
-                        .take(3)
-                        .collect::<Vec<_>>(),
-                    [projected, broad, forest.tier]
-                );
                 stream
                     .set_upper_forest_geometry_demand([earlier_key, forest])
                     .unwrap();

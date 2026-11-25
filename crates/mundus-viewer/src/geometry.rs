@@ -1381,15 +1381,16 @@ impl MeshStream {
             {
                 remaining -= 1;
                 self.held.remove(&slot);
-                // Let one real cold admission go first. Give the active coarse
-                // cut one shared turn only while room remains for cold stock.
-                if !attempted_lead && !self.demand[&slot].main_projected {
+                // Prefer projected coverage, but give the active forest cut a
+                // turn before coverage takes the last ordinary preparation slot.
+                if !attempted_lead
+                    && remaining > 1
+                    && (!self.demand[&slot].main_projected || remaining == 2)
+                    && self.memory_coverage.is_empty()
+                    && missed.is_empty()
+                {
                     attempted_lead = true;
-                    if remaining > 1
-                        && self.memory_coverage.is_empty()
-                        && missed.is_empty()
-                        && self.start_forest_lead(budget)
-                    {
+                    if self.start_forest_lead(budget) {
                         remaining -= 1;
                     }
                 }
