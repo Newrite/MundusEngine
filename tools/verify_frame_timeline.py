@@ -29,6 +29,7 @@ UNAVAILABLE = {"not_initialized", "unsupported_features", "invalid_period"}
 SUBMITTED = {"ok", "map_error", "invalid_ticks", "pending_at_exit"}
 UNSUBMITTED = UNAVAILABLE | {"ring_full", "not_submitted"}
 GPU_REQUESTS = UNAVAILABLE | {"not_attempted", "ring_full", "queued", "writer_full"}
+FLIGHT_FIELDS = ("elapsed_ms", "leg", "guard", "before_x", "before_y", "before_z", "actual_x", "actual_y", "actual_z")
 CPU_SCOPES = {
     "game_first_to_after_last": ("game_first_ns", "game_after_last_ns"),
     "game_first_to_route_record": ("game_first_ns", "route_record_ns"),
@@ -74,13 +75,14 @@ def row_id(text, row_count, existing, lab):
 
 
 def flight_rows(stream):
-    fields = ("elapsed_ms", "leg", "guard", "before_x", "actual_x")
     route, moving, held = {}, set(), set()
-    for number, row in enumerate(csv_rows(stream, "flight.csv", fields, exact=False), 1):
-        elapsed, before, actual = (float(row[k]) for k in ("elapsed_ms", "before_x", "actual_x"))
+    for number, row in enumerate(csv_rows(stream, "flight.csv", FLIGHT_FIELDS, exact=False), 1):
+        elapsed = float(row["elapsed_ms"])
+        before = tuple(float(row[f"before_{axis}"]) for axis in "xyz")
+        actual = tuple(float(row[f"actual_{axis}"]) for axis in "xyz")
         leg = uint(row["leg"], f"flight row {number} leg")
         guard = row["guard"]
-        require(all(map(isfinite, (elapsed, before, actual))) and elapsed >= route.get(number - 1, 0) and
+        require(all(map(isfinite, (elapsed, *before, *actual))) and elapsed >= route.get(number - 1, 0) and
                 guard in {"startup", "accepted", "held", "stationary"}, f"flight row {number}: invalid recorder clock/guard")
         route[number] = elapsed
         if leg > 0 and guard == "accepted" and before != actual:
@@ -240,8 +242,9 @@ def self_check():
         start = (i - 1) * 100
         return ("frame", i, status, request, start, start + 10, start + 20, *render, *([""] * len(COUNTS)))
 
-    flight = [(0, 0, "startup", 0, 0), (1, 1, "accepted", 0, 1), (2, 1, "held", 1, 1),
-              (3, 1, "accepted", 1, 2), (4, 1, "accepted", 2, 3), (5, 1, "stationary", 3, 3)]
+    flight = [(0, 0, "startup", 0, 0, 0, 0, 0, 0), (1, 1, "accepted", 0, 0, 0, 1, 0, 0),
+              (2, 1, "held", 1, 0, 0, 1, 0, 0), (3, 1, "accepted", 1, 0, 0, 1, 1, 0),
+              (4, 1, "accepted", 1, 1, 0, 1, 1, 1), (5, 1, "accepted", 1, 1, 1, 1, 1, 1)]
     def summary(*counts):
         return ("summary", *([""] * (len(FRAME_FIELDS) - len(COUNTS) - 1)), *counts)
 
@@ -256,7 +259,7 @@ def self_check():
                        ring_slots=8, extracted=4, submitted=2, writer_full=1)
 
     def calculate(cpu_frames, gpu_frames, extra=cpu_summary, device=gpu_summary):
-        return reduce_evidence(csv_data(("elapsed_ms", "leg", "guard", "before_x", "actual_x"), flight),
+        return reduce_evidence(csv_data(FLIGHT_FIELDS, flight),
                                csv_data(FRAME_FIELDS, [*cpu_frames, extra]), csv_data(GPU_FIELDS, gpu_frames), device)
 
     original = [fourth, first, third, second]  # Producer writes independent jobs in arrival order.
