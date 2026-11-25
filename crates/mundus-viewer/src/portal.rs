@@ -236,13 +236,15 @@ pub fn advance(
         rotation: eye.rotation.to_array(),
         ..pilot.pose
     };
-    if turn.rotation != pilot.pose.rotation && !stream.placements_cover_pose(&pilot.space, turn) {
+    if turn.rotation != pilot.pose.rotation
+        && !stream.placements_cover_motion_pose(&pilot.space, turn)
+    {
         stream.request_placement_step((&pilot.space, turn), None);
         motion.0 = Some(eye);
         return;
     }
     pilot.pose.rotation = turn.rotation;
-    if !stream.ready(&pilot.space) {
+    if !stream.motion_ready(&pilot.space) {
         return;
     }
     let previous = pilot.pose.translation;
@@ -323,7 +325,7 @@ pub fn advance(
         let delta = eye.translation.xz() - Vec3::from_array(previous).xz();
         stream.request_placement_step((&pilot.space, proposed), None);
         terrain.request_steps((&pilot.space, eye.translation), None, Some(delta));
-        if stream.covered_pose(&terrain, &pilot.space, proposed) {
+        if stream.covered_motion_pose(&terrain, &pilot.space, proposed) {
             pilot.pose = proposed;
         }
     }

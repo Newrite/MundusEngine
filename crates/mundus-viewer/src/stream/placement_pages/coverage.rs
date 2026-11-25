@@ -11,6 +11,7 @@ pub(in crate::stream) struct ViewSettings {
     pub mirror_height: Option<f32>,
     pub sun: Option<([f32; 3], f32)>,
     pub proposed_sun: Option<[f32; 3]>,
+    pub motion_sun_far: Option<f32>,
     pub shadow_map_size: usize,
     pub all: bool,
 }
@@ -118,6 +119,15 @@ pub(crate) struct PageCoverage {
 
 impl Volume {
     pub(super) fn new(pose: Pose, settings: ViewSettings, local_lights: &[Bounds]) -> Self {
+        Self::with_receiver_limit(pose, settings, local_lights, None)
+    }
+
+    pub(super) fn with_receiver_limit(
+        pose: Pose,
+        settings: ViewSettings,
+        local_lights: &[Bounds],
+        limit: Option<f32>,
+    ) -> Self {
         let camera = crate::transform(pose);
         let make = |eye| {
             let color = Frustum::new(eye, settings.aspect, settings.far);
@@ -128,8 +138,9 @@ impl Volume {
                 // Cover cascade stabilization, the normal bias, and the stock
                 // shadow filter footprint at the most distant split.
                 let margin = 16. * span / settings.shadow_map_size.max(1) as f64;
+                let receiver_far = limit.map_or(far, |limit| far.min(limit));
                 DirectionalReceivers {
-                    view: Frustum::new(eye, settings.aspect, far),
+                    view: Frustum::new(eye, settings.aspect, receiver_far),
                     rays: DVec3::from_array(rays.map(f64::from)),
                     proposed_rays: settings
                         .proposed_sun
@@ -169,7 +180,7 @@ impl Volume {
         self.eyes.iter().any(|eye| eye.sees(bounds))
     }
 
-    fn includes(&self, bounds: Bounds) -> bool {
+    pub(super) fn includes(&self, bounds: Bounds) -> bool {
         self.all
             || self
                 .eyes
@@ -368,8 +379,25 @@ mod tests {
             mirror_height: None,
             sun: None,
             proposed_sun: None,
+            motion_sun_far: None,
             all: false,
         }
+    }
+
+    #[test]
+    fn motion_receiver_limit_preserves_visible_pages_and_upstream_near_casters() {
+        let settings = ViewSettings {
+            far: 1000.,
+            sun: Some(([1., 0., 0.], 1000.)),
+            ..settings()
+        };
+        let full = Volume::new(Pose::IDENTITY, settings, &[]);
+        let motion = Volume::with_receiver_limit(Pose::IDENTITY, settings, &[], Some(200.));
+        let distant_caster = cube([-600., 0., -400.]);
+        assert!(full.includes(distant_caster));
+        assert!(!motion.includes(distant_caster));
+        assert!(motion.includes(cube([-600., 0., -40.])));
+        assert!(motion.includes(cube([0., 0., -400.])));
     }
 
     fn cube(center: [f32; 3]) -> Bounds {

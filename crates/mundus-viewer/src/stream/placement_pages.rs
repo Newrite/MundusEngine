@@ -1088,38 +1088,106 @@ impl PageRoom {
         matches!(&self.source, PageSource::Authoring(catalog) if !catalog.refresh_resident.is_empty())
     }
 
-    /// Keep the active light until both its casters and a proposed direction's
-    /// casters are prepared at the current pose. Photometric edits need no new pages.
+    /// Require current and proposed caster coverage at the current eye. A
+    /// settled exterior can stream distant casters after the direction advances.
     pub(super) fn sun_prepared(&self, direction: [f32; 3]) -> bool {
-        self.sun.is_none_or(|sun| sun.direction == direction)
-            || self.demand.as_ref().is_some_and(|d| {
-                d.settings.sun.is_none()
-                    || (d.settings.proposed_sun == Some(direction)
-                        && self.ready()
-                        && d.pending_sun.iter().all(|&i| self.prepared(i)))
-            })
+        if self.sun.is_none_or(|sun| sun.direction == direction) {
+            return true;
+        }
+        let Some(demand) = &self.demand else {
+            return false;
+        };
+        if demand.settings.sun.is_none() {
+            return true;
+        }
+        if self.has_pending_edits()
+            || demand.settings.proposed_sun != Some(direction)
+            || demand.settings.sun.map(|(rays, _)| rays) != self.sun.map(|sun| sun.direction)
+        {
+            return false;
+        }
+        let mut covering = demand.required.iter().chain(&demand.pending_sun).copied();
+        let Some(receiver_limit) = self.motion_sun_far() else {
+            return covering.all(|index| self.prepared(index));
+        };
+        self.prepared_in_receiver_volume(covering, || {
+            coverage::Volume::with_receiver_limit(
+                demand.pose,
+                demand.settings,
+                &[],
+                Some(receiver_limit),
+            )
+        })
     }
 
     pub(super) fn covered_pose(&self, pose: Pose) -> bool {
+        self.covered_pose_through(pose, None)
+    }
+
+    pub(super) fn covered_motion_pose(&self, pose: Pose) -> bool {
+        self.covered_pose_through(pose, self.motion_sun_far())
+    }
+
+    pub(super) fn motion_sun_far(&self) -> Option<f32> {
+        let settings = self.demand.as_ref()?.settings;
+        if self.main_ready_once && !settings.all {
+            settings.motion_sun_far
+        } else {
+            None
+        }
+    }
+
+    fn covered_pose_through(&self, pose: Pose, receiver_limit: Option<f32>) -> bool {
         let Ok((settings, cached)) = self.pose_coverage(pose) else {
             return false;
         };
+        let volume = || {
+            coverage::Volume::with_receiver_limit(
+                pose,
+                settings,
+                &self.local_lights.active,
+                receiver_limit,
+            )
+        };
         if let Some(indices) = cached {
-            return indices.iter().all(|&i| self.prepared(i));
+            if receiver_limit.is_none() {
+                return indices.iter().all(|&i| self.prepared(i));
+            }
+            return self.prepared_in_receiver_volume(indices.iter().copied(), volume);
         }
         self.index.visit(
-            &coverage::Volume::new(pose, settings, &self.local_lights.active),
+            &volume(),
             |index| self.source.descriptor(index).bounds,
             |i| self.prepared(i),
         )
     }
 
-    pub(super) fn missing_pose_coverage(
+    fn prepared_in_receiver_volume(
+        &self,
+        mut indices: impl Iterator<Item = usize>,
+        mut volume: impl FnMut() -> coverage::Volume,
+    ) -> bool {
+        let mut foreground = None;
+        indices.all(|index| {
+            self.prepared(index)
+                || !foreground
+                    .get_or_insert_with(&mut volume)
+                    .includes(self.source.descriptor(index).bounds)
+        })
+    }
+
+    pub(super) fn missing_motion_coverage(
         &self,
         pose: Pose,
     ) -> Result<MissingPlacementPages, PlacementCoverageBlocker> {
         let (settings, cached) = self.pose_coverage(pose)?;
-        let volume = coverage::Volume::new(pose, settings, &self.local_lights.active);
+        let receiver_limit = self.motion_sun_far();
+        let volume = coverage::Volume::with_receiver_limit(
+            pose,
+            settings,
+            &self.local_lights.active,
+            receiver_limit,
+        );
         let bounds_at = |i| self.source.descriptor(i).bounds;
         let mut missing = MissingPlacementPages::new();
         let mut count_missing = |i| {
@@ -1137,7 +1205,9 @@ impl PageRoom {
         };
         if let Some(indices) = cached {
             for &i in indices {
-                count_missing(i);
+                if receiver_limit.is_none() || volume.includes(bounds_at(i)) {
+                    count_missing(i);
+                }
             }
         } else {
             self.index.visit(&volume, bounds_at, count_missing);
@@ -2139,6 +2209,7 @@ mod tests {
                     mirror_height: None,
                     sun: Some((authored.direction, authored.shadow_distance)),
                     proposed_sun: room.sun_updates.proposed_direction(),
+                    motion_sun_far: None,
                     shadow_map_size: 2048,
                     all: false,
                 },
@@ -2274,6 +2345,7 @@ mod tests {
             mirror_height: None,
             sun: None,
             proposed_sun: None,
+            motion_sun_far: None,
             shadow_map_size: 2048,
             all: false,
         };
@@ -2855,6 +2927,7 @@ mod tests {
                 mirror_height: None,
                 sun: None,
                 proposed_sun: None,
+                motion_sun_far: None,
                 shadow_map_size: 2048,
                 all: false,
             },

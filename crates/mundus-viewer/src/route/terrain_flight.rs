@@ -1455,14 +1455,14 @@ pub(crate) fn sample_guard(
         return;
     };
     sample.coverage = Coverage::at(&terrain, &pilot.space, sample.proposed.translation.into());
-    sample.room_ready = stream.ready(&pilot.space);
+    sample.room_ready = stream.motion_ready(&pilot.space);
     let turn = Pose {
         rotation: sample.proposed.rotation,
         ..sample.before
     };
     sample.turn_ready = sample.before.rotation == sample.proposed.rotation
-        || stream.placements_cover_pose(&pilot.space, turn);
-    sample.placement_ready = stream.placements_cover_pose(&pilot.space, sample.proposed);
+        || stream.placements_cover_motion_pose(&pilot.space, turn);
+    sample.placement_ready = stream.placements_cover_motion_pose(&pilot.space, sample.proposed);
     if trace_turn_coverage && !sample.turn_ready {
         // Match portal::advance by querying the proposed rotation at the current position.
         sample.turn_coverage = Some(stream.missing_placement_coverage(&pilot.space, turn));
@@ -1497,11 +1497,16 @@ pub(crate) fn record(
     #[cfg(target_arch = "wasm32")]
     let startup_timeout = STALL_TIMEOUT;
     let result = if route.space == pilot.space {
+        let room_ready = if matches!(route.phase, Phase::Flying { .. }) {
+            stream.motion_ready(&pilot.space)
+        } else {
+            stream.ready(&pilot.space)
+        };
         route
             .update(
                 &mut commands,
                 **camera,
-                stream.ready(&pilot.space),
+                room_ready,
                 &terrain,
                 meshes.settled() && textures.settled(),
                 probe.as_deref_mut(),

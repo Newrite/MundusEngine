@@ -299,18 +299,18 @@ fn rotating_the_camera_only_admits_the_new_cut_after_its_draws_are_prepared() {
             page.preparation = room.preparation;
         }
         assert!(stream.ready(&space));
-        assert!(!stream.placements_cover_pose(&space, turned));
+        assert!(!stream.placements_cover_motion_pose(&space, turned));
         stream.request_placement_step((&space, turned), None);
     }
     until(&mut app, |world| placement_ids(world).len() == 4);
     let mut stream = app.world_mut().resource_mut::<Stream>();
     assert!(stream.ready(&space));
-    assert!(!stream.placements_cover_pose(&space, turned));
+    assert!(!stream.placements_cover_motion_pose(&space, turned));
     let room = stream.resident.get_mut(&space).unwrap();
     for page in room.pages.as_mut().unwrap().resident.values_mut() {
         page.preparation = room.preparation;
     }
-    assert!(stream.placements_cover_pose(&space, turned));
+    assert!(stream.placements_cover_motion_pose(&space, turned));
 }
 
 pub(crate) fn cooked_ray_pages() -> (tempfile::TempDir, App, String) {

@@ -28,7 +28,7 @@ use bevy::{
     asset::{StrongHandle, UntypedAssetId},
     camera::visibility::{NoAutoAabb, NoFrustumCulling, RenderLayers},
     ecs::system::SystemParam,
-    light::NotShadowCaster,
+    light::{CascadeShadowConfig, DirectionalLightShadowMap, NotShadowCaster},
     material::OpaqueRendererMethod,
     pbr::{
         ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
@@ -432,17 +432,20 @@ impl Resident {
     fn covered(&self) -> bool {
         self.terrain.is_none() || self.coverage_ready
     }
-    fn ready_view(&self) -> Option<RoomView> {
+    fn prepared_view(&self) -> Option<RoomView> {
         match self.preparation {
             Preparation::Ready(view)
-                if self.covered()
-                    && self.revision == self.requested_revision
-                    && self.pages.as_ref().is_none_or(PageRoom::ready) =>
+                if self.covered() && self.revision == self.requested_revision =>
             {
                 Some(view)
             }
             _ => None,
         }
+    }
+
+    fn ready_view(&self) -> Option<RoomView> {
+        self.prepared_view()
+            .filter(|_| self.pages.as_ref().is_none_or(PageRoom::ready))
     }
 
     fn draws(&self) -> impl Iterator<Item = RenderDrawAsset> + '_ {
@@ -1049,6 +1052,17 @@ impl Stream {
                 .get(space)
                 .and_then(Resident::ready_view)
                 .is_some()
+    }
+
+    pub(crate) fn motion_ready(&self, space: &str) -> bool {
+        self.aperture_ready
+            && self.resident.get(space).is_some_and(|room| {
+                if room.pages.as_ref().and_then(PageRoom::motion_sun_far).is_some() {
+                    room.prepared_view().is_some()
+                } else {
+                    room.ready_view().is_some()
+                }
+            })
     }
 
     pub(crate) fn placement_pick_context(
@@ -1721,22 +1735,41 @@ impl Stream {
         space: &str,
         pose: mundus_world::Pose,
     ) -> bool {
+        self.covered_pose_using(terrain, space, pose, PageRoom::covered_pose)
+    }
+
+    pub(crate) fn covered_motion_pose(
+        &self,
+        terrain: &crate::terrain::TerrainStream,
+        space: &str,
+        pose: mundus_world::Pose,
+    ) -> bool {
+        self.covered_pose_using(terrain, space, pose, PageRoom::covered_motion_pose)
+    }
+
+    fn covered_pose_using(
+        &self,
+        terrain: &crate::terrain::TerrainStream,
+        space: &str,
+        pose: mundus_world::Pose,
+        covers_pages: impl FnOnce(&PageRoom, mundus_world::Pose) -> bool,
+    ) -> bool {
         self.resident.get(space).is_some_and(|r| {
             r.revision == r.requested_revision
                 && (r.terrain.is_none()
                     || terrain.covered_at(space, r.root, pose.translation.into()))
                 && r.pages
                     .as_ref()
-                    .is_none_or(|pages| pages.covered_pose(pose))
+                    .is_none_or(|pages| covers_pages(pages, pose))
         })
     }
 
-    pub(crate) fn placements_cover_pose(&self, space: &str, pose: mundus_world::Pose) -> bool {
+    pub(crate) fn placements_cover_motion_pose(&self, space: &str, pose: mundus_world::Pose) -> bool {
         self.resident.get(space).is_none_or(|room| {
             room.pages
                 .as_ref()
                 .is_none_or(|pages| {
-                    room.revision == room.requested_revision && pages.covered_pose(pose)
+                    room.revision == room.requested_revision && pages.covered_motion_pose(pose)
                 })
         })
     }
@@ -1756,7 +1789,7 @@ impl Stream {
         if room.revision != room.requested_revision {
             return Err(PlacementCoverageBlocker::RoomRevision);
         }
-        pages.missing_pose_coverage(pose)
+        pages.missing_motion_coverage(pose)
     }
 
     pub(crate) fn request_placement_step(
@@ -2702,7 +2735,7 @@ pub fn stream_spaces(
     mut water_materials: ResMut<Assets<StandardWaterMaterial>>,
     exterior: Option<Res<ExteriorView>>,
     local_spot_shadows: Option<Res<crate::config::LocalSpotShadows>>,
-    shadow_map: Option<Res<bevy::light::DirectionalLightShadowMap>>,
+    shadows: (Option<Res<DirectionalLightShadowMap>>, Query<&CascadeShadowConfig>),
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut grass: Option<crate::grass::GrassAssets>,
@@ -2775,11 +2808,12 @@ pub fn stream_spaces(
     let attempt = stream.placement_step.take();
     let shadow_override = controls.as_ref().and_then(|c| c.shadow_override);
     let all = stream.require_all_placement_pages;
+    let (shadow_map, cascades) = shadows;
     // The renderer can clamp the authored shadow map size to the device limit.
     let shadow_map_size = shadow_map
         .as_ref()
         .map_or_else(
-            || bevy::light::DirectionalLightShadowMap::default().size,
+            || DirectionalLightShadowMap::default().size,
             |map| map.size,
         )
         .min(
@@ -2839,6 +2873,15 @@ pub fn stream_spaces(
             .sun
             .filter(|sun| shadow_override.unwrap_or(sun.shadows))
             .map(|sun| (sun.direction, sun.shadow_distance));
+        // In a settled room C0 and C1 protect the nearby receivers during
+        // motion. Current C2+ casters continue streaming in the full demand.
+        let motion_sun_far = sun
+            .and(room.sun)
+            .and_then(|sun| cascades.get(sun).ok())
+            .and_then(|cascades| match cascades.bounds.as_slice() {
+                [_, second, _, ..] => Some(*second),
+                _ => None,
+            });
         // A portal destination can become the main eye on this very step.
         let mirror_height = exterior.water.and_then(|water| {
             water.planar_height_meters.filter(|_| !room.water_draws.is_empty())
@@ -2854,6 +2897,7 @@ pub fn stream_spaces(
                 all,
                 mirror_height,
                 proposed_sun: room.sun_updates.proposed_direction(),
+                motion_sun_far,
                 shadow_map_size,
             },
         );
