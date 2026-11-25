@@ -596,6 +596,11 @@ fn update_capture(
     };
     let mut capture = commands.entity(mirror);
     if generation_changed || exterior.is_changed() {
+        if exterior.water.is_some_and(|w| w.planar_shared_directional_shadows) {
+            capture.insert(bevy::pbr::ShareDirectionalCascades);
+        } else {
+            capture.remove::<bevy::pbr::ShareDirectionalCascades>();
+        }
         if exterior.water.is_some_and(|w| w.planar_surface_shadows) {
             capture.insert(bevy::pbr::PlanarSurfaceShadows);
         } else {

@@ -82,7 +82,7 @@ pub use ssr::*;
 pub use opaque_snapshot::{
     OpaqueSnapshot, OpaqueSnapshotPlugin, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
     PlanarDonorBudget, PlanarDonorReport, PlanarShadowFootprints, PlanarSurfaceShadows, SnapshotTexture, SsrHistoryBudget, SsrHistoryPass, set_reflection_export_budget,
-    WaterEyeTarget,
+    ShareDirectionalCascades, WaterEyeTarget,
 };
 pub use opaque_snapshot::PlanarBinding;
 pub use opaque_snapshot::compact_planar::{

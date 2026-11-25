@@ -4,6 +4,8 @@ pub(crate) mod planar_shadow_bounds;
 pub(crate) mod planar_donors;
 pub use planar_donors::PlanarDonorBudget;
 pub(crate) mod planar_shadows;
+pub(crate) mod shared_directional;
+pub use shared_directional::ShareDirectionalCascades;
 pub(crate) mod planar_surface;
 pub use planar_shadows::{PlanarDonorReport, PlanarShadowFootprints, PlanarSurfaceShadows};
 pub use planar_surface::PlanarSurfaceSource;
@@ -131,8 +133,15 @@ impl Plugin for OpaqueSnapshotPlugin {
             ExtractComponentPlugin::<PlanarDonorBudget>::default(),
             ExtractComponentPlugin::<crate::PlanarDepthRetention>::default(),
         ));
+        app.add_systems(bevy_app::PostUpdate, shared_directional::fit
+            .in_set(bevy_light::SimulationLightSystems::UpdateDirectionalLightCascades)
+            .after(bevy_light::cascade::build_directional_light_cascades));
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render
+                .init_resource::<shared_directional::SharedDirectionalPasses>()
+                .add_systems(Render, shared_directional::prepare
+                    .in_set(RenderSystems::CreateViews)
+                    .after(crate::prepare_lights))
                 .init_resource::<planar_shadows::TransmittedReaders>()
                 .init_resource::<PlanarShadowFootprints>()
                 .init_resource::<planar_donors::Donors>()

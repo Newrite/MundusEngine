@@ -871,15 +871,28 @@ pub fn extract_lights(
                     else {
                         continue;
                     };
-                    extracted_entities.extend(visible_mesh_entities.entities.iter().map(
-                        |main_entity| {
-                            let render_entity = match mapper.get(*main_entity) {
-                                Ok(render_entity) => **render_entity,
-                                Err(_) => Entity::PLACEHOLDER,
-                            };
-                            (render_entity, MainEntity::from(*main_entity))
-                        },
-                    ));
+                    let ordinary = &visible_mesh_entities.entities;
+                    let counterpart = cascades.cascades.get(main_auxiliary_entity)
+                        .and_then(|maps| maps.get(subview_index as usize))
+                        .and_then(|map| map.shared_with)
+                        .and_then(|other| visible_entities.entities.get(&other))
+                        .and_then(|maps| maps.get(subview_index as usize));
+                    let pair = |main_entity: &Entity| {
+                        let render = mapper.get(*main_entity).map_or(Entity::PLACEHOLDER, |r| **r);
+                        (render, MainEntity::from(*main_entity))
+                    };
+                    extracted_entities.extend(ordinary.iter().map(pair));
+                    // Both main-world paths return sorted IDs. A scoped spatial cut or
+                    // a per-camera warmup can include additional off-eye casters.
+                    if let Some(other) = counterpart
+                        && ordinary != &other.entities
+                    {
+                        let mut own = ordinary.iter().peekable();
+                        extracted_entities.extend(other.entities.iter().filter(|candidate| {
+                            while own.next_if(|id| id < candidate).is_some() {}
+                            own.peek() != Some(candidate)
+                        }).map(pair));
+                    }
                 }
             }
 
@@ -3327,7 +3340,17 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     let per_shadow = diagnostics
         .filter(|_| cfg!(feature = "trace") || world.contains_resource::<RawGpuPassSpans>());
 
+    let families = world.get_resource::<crate::opaque_snapshot::shared_directional::SharedDirectionalPasses>();
     for view_light_entity in view_lights.lights.iter().copied() {
+        let shared = families.and_then(|state| state.owners.get(&view_light_entity));
+        if let Some(pass) = shared {
+            if IS_LATE { continue; }
+            if camera == pass.primary && pass.complete() {
+                tracing::debug!(frame = world.resource::<FrameCount>().0, ?view_light_entity,
+                    ?camera, "shared directional layer consumed");
+                continue;
+            }
+        }
         let Ok((
             view_light,
             extracted_light_view,
@@ -3389,19 +3412,21 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         } else {
             None
         };
-        view_shadow_pass::<IS_LATE>(
-            view_light_entity,
-            view_light,
-            extracted_light_view,
-            occlusion_culling,
-            world,
-            &shadow_render_phases,
-            per_shadow,
-            mirror,
-            lattice,
-            None,
-            &mut ctx,
+        // A shared phase always renders the complete primary map. If the
+        // earlier camera skipped or failed its pass, the primary starts fresh.
+        if shared.is_some() { view_light.depth_attachment.prepare_for_new_frame(); }
+        let recorded = view_shadow_pass::<IS_LATE>(
+            view_light_entity, view_light, extracted_light_view, occlusion_culling,
+            world, &shadow_render_phases, per_shadow,
+            mirror.filter(|_| shared.is_none()), lattice, None, &mut ctx,
         );
+        if recorded && let Some(pass) = shared && camera == pass.mirror {
+            pass.publish();
+            let layer = world.get::<DirectionalShadowLayer>(view_light_entity).unwrap();
+            tracing::debug!(frame = layer.frame, ?camera, primary = ?pass.primary,
+                ?view_light_entity, cascade = extracted_light_view.retained_view_entity.subview_index,
+                layer = layer.layer, texture = ?layer.stock_texture, "shared directional layer recorded");
+        }
     }
 
     if let Some(time_span) = time_span {

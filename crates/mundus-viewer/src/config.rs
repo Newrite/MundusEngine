@@ -334,6 +334,8 @@ pub struct ExteriorWater {
     /// Overrides the optional VFS compact planar policy for this viewer session.
     #[serde(default, deserialize_with = "optional_object")]
     pub(crate) compact_planar: Option<CompactPlanarPolicy>,
+    /// Share a native directional map when the complete mirror and eye slices fit.
+    pub planar_shared_directional_shadows: bool,
     pub planar_surface_shadows: bool,
     /// Incremental copy work and private D32 residency for certified mirror shadow draws.
     pub planar_shadow_retention: Option<MirrorShadowRetention>,
@@ -444,6 +446,7 @@ impl Default for ExteriorWater {
             planar_mesh_lods: None,
             planar_forest_hlod: false,
             compact_planar: None,
+            planar_shared_directional_shadows: true,
             planar_surface_shadows: false,
             planar_shadow_retention: None,
             planar_shadow_census: None,
