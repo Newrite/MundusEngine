@@ -553,6 +553,21 @@ struct PageDemand {
     ranked: Vec<usize>,
 }
 
+#[derive(Default)]
+pub(crate) struct MissingPageCounts {
+    pub absent: usize,
+    pub stale: usize,
+    pub preparing: usize,
+}
+
+pub(crate) type MissingPlacementPages = BTreeMap<coverage::PageCoverage, MissingPageCounts>;
+
+enum MissingPage {
+    Absent,
+    Stale,
+    Preparing,
+}
+
 pub(super) struct PageDraws {
     pub draws: PlacementDraws,
     pub preparation: Preparation,
@@ -1048,10 +1063,17 @@ impl PageRoom {
     }
 
     fn prepared(&self, index: usize) -> bool {
+        self.missing_page(index).is_none()
+    }
+
+    fn missing_page(&self, index: usize) -> Option<MissingPage> {
         let descriptor = self.source.descriptor(index);
-        self.resident
-            .get(&descriptor.id)
-            .is_some_and(|p| p.revision == descriptor.revision && p.preparation.ready())
+        match self.resident.get(&descriptor.id) {
+            None => Some(MissingPage::Absent),
+            Some(page) if page.revision != descriptor.revision => Some(MissingPage::Stale),
+            Some(page) if !page.preparation.ready() => Some(MissingPage::Preparing),
+            Some(_) => None,
+        }
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -1079,11 +1101,60 @@ impl PageRoom {
     }
 
     pub(super) fn covered_pose(&self, pose: Pose) -> bool {
-        let Some(d) = &self.demand else {
+        let Ok((settings, cached)) = self.pose_coverage(pose) else {
             return false;
         };
+        if let Some(indices) = cached {
+            return indices.iter().all(|&i| self.prepared(i));
+        }
+        self.index.visit(
+            &coverage::Volume::new(pose, settings, &self.local_lights.active),
+            |index| self.source.descriptor(index).bounds,
+            |i| self.prepared(i),
+        )
+    }
+
+    pub(super) fn missing_pose_coverage(
+        &self,
+        pose: Pose,
+    ) -> Result<MissingPlacementPages, PlacementCoverageBlocker> {
+        let (settings, cached) = self.pose_coverage(pose)?;
+        let volume = coverage::Volume::new(pose, settings, &self.local_lights.active);
+        let bounds_at = |i| self.source.descriptor(i).bounds;
+        let mut missing = MissingPlacementPages::new();
+        let mut count_missing = |i| {
+            if let Some(reason) = self.missing_page(i) {
+                let counts = missing
+                    .entry(volume.page_coverage(bounds_at(i)))
+                    .or_default();
+                match reason {
+                    MissingPage::Absent => counts.absent += 1,
+                    MissingPage::Stale => counts.stale += 1,
+                    MissingPage::Preparing => counts.preparing += 1,
+                }
+            }
+            true
+        };
+        if let Some(indices) = cached {
+            for &i in indices {
+                count_missing(i);
+            }
+        } else {
+            self.index.visit(&volume, bounds_at, count_missing);
+        }
+        Ok(missing)
+    }
+
+    fn pose_coverage(
+        &self,
+        pose: Pose,
+    ) -> Result<(ViewSettings, Option<&[usize]>), PlacementCoverageBlocker> {
+        let d = self
+            .demand
+            .as_ref()
+            .ok_or(PlacementCoverageBlocker::NoDemand)?;
         if self.has_pending_edits() {
-            return false;
+            return Err(PlacementCoverageBlocker::PendingEdits);
         }
         // Publication can change the active direction after this frame built
         // its attempted cut. Consult the actual direction until the next cut.
@@ -1097,17 +1168,14 @@ impl PageRoom {
             ..d.settings
         };
         let current = !self.local_lights_changed && d.settings.sun == settings.sun;
-        if current && d.pose == pose {
-            return self.ready();
-        }
-        if current && d.attempted == Some(pose) {
-            return d.approaching.iter().all(|&i| self.prepared(i));
-        }
-        self.index.visit(
-            &coverage::Volume::new(pose, settings, &self.local_lights.active),
-            |index| self.source.descriptor(index).bounds,
-            |i| self.prepared(i),
-        )
+        let cached = if current && d.pose == pose {
+            Some(d.required.as_slice())
+        } else if current && d.attempted == Some(pose) {
+            Some(d.approaching.as_slice())
+        } else {
+            None
+        };
+        Ok((settings, cached))
     }
 
     fn candidates<'a>(

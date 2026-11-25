@@ -23,7 +23,14 @@ use bevy::{
 use mundus_vfs::Vfs;
 use mundus_world::{Pose, Space, SpaceScene, TerrainLayout, WorldIndex, WorldRepresentation};
 
-use crate::{Pilot, portal::Motion, pose, render::MainEye, stream::Stream, terrain::TerrainStream};
+use crate::{
+    Pilot,
+    portal::Motion,
+    pose,
+    render::MainEye,
+    stream::{MissingPlacementPages, PlacementCoverageBlocker, Stream},
+    terrain::TerrainStream,
+};
 
 mod sun;
 pub(crate) use sun::drive_sun;
@@ -533,6 +540,7 @@ struct MotionSample {
     coverage: Coverage,
     room_ready: bool,
     turn_ready: bool,
+    turn_coverage: Option<Result<MissingPlacementPages, PlacementCoverageBlocker>>,
     placement_ready: bool,
     delta: Duration,
     speed: f32,
@@ -570,6 +578,7 @@ pub(crate) struct TerrainFlightRoute {
     camera: FlightCamera,
     directory: PathBuf,
     trace: BufWriter<File>,
+    turn_coverage: Option<BufWriter<File>>,
     events: BufWriter<File>,
     standing_events: Option<BufWriter<File>>,
     sun_motion: Option<sun::FlightSunMotion>,
@@ -705,6 +714,20 @@ impl TerrainFlightRoute {
              actual_x,actual_y,actual_z,actual_qx,actual_qy,actual_qz,actual_qw,\
              proposed_required,proposed_confirmed,required,confirmed,coarse,fine,reserved_bytes,gpu_budget,terrain_update_ms,turn_ready_before,placement_ready_before"
         )?;
+        let turn_coverage = if matches!(
+            std::env::var("MUNDUS_FLIGHT_TURN_COVERAGE").as_deref(),
+            Ok("1")
+        ) {
+            let mut file =
+                BufWriter::new(File::create(directory.join("flight_turn_coverage.csv"))?);
+            writeln!(
+                file,
+                "flight_row,blocker,main_color,mirror_color,directional_shadow,local_shadow,absent_pages,stale_pages,preparing_pages"
+            )?;
+            Some(file)
+        } else {
+            None
+        };
         let mut events = BufWriter::new(File::create(directory.join("flight_events.csv"))?);
         writeln!(events, "elapsed_ms,event,leg,direction,x,y,z,width,height")?;
         info!(
@@ -727,6 +750,7 @@ impl TerrainFlightRoute {
             settled_startup_capture: false,
             directory: directory.to_owned(),
             trace,
+            turn_coverage,
             events,
             standing_events,
             sun_motion: None,
@@ -978,6 +1002,9 @@ impl TerrainFlightRoute {
         textures: &mut crate::texture::TextureStream,
     ) -> io::Result<()> {
         self.trace.flush()?;
+        if let Some(file) = &mut self.turn_coverage {
+            file.flush()?;
+        }
         self.events.flush()?;
         self.flush_sun()?;
         terrain.flush()?;
@@ -1030,6 +1057,9 @@ impl TerrainFlightRoute {
             sample.placement_ready,
         )?;
         self.recorded_rows += 1;
+        if outcome == "held" && actual.rotation == sample.before.rotation {
+            self.record_turn_coverage(sample)?;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let segment = match self.phase {
@@ -1051,6 +1081,38 @@ impl TerrainFlightRoute {
             });
         }
         Ok((coverage, outcome))
+    }
+
+    fn record_turn_coverage(&mut self, sample: &MotionSample) -> io::Result<()> {
+        let (Some(file), Some(coverage)) = (&mut self.turn_coverage, &sample.turn_coverage) else {
+            return Ok(());
+        };
+        let row = self.recorded_rows;
+        let blocker = match coverage {
+            Ok(pages) if !pages.is_empty() => {
+                // Each row counts one exact combination of coverage criteria.
+                // A page can match none when the volume requires the entire space.
+                for (source, counts) in pages {
+                    writeln!(
+                        file,
+                        "{row},pages,{},{},{},{},{},{},{}",
+                        source.main_color,
+                        source.mirror_color,
+                        source.directional_shadow,
+                        source.local_shadow,
+                        counts.absent,
+                        counts.stale,
+                        counts.preparing,
+                    )?;
+                }
+                return Ok(());
+            }
+            Ok(_) => "unattributed",
+            Err(PlacementCoverageBlocker::RoomRevision) => "room_revision",
+            Err(PlacementCoverageBlocker::NoDemand) => "no_demand",
+            Err(PlacementCoverageBlocker::PendingEdits) => "pending_edits",
+        };
+        writeln!(file, "{row},{blocker},,,,,,,")
     }
 
     #[expect(
@@ -1375,6 +1437,7 @@ pub(crate) fn drive(
         coverage: Coverage::default(),
         room_ready: false,
         turn_ready: false,
+        turn_coverage: None,
         placement_ready: false,
         delta: time.delta(),
         speed,
@@ -1387,20 +1450,23 @@ pub(crate) fn sample_guard(
     stream: Res<Stream>,
     terrain: Res<TerrainStream>,
 ) {
+    let trace_turn_coverage = route.turn_coverage.is_some();
     let Some(sample) = route.sample.as_mut() else {
         return;
     };
     sample.coverage = Coverage::at(&terrain, &pilot.space, sample.proposed.translation.into());
     sample.room_ready = stream.ready(&pilot.space);
+    let turn = Pose {
+        rotation: sample.proposed.rotation,
+        ..sample.before
+    };
     sample.turn_ready = sample.before.rotation == sample.proposed.rotation
-        || stream.placements_cover_pose(
-            &pilot.space,
-            Pose {
-                rotation: sample.proposed.rotation,
-                ..sample.before
-            },
-        );
+        || stream.placements_cover_pose(&pilot.space, turn);
     sample.placement_ready = stream.placements_cover_pose(&pilot.space, sample.proposed);
+    if trace_turn_coverage && !sample.turn_ready {
+        // Match portal::advance by querying the proposed rotation at the current position.
+        sample.turn_coverage = Some(stream.missing_placement_coverage(&pilot.space, turn));
+    }
 }
 
 #[expect(
@@ -1496,6 +1562,7 @@ mod tests {
             },
             room_ready: true,
             turn_ready: false,
+            turn_coverage: None,
             placement_ready: false,
             delta: Duration::from_millis(16),
             speed: 150.0,
@@ -1538,6 +1605,7 @@ mod tests {
             },
             room_ready: true,
             turn_ready: false,
+            turn_coverage: None,
             placement_ready: false,
             delta: Duration::from_millis(16),
             speed: 0.,

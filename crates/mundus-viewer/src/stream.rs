@@ -78,6 +78,7 @@ pub(crate) mod forest_source;
 #[cfg(test)]
 pub(crate) mod placement_page_tests;
 mod placement_pages;
+pub(crate) use placement_pages::MissingPlacementPages;
 pub(crate) use placement_pages::shadow_visibility;
 pub(crate) mod ray_draws;
 mod spatial;
@@ -217,6 +218,12 @@ struct PreparedRoom {
 struct RoomView {
     camera: Entity,
     shadows: bool,
+}
+
+pub(crate) enum PlacementCoverageBlocker {
+    RoomRevision,
+    NoDemand,
+    PendingEdits,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1732,6 +1739,24 @@ impl Stream {
                     room.revision == room.requested_revision && pages.covered_pose(pose)
                 })
         })
+    }
+
+    pub(crate) fn missing_placement_coverage(
+        &self,
+        space: &str,
+        pose: mundus_world::Pose,
+    ) -> Result<MissingPlacementPages, PlacementCoverageBlocker> {
+        let Some((room, pages)) = self
+            .resident
+            .get(space)
+            .and_then(|room| room.pages.as_ref().map(|pages| (room, pages)))
+        else {
+            return Ok(MissingPlacementPages::new());
+        };
+        if room.revision != room.requested_revision {
+            return Err(PlacementCoverageBlocker::RoomRevision);
+        }
+        pages.missing_pose_coverage(pose)
     }
 
     pub(crate) fn request_placement_step(

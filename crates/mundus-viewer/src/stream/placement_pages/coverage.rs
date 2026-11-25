@@ -74,6 +74,18 @@ struct Eye {
     shadow: Option<DirectionalReceivers>,
 }
 
+impl Eye {
+    fn sees(&self, bounds: Bounds) -> bool {
+        self.color.reaches(bounds, DVec3::ZERO, 0.)
+    }
+
+    fn needs_caster(&self, bounds: Bounds) -> bool {
+        self.shadow
+            .as_ref()
+            .is_some_and(|receiver| receiver.needs_caster(bounds))
+    }
+}
+
 struct DirectionalReceivers {
     view: Frustum,
     rays: DVec3,
@@ -94,6 +106,14 @@ pub(super) struct Volume {
     eyes: Vec<Eye>,
     local_lights: Vec<Bounds>,
     all: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PageCoverage {
+    pub main_color: bool,
+    pub mirror_color: bool,
+    pub directional_shadow: bool,
+    pub local_shadow: bool,
 }
 
 impl Volume {
@@ -146,24 +166,32 @@ impl Volume {
     }
 
     pub(super) fn sees_local_light(&self, bounds: Bounds) -> bool {
-        self.eyes
-            .iter()
-            .any(|eye| eye.color.reaches(bounds, DVec3::ZERO, 0.))
+        self.eyes.iter().any(|eye| eye.sees(bounds))
     }
 
     fn includes(&self, bounds: Bounds) -> bool {
         self.all
-            || self.eyes.iter().any(|eye| {
-                eye.color.reaches(bounds, DVec3::ZERO, 0.)
-                    || eye
-                        .shadow
-                        .as_ref()
-                        .is_some_and(|receiver| receiver.needs_caster(bounds))
-            })
             || self
-                .local_lights
+                .eyes
                 .iter()
-                .any(|&light| intersects(light, bounds))
+                .any(|eye| eye.sees(bounds) || eye.needs_caster(bounds))
+            || self.reaches_local_light(bounds)
+    }
+
+    fn reaches_local_light(&self, bounds: Bounds) -> bool {
+        self.local_lights
+            .iter()
+            .any(|&light| intersects(light, bounds))
+    }
+
+    pub(super) fn page_coverage(&self, bounds: Bounds) -> PageCoverage {
+        let (main, mirrors) = self.eyes.split_first().expect("main coverage eye");
+        PageCoverage {
+            main_color: main.sees(bounds),
+            mirror_color: mirrors.iter().any(|eye| eye.sees(bounds)),
+            directional_shadow: self.eyes.iter().any(|eye| eye.needs_caster(bounds)),
+            local_shadow: self.reaches_local_light(bounds),
+        }
     }
 }
 
@@ -365,6 +393,13 @@ mod tests {
         let upstream = cube([2048., 0., -40.]);
         assert!(!color.includes(upstream));
         assert!(lit.includes(upstream));
+        assert_eq!(
+            lit.page_coverage(upstream),
+            PageCoverage {
+                directional_shadow: true,
+                ..default()
+            },
+        );
         assert!(!lit.includes(cube([-2048., 0., -40.])));
         let edit = Volume::new(
             Pose::IDENTITY,
@@ -400,16 +435,21 @@ mod tests {
         };
         let above_water = cube([0., 42., -80.]);
         assert!(!Volume::new(camera, settings(), &[]).includes(above_water));
-        assert!(
-            Volume::new(
-                camera,
-                ViewSettings {
-                    mirror_height: Some(0.),
-                    ..settings()
-                },
-                &[]
-            )
-            .includes(above_water)
+        let mirrored = Volume::new(
+            camera,
+            ViewSettings {
+                mirror_height: Some(0.),
+                ..settings()
+            },
+            &[],
+        );
+        assert!(mirrored.includes(above_water));
+        assert_eq!(
+            mirrored.page_coverage(above_water),
+            PageCoverage {
+                mirror_color: true,
+                ..default()
+            },
         );
         assert!(
             Volume::new(
@@ -432,6 +472,31 @@ mod tests {
         };
         let upstream = cube([85., 0., -45.]);
         assert!(!Volume::new(Pose::IDENTITY, settings(), &[]).includes(upstream));
-        assert!(Volume::new(Pose::IDENTITY, settings(), &[spot]).includes(upstream));
+        let local = Volume::new(Pose::IDENTITY, settings(), &[spot]);
+        assert!(local.includes(upstream));
+        assert_eq!(
+            local.page_coverage(upstream),
+            PageCoverage {
+                local_shadow: true,
+                ..default()
+            },
+        );
+        let both = Volume::new(
+            Pose::IDENTITY,
+            ViewSettings {
+                sun: Some(([-1., 0., 0.], 100.)),
+                ..settings()
+            },
+            &[spot],
+        );
+        assert_eq!(
+            both.page_coverage(cube([0., 0., -45.])),
+            PageCoverage {
+                main_color: true,
+                directional_shadow: true,
+                local_shadow: true,
+                ..default()
+            },
+        );
     }
 }
