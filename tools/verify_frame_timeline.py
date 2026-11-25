@@ -13,24 +13,34 @@ import struct
 
 MARKS = (
     "game_first_ns", "route_record_ns", "game_after_last_ns", "extract_snapshot_ns",
-    "render_before_extract_commands_ns", "graph_before_begin_ns", "graph_after_submit_set_ns",
-    "render_after_post_cleanup_ns",
+    "render_before_extract_commands_ns", "graph_before_begin_ns", "graph_before_submit_ns",
+    "graph_after_submit_set_ns", "render_after_post_cleanup_ns",
 )
 COUNTS = ("game_rows", "extract_observed", "extract_zero", "extract_repeated", "extract_mismatch",
           "game_writer_dropped", "render_writer_dropped")
 FRAME_FIELDS = ("record_type", "flight_row", "render_status", "gpu_request", *MARKS, *COUNTS)
 GPU_FIELDS = ("flight_row", "status", "submitted", "begin_tick", "end_tick", "period_ns")
-MISSING_MARK = ("not_extracted", "not_rendered", "no_render_graph", "no_graph_submit_mark", "no_post_cleanup_mark")
+MISSING_MARK = {
+    "extract_snapshot_ns": "not_extracted", "render_before_extract_commands_ns": "not_rendered",
+    "graph_before_begin_ns": "no_render_graph", "graph_after_submit_set_ns": "no_graph_submit_mark",
+    "render_after_post_cleanup_ns": "no_post_cleanup_mark",
+}
 UNAVAILABLE = {"not_initialized", "unsupported_features", "invalid_period"}
 SUBMITTED = {"ok", "map_error", "invalid_ticks", "pending_at_exit"}
 UNSUBMITTED = UNAVAILABLE | {"ring_full", "not_submitted"}
 GPU_REQUESTS = UNAVAILABLE | {"not_attempted", "ring_full", "queued", "writer_full"}
 CPU_SCOPES = {
-    "game_first_to_after_last": (0, 2), "game_first_to_route_record": (0, 1),
-    "route_record_to_game_after_last": (1, 2), "game_after_last_to_extract": (2, 3),
-    "extract_to_render_before_commands": (3, 4), "render_before_commands_to_graph_begin": (4, 5),
-    "graph_begin_to_after_submit_set": (5, 6), "graph_after_submit_set_to_post_cleanup": (6, 7),
-    "render_before_commands_to_post_cleanup": (4, 7),
+    "game_first_to_after_last": ("game_first_ns", "game_after_last_ns"),
+    "game_first_to_route_record": ("game_first_ns", "route_record_ns"),
+    "route_record_to_game_after_last": ("route_record_ns", "game_after_last_ns"),
+    "game_after_last_to_extract": ("game_after_last_ns", "extract_snapshot_ns"),
+    "extract_to_render_before_commands": ("extract_snapshot_ns", "render_before_extract_commands_ns"),
+    "render_before_commands_to_graph_begin": ("render_before_extract_commands_ns", "graph_before_begin_ns"),
+    "graph_begin_to_before_submit": ("graph_before_begin_ns", "graph_before_submit_ns"),
+    "before_submit_to_after_submit_set": ("graph_before_submit_ns", "graph_after_submit_set_ns"),
+    "graph_begin_to_after_submit_set": ("graph_before_begin_ns", "graph_after_submit_set_ns"),
+    "graph_after_submit_set_to_post_cleanup": ("graph_after_submit_set_ns", "render_after_post_cleanup_ns"),
+    "render_before_commands_to_post_cleanup": ("render_before_extract_commands_ns", "render_after_post_cleanup_ns"),
 }
 
 
@@ -91,22 +101,24 @@ def cpu_rows(stream, number):
             continue
         require(row["record_type"] == "frame" and not any(row[name] for name in COUNTS), "invalid timeline record type/fields")
         i = row_id(row["flight_row"], number, rows, "timeline row")
-        marks = tuple(uint(row[name], f"row {i} {name}") if row[name] else None for name in MARKS)
-        valid = [value for value in marks if value is not None]
-        require(None not in marks[:3] and all(a <= b for a, b in zip(valid, valid[1:])),
+        marks = {name: uint(row[name], f"row {i} {name}") if row[name] else None for name in MARKS}
+        valid = [value for value in marks.values() if value is not None]
+        require(all(marks[name] is not None for name in MARKS[:3]) and all(a <= b for a, b in zip(valid, valid[1:])),
                 f"row {i}: missing or nonmonotone CPU marks")
-        status = next((reason for value, reason in zip(marks[3:], MISSING_MARK, strict=True) if value is None), "complete")
+        status = next((reason for name, reason in MISSING_MARK.items() if marks[name] is None), "complete")
         request = row["gpu_request"]
+        began = marks["graph_before_begin_ns"] is not None
         require(status == row["render_status"] and request in GPU_REQUESTS and
-                (marks[3] is not None or all(value is None for value in marks[4:])) and
-                (marks[5] is not None or marks[6] is None) and (marks[5] is None) == (request == "not_attempted"),
+                (marks["extract_snapshot_ns"] is not None or all(marks[name] is None for name in MARKS[4:])) and
+                (began or (marks["graph_before_submit_ns"] is None and marks["graph_after_submit_set_ns"] is None)) and
+                began == (request != "not_attempted"),
                 f"row {i}: CPU marks, render status or GPU request disagree")
         rows[i] = marks, status, request
     require(summary is not None, "frame_timeline.csv has no terminal summary")
     ordered = [value[0] for _, value in sorted(rows.items())]
-    require(all(a[2] <= b[0] for a, b in zip(ordered, ordered[1:])),
+    require(all(a["game_after_last_ns"] <= b["game_first_ns"] for a, b in zip(ordered, ordered[1:])),
             "Game marks conflict across original recorder IDs")
-    extracted = sum(marks[3] is not None for marks, _, _ in rows.values())
+    extracted = sum(marks["extract_snapshot_ns"] is not None for marks, _, _ in rows.values())
     require(len(rows) + summary["game_writer_dropped"] + summary["render_writer_dropped"] == summary["game_rows"] <= number and
             extracted + summary["render_writer_dropped"] == summary["extract_observed"] <= summary["game_rows"],
             "timeline frame/extraction/writer counters disagree")
@@ -172,14 +184,14 @@ def reduce_evidence(flight, timeline, gpu, gpu_summary):
     known_gpu_drops = 0
     for i, (marks, _, request) in frames.items():
         outcome = samples.get(i, (None, None))[0]
-        if marks[3] is None or request == "writer_full":
+        if marks["extract_snapshot_ns"] is None or request == "writer_full":
             require(outcome is None, f"row {i}: GPU row was written for {request} without a valid request")
         elif request == "queued":
             require(outcome in SUBMITTED | {"not_submitted"}, f"row {i}: queued request lacks matching terminal outcome")
         else:
             want = "not_submitted" if request == "not_attempted" else request
             require(outcome is None or outcome == want, f"row {i}: CPU request and GPU outcome differ")
-        known_gpu_drops += marks[3] is not None and outcome is None
+        known_gpu_drops += marks["extract_snapshot_ns"] is not None and outcome is None
     require(known_gpu_drops <= gpu_summary["writer_full"], "missing GPU rows exceed writer drop summary")
 
     scopes = {}
@@ -230,11 +242,14 @@ def self_check():
 
     flight = [(0, 0, "startup", 0, 0), (1, 1, "accepted", 0, 1), (2, 1, "held", 1, 1),
               (3, 1, "accepted", 1, 2), (4, 1, "accepted", 2, 3), (5, 1, "stationary", 3, 3)]
-    first = frame(1, "not_extracted", "not_attempted", "", "", "", "", "")
-    second = frame(2, "complete", "queued", 125, 130, 140, 150, 160)
-    third = frame(3, "no_render_graph", "not_attempted", 225, 230, "", "", 260)
-    fourth = frame(4, "complete", "writer_full", 325, 330, 340, 350, 360)
-    cpu_summary = ("summary", *([""] * 11), 6, 4, 1, 2, 1, 1, 1)
+    def summary(*counts):
+        return ("summary", *([""] * (len(FRAME_FIELDS) - len(COUNTS) - 1)), *counts)
+
+    first = frame(1, "not_extracted", "not_attempted", "", "", "", "", "", "")
+    second = frame(2, "complete", "queued", 125, 130, 140, 147, 150, 160)
+    third = frame(3, "no_render_graph", "not_attempted", 225, 230, "", "", "", 260)
+    fourth = frame(4, "complete", "writer_full", 325, 330, 340, "", 350, 360)
+    cpu_summary = summary(6, 4, 1, 2, 1, 1, 1)
     gpu = [(2, "ok", "true", 22, 3000022, 1), (3, "not_submitted", "false", "", "", 1),
            (5, "pending_at_exit", "true", "", "", 1)]
     gpu_summary = dict(scope="render_graph_queue", backend="Vulkan", device_status="ready", period_ns=1,
@@ -250,13 +265,17 @@ def self_check():
     accepted = result["scopes"]["accepted_movement"]
     assert accepted["flight_rows"] == 3 and accepted["gpu_graph_queue"]["max_flight_row"] == 2
     assert accepted["gpu_graph_queue"]["p95_ms"] == 3 and accepted["valid_gpu_rows_with_cpu_timeline"] == 1
+    stages = accepted["cpu_stages"]
+    assert stages["graph_begin_to_before_submit"]["n"] == stages["before_submit_to_after_submit_set"]["n"] == 1
+    assert stages["before_submit_to_after_submit_set"]["p95_ms"] == 3 / 1e6
+    assert stages["graph_begin_to_after_submit_set"]["n"] == 2
     held = result["scopes"]["held_movement"]
     assert held["flight_rows"] == 1 and held["gpu_graph_queue"] == {"n": 0}
     assert held["cpu_stages"]["game_first_to_after_last"]["max_flight_row"] == 3
     for status, summary_period, csv_period in (("unsupported_features", 0, 0), ("invalid_period", None, "NaN"),
                                                 ("not_initialized", 0, 0)):
-        unavailable = frame(2, "no_graph_submit_mark", status, 125, 130, 140, "", 160)
-        totals = ("summary", *([""] * 11), 1, 1, 0, 0, 0, 0, 0)
+        unavailable = frame(2, "no_graph_submit_mark", status, 125, 130, 140, 145, "", 160)
+        totals = summary(1, 1, 0, 0, 0, 0, 0)
         for missing in (False, True):
             terminal = [] if missing else [(2, status, "false", "", "", csv_period)]
             config = {**gpu_summary, "device_status": status, "backend": "" if status == "not_initialized" else "Vulkan",
@@ -269,6 +288,8 @@ def self_check():
         (original, [(7, *gpu[0][1:]), *gpu[1:]], "out of range"),
         (original, [(6, *gpu[0][1:]), *gpu[1:]], "GPU ordinals lack matching"),
         ([*original[:-1], (*second[:8], 90, *second[9:])], gpu, "nonmonotone"),
+        ([first, second, frame(3, "no_render_graph", "not_attempted", 225, 230, "", 245, "", 260), fourth],
+         gpu, "disagree"),
     )
     for cpu_frames, gpu_frames, message in corruptions:
         try:
@@ -277,7 +298,7 @@ def self_check():
             assert message in str(exc), str(exc)
         else:
             raise AssertionError(f"accepted invalid timeline ({message})")
-    print("PASS: row identity, Game and Render marks, GPU clock, legal missing/unsupported outcomes, and five corruptions")
+    print(f"PASS: row identity, Game and Render marks, GPU clock, legal missing/unsupported outcomes, and {len(corruptions)} corruptions")
 
 
 def main():
