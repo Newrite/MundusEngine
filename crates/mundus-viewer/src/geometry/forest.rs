@@ -439,15 +439,20 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    #[test]
-    #[ignore = "requires a packed expanded Coastal world with current far-forest assets"]
-    fn current_forest_progress_follows_cold_coverage_and_precedes_covered_refinements() {
+    fn expanded_forest_inputs() -> (Arc<Vfs>, Arc<WorldIndex>) {
         let path = PathBuf::from(
             std::env::var_os("MUNDUS_FOREST_ADMISSION_PACK").expect("expanded Coastal pack"),
         );
         let vfs = Arc::new(Vfs::new(vec![Mount::packed(&path).unwrap()]));
         let index = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
         IoTaskPool::get_or_init(TaskPool::default);
+        (vfs, index)
+    }
+
+    #[test]
+    #[ignore = "requires a packed expanded Coastal world with current far-forest assets"]
+    fn current_forest_progress_follows_cold_coverage_and_precedes_covered_refinements() {
+        let (vfs, index) = expanded_forest_inputs();
         for (covered, lead, all_projected) in [
             (false, false, false),
             (true, false, false),
@@ -572,24 +577,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the Coastal packs and the regenerated recipe and far-geometry overlays"]
+    #[ignore = "requires a packed expanded Coastal world with current far-forest assets"]
     fn packed_forest_mesh_is_shared_reused_and_keeps_ordinary_lod2() {
-        let root =
-            PathBuf::from(std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("MundusEngine root"));
-        let authored = PathBuf::from(
-            std::env::var_os("MUNDUS_FOREST_FAR_PACKS")
-                .expect("recipe-pack and far-pack directory"),
-        );
-        let mounts = [
-            root.join("target/cooked-placement-pages/coastal-pack"),
-            root.join("artifacts/rtgi-120/far-sun-runtime/spawn-pack"),
-            root.join("artifacts/rtgi-120/sun-horizon-wide/union-pack"),
-            authored.join("recipe-pack"),
-            authored.join("far-pack"),
-        ]
-        .map(|path| Mount::packed(&path).unwrap());
-        let vfs = Arc::new(Vfs::new(mounts.to_vec()));
-        let index = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let (vfs, index) = expanded_forest_inputs();
         let catalog = ForestGeometry::open(
             vfs.clone(),
             index.clone(),
@@ -602,7 +592,6 @@ mod tests {
         let mut stream = MeshStream::new(vfs, index, default(), Duration::ZERO, None).unwrap();
         stream.install_forest_geometry(catalog).unwrap();
         stream.max_buffer_size = Some(u64::MAX);
-        IoTaskPool::get_or_init(TaskPool::default);
         let (key, variant) = stream
             .forest_geometry_variant("valley-oak-trunk", HlodLevel::Cell128)
             .unwrap();

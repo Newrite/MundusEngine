@@ -35,13 +35,14 @@ For Coastal `[33,19]`, the full 1702-row packet predicts 703,038 index reference
 
 ## Registry checks
 
-With the prepared packs above, run the reader test to check current catalog identities, exact levels and rejection after a packed texture or mesh override. The viewer test exercises the same data through one shared stream allocation and simulates render acknowledgement.
+With the prepared packs above, run the reader test to check current catalog identities, exact levels and rejection after a packed texture or mesh override. Run the viewer tests against the current expanded Coastal pack containing the cooked forest recipe and geometry. They check worker admission, shared allocation and reuse after a simulated render acknowledgement.
 
 ```powershell
 $env:MUNDUS_COASTAL_INPUTS = (Get-Location).Path
 $env:MUNDUS_FOREST_FAR_PACKS = (Resolve-Path $proof).Path
 cargo test -p mundus-world forest_geometry_reopens_current_packed_variants -- --ignored
-cargo test -p mundus-viewer packed_forest_mesh_is_shared_reused_and_keeps_ordinary_lod2 -- --ignored
+$env:MUNDUS_FOREST_ADMISSION_PACK = (Resolve-Path .worktrees/unified-residency-corpus/local-data/goal-02/expanded-v8/pack).Path
+cargo test -p mundus-viewer geometry::forest::tests -- --ignored
 ```
 
 ## Historical packed input proof
