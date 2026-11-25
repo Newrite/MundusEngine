@@ -598,6 +598,7 @@ mod tests {
         let projection =
             Mat4::from_scale_rotation_translation(Vec3::splat(1. / 1024.), Quat::IDENTITY, Vec3::Z);
         let cascade = Cascade {
+            shared_with: None,
             world_from_cascade: Mat4::from_translation(position),
             clip_from_cascade: projection,
             clip_from_world: projection * Mat4::from_translation(-position),

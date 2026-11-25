@@ -172,6 +172,13 @@ pub struct Cascades {
     pub cascades: EntityHashMap<Vec<Cascade>>,
 }
 
+impl Cascades {
+    /// Both cameras sample this fitted projection when their physical layers can be shared.
+    pub fn is_shared(&self, view: Entity, cascade: usize) -> bool {
+        self.cascades.get(&view).and_then(|maps| maps.get(cascade)).is_some_and(|map| map.shared_with.is_some())
+    }
+}
+
 /// A single cascade of a view's shadow map cascade. Several of these are
 /// used to cover most of the view to ensure most geometry gets shadows, with
 /// some overlap for blending at cascade transitions. Farther away cascades
@@ -180,6 +187,8 @@ pub struct Cascades {
 #[derive(Clone, Debug, Default, Reflect)]
 #[reflect(Clone, Default)]
 pub struct Cascade {
+    /// Main-world camera of the other receiver of a fitted, current-light projection.
+    pub shared_with: Option<Entity>,
     /// The transform of the light, i.e. the view to world matrix.
     pub world_from_cascade: Mat4,
     /// The orthographic projection for this cascade.
@@ -286,6 +295,57 @@ fn calculate_cascade(
     let far_plane_diagonal = (frustum_corners[4] - frustum_corners[6]).length_squared();
     let cascade_diameter = body_diagonal.max(far_plane_diagonal).sqrt().ceil();
 
+    cascade_from_bounds(min, max, cascade_diameter, cascade_texture_size, world_from_light)
+}
+
+/// Fit both complete receiver slices on the finer native texel grid. The normal stock
+/// map size and light axes are retained; either view can decline sharing independently.
+pub fn fit_directional_cascade_pair(
+    eyes: [(Entity, [Vec3A; 8], Mat4, &mut Cascade); 2],
+    world_from_light: Mat4,
+    size: f32,
+    bias_and_filter_guard: f32,
+) -> bool {
+    let [(first, corners_a, world_a, a), (second, corners_b, world_b, b)] = eyes;
+    let diameter = a.texel_size.min(b.texel_size) * size;
+    if first == second || !diameter.is_finite() || diameter <= 0. || !bias_and_filter_guard.is_finite() {
+        return false;
+    }
+    let mut min = Vec3A::splat(f32::INFINITY);
+    let mut max = Vec3A::splat(f32::NEG_INFINITY);
+    for (corners, world) in [(corners_a, world_a), (corners_b, world_b)] {
+        let light_from_view = world_from_light.transpose() * world;
+        for corner in corners {
+            let p = light_from_view.transform_point3a(corner);
+            if !p.is_finite() {
+                return false;
+            }
+            min = min.min(p);
+            max = max.max(p);
+        }
+    }
+    // A snapped center can move by one texel. Leave room on both edges for it
+    // and for receiver bias and filtering.
+    let guard = bias_and_filter_guard + diameter / size;
+    if (max.x - min.x).max(max.y - min.y) + 2. * guard > diameter || max.z <= min.z {
+        return false;
+    }
+    let common = cascade_from_bounds(min, max, diameter, size, world_from_light);
+    if !common.clip_from_world.is_finite() {
+        return false;
+    }
+    *a = Cascade { shared_with: Some(second), ..common.clone() };
+    *b = Cascade { shared_with: Some(first), ..common };
+    true
+}
+
+fn cascade_from_bounds(
+    min: Vec3A,
+    max: Vec3A,
+    cascade_diameter: f32,
+    cascade_texture_size: f32,
+    world_from_light: Mat4,
+) -> Cascade {
     // NOTE: If we ensure that cascade_texture_size is a power of 2, then as we made cascade_diameter an
     //       integer, cascade_texel_size is then an integer multiple of a power of 2 and can be
     //       exactly represented in a floating point value.
@@ -328,6 +388,7 @@ fn calculate_cascade(
 
     let clip_from_world = clip_from_cascade * cascade_from_world;
     Cascade {
+        shared_with: None,
         world_from_cascade,
         clip_from_cascade,
         clip_from_world,

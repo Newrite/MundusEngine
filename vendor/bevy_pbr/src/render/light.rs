@@ -136,6 +136,13 @@ pub struct ExtractedDirectionalLight {
     pub sun_disk_intensity: f32,
 }
 
+impl ExtractedDirectionalLight {
+    /// Whether the current physical projection protects both cameras' receiver slices.
+    pub fn is_shared(&self, view: Entity, cascade: usize) -> bool {
+        self.cascades.get(&view).and_then(|maps| maps.get(cascade)).is_some_and(|map| map.shared_with.is_some())
+    }
+}
+
 // NOTE: These must match the bit flags in bevy_pbr/src/render/mesh_view_types.wesl!
 bitflags::bitflags! {
     #[repr(transparent)]
