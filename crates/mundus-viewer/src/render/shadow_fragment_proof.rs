@@ -23,7 +23,7 @@ use std::{
 };
 
 const ENV: &str = "MUNDUS_SHADOW_MASK_SAMPLES";
-const SLOTS: u32 = 256;
+const SLOTS: u32 = wgpu::QUERY_SET_MAX_QUERIES;
 const MAX_SAMPLES: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
