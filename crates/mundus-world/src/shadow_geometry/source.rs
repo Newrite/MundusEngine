@@ -2,7 +2,7 @@ use std::{io, sync::Arc};
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
 
-use super::{ShadowLayout, ShadowRecipe};
+use super::{CoarseOpaqueShadow, ShadowLayout, ShadowRecipe};
 use crate::{MeshAsset, MeshGeometry, WorldError, invalid, resource_io};
 
 /// One admitted source for all static depth layouts of a single mesh.
@@ -85,6 +85,20 @@ impl ShadowMeshSource {
             MeshBody::Captured(bytes) => TierSource::Captured(bytes),
         };
         ShadowRecipe::from_body(source, &self.mesh, layout, self.body)
+    }
+
+    pub fn coarse_recipe(
+        &self,
+        layout: ShadowLayout,
+    ) -> Result<Option<ShadowRecipe<'_>>, WorldError> {
+        let MeshBody::Packed(vfs) = &self.source else {
+            return Ok(None);
+        };
+        if layout.coarse_source_level(&self.mesh).is_none() {
+            return Ok(None);
+        }
+        Ok(CoarseOpaqueShadow::read_optional(vfs)?
+            .map(|coarse| self.recipe(layout).with_coarse(coarse)))
     }
 
     pub fn captured_bytes(&self) -> u64 {

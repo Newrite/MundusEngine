@@ -114,6 +114,9 @@ pub struct GeneratedCasterTier {
     pub vertices: u32,
     pub indices: u32,
     pub surface_error: f32,
+    /// Optional minimum local-space texel width from independent raster probes.
+    /// A product carrying it is directional-only.
+    pub min_directional_texel_meters: Option<f32>,
 }
 
 type VariantKey = (CachedRenderPipelineId, CompactShadowLayout);
@@ -145,7 +148,7 @@ pub struct CompactShadowGeometry {
     // and is reusable for a newly attested alias under the same physical key.
     aliases: HashMap<CompactShadowKey, CompactShadowCertificate>,
     generated: HashMap<AssetId<Mesh>, GeneratedCasterTier>,
-    directional_errors: EntityHashMap<f64>,
+    directional_errors: EntityHashMap<(f64, f64)>,
     allocations: HashMap<BackingKey, Allocation>,
     variants: HashMap<VariantKey, Option<CachedRenderPipelineId>>,
     observed: Parallel<Observed>,
@@ -226,6 +229,7 @@ impl CompactShadowGeometry {
             && tier.indices.is_multiple_of(3)
             && tier.surface_error.is_finite()
             && tier.surface_error >= 0.
+            && tier.min_directional_texel_meters.is_none_or(|texel| texel.is_finite() && texel > 0.)
         {
             self.generated.insert(mesh, tier);
         }
@@ -235,9 +239,9 @@ impl CompactShadowGeometry {
         self.generated.get(&mesh).copied()
     }
 
-    pub fn directional_errors(&mut self, errors: impl IntoIterator<Item = (Entity, f64)>) {
+    pub fn directional_errors(&mut self, errors: impl IntoIterator<Item = (Entity, f64, f64)>) {
         self.directional_errors.clear();
-        self.directional_errors.extend(errors);
+        self.directional_errors.extend(errors.into_iter().map(|(view, error, texel)| (view, (error, texel))));
     }
 
     fn generated_preference(
@@ -246,7 +250,7 @@ impl CompactShadowGeometry {
         error_limit: f64,
     ) -> Option<CompactShadowTier> {
         let tier = self.generated_tier(mesh)?;
-        (f64::from(tier.surface_error) <= error_limit).then_some(CompactShadowTier::Generated)
+        (tier.min_directional_texel_meters.is_none() && f64::from(tier.surface_error) <= error_limit).then_some(CompactShadowTier::Generated)
     }
 
     fn directional_preference(
@@ -256,11 +260,12 @@ impl CompactShadowGeometry {
         groups: &StaticMeshInstanceBuffers,
         main: MainEntity,
     ) -> Option<(AssetId<Mesh>, CompactShadowTier)> {
-        let world_error = self.directional_errors.get(&view)?;
+        let &(world_error, texel_meters) = self.directional_errors.get(&view)?;
         let tier = self.generated_tier(mesh)?;
         let group = groups.local_shadow_group(main)?;
         (group.source.mesh == mesh
-            && f64::from(tier.surface_error) * group.max_scale <= *world_error)
+            && f64::from(tier.surface_error) * group.max_scale <= world_error
+            && tier.min_directional_texel_meters.is_none_or(|minimum| f64::from(minimum) * group.max_scale <= texel_meters))
             .then_some((mesh, CompactShadowTier::Generated))
     }
 
@@ -454,7 +459,7 @@ impl CompactShadowGeometry {
             }
             if key.tier == CompactShadowTier::Generated {
                 let tier = self.generated_tier(key.mesh)?;
-                if (cert.generation, cert.product, cert.vertices, cert.indices)
+                if cert.indices >= count || (cert.generation, cert.product, cert.vertices, cert.indices)
                     != (tier.generation, tier.product, tier.vertices, tier.indices)
                 {
                     return None;
@@ -947,6 +952,7 @@ mod tests {
                 vertices: cert.vertices,
                 indices: cert.indices,
                 surface_error: 0.125,
+                min_directional_texel_meters: None,
             },
         );
         assert_eq!(owner.generated_preference(mesh, 0.124), None);

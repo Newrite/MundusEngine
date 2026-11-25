@@ -2,7 +2,10 @@
 
 use glam::DVec3;
 use meshopt::{SimplifyOptions, VertexDataAdapter};
-use mundus_world::{Bounds, shadow_geometry::GeneratedShadowTier};
+use mundus_world::{
+    Bounds,
+    shadow_geometry::{CoarseOpaqueShadowPolicy, GeneratedShadowTier},
+};
 
 use super::CompileError;
 
@@ -41,6 +44,7 @@ pub(super) fn generate(
     bytes: &[u8],
     indices: &[u32],
     bounds: Bounds,
+    coarse: Option<CoarseOpaqueShadowPolicy>,
     current: &impl Fn() -> bool,
 ) -> Result<Option<Generated>, CompileError> {
     let origin = DVec3::from_array(bounds.min.map(f64::from));
@@ -68,12 +72,16 @@ pub(super) fn generate(
     let mut metric = 0.;
     super::check_current(current)?;
     let mut alternate = {
-        let adapter = VertexDataAdapter::new(meshopt::typed_to_bytes(&normalized), 12, 0)?;
+        let (proposal_positions, error) = match coarse {
+            Some(policy) => (&positions, policy.proposal_error_meters),
+            None => (&normalized, MAX_SURFACE_ERROR as f32),
+        };
+        let adapter = VertexDataAdapter::new(meshopt::typed_to_bytes(proposal_positions), 12, 0)?;
         meshopt::simplify(
             indices,
             &adapter,
             target,
-            MAX_SURFACE_ERROR as f32,
+            error,
             SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute,
             Some(&mut metric),
         )
@@ -89,7 +97,23 @@ pub(super) fn generate(
     }
     // Requiring a substantial reduction avoids an allocation per marginal
     // alternate. Preserve candidates that could not attain the half target.
-    if alternate.len() > indices.len() - indices.len().div_ceil(4) {
+    let min_removed = match coarse {
+        Some(policy) => (indices.len() as f64 * policy.min_triangle_saving).ceil() as usize,
+        None => indices.len().div_ceil(4),
+    };
+    if alternate.len() > indices.len() - min_removed {
+        return Ok(None);
+    }
+    if let Some(policy) = coarse
+        && !super::coarse_projection::qualifies(
+            bounds,
+            (&positions, indices),
+            (&positions, &alternate),
+            policy,
+            current,
+        )
+    {
+        super::check_current(current)?;
         return Ok(None);
     }
     let Some(error) = surface::certify(&geometry, indices, &alternate, MAX_SURFACE_ERROR, current)
@@ -114,7 +138,7 @@ pub(super) fn generate(
             indices: u32::try_from(alternate.len())?,
             surface_error,
         },
-        meshopt_error: f64::from(metric) * extent,
+        meshopt_error: f64::from(metric) * if coarse.is_some() { 1.0 } else { extent },
         positions,
         indices: alternate,
     }))

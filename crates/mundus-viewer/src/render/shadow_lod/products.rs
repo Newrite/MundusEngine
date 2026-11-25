@@ -17,7 +17,7 @@ use bevy::{
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use mundus_cook::mesh::shadow::{CompileError, SHADOW_CACHE_DIRECTORY, ShadowCache, ShadowWork};
-use mundus_world::shadow_geometry::ShadowLayout;
+use mundus_world::shadow_geometry::{ShadowLayout, ShadowMeshSource, ShadowProduct};
 
 use crate::{
     Pilot,
@@ -316,8 +316,13 @@ fn publish(
         let clip = view.clip_from_view;
         let width = f64::from(clip.x_axis.x.abs()) * f64::from(view.viewport.z);
         let height = f64::from(clip.y_axis.y.abs()) * f64::from(view.viewport.w);
-        let error = 2. * products.directional_error_texels / width.max(height);
-        (width > 0. && height > 0. && error.is_finite() && error > 0.).then_some((entity, error))
+        let texel_meters = 2. / width.max(height);
+        let error = texel_meters * products.directional_error_texels;
+        (width > 0. && height > 0. && error.is_finite() && error > 0.).then_some((
+            entity,
+            error,
+            texel_meters,
+        ))
     }));
     let Some((key, product)) = &products.pending else {
         return;
@@ -341,6 +346,24 @@ fn publish(
     }
 }
 
+fn prepared_coarse(
+    stores: &Stores,
+    source: &ShadowMeshSource,
+    layout: ShadowLayout,
+) -> Result<Option<ShadowProduct>, CompileError> {
+    let Some(recipe) = source.coarse_recipe(layout)? else {
+        return Ok(None);
+    };
+    let grant =
+        ShadowWork::prepared_header_grant(&recipe).ok_or("coarse caster header grant overflow")?;
+    for store in std::iter::once(&stores.private).chain(&stores.prewarmed) {
+        if let Some(product) = store.lookup_prepared_asset(&recipe, grant)? {
+            return Ok(Some(product));
+        }
+    }
+    Ok(None)
+}
+
 fn prepare(
     stores: &mut Stores,
     ticket: &ShadowMeshTicket,
@@ -352,9 +375,18 @@ fn prepare(
     let Some(source) = ticket.capture()? else {
         return Ok(None);
     };
-    let mut product = stores
-        .private
-        .lookup_asset(&source, layout, work.product_header_bytes)?;
+    let mut product = match prepared_coarse(stores, &source, layout) {
+        Ok(product) => product,
+        Err(error) => {
+            warn!(mesh = %ticket.asset.id, %error, "coarse opaque caster unavailable, using exact source");
+            None
+        }
+    };
+    if product.is_none() {
+        product = stores
+            .private
+            .lookup_asset(&source, layout, work.product_header_bytes)?;
+    }
     if product.is_none() {
         for store in &stores.prewarmed {
             if let Some(found) = store.lookup_asset(&source, layout, work.product_header_bytes)? {
@@ -385,13 +417,17 @@ fn prepare(
     };
     let generation = ticket.generation();
     let fingerprint = product.fingerprint().digest;
-    let generated = product.generated_tier().map(|tier| GeneratedCasterTier {
-        generation,
-        product: fingerprint,
-        vertices: tier.vertices,
-        indices: tier.indices,
-        surface_error: tier.surface_error,
-    });
+    let generated = product
+        .generated_tier()
+        .filter(|_| product.generated_source_level() == Some(ticket.level()))
+        .map(|tier| GeneratedCasterTier {
+            generation,
+            product: fingerprint,
+            vertices: tier.vertices,
+            indices: tier.indices,
+            surface_error: tier.surface_error,
+            min_directional_texel_meters: product.min_directional_texel_meters(),
+        });
     let (vertices, indices, bytes) = match tier {
         CompactShadowProductTier::Authored(level) => {
             let Some(exact) = product.tiers().get(level) else {

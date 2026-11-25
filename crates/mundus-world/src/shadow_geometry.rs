@@ -12,7 +12,9 @@ const MAGIC: &[u8; 8] = b"MCAST002";
 const PREFIX_BYTES: usize = 40;
 const GENERATED_BYTES: usize = 12;
 
+mod coarse;
 mod source;
+pub use coarse::{CoarseOpaqueShadow, CoarseOpaqueShadowPolicy};
 pub use source::ShadowMeshSource;
 use source::TierSource;
 
@@ -59,6 +61,14 @@ impl ShadowLayout {
             && mesh.skin.is_none()
             && matches!(mesh.lods.as_slice(), [base] if base.indices >= 6)
     }
+
+    pub fn coarse_source_level(self, mesh: &MeshAsset) -> Option<usize> {
+        (self == Self::Position
+            && mesh.skin.is_none()
+            && mesh.lods.len() > 1
+            && mesh.lods.last()?.indices >= 6)
+            .then(|| mesh.lods.len() - 1)
+    }
 }
 
 /// Resolved from a validated descriptor and an immutable source for its exact bytes.
@@ -67,6 +77,7 @@ pub struct ShadowRecipe<'a> {
     mesh: &'a MeshAsset,
     layout: ShadowLayout,
     digest: blake3::Hash,
+    coarse: Option<CoarseOpaqueShadow>,
 }
 
 impl<'a> ShadowRecipe<'a> {
@@ -115,6 +126,7 @@ impl<'a> ShadowRecipe<'a> {
             mesh,
             layout,
             digest: hash.finalize(),
+            coarse: None,
         }
     }
 
@@ -144,6 +156,36 @@ impl<'a> ShadowRecipe<'a> {
     }
     pub fn layout(&self) -> ShadowLayout {
         self.layout
+    }
+
+    /// A separate recipe identity for a generated alternate of the exact
+    /// coarsest authored stream. Its existing wire layout stays unchanged.
+    pub fn with_coarse(mut self, coarse: CoarseOpaqueShadow) -> Self {
+        if self.authored_products().is_some()
+            && let Some(level) = self.layout.coarse_source_level(self.mesh)
+        {
+            let mut hash =
+                blake3::Hasher::new_derive_key("mundus.shadow-geometry/coarse-opaque-v1");
+            hash.update(self.digest.as_bytes());
+            hash.update(&(level as u64).to_le_bytes());
+            hash.update(&coarse.fingerprint.len.to_le_bytes());
+            hash.update(&coarse.fingerprint.digest);
+            self.digest = hash.finalize();
+            self.coarse = Some(coarse);
+        }
+        self
+    }
+
+    pub fn coarse_policy(&self) -> Option<CoarseOpaqueShadowPolicy> {
+        self.coarse.map(|coarse| coarse.policy)
+    }
+
+    pub fn generated_source_level(&self) -> Option<usize> {
+        if self.coarse.is_some() {
+            self.layout.coarse_source_level(self.mesh)
+        } else {
+            self.layout.can_generate(self.mesh).then_some(0)
+        }
     }
     pub fn key(&self) -> String {
         format!("shadow-geometry/v2/{}.caster", self.digest.to_hex())
@@ -184,12 +226,15 @@ impl<'a> ShadowRecipe<'a> {
     }
 
     fn check_generated(&self, tier: GeneratedShadowTier) -> Result<(), WorldError> {
-        if !self.layout.can_generate(self.mesh)
-            || tier.indices == 0
+        let source = self
+            .generated_source_level()
+            .map(|level| &self.mesh.lods[level])
+            .ok_or_else(|| invalid("shadow recipe does not permit an alternate"))?;
+        if tier.indices == 0
             || !tier.indices.is_multiple_of(3)
-            || tier.indices >= self.mesh.lods[0].indices
+            || tier.indices >= source.indices
             || tier.vertices == 0
-            || tier.vertices > self.mesh.lods[0].vertices.min(tier.indices)
+            || tier.vertices > source.vertices.min(tier.indices)
             || !tier.surface_error.is_finite()
             || tier.surface_error < 0.
         {
@@ -271,6 +316,10 @@ impl<'a> ShadowRecipe<'a> {
             fingerprint,
             tiers,
             generated,
+            generated_source_level: self.generated_source_level(),
+            min_directional_texel_meters: self
+                .coarse_policy()
+                .map(|policy| policy.min_texel_meters),
         }))
     }
 }
@@ -312,6 +361,8 @@ pub struct ShadowProduct {
     fingerprint: ResourceFingerprint,
     tiers: Vec<ShadowTier>,
     generated: Option<(GeneratedShadowTier, Range<u64>)>,
+    generated_source_level: Option<usize>,
+    min_directional_texel_meters: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -353,6 +404,14 @@ impl ShadowProduct {
 
     pub fn generated_tier(&self) -> Option<&GeneratedShadowTier> {
         self.generated.as_ref().map(|(tier, _)| tier)
+    }
+
+    pub fn generated_source_level(&self) -> Option<usize> {
+        self.generated_source_level
+    }
+
+    pub fn min_directional_texel_meters(&self) -> Option<f32> {
+        self.min_directional_texel_meters
     }
 
     pub fn generated_read_bound(&self) -> Option<u64> {

@@ -12,6 +12,194 @@ const WORK: ShadowWork = ShadowWork {
     publish_bytes: 1 << 20,
 };
 
+#[test]
+#[ignore = "requires the current packed Coastal forest geometry"]
+fn coastal_opaque_c3_products_reopen_against_the_exact_stock_tier() {
+    use mundus_world::{BaseAlpha, hlod::forest_geometry::ForestGeometry};
+    const POLICY: &str = "settings/opaque-coarse-shadow.json";
+    let input =
+        PathBuf::from(std::env::var_os("MUNDUS_FOREST_TIER_PACK").expect("current Coastal pack"));
+    let temp = tempfile::tempdir().unwrap();
+    let policy_pack = pack(
+        temp.path(),
+        "policy",
+        &[(
+            POLICY,
+            include_bytes!(
+                "../../../../../data/coastal-forest-tiers/settings/opaque-coarse-shadow.json"
+            ),
+        )],
+    );
+    let vfs = Arc::new(Vfs::new(vec![
+        Mount::packed(&input).unwrap(),
+        Mount::packed(&policy_pack).unwrap(),
+    ]));
+    let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let forest = ForestGeometry::open(
+        vfs.clone(),
+        world.clone(),
+        "forest-far",
+        "settings/forest-far-lods.json",
+        262144,
+    )
+    .unwrap()
+    .unwrap();
+    let donors: Vec<_> = forest
+        .assets()
+        .iter()
+        .filter(|asset| matches!(asset.alpha, BaseAlpha::Opaque {}))
+        .map(|asset| {
+            let ordinary = world
+                .meshes
+                .iter()
+                .find(|mesh| mesh.id == asset.source_mesh)
+                .unwrap();
+            [
+                (ordinary, asset.source_lod),
+                (&asset.mesh, asset.levels.last().unwrap().variant_lod),
+            ]
+        })
+        .flatten()
+        .collect();
+    let policy = CoarseOpaqueShadow::read_optional(&vfs).unwrap().unwrap();
+    let make_recipe = |mesh| {
+        ShadowRecipe::resolve(&vfs, mesh, ShadowLayout::Position)
+            .unwrap()
+            .unwrap()
+            .with_coarse(policy)
+    };
+    let planned = || {
+        donors.iter().map(|&(mesh, _)| {
+            let recipe = make_recipe(mesh);
+            (recipe.key(), recipe)
+        })
+    };
+    let mut cache = ShadowCache::open(
+        &temp.path().join("caster-cache"),
+        [input.as_path(), policy_pack.as_path()],
+        || true,
+    )
+    .unwrap();
+    let work = ShadowWork {
+        source_bytes: 16 << 20,
+        staged_bytes: 16 << 20,
+        publish_bytes: 32 << 20,
+        ..WORK
+    };
+    let cold = cache.reconcile_recipes(planned(), work, || true).unwrap();
+    println!("coarse donor cook {cold:?}");
+    assert_eq!(cold.built, donors.len());
+    assert!(cold.generated > 0 && cold.generated < donors.len());
+    let warm = cache.reconcile_recipes(planned(), work, || true).unwrap();
+    assert_eq!(warm.reused, cold.built);
+    assert_eq!(warm.reused_generated, cold.generated);
+
+    let positions = |bytes: &[u8]| -> Vec<[f32; 3]> {
+        bytes
+            .chunks_exact(12)
+            .map(|vertex| {
+                std::array::from_fn(|axis| {
+                    let start = axis * 4;
+                    f32::from_le_bytes(vertex[start..start + 4].try_into().unwrap())
+                })
+            })
+            .collect()
+    };
+    for (mesh, level) in &donors {
+        let source = ShadowMeshSource::capture(&vfs, Arc::new((*mesh).clone()), 0, || true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            source
+                .coarse_recipe(ShadowLayout::PositionUv)
+                .unwrap()
+                .is_none()
+        );
+        let configured = source
+            .coarse_recipe(ShadowLayout::Position)
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            configured.key(),
+            source.recipe(ShadowLayout::Position).key()
+        );
+        let product = cache
+            .lookup_prepared_asset(&configured, WORK.product_header_bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(product.generated_source_level(), Some(*level));
+        assert_eq!(product.min_directional_texel_meters(), Some(6.0));
+        let exact = &product.tiers()[*level];
+        let Some(generated) = product.generated_tier() else {
+            println!(
+                "{} level {level}: {} triangles, exact fallback",
+                mesh.id,
+                exact.indices / 3
+            );
+            continue;
+        };
+        let streams = [
+            (
+                exact.vertices,
+                product.read_tier(*level, WORK.source_bytes).unwrap(),
+            ),
+            (
+                generated.vertices,
+                product.read_generated(WORK.source_bytes).unwrap(),
+            ),
+        ]
+        .map(|(vertices, body)| {
+            let (verts, indices) = body.split_at(vertices as usize * 12);
+            let indices = indices
+                .chunks_exact(4)
+                .map(|i| u32::from_le_bytes(i.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            (positions(verts), indices)
+        });
+        let proof = coarse_projection::compare_independent(
+            mesh.bounds,
+            (&streams[0].0, &streams[0].1),
+            (&streams[1].0, &streams[1].1),
+            6.0,
+        )
+        .unwrap();
+        println!(
+            "{} level {level}: {} -> {} triangles, held-out {proof:?}",
+            mesh.id,
+            exact.indices / 3,
+            generated.indices / 3
+        );
+        assert!(proof.iter().all(|result| result.missing <= 0.04
+            && result.added <= 0.04
+            && result.depth_meters <= 6.0));
+    }
+
+    let (mesh, _) = donors[0];
+    let old = make_recipe(mesh).key();
+    let mut override_body = vfs.read(&mesh.key).unwrap();
+    override_body[0] ^= 1;
+    let edited_pack = pack(temp.path(), "mesh-edit", &[(&mesh.key, &override_body)]);
+    let edited = Vfs::new(vec![
+        Mount::packed(&input).unwrap(),
+        Mount::packed(&policy_pack).unwrap(),
+        Mount::packed(&edited_pack).unwrap(),
+    ]);
+    let source = ShadowMeshSource::capture(&edited, Arc::new(mesh.clone()), 0, || true)
+        .unwrap()
+        .unwrap();
+    let revised = source
+        .coarse_recipe(ShadowLayout::Position)
+        .unwrap()
+        .unwrap();
+    assert_ne!(revised.key(), old);
+    assert!(
+        cache
+            .lookup_prepared_asset(&revised, WORK.product_header_bytes)
+            .unwrap()
+            .is_none()
+    );
+}
+
 fn pack(root: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
     let dir = tempfile::tempdir_in(root).unwrap();
     for &(key, bytes) in files {

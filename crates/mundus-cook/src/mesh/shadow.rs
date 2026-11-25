@@ -11,11 +11,15 @@ use std::{
 use mundus_vfs::{DeltaPublication, Mount, Vfs, publish_delta_if_current};
 use mundus_world::{
     MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
-    shadow_geometry::{ShadowLayout, ShadowProduct, ShadowRecipe, SourceRaster},
+    shadow_geometry::{
+        CoarseOpaqueShadow, CoarseOpaqueShadowPolicy, ShadowLayout, ShadowProduct, ShadowRecipe,
+        SourceRaster,
+    },
 };
 
 pub type CompileError = Box<dyn Error + Send + Sync>;
 pub use mundus_world::shadow_geometry::ShadowMeshSource;
+mod coarse_projection;
 mod generated;
 mod offline;
 pub use offline::prewarm;
@@ -42,6 +46,21 @@ impl ShadowWork {
     /// The staged bound includes a potential private store marker. Publication
     /// depends on the caller's predecessor catalog and is granted separately.
     pub fn for_asset(mesh: &MeshAsset, layout: ShadowLayout) -> Option<Self> {
+        Self::for_source(mesh, layout, None)
+    }
+
+    pub fn prepared_header_grant(recipe: &ShadowRecipe<'_>) -> Option<u64> {
+        Some(
+            Self::for_source(recipe.mesh(), recipe.layout(), recipe.coarse_policy())?
+                .product_header_bytes,
+        )
+    }
+
+    fn for_source(
+        mesh: &MeshAsset,
+        layout: ShadowLayout,
+        coarse: Option<CoarseOpaqueShadowPolicy>,
+    ) -> Option<Self> {
         let source_len = mesh.byte_len()?;
         let header = u64::try_from(ShadowRecipe::header_len_for(mesh)).ok()?;
         let mut source_bytes = 0u64;
@@ -72,13 +91,22 @@ impl ShadowWork {
                 .checked_add(read_buffer.verification_scratch_bytes)?
                 .checked_add(decoded)?;
             let mut tier_peak = remap.max(read_and_decode);
-            if layout.can_generate(mesh) {
+            let coarse_level = coarse.and(layout.coarse_source_level(mesh));
+            if layout.can_generate(mesh) || coarse_level == Some(level) {
                 // A generated candidate must save both index work and backing bytes.
                 staged = staged.checked_add(exact)?;
                 let generated = exact
                     .checked_mul(2)?
                     .checked_add(generated::working_bytes(vertices.min(indices), indices)?)?;
-                tier_peak = tier_peak.max(generated);
+                let projection =
+                    if let Some(coarse) = coarse.filter(|_| coarse_level == Some(level)) {
+                        u64::try_from(coarse.max_probe_pixels.get())
+                            .ok()?
+                            .checked_mul(16)?
+                    } else {
+                        0
+                    };
+                tier_peak = tier_peak.max(generated.checked_add(projection)?);
             }
             peak = peak.max(tier_peak);
         }
@@ -112,6 +140,7 @@ pub struct ShadowCompiler {
     source: Vfs,
     world: WorldIndex,
     meshes: BTreeMap<String, usize>,
+    coarse: Option<CoarseOpaqueShadow>,
 }
 
 impl ShadowCompiler {
@@ -137,10 +166,12 @@ impl ShadowCompiler {
             .enumerate()
             .map(|(i, m)| (m.id.clone(), i))
             .collect();
+        let coarse = CoarseOpaqueShadow::read_optional(&source)?;
         Ok(Self {
             source,
             world,
             meshes,
+            coarse,
         })
     }
 
@@ -163,10 +194,13 @@ impl ShadowCompiler {
             .meshes
             .get(mesh_id)
             .ok_or_else(|| format!("unknown shadow source mesh {mesh_id}"))?;
-        Ok(
-            ShadowRecipe::resolve(&self.source, &self.world.meshes[*index], layout)?
-                .ok_or(SourceRaster::Deformed),
-        )
+        let recipe = ShadowRecipe::resolve(&self.source, &self.world.meshes[*index], layout)?;
+        Ok(recipe
+            .map(|recipe| match self.coarse {
+                Some(coarse) => recipe.with_coarse(coarse),
+                None => recipe,
+            })
+            .ok_or(SourceRaster::Deformed))
     }
 
     /// Resolve an explicitly supplied compatible stream before the private cache.
@@ -218,6 +252,15 @@ impl ShadowCache {
         read_grant: u64,
     ) -> Result<Option<ShadowProduct>, CompileError> {
         self.lookup_recipe(&source.recipe(layout), read_grant)
+    }
+
+    /// Look up an offline-prepared variant against the caller's exact packed recipe.
+    pub fn lookup_prepared_asset(
+        &self,
+        recipe: &ShadowRecipe<'_>,
+        read_grant: u64,
+    ) -> Result<Option<ShadowProduct>, CompileError> {
+        self.lookup_recipe(recipe, read_grant)
     }
 
     fn lookup_recipe(
@@ -379,7 +422,8 @@ fn compile(
 ) -> Result<u64, CompileError> {
     let mesh = recipe.mesh();
     let layout = recipe.layout();
-    let work = ShadowWork::for_asset(mesh, layout).ok_or("shadow compile size overflow")?;
+    let work = ShadowWork::for_source(mesh, layout, recipe.coarse_policy())
+        .ok_or("shadow compile size overflow")?;
     if work.working_bytes > grant.working_bytes {
         return Err("shadow compile scratch exceeds working grant".into());
     }
@@ -414,8 +458,14 @@ fn compile(
         }
         counts.push(count);
         size += bytes;
-        if layout.can_generate(mesh)
-            && let Some(candidate) = generated::generate(&vertices, &indices, mesh.bounds, current)?
+        if recipe.generated_source_level() == Some(level)
+            && let Some(candidate) = generated::generate(
+                &vertices,
+                &indices,
+                mesh.bounds,
+                recipe.coarse_policy(),
+                current,
+            )?
         {
             let tier = candidate.tier;
             let bytes =

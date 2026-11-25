@@ -35,7 +35,11 @@ pub fn prewarm(
             {
                 break;
             }
-            let asset = ShadowWork::for_asset(mesh, layout).ok_or("shadow asset grant overflow")?;
+            let recipe = compiler
+                .recipe(id, layout)?
+                .map_err(|_| "shadow selection became unsupported")?;
+            let asset = ShadowWork::for_source(mesh, layout, recipe.coarse_policy())
+                .ok_or("shadow asset grant overflow")?;
             work.source_bytes = work
                 .source_bytes
                 .checked_add(asset.source_bytes)

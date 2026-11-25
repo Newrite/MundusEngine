@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "min_texel_meters": 6.0,
+  "proposal_error_meters": 0.005,
+  "min_triangle_saving": 0.15,
+  "max_missing_coverage": 0.04,
+  "max_added_coverage": 0.04,
+  "max_depth_error_meters": 6.0,
+  "max_probe_pixels": 16384,
+  "max_probe_work": 2000000
+}
