@@ -10,7 +10,8 @@ import math
 from pathlib import Path
 import re
 
-from lighting_package_ledger import SHADOW_ATLAS, analyze, records, require, union
+from lighting_gpu_timing import union_ticks
+from lighting_package_ledger import SHADOW_ATLAS, analyze, records, require
 
 
 ENCODED = "cooked sun private tile commands encoded"
@@ -197,7 +198,7 @@ def verify(case, output):
     unmatched = sorted(raw_jobs.keys() - chunks.keys())
     gpu_ns = 0.0
     for queue, seq in queue_ticks.items():
-        ticks = union(seq)
+        ticks = union_ticks(seq)
         require(ticks == sum(e - b for b, e in seq), "overlapping atlas spans on one queue")
         gpu_ns += periods[queue] * ticks
     with log.open("rb") as stream:

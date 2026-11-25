@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 import sqlite3
 
-from verify_lighting_gpu_rows import STAGES, summary, union
+from lighting_gpu_timing import RTGI_STAGES, merge_ordered_intervals, summarize_cost, union_ticks
 
 
 LUTS = ("transmittance_lut", "multiscattering_lut", "sky_view_lut", "aerial_view_lut")
@@ -41,7 +41,7 @@ GAPS = ("untimed CPU preparation and direct queue uploads",
         "allocation lifetimes, driver padding, transient memory and process plateau")
 SHADOW_OVERLAY = {"shadow_overlay_c2", "shadow_overlay_c3", "shadow_overlay_pair"}
 SHADOW_ATLAS = "shadow_atlas_chunk"
-UPDATE = STAGES | SHADOW_OVERLAY | {SHADOW_ATLAS, "environment_filter", "lut_dispatch", "planar_update", "local_probe_update"}
+UPDATE = RTGI_STAGES | SHADOW_OVERLAY | {SHADOW_ATLAS, "environment_filter", "lut_dispatch", "planar_update", "local_probe_update"}
 
 
 def records(path):
@@ -52,19 +52,6 @@ def records(path):
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
-
-
-def merged(intervals):
-    start = end = None
-    for begin, finish in intervals:  # sorted by beginning in one queue clock
-        if start is None or begin > end:
-            if start is not None:
-                yield start, end
-            start, end = begin, finish
-        else:
-            end = max(end, finish)
-    if start is not None:
-        yield start, end
 
 
 def bounds(row):
@@ -85,7 +72,7 @@ def split_graph(intervals, begin, end):
 
 
 def category(owner, path, view):
-    if owner in STAGES or owner in SHADOW_OVERLAY or owner == SHADOW_ATLAS:
+    if owner in RTGI_STAGES or owner in SHADOW_OVERLAY or owner == SHADOW_ATLAS:
         return owner
     if owner == "environment_map_filter":
         return "environment_filter"
@@ -187,7 +174,7 @@ def packet(frame, spans, views, graph):
         if not (owner or view):
             unknown.add("unowned/" + path)
             continue
-        if owner in STAGES:
+        if owner in RTGI_STAGES:
             require(int(span["job_id"] or 0) > 0, "missing_rtgi_job")
             jobs.append((owner, int(span["job_id"])))
         if owner == SHADOW_ATLAS:
@@ -214,25 +201,25 @@ def packet(frame, spans, views, graph):
     require(set(views) <= seen, "orphan_view_span")
     if atlas_chunks:
         seq = owned[SHADOW_ATLAS]
-        require(union(seq) == sum(e-b for b,e in seq), "overlapping_atlas_chunks")
-    rtgi = [interval for stage in STAGES for interval in owned.get(stage, ())]
+        require(union_ticks(seq) == sum(e-b for b,e in seq), "overlapping_atlas_chunks")
+    rtgi = [interval for stage in RTGI_STAGES for interval in owned.get(stage, ())]
     require(len(rtgi) == int(frame["rtgi_expected_spans"]) and
-            union(rtgi) == int(frame["rtgi_command_union_ticks"]), "rtgi_union_mismatch")
+            union_ticks(rtgi) == int(frame["rtgi_command_union_ticks"]), "rtgi_union_mismatch")
     filters = owned.get("environment_filter", [])
     if frame["environment_filter_status"] == "ok":
-        require(union(filters) == int(frame["environment_filter_union_ticks"]), "filter_union_mismatch")
+        require(union_ticks(filters) == int(frame["environment_filter_union_ticks"]), "filter_union_mismatch")
     else:
         unknown.add("environment_filter/" + frame["environment_filter_status"])
     if frame["rtgi_environment_status"] == "ok":
         require(filters or frame["environment_filter_action"] == "reused", "unobserved_environment_join")
-        require(union(rtgi + filters) == int(frame["rtgi_environment_union_ticks"]),
+        require(union_ticks(rtgi + filters) == int(frame["rtgi_environment_union_ticks"]),
                 "rtgi_environment_union_mismatch")
     elif frame["rtgi_environment_union_ticks"]:
         raise ValueError("unconfirmed_combined_union")
     if frame.get("atmosphere_lut_status") == "ok":
         require(0 < int(frame["atmosphere_lut_views"]) == int(frame["atmosphere_lut_ready"]),
                 "unready_lut_join")
-        require(union(owned.get("lut_dispatch", [])) == int(frame["atmosphere_lut_union_ticks"])
+        require(union_ticks(owned.get("lut_dispatch", [])) == int(frame["atmosphere_lut_union_ticks"])
                 and dispatch == Counter({k: int(frame[k+"_dispatches"]) for k in LUTS}),
                 "lut_dispatch_mismatch")
     else:
@@ -253,7 +240,7 @@ def packet(frame, spans, views, graph):
     if frame["environment_capture_action"] == "encoded":
         update.extend(owned.get("sky_probe", []))
     return Measurement(int(submit[0]), int(submit[1]), period, gb, ge,
-            list(merged(all_intervals)), list(merged(sorted(update))), owned, unknown, jobs, overlays, atlas_chunks)
+            list(merge_ordered_intervals(all_intervals)), list(merge_ordered_intervals(sorted(update))), owned, unknown, jobs, overlays, atlas_chunks)
 
 
 def quat(row):
@@ -367,7 +354,7 @@ def ingest_packets(db, route):
         updates = sorted(k for k in m.components if k in UPDATE)
         if frame["environment_capture_action"] == "encoded" and m.components.get("sky_probe"):
             updates.append("sky_probe")
-        observed = {k:union(seq) for k,seq in m.components.items()}
+        observed = {k:union_ticks(seq) for k,seq in m.components.items()}
         db.execute("INSERT INTO frame VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (row,serial,"ok",m.queue,m.submit,m.period,m.graph_begin,m.graph_end,
                     pre+inside+post,pre,inside,post,cross_start,cross_end,
@@ -429,7 +416,7 @@ def execution(db):
                                   WHERE f.q=? ORDER BY x.b""",(q,))
             def add(row, ticks):
                 db.execute(f"UPDATE execution SET {field}={field}+? WHERE row=?", (ticks,row))
-            totals[q][kind] = distribute(merged(seq), iter(windows), add)
+            totals[q][kind] = distribute(merge_ordered_intervals(seq), iter(windows), add)
     return totals
 
 
@@ -476,7 +463,7 @@ def report(db, output):
             overlay_counts.update(overlay["cascades"] if "cascades" in overlay else [overlay["cascade"]])
     atlas_chunks = sum(len(json.loads(chunks)) for (chunks,) in
                        db.execute("SELECT atlas_chunks FROM frame WHERE atlas_chunks IS NOT NULL"))
-    results = summary(db)
+    results = summarize_cost(db)
     for key,v in results.items():
         v["rows_over_6_ms"] = db.execute("SELECT count(*) FROM cost WHERE stage=? AND elapsed>6",
                                          (key,)).fetchone()[0]

@@ -8,33 +8,7 @@ import math
 import sqlite3
 from pathlib import Path
 
-STAGES = {"rtgi_blas", "rtgi_tlas", "rtgi_trace", "rtgi_trace_transfer",
-          "rtgi_receipt_transfer", "rtgi_retire", "rtgi_atlas_init"}
-
-
-def union(intervals):
-    end = 0
-    total = 0
-    for a, b in sorted(intervals):
-        total += max(0, b - max(a, end))
-        end = max(end, b)
-    return total
-
-
-def summary(database):
-    # One temporary on-disk sample table keeps exact percentiles without retaining
-    # every frame and stage in Python memory on long runs.
-    database.execute("CREATE INDEX ordered_cost ON cost(stage, elapsed)")
-    result = {}
-    for stage, n in database.execute("SELECT stage, count(*) FROM cost GROUP BY stage"):
-        def percentile(fraction):
-            index = math.ceil(n * fraction) - 1
-            return database.execute(
-                "SELECT elapsed FROM cost WHERE stage = ? ORDER BY elapsed LIMIT 1 OFFSET ?",
-                (stage, index)).fetchone()[0]
-        result[stage] = dict(rows=n, p50_ms=percentile(.50), p95_ms=percentile(.95),
-                             p99_ms=percentile(.99), max_ms=percentile(1))
-    return result
+from lighting_gpu_timing import RTGI_STAGES, summarize_cost, union_ticks
 
 
 def analyze(path):
@@ -86,7 +60,7 @@ def analyze_into(path, database):
                     raise ValueError(f"{key} unexpected record inside a frame packet")
                 owner = span["pending_owner"]
                 is_filter = owner == "environment_map_filter"
-                if owner not in STAGES and not is_filter:
+                if owner not in RTGI_STAGES and not is_filter:
                     continue
                 if (span["queue_id"], span["submission_id"]) != submit or span["submission_status"] != "confirmed":
                     raise ValueError(f"{key} owned span on a different submit")
@@ -110,14 +84,14 @@ def analyze_into(path, database):
                     rtgi.append(ticks)
                     by_stage[owner].append(ticks)
                     jobs[int(span["job_id"])] += 1
-            cost = union(rtgi)
+            cost = union_ticks(rtgi)
             if len(rtgi) != int(frame["rtgi_expected_spans"]) or cost != int(frame["rtgi_command_union_ticks"]):
                 raise ValueError(f"{key} RTGI count or union mismatch")
             costs = [("rtgi_all", cost * dt)]
             if rtgi:
                 costs.append(("rtgi_active", cost * dt))
-            for stage in STAGES:
-                costs.append((stage, union(by_stage[stage]) * dt))
+            for stage in RTGI_STAGES:
+                costs.append((stage, union_ticks(by_stage[stage]) * dt))
             clear = int(frame["rtgi_atlas_clear_bytes"])
             method = frame["rtgi_atlas_clear_method"]
             if len(by_stage["rtgi_atlas_init"]) != int(clear > 0) or (
@@ -137,14 +111,14 @@ def analyze_into(path, database):
             if frame["rtgi_environment_status"] == "ok":
                 if not valid_filters or (not filters and frame["environment_filter_action"] != "reused"):
                     raise ValueError(f"{key} environment coverage unavailable")
-                combined = union(rtgi + filters)
+                combined = union_ticks(rtgi + filters)
                 if combined != int(frame["rtgi_environment_union_ticks"]):
                     raise ValueError(f"{key} combined union mismatch")
                 costs.append(("rtgi_with_environment", combined * dt))
             elif frame["rtgi_environment_union_ticks"]:
                 raise ValueError(f"{key} combined number without coverage")
             database.executemany("INSERT INTO cost VALUES (?, ?)", costs)
-    return {"status_counts": statuses, "covered_cost": summary(database),
+    return {"status_counts": statuses, "covered_cost": summarize_cost(database),
             "covered_range_upload_bytes": direct_range_bytes, "covered_atlas_clear_bytes": clear_bytes,
             "observed_prepared_atlas_bytes_in_covered_rows": prepared_bytes, "observed_peak_atlas_bytes_in_covered_rows": peak_resident, "job_span_counts": dict(sorted(jobs.items())),
             "scope": "Single confirmed queue submissions. Byte counts cover trace parameter writes. Atlas bytes describe logical texels observed in RenderAssets. Driver padding, resources retained by in-flight commands and CPU or direct upload time remain uncovered."}

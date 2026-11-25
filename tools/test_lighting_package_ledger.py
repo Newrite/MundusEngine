@@ -3,7 +3,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from lighting_package_ledger import SHADOW_ATLAS, analyze, category, distribute, merged, packet, split_graph, union
+from lighting_gpu_timing import merge_ordered_intervals, union_ticks
+from lighting_package_ledger import SHADOW_ATLAS, analyze, category, distribute, packet, split_graph
 
 
 def header():
@@ -44,7 +45,7 @@ class LedgerTest(unittest.TestCase):
         m = packet(f,spans,views,GRAPH)
         self.assertEqual(m.intervals,[(10,80)])
         self.assertEqual(m.updates,m.intervals)
-        self.assertEqual(union(m.components["local_probe_update"]),60)
+        self.assertEqual(union_ticks(m.components["local_probe_update"]),60)
         self.assertIn("camera_schedule/camera",m.unattributed)
         self.assertIn("unobserved/rtgi_atlas_init_and_resident_bytes",m.unattributed)
         self.assertEqual(split_graph(m.intervals,20,65),(10,45,15,1,1))
@@ -173,7 +174,7 @@ class LedgerTest(unittest.TestCase):
         receipts = {}
         for q, seq in {1:[(10,29),(15,70),(70,135)],2:[(66,82)]}.items():
             assigned = {}
-            receipt = distribute(merged(seq),iter(bins),lambda row,n: assigned.update(
+            receipt = distribute(merge_ordered_intervals(seq),iter(bins),lambda row,n: assigned.update(
                 {row:assigned.get(row,0)+n}))
             receipts[q] = receipt
             if q == 1:
