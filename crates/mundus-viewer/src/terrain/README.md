@@ -1,0 +1,24 @@
+# Terrain streaming and edits
+
+[terrain.rs](../terrain.rs) owns fine terrain jobs, active bindings, and
+pressure retirement. The current room and source revision govern both active
+and retained products. Coarse and fine coverage cooperate during startup,
+motion, and edits.
+[Room ownership](../stream/README.md) · [Shared memory](../memory/README.md)
+
+- [bootstrap.rs](bootstrap.rs) tracks initial coarse publication.
+  [cover.rs](cover.rs) chooses a coarse overview cut and its transitions.
+- [page.rs](page.rs) reads terrain inputs and builds page data, patch meshes,
+  and sample images. [samples.rs](samples.rs) owns sample-image leases and
+  preparation certificates for page cohorts.
+- [overview.rs](overview.rs) owns coarse jobs, cuts, and render acknowledgement.
+  [Overview publication](overview/README.md)
+- [edit.rs](edit.rs) defines live edit state and phases. [live.rs](live.rs)
+  captures current editor input and prepares replacement page groups.
+- [retention.rs](retention.rs) parks prepared near pages with their reusable
+  grass fields. [recovery.rs](recovery.rs) revokes device-specific readiness
+  and readmits the current source after device replacement.
+- [ray.rs](ray.rs) exposes confirmed terrain samples and geometry to ray
+  consumers.
+- [tests.rs](tests.rs) exercises progressive coverage, pressure, shared
+  publication time, and edit replacement.

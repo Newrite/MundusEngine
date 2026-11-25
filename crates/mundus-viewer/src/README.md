@@ -1,0 +1,57 @@
+# Viewer source
+
+[main.rs](main.rs) wires the Bevy application in startup order. It owns the
+shared scene index and pilot state. [launch.rs](launch.rs) parses command-line
+options and opens VFS mounts or the editor baseline. [config.rs](config.rs)
+validates JSON and resolves launch settings before the world opens.
+[config profiles](config/README.md)
+
+## World and residency
+
+- [placement_startup.rs](placement_startup.rs) resolves the packed placement
+  authority and opens compatible derived product stores before room admission.
+- [stream.rs](stream.rs) owns room roots, placement draws, and their publication
+  and readiness. [Placement streaming](stream/README.md)
+- [geometry.rs](geometry.rs) owns requested and prepared mesh LODs.
+  [Mesh streaming](geometry/README.md)
+- [texture.rs](texture.rs) owns mip-tail selection, staging, and texture reuse.
+  [Texture streaming](texture/README.md)
+- [terrain.rs](terrain.rs) owns bounded terrain admission and publication.
+  [Terrain streaming and edits](terrain/README.md)
+- [memory.rs](memory.rs) coordinates host and GPU pressure across resource
+  owners. [Memory policy](memory/README.md)
+- [residency.rs](residency.rs) provides measured VFS range reads that honor an
+  existing reservation. [frame_budget.rs](frame_budget.rs) accounts for
+  resumable work and carries overruns into later allowances.
+- [grass.rs](grass.rs) builds page-owned grass fields from terrain and authored
+  style data. [skin.rs](skin.rs) stages complete rigs and animates their joints.
+- [forest_startup.rs](forest_startup.rs) prepares forest packet inputs.
+  [forest_tier_startup.rs](forest_tier_startup.rs) dispatches tier work and
+  publishes ready tiers. [forest_discovery.rs](forest_discovery.rs) enumerates
+  bounded preparation candidates from the current placement index.
+  [forest_spatial.rs](forest_spatial.rs) resolves complete coverage cuts.
+  [forest_view.rs](forest_view.rs) selects cuts per consumer and connects them
+  to placement streaming and rendering.
+
+## Interaction and rendering
+
+- [portal.rs](portal.rs) computes endpoint visibility, camera transfer, and
+  gated crossing. [aperture.wesl](aperture.wesl) samples the portal camera.
+- [editor.rs](editor.rs) owns the interactive authoring session and shares
+  resident placement and terrain paths with runtime. [Editor](editor/README.md)
+- [environment.rs](environment.rs) turns authored sun, local light, and water
+  records into room render state. [Environment tests](environment/README.md)
+- [render.rs](render.rs) wires cameras and render passes. [rtgi/mod.rs](rtgi/mod.rs)
+  coordinates irradiance and ray source readiness. [dlaa.rs](dlaa.rs) sets up
+  NGX DLAA and records its applied resolution.
+
+## Diagnostics
+
+- [route.rs](route.rs) drives repeatable movement and editor checks.
+  [Scripted routes](route/README.md)
+- [spawn_capture.rs](spawn_capture.rs) saves the authored spawn after requested
+  readiness gates. [Capture fixture](spawn_capture/README.md)
+- [startup_coverage.rs](startup_coverage.rs) correlates startup readiness with
+  prepared draw and material evidence. [Startup evidence](startup_coverage/README.md)
+- [local_shadow_motion.rs](local_shadow_motion.rs) drives moving local-light
+  validation. [Render evidence](local_shadow_motion/README.md)
