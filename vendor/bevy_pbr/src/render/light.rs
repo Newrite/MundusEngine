@@ -3781,6 +3781,23 @@ fn view_shadow_pass<const IS_LATE: bool>(
                     shadow_phase.render_filtered(&mut render_pass, world, view_light_entity, |item, kind| {
                         core::ops::ControlFlow::Continue(commands.renders_late(kind, item.draw_function()))
                     }).map(|_| ())
+                } else if !IS_LATE
+                    && clear
+                    && !occlusion_culling
+                    && matches!(footprint, Footprint::Full)
+                    && static_depth.is_none()
+                    && fragment_receipt.is_none()
+                    && lattice.is_none()
+                    && !census
+                    && plan.is_none()
+                    && let Some(result) = super::shadow_tile_overlay::render_directional_stock_runs(
+                        world,
+                        view_light_entity,
+                        shadow_phase,
+                        &mut render_pass,
+                    )
+                {
+                    result
                 } else {
                     shadow_phase.render(&mut render_pass, world, view_light_entity)
                 }
