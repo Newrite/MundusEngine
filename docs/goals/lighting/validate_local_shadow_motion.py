@@ -168,14 +168,16 @@ def validate(fixture, receipt, lines, mode, cook=None):
                             f"{name}: expected a single authored LOD0 source")
                     projection = projection_error(view, fixture["grouped_blockers"][slot],
                                                   generated["blocker_half_extents"], generated["error_texels"])
-                    require(draw["mesh"] == source["mesh"] and draw.get("compact_tier") is None,
+                    require(draw["mesh"] == source["mesh"],
                             f"{name}: draw does not use the single authored mesh handle")
                     if kind == "point":
-                        require(draw.get("compact_generated") is True and draw["elements"] == generated_count
+                        require(draw.get("compact_generated") is True and draw.get("compact_tier") is None
+                                and draw["elements"] == generated_count
                                 and generated_error <= projection,
                                 f"{name}: expected the certified generated point draw")
                     else:
-                        require(draw.get("compact_generated") is False and draw["elements"] == source_count
+                        require(draw.get("compact_generated") is False and draw.get("compact_tier") in (None, 0)
+                                and draw["elements"] == source_count
                                 and projection < generated_error,
                                 f"{name}: tight spot slice does not prove its exact fallback")
                         far = phases[("point", 0)]

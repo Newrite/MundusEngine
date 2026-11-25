@@ -143,12 +143,14 @@ impl Submission {
                         && source
                             .compact_source
                             .is_some_and(|source| source.tier == 0 && source.authored_tiers == 1)
-                        && draw.compact_tier.is_none()
                         && draw.compact_generated == generated
                         && if generated {
-                            draw.elements > 0 && draw.elements < source_elements
+                            draw.compact_tier.is_none()
+                                && draw.elements > 0
+                                && draw.elements < source_elements
                         } else {
-                            draw.elements == source_elements
+                            matches!(draw.compact_tier, None | Some(0))
+                                && draw.elements == source_elements
                         }
                 })
         };
