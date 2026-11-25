@@ -301,7 +301,7 @@ pub(crate) fn stock_rigid_depth_pipeline(
         && supported_shadow_raster(descriptor)
 }
 
-fn uses_cooked_positions(
+pub(crate) fn uses_cooked_positions(
     descriptor: &RenderPipelineDescriptor,
     mesh: &MeshVertexBufferLayout,
 ) -> bool {

@@ -1940,6 +1940,74 @@ where
         })
     }
 
+    /// Visit all ordinary GPU-indirect model inputs that could contribute a mesh draw.
+    /// Reads the same packed records consumed by the bin-unpacking shader. Non-mesh
+    /// commands are outside this domain. Unbatchable inputs have no queued input slot.
+    /// An unsupported phase, excessive candidate count or refused record withdraws
+    /// the whole result, even if the callback already visited some candidates.
+    pub fn visit_indirect_mesh_inputs(
+        &self,
+        limit: usize,
+        mut visit: impl FnMut(&BPI::BatchSetKey, &BPI::BinKey, MainEntity, InputUniformIndex) -> bool,
+    ) -> Option<usize> {
+        if self.gpu_preprocessing_mode != GpuPreprocessingMode::Culling
+            || !self.unbatchable_meshes.is_empty()
+            || (!self.multidrawable_meshes.is_empty() && !self.batchable_meshes.is_empty())
+        {
+            return None;
+        }
+        let mut count = 0usize;
+        for (batch, set) in &self.multidrawable_meshes {
+            let packed = set.gpu_buffers.render_binned_mesh_instance_buffer.values();
+            if packed.is_empty()
+                || packed.len() != set.instance_count as usize
+                || set.binned_mesh_instance_index_to_entity.len() != packed.len()
+                || packed.len() > limit - count
+            {
+                return None;
+            }
+            for (i, (row, &main)) in packed
+                .iter()
+                .zip(&set.binned_mesh_instance_index_to_entity)
+                .enumerate()
+            {
+                let key = self.queued_bin(main)?;
+                let index = *set.bin_key_to_bin_index.get(&key.bin_key)?;
+                if key.phase_type != BinnedRenderPhaseType::MultidrawableMesh
+                    || &key.batch_set_key != batch
+                    || index.0 != row.bin_index
+                    || set
+                        .bin(index)?
+                        .entity_to_binned_mesh_instance_index
+                        .get(&main)?
+                        .0 as usize
+                        != i
+                    || !visit(
+                        batch,
+                        &key.bin_key,
+                        main,
+                        InputUniformIndex(row.input_uniform_index),
+                    )
+                {
+                    return None;
+                }
+            }
+            count += packed.len();
+        }
+        for ((batch, bin), members) in &self.batchable_meshes {
+            if members.entities.is_empty() || members.entities.len() > limit - count {
+                return None;
+            }
+            for (&main, &input) in &members.entities {
+                if !visit(batch, bin, main, input) {
+                    return None;
+                }
+            }
+            count += members.entities.len();
+        }
+        Some(count)
+    }
+
     /// Current queued members, including every member merged into a prepared batch.
     pub fn queued_member_bins(&self, limit: usize) -> Option<impl Iterator<Item = (MainEntity, &CachedBinKey<BPI>)>> {
         (self.cached_entity_bin_keys.len() <= limit).then(|| {
