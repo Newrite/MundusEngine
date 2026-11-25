@@ -106,6 +106,13 @@ pub(super) fn install(app: &mut App) {
                 path.into(),
                 std::env::var_os("MUNDUS_C3_VALLEY_STILL_PNG").map(PathBuf::from),
             )
+        } else if let Some(path) = std::env::var_os("MUNDUS_C3_PLANAR_OPTICS") {
+            if std::env::var_os(crate::route::RECEIVER_FIXTURE_ENV).is_none() {
+                error!("MUNDUS_C3_PLANAR_OPTICS requires a standing C3 receiver fixture");
+                return;
+            }
+            standing::install(app, PathBuf::from(path).with_extension("png"));
+            return;
         } else {
             return;
         };

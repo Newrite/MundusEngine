@@ -1,5 +1,6 @@
 //! Observe the verified native valley hold. This observer never drives the pilot.
 mod masks;
+mod planar;
 
 use crate::{
     geometry::MeshStream,
@@ -27,6 +28,7 @@ struct StandingShot {
     path: PathBuf,
     requested_row: Option<u64>,
     scoped_receiver: bool,
+    export_only: bool,
     wait_reported: bool,
 }
 
@@ -34,10 +36,19 @@ pub(super) fn install(app: &mut App, path: PathBuf) {
     let has_fixture = std::env::var_os(RECEIVER_FIXTURE_ENV).is_some();
     if has_fixture {
         viewport_depth::install(app);
+        planar::install(app);
     }
     app.insert_resource(StandingShot {
         path,
         requested_row: None,
+        export_only: std::env::var_os("MUNDUS_C3_PLANAR_OPTICS").is_some()
+            && [
+                "MUNDUS_C3_DEPTH_PROBE",
+                "MUNDUS_C2_PAIRED_DEPTH_PROBE",
+                "MUNDUS_MIRROR_C3_FINAL_DEPTH_PROBE",
+            ]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none()),
         wait_reported: false,
         scoped_receiver: has_fixture
             && std::env::var_os("MUNDUS_C3_RECEIVER_SCOPED_CAPTURE").as_deref()
@@ -57,7 +68,7 @@ pub(super) fn install(app: &mut App, path: PathBuf) {
         );
     let receipt = std::env::var_os("MUNDUS_C3_MASK_RECEIPTS").map(PathBuf::from);
     let depth = std::env::var_os("MUNDUS_C3_MASK_D32").map(PathBuf::from);
-    if depth.is_some()
+    if (depth.is_some() || std::env::var_os("MUNDUS_C3_PLANAR_OPTICS").is_some())
         && std::env::var_os("MUNDUS_C3_MASK_D32_FIVE_DEGREES").as_deref() == Some("1".as_ref())
     {
         app.add_systems(Update, masks::five_degrees);
@@ -235,6 +246,7 @@ fn extract_standing(
     mut snapshot: ResMut<super::witnesses::Snapshot>,
     mut masks: Option<ResMut<masks::Capture>>,
     mut partition: Option<ResMut<super::cohort_partition::Partition>>,
+    mut planar: Option<ResMut<planar::Capture>>,
     mut consumed: Local<Option<u64>>,
 ) {
     let Some(route) = main.get_resource::<TerrainFlightRoute>() else {
@@ -247,6 +259,20 @@ fn extract_standing(
     }
     let meshes = main.resource::<MeshStream>();
     let mesh_frame = meshes.frame();
+    if let Some(planar) = planar.as_deref_mut()
+        && let Some(fixture) = route.receiver_fixture()
+    {
+        planar.request(
+            main.resource::<FrameCount>().0,
+            row,
+            mesh_frame,
+            fixture.receiver,
+            fixture.control,
+        );
+    }
+    if main.resource::<StandingShot>().export_only {
+        return;
+    }
     c.capture_frame = Some(mesh_frame);
     if main.resource::<StandingShot>().scoped_receiver
         && let Some((eye, sun)) = c.camera_sun

@@ -99,6 +99,13 @@ pub struct PlanarBinding {
     pub(crate) offset: u32,
 }
 
+impl PlanarBinding {
+    /// Verify the identity of the ordinary mirror export bound by the receiving eye.
+    pub fn references_export(&self, link: PlanarWaterLink, export: &SnapshotTexture) -> bool {
+        self.producer == link && export.revision == link.revision && self.view.id() == export.view.id()
+    }
+}
+
 /// Installs the opt-in half-resolution opaque color/depth pass.
 pub struct OpaqueSnapshotPlugin;
 
