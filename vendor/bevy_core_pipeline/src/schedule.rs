@@ -12,6 +12,7 @@
 use core::fmt::{self, Display, Formatter};
 
 use bevy_camera::{ClearColor, NormalizedRenderTarget};
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::{
     entity::EntityHashSet,
     prelude::*,
@@ -20,6 +21,7 @@ use bevy_ecs::{
 };
 #[cfg(feature = "trace")]
 use bevy_log::info_span;
+use bevy_platform::time::Instant;
 use bevy_reflect::Reflect;
 use bevy_render::{
     camera::{ExtractedCamera, SortedCameras},
@@ -271,15 +273,32 @@ pub(crate) fn submit_pending_command_buffers(
     world: &mut World,
     state: &mut SystemState<(ResMut<PendingCommandBuffers>, Res<RenderQueue>)>,
 ) {
+    // Native `finish` joins the encoder workers before invoking Queue::submit.
+    // On WebGPU finishing is lazy and this boundary does not separate the work.
+    let timing = (cfg!(not(target_arch = "wasm32"))
+        && bevy_log::tracing::enabled!(target: "bevy_core_pipeline::render_submission", bevy_log::Level::DEBUG))
+        .then(|| world.get_resource::<FrameCount>())
+        .flatten()
+        .map(|frame| (frame.0, Instant::now()));
     let (mut pending, queue) = state.get_mut(world).unwrap();
-    #[cfg(feature = "trace")]
     let buffer_count = pending.len();
     let mut buffers = pending.finish().peekable();
 
     if buffers.peek().is_some() {
+        let submission = timing.map(|(frame, started)| (frame, started.elapsed(), Instant::now()));
         #[cfg(feature = "trace")]
         let _span = info_span!("queue_submit", count = buffer_count).entered();
         queue.submit(buffers);
+        if let Some((frame, finish, started)) = submission {
+            bevy_log::debug!(
+                target: "bevy_core_pipeline::render_submission",
+                frame,
+                buffer_count,
+                finish_us = finish.as_micros() as u64,
+                queue_submit_us = started.elapsed().as_micros() as u64,
+                "submitted render graph"
+            );
+        }
     }
 }
 
