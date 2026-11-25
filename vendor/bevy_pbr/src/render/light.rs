@@ -4205,9 +4205,16 @@ fn view_shadow_pass<const IS_LATE: bool>(
             result.is_ok() && (!check || phase_draws_complete)
         });
         if encoded && let Some((ticket, _)) = history_write.as_ref() {
-            // Regional replacements can cover space outside any single member's bounds.
+            // Independent meshes and regional replacements need their own world
+            // bounds before changes can be tested against stock caster support.
             let bounded_casters = forest.is_none()
-                && queued_forest.is_none_or(|plan| plan.covered.is_empty());
+                && queued_forest.is_none_or(|plan| plan.covered.is_empty())
+                && world.get_resource::<crate::ForestShadowPacket>().is_none_or(|packet| {
+                    !packet.replaces_stock(view_light_entity, layer.frame)
+                })
+                && world.get_resource::<crate::StaticMeshShadowLods>().is_none_or(|lods| {
+                    !lods.has_alternates(view_light_entity, layer.frame)
+                });
             history.encoded(layer.stock_texture, layer.layer, ticket, bounded_casters);
         }
         tracing::debug!(target: "bevy_pbr::directional_cadence", frame = layer.frame,

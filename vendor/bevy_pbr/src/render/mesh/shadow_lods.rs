@@ -296,6 +296,13 @@ impl StaticMeshShadowLods {
                 .is_some_and(|targets| !targets.groups.is_empty())
     }
 
+    pub(crate) fn has_alternates(&self, view: Entity, frame: u32) -> bool {
+        self.frame == Some(frame)
+            && self.view(view).is_some_and(|targets| {
+                !targets.meshes.is_empty() || !targets.groups.is_empty()
+            })
+    }
+
     /// The early selector sealed this exact view in this frame, including a source fallback.
     pub fn current_candidate(
         &self,

@@ -364,7 +364,7 @@ impl ForestShadowPacket {
         true
     }
 
-    pub(super) fn replaces_stock(&self, view: Entity, frame: u32) -> bool {
+    pub(in crate::render) fn replaces_stock(&self, view: Entity, frame: u32) -> bool {
         self.committed
             && self
                 .draw
