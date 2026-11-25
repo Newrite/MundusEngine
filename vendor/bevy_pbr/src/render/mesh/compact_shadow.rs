@@ -263,29 +263,23 @@ impl CompactShadowGeometry {
         true
     }
 
-    fn resolve(
-        &self,
+    fn resolve<'w>(
+        &'w self,
+        view: Entity,
         effective: AssetId<Mesh>,
         preferred: Option<(AssetId<Mesh>, usize)>,
         mesh: &RenderMesh,
-        entity: MainEntity,
         batch: &ShadowBatchSetKey,
-        materials: &RenderMaterialInstances,
-        prepared: &ErasedRenderAssets<PreparedMaterial>,
-        pipelines: &PipelineCache,
+        material: &PreparedMaterial,
+        pipelines: &'w PipelineCache,
         demand: impl FnMut(CompactShadowKey),
-    ) -> Option<ReadyCompactShadow> {
+    ) -> Option<(ReadyCompactShadow, CompactDraw<'w>)> {
         let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info else {
             return None;
         };
         if !compatible_static_layout(mesh, mesh) {
             return None;
         }
-        let material = materials.mesh_material(entity)?;
-        if material.type_id() != TypeId::of::<StandardMaterial>() {
-            return None;
-        }
-        let material = prepared.get(material)?;
         let layout = match material.properties.alpha_mode {
             AlphaMode::Opaque
                 if opaque_material_binding(
@@ -326,13 +320,14 @@ impl CompactShadowGeometry {
             let allocation = self.allocations.get(&key.backing(cert)?)?;
             Some((key, cert, allocation))
         })?;
-        Some(ReadyCompactShadow {
+        let ready = ReadyCompactShadow {
             key,
             certificate: cert,
             cached,
             pipeline: pipeline.id(),
             buffer: allocation.buffer.id(),
-        })
+        };
+        Some((ready, self.draw(view, stock, ready, pipeline, allocation)))
     }
 
     pub(super) fn select<'w>(
@@ -345,14 +340,17 @@ impl CompactShadowGeometry {
         prepared: &ErasedRenderAssets<PreparedMaterial>,
         pipelines: &'w PipelineCache,
     ) -> Option<CompactDraw<'w>> {
-        let ready = self.resolve(
+        let material = materials.mesh_material(item.main_entity())?;
+        if material.type_id() != TypeId::of::<StandardMaterial>() {
+            return None;
+        }
+        let (_, draw) = self.resolve(
+            view,
             effective,
             None,
             mesh,
-            item.main_entity(),
             &item.batch_set_key,
-            materials,
-            prepared,
+            prepared.get(material)?,
             pipelines,
             |key| {
                 self.observed.scope(|s| {
@@ -360,7 +358,7 @@ impl CompactShadowGeometry {
                 })
             },
         )?;
-        self.bind(view, item.batch_set_key.pipeline, ready, pipelines)
+        Some(draw)
     }
 
     fn ready_allocation(&self, ready: ReadyCompactShadow) -> Option<&Allocation> {
@@ -385,7 +383,18 @@ impl CompactShadowGeometry {
         if pipeline.id() != ready.pipeline {
             return None;
         }
-        Some(CompactDraw {
+        Some(self.draw(view, stock, ready, pipeline, allocation))
+    }
+
+    fn draw<'w>(
+        &'w self,
+        view: Entity,
+        stock: CachedRenderPipelineId,
+        ready: ReadyCompactShadow,
+        pipeline: &'w RenderPipeline,
+        allocation: &'w Allocation,
+    ) -> CompactDraw<'w> {
+        CompactDraw {
             mesh: ready.key.mesh,
             tier: ready.certificate.tier,
             view,
@@ -394,7 +403,7 @@ impl CompactShadowGeometry {
             allocation,
             layout: ready.key.layout,
             observed: &self.observed,
-        })
+        }
     }
 }
 

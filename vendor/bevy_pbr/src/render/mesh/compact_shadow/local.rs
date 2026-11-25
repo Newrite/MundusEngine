@@ -214,13 +214,12 @@ impl PrepareLocalShadowGeometry<'_> {
         };
         let mut desired = None;
         let ready = owner.resolve(
+            view,
             geometry.id,
             preferred.map(|tier| (source.mesh, tier)),
             geometry.mesh,
-            main,
             batch,
-            &self.materials,
-            &self.prepared,
+            material,
             &self.pipelines,
             |key| {
                 desired.get_or_insert(key);
@@ -237,7 +236,7 @@ impl PrepareLocalShadowGeometry<'_> {
                 indices: indexed.indices,
                 index_format: indexed.index_format,
             },
-            LocalShadowGeometry::Compact,
+            |(signature, _)| LocalShadowGeometry::Compact(signature),
         );
         owner.local.insert(
             view,
