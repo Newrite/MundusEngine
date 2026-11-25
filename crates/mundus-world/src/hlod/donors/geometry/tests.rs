@@ -1,7 +1,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use mundus_vfs::{Mount, publish};
+use mundus_vfs::{Mount, Vfs, publish};
 
 use crate::placement_pages::write_pages;
 use crate::{SpaceScene, Terrain, TerrainSample, WORLD_FORMAT_VERSION};

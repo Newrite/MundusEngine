@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 
-use mundus_vfs::{ResourceFingerprint, Vfs};
+use mundus_vfs::ResourceFingerprint;
 
 pub mod codec;
 

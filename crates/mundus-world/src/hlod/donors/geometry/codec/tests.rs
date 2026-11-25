@@ -1,6 +1,6 @@
 use std::fs;
 
-use mundus_vfs::{Mount, publish};
+use mundus_vfs::{Mount, Vfs, publish};
 
 use super::*;
 use crate::hlod::donors::geometry::tests::{
