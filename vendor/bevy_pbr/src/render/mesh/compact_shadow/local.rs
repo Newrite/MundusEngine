@@ -1,8 +1,10 @@
 //! Prepared compact geometry for model-owned point and spot shadow groups.
 
 use super::*;
+use crate::render::stock_local_depth::LayerInputs;
 use alloc::sync::Weak;
 use bevy_ecs::system::SystemParam;
+use bevy_render::{render_phase::BinnedRenderPhase, view::RenderShadowMapVisibleEntities};
 use core::ops::Range;
 
 /// A live compact selection. The buffer and render pipeline IDs identify their physical incarnations.
@@ -60,6 +62,13 @@ pub struct PreparedLocalShadowGeometry {
 }
 
 impl PreparedLocalShadowGeometry {
+    pub(crate) fn same_depth(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.batch == other.batch
+            && self.effective == other.effective
+            && self.model_generation.ptr_eq(&other.model_generation)
+    }
+
     /// The group can keep the same source handles while replacing its model rows.
     pub fn matches_model(&self, source: OpaqueShadowSource, generation: &Arc<()>) -> bool {
         self.source == source && self.model_generation.as_ptr() == Arc::as_ptr(generation)
@@ -71,10 +80,13 @@ pub(super) struct LocalGeometry {
     frame: Option<u32>,
     groups: HashMap<(Entity, MainEntity), PreparedLocalShadowGeometry>,
     pub(super) demand: HashSet<CompactShadowKey>,
+    layers: EntityHashMap<LayerInputs>,
 }
 
 impl LocalGeometry {
     fn begin(&mut self, frame: u32) {
+        self.layers
+            .retain(|_, layer| Some(layer.frame) == self.frame);
         self.frame = Some(frame);
         self.groups.clear();
         self.demand.clear();
@@ -92,6 +104,13 @@ impl LocalGeometry {
 }
 
 impl CompactShadowGeometry {
+    pub(crate) fn local_layer(&self, frame: u32, view: Entity) -> Option<&LayerInputs> {
+        self.local
+            .layers
+            .get(&view)
+            .filter(|layer| layer.frame == frame && layer.complete())
+    }
+
     /// Geometry choices are available only for the current publication of this physical phase.
     pub fn prepared_local(
         &self,
@@ -167,8 +186,10 @@ impl CompactShadowGeometry {
 /// Called inside the owner's existing physical local-phase membership traversal, after model
 /// and compact resource publication. No raster pass needs to run to maintain this demand.
 #[derive(SystemParam)]
-pub struct PrepareLocalShadowGeometry<'w> {
+pub struct PrepareLocalShadowGeometry<'w, 's> {
     owner: Option<ResMut<'w, CompactShadowGeometry>>,
+    visibility: Query<'w, 's, &'static RenderShadowMapVisibleEntities>,
+    prepass: Res<'w, crate::PrepassPipeline>,
     instances: Res<'w, RenderMeshInstances>,
     materials: Res<'w, RenderMaterialInstances>,
     prepared: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
@@ -176,7 +197,7 @@ pub struct PrepareLocalShadowGeometry<'w> {
     cards: Option<Res<'w, PairedShadowCards>>,
 }
 
-impl PrepareLocalShadowGeometry<'_> {
+impl PrepareLocalShadowGeometry<'_, '_> {
     pub fn begin(&mut self, frame: u32) {
         if let Some(owner) = self.owner.as_deref_mut() {
             owner.local.begin(frame);
@@ -193,11 +214,72 @@ impl PrepareLocalShadowGeometry<'_> {
             .generated_preference(mesh, error_limit)
     }
 
+    /// Opens the complete physical phase. The selector supplies every NonMesh bin in its normal walk.
+    pub fn begin_layer(
+        &mut self,
+        frame: u32,
+        view: Entity,
+        light: Entity,
+        retained: RetainedViewEntity,
+        phase: &BinnedRenderPhase<Shadow>,
+    ) {
+        let Some(owner) = self.owner.as_deref_mut() else {
+            return;
+        };
+        let expected = self
+            .visibility
+            .get(light)
+            .ok()
+            .and_then(|maps| maps.subviews.get(&retained))
+            .filter(|_| {
+                phase.multidrawable_meshes.is_empty()
+                    && phase.batchable_meshes.is_empty()
+                    && phase.unbatchable_meshes.is_empty()
+            })
+            .and_then(|(_, visible)| match visible.get::<Mesh3d>() {
+                None => Some(0),
+                Some(meshes) if meshes.entities_gpu_culling.is_empty() => {
+                    Some(meshes.entities_cpu_culling.len())
+                }
+                Some(_) => None,
+            });
+        owner
+            .local
+            .layers
+            .entry(view)
+            .or_default()
+            .begin(frame, expected);
+    }
+
+    /// A custom phase command denies certification, including one outside mesh visibility.
+    pub fn reject_layer(&mut self, view: Entity) {
+        if let Some(layer) = self
+            .owner
+            .as_deref_mut()
+            .and_then(|owner| owner.local.layers.get_mut(&view))
+        {
+            layer.reject();
+        }
+    }
+
+    pub fn finish_layer(&mut self, view: Entity) {
+        if let Some(layer) = self
+            .owner
+            .as_deref_mut()
+            .and_then(|owner| owner.local.layers.get_mut(&view))
+        {
+            layer.finish();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         view: Entity,
         main: MainEntity,
+        render: Entity,
+        light: Entity,
+        retained: RetainedViewEntity,
         batch: &ShadowBatchSetKey,
         bin: &ShadowBinKey,
         preferred: Option<CompactShadowTier>,
@@ -209,6 +291,12 @@ impl PrepareLocalShadowGeometry<'_> {
         let Some(owner) = self.owner.as_deref_mut() else {
             return;
         };
+        if let Some(layer) = owner.local.layers.get_mut(&view) {
+            layer.visit();
+            if owner.local.groups.contains_key(&(view, main)) {
+                layer.reject();
+            }
+        }
         let Some(source) = groups.depth_source(main) else {
             return;
         };
@@ -265,18 +353,39 @@ impl PrepareLocalShadowGeometry<'_> {
         let effective = ready.map_or(full, |(signature, _)| {
             LocalShadowGeometry::Compact(signature)
         });
-        owner.local.insert(
-            view,
-            main,
-            PreparedLocalShadowGeometry {
-                source,
-                desired,
-                effective,
-                model_generation: Arc::downgrade(&generation),
-                fallback: geometry.id,
-                batch: batch.clone(),
-            },
-        );
+        let choice = PreparedLocalShadowGeometry {
+            source,
+            desired,
+            effective,
+            model_generation: Arc::downgrade(&generation),
+            fallback: geometry.id,
+            batch: batch.clone(),
+        };
+        if let Some(layer) = owner.local.layers.get_mut(&view) {
+            let visible = self
+                .visibility
+                .get(light)
+                .ok()
+                .and_then(|v| v.subviews.get(&retained))
+                .and_then(|(_, visible)| visible.get::<Mesh3d>());
+            let descriptor = self
+                .pipelines
+                .get_render_pipeline_descriptor(batch.pipeline);
+            if matches!(material.properties.alpha_mode, AlphaMode::Opaque)
+                && groups.partition_draws(main).is_none()
+                && compatible_static_layout(geometry.mesh, geometry.mesh)
+                && crate::render::shadow_tile_overlay::stock_rigid_depth_pipeline(
+                    descriptor,
+                    self.prepass.default_prepass_shader.id(),
+                )
+                && visible.is_some_and(|visible| visible.entity_pair_is_visible(render, main))
+            {
+                layer.member(main, &choice);
+            } else {
+                layer.reject();
+            }
+        }
+        owner.local.insert(view, main, choice);
     }
 }
 
@@ -347,6 +456,42 @@ mod tests {
         owner.local.begin(19);
         assert!(owner.local_demand().next().is_none());
         assert!(owner.prepared_local(19, view, main).is_none());
+    }
+
+    #[test]
+    fn stock_local_depth_uses_effective_geometry_model_and_material_identity() {
+        let source = OpaqueShadowSource {
+            mesh: AssetId::default(),
+            material: AssetId::default(),
+            members: 2,
+        };
+        let key = CompactShadowKey {
+            mesh: source.mesh,
+            layout: CompactShadowLayout::Position,
+            tier: CompactShadowTier::Exact,
+        };
+        let token = Arc::new(());
+        let old = group(source, key, &token);
+        let mut current = old.clone();
+        current.desired = None;
+        assert!(
+            old.same_depth(&current),
+            "pending preference does not change physical depth"
+        );
+        let token2 = Arc::new(());
+        current.model_generation = Arc::downgrade(&token2);
+        assert!(!old.same_depth(&current));
+        current = old.clone();
+        if let LocalShadowGeometry::Full { pipeline, .. } = &mut current.effective {
+            *pipeline = RenderPipelineId::new();
+        }
+        assert!(
+            !old.same_depth(&current),
+            "compiled shader incarnation changed"
+        );
+        current = old.clone();
+        current.source.members += 1;
+        assert!(!old.same_depth(&current));
     }
 
     #[test]

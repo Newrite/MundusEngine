@@ -4949,6 +4949,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
             None
         };
         let cards = cards.map(|cards| cards.into_inner());
+        let bound_prepared_local = core::cell::Cell::new(false);
         let groups = Res::clone(&params.7).into_inner();
         let exact_seed = direct && compact.is_some() && super::directional_shadow_source::queued_seed(
             static_depth.as_deref(), view, frame.0,
@@ -4965,6 +4966,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                 if let (Some(owner), Some(choice)) = (compact, local)
                     && let Some(geometry) = owner.bind_local(view, choice, meshes, allocator, pipelines, cards)
                 {
+                    bound_prepared_local.set(true);
                     return Some(geometry);
                 }
                 let alternate = if static_group {
@@ -4992,6 +4994,11 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                 Some(geometry)
             },
             |mesh, elements, instances, compact_tier| {
+                if bound_prepared_local.get() && local.is_some_and(|choice| choice.source.members == instances)
+                    && let Some(layer) = compact.and_then(|owner| owner.local_layer(frame.0, view))
+                {
+                    layer.issued();
+                }
                 if LOCAL_GROUP && let Some(probe) = probe.as_deref() {
                     probe.record(crate::LocalShadowGroupDraw {
                         frame: frame.0, view, group: item.main_entity(), mesh, elements, instances, compact_tier,

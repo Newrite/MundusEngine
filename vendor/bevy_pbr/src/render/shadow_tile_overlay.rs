@@ -278,7 +278,7 @@ impl<'w> ShadowDepthSeedDraws<'w> {
 
 }
 
-fn stock_rigid_depth_pipeline(
+pub(crate) fn stock_rigid_depth_pipeline(
     descriptor: &RenderPipelineDescriptor,
     prepass: AssetId<Shader>,
 ) -> bool {

@@ -99,6 +99,10 @@ impl SpotShadowTarget {
             .then_some(u32::from(u8::MAX - fade.visibility) << VISIBILITY_SHIFT)
     }
 
+    pub(super) fn awaiting_write(&self) -> bool {
+        self.fade.completed_revision() != Some(self.revision)
+    }
+
     /// A successful recording can register at most one completion for this revision.
     pub(super) fn claim(&self) -> Option<impl FnOnce() + use<>> {
         let pending = self.revision | PENDING;

@@ -116,24 +116,26 @@ fn prepare(
     } = &mut *casters;
     requested.clear();
     for (entity, light, view) in &views {
-        let light = match light {
+        let light_entity = match light {
             LightEntity::Point { light_entity, .. } | LightEntity::Spot { light_entity } => {
                 *light_entity
             }
             LightEntity::Directional { .. } => continue,
         };
-        let Ok(light) = lights.get(light) else {
+        let Ok(light) = lights.get(light_entity) else {
             continue;
         };
         let Some(phase) = phases.get(&view.retained_view_entity) else {
             continue;
         };
         choices.add_view(entity);
+        compact.begin_layer(frame.0, entity, light_entity, view.retained_view_entity, phase);
         for ((batch, key), bin) in &phase.non_mesh_items {
             if !commands.is_group(batch.draw_function) {
+                compact.reject_layer(entity);
                 continue;
             }
-            for &main in bin.entities.keys() {
+            for (&main, &render) in &bin.entities {
                 let preferred = groups.local_shadow_group(main).and_then(|group| {
                 requested.insert(group.source.mesh);
                 let levels = source.get(&group.source.mesh)?;
@@ -173,10 +175,11 @@ fn prepare(
                         .or_else(|| compact.generated_preference(group.source.mesh, error_limit))
                 });
                 compact.prepare(
-                    entity, main, batch, key, preferred, &choices, &groups, &meshes, &allocator,
+                    entity, main, render, light_entity, view.retained_view_entity, batch, key, preferred, &choices, &groups, &meshes, &allocator,
                 );
             }
         }
+        compact.finish_layer(entity);
     }
 }
 

@@ -1044,6 +1044,9 @@ impl PointAndSpotLightViewEntities {
             self.views
                 .extend((0..view_count).map(|_| commands.spawn_empty().id()));
         }
+        for (face, &entity) in self.views.iter().enumerate() {
+            commands.entity(entity).insert(super::StockLocalDepth::new(target.texture, target.first_layer + face as u32));
+        }
         self.target = Some(target);
     }
 
@@ -3143,6 +3146,9 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
     } else {
         None
     };
+    let local = world.get::<super::StockLocalDepth>(view_light_entity);
+    let seed = local.filter(|_| !IS_LATE).and_then(|local| local.plan(world, view_light_entity, extracted_light_view, occlusion_culling));
+    if seed.as_ref().is_some_and(|seed| seed.hit) { return; }
     let recorded = view_shadow_pass::<IS_LATE>(
         view_light_entity,
         view_light,
@@ -3153,8 +3159,10 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         diagnostics.as_deref(),
         None,
         None,
+        seed.as_ref(),
         &mut ctx,
     );
+    if !recorded && !IS_LATE && let Some(local) = local { local.withdraw(); }
     if recorded
         && !IS_LATE
         && let Some(target) = world.get::<SpotShadowTarget>(view_light_entity)
@@ -3278,6 +3286,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             per_shadow,
             mirror,
             lattice,
+            None,
             &mut ctx,
         );
     }
@@ -3336,6 +3345,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     diagnostics: Option<&DiagnosticsRecorder>,
     mirror: Option<super::mirror_depth::MirrorView<'_>>,
     lattice: Option<&super::shadow_c2_probe::Stamp>,
+    local_seed: Option<&super::stock_local_depth::Plan<'_>>,
     ctx: &mut RenderContext,
 ) -> bool {
     if IS_LATE && !occlusion_culling {
@@ -3364,7 +3374,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
             )
         })
         .flatten();
-    let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
+    let local = (!IS_LATE).then(|| world.get::<super::StockLocalDepth>(view_light_entity)).flatten();
+    let mut attachment = view_light.depth_attachment.get_attachment(StoreOp::Store);
+    if local.is_some() && let Some(ops) = attachment.depth_ops.as_mut() { ops.load = LoadOp::Clear(0.0); }
+    let depth_stencil_attachment = Some(attachment);
     let depth_load = depth_stencil_attachment
         .as_ref()
         .and_then(|d| d.depth_ops.map(|ops| ops.load));
@@ -3521,7 +3534,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
             .get_resource::<ShadowPassTimeProbe>()
             .and_then(|probe| probe.0.as_ref())
             .is_some_and(|(view, _)| *view == view_light_entity);
-    let observe_items = observed_view.is_some() || retention.is_some();
+    let observe_items = observed_view.is_some() || retention.is_some() || local_seed.is_some();
     let measure_static_residual = static_depth.is_some()
         && world.contains_resource::<RawGpuPassSpans>()
         && tracing::enabled!(tracing::Level::DEBUG);
@@ -3709,6 +3722,12 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
     drop(render_pass);
+    if let Some(local) = local {
+        let complete = local_seed.filter(|_| result.is_ok() && clear && matches!(footprint, Footprint::Full))
+            .and_then(|seed| seed.completion(observed_items.as_ref()?, counts.as_ref()?));
+        local.raster(world.resource::<FrameCount>().0, local_seed.filter(|_| complete.is_some()).map(|seed| seed.members()));
+        if let Some(complete) = complete { ctx.command_encoder().on_submitted_work_done(complete); }
+    }
     if let Some((view, finish, counts)) = fragment_receipt {
         finish(world, &view, counts, result.is_ok(), ctx);
     }
