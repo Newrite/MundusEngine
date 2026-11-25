@@ -184,26 +184,30 @@ impl DirectionalCasterContent {
         self.prepared_frame.map(|_| self.revision)
     }
 
-    /// The previous revision is still valid for the guarded caster volume
-    /// populated by the physical writer. Supply the light's caster layers and
-    /// the current render frame, after `PrepareMeshes`. An optional receiver
-    /// region must be the padded region used by that same writer.
+    /// Check changes after `PrepareMeshes` using the last physical writer's evidence.
+    /// Supply its guarded caster frustum and optional padded receiver region if
+    /// its geometry has bounded support. The rebind callback may prove that an
+    /// immutable group continued to use the same physical shadow geometry.
+    /// A positive static span permits small, bounded placement changes to wait
+    /// until the caller's already scheduled refresh deadline.
     pub fn valid_since(
         &self,
         revision: u64,
         frame: u32,
-        caster_frustum: &Frustum,
+        spatial: Option<(&Frustum, Option<&ProjectedShadowReceivers>)>,
         layers: &RenderLayers,
-        caster_receivers: Option<&ProjectedShadowReceivers>,
+        rebind: impl FnMut(MainEntity, AssetId<Mesh>, AssetId<Mesh>) -> bool,
+        max_static_span_m: Option<f64>,
     ) -> bool {
         self.prepared_frame == Some(frame)
             && (revision == self.revision
                 || (revision < self.revision
                     && self.history.valid_since(
                         revision,
-                        caster_frustum,
+                        spatial,
                         layers,
-                        caster_receivers,
+                        rebind,
+                        max_static_span_m,
                     )))
     }
 
@@ -215,18 +219,58 @@ impl DirectionalCasterContent {
         if self.casters.get(&entity) == next.as_ref() {
             return;
         }
+        let previous = self.casters.remove(&entity);
         let binding = self.binding(entity);
-        if let Some(old) = self.casters.remove(&entity) {
-            self.add_changed_occurrence(&old);
+        if self.last_prepared && !self.global_dirty {
+            // Mesh extraction can see a newly streamed caster before its first
+            // material binding. The binding observer records that first attach
+            // separately, including an immediate change for unsupported types.
+            let static_material =
+                binding.map_or(previous.is_none(), |id| self.tracked_standard(id));
+            let old = previous.as_ref();
+            let new = next.as_ref();
+            let rebind = old.zip(new).filter(|(old, new)| {
+                old.mesh != new.mesh && old.instances.is_some() && old.same_inputs(new)
+            });
+            let change = if let Some((old, new)) = rebind {
+                Some(ChangedOccurrence::new(
+                    new,
+                    OccurrenceChange::Rebind {
+                        entity,
+                        old: old.mesh,
+                        new: new.mesh,
+                        admits_static_span: static_material,
+                    },
+                ))
+            } else if static_material {
+                ChangedOccurrence::static_geometry(old, new)
+            } else {
+                None
+            };
+            if let Some(change) = change {
+                self.global_dirty |= !self.history.push(change);
+            } else {
+                self.global_dirty |= old.into_iter().chain(new).any(|caster| {
+                    !self
+                        .history
+                        .push(ChangedOccurrence::new(caster, OccurrenceChange::Geometry))
+                });
+            }
+        }
+        // Geometry changes alone keep the material dependency alive, even if
+        // this is its only caster. Preserve the existing asset edit baseline.
+        if previous.is_some() && next.is_none() {
+            self.remove_material_ref(binding);
+        } else if previous.is_none() && next.is_some() {
+            self.add_material_ref(binding);
+        }
+        if let Some(old) = previous {
             remove_ref(&mut self.meshes, old.mesh);
             self.unsupported_casters -= usize::from(old.unsupported);
-            self.remove_material_ref(binding);
         }
         if let Some(next) = next {
-            self.add_changed_occurrence(&next);
             *self.meshes.entry(next.mesh).or_default() += 1;
             self.unsupported_casters += usize::from(next.unsupported);
-            self.add_material_ref(binding);
             self.casters.insert(entity, next);
         }
     }
@@ -256,20 +300,26 @@ impl DirectionalCasterContent {
         if old != next
             && let Some(caster) = self.casters.get(&entity)
         {
-            if self.last_prepared && !self.global_dirty && !self.history.push(caster) {
-                self.global_dirty = true;
+            if self.last_prepared && !self.global_dirty {
+                let first_standard = old.is_none()
+                    && next.is_some_and(|id| id.type_id() == TypeId::of::<StandardMaterial>());
+                let change = first_standard
+                    .then(|| ChangedOccurrence::static_geometry(None, Some(caster)))
+                    .flatten()
+                    .unwrap_or_else(|| ChangedOccurrence::new(caster, OccurrenceChange::Geometry));
+                self.global_dirty |= !self.history.push(change);
             }
             self.remove_material_ref(old);
             self.add_material_ref(next);
         }
     }
 
-    fn add_changed_occurrence(&mut self, caster: &Caster) {
-        // The first ready frame has no previous drawable sample. Coalesce all
-        // of its startup changes into the readiness transition.
-        if self.last_prepared && !self.global_dirty && !self.history.push(caster) {
-            self.global_dirty = true;
-        }
+    fn tracked_standard(&self, material: UntypedAssetId) -> bool {
+        material.type_id() == TypeId::of::<StandardMaterial>()
+            && self
+                .material_inputs
+                .get(&material)
+                .is_some_and(Option::is_some)
     }
 
     fn binding(&self, entity: MainEntity) -> Option<UntypedAssetId> {
@@ -321,14 +371,54 @@ struct ChangeEpoch {
 struct ChangedOccurrence {
     bounds: Option<WorldBounds>,
     layers: RenderLayers,
+    kind: OccurrenceChange,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OccurrenceChange {
+    Geometry,
+    StaticGeometry,
+    Rebind {
+        entity: MainEntity,
+        old: AssetId<Mesh>,
+        new: AssetId<Mesh>,
+        admits_static_span: bool,
+    },
+}
+
+impl ChangedOccurrence {
+    fn new(caster: &Caster, kind: OccurrenceChange) -> Self {
+        Self {
+            bounds: WorldBounds::of(caster),
+            layers: caster.layers.clone().unwrap_or_default(),
+            kind,
+        }
+    }
+
+    fn static_geometry(old: Option<&Caster>, new: Option<&Caster>) -> Option<Self> {
+        let current = new.or(old)?;
+        if old
+            .zip(new)
+            .is_some_and(|(old, new)| old.layers != new.layers)
+        {
+            return None;
+        }
+        let mut bounds = None;
+        for caster in old.into_iter().chain(new) {
+            caster.instances.as_ref()?;
+            let support = WorldBounds::of(caster)?;
+            bounds = Some(bounds.map_or(support, |bounds: WorldBounds| bounds.union(support)));
+        }
+        Some(Self {
+            bounds,
+            layers: current.layers.clone().unwrap_or_default(),
+            kind: OccurrenceChange::StaticGeometry,
+        })
+    }
 }
 
 impl ChangeHistory {
-    fn push(&mut self, caster: &Caster) -> bool {
-        let changed = ChangedOccurrence {
-            bounds: WorldBounds::of(caster),
-            layers: caster.layers.clone().unwrap_or_default(),
-        };
+    fn push(&mut self, changed: ChangedOccurrence) -> bool {
         if self.pending.last() == Some(&changed) {
             return true;
         }
@@ -365,34 +455,59 @@ impl ChangeHistory {
     fn valid_since(
         &self,
         revision: u64,
-        caster_frustum: &Frustum,
+        spatial: Option<(&Frustum, Option<&ProjectedShadowReceivers>)>,
         layers: &RenderLayers,
-        caster_receivers: Option<&ProjectedShadowReceivers>,
+        mut rebind: impl FnMut(MainEntity, AssetId<Mesh>, AssetId<Mesh>) -> bool,
+        max_static_span_m: Option<f64>,
     ) -> bool {
         if revision < self.floor {
             return false;
         }
-        let valid_planes = caster_planes(caster_frustum).all(|plane| {
-            let normal = plane.normal();
-            normal.is_finite() && normal.length_squared() > 0. && plane.d().is_finite()
+        let spatial = spatial.filter(|(frustum, _)| {
+            caster_planes(frustum).all(|plane| {
+                let normal = plane.normal();
+                normal.is_finite() && normal.length_squared() > 0. && plane.d().is_finite()
+            })
         });
-        valid_planes
-            && self
-                .epochs
-                .iter()
-                .rev()
-                .take_while(|epoch| epoch.revision > revision)
-                .all(|epoch| {
-                    epoch.changed.iter().all(|change| {
-                        !change.layers.intersects(layers)
-                            || change.bounds.is_some_and(|bounds| {
-                                bounds.outside(caster_frustum)
-                                    || caster_receivers.is_some_and(|region| {
-                                        bounds.as_aabb().is_some_and(|bound| region.outside(&bound))
-                                    })
-                            })
-                    })
-                })
+        let max_static_span_m = max_static_span_m.filter(|span| span.is_finite() && *span > 0.);
+        self.epochs
+            .iter()
+            .rev()
+            .take_while(|epoch| epoch.revision > revision)
+            .flat_map(|epoch| epoch.changed.iter())
+            .all(|change| {
+                if spatial.is_some_and(|(frustum, receivers)| {
+                    !change.layers.intersects(layers)
+                        || change.bounds.is_some_and(|bounds| {
+                            bounds.outside(frustum)
+                                || receivers.is_some_and(|region| {
+                                    bounds.as_aabb().is_some_and(|bound| region.outside(&bound))
+                                })
+                        })
+                }) {
+                    return true;
+                }
+                let admits_static_span = match change.kind {
+                    OccurrenceChange::StaticGeometry => true,
+                    OccurrenceChange::Rebind {
+                        entity,
+                        old,
+                        new,
+                        admits_static_span,
+                    } => {
+                        if rebind(entity, old, new) {
+                            return true;
+                        }
+                        admits_static_span
+                    }
+                    OccurrenceChange::Geometry => false,
+                };
+                admits_static_span
+                    && change
+                        .bounds
+                        .zip(max_static_span_m)
+                        .is_some_and(|(bounds, span)| bounds.diameter() <= span)
+            })
     }
 }
 
@@ -437,6 +552,20 @@ impl WorldBounds {
         let padding = magnitude.max(DVec3::ONE) * (32. * f64::from(f32::EPSILON));
         let half = x.abs() * h.x + y.abs() * h.y + z.abs() * h.z + padding;
         Some(Self { center, half })
+    }
+
+    fn diameter(self) -> f64 {
+        (2. * self.half.length() * (1. + 8. * f64::EPSILON)).next_up()
+    }
+
+    fn union(self, other: Self) -> Self {
+        let min = (self.center - self.half).min(other.center - other.half);
+        let max = (self.center + self.half).max(other.center + other.half);
+        let center = min.midpoint(max);
+        Self {
+            center,
+            half: (max - center).max(center - min),
+        }
     }
 
     fn outside(self, frustum: &Frustum) -> bool {
@@ -516,22 +645,32 @@ pub(super) struct Caster {
 
 impl PartialEq for Caster {
     fn eq(&self, other: &Self) -> bool {
-        self.mesh == other.mesh
-            && self.pose == other.pose
-            && self.bounds == other.bounds
-            && self.layers == other.layers
-            && self.tag == other.tag
-            && self.no_frustum == other.no_frustum
-            && self.unsupported == other.unsupported
-            && match (&self.instances, &other.instances) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Weak::ptr_eq(a, b),
-                _ => false,
-            }
+        self.mesh == other.mesh && self.same_inputs(other)
     }
 }
 
 impl Caster {
+    fn same_inputs(&self, other: &Self) -> bool {
+        self.pose == other.pose && self.same_group(other)
+    }
+
+    fn same_group(&self, other: &Self) -> bool {
+        self.bounds == other.bounds
+            && self.layers == other.layers
+            && self.tag == other.tag
+            && self.no_frustum == other.no_frustum
+            && self.unsupported == other.unsupported
+            && self.same_rows(other)
+    }
+
+    fn same_rows(&self, other: &Self) -> bool {
+        match (&self.instances, &other.instances) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Weak::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     pub(super) fn observe(row: QueryItem<'_, '_, CasterQuery>) -> Option<Self> {
         let (
             mesh,
@@ -634,19 +773,15 @@ fn extract_source_events(
     mut content: ResMut<DirectionalCasterContent>,
 ) {
     content.prepared_frame = None;
-    let mesh_dirty = meshes.read().fold(false, |dirty, event| {
-        dirty
-            || match *event {
-                // A physically issued authored alternative need not have an ECS
-                // Mesh3d of its own. Its old depth must be withdrawn on live edits.
-                AssetEvent::Modified { .. } | AssetEvent::Removed { .. } => true,
-                AssetEvent::Added { id } | AssetEvent::Unused { id } => {
-                    content.meshes.contains_key(&id)
-                }
-                AssetEvent::LoadedWithDependencies { .. } => false,
-            }
-    });
-    content.global_dirty |= mesh_dirty;
+    for event in meshes.read() {
+        // An authored alternative can be drawn without an ECS reference, so
+        // current Mesh3d usage cannot rule it out of a live edit. A residency
+        // notification alone does not change the already rendered depth.
+        content.global_dirty |= matches!(
+            event,
+            AssetEvent::Modified { .. } | AssetEvent::Removed { .. }
+        );
+    }
     content
         .changed_images
         .extend(images.read().filter_map(asset_mutation));
@@ -817,20 +952,56 @@ mod tests {
         content.last_prepared = true;
         content.observe_caster(entity, Some(caster_at(25., 0)));
         content.history.finish(2, 2, false);
-        assert!(content.history.valid_since(1, &frustum, &light, None));
+        assert!(content.history.valid_since(
+            1,
+            Some((&frustum, None)),
+            &light,
+            |_, _, _| false,
+            None
+        ));
 
         content.observe_caster(entity, Some(caster_at(0., 1)));
         content.history.finish(3, 3, false);
-        assert!(content.history.valid_since(2, &frustum, &light, None));
+        assert!(content.history.valid_since(
+            2,
+            Some((&frustum, None)),
+            &light,
+            |_, _, _| false,
+            None
+        ));
         let other_light = RenderLayers::layer(1);
-        assert!(!content.history.valid_since(2, &frustum, &other_light, None));
+        assert!(!content.history.valid_since(
+            2,
+            Some((&frustum, None)),
+            &other_light,
+            |_, _, _| false,
+            None
+        ));
 
         content.observe_caster(entity, None);
         content.history.finish(4, 4, false);
-        assert!(!content.history.valid_since(3, &frustum, &other_light, None));
-        assert!(content.history.valid_since(4, &frustum, &other_light, None));
+        assert!(!content.history.valid_since(
+            3,
+            Some((&frustum, None)),
+            &other_light,
+            |_, _, _| false,
+            None
+        ));
+        assert!(content.history.valid_since(
+            4,
+            Some((&frustum, None)),
+            &other_light,
+            |_, _, _| false,
+            None
+        ));
         content.history.finish(4 + HISTORY_FRAMES, 4, false);
-        assert!(!content.history.valid_since(1, &frustum, &light, None));
+        assert!(!content.history.valid_since(
+            1,
+            Some((&frustum, None)),
+            &light,
+            |_, _, _| false,
+            None
+        ));
     }
 
     #[test]
@@ -840,22 +1011,141 @@ mod tests {
         let light = RenderLayers::layer(0);
         let mut caster = caster_at(5., 0);
         caster.no_frustum = true;
-        assert!(history.push(&caster));
+        assert!(history.push(ChangedOccurrence::new(&caster, OccurrenceChange::Geometry)));
         history.finish(1, 1, false);
-        assert!(!history.valid_since(0, &frustum, &light, None));
+        assert!(!history.valid_since(0, Some((&frustum, None)), &light, |_, _, _| false, None));
 
         let rows: Arc<[Affine3A]> = Arc::new([Affine3A::IDENTITY]);
         caster.instances = Some(Arc::downgrade(&rows));
-        assert!(history.push(&caster));
+        assert!(history.push(ChangedOccurrence::new(&caster, OccurrenceChange::Geometry)));
         history.finish(2, 2, false);
-        assert!(history.valid_since(1, &frustum, &light, None));
+        assert!(history.valid_since(1, Some((&frustum, None)), &light, |_, _, _| false, None));
 
         caster.bounds.as_mut().unwrap().half_extents.x = 9.;
-        assert!(history.push(&caster));
+        assert!(history.push(ChangedOccurrence::new(&caster, OccurrenceChange::Geometry)));
         history.finish(3, 3, false);
-        assert!(!history.valid_since(2, &frustum, &light, None));
+        assert!(!history.valid_since(2, Some((&frustum, None)), &light, |_, _, _| false, None));
         history.finish(4, 4, true);
-        assert!(!history.valid_since(3, &frustum, &light, None));
-        assert!(history.valid_since(4, &frustum, &light, None));
+        assert!(!history.valid_since(3, Some((&frustum, None)), &light, |_, _, _| false, None));
+        assert!(history.valid_since(4, Some((&frustum, None)), &light, |_, _, _| false, None));
+    }
+
+    #[test]
+    fn only_immutable_mesh_rebinds_can_use_a_physical_writer_proof() {
+        let entity = Entity::PLACEHOLDER.into();
+        let meshes = Assets::<Mesh>::default();
+        let [old_mesh, new_mesh] = core::array::from_fn(|_| meshes.reserve_handle().id());
+        let rows: Arc<[Affine3A]> = Arc::new([Affine3A::IDENTITY]);
+        let caster = |x, mesh| {
+            let mut caster = caster_at(x, 0);
+            caster.mesh = mesh;
+            caster.instances = Some(Arc::downgrade(&rows));
+            caster
+        };
+        let light = RenderLayers::layer(0);
+        let frustum = caster_frustum();
+        let spatial = Some((&frustum, None));
+        let mut content = DirectionalCasterContent::default();
+        let original_material = AssetId::<StandardMaterial>::default();
+        content.observe_material(entity, Some(original_material));
+        content.observe_caster(entity, Some(caster(0., old_mesh)));
+        content.material_inputs.insert(
+            original_material.untyped(),
+            DirectionalShadowMaterial::standard(&StandardMaterial::default()),
+        );
+        content.last_prepared = true;
+        content.observe_caster(entity, Some(caster(0., new_mesh)));
+        assert!(
+            content
+                .material_inputs
+                .contains_key(&original_material.untyped())
+        );
+        content.history.finish(2, 2, false);
+
+        let proves_rebind = |id, old, new| (id, old, new) == (entity, old_mesh, new_mesh);
+        assert!(
+            content
+                .history
+                .valid_since(1, spatial, &light, proves_rebind, None)
+        );
+        assert!(
+            content
+                .history
+                .valid_since(1, None, &light, proves_rebind, None)
+        );
+        assert!(
+            !content
+                .history
+                .valid_since(1, spatial, &light, |_, _, _| false, None)
+        );
+
+        let material_assets = Assets::<StandardMaterial>::default();
+        content.observe_material(entity, Some(material_assets.reserve_handle().id()));
+        content.history.finish(3, 3, false);
+        assert!(
+            !content
+                .history
+                .valid_since(2, spatial, &light, |_, _, _| true, None)
+        );
+
+        content.observe_caster(entity, Some(caster(0.25, old_mesh)));
+        content.history.finish(4, 4, false);
+        assert!(
+            !content
+                .history
+                .valid_since(3, None, &light, |_, _, _| true, None)
+        );
+    }
+
+    #[test]
+    fn static_span_can_defer_small_rows_but_not_materials_or_a_large_sweep() {
+        let entity = Entity::PLACEHOLDER.into();
+        let mut content = DirectionalCasterContent::default();
+        let light = RenderLayers::layer(0);
+        let material = AssetId::<StandardMaterial>::default();
+        let before_rows: Arc<[Affine3A]> = Arc::new([Affine3A::IDENTITY]);
+        let after_rows: Arc<[Affine3A]> = Arc::new([Affine3A::IDENTITY]);
+        let caster = |x, rows| {
+            let mut caster = caster_at(x, 0);
+            caster.instances = Some(Arc::downgrade(rows));
+            caster
+        };
+        content.observe_material(entity, Some(material));
+        content.observe_caster(entity, Some(caster(0., &before_rows)));
+        content.material_inputs.insert(
+            material.untyped(),
+            DirectionalShadowMaterial::standard(&StandardMaterial::default()),
+        );
+        content.last_prepared = true;
+        content.observe_caster(entity, Some(caster(0.1, &after_rows)));
+        content.history.finish(2, 2, false);
+        let no_rebind = |_, _, _| false;
+        assert!(
+            content
+                .history
+                .valid_since(1, None, &light, no_rebind, Some(1.))
+        );
+        assert!(
+            !content
+                .history
+                .valid_since(1, None, &light, no_rebind, Some(0.5))
+        );
+
+        content.observe_caster(entity, Some(caster(9., &after_rows)));
+        content.history.finish(3, 3, false);
+        assert!(
+            !content
+                .history
+                .valid_since(2, None, &light, no_rebind, Some(1.))
+        );
+
+        let materials = Assets::<StandardMaterial>::default();
+        content.observe_material(entity, Some(materials.reserve_handle().id()));
+        content.history.finish(4, 4, false);
+        assert!(
+            !content
+                .history
+                .valid_since(3, None, &light, no_rebind, Some(100.))
+        );
     }
 }

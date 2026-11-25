@@ -313,11 +313,9 @@ fn publish(
         if !matches!(light, LightEntity::Directional { .. }) {
             return None;
         }
-        let clip = view.clip_from_view;
-        let width = f64::from(clip.x_axis.x.abs()) * f64::from(view.viewport.z);
-        let height = f64::from(clip.y_axis.y.abs()) * f64::from(view.viewport.w);
-        let error = 2. * products.directional_error_texels / width.max(height);
-        (width > 0. && height > 0. && error.is_finite() && error > 0.).then_some((entity, error))
+        let pitch = super::directional_texel_size(&view.clip_from_view, view.viewport)?;
+        let error = pitch * products.directional_error_texels;
+        (error.is_finite() && error > 0.).then_some((entity, error))
     }));
     let Some((key, product)) = &products.pending else {
         return;

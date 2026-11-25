@@ -488,6 +488,15 @@ impl MeshStream {
     ) -> Option<usize> {
         levels.clear();
         let slot = *self.slots.get(id)?;
+        self.collect_resident_shadow_levels(slot, levels);
+        Some(slot)
+    }
+
+    fn collect_resident_shadow_levels(
+        &self,
+        slot: usize,
+        levels: &mut Vec<(usize, AssetId<Mesh>, f32)>,
+    ) {
         let asset = &self.index.meshes[slot];
         if asset.skin.is_none() && !self.shadow_mesh_bytes_tainted(slot) {
             let live = self
@@ -510,7 +519,33 @@ impl MeshStream {
             }
             levels.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         }
-        Some(slot)
+    }
+
+    /// Export each currently drawable stock family once. Forest packet allocations have
+    /// their own source authority and never participate in this authored-tier selection.
+    pub(crate) fn resident_opaque_shadow_families(
+        &self,
+        families: &mut Vec<Vec<(usize, AssetId<Mesh>, f32)>>,
+    ) {
+        let mut previous = None;
+        let mut count = 0;
+        for tier in self.live.keys() {
+            if previous == Some(tier.slot) || tier.slot >= self.index.meshes.len() {
+                continue;
+            }
+            previous = Some(tier.slot);
+            if families.len() == count {
+                families.push(Vec::new());
+            }
+            let levels = &mut families[count];
+            levels.clear();
+            self.collect_resident_shadow_levels(tier.slot, levels);
+            levels.retain(|(_, mesh, _)| self.compact_shadow_source_generation(*mesh).is_some());
+            if levels.len() >= 2 {
+                count += 1;
+            }
+        }
+        families.truncate(count);
     }
 
     pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {

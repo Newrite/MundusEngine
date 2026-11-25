@@ -97,6 +97,7 @@ struct Command<'w> {
     material: &'w BindGroup,
     geometry: ShadowDrawGeometry<'w>,
     indices: u32,
+    source: AssetId<Mesh>,
 }
 
 impl Command<'_> {
@@ -178,6 +179,7 @@ impl<'w> RigidShadowReplay<'w> {
                 material: binding,
                 geometry,
                 indices,
+                source: mesh,
             },
             rows,
         ))
@@ -279,6 +281,10 @@ pub(crate) fn render_directional_stock_runs<'w>(
             && let Some((command, rows)) =
                 pipeline.and_then(|pipeline| bindings.stock_command(&draws, item, pipeline))
         {
+            // A failed grouped emission invalidates the whole checked writer.
+            command.geometry.record_independent_caster(
+                pass, item.main_entity(), command.source, command.indices, rows.end - rows.start,
+            );
             runs.push(command.model.id(), rows, command, Command::same);
             ControlFlow::Continue(false)
         } else {

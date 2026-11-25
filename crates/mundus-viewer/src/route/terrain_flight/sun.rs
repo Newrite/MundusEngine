@@ -34,7 +34,7 @@ fn direction_at(authored: [f32; 3], speed: f32, elapsed: Duration) -> Option<Dir
 impl TerrainFlightRoute {
     pub(crate) fn with_sun_motion(mut self, speed: Option<f32>) -> Result<Self, Box<dyn Error>> {
         if let Some(degrees_per_second) = speed {
-            if self.receiver_fixture.is_some() {
+            if degrees_per_second != 0. && self.receiver_fixture.is_some() {
                 return Err(
                     "flight sun motion cannot run the fixed-sun C3 receiver fixture".into(),
                 );
@@ -62,12 +62,13 @@ impl TerrainFlightRoute {
         let Some(motion) = &mut self.sun_motion else {
             return Ok(());
         };
-        let Some((requested, accepted)) = motion.request.take() else {
+        let request = motion.request.take();
+        if motion.degrees_per_second != 0. && request.is_none() {
             return Ok(());
-        };
+        }
         let (Some(sun), Some(light)) = (stream.sun_motion_state(&self.space), light) else {
             return Err(io::Error::other(
-                "flight sun disappeared after its runtime request",
+                "flight sun unavailable at the sampled row",
             ));
         };
         write!(
@@ -76,22 +77,23 @@ impl TerrainFlightRoute {
             self.recorded_rows,
             ms(self.started.elapsed()),
             motion.degrees_per_second,
-            accepted,
+            request.map_or("", |(_, accepted)| if accepted { "true" } else { "false" }),
             sun.revision
         )?;
-        for [x, y, z] in [
-            sun.authored_direction,
-            requested.to_array(),
-            sun.applied_direction,
-            light.forward().to_array(),
+        for direction in [
+            Some(sun.authored_direction),
+            request.map(|(direction, _)| direction.to_array()),
+            Some(sun.applied_direction),
+            Some(light.forward().to_array()),
+            sun.proposed_direction,
         ] {
-            write!(motion.trace, ",{x},{y},{z}")?;
+            if let Some([x, y, z]) = direction {
+                write!(motion.trace, ",{x},{y},{z}")?;
+            } else {
+                write!(motion.trace, ",,,")?;
+            }
         }
-        if let Some([x, y, z]) = sun.proposed_direction {
-            writeln!(motion.trace, ",{x},{y},{z}")?;
-        } else {
-            writeln!(motion.trace, ",,,")?;
-        }
+        writeln!(motion.trace)?;
         if self.recorded_rows.is_multiple_of(60) {
             motion.trace.flush()?;
         }

@@ -676,6 +676,34 @@ impl StaticMeshInstanceBuffers {
         let group = self.groups.get(&main)?;
         let source = Self::prepared_depth_source(group)?;
         let aabb = group.aabb?;
+        let max_scale = Self::shadow_policy_scale(group)?;
+        Some(LocalShadowGroup {
+            source,
+            aabb,
+            world_from_local: group.source.model.transform,
+            max_scale,
+            generation: self.depth_generation(main)?,
+        })
+    }
+
+    pub(crate) fn directional_opaque_scale(
+        &self,
+        main: MainEntity,
+        mesh: AssetId<Mesh>,
+        material: bevy_asset::UntypedAssetId,
+    ) -> Option<f64> {
+        if self.ranges.contains_key(&main) {
+            return None;
+        }
+        let group = self.groups.get(&main)?;
+        let source = Self::prepared_depth_source(group)?;
+        if source.mesh != mesh || source.material.untyped() != material {
+            return None;
+        }
+        Self::shadow_policy_scale(group)
+    }
+
+    fn shadow_policy_scale(group: &Group) -> Option<f64> {
         let max_scale = if group.shadow_scale > 0. {
             group.shadow_scale
         } else {
@@ -684,14 +712,7 @@ impl StaticMeshInstanceBuffers {
                 world_scale(&group.source.model.transform, local)
             })
         };
-        (max_scale.is_finite() && max_scale > 0.).then_some(())?;
-        Some(LocalShadowGroup {
-            source,
-            aabb,
-            world_from_local: group.source.model.transform,
-            max_scale,
-            generation: self.depth_generation(main)?,
-        })
+        (max_scale.is_finite() && max_scale > 0.).then_some(max_scale)
     }
 
     pub(crate) fn local_role_changes(&self) -> &MainEntityHashMap<Entity> {

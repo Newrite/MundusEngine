@@ -263,6 +263,7 @@ fn cadence_guard_preserves_near_maps_and_requires_both_shared_eyes() {
         c3_interval: NonZeroU32::new(4).unwrap(),
         max_age_seconds: 1.,
         max_sun_error_texels: 1.,
+        max_deferred_static_span_texels: 0.,
         guard_texels: 16.,
     });
     let eye = world.spawn((Camera3d::default(), NoIndirectDrawing)).id();

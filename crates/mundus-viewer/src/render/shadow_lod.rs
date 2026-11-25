@@ -71,9 +71,11 @@ use std::any::TypeId;
 #[derive(Resource)]
 struct Candidates {
     policy: StaticShadowLod,
+    refines_main_c3: bool,
     camera_sun: Option<(Entity, Entity)>,
     assets: Vec<(usize, RigidShadowLevels)>,
     resident: Vec<ResidentAsset>,
+    opaque_families: Vec<Vec<(usize, AssetId<Mesh>, f32)>>,
     capture_frame: Option<u64>,
     paired: Option<AssetId<Mesh>>,
     paired_c2: HashSet<AssetId<Mesh>>,
@@ -146,7 +148,11 @@ pub(crate) fn install(
     crate::geometry::install_authored_mesh_tracking(app);
     let spatial_shadows = app.world().get_resource::<crate::config::ExteriorView>()
         .and_then(|view| view.shadows).is_some_and(|shadows| shadows.forest_hlod.is_some());
-    configure_lod_schedule(app.sub_app_mut(RenderApp), policy.primary_c3_lod_before_queue || spatial_shadows);
+    let selects_opaque = policy.far_opaque_error_texels.is_some();
+    configure_lod_schedule(
+        app.sub_app_mut(RenderApp),
+        policy.primary_c3_lod_before_queue || spatial_shadows || selects_opaque,
+    );
     if terrain_omission {
         app.sub_app_mut(RenderApp).insert_resource(bevy::pbr::LateDirectionalShadowRefinement);
         depth_probe::install_terrain_omission(app);
@@ -162,10 +168,10 @@ pub(crate) fn install(
         }
     }
     crate::geometry::shadow::install(app, &policy);
-    if let Some(refinement) = policy
+    let refinement = policy
         .ordinary_receiver_refinement()
-        .filter(|_| cull_receivers)
-    {
+        .filter(|_| cull_receivers);
+    if let Some(refinement) = refinement {
         app.sub_app_mut(RenderApp)
             .insert_resource(bevy::pbr::LateDirectionalShadowRefinement)
             .insert_resource(near_receiver::NearReceiverRefinement::new(refinement))
@@ -178,11 +184,11 @@ pub(crate) fn install(
     }
     app.sub_app_mut(RenderApp)
         .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
-    if policy.far_cascade_lods || spatial_shadows {
+    if policy.far_cascade_lods || spatial_shadows || selects_opaque {
         app.sub_app_mut(RenderApp)
             .add_systems(Render, prepare_main_far.in_set(SelectPrimaryShadowLod).after(prepare));
     }
-    if policy.far_cascade_lods || policy.c3_max_error_texels.is_some() {
+    if policy.far_cascade_lods || policy.c3_max_error_texels.is_some() || selects_opaque {
         app.sub_app_mut(RenderApp).add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
     }
     if policy.prepares_paired_masks() {
@@ -203,8 +209,10 @@ pub(crate) fn install(
     }
     app.sub_app_mut(RenderApp)
         .insert_resource(Candidates {
+            refines_main_c3: refinement.is_some(),
             assets: Vec::with_capacity(policy.mesh_ids.len()),
             resident: Vec::new(),
+            opaque_families: Vec::new(),
             policy,
             camera_sun: None,
             capture_frame: None,
@@ -242,6 +250,11 @@ fn extract(
     c.camera_sun = surface
         .as_ref()
         .and_then(|s| Some((s.main_camera, stream.exterior_sun(&pilot.space)?)));
+    if c.policy.far_opaque_error_texels.is_some() && c.camera_sun.is_some() {
+        meshes.resident_opaque_shadow_families(&mut c.opaque_families);
+    } else {
+        c.opaque_families.clear();
+    }
     c.paired = if c.camera_sun.is_some() && c.policy.paired_mask_indices.is_some() {
         meshes.paired_shadow_source()
     } else {
@@ -613,39 +626,27 @@ fn prepare(
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
 ) {
-    choices.begin(frame.0, None);
-    let Some((main, sun)) = c.camera_sun else {
-        return;
-    };
-    if c.assets.is_empty() {
-        return;
-    }
-    let Some((owner, _, assigned)) = cameras.iter().find(|(_, id, _)| id.id() == main) else {
-        return;
-    };
-    for &entity in &assigned.lights {
-        let Ok((
-            LightEntity::Directional {
-                light_entity,
-                cascade_index: 3,
-            },
-            view,
-        )) = views.get(entity)
-        else {
-            continue;
-        };
-        if !owned_fourth_cascade(view.retained_view_entity, main, sun) {
-            continue;
+    let primary = c.camera_sun.and_then(|(main, sun)| {
+        if c.assets.is_empty() && c.opaque_families.is_empty() {
+            return None;
         }
-        let Some(texel) = lights
-            .get(*light_entity)
-            .ok()
-            .and_then(|light| light.cascades.get(&owner)?.get(3))
-            .map(|cascade| cascade.texel_size)
-        else {
-            continue;
-        };
-        choices.begin(frame.0, Some(entity));
+        let (owner, _, assigned) = cameras.iter().find(|(_, id, _)| id.id() == main)?;
+        assigned.lights.iter().find_map(|&entity| {
+            let (LightEntity::Directional { light_entity, cascade_index: 3 }, view) =
+                views.get(entity).ok()? else { return None };
+            if !owned_fourth_cascade(view.retained_view_entity, main, sun) {
+                return None;
+            }
+            let cascade = lights.get(*light_entity).ok()?.cascades.get(&owner)?.get(3)?;
+            Some((entity, view, cascade.texel_size))
+        })
+    });
+    choices.begin(frame.0, primary.map(|(entity, _, _)| entity));
+    for family in &c.opaque_families {
+        choices.add_opaque_family(family);
+    }
+    if let Some((entity, view, texel)) = primary {
+        set_opaque_error(&c, &mut choices, entity, view);
         select_view(
             &c,
             &mut choices,
@@ -655,7 +656,44 @@ fn prepare(
             &meshes,
             &allocator,
         );
-        break;
+    }
+}
+
+/// Orthographic world-space pitch of the finer physical atlas axis.
+fn directional_texel_size(clip: &Mat4, viewport: UVec4) -> Option<f64> {
+    let width = f64::from(clip.x_axis.x.abs()) * f64::from(viewport.z);
+    let height = f64::from(clip.y_axis.y.abs()) * f64::from(viewport.w);
+    (width.is_finite() && height.is_finite() && width > 0. && height > 0.)
+        .then(|| 2. / width.max(height))
+}
+
+fn set_opaque_error(
+    c: &Candidates,
+    choices: &mut StaticMeshShadowLods,
+    entity: Entity,
+    view: &ExtractedView,
+) {
+    let Some(limit) = c.policy.far_opaque_error_texels else { return };
+    let retained = view.retained_view_entity;
+    let main_eye = c.camera_sun.is_some_and(|(main, _)| {
+        retained.auxiliary_entity.is_some_and(|eye| eye.id() == main)
+    });
+    if main_eye {
+        let fixed_geometry = match retained.subview_index {
+            2 => c.policy.cooked_c2_restore.is_some() || c.policy.cooked_restore.as_ref()
+                .is_some_and(|restore| restore.c2_resident_layers.is_some()),
+            3 => c.policy.cooked_upload.is_some() || c.refines_main_c3,
+            _ => true,
+        };
+        if fixed_geometry {
+            return;
+        }
+    }
+    if let Some(pitch) = directional_texel_size(&view.clip_from_view, view.viewport) {
+        let world_error = (pitch * f64::from(limit)) as f32;
+        if world_error.is_finite() && world_error > 0. {
+            choices.set_opaque_error(entity, world_error);
+        }
     }
 }
 
@@ -721,7 +759,7 @@ fn prepare_far(
         let Some((main, sun)) = c.camera_sun else {
             return;
         };
-        if c.assets.is_empty() {
+        if c.assets.is_empty() && c.opaque_families.is_empty() {
             return;
         }
         let Some(main_view) = cameras
@@ -731,7 +769,7 @@ fn prepare_far(
             return;
         };
         if let Some(mirror) = linked_mirror_camera(world, main, main_view.0, mirrors) {
-            let first = if c.policy.far_cascade_lods { 2 } else { 3 };
+            let first = if c.policy.far_cascade_lods || c.policy.far_opaque_error_texels.is_some() { 2 } else { 3 };
             select_far_cascades(world, c, &mut choices, mirror, sun, first..=3);
         }
     });
@@ -746,7 +784,11 @@ fn select_far_cascades(world: &World, c: &Candidates, choices: &mut StaticMeshSh
         // meshes when the spatial selector owns the cut but Asset LOD is off.
         let select_asset_lods = c.policy.far_cascade_lods
             || (cascade == 3 && c.policy.c3_max_error_texels.is_some());
-        if choices.add_view(view) && select_asset_lods {
+        let added = choices.add_view(view);
+        if let Some(extracted) = world.get::<ExtractedView>(view) {
+            set_opaque_error(c, choices, view, extracted);
+        }
+        if added && select_asset_lods {
             select_view(
                 c,
                 choices,
@@ -879,6 +921,15 @@ fn owns_cascade(id: RetainedViewEntity, camera: Entity, sun: Entity) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directional_error_uses_the_actual_atlas_viewport_and_finer_axis() {
+        let clip = Mat4::orthographic_rh(-512., 512., -256., 256., 1., 100.);
+        let viewport = |width, height| UVec4::new(0, 0, width, height);
+        assert_eq!(directional_texel_size(&clip, viewport(1024, 512)), Some(1.));
+        assert_eq!(directional_texel_size(&clip, viewport(256, 256)), Some(2.));
+        assert_eq!(directional_texel_size(&clip, viewport(0, 256)), None);
+    }
 
     #[test]
     fn primary_c3_can_precede_queue_while_far_and_paired_consumers_stay_late() {

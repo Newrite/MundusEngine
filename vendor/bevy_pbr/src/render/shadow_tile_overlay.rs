@@ -953,6 +953,7 @@ impl<'w> RigidShadowReplay<'w> {
             mesh,
             draws.lods,
             draws.cards,
+            Some(models),
             materials,
             prepared,
             meshes,
@@ -966,11 +967,16 @@ impl<'w> RigidShadowReplay<'w> {
         {
             return None;
         }
+        let members = instances.end - instances.start;
         geometry
             .draw_ready_indexed(pass, instances, |pass| {
                 self.bind(pass, key.pipeline, pipeline, model, material);
             })
-            .then_some(())
+            .then(|| {
+                if let Some(count) = geometry.rigid_index_count() {
+                    geometry.record_independent_caster(pass, entity, mesh, count, members);
+                }
+            })
     }
 
     fn bind(
@@ -1157,6 +1163,7 @@ impl<'w> OpaqueDraws<'w> {
             mesh,
             lods,
             self.cards,
+            Some(models),
             material_instances,
             prepared,
             meshes,

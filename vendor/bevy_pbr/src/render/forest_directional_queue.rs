@@ -484,11 +484,22 @@ impl QueuedDirectionalForest {
                             // Only compare against a current asset LOD map. A later per-view selector
                             // retains the ordinary phase until it can publish its choices before Queue.
                             let effective = match lods {
-                                Some(lods) => lods.queue_candidate(
-                                    stamp.view,
-                                    stamp.frame,
-                                    member.source.mesh,
-                                )?,
+                                Some(lods) => {
+                                    let ordinary = lods.queue_candidate(
+                                        stamp.view, stamp.frame, member.source.mesh,
+                                    )?;
+                                    let material = member.source.material.untyped();
+                                    if inputs.materials.get(material)?.properties.alpha_mode
+                                        == AlphaMode::Opaque
+                                    {
+                                        lods.opaque_replacement(
+                                            stamp.view, member.main, member.source.mesh, material,
+                                            models, meshes, inputs.allocator,
+                                        ).map_or(ordinary, |geometry| geometry.id)
+                                    } else {
+                                        ordinary
+                                    }
+                                }
                                 None => member.source.mesh,
                             };
                             let mesh = meshes.get(effective)?;

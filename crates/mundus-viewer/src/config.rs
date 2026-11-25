@@ -479,6 +479,8 @@ pub(crate) struct CascadeCadence {
     c3_interval: NonZeroU32,
     max_age_seconds: f32,
     max_sun_error_texels: f32,
+    #[serde(default)]
+    max_deferred_static_span_texels: f32,
     guard_texels: f32,
 }
 
@@ -489,6 +491,7 @@ impl From<CascadeCadence> for bevy::pbr::DirectionalCascadeCadence {
             c3_interval: policy.c3_interval,
             max_age_seconds: policy.max_age_seconds,
             max_sun_error_texels: policy.max_sun_error_texels,
+            max_deferred_static_span_texels: policy.max_deferred_static_span_texels,
             guard_texels: policy.guard_texels,
         }
     }
@@ -613,6 +616,8 @@ pub struct StaticShadowLod {
     pub max_error_texels: f32,
     /// Alternate asset LOD tolerance for the outer directional cascade.
     pub c3_max_error_texels: Option<f32>,
+    /// Maximum projected authored error for independent rigid opaque geometry in C2/C3.
+    pub far_opaque_error_texels: Option<f32>,
     /// Check cooked source geometry and allow an explicit near-receiver refinement.
     #[serde(default)]
     pub independent_resident_lods: bool,
@@ -1470,6 +1475,14 @@ impl Overrides {
                     "static_shadow_lod.c3_max_error_texels must be finite and positive".into(),
                 );
             }
+            if lod
+                .far_opaque_error_texels
+                .is_some_and(|limit| !limit.is_finite() || limit <= 0.)
+            {
+                return Err(
+                    "static_shadow_lod.far_opaque_error_texels must be finite and positive".into(),
+                );
+            }
             if lod.near_receiver_refinement.is_some_and(|policy| {
                 let [near, far] = policy.receiver_depth_m;
                 !near.is_finite() || !far.is_finite() || near < 0. || far <= near
@@ -1477,7 +1490,10 @@ impl Overrides {
                 return Err("static_shadow_lod.near_receiver_refinement needs a finite increasing receiver_depth_m".into());
             }
             let mut ids = std::collections::HashSet::new();
-            if lod.category.is_some() != lod.mesh_ids.is_empty()
+            let opaque_only = lod.far_opaque_error_texels.is_some()
+                && lod.category.is_none()
+                && lod.mesh_ids.is_empty();
+            if (!opaque_only && lod.category.is_some() != lod.mesh_ids.is_empty())
                 || lod.category.as_ref().is_some_and(|id| id.trim().is_empty())
                 || lod
                     .mesh_ids
@@ -1485,7 +1501,7 @@ impl Overrides {
                     .any(|id| id.trim().is_empty() || !ids.insert(id))
             {
                 return Err(
-                    "static_shadow_lod requires one category or distinct nonempty explicit mesh IDs".into(),
+                    "static_shadow_lod requires a category, distinct nonempty mesh IDs, or a far opaque error limit".into(),
                 );
             }
             if lod.paired_mask_pipeline_at_draw && lod.paired_mask_indices.is_none() {
@@ -2062,6 +2078,14 @@ mod tests {
         .unwrap();
         assert_eq!(coarse.error_texels(2), policy.error_texels(2));
         assert_eq!(coarse.error_texels(3), 2.5);
+        assert_eq!(coarse.far_opaque_error_texels, None);
+        let opaque = parse(
+            r#"{"static_shadow_lod":{"max_error_texels":1.0,"far_opaque_error_texels":0.5}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(opaque.far_opaque_error_texels, Some(0.5));
+        assert!(parse(r#"{"static_shadow_lod":{"max_error_texels":1.0,"far_opaque_error_texels":0}}"#).is_err());
         assert!(
             parse(r#"{"static_shadow_lod":{"category":"forest-tree","max_error_texels":0.5,"c3_max_error_texels":0}}"#)
                 .is_err()

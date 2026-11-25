@@ -7,7 +7,10 @@ use crate::{
     renderer::RenderDevice,
 };
 use bevy_camera::Viewport;
+use bevy_asset::AssetId;
 use bevy_color::LinearRgba;
+use bevy_mesh::Mesh;
+use crate::sync_world::MainEntity;
 use bevy_utils::default;
 use core::ops::Range;
 use wgpu::{IndexFormat, QuerySet, RenderPass};
@@ -182,9 +185,18 @@ pub struct TrackedRenderPass<'a> {
     state: DrawState,
     draw_census: Option<Box<DrawCommandCensus>>,
     phase_draws_complete: Option<bool>,
+    geometry_receipts: Option<Vec<MeshDrawReceipt>>,
     pipeline_binding: PipelineBinding<CachedRenderPipelineId, &'a RenderPipeline>,
     draw_replay: Option<DrawReplay<'a>>,
     pipeline_override: Option<(RenderPipelineId, &'a RenderPipeline)>,
+}
+
+/// Physical geometry selected for a source draw in a checked phase.
+pub struct MeshDrawReceipt {
+    pub entity: MainEntity,
+    pub source: AssetId<Mesh>,
+    pub emitted: AssetId<Mesh>,
+    pub index_references: u64,
 }
 
 /// Substitutions on a diagnostic replay of an already prepared draw phase.
@@ -211,6 +223,7 @@ impl<'a> TrackedRenderPass<'a> {
             pass,
             draw_census: None,
             phase_draws_complete: None,
+            geometry_receipts: None,
             pipeline_binding: PipelineBinding::Immediate,
             draw_replay: None,
             pipeline_override: None,
@@ -255,6 +268,23 @@ impl<'a> TrackedRenderPass<'a> {
     /// True when the checked draw outcomes and actual issued commands agree.
     pub fn phase_draws_complete(&self) -> bool {
         self.phase_draws_complete == Some(true)
+    }
+
+    /// Record selected geometry alongside an existing physical phase check.
+    pub fn collect_mesh_draw_receipts(&mut self) {
+        self.geometry_receipts = Some(Vec::new());
+    }
+
+    /// Attach geometry for an issued command or a checked group that must issue
+    /// before the phase can be accepted.
+    pub fn record_mesh_draw(&mut self, draw: MeshDrawReceipt) {
+        if let Some(receipts) = &mut self.geometry_receipts {
+            receipts.push(draw);
+        }
+    }
+
+    pub fn take_mesh_draw_receipts(&mut self) -> Option<Vec<MeshDrawReceipt>> {
+        self.geometry_receipts.take()
     }
 
     /// Read the current counters without changing an outer observer's lifetime.

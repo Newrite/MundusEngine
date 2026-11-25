@@ -149,6 +149,7 @@ impl PreparedMaskedShadowDraw {
             mesh,
             world.get_resource::<StaticMeshShadowLods>(),
             world.get_resource::<PairedShadowCards>(),
+            None,
             materials,
             prepared,
             meshes,

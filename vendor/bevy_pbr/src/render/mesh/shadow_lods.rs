@@ -3,6 +3,7 @@ use crate::{OpaqueShadowSource, RenderMaterialInstances, StandardMaterial, WarmO
 use bevy_asset::UntypedAssetId;
 use bevy_ecs::entity::EntityHashMap;
 use bevy_render::mesh::allocator::MeshBufferSlice;
+use bevy_render::render_phase::MeshDrawReceipt;
 use core::ops::Range;
 
 /// All physical inputs for one mesh, resolved together before binding a buffer.
@@ -14,6 +15,7 @@ pub struct ShadowDrawGeometry<'a> {
     pub(super) index: Option<MeshBufferSlice<'a>>,
     pub(super) paired: Option<paired_cards::CardDraw<'a>>,
     pub(super) compact: Option<compact_shadow::CompactDraw<'a>>,
+    pub(crate) independent_opaque: bool,
 }
 
 pub(crate) struct PreparedShadowGeometry<'a> {
@@ -26,6 +28,24 @@ pub(crate) struct PreparedShadowGeometry<'a> {
 }
 
 impl<'a> ShadowDrawGeometry<'a> {
+    pub(crate) fn record_independent_caster(
+        &self,
+        pass: &mut TrackedRenderPass<'a>,
+        entity: MainEntity,
+        source: AssetId<Mesh>,
+        indices: u32,
+        instances: u32,
+    ) {
+        if self.independent_opaque {
+            pass.record_mesh_draw(MeshDrawReceipt {
+                entity,
+                source,
+                emitted: self.id,
+                index_references: u64::from(indices) * u64::from(instances),
+            });
+        }
+    }
+
     /// The pass borrows one immutable mesh allocator. A current mesh ID therefore
     /// identifies the stock vertex/index slices, base vertex, format and count.
     pub(crate) fn same_indexed_draw(&self, other: &Self) -> bool {
@@ -112,6 +132,7 @@ impl<'a> ShadowDrawGeometry<'a> {
             index,
             paired: None,
             compact: None,
+            independent_opaque: false,
         })
     }
 
@@ -192,6 +213,7 @@ impl<'a> ShadowDrawGeometry<'a> {
 struct ShadowLodTargets {
     meshes: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
     groups: HashMap<MainEntity, ShadowGroupLod>,
+    opaque_world_error: Option<f32>,
 }
 
 struct ShadowGroupLod {
@@ -238,7 +260,10 @@ pub struct StaticMeshShadowLods {
     // Reuse target maps by registration slot. View identities belong to the
     // current frame, so new entities do not leave unused maps behind.
     view_targets: Vec<ShadowLodTargets>,
+    opaque_families: HashMap<AssetId<Mesh>, AuthoredOpaqueShadowFamily>,
 }
+
+pub(crate) type AuthoredOpaqueShadowFamily = Arc<[(usize, AssetId<Mesh>, f32)]>;
 
 impl StaticMeshShadowLods {
     /// A directional selector will publish this frame's geometry, possibly
@@ -269,8 +294,10 @@ impl StaticMeshShadowLods {
         for targets in &mut self.view_targets[..self.view_slots.len()] {
             targets.meshes.clear();
             targets.groups.clear();
+            targets.opaque_world_error = None;
         }
         self.view_slots.clear();
+        self.opaque_families.clear();
         self.frame = Some(frame);
         self.primary = view;
         if let Some(view) = view {
@@ -301,6 +328,75 @@ impl StaticMeshShadowLods {
             && self.view(view).is_some_and(|targets| {
                 !targets.meshes.is_empty() || !targets.groups.is_empty()
             })
+    }
+
+    /// Register resident authored tiers from one validated mesh family. The caller
+    /// provides the original error in metres and common authored bounds. Tiers
+    /// are ordered from coarsest to finest, including possible camera sources.
+    pub fn add_opaque_family(&mut self, tiers: &[(usize, AssetId<Mesh>, f32)]) {
+        if tiers.len() < 2
+            || tiers.iter().any(|&(_, mesh, error)| {
+                !error.is_finite() || error < 0. || self.opaque_families.contains_key(&mesh)
+            })
+            || !tiers.windows(2).all(|pair| pair[0].0 > pair[1].0)
+        {
+            return;
+        }
+        let family = Arc::from(tiers);
+        for &(_, mesh, _) in tiers {
+            self.opaque_families.insert(mesh, Arc::clone(&family));
+        }
+    }
+
+    /// The maximum world-space error at the physical directional layer's resolution.
+    pub fn set_opaque_error(&mut self, view: Entity, max_error_m: f32) {
+        if let Some(&slot) = self.view_slots.get(&view)
+            && max_error_m.is_finite() && max_error_m > 0.
+        {
+            self.view_targets[slot].opaque_world_error = Some(max_error_m);
+        }
+    }
+
+    pub(crate) fn has_opaque_policy(&self, view: Entity) -> bool {
+        !self.opaque_families.is_empty()
+            && self.view(view).is_some_and(|targets| targets.opaque_world_error.is_some())
+    }
+
+    pub(crate) fn opaque_family(&self, source: AssetId<Mesh>) -> Option<&AuthoredOpaqueShadowFamily> {
+        self.opaque_families.get(&source)
+    }
+
+    pub(crate) fn opaque_replacement<'a>(
+        &self,
+        view: Entity,
+        entity: MainEntity,
+        source: AssetId<Mesh>,
+        material: UntypedAssetId,
+        groups: &StaticMeshInstanceBuffers,
+        meshes: &'a RenderAssets<RenderMesh>,
+        allocator: &'a MeshAllocator,
+    ) -> Option<ShadowDrawGeometry<'a>> {
+        let choices = self.view(view)?;
+        let limit = choices.opaque_world_error?;
+        if choices.groups.contains_key(&entity) {
+            return None;
+        }
+        let family = self.opaque_family(source)?;
+        let scale = groups.directional_opaque_scale(entity, source, material)?;
+        let original = meshes.get(source)?;
+        for &(_, target, error) in family.iter() {
+            if f64::from(error) * scale > f64::from(limit) {
+                continue;
+            }
+            if let Some(mut geometry) = ShadowDrawGeometry::get(target, meshes, allocator)
+                && compatible_static_layout(original, geometry.mesh)
+                && geometry.rigid_index_count().is_some()
+            {
+                geometry.independent_opaque = true;
+                return Some(geometry);
+            }
+        }
+        None
     }
 
     /// The early selector sealed this exact view in this frame, including a source fallback.

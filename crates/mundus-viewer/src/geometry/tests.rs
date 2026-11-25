@@ -224,6 +224,34 @@ fn live_position_edit_withdraws_directional_lod_pairs_until_replacement() {
     }
 }
 
+#[test]
+fn far_opaque_family_requires_current_vfs_tiers_and_withdraws_on_a_mesh_edit() {
+    let mut meshes = stream();
+    let mut assets = Assets::default();
+    meshes.enable_compact_shadow_sources();
+    for level in [0, 1, 2] {
+        publish(&mut meshes, &mut assets, level);
+    }
+    // Only two of these resident handles have the normal decode's source authority.
+    for level in [0, 2] {
+        let loaded = &meshes.live[&Tier { slot: 0, level }];
+        meshes.record_compact_shadow_source(
+            loaded.mesh.id(),
+            loaded.allocation,
+            compact_shadow_sources::StockBytes::PinnedCatalog,
+        );
+    }
+    let coarse = meshes.handle("test", 2).unwrap();
+    let fine = meshes.handle("test", 0).unwrap();
+    let mut families = Vec::new();
+    meshes.resident_opaque_shadow_families(&mut families);
+    assert_eq!(families, [vec![(2, coarse, 0.2), (0, fine, 0.)]]);
+
+    meshes.taint_authored_mesh(fine);
+    meshes.resident_opaque_shadow_families(&mut families);
+    assert!(families.is_empty());
+}
+
 impl MeshStream {
     pub(super) fn only_job(&self) -> Option<&Job> {
         assert!(self.jobs.len() <= 1);

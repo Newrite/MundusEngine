@@ -1502,6 +1502,9 @@ pub(crate) fn record(
         } else {
             stream.ready(&pilot.space)
         };
+        let sample_sun = route.sun_motion.is_some()
+            && matches!(route.phase, Phase::Flying { .. } | Phase::Standing(_));
+        let previous_row = route.recorded_rows;
         route
             .update(
                 &mut commands,
@@ -1513,7 +1516,7 @@ pub(crate) fn record(
                 startup_timeout,
             )
             .and_then(|complete| {
-                if route.sun_motion.is_some() {
+                if sample_sun && route.recorded_rows != previous_row {
                     let sun = stream
                         .room_sun(&pilot.space)
                         .and_then(|light| suns.get(light).ok());

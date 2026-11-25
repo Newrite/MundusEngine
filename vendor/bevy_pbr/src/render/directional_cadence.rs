@@ -29,6 +29,8 @@ pub struct DirectionalCascadeCadence {
     pub c3_interval: NonZeroU32,
     pub max_age_seconds: f32,
     pub max_sun_error_texels: f32,
+    /// Bound the extent of ordinary rigid placement changes deferred until refresh.
+    pub max_deferred_static_span_texels: f32,
     pub guard_texels: f32,
 }
 
@@ -51,6 +53,8 @@ impl DirectionalCascadeCadence {
             && self.max_age_seconds > 0.
             && self.max_sun_error_texels.is_finite()
             && self.max_sun_error_texels > 0.
+            && self.max_deferred_static_span_texels.is_finite()
+            && self.max_deferred_static_span_texels >= 0.
             && self.guard_texels.is_finite()
             && self.guard_texels > 0.
     }
@@ -252,25 +256,36 @@ impl Frame<'_> {
             ) {
                 return Err("receiver_guard");
             }
-            if !within_sun_error(
-                clip,
+            let sun_error = sun_motion(
+                write.sampling.dir_to_light,
                 candidate.direction,
-                &write,
-                self.policy.max_sun_error_texels,
-            ) {
+                depth_span(clip),
+                write.sampling.texel_size,
+            );
+            tracing::debug!(target: "bevy_pbr::directional_cadence",
+                frame = self.frame, cascade, source_frame = write.producer.frame,
+                angle_degrees = sun_error.degrees, estimated_texels = sun_error.texels,
+                allowed_texels = self.policy.max_sun_error_texels, "directional sun motion");
+            if !(sun_error.texels <= self.policy.max_sun_error_texels) {
                 return Err("sun_drift");
             }
         }
+        let texel = f64::from(write.sampling.texel_size);
+        let max_static_span = (self.policy.max_deferred_static_span_texels > 0.)
+            .then(|| f64::from(self.policy.max_deferred_static_span_texels) * texel);
         if !write.content_revision.is_some_and(|revision| {
             revision == current_revision
-                || (write.spatial_caster_validation
-                    && content.valid_since(
-                        revision,
-                        self.frame,
+                || content.valid_since(
+                    revision,
+                    self.frame,
+                    write.spatial_caster_validation.then_some((
                         &write.caster_frustum,
-                        &write.light_layers,
                         write.sampling.caster_receiver_region.as_deref(),
-                    ))
+                    )),
+                    &write.light_layers,
+                    |entity, old, new| write.wrote_opaque_family(entity, old, new),
+                    max_static_span,
+                )
         }) {
             return Err("caster_change");
         }
@@ -323,17 +338,48 @@ fn covers(
     })
 }
 
-fn within_sun_error(clip: Mat4, direction: Vec3, old: &DirectionalDepthWrite, limit: f32) -> bool {
-    let previous = old.sampling.dir_to_light;
+struct SunMotion {
+    degrees: f32,
+    texels: f32,
+}
+
+fn sun_motion(previous: Vec3, direction: Vec3, depth_m: f32, metres_per_texel: f32) -> SunMotion {
     if previous == direction {
-        return true;
+        return SunMotion {
+            degrees: 0.,
+            texels: 0.,
+        };
     }
-    // Estimate the displacement in capture texels. At low elevation a small
-    // angular step can move a long shadow, so reduce the permitted step there.
-    let vertical = previous.y.abs().min(direction.y.abs());
-    let displacement = previous.cross(direction).length() * depth_span(clip)
-        / (old.sampling.texel_size * vertical);
-    previous.y.signum() == direction.y.signum()
-        && previous.dot(direction) > 0.
-        && displacement <= limit
+    let sine = previous.cross(direction).length();
+    let cosine = previous.dot(direction);
+    // The error budget lives in the old shadow map, so use the transverse
+    // shift in its light plane. The projection depth supplies a reference
+    // length for this estimate. Ground-plane displacement is a different unit.
+    let texels = if cosine > 0. && previous.y.signum() == direction.y.signum() {
+        sine / cosine * depth_m / metres_per_texel
+    } else {
+        f32::INFINITY
+    };
+    SunMotion {
+        degrees: sine.atan2(cosine).to_degrees(),
+        texels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_plane_motion_uses_angle_and_physical_texel_size() {
+        let previous = Vec3::new(1., 0.2, 0.).normalize();
+        let direction = bevy_math::Quat::from_rotation_y(0.001) * previous;
+        let estimate = sun_motion(previous, direction, 5_000., 2.);
+        let expected = estimate.degrees.to_radians().tan() * 2_500.;
+        assert!((estimate.texels - expected).abs() < 1e-5);
+        assert!(estimate.texels < 3.);
+        assert_eq!(sun_motion(previous, previous, 5_000., 2.).texels, 0.);
+        let below = Vec3::new(previous.x, -previous.y, previous.z);
+        assert!(sun_motion(previous, below, 5_000., 2.).texels.is_infinite());
+    }
 }

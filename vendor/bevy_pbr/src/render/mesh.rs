@@ -24,7 +24,7 @@ pub use paired_cards::{
     PairedIndexCertificate, PairedIndexSource, PairedShadowCards, PairedShadowView,
 };
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
-pub(crate) use shadow_lods::compatible_static_layout;
+pub(crate) use shadow_lods::{AuthoredOpaqueShadowFamily, compatible_static_layout};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
     LocalShadowGroup,
@@ -5065,7 +5065,7 @@ impl DrawShadowMesh {
         meshes: &'w RenderAssets<RenderMesh>, allocator: &'w MeshAllocator, pipelines: &'w PipelineCache,
     ) -> Option<ShadowDrawGeometry<'w>> {
         let alternate = static_group.then(|| Self::geometry_override(
-            item, view, source, lods, cards, materials, prepared, meshes, allocator, pipelines,
+            item, view, source, lods, cards, groups, materials, prepared, meshes, allocator, pipelines,
         )).flatten();
         let Some(compact) = compact else { return alternate; };
         let effective = alternate.as_ref().map_or(source, |geometry| geometry.id);
@@ -5089,6 +5089,7 @@ impl DrawShadowMesh {
         source: AssetId<Mesh>,
         lods: Option<&StaticMeshShadowLods>,
         cards: Option<&'w PairedShadowCards>,
+        groups: Option<&StaticMeshInstanceBuffers>,
         materials: &RenderMaterialInstances,
         prepared: &bevy_render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>,
         meshes: &'w RenderAssets<RenderMesh>,
@@ -5097,6 +5098,17 @@ impl DrawShadowMesh {
     ) -> Option<ShadowDrawGeometry<'w>> {
         if item.bin_key.asset_id != source.untyped() {
             return None;
+        }
+        if let (Some(lods), Some(groups)) = (lods, groups)
+            && lods.has_opaque_policy(view)
+            && let Some(material) = materials.mesh_material(item.main_entity())
+            && material.type_id() == core::any::TypeId::of::<StandardMaterial>()
+            && prepared.get(material).is_some_and(|p| p.properties.alpha_mode == AlphaMode::Opaque)
+            && let Some(geometry) = lods.opaque_replacement(
+                view, item.main_entity(), source, material, groups, meshes, allocator,
+            )
+        {
+            return Some(geometry);
         }
         let lod = lods.and_then(|lods| {
             lods.replacement(
@@ -5317,6 +5329,9 @@ impl DrawMesh {
             && geometry.draw_ready_indexed(pass, instances.clone(), |_| {})
         {
             if let Some((submitted_mesh, count, tier)) = geometry.indexed_submission() {
+                geometry.record_independent_caster(
+                    pass, item.main_entity(), mesh_asset_id, count, instances.end - instances.start,
+                );
                 static_instances.observe_primary::<P>(range_eye, item.main_entity(), count, instances.end - instances.start);
                 static_instances.record_range_draw::<P>(item.main_entity());
                 if tracing::enabled!(target: "mundus_static_ranges", tracing::Level::DEBUG)

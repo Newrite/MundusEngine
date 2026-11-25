@@ -3823,6 +3823,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
                 && sampling.dir_to_light.is_normalized())
                 .then(|| DirectionalDepthWrite { producer, sampling, shared_with, content_revision, light_layers, caster_frustum,
                     spatial_caster_validation: false,
+                    opaque_casters: None,
                     recorded_at: bevy_platform::time::Instant::now() })
         }).flatten();
         let check_content = candidate.as_ref().is_some_and(|write| write.content_revision.is_some());
@@ -3989,8 +3990,17 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if measure_commands {
         render_pass.start_draw_census();
     }
-    if history_write.as_ref().is_some_and(|(_, check)| *check) && !observe_items {
+    let check_history = history_write.as_ref().is_some_and(|(_, check)| *check);
+    let opaque_policy = (!IS_LATE && !observe_items && static_depth.is_none())
+        .then(|| world.get_resource::<StaticMeshShadowLods>())
+        .flatten()
+        .filter(|lods| lods.has_opaque_policy(view_light_entity))
+        .filter(|_| check_history || tracing::enabled!(target: "bevy_pbr::directional_opaque", tracing::Level::DEBUG));
+    if (check_history || opaque_policy.is_some()) && !observe_items {
         render_pass.check_phase_draws();
+    }
+    if opaque_policy.is_some() {
+        render_pass.collect_mesh_draw_receipts();
     }
     // An optional static depth seed has already been issued. It is a known
     // fullscreen depth restore, excluded from both mask commands and intervals.
@@ -4196,7 +4206,32 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
     let phase_draws_complete = render_pass.phase_draws_complete();
+    let opaque_receipts = render_pass.take_mesh_draw_receipts();
     drop(render_pass);
+    let opaque_casters = if let (Some(lods), Some(receipts)) = (opaque_policy, opaque_receipts)
+        && result.is_ok() && phase_draws_complete
+    {
+        if tracing::enabled!(target: "bevy_pbr::directional_opaque", tracing::Level::DEBUG) {
+            tracing::debug!(target: "bevy_pbr::directional_opaque",
+                frame = world.resource::<FrameCount>().0, view = ?view_light_entity,
+                cascade = extracted_light_view.retained_view_entity.subview_index,
+                groups = receipts.len(),
+                alternate_groups = receipts.iter().filter(|draw| draw.source != draw.emitted).count(),
+                index_references = receipts.iter().map(|draw| draw.index_references).sum::<u64>(),
+                "directional opaque geometry issued");
+        }
+        if check_history && !receipts.is_empty() {
+            Some(Arc::new(receipts.into_iter().filter_map(|draw| {
+                let family = lods.opaque_family(draw.source)?;
+                family.iter().any(|&(_, id, _)| id == draw.emitted)
+                    .then(|| (draw.entity, Arc::clone(family)))
+            }).collect()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if let Some(history) = world.get_resource::<DirectionalDepthHistory>()
         && let Some(layer) = world.get::<DirectionalShadowLayer>(view_light_entity)
         && matches!(extracted_light_view.retained_view_entity.subview_index, 2 | 3)
@@ -4215,7 +4250,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
                 && world.get_resource::<crate::StaticMeshShadowLods>().is_none_or(|lods| {
                     !lods.has_alternates(view_light_entity, layer.frame)
                 });
-            history.encoded(layer.stock_texture, layer.layer, ticket, bounded_casters);
+            history.encoded(layer.stock_texture, layer.layer, ticket, bounded_casters, opaque_casters);
         }
         tracing::debug!(target: "bevy_pbr::directional_cadence", frame = layer.frame,
             view = ?view_light_entity, cascade = extracted_light_view.retained_view_entity.subview_index,

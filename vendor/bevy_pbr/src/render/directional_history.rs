@@ -2,24 +2,28 @@
 //! receiver coverage are separate prerequisites for sampling a previous frame.
 use alloc::sync::Arc;
 use bevy_app::SubApp;
+use bevy_asset::AssetId;
 use bevy_camera::{primitives::Frustum, visibility::RenderLayers};
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::{Component, Resource};
 use bevy_ecs::prelude::{IntoScheduleConfigs, Res, ResMut};
 use bevy_light::shadow_spatial::ProjectedShadowReceivers;
 use bevy_math::Vec3;
+use bevy_mesh::Mesh;
 use bevy_platform::time::Instant;
 use bevy_render::{
     render_resource::TextureId,
     renderer::{
         PendingCommandBuffers, PendingSubmitBoundary, RenderGraph, RenderGraphSystems, RenderQueue,
     },
-    sync_world::MainEntity,
+    sync_world::{MainEntity, MainEntityHashMap},
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use crate::ShadowOverlayView;
+use crate::{ShadowOverlayView, render::mesh::AuthoredOpaqueShadowFamily};
+
+pub(super) type OpaqueCasterWrites = MainEntityHashMap<AuthoredOpaqueShadowFamily>;
 
 /// Receiver parameters copied from the light and cascade uniforms for this write.
 #[derive(Clone, Component, Debug)]
@@ -42,7 +46,25 @@ pub struct DirectionalDepthWrite {
     pub caster_frustum: Frustum,
     pub content_revision: Option<u64>,
     pub spatial_caster_validation: bool,
+    pub(super) opaque_casters: Option<Arc<OpaqueCasterWrites>>,
     pub recorded_at: Instant,
+}
+
+impl DirectionalDepthWrite {
+    pub(super) fn wrote_opaque_family(
+        &self,
+        entity: MainEntity,
+        old: AssetId<Mesh>,
+        new: AssetId<Mesh>,
+    ) -> bool {
+        self.opaque_casters
+            .as_ref()
+            .and_then(|casters| casters.get(&entity))
+            .is_some_and(|family| {
+                family.iter().any(|&(_, mesh, _)| mesh == old)
+                    && family.iter().any(|&(_, mesh, _)| mesh == new)
+            })
+    }
 }
 
 struct Slot {
@@ -112,6 +134,7 @@ impl DirectionalDepthHistory {
         layer: u32,
         ticket: &Arc<AtomicBool>,
         spatial_caster_validation: bool,
+        opaque_casters: Option<Arc<OpaqueCasterWrites>>,
     ) {
         let mut history = self.0.lock().unwrap();
         if let Some(slot) = history
@@ -123,6 +146,7 @@ impl DirectionalDepthHistory {
         {
             slot.encoded = true;
             slot.write.spatial_caster_validation = spatial_caster_validation;
+            slot.write.opaque_casters = opaque_casters;
         }
     }
 
@@ -263,6 +287,7 @@ mod tests {
             )),
             content_revision: Some(1),
             spatial_caster_validation: false,
+            opaque_casters: None,
             recorded_at: Instant::now(),
         };
         history.select(target);
@@ -274,14 +299,19 @@ mod tests {
             .unwrap();
         first.store(true, Ordering::Release);
         assert!(history.completed(texture, 3).is_none());
-        history.encoded(texture, 3, &first, true);
+        history.encoded(texture, 3, &first, true, None);
         history.confirm_submitted(5, 4);
         assert!(history.submitted(texture, 3, 4).is_none());
-        history.encoded(texture, 3, &second, true);
+        history.encoded(texture, 3, &second, true, None);
         history.confirm_submitted(6, 4);
         assert!(history.submitted(texture, 3, 4).is_none());
         history.confirm_submitted(5, 4);
-        assert!(history.submitted(texture, 3, 4).unwrap().spatial_caster_validation);
+        assert!(
+            history
+                .submitted(texture, 3, 4)
+                .unwrap()
+                .spatial_caster_validation
+        );
         assert!(history.submitted(texture, 3, 5).is_none());
         assert!(history.completed(texture, 3).is_none());
         second.store(true, Ordering::Release);
