@@ -123,6 +123,12 @@ impl MeshStream {
         Ok(())
     }
 
+    pub(crate) fn upper_forest_geometry_preparing(&self) -> bool {
+        self.forest.as_ref().is_some_and(|forest| {
+            forest.upper_wanted.iter().any(|tier| self.jobs.contains_key(tier))
+        })
+    }
+
     fn resolve_forest_demand(
         &self,
         tiers: impl IntoIterator<Item = ForestMeshKey>,

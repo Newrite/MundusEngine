@@ -40,6 +40,12 @@ pub(super) struct ModelProbe {
     pub(super) ready: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
+pub(super) struct ModelStage {
+    pub(super) staged: Option<HlodNode>,
+    pub(super) waiting_texture: Option<HlodNode>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum GeometryGate {
     LayoutPending,
@@ -166,7 +172,8 @@ impl Models {
         textures: &TextureStream,
         device: &RenderDevice,
         commands: &mut Commands,
-    ) {
+    ) -> ModelStage {
+        let mut progress = ModelStage::default();
         if let Err(error) = geometry.set_upper_forest_geometry_demand(
             self.nodes
                 .values()
@@ -174,7 +181,7 @@ impl Models {
                 .filter_map(|draw| draw.mesh.far_key()),
         ) {
             debug!(%error, "forest runtime geometry demand unavailable");
-            return;
+            return progress;
         }
         for id in order {
             let Some(node) = self.nodes.get_mut(&id) else {
@@ -195,6 +202,11 @@ impl Models {
                     materials,
                 );
                 if material_image(draw.material, &material, textures, materials).is_none() {
+                    if draw.material.textures.base_color().is_some_and(|slot| {
+                        textures.confirmed_tail(slot).is_none() && textures.tail_preparing(slot)
+                    }) {
+                        progress.waiting_texture.get_or_insert(id);
+                    }
                     continue;
                 }
                 let Some(canonical) = node.basis.rows(node.layout.canonical_runs(draw)) else {
@@ -213,12 +225,14 @@ impl Models {
                     device,
                     commands,
                 ) else {
-                    return;
+                    return progress;
                 };
                 node.buffers.insert(key.clone(), allocation);
-                return;
+                progress.staged = Some(id);
+                return progress;
             }
         }
+        progress
     }
 
     pub(super) fn ready_for(

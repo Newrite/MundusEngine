@@ -568,6 +568,10 @@ impl TextureStream {
         Some((resident.image.id(), resident.gpu, resident.tier.mip))
     }
 
+    pub(crate) fn tail_preparing(&self, slot: usize) -> bool {
+        self.pending_for_slot(slot).is_some_and(|(_, stale)| !stale)
+    }
+
     pub(crate) fn shadow_tail_bytes_tainted(&self, slot: usize) -> bool {
         self.resident
             .get(&slot)

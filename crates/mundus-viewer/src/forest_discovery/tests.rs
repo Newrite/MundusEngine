@@ -50,6 +50,42 @@ fn index(shards: impl IntoIterator<Item = Shard>) -> Result<ForestDiscovery, Wor
 }
 
 #[test]
+fn directional_discovery_visits_an_off_eye_heavy_root_with_no_color_budget() {
+    let near = shard([4, 0], 0, 1050.0, 1070.0);
+    let mut distant = shard([24, 0], 0, 6200.0, 6250.0);
+    distant.2 = 2000;
+    let index = index([near, distant]).unwrap();
+    let budget = ForestDiscoveryBudget {
+        max_visits: 2,
+        max_candidates: 1,
+    };
+    let mut cursor = ForestDiscoveryCursor::default();
+    let mut chosen = Vec::new();
+    let report = index
+        .query_directional(
+            &mut cursor,
+            [0.; 3],
+            budget,
+            |bounds| bounds.max[0] >= 1000.,
+            |candidate, rows| chosen.push((candidate.node, rows)),
+        )
+        .unwrap();
+    assert_eq!(chosen, [(HlodNode::new(Cell1024, [6, 0]).unwrap(), 2000)]);
+    assert!(report.truncated);
+    let report = index
+        .query_directional(
+            &mut cursor,
+            [0.; 3],
+            budget,
+            |_| true,
+            |candidate, rows| chosen.push((candidate.node, rows)),
+        )
+        .unwrap();
+    assert_eq!(chosen[1], (HlodNode::new(Cell1024, [1, 0]).unwrap(), 4));
+    assert!(!report.truncated);
+}
+
+#[test]
 fn preserves_canonical_shards_and_negative_root_order() {
     let first = shard([-4, -4], 0, -1030.0, -1000.0);
     let second = shard([-4, -4], 2, -1020.0, -995.0);

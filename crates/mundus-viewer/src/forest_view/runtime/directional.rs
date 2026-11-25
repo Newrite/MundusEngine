@@ -24,7 +24,10 @@ use bevy::{
 };
 use mundus_world::{
     Bounds,
-    hlod::{HlodNode, selection::HlodDistanceBands},
+    hlod::{
+        HlodLevel, HlodNode,
+        selection::{HlodDistance, HlodDistanceBands},
+    },
 };
 
 use crate::{
@@ -192,6 +195,11 @@ impl Directional {
                             token: Arc::new(token),
                         })
                     },
+                    if input.tiers.plans.contains_key(&scope.root) {
+                        HlodLevel::Cell1024
+                    } else {
+                        HlodLevel::Cell512
+                    },
                     |bounds| view.intersects(bounds),
                 );
                 let Ok(selection) = selection else { continue };
@@ -232,6 +240,40 @@ impl Directional {
                         incumbents.insert(address, prior);
                     }
                     cuts.insert(address, cut);
+                }
+            }
+            // A rolling cook wave owns preparation. Previously submitted
+            // groups own their exact rosters and models independently.
+            for (&address, cut) in &self.cuts {
+                if address.0 != view.pass {
+                    continue;
+                }
+                let live = |cut: &Cut| {
+                    cut.receipt.frame().is_some()
+                        && same_tiers(cut.frontier.scope(), input.tiers)
+                        && cut.groups.iter().all(|group| {
+                            view.intersects(group.bounds)
+                                && group.current(&group.basis, input)
+                                && HlodDistance::to_bounds(view.position, group.bounds).is_ok_and(
+                                    |distance| {
+                                        bands.band(group.node.level()).wants_proxy(distance, true)
+                                    },
+                                )
+                        })
+                };
+                let retained = if live(cut) {
+                    Some(cut)
+                } else {
+                    self.incumbents.get(&address).filter(|prior| live(prior))
+                };
+                if let Some(retained) = retained {
+                    offered += retained
+                        .groups
+                        .iter()
+                        .map(|group| group.materials.len())
+                        .sum::<usize>();
+                    asked.extend(retained.groups.iter().map(|group| group.node));
+                    cuts.insert(address, retained.clone());
                 }
             }
             debug!(?view.pass, roots_visited = visited, groups_offered = offered,
@@ -311,6 +353,32 @@ impl Directional {
             .values()
             .chain(self.incumbents.values())
             .flat_map(|cut| cut.groups.iter().map(|group| group.node))
+    }
+
+    pub(super) fn applied_roots(&self) -> impl Iterator<Item = HlodNode> + '_ {
+        self.cuts
+            .iter()
+            .chain(&self.incumbents)
+            .filter_map(|(&(_, root), cut)| cut.receipt.frame().is_some().then_some(root))
+    }
+
+    pub(super) fn offered_groups(&self, root: HlodNode) -> usize {
+        self.cuts
+            .iter()
+            .filter(|((_, node), _)| *node == root)
+            .map(|(_, cut)| cut.groups.len())
+            .sum()
+    }
+
+    pub(super) fn rosters<'a>(
+        &'a self,
+        roots: &'a BTreeSet<HlodNode>,
+    ) -> impl Iterator<Item = &'a SourceRoster> + 'a {
+        self.cuts
+            .iter()
+            .chain(&self.incumbents)
+            .filter(|((_, root), _)| roots.contains(root))
+            .flat_map(|(_, cut)| cut.groups.iter().map(|group| &group.source))
     }
 }
 

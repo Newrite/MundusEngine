@@ -279,6 +279,7 @@ impl ForestFrontierFootprints {
             current,
             prepare,
             false,
+            None,
             |_| true,
         )
     }
@@ -302,6 +303,7 @@ impl ForestFrontierFootprints {
             current,
             prepare,
             true,
+            None,
             |_| true,
         )
     }
@@ -316,10 +318,21 @@ impl ForestFrontierFootprints {
         previous: Option<&ForestFrontier<T>>,
         current: impl FnMut(&ForestFrontierReady<T>) -> bool,
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
+        max_proxy: HlodLevel,
         visible: impl FnMut(Bounds) -> bool,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
         let scope = self.scope_for(eye);
-        self.select_inner(scope, eye_position, bands, previous, current, prepare, true, visible)
+        self.select_inner(
+            scope,
+            eye_position,
+            bands,
+            previous,
+            current,
+            prepare,
+            true,
+            Some(max_proxy),
+            visible,
+        )
     }
 
     fn select_inner<T>(
@@ -331,6 +344,7 @@ impl ForestFrontierFootprints {
         mut current: impl FnMut(&ForestFrontierReady<T>) -> bool,
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
         allow_ordinary: bool,
+        directional_max: Option<HlodLevel>,
         visible: impl FnMut(Bounds) -> bool,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
         if !eye_position.into_iter().all(f32::is_finite) {
@@ -355,6 +369,7 @@ impl ForestFrontierFootprints {
             bands,
             has_outgoing: retain,
             allow_ordinary,
+            directional_max,
             previous_draws,
             prepare,
             visible,
@@ -363,7 +378,8 @@ impl ForestFrontierFootprints {
         };
         let result = solver.cover(scope.root)?;
         let decision = if retain
-            && (!result.preferred
+            && (!result.complete
+                || (directional_max.is_none() && !result.preferred)
                 || previous.is_some_and(|prior| same_members(&prior.entries, &solver.entries)))
         {
             ForestFrontierDecision::Retain
@@ -431,6 +447,7 @@ struct Solver<'a, T, F, V> {
     bands: HlodDistanceBands,
     has_outgoing: bool,
     allow_ordinary: bool,
+    directional_max: Option<HlodLevel>,
     previous_draws: BTreeMap<ForestFrontierMember, &'a ForestFrontierReady<T>>,
     prepare: F,
     visible: V,
@@ -489,7 +506,7 @@ where
                 }
                 return Ok(Coverage::READY);
             }
-            if self.has_outgoing {
+            if self.has_outgoing && self.directional_max.is_none() {
                 return Ok(self.ordinary(node));
             }
         } else if adjacent == Some(HlodCoverage::Proxy) {
@@ -569,6 +586,12 @@ where
         node: HlodNode,
         bounds: Bounds,
     ) -> Result<(bool, Option<HlodCoverage>), WorldError> {
+        if self
+            .directional_max
+            .is_some_and(|level| node.level() > level)
+        {
+            return Ok((false, None));
+        }
         let was_proxy = self.previous_draws.contains_key(&ForestFrontierMember {
             node,
             kind: ForestFrontierKind::Proxy,
@@ -793,6 +816,50 @@ mod tests {
                 .sum()
         }
         assert_eq!(ensure_cover(&cut, cut.scope().root), cut.entries().len());
+    }
+
+    #[test]
+    fn directional_siblings_join_a_live_cut_without_a_whole_root_plan() {
+        use ForestFrontierKind::{Proxy, Source};
+        let map = snapshot(None);
+        let eye = Entity::PLACEHOLDER;
+        let position = [0., 4500., 0.];
+        let first = node(HlodLevel::Cell512, 0, 0);
+        let second = node(HlodLevel::Cell512, 1, 0);
+        let choose =
+            |previous, current: fn(&ForestFrontierReady<()>) -> bool, allowed: &[HlodNode]| {
+                map.select_directional(
+                    eye,
+                    position,
+                    bands(),
+                    previous,
+                    current,
+                    |scope, member| {
+                        (member.kind == Source || allowed.contains(&member.node))
+                            .then(|| ready(scope, member))
+                            .flatten()
+                    },
+                    HlodLevel::Cell512,
+                    |_| true,
+                )
+                .unwrap()
+            };
+        let cut = apply(choose(None, |_| true, &[first]));
+        assert!(drawn(&cut).contains(&ForestFrontierMember {
+            node: first,
+            kind: Proxy
+        }));
+        let both = apply(choose(Some(&cut), |_| true, &[second]));
+        let proxies = |cut: &ForestFrontier<()>| {
+            drawn(cut)
+                .into_iter()
+                .filter(|member| member.kind == Proxy)
+                .map(|member| member.node)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(proxies(&both), [first, second]);
+        let stale = apply(choose(Some(&both), |_| false, &[second]));
+        assert_eq!(proxies(&stale), [second]);
     }
 
     #[test]

@@ -1889,7 +1889,7 @@ impl Stream {
             .find(|layer| self.resident.values().all(|room| room.layer != *layer))
     }
 
-    fn forest_host_headroom(&self) -> u64 {
+    pub(crate) fn forest_host_headroom(&self) -> u64 {
         self.model_host_account
             .as_ref()
             .map_or(0, |account| account.host_headroom(0, false))

@@ -48,7 +48,7 @@ use mundus_world::hlod::{
 use crate::{
     Pilot, SceneIndex,
     config::{DirectionalForestHlod, ExteriorView},
-    forest_discovery::dispatch::DirectionalForestViews,
+    forest_discovery::dispatch::{DirectionalForestProgress, DirectionalForestViews},
     forest_spatial::ForestTierScope,
     forest_tier_startup::{CurrentForestTiers, ForestTierStartup},
     geometry::MeshStream,
@@ -297,11 +297,15 @@ fn update(
     mut mirrors: mirror::Cameras,
     exterior: Option<Res<crate::config::ExteriorView>>,
     shadow_views: Option<Res<DirectionalForestViews>>,
+    mut shadow_progress: Option<ResMut<DirectionalForestProgress>>,
     mut owner: ResMut<ForestRuntime>,
     mut driver: ResMut<Driver>,
     mut commands: Commands,
 ) {
     let driver = &mut *driver;
+    if let Some(progress) = shadow_progress.as_deref_mut() {
+        progress.mesh_work(input.geometry.upper_forest_geometry_preparing());
+    }
     let selected = input
         .startup
         .request_scope(&input.stream)
@@ -425,6 +429,7 @@ fn update(
         .flat_map(|eye| &eye.roots)
         .filter(|(_, root)| root.installed.is_some())
         .map(|(&node, _)| node)
+        .chain(driver.directional.applied_roots())
         .collect();
     if let Some(window) = &next_window {
         let visible: BTreeSet<_> = window.roots().iter().copied().map(stable_root).collect();
@@ -494,6 +499,12 @@ fn update(
                 ),
                 _ => directional::Demand::default(),
             };
+            if let Some(progress) = shadow_progress.as_deref_mut() {
+                progress.offered(|node| driver.directional.offered_groups(node));
+            }
+            for roster in driver.directional.rosters(&visible) {
+                owner.source.share(roster);
+            }
             // A current main request precedes a current mirror request. Both
             // take precedence over speculative requests in either view.
             let mut ordered = demand[0]
@@ -525,10 +536,19 @@ fn update(
                 .iter()
                 .flat_map(|eye| eye.roots.values())
                 .filter_map(|root| root.incoming.as_deref());
-            if let SourceProgress::Prepared(proof) =
-                owner.prepare_sources(requested, shadow_demand.slabs, &tiers, &input.stream)
-            {
-                completed = Some(proof);
+            match owner.prepare_sources(requested, shadow_demand.slabs, &tiers, &input.stream) {
+                SourceProgress::Prepared(proof) => completed = Some(proof),
+                SourceProgress::Advanced(node) => {
+                    if let Some(progress) = shadow_progress.as_deref_mut() {
+                        progress.advanced(stable_root(node));
+                    }
+                }
+                SourceProgress::PagePending(node, page) => {
+                    if let Some(progress) = shadow_progress.as_deref_mut() {
+                        progress.waiting_for_page(stable_root(node), page);
+                    }
+                }
+                _ => {}
             }
             for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
                 let Some(view) = view else { continue };
@@ -549,7 +569,16 @@ fn update(
         });
     }
     if let Some(proof) = completed {
-        owner.admit_source(proof, &mut input.stream);
+        let root = stable_root(proof.node());
+        let bytes = proof.needed_bytes();
+        let admitted = owner.admit_source(proof, &mut input.stream);
+        if let Some(progress) = shadow_progress.as_deref_mut() {
+            if admitted {
+                progress.advanced(root);
+            } else if input.stream.forest_host_headroom() < bytes {
+                progress.waiting_for_host(root, bytes);
+            }
+        }
     }
     let keep = stages
         .iter()
@@ -571,6 +600,7 @@ fn update(
                 .map(|model| model.node),
         )
         .collect();
+    shadow_roots.extend(driver.directional.applied_roots());
     driver.canonical.retain(|node, _| {
         shadow_roots.contains(node) || driver.eyes.iter().any(|eye| eye.roots.contains_key(node))
     });
@@ -580,7 +610,7 @@ fn update(
         &mut commands,
         driver.retired.get_mut().unwrap(),
     );
-    driver.models.stage_one(
+    let staged = driver.models.stage_one(
         stages,
         scope.room,
         &mut input.geometry,
@@ -590,6 +620,14 @@ fn update(
         &input.device,
         &mut commands,
     );
+    if let Some(progress) = shadow_progress.as_deref_mut() {
+        if let Some(node) = staged.staged {
+            progress.advanced(stable_root(node));
+        }
+        if let Some(node) = staged.waiting_texture {
+            progress.texture_work(stable_root(node));
+        }
+    }
 }
 
 impl EyeRoots {
@@ -1110,6 +1148,7 @@ mod tests {
                 None,
                 |_| true,
                 |_, _| None,
+                mundus_world::hlod::HlodLevel::Cell1024,
                 |bounds| frustum.intersects_obb(&aabb(bounds), &Affine3A::IDENTITY, false, true),
             )
             .unwrap();

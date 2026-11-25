@@ -150,6 +150,10 @@ impl ForestTierStartup {
         self.requests.worker.is_some()
     }
 
+    pub(crate) fn request_rejected(&self) -> bool {
+        matches!(self.requests.retry, Retry::Rejected)
+    }
+
     pub(crate) fn request_max_nodes(&self) -> usize {
         self.job.policy.max_nodes()
     }

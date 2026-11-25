@@ -211,6 +211,8 @@ impl Proof {
 pub(in crate::forest_view) enum SourceProgress {
     Complete,
     Waiting,
+    Advanced(HlodNode),
+    PagePending(HlodNode, PlacementPageId),
     MixedOrUnavailable,
     Prepared(CompletedProof),
 }
@@ -219,6 +221,16 @@ pub(in crate::forest_view) struct CompletedProof {
     slab: Arc<NodeTierSlab>,
     partition: ForestSourcePartition,
     retained_bytes: u64,
+}
+
+impl CompletedProof {
+    pub(super) fn node(&self) -> HlodNode {
+        self.slab.packet().parent()
+    }
+
+    pub(super) fn needed_bytes(&self) -> u64 {
+        self.retained_bytes
+    }
 }
 
 impl SourceProofs {
@@ -288,7 +300,7 @@ impl SourceProofs {
             return match work.advance(stream, tiers.request, tiers.max_rows) {
                 Ok(ForestSourceStep::More) => {
                     *since = now;
-                    Waiting
+                    SourceProgress::Advanced(node)
                 }
                 Ok(ForestSourceStep::WaitingForPage(page)) => {
                     let stalled = now.duration_since(*since) > Duration::from_millis(250);
@@ -296,7 +308,7 @@ impl SourceProofs {
                     if stalled {
                         self.pause(node, now);
                     }
-                    Waiting
+                    SourceProgress::PagePending(node, page)
                 }
                 Ok(ForestSourceStep::Ready) => {
                     let (_, slab, work, _) = self.building.take().expect("advanced source proof");
@@ -369,7 +381,7 @@ impl SourceProofs {
             return MixedOrUnavailable;
         };
         self.building = Some((node, slab.clone(), build.with_canonical_rows(), now));
-        Waiting
+        SourceProgress::Advanced(node)
     }
 
     fn pause(&mut self, node: HlodNode, now: Instant) {

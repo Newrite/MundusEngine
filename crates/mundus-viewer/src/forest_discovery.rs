@@ -131,6 +131,7 @@ impl NodeSource {
 
 struct RootEntry {
     bounds: Bounds,
+    heaviest_rows: u64,
     kind: RootKind,
 }
 
@@ -204,7 +205,7 @@ impl ForestDiscovery {
             .iter()
             .rev()
             .take_while(|(node, _)| node.level() == HlodLevel::Cell1024)
-            .map(|(&node, source)| (node, source.bounds))
+            .map(|(&node, source)| (node, source.bounds, source.rows_upper_bound))
             .collect::<Vec<_>>();
         if !roots.is_empty() {
             let entries = roots.len().checked_mul(2).and_then(|n| n.checked_sub(1));
@@ -286,6 +287,90 @@ impl ForestDiscovery {
                 Visit::Prefetch(_) => false,
             };
             report.admitted += usize::from(admitted);
+        }
+        report.truncated = !cursor.pending.is_empty();
+        Ok(report)
+    }
+
+    /// Nominate stable roots using only the directional caster footprint and
+    /// the packed page summaries. This order deliberately differs from the
+    /// nearest-first appearance scan. A dense off-eye root can feed the same
+    /// canonical model bank as a color eye.
+    pub(crate) fn query_directional(
+        &self,
+        cursor: &mut ForestDiscoveryCursor,
+        eye: [f32; 3],
+        budget: ForestDiscoveryBudget,
+        mut visible: impl FnMut(Bounds) -> bool,
+        mut visit: impl FnMut(ForestDiscoveryCandidate<'_>, u64),
+    ) -> Result<ForestDiscoveryQuery, WorldError> {
+        if !eye.into_iter().all(f32::is_finite) {
+            return Err(WorldError::Invalid(
+                "forest discovery eye must be finite".into(),
+            ));
+        }
+        if cursor.eye != eye
+            || cursor
+                .identity
+                .as_ref()
+                .is_none_or(|id| !Arc::ptr_eq(id, &self.cursor_identity))
+        {
+            cursor.pending.clear();
+            cursor.identity = Some(self.cursor_identity.clone());
+            cursor.eye = eye;
+        }
+        if cursor.pending.is_empty() && !self.roots.is_empty() {
+            cursor.pending.push(Visit::Bounds(0));
+        }
+        let mut report = ForestDiscoveryQuery::default();
+        while report.visited < budget.max_visits && report.admitted < budget.max_candidates {
+            let Some(Visit::Bounds(index)) = cursor.pending.pop() else {
+                break;
+            };
+            let root = &self.roots[index];
+            report.visited += 1;
+            if !visible(root.bounds) {
+                continue;
+            }
+            match root.kind {
+                RootKind::Branch { left, right } => {
+                    let priority = |i: usize| self.roots[i].heaviest_rows;
+                    let [first, second] = if priority(left) >= priority(right) {
+                        [left, right]
+                    } else {
+                        [right, left]
+                    };
+                    cursor
+                        .pending
+                        .extend([Visit::Bounds(second), Visit::Bounds(first)]);
+                }
+                RootKind::Root(node) => {
+                    // Mixed shards contribute an upper bound for ranking only.
+                    // Require at least one slab far enough even for the leaf
+                    // policy. Exact rows and eligibility come from the packets.
+                    let mut rows = 0u64;
+                    for slab in slab_nodes(node).filter_map(|node| self.nodes.get(&node)) {
+                        if visible(slab.bounds) {
+                            let distance = HlodDistance::to_bounds(eye, slab.bounds)?;
+                            if self
+                                .bands
+                                .band(HlodLevel::Cell128)
+                                .wants_proxy(distance, true)
+                            {
+                                rows = rows.saturating_add(slab.rows_upper_bound);
+                            }
+                        }
+                    }
+                    if rows != 0 {
+                        let distance = HlodDistance::to_bounds(eye, root.bounds)?;
+                        visit(
+                            self.candidate(node, ForestDiscoveryIntent::Current, distance),
+                            rows,
+                        );
+                        report.admitted += 1;
+                    }
+                }
+            }
         }
         report.truncated = !cursor.pending.is_empty();
         Ok(report)
@@ -441,15 +526,16 @@ fn slab_nodes(node: HlodNode) -> impl Iterator<Item = HlodNode> {
         .chain(lower.into_iter().flatten().flatten())
 }
 
-fn build_roots(input: &mut [(HlodNode, Bounds)], output: &mut Vec<RootEntry>) -> usize {
+fn build_roots(input: &mut [(HlodNode, Bounds, u64)], output: &mut Vec<RootEntry>) -> usize {
     let index = output.len();
     let bounds = input
         .iter()
-        .map(|&(_, bounds)| bounds)
+        .map(|&(_, bounds, _)| bounds)
         .reduce(union)
         .expect("nonempty root branch");
     output.push(RootEntry {
         bounds,
+        heaviest_rows: input.iter().map(|entry| entry.2).max().unwrap(),
         kind: RootKind::Root(input[0].0),
     });
     if input.len() > 1 {
@@ -459,7 +545,7 @@ fn build_roots(input: &mut [(HlodNode, Bounds)], output: &mut Vec<RootEntry>) ->
             2
         };
         let middle = input.len() / 2;
-        input.select_nth_unstable_by(middle, |&(a, a_bounds), &(b, b_bounds)| {
+        input.select_nth_unstable_by(middle, |&(a, a_bounds, _), &(b, b_bounds, _)| {
             center(a_bounds, axis)
                 .total_cmp(&center(b_bounds, axis))
                 .then(a.cmp(&b))
