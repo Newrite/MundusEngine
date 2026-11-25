@@ -111,6 +111,11 @@ impl ForestDirectionalCanopy {
         })
     }
 
+    /// Authenticated stock cohorts and their extracted bindings for this canopy.
+    pub fn sources(&self) -> &[ForestCanopySource] {
+        &self.sources
+    }
+
     pub(super) fn index_count(&self) -> u32 {
         self.index_count
     }
