@@ -30,6 +30,26 @@ Private placement packs keep independently addressable canonical and effective k
 
 The shared broker covers the live shadow producer's caster buffers and alpha mip tails. The opt-in producer's small D32 atlas remains locally bounded. Withdrawal of the producer releases the atlas with its confirmed backing. Terrain retains specialized topology, and far grass keeps fixed draw support separate from its reclaimable source and view data. The authored editor retains its CPU scene for edits and uses its existing disk forest product builder. Its active draw pages share the residency broker with the other ordinary scene consumers.
 
-## Verification
+## Verification and historical scale
 
-Use [the current journal](STATE.md) for native receipts, software revisions and open acceptance items. Keep logical charge, sampled device memory, host commitment and cache reuse events separate. A reuse event is an observed handoff. Several returns may refer to the same underlying asset.
+Keep logical charge, allocator growth, sampled device usage and host commitment distinct. Compare cold and warm starts on the original world, then traverse the distinct cooked assets in the Expanded world. Include holds, turns and repeated visits, memory pressure and recovery, game and editor, queue latency, reads/reuse/uploads, bound detail, retirement and frame-critical CPU. Match the view and submitted work across arms. [Workloads](benchmarks.md) · [Measurement](performance.md)
+
+Historical Windows RTX 4070 release measurements at `b5f4f326` used these workloads. The original startup comparison at `5fce4266` measured 8.375/4.531 s cold/warm in the game and 4.046/3.437 s in the editor.
+
+| Workload at b5f4f326 | Observation |
+| --- | --- |
+| Original Coastal at 3440×1440 | Game startup 5.250/2.829 s cold/warm, editor 3.328/3.125 s. Game and editor requested 829 and 832 startup pages. |
+| Expanded game, fixed 160 MiB interval, four 4,800 m laps | Peak managed charge 167,772,140 B. At seven late leg boundaries the device-local sample was 1,636,720,640 B. The last six legs had zero placement coverage holds. |
+| Expanded ordinary editor, 96 MiB pressure cycle | Streaming charge 127,206,486 → 100,663,282 → 159,796,028 B. Outstanding retirement drained by recovery. |
+
+Receipts are local under `artifacts/unified-residency/wave-native-033241/`. The unrestricted traversal continued warming after recovery. Large-scene pressure tests found other eligible resources before forcing an offscreen model-page detach. Coverage of that path and device invalidation includes CPU tests. The repeated standby experiment left an unattributed offset under 0.16 ms p95. These observations apply to the specified runs.
+
+## Material witness
+
+The receiver fixture targets one opaque placement in the packed V8 Coastal streaming corpus. It resolves the placement through its cooked page and observes its ordinary draw. The renderer verifies the queued main-view mesh and tangent layout, the material instance, and the three prepared texture view and sampler bindings.
+
+Set `MUNDUS_C3_RECEIVER_FIXTURE` to the [receiver fixture](../tools/fixtures/coastal-v8-material-witness.json). Use the expanded pack and a Coastal viewer configuration with `profiling.startup_coverage` enabled. Run the terrain-flight route with `--flight-profile valley-still` and `--resolution 1280x720`. Clear the fixture environment variable before running other routes.
+
+A complete run writes `startup-target.png` and `startup_coverage.json`. The `material_witness` entry identifies the placement, draw, material and mesh. Its three texture entries must have distinct GPU image IDs, sufficient resident mips, and both `cpu_matches` and `render_matches` set. The scoped generation must match the ready `target_capture` receipt for the screenshot.
+
+The scoped proof waits for the nearby terrain and the named draw. Room-wide coverage and traversal have their own acceptance runs.
