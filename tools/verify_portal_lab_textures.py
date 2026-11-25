@@ -8,7 +8,7 @@ from pathlib import Path
 
 REQUEST = {"request", "request_limited", "request_pressure_downgrade"}
 READ_COMPLETE = {"read", "discard_read", "discard_read_error"}
-PUBLICATION = {"bind", "upgrade", "downgrade", "downgrade_pressure"}
+PUBLICATION = {"bind", "upgrade", "downgrade_pressure"}
 BOUND_RETIRE = {"retire", "evict", "texture_release_pressure", "shadow_tail_release_pressure"}
 STANDBY_RETIRE = {"texture_standby_release_pressure", "texture_standby_discard", "texture_standby_invalid"}
 HOLD = {"texture_bound_hold", "texture_recent_hold", "texture_baseline_hold", "shadow_tail_hold"}
@@ -43,6 +43,7 @@ def replay(rows, path, *, require_settled=False):
     cold_reloads = set()
     stale_reads = set()
     retried_reads = set()
+    sufficient_tails = set()
     released_mips = {}
 
     def check(condition, message):
@@ -127,13 +128,19 @@ def replay(rows, path, *, require_settled=False):
             check(payload == 0, "unexpected read payload")
         previous_views = demands.get(texture, (None, None))
         if event == "demand":
-            check(mip == desired and gpu == bound.get(texture, ""),
+            current = bound.get(texture, "")
+            check(mip == desired and gpu == current,
                   "demand does not match its view mips or current GPU image")
             demands[texture] = views
+            current_mip = live[current][1] if current else None
+            if desired is not None and current_mip is not None and current_mip < desired:
+                sufficient_tails.add(texture)
             for job in (reads.get(texture), uploads.get(texture)):
-                if job and (desired is None or (bound.get(texture) and job.requested != desired)
-                            or (job.pressure and (previous_views[0] is None) != (views[0] is None))):
-                    job.stale = True
+                if job:
+                    job.stale |= desired is None or (
+                        job.requested != desired or (previous_views[0] is None) != (views[0] is None)
+                        if job.pressure else current_mip is not None and current_mip <= desired
+                    )
         else:
             check(previous_views == views, "view demand changed without a demand event")
 
@@ -152,6 +159,8 @@ def replay(rows, path, *, require_settled=False):
             else:
                 check(mip == desired if event == "request" else mip > desired,
                       "requested mip disagrees with view demand")
+                check(not incumbent or live[incumbent][1] > mip,
+                      "ordinary request did not refine its current tail")
                 check(not any(j.pressure for j in (*reads.values(), *uploads.values())),
                       "normal work started during a pressure replacement")
             scheduled_bytes += read_bound
@@ -217,31 +226,30 @@ def replay(rows, path, *, require_settled=False):
             else:
                 previous = displaced.pop(texture, None)
                 old = live[previous][1] if previous else None
-                check(texture not in bound and not job.stale and desired is not None
-                      and (old is None or desired == job.requested),
+                check(texture not in bound and not job.stale and desired is not None,
                       "stale upload or publication without disposing of its old binding")
                 if job.pressure:
-                    check(event == "downgrade_pressure" and previous == job.incumbent and mip > old,
+                    check(event == "downgrade_pressure" and previous == job.incumbent
+                          and desired == job.requested and mip > old,
                           "pressure downgrade lost its incumbent")
                 else:
-                    expected = "bind" if old is None else ("upgrade" if old > mip else "downgrade")
-                    # An authored-content change can replace the exact same mip.
-                    # The superseded image must retire rather than enter standby.
-                    check(event == expected and (old != mip or previous in retired),
+                    expected = "bind" if old is None else "upgrade"
+                    check(event == expected and (old is None or (old > mip and old > desired)),
                           "incorrect mip publication direction")
                 bound[texture] = gpu
                 record_publication(texture, old, mip, job)
         elif event == "texture_reuse":
-            check(desired is not None and mip is not None and mip >= desired
+            check(desired is not None and mip is not None
                   and texture not in bound and standby.get((texture, mip)) == gpu and live.get(gpu) == tail,
                   "reuse lacks the matching standby image or demand")
             previous = displaced.pop(texture, None)
             old = live[previous][1] if previous else None
-            check(old != mip, "reuse replaced the same mip")
+            check(old is None or (old > mip and old > desired),
+                  "reuse displaced a sufficient incumbent or did not refine it")
             del standby[texture, mip]
             bound[texture] = gpu
             job = reads.get(texture) or uploads.get(texture)
-            if job and (job.requested != desired or job.mip == mip):
+            if job and (job.pressure or mip <= desired or mip <= job.mip):
                 job.stale = True
             record_publication(texture, old, mip)
         elif event in STANDBY_RETIRE:
@@ -288,7 +296,7 @@ def replay(rows, path, *, require_settled=False):
                 pending_uploads=[asdict(job) for job in uploads.values()], retired=sorted(retired),
                 requested_bytes=requested_bytes, read_bytes=read_bytes, peak_reserved=peak_reserved,
                 peak_read_reserved=peak_read, tiers=tiers, limited=limited, cold_reloads=cold_reloads,
-                retried_reads=retried_reads)
+                retried_reads=retried_reads, sufficient_tails=sufficient_tails)
 
 
 def observatory_departed(rows):
@@ -339,8 +347,8 @@ def verify(path, limited):
     if limited:
         require("mosaic" in result["limited"], "the budget did not select a coarser mosaic allocation")
     else:
-        require({("mosaic", "upgrade"), ("mosaic", "downgrade")} <= result["tiers"],
-                "no real mosaic upgrade and downgrade")
+        require("mosaic" in result["sufficient_tails"],
+                "no mosaic demand relaxes while the original finer tail is bound")
         require("mosaic" in result["retried_reads"], "no stale mosaic read followed by a retry")
         require(shared_demand and shared_image, "no shared GPU mosaic used by both views")
     print(f"{path}: verified, logical_bytes={result['requested_bytes']}, "

@@ -302,13 +302,14 @@ impl CullingVolume {
         widths: Vec3,
         diameter: f64,
         shadows: bool,
-    ) -> u32 {
-        let visible = self.color_draw_pixels(bounds, widths, diameter);
-        if shadows {
-            self.with_shadow_draw_floor(bounds, diameter, visible)
+    ) -> (u32, u32) {
+        let color = self.color_draw_pixels(bounds, widths, diameter);
+        let combined = if shadows {
+            self.with_shadow_draw_floor(bounds, diameter, color)
         } else {
-            visible
-        }
+            color
+        };
+        (color, combined)
     }
 
     pub(crate) fn color_draw_pixels(&self, bounds: [Vec3; 2], widths: Vec3, diameter: f64) -> u32 {
@@ -506,8 +507,9 @@ mod tests {
             (Vec3::Y * -10_000., false),
         ] {
             let bounds = [center - Vec3::ONE, center + Vec3::ONE];
-            assert_eq!(volume.draw_pixels(bounds, widths, diameter, false), 0);
-            let caster = volume.draw_pixels(bounds, widths, diameter, true);
+            assert_eq!(volume.draw_pixels(bounds, widths, diameter, false), (0, 0));
+            let (color, caster) = volume.draw_pixels(bounds, widths, diameter, true);
+            assert_eq!(color, 0);
             if near {
                 assert!(caster > 10 && caster < volume.window);
             } else {
@@ -518,7 +520,7 @@ mod tests {
         let bounds = [-Vec3::ONE, Vec3::ONE];
         assert_eq!(
             volume.draw_pixels(bounds, widths, diameter, false),
-            volume.window
+            (volume.window, volume.window)
         );
     }
 

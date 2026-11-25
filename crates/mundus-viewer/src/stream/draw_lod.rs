@@ -1,5 +1,5 @@
 use crate::geometry::{
-    ForestDistanceBands, MainDetailLod, MainVisualLods, MeshStream, Tier, handle_text,
+    ForestDistanceBands, MainDetailLod, MainVisualLods, MeshStream, SpatialLods, Tier, handle_text,
 };
 use bevy::{camera::primitives::Aabb, prelude::*};
 use std::{
@@ -9,6 +9,26 @@ use std::{
 };
 
 use super::{DrawAsset, PlacementDemand, PlacementIndex};
+
+/// One mesh slot's confirmed choices, shared by every placement page in a
+/// binding pass. Its view-local policy is applied separately by each draw.
+pub(super) struct DrawLodSelection {
+    pub spatial: SpatialLods,
+    pub main_detail: Option<MainDetailLod>,
+    pub main_visual: Option<MainVisualLods>,
+}
+
+impl DrawLodSelection {
+    pub(super) fn new(geometry: &MeshStream, slot: usize) -> Self {
+        let spatial = geometry.spatial_lods(slot);
+        let main_visual = geometry.main_visual_lods(&spatial);
+        Self {
+            spatial,
+            main_detail: geometry.main_detail_lod(slot),
+            main_visual,
+        }
+    }
+}
 
 pub(super) struct ForestSingletonLods {
     draws: Box<[ForestSingleton]>,
@@ -57,7 +77,7 @@ impl ForestSingletonLods {
     )]
     pub(super) fn bind(
         &mut self,
-        slot: usize,
+        selection: &DrawLodSelection,
         source: Tier,
         mesh: AssetId<Mesh>,
         bands: ForestDistanceBands,
@@ -69,9 +89,9 @@ impl ForestSingletonLods {
         projected: &PlacementDemand,
         commands: &mut Commands,
     ) -> usize {
-        let choices = geometry.spatial_lods(slot);
-        let middle = main.then(|| geometry.main_detail_lod(slot)).flatten();
-        let visual = main.then(|| geometry.main_visual_lods(&choices)).flatten();
+        let choices = &selection.spatial;
+        let middle = main.then_some(selection.main_detail).flatten();
+        let visual = main.then_some(selection.main_visual).flatten();
         let binding = ForestSingletonBinding {
             source,
             mesh,
@@ -91,10 +111,14 @@ impl ForestSingletonLods {
                 let (replacement, work) = visual.zip(eye).map_or((None, 0), |(visual, eye)| {
                     if projected.main_bounds_pixels(bounds, widths, widths.as_dvec3().length()) == 0
                     {
-                        return (None, 0);
+                        let held = singleton.alternative.and_then(|(source, target)| {
+                            (source == mesh && visual.contains(choices, middle, target))
+                                .then_some(target)
+                        });
+                        return (held, 0);
                     }
                     let level = bands.level(eye, bounds);
-                    geometry.main_forest_choice(visual, &choices, middle, source, level, 1)
+                    geometry.main_forest_choice(visual, choices, middle, source, level, 1)
                 });
                 savings = savings.saturating_add(work);
                 let next = replacement.map(|target| (mesh, target));
@@ -137,6 +161,7 @@ pub(super) struct SpatialDraw {
     pub widths: Vec3,
     pub diameter: f64,
     pub pixels: u32,
+    pub color_visible: bool,
     pub main_pixels: u32,
     pub main_forest_lod: u8,
     pub members: Vec<usize>,
@@ -150,6 +175,7 @@ impl SpatialDraw {
             widths: Vec3::ZERO,
             diameter: 0.0,
             pixels: 0,
+            color_visible: false,
             main_pixels: 0,
             main_forest_lod: 0,
             members: Vec::with_capacity(count as usize),

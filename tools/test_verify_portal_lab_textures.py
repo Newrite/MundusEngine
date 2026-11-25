@@ -160,6 +160,33 @@ class TexturePipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "matching standby image"):
             replay(rows, "wrong standby")
 
+    def test_mip_refinement_survives_demand_change_and_satisfies_later_coarser_demand(self):
+        def fine(frame, event, gpu="", reserved=32, main="0"):
+            return row(frame, event, "a", gpu, reserved, main=main, width=4,
+                       levels=3, end=28, read_budget=32)
+
+        def coarse(frame, event, gpu="", reserved=4, main="2"):
+            return row(frame, event, "a", gpu, reserved, main=main, mip="2",
+                       start=24, end=28, read_budget=32)
+
+        rows = [
+            coarse(1, "demand", reserved=0), coarse(1, "request"), coarse(2, "read"),
+            coarse(3, "gpu_ready", "A"), coarse(4, "bind", "A"),
+            fine(5, "demand", "A", 4), fine(5, "request"), fine(6, "read"),
+            row(7, "demand", "a", "A", 32, main="1", mip="1", width=2, levels=2,
+                start=16, end=28, read_budget=32),
+            fine(7, "gpu_ready", "B", main="1"),
+            coarse(8, "texture_standby", "A", 32, main="1"),
+            fine(8, "upgrade", "B", main="1"),
+            coarse(9, "demand", "B", 32),
+        ]
+        result = replay(rows, "sufficient tail", require_settled=True)
+        self.assertEqual(result["sufficient_tails"], {"a"})
+        self.assertEqual(result["tiers"], {("a", "upgrade")})
+        rows.append(coarse(9, "request", reserved=36))
+        with self.assertRaisesRegex(SystemExit, "ordinary request did not refine"):
+            replay(rows, "redundant downgrade")
+
 
 if __name__ == "__main__":
     unittest.main()

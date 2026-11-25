@@ -76,6 +76,8 @@ For slow appearance of geometry or textures, measure both frame pacing and reque
 
 Follow the relevant resource and generation through demand detection, admission/queue waiting, VFS reads, decode/preparation, deferred application, GPU upload/confirmation, and publication of the current draw/material. Distinguish first usable coarse coverage from requested detail. Separate time spent executing a stage from time waiting to enter it. Check cancelled and obsolete work, queue depth/age, byte counts, throughput, resource reuse, pressure and safe retirement. Identify whether latency comes from demand detection, dispatch, I/O, preparation, frame budgets, synchronization, GPU work or another dependency before changing priorities or budgets.
 
+For churn, track mesh binding replacements by room root and draw identity across camera cuts and traversal. Separate first bindings, tier changes, and same-tier handle changes. Count texture VFS bytes and prepared tail uploads separately from cached tail activation and material writes. Join replacement bursts to the corresponding game and render timing stages and verify the same route endpoints and coverage in both runs.
+
 An optimization must not merely shift a stall to another frame or keep FPS high by delaying required content indefinitely. Validate coverage, visual quality, latency and end-to-end performance together. [Streaming source map](../crates/mundus-viewer/src/stream/README.md) · [Residency](residency.md)
 
 Keep raw traces, CSV files and temporary reductions under ignored output directories. Report the findings and limitations for the current task in the conversation; do not accumulate past captures or benchmark results in permanent documentation.

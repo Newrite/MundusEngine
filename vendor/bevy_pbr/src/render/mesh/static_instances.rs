@@ -2,9 +2,10 @@
 //!
 //! Each page holds the standard model rows. Direct draws bind the selected mesh
 //! at the vertex stream origin, so switching resident geometry can reuse the
-//! same rows. The selected assets must resolve on every frame. A change to the
-//! material slot or metadata index rewrites the rows. Changing only the
-//! metadata buffer needs a new bind group.
+//! same rows. Extraction refreshes those sources from component changes and
+//! removals. The selected assets must resolve on every frame. A change to the
+//! material slot or metadata index rewrites the rows. Changing only the metadata
+//! buffer needs a new bind group.
 mod primary;
 pub use primary::{
     StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch, StaticMeshStockWorkItem,
@@ -813,25 +814,75 @@ pub(super) fn local_vertex_stream(
     )
 }
 
+type StaticSourceQuery = (
+    Entity,
+    Read<StaticMeshInstances>,
+    Option<Read<Aabb>>,
+    Option<Read<Mesh3d>>,
+    Option<Read<MeshMaterial3d<StandardMaterial>>>,
+    Option<Read<GlobalTransform>>,
+    Has<NotShadowReceiver>,
+    Has<TransmittedShadowReceiver>,
+    Option<Read<MeshTag>>,
+);
+
+type ChangedStaticSource = Or<(
+    Changed<StaticMeshInstances>,
+    Changed<Aabb>,
+    Changed<Mesh3d>,
+    Changed<MeshMaterial3d<StandardMaterial>>,
+    Changed<GlobalTransform>,
+    Changed<NotShadowReceiver>,
+    Changed<TransmittedShadowReceiver>,
+    Changed<MeshTag>,
+)>;
+
+#[derive(bevy_ecs::system::SystemParam)]
+pub(super) struct StaticSourceChanges<'w, 's> {
+    changed: Query<'w, 's, StaticSourceQuery, ChangedStaticSource>,
+    current: Query<'w, 's, StaticSourceQuery>,
+    removed_aabb: RemovedComponents<'w, 's, Aabb>,
+    removed_mesh: RemovedComponents<'w, 's, Mesh3d>,
+    removed_material: RemovedComponents<'w, 's, MeshMaterial3d<StandardMaterial>>,
+    removed_transform: RemovedComponents<'w, 's, GlobalTransform>,
+    removed_no_shadow: RemovedComponents<'w, 's, NotShadowReceiver>,
+    removed_transmitted: RemovedComponents<'w, 's, TransmittedShadowReceiver>,
+    removed_tag: RemovedComponents<'w, 's, MeshTag>,
+    removed_sources: Local<'s, EntityHashSet>,
+}
+
+impl StaticSourceChanges<'_, '_> {
+    fn visit(&mut self, mut update: impl FnMut(ROQueryItem<'_, '_, StaticSourceQuery>)) {
+        // An absent optional component cannot match Changed. Re-read the live
+        // source after removals, including when several inputs disappeared at once.
+        self.removed_sources.clear();
+        self.removed_sources.extend(
+            self.removed_aabb
+                .read()
+                .chain(self.removed_mesh.read())
+                .chain(self.removed_material.read())
+                .chain(self.removed_transform.read())
+                .chain(self.removed_no_shadow.read())
+                .chain(self.removed_transmitted.read())
+                .chain(self.removed_tag.read()),
+        );
+        for row in &self.changed {
+            self.removed_sources.remove(row.0);
+            update(row);
+        }
+        for row in self.current.iter_many(self.removed_sources.iter().copied()).flatten() {
+            update(row);
+        }
+    }
+}
+
 pub(super) fn extract(
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
     mut scales: Option<ResMut<StaticShadowCasterScales>>,
     queue: Res<RenderQueue>,
     mut removed: Extract<RemovedComponents<StaticMeshInstances>>,
     synced: Extract<Query<RenderEntity>>,
-    query: Extract<
-        Query<(
-            Entity,
-            &StaticMeshInstances,
-            Option<&Aabb>,
-            Option<&Mesh3d>,
-            Option<&MeshMaterial3d<StandardMaterial>>,
-            Option<&GlobalTransform>,
-            Has<NotShadowReceiver>,
-            Has<TransmittedShadowReceiver>,
-            Option<&MeshTag>,
-        )>,
-    >,
+    mut sources: Extract<StaticSourceChanges>,
 ) {
     let StaticMeshInstanceBuffers {
         groups,
@@ -860,7 +911,7 @@ pub(super) fn extract(
             retired.enqueue(release_page(pages, page, entity, bytes), &queue);
         }
     }
-    for (entity, instances, aabb, mesh, material, transform, no_shadow, transmitted, tag) in &query {
+    sources.visit(|(entity, instances, aabb, mesh, material, transform, no_shadow, transmitted, tag)| {
         let entity = MainEntity::from(entity);
         let page = instances
             .page
@@ -928,7 +979,7 @@ pub(super) fn extract(
                 });
             }
         }
-    }
+    });
 }
 
 pub(super) struct ResolvedBinding {
@@ -1260,6 +1311,49 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_source_changes_visit_current_rows_once() {
+        #[derive(Resource, Default)]
+        struct Observed(Vec<(Entity, Option<u32>, bool)>);
+
+        let mut world = World::new();
+        world.init_resource::<Observed>();
+        let source = world
+            .spawn((
+                StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY])).unwrap(),
+                MeshTag::new(7),
+                NotShadowReceiver,
+            ))
+            .id();
+        let unrelated = world.spawn(MeshTag::new(8)).id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(|mut sources: StaticSourceChanges, mut observed: ResMut<Observed>| {
+            observed.0.clear();
+            sources.visit(|row| {
+                observed
+                    .0
+                    .push((row.0, row.8.map(|tag| tag.value), row.6));
+            });
+        });
+
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Observed>().0, [(source, Some(7), true)]);
+
+        world.entity_mut(unrelated).remove::<MeshTag>();
+        schedule.run(&mut world);
+        assert!(world.resource::<Observed>().0.is_empty());
+
+        world
+            .entity_mut(source)
+            .remove::<(MeshTag, NotShadowReceiver)>();
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Observed>().0, [(source, None, false)]);
+
+        world.entity_mut(source).insert(MeshTag::new(9));
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Observed>().0, [(source, Some(9), false)]);
+    }
 
     #[test]
     fn removing_largest_caster_restores_current_source_scale() {

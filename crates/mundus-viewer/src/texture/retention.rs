@@ -136,6 +136,14 @@ impl StandbyTextures {
             .map(|(&(_, mip), _)| mip)
     }
 
+    /// The smallest allocation that already covers the requested quality.
+    pub(super) fn sufficient_mip(&self, slot: usize, requested: u32) -> Option<u32> {
+        self.tiers
+            .range((slot, 0)..=(slot, requested))
+            .next_back()
+            .map(|(&(_, mip), _)| mip)
+    }
+
     pub(super) fn insert(&mut self, allocation: Allocation, frame: u64) -> Option<Allocation> {
         let key = (allocation.tier.slot, allocation.tier.mip);
         let previous = self.remove(key.0, key.1);

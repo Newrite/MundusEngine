@@ -10,6 +10,14 @@ queues overlap under shared memory leases, with time allowances for read
 submission and ready handoffs. A worker can prepare multiple small meshes
 between updates.
 
+Spatial draws can keep an already bound, confirmed tier while their color
+footprints are hidden. Stock casters can step down when their radial footprint
+comfortably fits a coarser tier. A shadow view with its own LOD selector also
+sees retained source tiers. Current color demand selects at full speed when the
+draw returns, and a retired tier is removed from eligible bindings. A binding
+pass shares the current tier choices by mesh slot across placement pages. A
+recovered cut gathers fresh choices before it binds the original draws.
+
 - [pipeline.rs](pipeline.rs) stages VFS reads, decode, and upload jobs.
 - [retention.rs](retention.rs) holds prepared dormant meshes and identifies
   safe candidates for pressure reclamation.

@@ -272,6 +272,7 @@ pub(super) fn apply_poses(
             group.view_revision = None;
             group.main_view_revision = None;
             group.available_meshes = [None; 3];
+            group.retained_mesh = None;
         }
         commands
             .entity(entity)

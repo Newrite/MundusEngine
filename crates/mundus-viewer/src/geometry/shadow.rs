@@ -210,6 +210,12 @@ fn invalidate_modified_shadow_mesh(
     }
 }
 
+impl Prefetch {
+    pub(super) fn has_caster_lod(&self, slot: usize) -> bool {
+        self.slots.contains(&slot)
+    }
+}
+
 impl MeshStream {
     pub(super) fn revoke_paired_indices(&mut self, id: AssetId<Mesh>) {
         let Some(source) = self.shadow.paired_indices.remove(&id) else {

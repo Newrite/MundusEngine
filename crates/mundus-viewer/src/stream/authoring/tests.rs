@@ -753,12 +753,10 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
         None
     ));
     assert!(!bind(&mut app, &mut geometry, &demand));
-    // Changing the assigned light alone must invalidate the cached draw sizes.
+    // Removing the shadow consumer leaves the prepared hidden binding in place.
     set_shadows(&mut app, false);
-    assert!(bind(&mut app, &mut geometry, &demand));
-    assert_eq!(bindings(app.world())[4].3, coarse_id);
-    assert_eq!(bindings(app.world())[0].3, detail_id);
     assert!(!bind(&mut app, &mut geometry, &demand));
+    assert_eq!(bindings(app.world()), split);
 
     // Move the main camera to the other room. The mapped eye looks through
     // its aperture at the far pair in the original room.
@@ -795,12 +793,7 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
         None
     ));
     assert!(bind(&mut app, &mut geometry, &demand));
-    assert_eq!(
-        bindings(app.world()).map(|p| p.3),
-        [
-            coarse_id, coarse_id, detail_id, detail_id, coarse_id, coarse_id, detail_id
-        ]
-    );
+    assert!(bindings(app.world()).iter().all(|p| p.3 == detail_id));
     for (visible, active) in [(true, false), (false, true)] {
         assert!(demand.collect(
             app.world().resource::<Stream>(),
@@ -810,13 +803,8 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
             active,
             None
         ));
-        assert_eq!(bind(&mut app, &mut geometry, &demand), !active);
-        assert_eq!(
-            bindings(app.world()).map(|p| p.3),
-            [
-                coarse_id, coarse_id, coarse_id, coarse_id, coarse_id, coarse_id, detail_id
-            ]
-        );
+        assert!(!bind(&mut app, &mut geometry, &demand));
+        assert!(bindings(app.world()).iter().all(|p| p.3 == detail_id));
     }
     let ledger = fs::read_to_string(layer.path().join("mesh-draw-lods.csv")).unwrap();
     assert_eq!(
@@ -824,7 +812,7 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
             .lines()
             .filter(|line| line.contains(",bind,"))
             .count(),
-        9
+        6
     );
 
     // Warm the middle LOD from a real view, then move so the two nearby

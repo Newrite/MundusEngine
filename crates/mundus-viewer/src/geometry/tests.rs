@@ -678,6 +678,25 @@ fn culled_then_far_batch_keeps_finer_detail_warm_until_exact_demand_returns() {
     s.demand.get_mut(&0).unwrap().main = Some(2);
     s.reconcile();
     assert_eq!(s.selected_for_draw(0, Some(500)).unwrap().1.id(), coarse);
+    let choices = s.spatial_lods(0);
+    assert_eq!(choices.retained_handle(), Some(fine));
+    // Camera turns retain a valid hidden binding without changing what a
+    // visible draw or a clearly coarse stock caster selects.
+    for (visible, shadows, expected) in [
+        (false, false, fine),
+        (false, true, coarse),
+        (true, false, coarse),
+    ] {
+        assert_eq!(
+            choices.for_draw(0, visible, shadows, Some(fine)).unwrap().1,
+            expected,
+        );
+    }
+    assert_eq!(
+        choices.for_draw(500, false, true, Some(fine)).unwrap().1,
+        fine
+    );
+    assert_eq!(choices.for_draw(500, false, false, None).unwrap().1, coarse);
     s.demand.get_mut(&0).unwrap().main = Some(1);
     let middle = s.confirm_test_lod(&mut assets, 0, 1);
     assert_eq!(s.handle("test", 0), Some(fine));
@@ -727,6 +746,14 @@ fn cold_coarse_and_other_active_detail_preempt_standby_with_deferred_gpu_release
         assert_eq!(s.retired[0].1, retained);
         assert_eq!(s.selected(0).unwrap().1.id(), active);
         assert_eq!(s.selected_for_draw(0, Some(500)).unwrap().1.id(), active);
+        assert_eq!(s.spatial_lods(0).retained_handle(), None);
+        assert_ne!(
+            s.spatial_lods(0)
+                .for_draw(500, false, false, Some(retained))
+                .unwrap()
+                .1,
+            retained,
+        );
         assert_eq!(s.retained_bytes, 0);
         assert_eq!(s.reserved(), charge);
         s.schedule();

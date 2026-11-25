@@ -110,6 +110,8 @@ struct RetainedDetail {
 /// it once per group; no residency lookup is needed for unchanged bindings.
 pub(crate) struct SpatialLods {
     levels: [Option<(Tier, AssetId<Mesh>, f32)>; 3],
+    retained_detail: Option<(Tier, AssetId<Mesh>, f32)>,
+    independent_shadow_lod: bool,
     diameter: f32,
 }
 
@@ -122,9 +124,45 @@ impl SpatialLods {
     }
 
     pub fn choose(&self, pixels: u32) -> Option<(Tier, AssetId<Mesh>)> {
+        self.projected_tier(pixels).map(|(tier, id, _)| (tier, id))
+    }
+
+    pub(crate) fn retained_handle(&self) -> Option<AssetId<Mesh>> {
+        self.retained_detail.map(|(_, id, _)| id)
+    }
+
+    pub(crate) fn for_draw(
+        &self,
+        pixels: u32,
+        color_visible: bool,
+        shadows: bool,
+        current: Option<AssetId<Mesh>>,
+    ) -> Option<(Tier, AssetId<Mesh>)> {
+        let (tier, id, error) = self.projected_tier(pixels)?;
+        // The direct color views choose against their current footprint. For
+        // a hidden draw, preserve a confirmed binding unless the stock caster
+        // approximation is clearly sufficient or a finer tier is needed.
+        if !color_visible
+            && (!shadows
+                || self.independent_shadow_lod
+                || error * pixels as f32 > self.diameter * 0.75)
+            && let Some((old, handle, _)) = self
+                .levels
+                .iter()
+                .flatten()
+                .copied()
+                .chain(self.retained_detail)
+                .find(|(old, handle, _)| Some(*handle) == current && old.level <= tier.level)
+        {
+            return Some((old, handle));
+        }
+        Some((tier, id))
+    }
+
+    fn projected_tier(&self, pixels: u32) -> Option<(Tier, AssetId<Mesh>, f32)> {
         let mut best = None;
         for &(tier, id, error) in self.levels.iter().flatten() {
-            best = Some((tier, id));
+            best = Some((tier, id, error));
             if error * pixels as f32 <= self.diameter {
                 break;
             }
@@ -464,25 +502,31 @@ impl MeshStream {
         // Exact per-placement view demand controls the finest active LOD. A
         // conservative batch bound may refine up to it. Finer standby detail
         // remains warm until the slot's demand promotes it.
-        let retained = self.retained.get(&slot).map(|r| &r.loaded).filter(|l| {
-            l.allocation.owner != shadow::Owner::MainDetail
-                && active.is_some_and(|a| l.allocation.tier.level > a.allocation.tier.level)
-        });
+        let retained = self
+            .retained
+            .get(&slot)
+            .map(|r| &r.loaded)
+            .filter(|l| l.allocation.owner != shadow::Owner::MainDetail);
+        let retained_visible = retained
+            .filter(|l| active.is_some_and(|a| l.allocation.tier.level > a.allocation.tier.level));
+        let ready = |l: &Loaded| {
+            let tier = l.allocation.tier;
+            (tier, l.mesh.id(), asset.lods[tier.level].error)
+        };
         let mut levels = [
             self.live.get(&coarse),
             active.filter(|l| l.allocation.tier != coarse),
-            retained,
+            retained_visible,
         ]
-        .map(|entry| {
-            entry.map(|l| {
-                let tier = l.allocation.tier;
-                (tier, l.mesh.id(), asset.lods[tier.level].error)
-            })
-        });
+        .map(|entry| entry.map(ready));
         levels
             .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.map(|(tier, _, _)| tier.level)));
         SpatialLods {
             levels,
+            retained_detail: retained
+                .filter(|l| retained_visible.is_none() && l.allocation.authored_bytes_current)
+                .map(ready),
+            independent_shadow_lod: self.shadow.has_caster_lod(slot),
             diameter: mesh_diameter(asset),
         }
     }
@@ -566,7 +610,8 @@ impl MeshStream {
         {
             return None;
         }
-        let [a, b, c] = self.spatial_lods(slot).levels;
+        let spatial = self.spatial_lods(slot);
+        let [a, b, c] = spatial.levels;
         let extra = self
             .shadow
             .confirmed(slot)
@@ -576,9 +621,13 @@ impl MeshStream {
                 (tier, l.mesh.id(), asset.lods[tier.level].error)
             });
         let mut levels = [a, b, c, extra];
-        if extra.is_some() {
-            levels.sort_unstable_by_key(|e| std::cmp::Reverse(e.map(|(tier, _, _)| tier.level)));
+        // A retained tier can still be the entity's stock caster source.
+        if let Some(held) = spatial.retained_detail
+            && let Some(entry) = levels.iter_mut().find(|entry| entry.is_none())
+        {
+            *entry = Some(held);
         }
+        levels.sort_unstable_by_key(|e| std::cmp::Reverse(e.map(|(tier, _, _)| tier.level)));
         Some(levels.map(|entry| entry.map(|(_, id, error)| (id, error))))
     }
 

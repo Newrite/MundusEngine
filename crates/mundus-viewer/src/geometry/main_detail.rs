@@ -47,6 +47,19 @@ impl MainVisualLods {
             })
     }
 
+    pub(crate) fn contains(
+        self,
+        spatial: &SpatialLods,
+        middle: Option<MainDetailLod>,
+        target: AssetId<Mesh>,
+    ) -> bool {
+        self.shared(spatial)
+            .chain(self.retained)
+            .chain(self.shadow)
+            .any(|(_, id)| id == target)
+            || middle.is_some_and(|lod| lod.ready == Some(target))
+    }
+
     fn select(
         self,
         spatial: &SpatialLods,

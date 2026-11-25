@@ -553,7 +553,7 @@ fn observe_upload(textures: &mut TextureStream) {
 }
 
 #[test]
-fn managed_standby_rebinds_exact_typed_tails_without_new_io_or_memory() {
+fn managed_standby_rebinds_sufficient_typed_tails_without_new_io_or_memory() {
     let (_dir, textures) = scheduler_with_formats(
         false,
         512,
@@ -616,8 +616,8 @@ fn managed_standby_rebinds_exact_typed_tails_without_new_io_or_memory() {
     textures.apply_placement_demand(&projected, None);
     textures.promote_reusable();
     textures.bind(&mut stream, "room", &mut materials);
-    assert_eq!(textures.confirmed_tail(1), Some(normal));
-    assert!(textures.standby.contains(1, 0));
+    assert_eq!(textures.confirmed_tail(1), Some(fine));
+    assert!(textures.standby.contains(1, 1));
     assert_eq!(textures.reads.values().next().unwrap().tier.slot, 3);
     assert!(textures.uploads.is_empty());
     assert_eq!(
@@ -636,7 +636,7 @@ fn managed_standby_rebinds_exact_typed_tails_without_new_io_or_memory() {
             .as_ref()
             .unwrap()
             .id(),
-        normal.0
+        fine.0
     );
 
     projected.textures.remove(&1);
@@ -652,7 +652,8 @@ fn managed_standby_rebinds_exact_typed_tails_without_new_io_or_memory() {
     assert!(m.normal_map_texture.is_none() && m.metallic_roughness_texture.is_none());
     assert_eq!((m.metallic, m.perceptual_roughness), (0.0, 0.85));
 
-    projected.textures.entry(1).or_default().main = Some(2);
+    // Both mips 0 and 1 satisfy a one-pixel request. Reuse the smaller tail.
+    projected.textures.entry(1).or_default().main = Some(1);
     projected.textures.entry(2).or_default().main = Some(4); // Only mip 1 is cached.
     textures.apply_placement_demand(&projected, None);
     textures.promote_reusable();
@@ -1439,7 +1440,34 @@ fn both_jobs_remain_stale_after_request_returns_until_real_release() {
 }
 
 #[test]
-fn changing_or_limited_first_main_upload_stays_useful_and_ahead_of_portal() {
+fn active_refinement_completes_while_demand_still_needs_it() {
+    for (relaxed, keeps_upgrade) in [(1, true), (2, false)] {
+        let (_dir, mut stream) = scheduler(false, 512, &[2]);
+        let mut images = Assets::default();
+        confirm_next_texture(&mut stream, &mut images);
+        let incumbent = stream.confirmed_tail(0).unwrap();
+
+        stream.demands.get_mut(&0).unwrap().main = Some(0);
+        stream.schedule();
+        await_read(&stream);
+        stream.poll_jobs(&mut images).unwrap();
+
+        stream.demands.get_mut(&0).unwrap().main = Some(relaxed);
+        observe_upload(&mut stream);
+        stream.poll_jobs(&mut images).unwrap();
+        let current = stream.confirmed_tail(0).unwrap();
+        assert_eq!(current.2, if keeps_upgrade { 0 } else { 2 });
+        assert_eq!(current == incumbent, !keeps_upgrade);
+
+        stream.demands.get_mut(&0).unwrap().main = Some(2);
+        stream.schedule();
+        assert!(stream.reads.is_empty());
+        assert_eq!(stream.confirmed_tail(0), Some(current));
+    }
+}
+
+#[test]
+fn portal_can_progress_while_a_sufficient_first_tail_awaits_confirmation() {
     for (device_limit, change_demand) in [(4096, true), (2, false)] {
         let (_dir, mut stream) = scheduler(true, 512, &[0, 2]);
         stream.demands.insert(
@@ -1463,7 +1491,7 @@ fn changing_or_limited_first_main_upload_stays_useful_and_ahead_of_portal() {
             assert_eq!(stream.uploads.values().next().unwrap().tier.mip, 1);
         }
         stream.schedule();
-        assert!(stream.reads.is_empty());
+        assert_eq!(stream.reads.contains_key(&1), change_demand);
         assert!(stream.blocked.is_empty());
         stream.uploads.values_mut().next().unwrap().stage.confirmed = Some(TextureId::new());
         stream.poll_jobs(&mut images).unwrap();

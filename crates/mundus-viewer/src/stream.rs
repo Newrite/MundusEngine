@@ -17,7 +17,9 @@ use crate::{
         DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US, DEFAULT_STATIC_MESH_BATCH_CELL_METERS, ExteriorView,
     },
     editor::Editor,
-    geometry::{MainDetailLod, MainVisualLods, MeshStream, MeshTraceReservations},
+    geometry::{
+        ForestDistanceBands, MainDetailLod, MainVisualLods, MeshStream, MeshTraceReservations, Tier,
+    },
     portal,
     render::Surface,
     transform,
@@ -87,7 +89,7 @@ pub(crate) use placement_pages::MissingPlacementPages;
 pub(crate) use placement_pages::shadow_visibility;
 pub(crate) mod ray_draws;
 mod spatial;
-use draw_lod::{DrawLodTrace, ForestSingletonLods, SpatialDraw};
+use draw_lod::{DrawLodSelection, DrawLodTrace, ForestSingletonLods, SpatialDraw};
 pub(crate) use placement_pages::{
     CertifiedPackedShadowDraw, CookedShadowLease, CookedShadowMember, CookedShadowPages,
     PackedShadowProofBudget, RayPageSet,
@@ -486,6 +488,7 @@ struct MeshGroup {
     spatial_count: usize,
     view_revision: Option<(u64, bool)>,
     available_meshes: [Option<AssetId<Mesh>>; 3],
+    retained_mesh: Option<AssetId<Mesh>>,
     main_detail: Option<MainDetailLod>,
     main_detail_savings: u64,
     main_visual: Option<MainVisualLods>,
@@ -588,6 +591,7 @@ pub struct Stream {
     forest_leaf_batches: Option<ForestLeafBatches>,
     forest_deferred_singletons: Option<ForestDeferredSingletons>,
     draw_lod_trace: Option<DrawLodTrace>,
+    slot_bindings: HashMap<usize, Option<MeshSlotBinding>>,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
     skin_installs: crate::skin::InstallQueue,
@@ -862,6 +866,7 @@ impl Stream {
             forest_leaf_batches: None,
             forest_deferred_singletons: None,
             draw_lod_trace: None,
+            slot_bindings: default(),
             skin_settings: default(),
             skin_seconds: 0.0,
             skin_installs: default(),
@@ -1641,12 +1646,16 @@ impl Stream {
         let trace_counts = trace_visits || footprint_trace;
         let mut visits = projected.visits;
         let mut trace_reservations = None;
+        // A recovered forest cut starts a new pass and takes fresh snapshots.
+        // This pass only records LOD offers, leaving current mesh ownership intact.
+        self.slot_bindings.clear();
         for (name, room) in &mut self.resident {
             bind_draw_geometry(
                 name,
                 &mut room.placements,
                 &mut room.preparation,
                 geometry,
+                &mut self.slot_bindings,
                 projected,
                 commands,
                 &mut self.draw_lod_trace,
@@ -1667,6 +1676,7 @@ impl Stream {
                         &mut page.draws,
                         &mut page.preparation,
                         geometry,
+                        &mut self.slot_bindings,
                         projected,
                         commands,
                         &mut self.draw_lod_trace,
@@ -1695,6 +1705,7 @@ impl Stream {
                 }
             }
         }
+        self.slot_bindings.clear();
         if let Some(trace) = &mut self.draw_lod_trace {
             trace.flush()?;
         }
@@ -2141,6 +2152,30 @@ impl Stream {
     }
 }
 
+struct MeshSlotBinding {
+    tier: Tier,
+    mesh: AssetId<Mesh>,
+    forest: Option<ForestDistanceBands>,
+    lods: Option<DrawLodSelection>,
+}
+
+impl MeshSlotBinding {
+    fn selected(geometry: &MeshStream, slot: usize) -> Option<Self> {
+        let (tier, mesh) = geometry.selected(slot)?;
+        Some(Self {
+            tier,
+            mesh: mesh.id(),
+            forest: geometry.forest_distance_bands(slot),
+            lods: None,
+        })
+    }
+
+    fn lods(&mut self, geometry: &MeshStream, slot: usize) -> &DrawLodSelection {
+        self.lods
+            .get_or_insert_with(|| DrawLodSelection::new(geometry, slot))
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one current page scope and its measured visits"
@@ -2150,6 +2185,7 @@ fn bind_draw_geometry(
     room: &mut PlacementDraws,
     preparation: &mut Preparation,
     geometry: &mut MeshStream,
+    slot_bindings: &mut HashMap<usize, Option<MeshSlotBinding>>,
     projected: &PlacementDemand,
     commands: &mut Commands,
     trace: &mut Option<DrawLodTrace>,
@@ -2165,17 +2201,21 @@ fn bind_draw_geometry(
     let main_eye = projected.main_eye_position();
     let shared = projected.uses_secondary_geometry(name, shadows);
     for (&slot, group) in &mut room.mesh_groups {
-        let Some((tier, mesh)) = geometry.selected(slot) else {
+        let Some(binding) = slot_bindings
+            .entry(slot)
+            .or_insert_with(|| MeshSlotBinding::selected(geometry, slot))
+        else {
             continue;
         };
+        let tier = binding.tier;
+        let id = binding.mesh;
         let remaining = residual.and_then(|page| page.group(slot));
         let main_spatial = main_space
             && (residual.is_none() || remaining.is_some_and(|group| !group.spatial().is_empty()));
         let residual_only = residual.is_some() && !shared;
         let shared_scope_changed = group.forest_residual_only != residual_only;
         group.forest_residual_only = residual_only;
-        let id = mesh.id();
-        if let Some(bands) = geometry.forest_distance_bands(slot) {
+        if let Some(bands) = binding.forest {
             if group.bound.is_none() && group.forest_singletons.is_none() {
                 group.forest_singletons =
                     ForestSingletonLods::new(group.members.iter().filter_map(|&index| {
@@ -2195,7 +2235,7 @@ fn bind_draw_geometry(
             }
             if let Some(singletons) = &mut group.forest_singletons {
                 let visited = singletons.bind(
-                    slot,
+                    binding.lods(geometry, slot),
                     tier,
                     id,
                     bands,
@@ -2216,23 +2256,23 @@ fn bind_draw_geometry(
                 }
             }
         }
-        let choices = (group.spatial_count > 0).then(|| geometry.spatial_lods(slot));
-        if let Some(choices) = choices {
+        if group.spatial_count > 0 {
+            let forest_bands = binding.forest;
+            let selection = binding.lods(geometry, slot);
+            let choices = &selection.spatial;
             let available = choices.handles();
-            let detail = available[1].is_some();
+            let retained = choices.retained_handle();
+            let detail = available[1].is_some() || retained.is_some();
             let view_changed =
                 detail && (group.view_revision != Some(view) || shared_scope_changed);
-            let main_detail = main_spatial
-                .then(|| geometry.main_detail_lod(slot))
-                .flatten();
-            let main_visual = main_spatial
-                .then(|| geometry.main_visual_lods(&choices))
-                .flatten();
-            let forest = main_visual.and_then(|_| geometry.forest_distance_bands(slot));
+            let main_detail = main_spatial.then_some(selection.main_detail).flatten();
+            let main_visual = main_spatial.then_some(selection.main_visual).flatten();
+            let forest = main_visual.and(forest_bands);
             let main_view_changed =
                 main_visual.is_some() && group.main_view_revision != Some(projected.main_revision);
             if view_changed
                 || available != group.available_meshes
+                || retained != group.retained_mesh
                 || main_detail != group.main_detail
                 || main_view_changed
                 || main_visual != group.main_visual
@@ -2272,13 +2312,15 @@ fn bind_draw_geometry(
                             .map_or(0, |(bands, eye)| bands.level(eye, lod.bounds));
                     }
                     if view_changed {
-                        lod.pixels = project(
+                        (lod.color_visible, lod.pixels) = project(
                             lod,
                             main_visual.filter(|_| primary).map(|_| lod.main_pixels),
                         );
                     }
-                    let (chosen, chosen_id) = choices.choose(lod.pixels).expect("confirmed group");
                     let (entity, current, material) = &mut room.assets[draw];
+                    let (chosen, chosen_id) = choices
+                        .for_draw(lod.pixels, lod.color_visible, shadows, *current)
+                        .expect("confirmed group");
                     if primary && main_space && trace_visits {
                         if residual.is_some() {
                             visits.main_residual_color_draws += 1;
@@ -2290,11 +2332,15 @@ fn bind_draw_geometry(
                         None
                     } else if let Some(visual) = main_visual {
                         let (target, benefit) = if main_eye.is_none() || lod.main_pixels == 0 {
-                            (None, 0)
+                            let target = lod.main_detail.filter(|&old| {
+                                *current == Some(chosen_id)
+                                    && visual.contains(choices, main_detail, old)
+                            });
+                            (target, 0)
                         } else if forest.is_some() {
                             geometry.main_forest_choice(
                                 visual,
-                                &choices,
+                                choices,
                                 main_detail,
                                 chosen,
                                 lod.main_forest_lod,
@@ -2303,7 +2349,7 @@ fn bind_draw_geometry(
                         } else {
                             geometry.main_visual_choice(
                                 visual,
-                                &choices,
+                                choices,
                                 main_detail,
                                 chosen,
                                 lod.main_pixels,
@@ -2316,7 +2362,7 @@ fn bind_draw_geometry(
                         main_detail.and_then(|middle| {
                             let benefit = geometry.main_detail_savings(
                                 middle,
-                                &choices,
+                                choices,
                                 chosen,
                                 lod.pixels,
                                 lod.members.len(),
@@ -2376,6 +2422,7 @@ fn bind_draw_geometry(
                 }
                 group.view_revision = detail.then_some(view);
                 group.available_meshes = available;
+                group.retained_mesh = retained;
                 group.main_detail = main_detail;
                 group.main_detail_savings = savings;
                 group.main_visual = main_visual;
@@ -2388,7 +2435,6 @@ fn bind_draw_geometry(
         if group.bound == Some(id) && !shared_scope_changed {
             continue;
         }
-        let (_, mesh) = geometry.selected(slot).expect("confirmed group");
         if let Some(installed) = group.installed_skins
             && group.bound.is_none()
         {
@@ -2401,6 +2447,7 @@ fn bind_draw_geometry(
             } else {
                 &group.draws[group.spatial_count..]
             };
+            let mesh = geometry.confirmed_handle(tier);
             for &draw in draws {
                 if trace_visits && shared {
                     visits.shared_binding_draws += 1;

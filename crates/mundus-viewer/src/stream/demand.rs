@@ -252,7 +252,7 @@ impl PlacementDemand {
         &self,
         space: &str,
         shadows: bool,
-    ) -> impl Fn(&super::SpatialDraw, Option<u32>) -> u32 + '_ {
+    ) -> impl Fn(&super::SpatialDraw, Option<u32>) -> (bool, u32) + '_ {
         let main = (self.previous.main.is_some() && self.previous.main_space == space)
             .then_some(self.main_volume.as_ref());
         let mirror = (self.previous.main_space == space && self.previous.mirror.is_some())
@@ -267,15 +267,16 @@ impl PlacementDemand {
         .then_some(self.portal_volume.as_ref());
         move |draw, main_pixels| {
             let project = |volume: Option<&crate::texture::CullingVolume>| {
-                volume.map_or(u32::MAX, |v| {
+                volume.map_or((u32::MAX, u32::MAX), |v| {
                     v.draw_pixels(draw.bounds, draw.widths, draw.diameter, shadows)
                 })
             };
             let main = main.map(|volume| match (volume, main_pixels) {
-                (Some(volume), Some(visible)) if shadows => {
-                    volume.with_shadow_draw_floor(draw.bounds, draw.diameter, visible)
-                }
-                (_, Some(visible)) => visible,
+                (Some(volume), Some(color)) if shadows => (
+                    color,
+                    volume.with_shadow_draw_floor(draw.bounds, draw.diameter, color),
+                ),
+                (_, Some(color)) => (color, color),
                 (_, None) => project(volume),
             });
             [portal, mirror]
@@ -283,8 +284,9 @@ impl PlacementDemand {
                 .flatten()
                 .map(project)
                 .chain(main)
-                .max()
-                .unwrap_or(0)
+                .fold((false, 0), |(visible, pixels), (color, combined)| {
+                    (visible || color != 0, pixels.max(combined))
+                })
         }
     }
 
@@ -749,6 +751,7 @@ mod tests {
             widths: Vec3::splat(2.0),
             diameter: 12.0_f64.sqrt(),
             pixels: 0,
+            color_visible: false,
             main_pixels: 0,
             main_forest_lod: 0,
             members: Vec::new(),
@@ -756,7 +759,10 @@ mod tests {
         };
         let pixels = demand.main_draw_pixels(&draw);
         assert!(pixels > 0);
-        assert_eq!(demand.draw_pixels("room", false)(&draw, None), pixels);
+        assert_eq!(
+            demand.draw_pixels("room", false)(&draw, None),
+            (true, pixels)
+        );
         let main_revision = demand.main_revision;
         let combined_revision = demand.revision;
 
@@ -765,7 +771,7 @@ mod tests {
         assert_ne!(demand.revision, combined_revision);
         assert_eq!(demand.main_draw_pixels(&draw), pixels);
         let combined = demand.draw_pixels("room", true);
-        assert!(combined(&draw, Some(pixels)) > pixels);
+        assert!(combined(&draw, Some(pixels)).1 > pixels);
         assert_eq!(combined(&draw, Some(pixels)), combined(&draw, None));
     }
 

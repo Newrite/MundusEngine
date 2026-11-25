@@ -126,15 +126,15 @@ struct StagingBytes {
 #[derive(Clone, Copy)]
 enum StagingPurpose {
     Ordinary,
-    CurrentDemand { adequate_mip: Option<u32> },
+    CurrentDemand { resident_mip: Option<u32> },
     Coverage,
     Replacement,
 }
 
 impl StagingPurpose {
     fn note_host_denial(self, account: &Account, mip: u32, host_peak: u64) {
-        if let Self::CurrentDemand { adequate_mip } = self
-            && adequate_mip.is_none_or(|current| mip < current)
+        if let Self::CurrentDemand { resident_mip } = self
+            && resident_mip.is_none_or(|current| mip < current)
         {
             account.note_host_candidate_denial(host_peak);
         }
@@ -315,16 +315,15 @@ impl<T> Job<T> {
                 requested != Some(self.requested)
                     || !replacement.is_current(demand_room, demand, current)
             }
-            // A mip change while an untextured slot stays visible can still
-            // leave this tail useful as its first binding. Refine from it.
-            None => {
-                requested.is_none()
-                    || current.is_some_and(|a| {
-                        requested != Some(self.requested)
-                            || (a.authored_bytes_current && a.tier.mip == self.tier.mip)
-                            || (under_pressure && self.tier.bytes > a.tier.bytes)
-                    })
-            }
+            // A first tail provides coverage. With a resident tail, finish
+            // an upgrade while it still improves insufficient coverage.
+            None => requested.is_none_or(|required| {
+                current.is_some_and(|a| {
+                    a.tier.mip <= required
+                        || a.tier.mip <= self.tier.mip
+                        || (under_pressure && self.tier.bytes > a.tier.bytes)
+                })
+            }),
         };
     }
 }
@@ -962,7 +961,10 @@ impl TextureStream {
         for (slot, mip) in changes {
             self.blocked.remove(&slot);
             self.pressure_deferred_reuse.remove(&slot);
-            if mip.is_some_and(|mip| self.standby.contains(slot, mip)) {
+            if mip.is_some_and(|mip| {
+                self.resident.get(&slot).is_none_or(|a| a.tier.mip > mip)
+                    && self.standby.sufficient_mip(slot, mip).is_some()
+            }) {
                 self.reuse.insert(slot);
             } else {
                 self.reuse.remove(&slot);
@@ -1018,8 +1020,7 @@ impl TextureStream {
         self.note("texture_standby", slot, Some(mip), 0, Some(gpu));
     }
 
-    // This path uses an already confirmed image and does not consume an I/O or
-    // upload slot. Only the exact selected mip can become the draw's binding.
+    // A sufficient prepared tail can supply coverage without I/O or uploads.
     fn promote_reusable(&mut self) {
         if self.reuse.is_empty() && self.pressure_deferred_reuse.is_empty() {
             return;
@@ -1029,14 +1030,14 @@ impl TextureStream {
             self.reuse.append(&mut self.pressure_deferred_reuse);
         }
         while let Some(slot) = self.reuse.pop_first() {
-            let Some(mip) = self.demands.get(&slot).and_then(|d| d.requested()) else {
+            let Some(requested) = self.demands.get(&slot).and_then(|d| d.requested()) else {
                 continue;
             };
-            if !self.standby.contains(slot, mip) {
+            let Some(mip) = self.standby.sufficient_mip(slot, requested) else {
                 continue;
-            }
+            };
             if let Some(current) = self.resident.get(&slot) {
-                if current.tier.mip == mip {
+                if current.tier.mip <= requested {
                     continue;
                 }
                 if under_pressure {
@@ -1325,8 +1326,10 @@ impl TextureStream {
                 self.bindings.dirty.insert(slot);
                 let event = match &old {
                     Some(_) if job.replacement.is_some() => "downgrade_pressure",
-                    Some(a) if a.tier.mip > mip => "upgrade",
-                    Some(_) => "downgrade",
+                    Some(a) => {
+                        debug_assert!(a.tier.mip > mip);
+                        "upgrade"
+                    }
                     None => "bind",
                 };
                 if let Some(old) = old {
@@ -1486,11 +1489,17 @@ impl TextureStream {
         if !speculative && self.schedule_pressure_replacement() {
             return;
         }
+        // Projection requests a minimum quality. A finer resident image
+        // already contains the requested tail and lets sampling choose its mip.
         let mut order: Vec<_> = self
             .demands
             .iter()
             .filter(|&(&slot, &demand)| {
-                self.resident.get(&slot).map(|a| a.tier.mip) != demand.requested()
+                demand.requested().is_some_and(|requested| {
+                    self.resident
+                        .get(&slot)
+                        .is_none_or(|a| a.tier.mip > requested)
+                })
             })
             .map(|(&slot, &demand)| (self.work_priority(slot, demand), demand))
             .collect();
@@ -1568,7 +1577,7 @@ impl TextureStream {
             if let Some((mip, stale)) = self.pending_for_slot(slot) {
                 // Let independent main requests progress, while a changing or
                 // limited main tail still blocks lower-priority portal work.
-                if stale || mip != desired {
+                if stale || mip > desired {
                     if demand.main.is_none() {
                         break;
                     }
@@ -1594,7 +1603,7 @@ impl TextureStream {
                 StagingPurpose::Ordinary
             } else {
                 StagingPurpose::CurrentDemand {
-                    adequate_mip: current.filter(|&mip| mip >= desired),
+                    resident_mip: current,
                 }
             };
             let selected = admit_for(
@@ -1625,7 +1634,7 @@ impl TextureStream {
                     admit(meta.layout, desired, without_idle, self.admission_limits()).filter(|a| {
                         (a.mip == desired || !speculative)
                             && selected.as_ref().is_none_or(|held| held.mip > a.mip)
-                            && current.is_none_or(|old| old < desired || old > a.mip)
+                            && current.is_none_or(|old| old > a.mip)
                     })
                 {
                     // Retired space is potential admission only. The physical
@@ -1654,10 +1663,10 @@ impl TextureStream {
                 main_pending |= demand.main.is_some();
                 continue;
             }
-            // Keep an adequate current tier when an upgrade cannot fit beside it.
+            // Keep the current tier when an upgrade cannot fit beside it.
             if selected
                 .as_ref()
-                .is_none_or(|a| current.is_some_and(|old| old >= desired && old <= a.mip))
+                .is_none_or(|a| current.is_some_and(|old| old <= a.mip))
             {
                 if self.blocked.insert(slot, desired) != Some(desired) {
                     self.note("budget_hold", slot, Some(desired), 0, None);
