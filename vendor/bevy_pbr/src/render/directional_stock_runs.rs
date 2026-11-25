@@ -249,6 +249,7 @@ pub(crate) fn render_directional_stock_runs<'w>(
         return None;
     }
     let pipelines = draws.pipelines?;
+    let started = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
     let mut runs = Runs::new();
     let mut bin = None;
     let mut pipeline = None;
@@ -283,18 +284,22 @@ pub(crate) fn render_directional_stock_runs<'w>(
     if result.is_ok() {
         issued.flush(&mut runs, &bindings, pass);
     }
-    tracing::debug!(
-        frame = world.resource::<FrameCount>().0,
-        cascade = *cascade_index,
-        ?view,
-        resolved_source_draws = issued.sources,
-        issued_run_draws = issued.commands,
-        issued_merged_draws = issued.merged,
-        saved_draws = issued.sources - issued.commands,
-        index_references = issued.index_references,
-        fallback_items = fallbacks,
-        "directional stock run commands"
-    );
+    if let Some(started) = started {
+        tracing::debug!(
+            frame = world.resource::<FrameCount>().0,
+            cascade = *cascade_index,
+            ?view,
+            resolved_source_draws = issued.sources,
+            issued_run_draws = issued.commands,
+            issued_merged_draws = issued.merged,
+            saved_draws = issued.sources - issued.commands,
+            index_references = issued.index_references,
+            fallback_items = fallbacks,
+            encode_us = started.elapsed().as_micros() as u64,
+            complete = result.is_ok(),
+            "directional stock run commands"
+        );
+    }
     Some(result.map(|_| ()))
 }
 
