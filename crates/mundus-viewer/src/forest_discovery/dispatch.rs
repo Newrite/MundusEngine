@@ -1,6 +1,6 @@
 //! Color eyes and their directional cascades share one forest preparation window.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::{
     camera::{
@@ -508,6 +508,7 @@ fn dispatch(
         &staged.scans,
         retained.as_ref().map_or(&[], |window| window.roots()),
         grant,
+        |node| owner.request_dependencies(node),
     );
     if requests == state.submitted {
         return;
@@ -519,6 +520,13 @@ fn dispatch(
             mirror_visits = mirror.visits, mirror_candidates = mirror.candidates.len(), mirror_cap = ?mirror.cap,
             directional = ?staged.views.directional.iter().zip(directional).filter_map(|(view, scan)| {
                 Some((view.as_ref()?.eye, scan.visits, scan.candidates.len(), scan.cap.as_ref()))
+            }).collect::<Vec<_>>(),
+            directional_current_roots = ?staged.views.directional.iter().zip(directional).filter_map(|(view, scan)| {
+                let current = requests.iter().filter(|request| {
+                    request.intent == ForestTierIntent::Current
+                        && scan.candidates.iter().any(|candidate| candidate.request == **request)
+                }).count();
+                Some((view.as_ref()?.eye, current))
             }).collect::<Vec<_>>(),
             offered = requests.len(), admitted, node_grant = grant,
             "forest discovery submitted shared view requests");
@@ -680,34 +688,107 @@ fn advance(
     Ok(())
 }
 
-fn union_views(scans: &[Scan], retained: &[HlodNode], grant: usize) -> Vec<ForestTierRequest> {
-    let mut offers = Vec::new();
-    let mut seen = BTreeSet::new();
+fn union_views(
+    scans: &[Scan],
+    retained: &[HlodNode],
+    grant: usize,
+    mut dependencies: impl FnMut(HlodNode) -> Option<Vec<HlodNode>>,
+) -> Vec<ForestTierRequest> {
     let (color, directional) = scans.split_at(scans.len().min(COLOR_VIEWS));
-    if directional.iter().any(|scan| !scan.candidates.is_empty()) {
-        extend_views(color, retained, grant.div_ceil(2), &mut offers, &mut seen);
+    let active: Vec<_> = directional
+        .iter()
+        .filter(|scan| {
+            scan.candidates
+                .iter()
+                .any(|c| c.request.intent == ForestTierIntent::Current)
+        })
+        .collect();
+    if active.is_empty() {
+        let mut offers = Vec::new();
+        let mut seen = BTreeSet::new();
+        extend_views(scans, retained, true, |candidate| {
+            if offers.len() == grant || !seen.insert(candidate.request.node) {
+                return false;
+            }
+            offers.push(candidate.request);
+            true
+        });
+        return offers;
     }
-    extend_views(scans, retained, grant, &mut offers, &mut seen);
-    offers
+
+    // A root can own up to 21 units of this grant. Reserve the actual
+    // dependencies for current views before spending the shared remainder.
+    let mut window = DependencyWindow::default();
+    extend_views(color, retained, false, |candidate| {
+        window.offer(candidate.request, grant.div_ceil(2), &mut dependencies)
+    });
+    let views = active.len();
+    for (index, scan) in active.into_iter().enumerate() {
+        let used = window.nodes.len();
+        let limit = used + (grant - used).div_ceil(views - index);
+        extend_views(std::slice::from_ref(scan), retained, false, |candidate| {
+            window.offer(candidate.request, limit, &mut dependencies)
+        });
+    }
+    extend_views(scans, retained, true, |candidate| {
+        window.offer(candidate.request, grant, &mut dependencies)
+    });
+    window.offers
+}
+
+#[derive(Default)]
+struct DependencyWindow {
+    offers: Vec<ForestTierRequest>,
+    roots: BTreeSet<HlodNode>,
+    nodes: BTreeSet<HlodNode>,
+    closures: BTreeMap<HlodNode, Option<Vec<HlodNode>>>,
+}
+
+impl DependencyWindow {
+    fn offer(
+        &mut self,
+        request: ForestTierRequest,
+        limit: usize,
+        dependencies: &mut impl FnMut(HlodNode) -> Option<Vec<HlodNode>>,
+    ) -> bool {
+        if self.roots.contains(&request.node) {
+            return false;
+        }
+        if !self.nodes.contains(&request.node) {
+            if self.nodes.len() >= limit {
+                return false;
+            }
+            let Some(local) = self
+                .closures
+                .entry(request.node)
+                .or_insert_with(|| dependencies(request.node))
+            else {
+                return false;
+            };
+            let added = local
+                .iter()
+                .filter(|node| !self.nodes.contains(*node))
+                .count();
+            if added > limit - self.nodes.len() {
+                return false;
+            }
+            self.nodes.extend(local.iter().copied());
+        }
+        self.roots.insert(request.node);
+        self.offers.push(request);
+        true
+    }
 }
 
 fn extend_views(
     scans: &[Scan],
     retained: &[HlodNode],
-    grant: usize,
-    offers: &mut Vec<ForestTierRequest>,
-    seen: &mut BTreeSet<HlodNode>,
+    include_prefetch: bool,
+    mut offer: impl FnMut(&Candidate) -> bool,
 ) {
     use ForestDiscoveryIntent::{Current, Near, Prefetch};
     use HlodLevel::{Cell256, Cell512, Cell1024};
 
-    let mut offer = |candidate: &Candidate| {
-        if offers.len() == grant || !seen.insert(candidate.request.node) {
-            return false;
-        }
-        offers.push(candidate.request);
-        true
-    };
     // Reserve the closest still-requested published root per eye before trying a
     // large new dependency closure. A pending window finishes before this swap.
     for scan in scans {
@@ -723,8 +804,7 @@ fn extend_views(
             offer(candidate);
         }
     }
-    // The worker only examines one grant-sized prefix. Interleave levels so
-    // an unaffordable second wide closure does not crowd finer work out of it.
+    // Interleave widths so an unaffordable wide closure does not crowd finer work out.
     let current = [
         (Current, Cell1024),
         (Current, Cell512),
@@ -736,7 +816,10 @@ fn extend_views(
         (Prefetch, Cell512),
         (Prefetch, Cell256),
     ];
-    for bands in [&current[..], &prefetch[..]] {
+    for bands in [&current[..], &prefetch[..]]
+        .into_iter()
+        .take(1 + usize::from(include_prefetch))
+    {
         let mut ranked = bands
             .iter()
             .flat_map(|&(intent, level)| {
@@ -828,11 +911,15 @@ mod tests {
             },
         ];
         assert_eq!(
-            union_views(&scans, &[retained.request.node], 3),
+            union_views(&scans, &[retained.request.node], 3, |_| unreachable!(
+                "color only"
+            )),
             [retained.request, main.request, mirror.request]
         );
         assert_eq!(
-            union_views(&scans, &[retained.request.node], 6),
+            union_views(&scans, &[retained.request.node], 6, |_| unreachable!(
+                "color only"
+            )),
             [
                 retained.request,
                 main.request,
@@ -857,7 +944,7 @@ mod tests {
             Scan::default(),
         ];
 
-        let offers = union_views(&scans, &[], 32);
+        let offers = union_views(&scans, &[], 32, |_| unreachable!("color only"));
         assert_eq!(offers.len(), 32);
         assert_eq!(
             &offers[..4],
@@ -879,27 +966,81 @@ mod tests {
     }
 
     #[test]
-    fn reserves_color_requests_inside_the_shared_directional_grant() {
-        let main = candidate(Cell256, 2, Current, 900.0);
-        let mirror = candidate(Cell512, 7, Current, 1800.0);
-        let directional = candidate(Cell1024, 10, Current, 4100.0);
+    fn dependency_grants_reserve_current_work_for_color_and_both_shadow_cascades() {
+        let policy = mundus_cook::hlod::forest_tiers::ForestTierPolicy::from_bytes(include_bytes!(
+            "../../../../data/coastal-forest-tiers/settings/forest-tiers.json"
+        ))
+        .unwrap();
+        let grant = policy.max_nodes();
+        let wide_color = candidate(Cell1024, 0, Current, 4100.);
+        let color = (20..60).map(|x| candidate(Cell256, x, Current, 700. + x as f64));
+        let wide_c2 = candidate(Cell1024, 30, Current, 4200.);
+        let c2 = candidate(Cell512, 120, Current, 1800.);
+        let c3 = candidate(Cell512, 121, Current, 2300.);
         let scans = [
             Scan {
-                candidates: vec![main],
+                candidates: std::iter::once(wide_color).chain(color).collect(),
+                ..default()
+            },
+            Scan::default(),
+            Scan {
+                candidates: vec![wide_c2, c2],
                 ..default()
             },
             Scan {
-                candidates: vec![mirror],
-                ..default()
-            },
-            Scan {
-                candidates: vec![directional],
+                candidates: vec![c3],
                 ..default()
             },
         ];
+        let offered = union_views(&scans, &[], grant, |node| {
+            policy.dependency_window([node]).ok()
+        });
+        assert!(offered.contains(&c2.request) && offered.contains(&c3.request));
+        assert!(
+            offered
+                .iter()
+                .any(|r| scans[0].candidates.iter().any(|c| c.request == *r))
+        );
+        assert!(!offered.contains(&wide_color.request));
+        let dependencies = policy
+            .dependency_window(offered.iter().map(|request| request.node))
+            .unwrap();
+        assert_eq!(dependencies.len(), grant);
+    }
+
+    #[test]
+    fn shared_remainder_can_admit_a_wide_root_and_deduplicates_nested_coverage() {
+        let policy = mundus_cook::hlod::forest_tiers::ForestTierPolicy::from_bytes(include_bytes!(
+            "../../../../data/coastal-forest-tiers/settings/forest-tiers.json"
+        ))
+        .unwrap();
+        let wide = candidate(Cell1024, 0, Current, 4100.);
+        let leaf = candidate(Cell256, 0, Current, 700.);
+        let scans = [
+            Scan {
+                candidates: vec![wide, leaf],
+                ..default()
+            },
+            Scan::default(),
+            Scan {
+                candidates: vec![wide],
+                ..default()
+            },
+            Scan {
+                candidates: vec![wide, leaf],
+                ..default()
+            },
+        ];
+        let offered = union_views(&scans, &[], 21, |node| {
+            policy.dependency_window([node]).ok()
+        });
+        assert_eq!(offered, [leaf.request, wide.request]);
         assert_eq!(
-            union_views(&scans, &[], 3),
-            [mirror.request, main.request, directional.request],
+            policy
+                .dependency_window(offered.iter().map(|request| request.node))
+                .unwrap()
+                .len(),
+            21
         );
     }
 
