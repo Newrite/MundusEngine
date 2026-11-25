@@ -21,10 +21,12 @@
       "valley-oak-crown",
       "valley-oak-trunk",
       "woody-alder-trunk",
+      "alpine-snag-trunk",
+      "highland-fir-trunk",
       "coast-spruce-trunk",
       "silver-birch-trunk"
     ],
-    "max_error_texels": 0.5,
+    "max_error_texels": 2.5,
     "prefetch_gpu_bytes": 131072,
     "retain_ready_tiers": true
   },

@@ -62,6 +62,33 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
     stream.publish_test_lod(assets, 0, level);
 }
 
+#[test]
+fn c3_rejects_an_edited_source_or_alternate_until_fresh_geometry_is_published() {
+    for edited_level in [0, 2] {
+        let mut app = App::new();
+        let mut stream = stream();
+        let mut assets = Assets::default();
+        publish(&mut stream, &mut assets, 0);
+        publish(&mut stream, &mut assets, 2);
+        let edited = stream.handle("test", edited_level).unwrap();
+        assert!(stream.rigid_shadow_levels("test").is_some());
+        app.insert_resource(stream)
+            .add_message::<AssetEvent<Mesh>>()
+            .add_systems(PostUpdate, track_shadow_mesh_edits);
+        app.world_mut()
+            .write_message(AssetEvent::Modified { id: edited });
+        app.update();
+        let mut stream = app.world_mut().resource_mut::<MeshStream>();
+        assert!(stream.rigid_shadow_levels("test").is_none());
+        assert_eq!(stream.handle("test", edited_level), Some(edited));
+        publish(&mut stream, &mut assets, edited_level);
+        let fresh = stream.handle("test", edited_level).unwrap();
+        let levels = stream.rigid_shadow_levels("test").unwrap();
+        assert_ne!(fresh, edited);
+        assert!(levels.iter().flatten().any(|&(id, _)| id == fresh));
+    }
+}
+
 impl MeshStream {
     pub(super) fn reconcile(&mut self) {
         self.reconcile_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
@@ -92,6 +119,7 @@ impl MeshStream {
             allocation: Reservation {
                 tier,
                 generation: self.generation,
+                authored_geometry: true,
                 origin: shadow::Owner::Visible,
                 owner: shadow::Owner::Visible,
                 bytes: self.range_size(tier).1,
@@ -140,6 +168,7 @@ impl MeshStream {
                 allocation: Reservation {
                     tier,
                     generation: level as u64 + 1,
+                    authored_geometry: true,
                     origin: shadow::Owner::Visible,
                     owner: shadow::Owner::Visible,
                     bytes,

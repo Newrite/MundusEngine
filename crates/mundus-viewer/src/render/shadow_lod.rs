@@ -33,6 +33,10 @@ struct Candidates {
 pub(super) struct PrepareShadowLods;
 
 pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
+    app.add_systems(
+        PostUpdate,
+        crate::geometry::track_shadow_mesh_edits.after(bevy::asset::AssetEventSystems),
+    );
     crate::geometry::shadow::install(app, &policy);
     app.sub_app_mut(RenderApp)
         .insert_resource(Candidates {

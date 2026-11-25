@@ -4,7 +4,7 @@ pub(crate) mod shadow;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{self, BufWriter, Write},
     num::NonZeroU64,
@@ -73,6 +73,7 @@ struct Reservation {
     tier: Tier,
     generation: u64,
     bytes: u64,
+    authored_geometry: bool,
     origin: shadow::Owner,
     owner: shadow::Owner,
 }
@@ -359,7 +360,23 @@ impl MeshStream {
 
     pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {
         let slot = *self.slots.get(id)?;
-        (self.demand.contains_key(&slot) && self.index.meshes[slot].skin.is_none()).then(|| {
+        if !self.demand.contains_key(&slot) || self.index.meshes[slot].skin.is_some() {
+            return None;
+        }
+        // The authored displacement bounds describe the original bytes at both ends.
+        let authored = self
+            .live
+            .range(
+                Tier { slot, level: 0 }..=Tier {
+                    slot,
+                    level: usize::MAX,
+                },
+            )
+            .map(|(_, loaded)| loaded)
+            .chain(self.retained.get(&slot).map(|entry| &entry.loaded))
+            .chain(self.shadow.confirmed(slot))
+            .all(|loaded| loaded.allocation.authored_geometry);
+        authored.then(|| {
             let [a, b, c] = self.spatial_lods(slot).levels;
             let extra = self.shadow.confirmed(slot).map(|l| {
                 let tier = l.allocation.tier;
@@ -959,6 +976,7 @@ impl MeshStream {
             tier,
             generation: self.generation,
             bytes,
+            authored_geometry: true,
             origin: owner,
             owner,
         };
@@ -1138,6 +1156,47 @@ pub fn update(
     if let Some(err) = geometry.trace_error.take() {
         error!("mesh trace: {err}");
         exit.write(AppExit::error());
+    }
+}
+
+pub(crate) fn track_shadow_mesh_edits(
+    mut events: MessageReader<AssetEvent<Mesh>>,
+    mut stream: ResMut<MeshStream>,
+    mut changed: Local<HashSet<AssetId<Mesh>>>,
+) {
+    changed.clear();
+    changed.extend(events.read().filter_map(|event| match event {
+        AssetEvent::Modified { id } => Some(*id),
+        _ => None,
+    }));
+    if changed.is_empty() {
+        return;
+    }
+    let stream = &mut *stream;
+    if let Some(Job {
+        allocation,
+        stage: Stage::Uploading { mesh, .. },
+        ..
+    }) = &mut stream.job
+        && changed.contains(&mesh.id())
+    {
+        allocation.authored_geometry = false;
+    }
+    for loaded in stream
+        .live
+        .values_mut()
+        .chain(stream.retained.values_mut().map(|entry| &mut entry.loaded))
+        .chain(
+            stream
+                .shadow
+                .loaded
+                .values_mut()
+                .map(|entry| &mut entry.loaded),
+        )
+    {
+        if changed.contains(&loaded.mesh.id()) {
+            loaded.allocation.authored_geometry = false;
+        }
     }
 }
 
