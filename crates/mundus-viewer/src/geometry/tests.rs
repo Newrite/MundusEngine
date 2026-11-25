@@ -1121,7 +1121,7 @@ fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
 }
 
 #[test]
-fn portal_demand_precedes_optional_reads_and_adopts_already_uploading_mesh() {
+fn covered_portal_allows_shadow_prefetch_and_adopts_its_upload() {
     IoTaskPool::get_or_init(TaskPool::default);
     let mut s = stream();
     let mut meshes = Assets::default();
@@ -1136,14 +1136,17 @@ fn portal_demand_precedes_optional_reads_and_adopts_already_uploading_mesh() {
             ..default()
         },
     );
-    s.confirm_test_lod(&mut meshes, 1, 2);
+    let portal_coarse = s.confirm_test_lod(&mut meshes, 1, 2);
     s.failed_detail.insert(1, 0);
     s.shadow.wanted.insert(0, 1);
     s.shadow.admit = true;
     s.schedule();
-    assert!(s.jobs.is_empty(), "unresolved portal still needs LOD0");
-    s.demand.get_mut(&1).unwrap().portal = Some(2);
-    s.schedule();
+    // A failed detail read leaves the portal on confirmed coarse coverage.
+    // The independent caster can use the available slot.
+    assert_eq!(s.selected(1).unwrap().1.id(), portal_coarse);
+    let allocation = &s.only_job().unwrap().allocation;
+    assert_eq!(allocation.tier, Tier { slot: 0, level: 1 });
+    assert_eq!(allocation.owner, shadow::Owner::Shadow);
     let generation = s.generation;
     let mesh = meshes.add(Mesh::from(Cuboid::default()));
     let id = mesh.id();

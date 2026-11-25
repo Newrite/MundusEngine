@@ -4572,6 +4572,7 @@ mod tests {
         use bevy::{
             asset::AssetPlugin,
             camera::Exposure,
+            light::DirectionalLightShadowMap,
             pbr::{OpaqueSnapshot, PlanarWaterCapture, PlanarWaterReceiver},
             window::PrimaryWindow,
         };
@@ -4597,6 +4598,7 @@ mod tests {
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .insert_resource(terrain)
             .init_resource::<Assets<Image>>()
+            .init_resource::<DirectionalLightShadowMap>()
             .insert_resource(Pilot {
                 space: space.into(),
                 pose: crate::pose(pose),
