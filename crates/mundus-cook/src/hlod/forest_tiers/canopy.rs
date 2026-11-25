@@ -254,33 +254,32 @@ pub fn cook_node(
         &mut diagnostics,
         &current,
     )?;
-    // Other packet jobs can publish during the fit. Open a fresh predecessor
-    // so the CAS need only cover the short, authenticated publication window.
-    if !current() {
-        return Err(invalid("canopy tier request changed during fitting"));
-    }
-    let store = open_store()?;
-    if let Some(outcome) = store.reopen_canopy_outcome(source, plan, geometry, grant)? {
-        if !current() {
-            return Err(invalid("canopy tier request changed during cache lookup"));
+    // The fit is pure for this source and recipe. A canonical window can win
+    // the shared marker while our publication is staged, so keep the fitted
+    // mesh and reauthenticate it against each fresh predecessor.
+    let existing = retry_publication(&current, || {
+        let store = open_store()?;
+        if let Some(outcome) = store.reopen_canopy_outcome(source, plan, geometry, grant)? {
+            return Ok(Some(outcome));
         }
-        return Ok(ForestCanopyCooked {
-            outcome,
-            cold: Some(diagnostics),
-        });
-    }
-    store.publish_canopy_if_current(
-        source,
-        plan,
-        geometry,
-        recipe.fingerprint,
-        build,
-        grant,
-        &current,
-    )?;
-    let outcome = open_store()?
-        .reopen_canopy_outcome(source, plan, geometry, grant)?
-        .ok_or_else(|| invalid("canopy outcome missing from its published snapshot"))?;
+        store.publish_canopy_if_current(
+            source,
+            plan,
+            geometry,
+            recipe.fingerprint,
+            build.as_ref(),
+            grant,
+            &current,
+        )?;
+        Ok(None)
+    })?;
+    drop(build);
+    let outcome = match existing {
+        Some(outcome) => outcome,
+        None => open_store()?
+            .reopen_canopy_outcome(source, plan, geometry, grant)?
+            .ok_or_else(|| invalid("canopy outcome missing from its published snapshot"))?,
+    };
     if !current() {
         return Err(invalid("canopy tier request changed during readback"));
     }
@@ -288,6 +287,78 @@ pub fn cook_node(
         outcome,
         cold: Some(diagnostics),
     })
+}
+
+fn retry_publication<T>(
+    current: &impl Fn() -> bool,
+    mut attempt: impl FnMut() -> Result<T, WorldError>,
+) -> Result<T, WorldError> {
+    // Preserve the worker's existing backoff if contention persists. Each
+    // local retry uses the same host staging reservation as the first attempt.
+    let mut retries = 3;
+    loop {
+        if !current() {
+            return Err(invalid("canopy tier request changed before publication"));
+        }
+        match attempt() {
+            Err(WorldError::Io { ref source, .. })
+                if retries > 0 && source.kind() == ErrorKind::WouldBlock =>
+            {
+                retries -= 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use std::{cell::Cell, io::Error};
+
+    use super::*;
+
+    fn predecessor_changed() -> WorldError {
+        io("publication.json", Error::from(ErrorKind::WouldBlock))
+    }
+
+    #[test]
+    fn predecessor_conflict_retries_publication_of_the_same_build() {
+        let payload = [1, 2, 3];
+        let mut attempts = 0;
+        let committed = retry_publication(&|| true, || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(predecessor_changed());
+            }
+            Ok(&payload)
+        })
+        .unwrap();
+        assert!(std::ptr::eq(committed, &payload));
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn persistent_contention_leaves_the_caller_its_backoff_error() {
+        let mut attempts = 0;
+        let result = retry_publication(&|| true, || -> Result<(), WorldError> {
+            attempts += 1;
+            Err(predecessor_changed())
+        });
+        assert!(
+            matches!(result, Err(WorldError::Io { source, .. }) if source.kind() == ErrorKind::WouldBlock)
+        );
+        assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn expired_request_stops_before_retrying_a_publication() {
+        let current = Cell::new(true);
+        let result = retry_publication(&|| current.get(), || -> Result<(), WorldError> {
+            assert!(current.replace(false));
+            Err(predecessor_changed())
+        });
+        assert!(matches!(result, Err(WorldError::Invalid(_))));
+    }
 }
 
 fn checked_slabs<'a>(

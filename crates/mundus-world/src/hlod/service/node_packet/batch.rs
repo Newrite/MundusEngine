@@ -86,7 +86,7 @@ impl NodePacketStore {
         plan: &NodeTierPlan,
         geometry: &ForestGeometry,
         recipe: ResourceFingerprint,
-        canopy: Option<ForestCanopyBuild>,
+        canopy: Option<&ForestCanopyBuild>,
         grant: NodeTierGrant,
         current: impl Fn() -> bool,
     ) -> Result<DeltaPublishStats, WorldError> {
@@ -125,7 +125,7 @@ impl NodePacketStore {
             Some(CanopyProduct {
                 mesh,
                 quality: canopy.quality,
-                source_draws: canopy.source_draws,
+                source_draws: canopy.source_draws.clone(),
             })
         } else {
             if super::fingerprint(&self.derived, &mesh_key)?.is_some() {
