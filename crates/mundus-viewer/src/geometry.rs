@@ -56,6 +56,7 @@ use pipeline::{UploadDiscard, UploadState};
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Demand {
     main: Option<usize>,
+    main_projected: bool,
     portal: Option<usize>,
     spatial: bool,
 }
@@ -872,6 +873,7 @@ impl MeshStream {
         for (&slot, pixels) in &projected.meshes {
             let asset = &self.index.meshes[slot];
             let mut next = Demand {
+                main_projected: pixels.main_room().is_some_and(|size| size > 0),
                 spatial: asset.skin.is_none() && projected.spatial_meshes.contains(&slot),
                 ..default()
             };
@@ -1033,13 +1035,22 @@ impl MeshStream {
                     .then_some(((current.is_some(), d.main.is_none(), slot), d, current))
             })
             .collect();
-        order.sort_unstable_by_key(|(priority, ..)| *priority);
+        let forest_lead = self.has_forest_lead();
+        order.sort_unstable_by_key(|&((covered, portal_only, slot), d, _)| {
+            (
+                covered,
+                portal_only,
+                forest_lead && !covered && !portal_only && !d.main_projected,
+                slot,
+            )
+        });
         let managed_coverage = if let Some(account) = self.memory.clone() {
             let cold_count =
                 order.partition_point(|&((covered, portal_only, _), ..)| !covered && !portal_only);
             self.schedule_coverage_wave(
                 &account,
                 order[..cold_count].iter().map(|&((_, _, slot), ..)| slot),
+                budget,
             );
             if !self.memory_coverage.is_empty() {
                 return;
@@ -1343,11 +1354,13 @@ impl MeshStream {
         &mut self,
         account: &crate::memory::Account,
         cold_slots: impl Iterator<Item = usize>,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
     ) {
         let mut remaining = self.mesh_start_room(ManagedMeshPriority::Coverage);
         let mut missed = Vec::new();
         let mut cost = (0_u64, 0_u64);
         let mut free = account.coverage_free();
+        let mut attempted_lead = false;
         for slot in cold_slots {
             if remaining == 0 {
                 break;
@@ -1367,8 +1380,20 @@ impl MeshStream {
                 && self.start(tier, tier.level, shadow::Owner::Visible, range.clone())
             {
                 remaining -= 1;
-                free = account.coverage_free();
                 self.held.remove(&slot);
+                // Let one real cold admission go first. Give the active coarse
+                // cut one shared turn only while room remains for cold stock.
+                if !attempted_lead && !self.demand[&slot].main_projected {
+                    attempted_lead = true;
+                    if remaining > 1
+                        && self.memory_coverage.is_empty()
+                        && missed.is_empty()
+                        && self.start_forest_lead(budget)
+                    {
+                        remaining -= 1;
+                    }
+                }
+                free = account.coverage_free();
                 continue;
             }
             self.hold(tier);

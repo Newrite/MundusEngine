@@ -101,6 +101,7 @@ struct MaterialGroup {
 pub(super) struct Demand {
     pub(super) models: Vec<(ForestPreparationIntent, HlodNode)>,
     pub(super) slabs: BTreeSet<HlodNode>,
+    pub(super) coarse_nodes: Vec<HlodNode>,
 }
 
 pub(super) struct Inputs<'a> {
@@ -217,6 +218,13 @@ impl Directional {
                             SourceShape::proxies(scope.root, [item.node], input.tiers)
                     {
                         demand.slabs.extend(shape.requests());
+                        if item.node.level() >= HlodLevel::Cell512
+                            && input.tiers.plans.contains_key(&item.node)
+                            && !self.refused.contains_key(&(view.pass, item.node))
+                            && !demand.coarse_nodes.contains(&item.node)
+                        {
+                            demand.coarse_nodes.push(item.node);
+                        }
                     }
                 }
                 let cut = match selection.decision {

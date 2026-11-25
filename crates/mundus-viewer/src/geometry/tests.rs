@@ -54,6 +54,7 @@ fn stream_with_evidence(evidence: Option<(&Path, MeshAttachments)>) -> MeshStrea
             main: Some(0),
             portal: None,
             spatial: false,
+            ..default()
         },
     );
     stream

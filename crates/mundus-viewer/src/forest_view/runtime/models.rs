@@ -25,6 +25,7 @@ use super::canonical::CanonicalSlabs;
 #[derive(Default)]
 pub(super) struct Models {
     nodes: BTreeMap<HlodNode, Node>,
+    directional_lead: Option<HlodNode>,
 }
 
 struct Node {
@@ -165,6 +166,7 @@ impl Models {
     pub(super) fn stage_one(
         &mut self,
         order: impl IntoIterator<Item = HlodNode>,
+        coarse_directional: Vec<HlodNode>,
         room: Entity,
         geometry: &mut MeshStream,
         stream: &mut Stream,
@@ -174,16 +176,38 @@ impl Models {
         commands: &mut Commands,
     ) -> ModelStage {
         let mut progress = ModelStage::default();
-        if let Err(error) = geometry.set_upper_forest_geometry_demand(
+        let lead = coarse_directional.into_iter().find(|node| {
+            self.nodes
+                .get(node)
+                .is_some_and(|model| model.buffers.len() < model.layout.draws.len())
+        });
+        if self.directional_lead != lead {
+            debug!(?lead, "forest directional model lead changed");
+            self.directional_lead = lead;
+        }
+        if let Err(error) = geometry.set_upper_forest_geometry_demand_with_lead(
             self.nodes
                 .values()
                 .flat_map(|node| node.layout.draws.values())
                 .filter_map(|draw| draw.mesh.far_key()),
+            lead.into_iter()
+                .filter_map(|node| self.nodes.get(&node))
+                .flat_map(|model| {
+                    model
+                        .layout
+                        .draws
+                        .iter()
+                        .filter(|(key, _)| !model.buffers.contains_key(*key))
+                        .filter_map(|(_, draw)| draw.mesh.far_key())
+                }),
         ) {
             debug!(%error, "forest runtime geometry demand unavailable");
             return progress;
         }
-        for id in order {
+        for id in lead
+            .into_iter()
+            .chain(order.into_iter().filter(|id| Some(*id) != lead))
+        {
             let Some(node) = self.nodes.get_mut(&id) else {
                 continue;
             };

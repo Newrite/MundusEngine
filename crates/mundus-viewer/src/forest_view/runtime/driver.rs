@@ -421,6 +421,7 @@ fn update(
 
     let mut demand = [Vec::new(), Vec::new()];
     let mut stages = Vec::new();
+    let mut coarse_directional = Vec::new();
     let mut completed = None;
     let mut shadow_roots = BTreeSet::new();
     let frozen_roots: BTreeSet<_> = driver
@@ -505,6 +506,7 @@ fn update(
             for roster in driver.directional.rosters(&visible) {
                 owner.source.share(roster);
             }
+            coarse_directional = shadow_demand.coarse_nodes;
             // A current main request precedes a current mirror request. Both
             // take precedence over speculative requests in either view.
             let mut ordered = demand[0]
@@ -521,12 +523,15 @@ fn update(
                     .filter_map(|(_, _, node)| seen.insert(node).then_some(node)),
             );
             driver.models.resolve_one(
-                stages.iter().filter_map(|&node| {
-                    Some((
-                        node,
-                        driver.canonical.get(&stable_root(node))?.basis()?.clone(),
-                    ))
-                }),
+                coarse_directional
+                    .iter()
+                    .chain(&stages)
+                    .filter_map(|&node| {
+                        Some((
+                            node,
+                            driver.canonical.get(&stable_root(node))?.basis()?.clone(),
+                        ))
+                    }),
                 &tiers,
                 &input.geometry,
                 &input.index,
@@ -612,6 +617,7 @@ fn update(
     );
     let staged = driver.models.stage_one(
         stages,
+        coarse_directional,
         scope.room,
         &mut input.geometry,
         &mut input.stream,

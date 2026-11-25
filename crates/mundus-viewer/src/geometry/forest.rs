@@ -40,6 +40,7 @@ pub(super) struct ForestMeshes {
     pub(super) catalog: Arc<ForestGeometry>,
     wanted: BTreeSet<Tier>,
     upper_wanted: BTreeSet<Tier>,
+    upper_lead: BTreeSet<Tier>,
     failed: BTreeSet<Tier>,
     pub(super) loaded: BTreeMap<Tier, Loaded>,
 }
@@ -74,6 +75,7 @@ impl MeshStream {
             catalog: Arc::new(catalog),
             wanted: BTreeSet::new(),
             upper_wanted: BTreeSet::new(),
+            upper_lead: BTreeSet::new(),
             failed: BTreeSet::new(),
             loaded: BTreeMap::new(),
         });
@@ -116,9 +118,19 @@ impl MeshStream {
         &mut self,
         tiers: impl IntoIterator<Item = ForestMeshKey>,
     ) -> io::Result<()> {
+        self.set_upper_forest_geometry_demand_with_lead(tiers, [])
+    }
+
+    pub(crate) fn set_upper_forest_geometry_demand_with_lead(
+        &mut self,
+        tiers: impl IntoIterator<Item = ForestMeshKey>,
+        lead: impl IntoIterator<Item = ForestMeshKey>,
+    ) -> io::Result<()> {
         let wanted = self.resolve_forest_demand(tiers)?;
+        let mut lead = self.resolve_forest_demand(lead)?;
+        lead.retain(|tier| wanted.contains(tier));
         if let Some(forest) = &mut self.forest {
-            if wanted != forest.upper_wanted
+            if (wanted != forest.upper_wanted || lead != forest.upper_lead)
                 && bevy::log::tracing::enabled!(bevy::log::Level::DEBUG)
             {
                 let ordinary_meshes = self.index.meshes.len();
@@ -129,10 +141,12 @@ impl MeshStream {
                 debug!(
                     added = ?wanted.difference(&forest.upper_wanted).map(describe).collect::<Vec<_>>(),
                     withdrawn = ?forest.upper_wanted.difference(&wanted).map(describe).collect::<Vec<_>>(),
+                    lead = ?lead.iter().map(describe).collect::<Vec<_>>(),
                     "forest runtime mesh tier demand changed"
                 );
             }
             forest.upper_wanted = wanted;
+            forest.upper_lead = lead;
         }
         Ok(())
     }
@@ -314,36 +328,103 @@ impl MeshStream {
         let Some(forest) = self.forest.as_ref() else {
             return;
         };
-        let free = self.free_gpu_bytes();
-        let tier = forest
-            .wanted
+        let tiers = forest
+            .upper_lead
             .iter()
-            .chain(&forest.upper_wanted)
-            .copied()
-            .find_map(|tier| {
-                if self.jobs.contains_key(&tier)
-                    || forest.loaded.contains_key(&tier)
-                    || forest.failed.contains(&tier)
-                {
-                    return None;
-                }
-                let range = self.mesh_range(tier);
-                (range.bytes <= free
-                    && range.read_bound <= self.budgets.read_bytes
-                    && self.device_fits(tier))
-                .then_some((tier, range))
-            });
-        if let Some((tier, range)) = tier {
-            if budget.run(|| Some(self.start(tier, tier.level, Owner::Forest, range))) == Some(true)
-            {
-                debug!(
-                    mesh = %self.asset(tier.slot).id,
-                    level = tier.level,
-                    generation = self.generation,
-                    "forest mesh tier worker admitted"
-                );
-            }
+            .chain(&forest.wanted)
+            .chain(&forest.upper_wanted);
+        if let Some((tier, range)) = self.forest_candidate(forest, tiers) {
+            self.start_forest_candidate(tier, range, budget);
         }
+    }
+
+    pub(super) fn start_forest_lead(
+        &mut self,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
+    ) -> bool {
+        let Some(forest) = self.forest.as_ref() else {
+            return false;
+        };
+        if !self.can_start_mesh(super::ManagedMeshPriority::Ordinary)
+            || forest
+                .upper_lead
+                .iter()
+                .any(|tier| self.jobs.contains_key(tier))
+        {
+            return false;
+        }
+        let Some((tier, range)) = self.forest_candidate(forest, &forest.upper_lead) else {
+            return false;
+        };
+        self.start_forest_candidate(tier, range, budget)
+    }
+
+    pub(super) fn has_forest_lead(&self) -> bool {
+        self.forest.as_ref().is_some_and(|forest| {
+            forest
+                .upper_lead
+                .iter()
+                .any(|tier| !forest.loaded.contains_key(tier) && !forest.failed.contains(tier))
+        })
+    }
+
+    pub(super) fn forest_lead_for_apply(&self) -> Option<Tier> {
+        self.forest
+            .as_ref()?
+            .upper_lead
+            .iter()
+            .copied()
+            .find(|tier| {
+                self.jobs.get(tier).is_some_and(|job| {
+                    matches!(job.stage, Stage::Reading(_) | Stage::Decoded(..))
+                        && !job.stale
+                        && !job.discard_for_backing
+                })
+            })
+    }
+
+    fn forest_candidate<'a>(
+        &self,
+        forest: &ForestMeshes,
+        tiers: impl IntoIterator<Item = &'a Tier>,
+    ) -> Option<(Tier, super::MeshRange)> {
+        let free = self.free_gpu_bytes();
+        tiers.into_iter().copied().find_map(|tier| {
+            if self.jobs.contains_key(&tier)
+                || forest.loaded.contains_key(&tier)
+                || forest.failed.contains(&tier)
+            {
+                return None;
+            }
+            let range = self.mesh_range(tier);
+            (range.bytes <= free
+                && range.read_bound <= self.budgets.read_bytes
+                && self.device_fits(tier))
+            .then_some((tier, range))
+        })
+    }
+
+    fn start_forest_candidate(
+        &mut self,
+        tier: Tier,
+        range: super::MeshRange,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
+    ) -> bool {
+        if budget.run(|| Some(self.start(tier, tier.level, Owner::Forest, range))) != Some(true) {
+            return false;
+        }
+        let lead = self
+            .forest
+            .as_ref()
+            .is_some_and(|forest| forest.upper_lead.contains(&tier));
+        debug!(
+            mesh = %self.asset(tier.slot).id,
+            level = tier.level,
+            generation = self.generation,
+            lead,
+            "forest mesh tier worker admitted"
+        );
+        true
     }
 }
 
@@ -372,7 +453,7 @@ mod tests {
         let vfs = Arc::new(Vfs::new(vec![Mount::packed(&path).unwrap()]));
         let index = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
         IoTaskPool::get_or_init(TaskPool::default);
-        for covered in [false, true] {
+        for (covered, lead) in [(false, false), (true, false), (false, true)] {
             let catalog = ForestGeometry::open(
                 vfs.clone(),
                 index.clone(),
@@ -392,7 +473,16 @@ mod tests {
             let (forest, _) = stream
                 .forest_geometry_variant("valley-oak-crown", HlodLevel::Cell512)
                 .unwrap();
-            stream.set_upper_forest_geometry_demand([forest]).unwrap();
+            let (earlier_key, _) = stream
+                .forest_geometry_variant("coast-spruce-crown", HlodLevel::Cell512)
+                .unwrap();
+            if lead {
+                stream
+                    .set_upper_forest_geometry_demand_with_lead([earlier_key, forest], [forest])
+                    .unwrap();
+            } else {
+                stream.set_upper_forest_geometry_demand([forest]).unwrap();
+            }
             let preparation_slots = stream.mesh_start_room(ManagedMeshPriority::Coverage);
             let ordinary: Vec<_> = index
                 .meshes
@@ -403,12 +493,15 @@ mod tests {
                 .map(|(slot, _)| slot)
                 .collect();
             assert_eq!(ordinary.len(), preparation_slots + 1);
+            let projected = *ordinary.last().unwrap();
+            let broad = ordinary[0];
             let mut meshes = Assets::default();
             for slot in ordinary {
                 stream.demand.insert(
                     slot,
                     Demand {
                         main: Some(0),
+                        main_projected: lead && slot == projected,
                         ..default()
                     },
                 );
@@ -417,7 +510,36 @@ mod tests {
                 }
             }
             stream.schedule();
-            if covered {
+            if lead && preparation_slots >= 4 {
+                let job = &stream.jobs[&forest.tier];
+                let projected = Tier {
+                    slot: projected,
+                    level: stream.coarse(projected),
+                };
+                let broad = Tier {
+                    slot: broad,
+                    level: stream.coarse(broad),
+                };
+                assert_eq!(job.allocation.owner, Owner::Forest);
+                assert_eq!(job.admission_priority, ManagedMeshPriority::Ordinary);
+                assert!(!stream.jobs.contains_key(&earlier_key.tier));
+                assert_eq!(stream.jobs.len(), preparation_slots);
+                assert_eq!(stream.jobs[&projected].allocation.generation, 1);
+                assert_eq!(stream.jobs[&broad].allocation.generation, 2);
+                assert_eq!(job.allocation.generation, 3);
+                assert_eq!(stream.forest_lead_for_apply(), Some(forest.tier));
+                assert_eq!(
+                    stream
+                        .ordered_jobs_for_apply(Some(forest.tier))
+                        .take(3)
+                        .collect::<Vec<_>>(),
+                    [projected, broad, forest.tier]
+                );
+                stream
+                    .set_upper_forest_geometry_demand([earlier_key, forest])
+                    .unwrap();
+                assert!(stream.forest_lead_for_apply().is_none());
+            } else if covered {
                 let job = &stream.jobs[&forest.tier];
                 assert_eq!(job.allocation.owner, Owner::Forest);
                 assert_eq!(job.admission_priority, ManagedMeshPriority::Ordinary);

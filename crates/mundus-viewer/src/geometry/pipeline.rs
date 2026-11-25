@@ -90,14 +90,47 @@ impl Job {
 
 impl MeshStream {
     pub(super) fn ordered_jobs(&self) -> impl Iterator<Item = Tier> + use<> {
+        self.ordered_jobs_for_apply(None)
+    }
+
+    pub(super) fn ordered_jobs_for_apply(
+        &self,
+        forest_lead: Option<Tier>,
+    ) -> impl Iterator<Item = Tier> + use<> {
+        let oldest_cold = forest_lead.and_then(|_| {
+            self.jobs
+                .values()
+                .filter(|job| {
+                    self.is_cold_source(job)
+                        && matches!(job.stage, Stage::Reading(_) | Stage::Decoded(..))
+                })
+                .min_by_key(|job| job.allocation.generation)
+                .map(|job| job.allocation.tier)
+        });
         let mut tiers = [Tier { slot: 0, level: 0 }; 2 * MAX_STAGE_JOBS];
         let queued = &mut tiers[..self.jobs.len()];
         queued
             .iter_mut()
             .zip(self.jobs.keys())
             .for_each(|(out, &tier)| *out = tier);
-        queued.sort_unstable_by_key(|tier| self.jobs[tier].priority_key());
+        queued.sort_unstable_by_key(|tier| {
+            let job = &self.jobs[tier];
+            let apply_order = match forest_lead {
+                // Retire acknowledged inputs before filling freed staging slots.
+                Some(_) if matches!(job.stage, Stage::Uploading { state, .. } if state != UploadState::Waiting) => 0,
+                Some(_) if self.is_cold_source(job) && self.demand.get(&tier.slot).is_some_and(|d| d.main_projected) => 1,
+                Some(_) if Some(*tier) == oldest_cold => 2,
+                Some(lead) if *tier == lead => 3,
+                Some(_) => 4,
+                None => 0,
+            };
+            (apply_order, job.priority_key())
+        });
         tiers.into_iter().take(self.jobs.len())
+    }
+
+    fn is_cold_source(&self, job: &Job) -> bool {
+        job.admission_priority == ManagedMeshPriority::Coverage
     }
 
     pub(super) fn can_start_mesh(&self, priority: ManagedMeshPriority) -> bool {
@@ -262,7 +295,12 @@ impl MeshStream {
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
         new_coverage_after: Option<u64>,
     ) -> io::Result<()> {
-        for tier in self.ordered_jobs() {
+        let forest_lead = if new_coverage_after.is_none() {
+            self.forest_lead_for_apply()
+        } else {
+            None
+        };
+        for tier in self.ordered_jobs_for_apply(forest_lead) {
             if let Some(generation) = new_coverage_after
                 && (self.jobs[&tier].allocation.generation <= generation
                     || self.jobs[&tier].admission_priority != ManagedMeshPriority::Coverage
