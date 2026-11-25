@@ -231,6 +231,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn position_texels_preserve_source_bits_and_grass_coverage_in_vertex_order() {
+        let vertices = [
+            [32_768.25, -0.0, -16.75],
+            [32_768.0, 7.25, -16.75],
+            [32_768.0, -3.5, -18.0],
+        ]
+        .map(|position| Sample {
+            position,
+            normal: [0., 1., 0.],
+            albedo: [0.25, 0.5, 0.75],
+            far_cover: [1., 0., 0.5, 0.25],
+        });
+        let page = Page::new(vertices, vec![0, 1, 2]).unwrap();
+        let image = page.samples.data.as_ref().unwrap();
+        let samples = page.surface_samples();
+        for (index, vertex) in vertices.iter().enumerate() {
+            let texel = &image[16 * index..16 * (index + 1)];
+            assert_eq!(
+                &texel[..12],
+                vertex.position.map(f32::to_le_bytes).as_flattened()
+            );
+            assert_eq!(&texel[12..], &[255, 0, 128, 64]);
+            let (position, albedo) = samples.vertex(index).unwrap();
+            assert_eq!(
+                position.map(f32::to_bits),
+                vertex.position.map(f32::to_bits)
+            );
+            assert_eq!(albedo, vertex.albedo);
+        }
+        assert!(samples.vertex(vertices.len()).is_none());
+    }
+
+    #[test]
     fn page_revisions_follow_their_samples_and_shared_topology() {
         let mut cache = PatchMeshes {
             planar: Some(PlanarRevisions::default()),
@@ -301,8 +334,7 @@ pub struct PatchMesh {
     pub indices: u32,
 }
 
-/// The two immutable RGBA32Uint rows needed to reconstruct the streamed
-/// vertex shader's position and linear albedo using the shared patch mesh.
+/// The streamed image's immutable position and linear albedo rows, in vertex order.
 pub struct SurfaceSamples {
     rows: Box<[u8]>,
 }
@@ -311,25 +343,18 @@ impl SurfaceSamples {
         self.rows.len()
     }
 
-    pub fn vertex(&self, index: usize, ordinal: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    pub fn vertex(&self, index: usize) -> Option<([f32; 3], [f32; 3])> {
         let count = self.rows.len() / 32;
-        let [x, _, z] = ordinal;
-        if index >= count
-            || !(0.0..count as f32).contains(&x)
-            || !(0.0..count as f32).contains(&z)
-            || x.fract() != 0.0
-            || z.fract() != 0.0
-        {
+        if index >= count {
             return None;
         }
-        let read = |texel: usize, channel: usize| {
-            let offset = 16 * texel + 4 * channel;
-            f32::from_le_bytes(self.rows[offset..offset + 4].try_into().unwrap())
+        let read = |texel: usize| {
+            std::array::from_fn(|channel| {
+                let offset = 16 * texel + 4 * channel;
+                f32::from_le_bytes(self.rows[offset..offset + 4].try_into().unwrap())
+            })
         };
-        Some((
-            [read(x as usize, 0), read(index, 1), read(z as usize, 2)],
-            std::array::from_fn(|channel| read(count + index, channel)),
-        ))
+        Some((read(index), read(count + index)))
     }
 }
 
@@ -382,7 +407,7 @@ impl Page {
                     .map(|f| (f.clamp(0.0, 1.0) * 255.0).round() as u8),
             );
             let rows = [
-                [0, p.y.to_bits(), 0, cover],
+                [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), cover],
                 [
                     v.normal[0].to_bits(),
                     v.normal[1].to_bits(),
@@ -410,15 +435,7 @@ impl Page {
             axis.sort_unstable_by(f32::total_cmp);
             axis.dedup_by(|a, b| a.total_cmp(b).is_eq());
         }
-        // The flat mesh stores axis ordinals. Keep the exact source coordinates,
-        // including a shorter final cell and distant origin rounding, once per axis.
-        // Row zero: X lookup in R, per-vertex height in G, Z lookup in B, grass in A.
-        for (axis, values) in axes.iter().enumerate() {
-            for (i, value) in values.iter().enumerate() {
-                let at = i * 16 + axis * 8;
-                data[at..at + 4].copy_from_slice(&value.to_le_bytes());
-            }
-        }
+        // Axis ordinals identify shared patch topology independently of page positions.
         let points: Vec<_> = vertices
             .iter()
             .map(|v| {

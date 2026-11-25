@@ -289,13 +289,6 @@ fn coarse_height_at(xz: vec2<f32>, cell: f32, fine: f32) -> f32 {
     @group(constants::MATERIAL_BIND_GROUP) @binding(107) var grass_gust_sampler: sampler;
 }
 
-@if(WILDERNESS_STREAMED)
-fn streamed_position(grid: vec3<f32>, height: u32) -> vec3<f32> {
-    let x = textureLoad(streamed_samples, vec2(i32(grid.x), 0), 0).x;
-    let z = textureLoad(streamed_samples, vec2(i32(grid.z), 0), 0).z;
-    return bitcast<vec3<f32>>(vec3(x, height, z));
-}
-
 @if(WILDERNESS_STREAMED && !PREPASS_PIPELINE)
 struct StreamedVertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -312,7 +305,7 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) index: u32) -> StreamedVertexOu
     let i = i32(index - mesh[vertex.instance_index].first_vertex_index);
     let source = textureLoad(streamed_samples, vec2(i, 0), 0);
     let model = mesh_functions::get_world_from_local(vertex.instance_index);
-    let position = model * vec4(streamed_position(vertex.position, source.y), 1.0);
+    let position = model * vec4(bitcast<vec3<f32>>(source.xyz), 1.0);
     let normal = bitcast<vec3<f32>>(textureLoad(streamed_samples, vec2(i, 1), 0).xyz);
     let albedo = bitcast<vec3<f32>>(textureLoad(streamed_samples, vec2(i, 2), 0).xyz);
     return StreamedVertexOutput(position_world_to_clip(position.xyz), position,
@@ -325,7 +318,7 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) index: u32) -> StreamedVertexOu
 fn vertex(vertex: Vertex, @builtin(vertex_index) index: u32) -> VertexOutput {
     var out: VertexOutput;
     let i = i32(index - mesh[vertex.instance_index].first_vertex_index);
-    let source = streamed_position(vertex.position, textureLoad(streamed_samples, vec2(i, 0), 0).y);
+    let source = bitcast<vec3<f32>>(textureLoad(streamed_samples, vec2(i, 0), 0).xyz);
     let model = mesh_functions::get_world_from_local(vertex.instance_index);
     out.world_position = model * vec4(source, 1.0);
     out.position = position_world_to_clip(out.world_position.xyz);

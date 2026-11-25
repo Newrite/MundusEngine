@@ -144,14 +144,15 @@ impl TerrainRaySources {
         let surface = page.surface;
         let samples = &surface.ray.as_ref()?.rows;
         let mesh = meshes.get(&surface.geometry.handle)?;
-        let ordinals = mesh
+        let vertex_count = mesh
             .try_attribute(Mesh::ATTRIBUTE_POSITION)
             .ok()?
-            .as_float3()?;
+            .as_float3()?
+            .len();
         let Indices::U32(indices) = mesh.try_indices().ok()? else {
             return None;
         };
-        if ordinals.len() != surface.geometry.vertices as usize
+        if vertex_count != surface.geometry.vertices as usize
             || indices.len() != surface.geometry.indices as usize
         {
             return None;
@@ -167,10 +168,10 @@ impl TerrainRaySources {
                 counter: self.positioned.clone(),
                 bytes,
             };
-            let mut positions = Vec::with_capacity(ordinals.len());
-            let mut albedo = Vec::with_capacity(ordinals.len());
-            for (i, &ordinal) in ordinals.iter().enumerate() {
-                let (p, color) = samples.vertex(i, ordinal)?;
+            let mut positions = Vec::with_capacity(vertex_count);
+            let mut albedo = Vec::with_capacity(vertex_count);
+            for i in 0..vertex_count {
+                let (p, color) = samples.vertex(i)?;
                 positions.push(p);
                 albedo.push(color);
             }

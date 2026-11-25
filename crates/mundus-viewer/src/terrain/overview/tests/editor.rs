@@ -698,36 +698,24 @@ fn brush_publishes_identical_wilderness_samples_on_both_sides_of_a_page_seam() {
         let material = h.f.materials.get(&buffer.material).unwrap();
         let image = h.f.images.get(&material.extension.samples).unwrap();
         let mesh = h.f.meshes.get(&buffer.geometry.handle).unwrap();
-        let positions = mesh
-            .attribute(Mesh::ATTRIBUTE_POSITION)
-            .unwrap()
-            .as_float3()
-            .unwrap();
         let data = image.data.as_ref().unwrap();
         let width = image.width() as usize;
         let sample = |x: usize, row: usize, channel: usize| {
             let offset = ((row * width + x) * 4 + channel) * 4;
             f32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
         };
-        let index = positions
-            .iter()
-            .position(|grid| {
-                sample(grid[0] as usize, 0, 0) == 16.0 && sample(grid[2] as usize, 0, 2) == 8.0
-            })
+        let index = (0..width)
+            .find(|&i| sample(i, 0, 0) == 16.0 && sample(i, 0, 2) == 8.0)
             .unwrap();
         let bevy::mesh::Indices::U32(raster_indices) = mesh.indices().unwrap() else {
             panic!("terrain topology")
         };
         assert_eq!(captured.indices.as_ref(), raster_indices);
-        for (i, p) in positions.iter().enumerate() {
+        assert_eq!(captured.positions.len(), width);
+        for i in 0..width {
             assert_eq!(
                 captured.positions[i].map(f32::to_bits),
-                [
-                    sample(p[0] as usize, 0, 0),
-                    sample(i, 0, 1),
-                    sample(p[2] as usize, 0, 2)
-                ]
-                .map(f32::to_bits)
+                std::array::from_fn(|c| sample(i, 0, c).to_bits())
             );
             assert_eq!(captured.albedo[i], std::array::from_fn(|c| sample(i, 2, c)));
         }
