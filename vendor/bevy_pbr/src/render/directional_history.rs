@@ -1,9 +1,11 @@
 //! Completion of physical stock directional layer writes. Content revisions and
 //! receiver coverage are separate prerequisites for sampling a previous frame.
 use alloc::sync::Arc;
+use bevy_camera::visibility::RenderLayers;
 use bevy_ecs::prelude::{Component, Resource};
 use bevy_math::Vec3;
-use bevy_render::render_resource::TextureId;
+use bevy_platform::time::Instant;
+use bevy_render::{render_resource::TextureId, sync_world::MainEntity};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -14,6 +16,7 @@ use crate::ShadowOverlayView;
 pub struct DirectionalDepthSampling {
     pub texel_size: f32,
     pub dir_to_light: Vec3,
+    pub guarded: bool,
 }
 
 /// A completed, full, direct C2/C3 raster. The producer identifies the retained
@@ -23,6 +26,10 @@ pub struct DirectionalDepthSampling {
 pub struct DirectionalDepthWrite {
     pub producer: ShadowOverlayView,
     pub sampling: DirectionalDepthSampling,
+    pub shared_with: Option<MainEntity>,
+    pub light_layers: RenderLayers,
+    pub content_revision: Option<u64>,
+    pub recorded_at: Instant,
 }
 
 struct Slot {
@@ -127,7 +134,12 @@ mod tests {
             sampling: DirectionalDepthSampling {
                 texel_size: 1.0,
                 dir_to_light: Vec3::Y,
+                guarded: true,
             },
+            shared_with: None,
+            light_layers: RenderLayers::default(),
+            content_revision: Some(1),
+            recorded_at: Instant::now(),
         };
         history.select(target);
         let first = history

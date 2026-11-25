@@ -192,6 +192,8 @@ pub struct Cascade {
     /// This eye's world-space receiver split, in the near/far corner order of
     /// `CameraProjection::get_frustum_corners`. Shared projections retain each eye's own split.
     pub receiver_corners: Option<[Vec3; 8]>,
+    /// Margin added to the producer projection, in texels of the unguarded map.
+    pub receiver_guard_texels: f32,
     /// The transform of the light, i.e. the view to world matrix.
     pub world_from_cascade: Mat4,
     /// The orthographic projection for this cascade.
@@ -259,6 +261,7 @@ impl Cascade {
             clip_from_world,
             clip_from_cascade,
             texel_size,
+            receiver_guard_texels: guard_texels,
             ..self.clone()
         })
     }
@@ -476,6 +479,7 @@ fn cascade_from_bounds(
     Cascade {
         shared_with: None,
         receiver_corners: None,
+        receiver_guard_texels: 0.,
         world_from_cascade,
         clip_from_cascade,
         clip_from_world,

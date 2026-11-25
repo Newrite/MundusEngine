@@ -126,33 +126,32 @@ pub struct StaticShadowViewOffer {
 
 /// Verify the current reciprocal camera owners and their exact render targets.
 pub fn linked_planar_camera(world: &World, primary: Entity, mirror: Entity) -> bool {
-    let Some(link) = world
-        .get::<PlanarWaterReceiver>(primary)
-        .map(|receiver| receiver.0)
-    else {
-        return false;
+    let primary = world.get_entity(primary).ok();
+    let mirror = world.get_entity(mirror).ok();
+    let views = primary.zip(mirror).and_then(|(primary, mirror)| {
+        Some(((primary.get()?, primary.get()?, primary.get()?),
+              (mirror.get()?, mirror.get()?, mirror.get()?)))
+    });
+    views.is_some_and(|(primary, mirror)| linked_planar_views(primary, mirror))
+}
+
+pub(super) fn linked_planar_views(
+    (receiver, primary_view, primary_camera): (&PlanarWaterReceiver, &ExtractedView, &ExtractedCamera),
+    (capture, mirror_view, mirror_camera): (&PlanarWaterCapture, &ExtractedView, &ExtractedCamera),
+) -> bool {
+    let link = receiver.0;
+    let target = crate::opaque_snapshot::eye_target;
+    let owner = |view: &ExtractedView| {
+        let view = view.retained_view_entity;
+        view.auxiliary_entity.is_none().then_some(view.main_entity.id())
     };
-    let target = |camera| {
-        world
-            .get::<ExtractedCamera>(camera)
-            .and_then(crate::opaque_snapshot::eye_target)
-    };
-    let owner = |camera| {
-        let view = world.get::<ExtractedView>(camera)?.retained_view_entity;
-        view.auxiliary_entity
-            .is_none()
-            .then_some(view.main_entity.id())
-    };
-    mirror != primary
-        && world
-            .get::<PlanarWaterCapture>(mirror)
-            .is_some_and(|capture| capture.0 == link)
+    capture.0 == link
         && link.plane_height.is_finite()
         && link.eye != link.mirror
-        && owner(primary) == Some(link.eye)
-        && owner(mirror) == Some(link.mirror)
-        && target(primary) == Some(link.eye_target)
-        && target(mirror) == Some(crate::WaterEyeTarget::Image(link.mirror_target))
+        && owner(primary_view) == Some(link.eye)
+        && owner(mirror_view) == Some(link.mirror)
+        && target(primary_camera) == Some(link.eye_target)
+        && target(mirror_camera) == Some(crate::WaterEyeTarget::Image(link.mirror_target))
 }
 
 /// Resolve the unique current reflected camera of this actual primary view.

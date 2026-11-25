@@ -1111,6 +1111,17 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .exterior_view
         .shadows
         .is_some_and(|s| s.c3_receiver_culling);
+    if let Some(policy) = settings.exterior_view.shadows.and_then(|s| s.cadence) {
+        bevy::pbr::DirectionalCascadeCadence::from(policy).install(&mut app);
+        bevy::pbr::DirectionalCasterContent::register_material::<
+            bevy_wilderness::streamed::SurfaceMaterial,
+        >(&mut app, |surface| {
+            Some(
+                bevy::pbr::DirectionalShadowMaterial::standard(&surface.base)?
+                    .with_image(surface.extension.samples.id()),
+            )
+        });
+    }
     if let Some(lod) = &settings.static_shadow_lod
         && let Some(packet) = &lod.forest_shadow_packet
     {

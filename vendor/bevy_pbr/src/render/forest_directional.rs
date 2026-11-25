@@ -672,6 +672,9 @@ impl PreparedForestDirectional<'_> {
             });
         if result.is_ok() {
             debug_assert_eq!(omitted, self.covered.len());
+            if omitted != self.covered.len() {
+                pass.mark_phase_draw_missing();
+            }
             if self.order == ForestDirectionalOrder::Suffix {
                 record(pass, &self.draws);
             } else {

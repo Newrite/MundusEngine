@@ -181,6 +181,7 @@ pub struct TrackedRenderPass<'a> {
     pass: RenderPass<'a>,
     state: DrawState,
     draw_census: Option<Box<DrawCommandCensus>>,
+    phase_draws_complete: Option<bool>,
     pipeline_binding: PipelineBinding<CachedRenderPipelineId, &'a RenderPipeline>,
     draw_replay: Option<DrawReplay<'a>>,
     pipeline_override: Option<(RenderPipelineId, &'a RenderPipeline)>,
@@ -209,6 +210,7 @@ impl<'a> TrackedRenderPass<'a> {
             },
             pass,
             draw_census: None,
+            phase_draws_complete: None,
             pipeline_binding: PipelineBinding::Immediate,
             draw_replay: None,
             pipeline_override: None,
@@ -234,6 +236,25 @@ impl<'a> TrackedRenderPass<'a> {
     /// Begin a temporary command census on this render pass.
     pub fn start_draw_census(&mut self) {
         self.draw_census = Some(Box::default());
+    }
+
+    /// Require each prepared phase draw to issue its direct commands. Begin
+    /// after initializing the pass census and before rendering the phase.
+    pub fn check_phase_draws(&mut self) {
+        self.draw_census.get_or_insert_with(Box::default);
+        self.phase_draws_complete = Some(true);
+    }
+
+    /// Invalidate a checked phase when a caller-managed replacement could not issue.
+    pub fn mark_phase_draw_missing(&mut self) {
+        if let Some(complete) = &mut self.phase_draws_complete {
+            *complete = false;
+        }
+    }
+
+    /// True when the checked draw outcomes and actual issued commands agree.
+    pub fn phase_draws_complete(&self) -> bool {
+        self.phase_draws_complete == Some(true)
     }
 
     /// Read the current counters without changing an outer observer's lifetime.

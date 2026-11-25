@@ -1,4 +1,5 @@
 use super::spot_shadow_fade::{SpotShadowTarget, VISIBILITY_SHIFT};
+use super::directional_cadence;
 use super::directional_shadow_source::{self, ShadowQueueCoverage, StaticShadowPlans};
 use crate::*;
 use alloc::sync::Arc;
@@ -165,6 +166,7 @@ pub struct GpuDirectionalCascade {
     clip_from_world: Mat4,
     texel_size: f32,
     far_bound: f32,
+    depth_offset: Vec3,
 }
 
 #[derive(Copy, Clone, ShaderType, Default, Debug)]
@@ -1228,6 +1230,22 @@ pub(super) fn stock_shadow_extent(size: u32, maps: usize, layers_per_map: u32) -
     }
 }
 
+struct CameraLights {
+    entity: Entity,
+    gpu: GpuLights,
+    views: Vec<Entity>,
+}
+
+#[derive(SystemParam)]
+pub struct DirectionalCadencePreparation<'w, 's> {
+    policy: Option<Res<'w, DirectionalCascadeCadence>>,
+    caster_content: Option<Res<'w, DirectionalCasterContent>>,
+    cameras: directional_cadence::Cameras<'w, 's>,
+    dirty: ResMut<'w, DirtySpecializations>,
+    camera_lights: Local<'s, Vec<CameraLights>>,
+    claims: Local<'s, Vec<directional_cadence::Claim>>,
+}
+
 pub fn prepare_lights(
     mut commands: Commands,
     (mut stock, stock_budget, history): (
@@ -1300,6 +1318,7 @@ pub fn prepare_lights(
         Query<&mut DirectionalLightViewEntities>,
     ),
     (sorted_cameras, frame): (Res<SortedCameras>, Res<FrameCount>),
+    cadence_inputs: DirectionalCadencePreparation,
     (gpu_preprocessing_support, reuse, lut_reuse, decals): (
         Res<GpuPreprocessingSupport>,
         Option<Res<crate::AtmosphereEnvironmentReuse>>,
@@ -1318,6 +1337,10 @@ pub fn prepare_lights(
         ResMut<SpecializedShadowMaterialPipelineCache>,
     ),
 ) {
+    let DirectionalCadencePreparation {
+        policy, caster_content, cameras: cadence_cameras, dirty: mut dirty_shadows,
+        mut camera_lights, claims: mut directional_claims,
+    } = cadence_inputs;
     if !sorted_cameras
         .0
         .iter()
@@ -1589,6 +1612,17 @@ pub fn prepare_lights(
     }
     let point_texel_scale = point_light_shadow_map.size as f32 / point_size as f32;
     let directional_texel_scale = directional_light_shadow_map.size as f32 / directional_size as f32;
+    let cadence = policy.as_deref().zip(history.as_deref()).map(|(&policy, history)| {
+        directional_cadence::Frame {
+            policy,
+            history,
+            revision: caster_content.as_deref().and_then(DirectionalCasterContent::revision),
+            texture: directional_light_depth_texture.texture.id(),
+            frame: frame.0,
+        }
+    });
+    camera_lights.clear();
+    directional_claims.clear();
 
     if global_clusterable_object_meta.entity_to_index.capacity() < point_light_entities.len() {
         global_clusterable_object_meta
@@ -2128,18 +2162,18 @@ pub fn prepare_lights(
             for (cascade_index, (((cascade, frustum), bound), view_light_entity)) in
                 iter.zip(light_view_entities.iter().copied()).enumerate()
             {
-                gpu_lights.directional_lights[light_index].cascades[cascade_index] =
-                    GpuDirectionalCascade {
-                        clip_from_world: cascade.clip_from_world,
-                        texel_size: cascade.texel_size * directional_texel_scale,
-                        far_bound: *bound,
-                    };
+                gpu_light.cascades[cascade_index] = GpuDirectionalCascade {
+                    clip_from_world: cascade.clip_from_world,
+                    texel_size: cascade.texel_size * directional_texel_scale,
+                    far_bound: *bound,
+                    depth_offset: gpu_light.dir_to_light * light.shadow_depth_bias,
+                };
 
                 if history.is_some() && matches!(cascade_index, 2 | 3) {
-                    let uniform = &gpu_lights.directional_lights[light_index];
                     commands.entity(view_light_entity).insert(DirectionalDepthSampling {
-                        texel_size: uniform.cascades[cascade_index].texel_size,
-                        dir_to_light: uniform.dir_to_light,
+                        texel_size: gpu_light.cascades[cascade_index].texel_size,
+                        dir_to_light: gpu_light.dir_to_light,
+                        guarded: cascade.receiver_guard_texels > 0.,
                     });
                 }
                 let physical_layer = directional_depth_texture_array_index;
@@ -2237,12 +2271,35 @@ pub fn prepare_lights(
                     view_occlusion_culling_lights.push(view_light_entity);
                 }
 
-                // Subsequent views with the same light entity will **NOT** reuse the same shadow map
-                // (Because the cascades are unique to each view)
-                // TODO: Implement GPU culling for shadow passes.
-                shadow_render_phases
-                    .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
-                live_shadow_mapping_lights.insert(retained_view_entity);
+                if cadence.is_some() {
+                    let expected_layer = gpu_light.depth_texture_base_index + cascade_index as u32;
+                    let candidate = directional_cadence::Candidate::new(
+                        cascade,
+                        matches!(cascade_index, 2 | 3)
+                            && expected_layer == physical_layer
+                            && no_indirect_drawing
+                            && !light.occlusion_culling
+                            && !light.volumetric
+                            && light.soft_shadow_size.unwrap_or_default() == 0.,
+                        [light.shadow_depth_bias, light.shadow_normal_bias],
+                        Vec3::from(light.transform.back()),
+                        light_render_layers,
+                    );
+                    directional_claims.push(directional_cadence::Claim {
+                        camera: entity,
+                        camera_index: camera_lights.len(),
+                        view: view_light_entity,
+                        retained: retained_view_entity,
+                        light_index,
+                        layer: physical_layer,
+                        preprocessing: gpu_preprocessing_mode,
+                        candidate,
+                    });
+                } else {
+                    shadow_render_phases
+                        .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
+                    live_shadow_mapping_lights.insert(retained_view_entity);
+                }
             }
         }
 
@@ -2282,8 +2339,7 @@ pub fn prepare_lights(
             }
         }
 
-        commands.entity(entity).insert((
-            ViewShadowBindings {
+        commands.entity(entity).insert(ViewShadowBindings {
                 point_light_depth_texture: point_light_depth_texture.texture.clone(),
                 point_light_depth_texture_view: point_light_depth_texture.default_view.clone(),
                 directional_light_depth_texture: directional_light_depth_texture.texture.clone(),
@@ -2291,10 +2347,54 @@ pub fn prepare_lights(
                 directional_light_depth_texture_view: directional_light_depth_texture
                     .default_view
                     .clone(),
-            },
-            ViewLightEntities {
-                lights: view_lights,
-            },
+            });
+        camera_lights.push(CameraLights { entity, gpu: gpu_lights, views: view_lights });
+    }
+
+    if let Some(cadence) = cadence {
+        directional_claims.sort_unstable_by_key(|claim| (claim.layer, claim.camera_index));
+        let now = bevy_platform::time::Instant::now();
+        for claims in directional_claims.chunk_by(|a, b| a.layer == b.layer) {
+            let decision = cadence.retain(claims, &cadence_cameras, &sorted_cameras, now);
+            for claim in claims {
+                let retained = claim.retained;
+                let cascade = retained.subview_index;
+                if let Ok(write) = &decision {
+                    let camera = &mut camera_lights[claim.camera_index];
+                    let gpu = &mut camera.gpu.directional_lights[claim.light_index].cascades[cascade as usize];
+                    gpu.clip_from_world = Mat4::from_cols_array(&write.producer.clip_from_world.map(f32::from_bits));
+                    gpu.texel_size = write.sampling.texel_size;
+                    gpu.depth_offset = write.sampling.dir_to_light * f32::from_bits(write.producer.depth_bias);
+                    camera.views.retain(|&view| view != claim.view);
+                    commands.entity(claim.view).remove::<(
+                        ShadowView, DirectionalShadowLayer, DirectionalDepthSampling, LightEntity, ExtractedView,
+                    )>();
+                    tracing::debug!(target: "bevy_pbr::directional_cadence",
+                        frame = frame.0, cascade, view = ?write.producer.view,
+                        camera = ?claim.camera, source_frame = write.producer.frame,
+                        action = "reuse", reason = "within_budget", queued = false,
+                        "directional cascade decision");
+                } else {
+                    // A dormant phase has no retained bins or material specialization.
+                    if !shadow_render_phases.contains_key(&retained) {
+                        dirty_shadows.views.insert(retained);
+                    }
+                    shadow_render_phases.prepare_for_new_frame(retained, claim.preprocessing);
+                    live_shadow_mapping_lights.insert(retained);
+                    if matches!(cascade, 2 | 3) {
+                        tracing::debug!(target: "bevy_pbr::directional_cadence",
+                            frame = frame.0, cascade, view = ?claim.view, camera = ?claim.camera,
+                            action = "update", reason = decision.as_ref().err().copied().unwrap_or("update"),
+                            queued = true, "directional cascade decision");
+                    }
+                }
+            }
+        }
+    }
+
+    for CameraLights { entity, gpu: gpu_lights, views } in camera_lights.drain(..) {
+        commands.entity(entity).insert((
+            ViewLightEntities { lights: views },
             ViewLightsUniformOffset {
                 offset: view_gpu_lights_writer.write(&gpu_lights),
                 sky_lights: reuse
@@ -3617,10 +3717,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
     use crate::opaque_snapshot::{PlanarShadowFootprints, planar_shadow_bounds::Footprint};
-    let shared_owner = world.get_resource::<crate::opaque_snapshot::shared_directional::SharedDirectionalPasses>()
-        .is_some_and(|passes| passes.owners.contains_key(&view_light_entity));
+    let shared_pass = world.get_resource::<crate::opaque_snapshot::shared_directional::SharedDirectionalPasses>()
+        .and_then(|passes| passes.owners.get(&view_light_entity));
     // A mirror-only donor footprint cannot restrict a map read by both receivers.
-    let footprint = if shared_owner {
+    let footprint = if shared_pass.is_some() {
         Footprint::Full
     } else {
         world.get_resource::<PlanarShadowFootprints>()
@@ -3669,11 +3769,21 @@ fn view_shadow_pass<const IS_LATE: bool>(
         let candidate = full.then(|| {
             let producer = ShadowOverlayView::current(world, view_light_entity)?;
             let sampling = *world.get::<DirectionalDepthSampling>(view_light_entity)?;
+            let light_layers = world.get::<RenderLayers>(view_light_entity)?.clone();
+            let content_revision = world.get_resource::<DirectionalCasterContent>()
+                .and_then(DirectionalCasterContent::revision)
+                .filter(|_| world.get_resource::<PendingShadowQueues>()
+                    .and_then(|queues| queues.get(&producer.retained))
+                    .is_some_and(|queue| queue.current_frame.is_empty()));
+            let shared_with = shared_pass.and_then(|pass| world.get::<MainEntity>(pass.mirror)).copied();
             (sampling.texel_size.is_finite() && sampling.texel_size > 0.0
                 && sampling.dir_to_light.is_normalized())
-                .then_some(DirectionalDepthWrite { producer, sampling })
+                .then(|| DirectionalDepthWrite { producer, sampling, shared_with, content_revision, light_layers,
+                    recorded_at: bevy_platform::time::Instant::now() })
         }).flatten();
+        let check_content = candidate.as_ref().is_some_and(|write| write.content_revision.is_some());
         history.begin_write(layer.stock_texture, layer.layer, candidate)
+            .map(|ticket| (ticket, check_content))
     });
     if let Some(candidate) = &retention
         && stock_observation.is_none()
@@ -3834,6 +3944,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
         || lattice.is_some() || measure_forest || measure_directional;
     if measure_commands {
         render_pass.start_draw_census();
+    }
+    if history_write.as_ref().is_some_and(|(_, check)| *check) && !observe_items {
+        render_pass.check_phase_draws();
     }
     // An optional static depth seed has already been issued. It is a known
     // fullscreen depth restore, excluded from both mask commands and intervals.
@@ -4038,8 +4151,11 @@ fn view_shadow_pass<const IS_LATE: bool>(
         packet.finish_full_pass(view_light_entity, world.resource::<FrameCount>().0);
     }
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
+    let phase_draws_complete = render_pass.phase_draws_complete();
     drop(render_pass);
-    if result.is_ok() && let Some(complete) = history_write {
+    if result.is_ok() && let Some((complete, check_content)) = history_write
+        && (!check_content || phase_draws_complete)
+    {
         ctx.command_encoder().on_submitted_work_done(move || {
             complete.store(true, core::sync::atomic::Ordering::Release);
         });

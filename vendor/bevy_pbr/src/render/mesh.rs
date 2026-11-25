@@ -41,6 +41,8 @@ pub use static_instances::{
 };
 
 use crate::contact_shadows::ContactShadows;
+use super::directional_caster_content::{Caster, CasterQuery};
+use crate::DirectionalCasterContent;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world, ExtractedSsaoSettings};
 use alloc::sync::Arc;
 use bevy_asset::uuid::Uuid;
@@ -48,7 +50,7 @@ use bevy_asset::{embedded_asset, load_embedded_asset, AssetId, AssetIndex, Asset
 use bevy_camera::visibility::NoCpuCulling;
 use bevy_camera::{
     primitives::Aabb,
-    visibility::{NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange},
+    visibility::{InheritedVisibility, NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange},
     Camera, Projection,
 };
 use bevy_core_pipeline::{
@@ -69,12 +71,12 @@ use bevy_ecs::{
 };
 use bevy_image::TextureFormatPixelInfo;
 use bevy_light::{
-    EnvironmentMapLight, IrradianceVolume, NotShadowCaster, NotShadowReceiver,
+    DirectionalLight, EnvironmentMapLight, IrradianceVolume, NotShadowCaster, NotShadowReceiver,
     ShadowFilteringMethod, TransmittedShadowReceiver,
 };
 use bevy_math::{Affine3, Affine3Ext, Rect, UVec2, Vec3, Vec4};
 use bevy_mesh::{
-    skinning::SkinnedMesh, BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags,
+    morph::MeshMorphWeights, skinning::SkinnedMesh, BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags,
     MeshTag, MeshVertexBufferLayoutRef, VertexAttributeDescriptor,
 };
 use bevy_platform::collections::HashSet;
@@ -2143,6 +2145,12 @@ pub fn extract_meshes_for_gpu_building(
                 Changed<VisibilityRange>,
                 Changed<SkinnedMesh>,
                 Changed<RenderLayers>,
+                Or<(
+                    Changed<InheritedVisibility>,
+                    Changed<StaticMeshInstances>,
+                    Changed<MeshMorphWeights>,
+                    Changed<DirectionalLight>,
+                )>,
             )>,
         >,
     >,
@@ -2180,6 +2188,22 @@ pub fn extract_meshes_for_gpu_building(
     all_meshes_query: Extract<Query<GpuMeshExtractionQuery>>,
     mut removed_meshes_query: Extract<RemovedComponents<Mesh3d>>,
     gpu_culling_query: Extract<Query<(), (With<Camera>, Without<NoIndirectDrawing>)>>,
+    caster_inputs: Extract<Query<CasterQuery>>,
+    (
+        mut removed_inherited_visibility,
+        mut removed_static_instances,
+        mut removed_morph_weights,
+        mut removed_directional_lights,
+        mut removed_global_transforms,
+    ): (
+        Extract<RemovedComponents<InheritedVisibility>>,
+        Extract<RemovedComponents<StaticMeshInstances>>,
+        Extract<RemovedComponents<MeshMorphWeights>>,
+        Extract<RemovedComponents<DirectionalLight>>,
+        Extract<RemovedComponents<GlobalTransform>>,
+    ),
+    mut shadow_content: Option<ResMut<DirectionalCasterContent>>,
+    mut caster_changes: Local<Parallel<Vec<(MainEntity, Option<Caster>)>>>,
     meshes_to_reextract_next_frame: ResMut<MeshesToReextractNextFrame>,
     mut reextract_entities: Local<EntityHashSet>,
     mut potential_reextraction_set: Local<IndexSet<Entity, EntityHash>>,
@@ -2241,11 +2265,17 @@ pub fn extract_meshes_for_gpu_building(
         );
     };
 
+    let track_casters = shadow_content.is_some();
+
     // Find all meshes that have changed, and record information needed to
     // construct the `MeshInputUniform` for them.
     changed_meshes_query.par_iter().for_each_init(
-        || render_mesh_instance_queues.borrow_local_mut(),
-        |queue, query_row| {
+        || (render_mesh_instance_queues.borrow_local_mut(), caster_changes.borrow_local_mut()),
+        |(queue, casters), query_row| {
+            if track_casters {
+                let entity = query_row.0;
+                casters.push((entity.into(), caster_inputs.get(entity).ok().and_then(Caster::observe)));
+            }
             extract_mesh_for_gpu_building(
                 query_row,
                 &render_visibility_ranges,
@@ -2262,6 +2292,23 @@ pub fn extract_meshes_for_gpu_building(
             }
         },
     );
+
+    if let Some(content) = shadow_content.as_deref_mut() {
+        for changes in caster_changes.iter_mut() {
+            for (entity, observation) in changes.drain(..) {
+                content.observe_caster(entity, observation);
+            }
+        }
+        for entity in removed_inherited_visibility.read()
+            .chain(removed_static_instances.read())
+            .chain(removed_morph_weights.read())
+            .chain(removed_directional_lights.read())
+            .chain(removed_global_transforms.read())
+        {
+            content.observe_caster(entity.into(), caster_inputs.get(entity).ok().and_then(Caster::observe));
+        }
+        content.finish_mesh_extraction();
+    }
 
     // Add the entities in the potential reextraction set to the
     // `reextract_entities` list, unless we saw them in the query above.
@@ -2280,6 +2327,9 @@ pub fn extract_meshes_for_gpu_building(
     // Reextract meshes we marked as needing to be reextracted.
     let mut queue = render_mesh_instance_queues.borrow_local_mut();
     for entity in &reextract_entities {
+        if let Some(content) = shadow_content.as_deref_mut() {
+            content.observe_caster((*entity).into(), caster_inputs.get(*entity).ok().and_then(Caster::observe));
+        }
         if let Ok(query_row) = all_meshes_query.get(*entity) {
             extract_mesh_for_gpu_building(
                 query_row,
@@ -2293,6 +2343,9 @@ pub fn extract_meshes_for_gpu_building(
 
     // Also record info about each mesh that became invisible.
     for entity in removed_meshes_query.read() {
+        if let Some(content) = shadow_content.as_deref_mut() {
+            content.observe_caster(entity.into(), caster_inputs.get(entity).ok().and_then(Caster::observe));
+        }
         // Only queue a mesh for removal if we didn't pick it up above.
         // It's possible that a necessary component was removed and re-added in
         // the same frame.

@@ -222,6 +222,8 @@ impl Issued {
                 self.commands += 1;
                 self.merged += u64::from(sources > 1);
                 self.index_references += references;
+            } else {
+                pass.mark_phase_draw_missing();
             }
         }
     }

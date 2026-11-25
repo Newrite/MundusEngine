@@ -768,6 +768,7 @@ fn mark_meshes_as_changed_if_their_materials_changed<M>(
 /// scene.
 fn extract_mesh_materials<M: Material>(
     mut material_instances: ResMut<RenderMaterialInstances>,
+    mut shadow_content: Option<ResMut<crate::DirectionalCasterContent>>,
     changed_meshes_query: Extract<
         Query<
             (Entity, &ViewVisibility, &MeshMaterial3d<M>),
@@ -778,6 +779,9 @@ fn extract_mesh_materials<M: Material>(
     let last_change_tick = material_instances.current_change_tick;
 
     for (entity, view_visibility, material) in &changed_meshes_query {
+        if let Some(content) = shadow_content.as_deref_mut() {
+            content.observe_material::<M>(entity.into(), Some(material.id()));
+        }
         if view_visibility.get() {
             material_instances.instances.insert(
                 entity.into(),
@@ -811,12 +815,18 @@ fn extract_mesh_materials<M: Material>(
 fn early_sweep_material_instances<M>(
     mut material_instances: ResMut<RenderMaterialInstances>,
     mut removed_materials_query: Extract<RemovedComponents<MeshMaterial3d<M>>>,
+    live_materials: Extract<Query<&MeshMaterial3d<M>>>,
+    mut shadow_content: Option<ResMut<crate::DirectionalCasterContent>>,
 ) where
     M: Material,
 {
     let last_change_tick = material_instances.current_change_tick;
 
     for entity in removed_materials_query.read() {
+        if let Some(content) = shadow_content.as_deref_mut() {
+            let material = live_materials.get(entity).ok().map(|material| material.id());
+            content.observe_material::<M>(entity.into(), material);
+        }
         if let Entry::Occupied(occupied_entry) = material_instances.instances.entry(entity.into()) {
             // Only sweep the entry if it wasn't updated this frame.
             if occupied_entry.get().last_change_tick != last_change_tick {

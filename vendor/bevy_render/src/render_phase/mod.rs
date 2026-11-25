@@ -1348,8 +1348,27 @@ where
             let ControlFlow::Continue(include) = replace(render_pass, item, kind) else {
                 return Ok(false);
             };
-            if include && let Some(draw) = draw_functions.get_mut(item.draw_function()) {
-                draw.draw(world, render_pass, view, item)?;
+            if include {
+                let draw = draw_functions.get_mut(item.draw_function());
+                if render_pass.phase_draws_complete() {
+                    let before = render_pass.direct_command_cursor();
+                    let outcome = match draw {
+                        Some(draw) => draw.draw_observed(world, render_pass, view, item)?,
+                        None => DrawOutcome::Unreported,
+                    };
+                    let issued = before.zip(render_pass.direct_command_cursor()).is_some_and(
+                        |((draws, direct, raw), after)| {
+                            after.0 > draws
+                                && after.1.checked_sub(direct) == Some(after.0 - draws)
+                                && after.2 == raw
+                        },
+                    );
+                    if !issued || outcome != DrawOutcome::Success {
+                        render_pass.mark_phase_draw_missing();
+                    }
+                } else if let Some(draw) = draw {
+                    draw.draw(world, render_pass, view, item)?;
+                }
             }
             Ok(true)
         })

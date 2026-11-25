@@ -11,7 +11,9 @@ pub use planar_shadows::{PlanarDonorReport, PlanarShadowFootprints, PlanarSurfac
 pub use planar_surface::PlanarSurfaceSource;
 use bevy_app::{App, Plugin};
 use bevy_asset::{AssetId, AssetServer, embedded_asset};
-use bevy_camera::{Camera3d, Camera3dDepthLoadOp, NormalizedRenderTarget};
+use bevy_camera::{Camera, Camera3d, Camera3dDepthLoadOp, NormalizedRenderTarget, Projection, RenderTarget, visibility::RenderLayers};
+use bevy_light::{Cascades, DirectionalLight, DirectionalLightShadowMap, ShadowFilteringMethod, TransmittedShadowReceiver};
+use bevy_render::{occlusion_culling::OcclusionCulling, view::NoIndirectDrawing};
 use bevy_core_pipeline::{
     FullscreenShader,
     core_3d::{
@@ -108,6 +110,239 @@ impl PlanarBinding {
 
 /// Installs the opt-in half-resolution opaque color/depth pass.
 pub struct OpaqueSnapshotPlugin;
+
+pub(crate) fn install_cadence_guard(app: &mut App) {
+    app.add_systems(
+        bevy_app::PostUpdate,
+        guard_cadence_cascades
+            .in_set(bevy_light::SimulationLightSystems::UpdateDirectionalLightCascades)
+            .after(bevy_light::cascade::build_directional_light_cascades)
+            .after(shared_directional::fit),
+    );
+}
+
+/// Enlarge the actual producer before its frusta, placement cuts, and mesh
+/// visibility are built. `build_directional_light_cascades` starts fresh each frame.
+fn guard_cadence_cascades(
+    policy: Res<crate::DirectionalCascadeCadence>,
+    atlas: Res<DirectionalLightShadowMap>,
+    mut lights: Query<
+        (&DirectionalLight, &mut Cascades, Option<&RenderLayers>),
+        Without<OcclusionCulling>,
+    >,
+    cameras: Query<
+        (
+            Entity,
+            &Camera,
+            &Projection,
+            &RenderTarget,
+            Option<&ShadowFilteringMethod>,
+            Option<&PlanarWaterCapture>,
+            Option<&RenderLayers>,
+        ),
+        (
+            With<Camera3d>,
+            With<NoIndirectDrawing>,
+            Without<OcclusionCulling>,
+        ),
+    >,
+    receivers: Query<&PlanarWaterReceiver>,
+    transmitted: Query<(), With<TransmittedShadowReceiver>>,
+) {
+    let Ok(edge) = u32::try_from(atlas.size) else {
+        return;
+    };
+    if (policy.c2_interval.get() == 1 && policy.c3_interval.get() == 1)
+        || !transmitted.is_empty()
+        || !policy.is_valid()
+    {
+        return;
+    }
+    for (light, mut maps, light_layers) in &mut lights {
+        if !light.shadow_maps_enabled
+            || !bevy_light::shadow_spatial::fixed_directional_shadow_filter(light)
+        {
+            continue;
+        }
+        let supported = |camera: &Camera,
+                         projection: &Projection,
+                         filter: Option<&ShadowFilteringMethod>,
+                         layers: Option<&RenderLayers>| {
+            camera.is_active
+                && camera.sub_camera_view.is_none()
+                && matches!(projection, Projection::Perspective(_))
+                && !matches!(filter, Some(ShadowFilteringMethod::Temporal))
+                && light_layers
+                    .unwrap_or_default()
+                    .intersects(layers.unwrap_or_default())
+        };
+        for (eye, camera, projection, target, filter, capture, layers) in &cameras {
+            if !matches!(target, RenderTarget::Window(_))
+                || capture.is_some()
+                || !supported(camera, projection, filter, layers)
+                || !maps.cascades.get(&eye).is_some_and(|maps| maps.len() == 4)
+            {
+                continue;
+            }
+            for (index, interval) in [(2, policy.c2_interval), (3, policy.c3_interval)] {
+                if interval.get() == 1 {
+                    continue;
+                }
+                let current = &maps.cascades[&eye][index];
+                if current.receiver_corners.is_none() {
+                    continue;
+                }
+                if let Some(peer) = current.shared_with {
+                    let Ok((
+                        _,
+                        camera,
+                        projection,
+                        RenderTarget::Image(image),
+                        filter,
+                        Some(capture),
+                        layers,
+                    )) = cameras.get(peer)
+                    else {
+                        continue;
+                    };
+                    let link = capture.0;
+                    if link.eye != eye
+                        || link.mirror != peer
+                        || !link.plane_height.is_finite()
+                        || image.handle.id() != link.mirror_target
+                        || !receivers.get(eye).is_ok_and(|receiver| receiver.0 == link)
+                        || !supported(camera, projection, filter, layers)
+                    {
+                        continue;
+                    }
+                    let Some(other) = maps.cascades.get(&peer).filter(|m| m.len() == 4) else {
+                        continue;
+                    };
+                    let other = &other[index];
+                    if other.shared_with != Some(eye)
+                        || other.receiver_corners.is_none()
+                        || other.clip_from_world != current.clip_from_world
+                        || other.clip_from_cascade != current.clip_from_cascade
+                        || other.world_from_cascade != current.world_from_cascade
+                        || other.texel_size != current.texel_size
+                    {
+                        continue;
+                    }
+                    let Some(guarded) = current.with_receiver_guard(edge, policy.guard_texels)
+                    else {
+                        continue;
+                    };
+                    let mirror = bevy_light::cascade::Cascade {
+                        receiver_corners: other.receiver_corners,
+                        shared_with: Some(eye),
+                        ..guarded.clone()
+                    };
+                    maps.cascades.get_mut(&eye).unwrap()[index] = guarded;
+                    maps.cascades.get_mut(&peer).unwrap()[index] = mirror;
+                } else if let Some(guarded) = current.with_receiver_guard(edge, policy.guard_texels)
+                {
+                    maps.cascades.get_mut(&eye).unwrap()[index] = guarded;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cadence_guard_preserves_near_maps_and_requires_both_shared_eyes() {
+    use bevy_asset::Handle;
+    use bevy_ecs::system::RunSystemOnce;
+    use bevy_light::cascade::Cascade;
+    use core::num::NonZeroU32;
+
+    let mut world = World::new();
+    world.insert_resource(DirectionalLightShadowMap { size: 1024 });
+    world.insert_resource(crate::DirectionalCascadeCadence {
+        c2_interval: NonZeroU32::MIN,
+        c3_interval: NonZeroU32::new(4).unwrap(),
+        max_age_seconds: 1.,
+        max_sun_error_texels: 1.,
+        guard_texels: 16.,
+    });
+    let eye = world.spawn((Camera3d::default(), NoIndirectDrawing)).id();
+    let image = Handle::<Image>::default();
+    let mirror = world
+        .spawn((
+            Camera3d::default(),
+            NoIndirectDrawing,
+            RenderTarget::Image(image.clone().into()),
+        ))
+        .id();
+    let link = PlanarWaterLink {
+        eye,
+        mirror,
+        eye_target: WaterEyeTarget::Window(Entity::PLACEHOLDER),
+        mirror_target: image.id(),
+        plane_height: 0.,
+        revision: 1,
+    };
+    world.entity_mut(eye).insert(PlanarWaterReceiver(link));
+    world.entity_mut(mirror).insert(PlanarWaterCapture(link));
+    let maps = |paired| Cascades {
+        cascades: [(eye, mirror, Vec3::Y), (mirror, eye, -Vec3::Y)]
+            .map(|(camera, peer, point)| {
+                let mut maps = vec![
+                    Cascade {
+                        receiver_corners: Some([point; 8]),
+                        texel_size: 1.,
+                        ..Default::default()
+                    };
+                    4
+                ];
+                if paired {
+                    maps[3].shared_with = Some(peer);
+                }
+                (camera, maps)
+            })
+            .into_iter()
+            .collect(),
+    };
+    let sun = world
+        .spawn((
+            DirectionalLight {
+                shadow_maps_enabled: true,
+                ..Default::default()
+            },
+            maps(false),
+        ))
+        .id();
+    world.run_system_once(guard_cadence_cascades).unwrap();
+    let current = &world.get::<Cascades>(sun).unwrap().cascades;
+    assert_eq!(current[&eye][3].receiver_guard_texels, 16.);
+    assert_eq!(current[&mirror][3].receiver_guard_texels, 0.);
+    assert!(
+        current[&eye][..3]
+            .iter()
+            .all(|c| c.receiver_guard_texels == 0.)
+    );
+    world.entity_mut(sun).insert(maps(true));
+    world.run_system_once(guard_cadence_cascades).unwrap();
+    let current = &world.get::<Cascades>(sun).unwrap().cascades;
+    let (a, b) = (&current[&eye][3], &current[&mirror][3]);
+    assert_eq!(
+        (a.receiver_guard_texels, b.receiver_guard_texels),
+        (16., 16.)
+    );
+    assert_eq!(a.clip_from_world, b.clip_from_world);
+    assert_ne!(a.receiver_corners, b.receiver_corners);
+    world.entity_mut(sun).insert(maps(true));
+    world
+        .entity_mut(mirror)
+        .insert(ShadowFilteringMethod::Temporal);
+    world.run_system_once(guard_cadence_cascades).unwrap();
+    let current = &world.get::<Cascades>(sun).unwrap().cascades;
+    assert!(
+        [eye, mirror]
+            .iter()
+            .all(|eye| current[eye][3].receiver_guard_texels == 0.)
+    );
+}
 
 /// Use the host's GPU budget for opaque exports and temporal backing.
 pub fn set_reflection_export_budget(app: &mut App, budget: DedicatedGpuBudget) {

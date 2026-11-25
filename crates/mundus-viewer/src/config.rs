@@ -462,11 +462,36 @@ pub struct ExteriorShadows {
     pub cascade_count: usize,
     pub first_cascade_far_meters: f32,
     pub c3_receiver_culling: bool,
+    pub(crate) cadence: Option<CascadeCadence>,
     pub hardware_2x2_main_eye: bool,
     pub(crate) local_lod_error_texels: f32,
     pub(crate) directional_lod_error_texels: f32,
     pub(crate) forest_hlod: Option<DirectionalForestHlod>,
     pub(crate) mixed_local_seed: Option<MixedLocalSeed>,
+}
+
+/// Refresh policy for guarded exterior C2 and C3 maps. An interval of one keeps
+/// the corresponding cascade on its ordinary current-frame projection.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CascadeCadence {
+    c2_interval: NonZeroU32,
+    c3_interval: NonZeroU32,
+    max_age_seconds: f32,
+    max_sun_error_texels: f32,
+    guard_texels: f32,
+}
+
+impl From<CascadeCadence> for bevy::pbr::DirectionalCascadeCadence {
+    fn from(policy: CascadeCadence) -> Self {
+        Self {
+            c2_interval: policy.c2_interval,
+            c3_interval: policy.c3_interval,
+            max_age_seconds: policy.max_age_seconds,
+            max_sun_error_texels: policy.max_sun_error_texels,
+            guard_texels: policy.guard_texels,
+        }
+    }
 }
 
 /// Calibration of the admitted static work and per-frame seed build cost.
@@ -494,6 +519,7 @@ impl Default for ExteriorShadows {
             cascade_count: bevy::pbr::MAX_CASCADES_PER_LIGHT,
             first_cascade_far_meters: 40.0,
             c3_receiver_culling: false,
+            cadence: None,
             hardware_2x2_main_eye: false,
             local_lod_error_texels: 0.5,
             directional_lod_error_texels: 0.5,
@@ -1505,6 +1531,14 @@ impl Overrides {
         }
         if let Some(shadows) = settings.exterior_view.shadows {
             let max_cascades = bevy::pbr::MAX_CASCADES_PER_LIGHT;
+            if let Some(cadence) = shadows.cadence {
+                if shadows.cascade_count != 4 {
+                    return Err("exterior_shadows.cadence requires four cascades".into());
+                }
+                if !bevy::pbr::DirectionalCascadeCadence::from(cadence).is_valid() {
+                    return Err("exterior_shadows.cadence max_age_seconds, max_sun_error_texels and guard_texels must be finite and positive".into());
+                }
+            }
             if !(1..=max_cascades).contains(&shadows.cascade_count) {
                 return Err(format!(
                     "exterior_shadows.cascade_count must be between 1 and {max_cascades}"
@@ -2204,6 +2238,51 @@ mod tests {
         }
         for value in ["0", "-1", "1.5", "1e100", "null"] {
             assert!(parse(&format!(r#"{{"terrain_edit_capture_budget_us":{value}}}"#)).is_err());
+        }
+    }
+
+    #[test]
+    fn exterior_cadence_is_opt_in_and_rejects_invalid_history_limits() {
+        let settings = |exterior_shadows: serde_json::Value| {
+            let json = serde_json::json!({ "exterior_shadows": exterior_shadows });
+            Overrides::from_json(json.to_string().as_bytes())?.resolve(None, false, false)
+        };
+        assert!(
+            settings(serde_json::json!({}))
+                .unwrap()
+                .exterior_view
+                .shadows
+                .unwrap()
+                .cadence
+                .is_none()
+        );
+        let policy = serde_json::json!({
+            "c2_interval": 1, "c3_interval": 4, "max_age_seconds": 0.1,
+            "max_sun_error_texels": 0.5, "guard_texels": 16.0
+        });
+        let shadows = settings(serde_json::json!({ "cascade_count": 4, "cadence": policy }))
+            .unwrap()
+            .exterior_view
+            .shadows
+            .unwrap();
+        let cadence = bevy::pbr::DirectionalCascadeCadence::from(shadows.cadence.unwrap());
+        assert_eq!(
+            (cadence.c2_interval.get(), cadence.c3_interval.get()),
+            (1, 4)
+        );
+        assert!(settings(serde_json::json!({ "cascade_count": 2, "cadence": policy })).is_err());
+        for field in [
+            "c2_interval",
+            "c3_interval",
+            "max_age_seconds",
+            "max_sun_error_texels",
+            "guard_texels",
+        ] {
+            let mut invalid = policy.clone();
+            invalid[field] = 0.into();
+            assert!(
+                settings(serde_json::json!({ "cascade_count": 4, "cadence": invalid })).is_err()
+            );
         }
     }
 

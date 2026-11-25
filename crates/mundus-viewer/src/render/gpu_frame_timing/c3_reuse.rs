@@ -574,6 +574,7 @@ mod tests {
             clip_from_cascade: projection,
             clip_from_world: projection * Mat4::from_translation(-position),
             texel_size: 1.,
+            receiver_guard_texels: 0.,
             receiver_corners: Some(std::array::from_fn(|i| {
                 Vec3::new(
                     if i & 1 == 0 { -1024. } else { 1024. },

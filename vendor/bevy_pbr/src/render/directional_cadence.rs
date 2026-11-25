@@ -1,0 +1,301 @@
+//! Selects which far layers can retain their previous physical depth.
+
+use bevy_app::App;
+use bevy_camera::visibility::RenderLayers;
+use bevy_ecs::{prelude::*, schedule::ScheduleLabel};
+use bevy_light::{ShadowFilteringMethod, cascade::Cascade};
+use bevy_math::{Mat4, UVec2, Vec3};
+use bevy_platform::time::Instant;
+use bevy_render::{
+    RenderApp,
+    batching::gpu_preprocessing::GpuPreprocessingMode,
+    camera::{ExtractedCamera, SortedCameras},
+    render_resource::TextureId,
+    view::{ExtractedView, RetainedViewEntity},
+};
+use core::num::NonZeroU32;
+
+use crate::{
+    DirectionalCasterContent, DirectionalDepthHistory, DirectionalDepthWrite, PlanarWaterCapture,
+    PlanarWaterReceiver, render::directional_shadow_source::linked_planar_views,
+};
+
+/// Cadence of the ordinary far directional maps. One requests a new map each
+/// frame. A deadline or incompatible content overrides a scheduled hold.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct DirectionalCascadeCadence {
+    pub c2_interval: NonZeroU32,
+    pub c3_interval: NonZeroU32,
+    pub max_age_seconds: f32,
+    pub max_sun_error_texels: f32,
+    pub guard_texels: f32,
+}
+
+impl DirectionalCascadeCadence {
+    pub fn install(self, app: &mut App) {
+        if !self.is_valid() {
+            return;
+        }
+        app.insert_resource(self);
+        crate::opaque_snapshot::install_cadence_guard(app);
+        DirectionalCasterContent::install(app);
+        if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            render
+                .insert_resource(self)
+                .init_resource::<DirectionalDepthHistory>();
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.max_age_seconds.is_finite()
+            && self.max_age_seconds > 0.
+            && self.max_sun_error_texels.is_finite()
+            && self.max_sun_error_texels > 0.
+            && self.guard_texels.is_finite()
+            && self.guard_texels > 0.
+    }
+
+    fn period(self, cascade: u32) -> u32 {
+        match cascade {
+            2 => self.c2_interval.get(),
+            3 => self.c3_interval.get(),
+            _ => 1,
+        }
+    }
+}
+
+/// One actual camera claim on a layer, including claims which cannot hold it.
+pub(super) struct Claim {
+    pub camera: Entity,
+    pub camera_index: usize,
+    pub view: Entity,
+    pub retained: RetainedViewEntity,
+    pub light_index: usize,
+    pub layer: u32,
+    pub preprocessing: GpuPreprocessingMode,
+    pub candidate: Option<Candidate>,
+}
+
+pub(super) struct Candidate {
+    pub receivers: [Vec3; 8],
+    pub clip: Mat4,
+    pub peer: Option<Entity>,
+    pub bias: [f32; 2],
+    pub direction: Vec3,
+    pub light_layers: RenderLayers,
+}
+
+impl Candidate {
+    pub fn new(
+        cascade: &Cascade,
+        guarded: bool,
+        bias: [f32; 2],
+        direction: Vec3,
+        light_layers: &RenderLayers,
+    ) -> Option<Self> {
+        if !guarded || cascade.receiver_guard_texels <= 0. || !direction.is_normalized() {
+            return None;
+        }
+        Some(Self {
+            receivers: cascade.receiver_corners?,
+            clip: cascade.clip_from_world,
+            peer: cascade.shared_with,
+            bias,
+            direction,
+            light_layers: light_layers.clone(),
+        })
+    }
+}
+
+type CameraInfo<'a> = (
+    &'a ExtractedView,
+    &'a ExtractedCamera,
+    Option<&'a PlanarWaterReceiver>,
+    Option<&'a PlanarWaterCapture>,
+    Option<&'a ShadowFilteringMethod>,
+);
+
+pub(super) type Cameras<'w, 's> = Query<'w, 's, CameraInfo<'static>>;
+
+pub(super) struct Frame<'a> {
+    pub policy: DirectionalCascadeCadence,
+    pub history: &'a DirectionalDepthHistory,
+    pub revision: Option<u64>,
+    pub texture: TextureId,
+    pub frame: u32,
+}
+
+impl Frame<'_> {
+    pub fn retain(
+        &self,
+        claims: &[Claim],
+        cameras: &Cameras,
+        sorted: &SortedCameras,
+        now: Instant,
+    ) -> Result<DirectionalDepthWrite, &'static str> {
+        let primary = claims.last().ok_or("unowned_layer")?;
+        let cascade = primary.retained.subview_index;
+        let period = self.policy.period(cascade);
+        if period <= 1 || self.frame % period == u32::from(cascade == 3) {
+            return Err("scheduled_update");
+        }
+        let revision = self.revision.ok_or("content_unavailable")?;
+        let write = self
+            .history
+            .completed(self.texture, primary.layer)
+            .ok_or("depth_unavailable")?;
+        if !write.sampling.guarded {
+            return Err("unguarded_depth");
+        }
+        let age = self.frame.wrapping_sub(write.producer.frame);
+        if age == 0
+            || age >= period
+            || now
+                .saturating_duration_since(write.recorded_at)
+                .as_secs_f32()
+                > self.policy.max_age_seconds
+        {
+            return Err("age_limit");
+        }
+        if write.content_revision != Some(revision) {
+            return Err("caster_change");
+        }
+        if write.producer.retained != primary.retained {
+            return Err("different_writer");
+        }
+        let (primary_view, primary_camera, receiver, capture, _) = cameras
+            .get(primary.camera)
+            .map_err(|_| "camera_unavailable")?;
+        if capture.is_some()
+            || primary_camera.schedule != bevy_core_pipeline::schedule::Core3d.intern()
+        {
+            return Err("camera_ownership");
+        }
+        let peer = match claims {
+            [single] if single.candidate.as_ref().is_some_and(|c| c.peer.is_none()) => None,
+            [mirror, primary] => {
+                let (mirror_view, mirror_camera, _, capture, _) = cameras
+                    .get(mirror.camera)
+                    .map_err(|_| "camera_unavailable")?;
+                let (Some(receiver), Some(capture), Some(main), Some(reflected)) = (
+                    receiver,
+                    capture,
+                    primary.candidate.as_ref(),
+                    mirror.candidate.as_ref(),
+                ) else {
+                    return Err("unproved_shared_layer");
+                };
+                let Some(peer) = mirror.retained.auxiliary_entity else {
+                    return Err("camera_ownership");
+                };
+                if mirror.retained.main_entity != primary.retained.main_entity
+                    || mirror.retained.subview_index != cascade
+                    || main.peer != Some(peer.id())
+                    || reflected.peer != primary.retained.auxiliary_entity.map(|entity| entity.id())
+                    || main.clip != reflected.clip
+                    || mirror_camera.schedule != primary_camera.schedule
+                    || !linked_planar_views(
+                        (receiver, primary_view, primary_camera),
+                        (capture, mirror_view, mirror_camera),
+                    )
+                    || !sorted
+                        .0
+                        .windows(2)
+                        .any(|p| p[0].entity == mirror.camera && p[1].entity == primary.camera)
+                {
+                    return Err("unproved_shared_layer");
+                }
+                Some(peer)
+            }
+            _ => return Err("competing_layer_writers"),
+        };
+        if write.shared_with != peer {
+            return Err("shared_family_changed");
+        }
+
+        let clip = Mat4::from_cols_array(&write.producer.clip_from_world.map(f32::from_bits));
+        for claim in claims {
+            let candidate = claim.candidate.as_ref().ok_or("coverage_unavailable")?;
+            let (view, _, _, _, filtering) = cameras
+                .get(claim.camera)
+                .map_err(|_| "camera_unavailable")?;
+            let filter_texels = match filtering.copied().unwrap_or_default() {
+                ShadowFilteringMethod::Hardware2x2 => 1.,
+                ShadowFilteringMethod::Gaussian => 3.,
+                ShadowFilteringMethod::Temporal => return Err("unsupported_filter"),
+            };
+            if candidate.bias.map(f32::to_bits)
+                != [write.producer.depth_bias, write.producer.normal_bias]
+            {
+                return Err("bias_changed");
+            }
+            if candidate.light_layers != write.light_layers {
+                return Err("light_layers_changed");
+            }
+            if !covers(
+                clip,
+                UVec2::new(view.viewport.z, view.viewport.w),
+                candidate,
+                &write,
+                filter_texels,
+            ) {
+                return Err("receiver_guard");
+            }
+            if !within_sun_error(
+                clip,
+                candidate.direction,
+                &write,
+                self.policy.max_sun_error_texels,
+            ) {
+                return Err("sun_drift");
+            }
+        }
+        Ok(write)
+    }
+}
+
+fn depth_span(clip: Mat4) -> f32 {
+    Vec3::new(clip.x_axis.z, clip.y_axis.z, clip.z_axis.z).length_recip()
+}
+
+fn covers(
+    clip: Mat4,
+    viewport: UVec2,
+    candidate: &Candidate,
+    old: &DirectionalDepthWrite,
+    filter_texels: f32,
+) -> bool {
+    if viewport.min_element() == 0 {
+        return false;
+    }
+    let corners = candidate.receivers;
+    let pixel = corners[4].distance(corners[7]) / viewport.x as f32
+        + corners[4].distance(corners[5]) / viewport.y as f32;
+    let texel = old.sampling.texel_size;
+    let bias = candidate.bias[0].abs() + candidate.bias[1].abs() * texel;
+    let margin_xy =
+        2. * (pixel + bias + filter_texels * texel) / (old.producer.size[0] as f32 * texel);
+    let margin_z = (pixel + bias) / depth_span(clip);
+    corners.iter().all(|&corner| {
+        let p = clip.transform_point3(corner);
+        p.x.abs() <= 1. - margin_xy
+            && p.y.abs() <= 1. - margin_xy
+            && p.z >= margin_z
+            && p.z <= 1. - margin_z
+    })
+}
+
+fn within_sun_error(clip: Mat4, direction: Vec3, old: &DirectionalDepthWrite, limit: f32) -> bool {
+    let previous = old.sampling.dir_to_light;
+    if previous == direction {
+        return true;
+    }
+    // Estimate the displacement in capture texels. At low elevation a small
+    // angular step can move a long shadow, so reduce the permitted step there.
+    let vertical = previous.y.abs().min(direction.y.abs());
+    let displacement = previous.cross(direction).length() * depth_span(clip)
+        / (old.sampling.texel_size * vertical);
+    previous.y.signum() == direction.y.signum()
+        && previous.dot(direction) > 0.
+        && displacement <= limit
+}

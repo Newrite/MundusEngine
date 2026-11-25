@@ -154,7 +154,11 @@ fn prepare(
         let (view, target, projection, filter, jitter, resolution) =
             cameras.get(camera).ok()?;
         let (light, sun_transform, config, cascades) = lights.get(sun).ok()?;
-        if cascades.is_shared(camera, 3) {
+        // A retained producer needs casters throughout its padded projection.
+        // Withhold current-split geometry from both simulation and render-side pruning.
+        if cascades.is_shared(camera, 3)
+            || cascades.cascades.get(&camera)?.get(3)?.receiver_guard_texels > 0.
+        {
             return None;
         }
         let geometry = view_geometry(
