@@ -1,5 +1,7 @@
 # Engineering
 
+Start with the [repository overview](README.md). Follow the map to the relevant crate, then its local source README. The [current state](docs/STATE.md) identifies deferred work and the scope of existing evidence.
+
 - Read the relevant code and docs; understand contracts, responsibilities, and ownership.
 - Reassess architecture as requirements and implementation evolve. Fix underlying design problems before adding workarounds. Refactoring, redesigns, dependency replacement, and forks are allowed.
 - Prefer the smallest coherent solution over the smallest diff. Reuse existing logic, remove real duplication, and avoid speculative abstractions.
