@@ -5,8 +5,8 @@ use bevy::{
     diagnostic::FrameCount,
     math::{Affine3A, Vec3A},
     pbr::{
-        ExtractedPointLight, LightEntity, LocalShadowGroupCommands, Shadow,
-        StaticMeshInstanceBuffers, StaticMeshShadowLods,
+        ExtractedPointLight, LightEntity, LocalShadowGroupCommands, PrepareLocalShadowGeometry,
+        Shadow, StaticMeshInstanceBuffers, StaticMeshShadowLods,
     },
     platform::collections::{HashMap, HashSet},
     prelude::*,
@@ -63,6 +63,7 @@ pub(crate) fn install(app: &mut App, budget_texels: f32) {
             prepare
                 .after(RenderSystems::Prepare)
                 .after(super::PrepareShadowLods)
+                .after(super::products::PublishCompactShadow)
                 .before(RenderSystems::Render),
         );
 }
@@ -103,9 +104,11 @@ fn prepare(
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
     mut choices: ResMut<StaticMeshShadowLods>,
+    mut compact: PrepareLocalShadowGeometry,
     mut casters: ResMut<Casters>,
 ) {
     choices.begin_if_needed(frame.0);
+    compact.begin(frame.0);
     let Casters {
         budget_texels,
         requested,
@@ -126,28 +129,22 @@ fn prepare(
             continue;
         };
         choices.add_view(entity);
-        for ((batch, _), bin) in &phase.non_mesh_items {
+        for ((batch, key), bin) in &phase.non_mesh_items {
             if !commands.is_group(batch.draw_function) {
                 continue;
             }
             for &main in bin.entities.keys() {
-                let Some(group) = groups.local_shadow_group(main) else {
-                    continue;
-                };
+                let preferred = groups.local_shadow_group(main).and_then(|group| {
                 requested.insert(group.source.mesh);
-                let Some(levels) = source.get(&group.source.mesh) else {
-                    continue;
-                };
-                let Some(error_limit) = allowed_error(
+                let levels = source.get(&group.source.mesh)?;
+                let error_limit = allowed_error(
                     view,
                     light.shadow_map_near_z,
                     &group.aabb,
                     &group.world_from_local,
                     group.max_scale,
                     *budget_texels,
-                ) else {
-                    continue;
-                };
+                )?;
                 let mut fallback_level = levels.source_level;
                 for &(level, target, error) in &levels.resident {
                     if f64::from(error) > error_limit {
@@ -170,11 +167,11 @@ fn prepare(
                         break;
                     }
                 }
-                if let Some(level) = levels.preferred_alternate(error_limit)
-                    && level != fallback_level
-                {
-                    choices.try_insert_compact_caster_group(entity, main, &group, level);
-                }
+                levels.preferred_alternate(error_limit).filter(|&level| level != fallback_level)
+                });
+                compact.prepare(
+                    entity, main, batch, key, preferred, &choices, &groups, &meshes, &allocator,
+                );
             }
         }
     }

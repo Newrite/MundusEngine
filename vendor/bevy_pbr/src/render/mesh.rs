@@ -4,7 +4,7 @@ mod paired_cards;
 mod compact_shadow;
 pub use compact_shadow::{
     CompactShadowCertificate, CompactShadowGeometry, CompactShadowKey, CompactShadowLayout, CompactShadowTier,
-    CompactShadowStats,
+    CompactShadowStats, LocalShadowGeometry, PrepareLocalShadowGeometry, PreparedLocalShadowGeometry, ReadyCompactShadow,
 };
 mod masked_shadow;
 mod planar_lods;
@@ -4941,9 +4941,8 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
             .filter(|_| (direct || LOCAL_GROUP) && matches!(item.extra_index(),
                 PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_)))
             .map(|owner| owner.into_inner());
-        let preferred = if LOCAL_GROUP && compact.is_some() {
-            lods.as_deref().and_then(|choices|
-                choices.compact_caster_tier(view, item.main_entity(), &params.7, &materials))
+        let local = if LOCAL_GROUP {
+            compact.and_then(|owner| owner.local_choice(frame.0, view, item, &params.7))
         } else {
             None
         };
@@ -4974,9 +4973,11 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                 }
                 let mut geometry = alternate
                     .or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
-                geometry.compact = compact.select(
-                    view, geometry.id, preferred, geometry.mesh, item, &materials, &prepared, pipelines,
-                );
+                geometry.compact = if LOCAL_GROUP {
+                    local.and_then(|selection| compact.bind_local(view, geometry.id, selection, pipelines))
+                } else {
+                    compact.select(view, geometry.id, geometry.mesh, item, &materials, &prepared, pipelines)
+                };
                 Some(geometry)
             },
             |mesh, elements, instances, compact_tier| {

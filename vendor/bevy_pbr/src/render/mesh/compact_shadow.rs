@@ -1,10 +1,15 @@
 //! Exact rigid depth streams shared by direct stock shadow views.
 use super::*;
+mod local;
 use bevy_ecs::entity::EntityHashMap;
 use bevy_mesh::VertexBufferLayout;
 use bevy_render::{
     dedicated_memory::{DedicatedGpuBudget, DedicatedGpuReservation},
     erased_render_asset::ErasedRenderAssets,
+};
+pub use local::{
+    LocalShadowGeometry, PrepareLocalShadowGeometry, PreparedLocalShadowGeometry,
+    ReadyCompactShadow,
 };
 
 /// Attribute contract of a certified rigid caster product.
@@ -120,6 +125,7 @@ pub struct CompactShadowGeometry {
     observed: Parallel<Observed>,
     frame: u64,
     demanded: HashSet<CompactShadowKey>,
+    local: local::LocalGeometry,
     stats: [CompactShadowStats; 2],
     draws: EntityHashMap<[CompactShadowStats; 2]>,
     backing_bytes: u64,
@@ -136,17 +142,25 @@ impl CompactShadowGeometry {
             observed: default(),
             frame: 0,
             demanded: default(),
+            local: default(),
             stats: default(),
             draws: default(),
             backing_bytes: 0,
         }
     }
-    pub(crate) fn prepared_variant(&self, stock: CachedRenderPipelineId, layout: CompactShadowLayout) -> Option<CachedRenderPipelineId> {
-        self.variants.get(&(stock,layout)).copied().flatten()
+    pub(crate) fn prepared_variant(
+        &self,
+        stock: CachedRenderPipelineId,
+        layout: CompactShadowLayout,
+    ) -> Option<CachedRenderPipelineId> {
+        self.variants.get(&(stock, layout)).copied().flatten()
     }
 
     pub fn demanded(&self) -> impl Iterator<Item = CompactShadowKey> + '_ {
-        self.demanded.iter().copied()
+        self.demanded
+            .iter()
+            .chain(self.local.demand.difference(&self.demanded))
+            .copied()
     }
     pub fn stats(&self, layout: CompactShadowLayout) -> CompactShadowStats {
         self.stats[layout as usize]
@@ -249,24 +263,25 @@ impl CompactShadowGeometry {
         true
     }
 
-    pub(super) fn select<'w>(
-        &'w self,
-        view: Entity,
+    fn resolve(
+        &self,
         effective: AssetId<Mesh>,
         preferred: Option<(AssetId<Mesh>, usize)>,
         mesh: &RenderMesh,
-        item: &Shadow,
+        entity: MainEntity,
+        batch: &ShadowBatchSetKey,
         materials: &RenderMaterialInstances,
         prepared: &ErasedRenderAssets<PreparedMaterial>,
-        pipelines: &'w PipelineCache,
-    ) -> Option<CompactDraw<'w>> {
+        pipelines: &PipelineCache,
+        demand: impl FnMut(CompactShadowKey),
+    ) -> Option<ReadyCompactShadow> {
         let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info else {
             return None;
         };
         if !compatible_static_layout(mesh, mesh) {
             return None;
         }
-        let material = materials.mesh_material(item.main_entity())?;
+        let material = materials.mesh_material(entity)?;
         if material.type_id() != TypeId::of::<StandardMaterial>() {
             return None;
         }
@@ -274,7 +289,7 @@ impl CompactShadowGeometry {
         let layout = match material.properties.alpha_mode {
             AlphaMode::Opaque
                 if opaque_material_binding(
-                    item.batch_set_key.material_bind_group_index,
+                    batch.material_bind_group_index,
                     material.binding.group.0,
                 ) =>
             {
@@ -282,14 +297,13 @@ impl CompactShadowGeometry {
             }
             AlphaMode::Mask(_)
                 if material.standard_shadow_mask().is_some()
-                    && item.batch_set_key.material_bind_group_index
-                        == Some(material.binding.group.0) =>
+                    && batch.material_bind_group_index == Some(material.binding.group.0) =>
             {
                 CompactShadowLayout::PositionUv
             }
             _ => return None,
         };
-        let stock = item.batch_set_key.pipeline;
+        let stock = batch.pipeline;
         let variant_key = (stock, layout);
         let Some(variant) = self.variants.get(&variant_key) else {
             self.observed.scope(|s| {
@@ -297,37 +311,88 @@ impl CompactShadowGeometry {
             });
             return None;
         };
-        let pipeline = pipelines.get_render_pipeline((*variant)?)?;
+        let cached = (*variant)?;
+        let pipeline = pipelines.get_render_pipeline(cached)?;
         let exact = CompactShadowKey {
             mesh: effective,
             layout,
             tier: CompactShadowTier::Exact,
         };
-        let (key, cert, allocation) = choose_tier(
-            exact,
-            preferred,
+        let (key, cert, allocation) = choose_tier(exact, preferred, demand, |key| {
+            let &cert = self.aliases.get(&key)?;
+            if key.tier == CompactShadowTier::Exact && cert.indices != count {
+                return None;
+            }
+            let allocation = self.allocations.get(&key.backing(cert)?)?;
+            Some((key, cert, allocation))
+        })?;
+        Some(ReadyCompactShadow {
+            key,
+            certificate: cert,
+            cached,
+            pipeline: pipeline.id(),
+            buffer: allocation.buffer.id(),
+        })
+    }
+
+    pub(super) fn select<'w>(
+        &'w self,
+        view: Entity,
+        effective: AssetId<Mesh>,
+        mesh: &RenderMesh,
+        item: &Shadow,
+        materials: &RenderMaterialInstances,
+        prepared: &ErasedRenderAssets<PreparedMaterial>,
+        pipelines: &'w PipelineCache,
+    ) -> Option<CompactDraw<'w>> {
+        let ready = self.resolve(
+            effective,
+            None,
+            mesh,
+            item.main_entity(),
+            &item.batch_set_key,
+            materials,
+            prepared,
+            pipelines,
             |key| {
                 self.observed.scope(|s| {
                     s.demand.insert(key);
                 })
             },
-            |key| {
-                let &cert = self.aliases.get(&key)?;
-                if key.tier == CompactShadowTier::Exact && cert.indices != count {
-                    return None;
-                }
-                let allocation = self.allocations.get(&key.backing(cert)?)?;
-                Some((key, cert, allocation))
-            },
         )?;
+        self.bind(view, item.batch_set_key.pipeline, ready, pipelines)
+    }
+
+    fn ready_allocation(&self, ready: ReadyCompactShadow) -> Option<&Allocation> {
+        if self.aliases.get(&ready.key) != Some(&ready.certificate) {
+            return None;
+        }
+        let allocation = self
+            .allocations
+            .get(&ready.key.backing(ready.certificate)?)?;
+        (allocation.buffer.id() == ready.buffer).then_some(allocation)
+    }
+
+    fn bind<'w>(
+        &'w self,
+        view: Entity,
+        stock: CachedRenderPipelineId,
+        ready: ReadyCompactShadow,
+        pipelines: &'w PipelineCache,
+    ) -> Option<CompactDraw<'w>> {
+        let allocation = self.ready_allocation(ready)?;
+        let pipeline = pipelines.get_render_pipeline(ready.cached)?;
+        if pipeline.id() != ready.pipeline {
+            return None;
+        }
         Some(CompactDraw {
-            mesh: key.mesh,
-            tier: cert.tier,
+            mesh: ready.key.mesh,
+            tier: ready.certificate.tier,
             view,
             stock,
             pipeline,
             allocation,
-            layout,
+            layout: ready.key.layout,
             observed: &self.observed,
         })
     }
@@ -438,7 +503,7 @@ pub(crate) fn cleanup(
             }
         }
     }
-    for key in &owner.demanded {
+    for key in owner.demanded.iter().chain(&owner.local.demand) {
         if let Some(&cert) = owner.aliases.get(key)
             && let Some(id) = key.backing(cert)
             && let Some(entry) = owner.allocations.get_mut(&id)

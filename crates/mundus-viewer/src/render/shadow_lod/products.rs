@@ -1,4 +1,4 @@
-//! Prepare exact compact streams in response to real stock shadow submissions.
+//! Prepare compact streams for physical local groups and observed stock shadow draws.
 
 use std::{collections::HashMap, fs, io, path::PathBuf};
 
@@ -21,6 +21,9 @@ use crate::{
     memory::{Account, BackingKind, Consumer, Lease, Memory},
     stream::Stream,
 };
+
+#[derive(SystemSet, Clone, Debug, Eq, PartialEq, Hash)]
+pub(super) struct PublishCompactShadow;
 
 pub(crate) fn install(app: &mut App, paths: Paths) {
     app.world_mut()
@@ -46,6 +49,7 @@ pub(crate) fn install(app: &mut App, paths: Paths) {
         .add_systems(
             Render,
             publish
+                .in_set(PublishCompactShadow)
                 .after(RenderSystems::Prepare)
                 .before(RenderSystems::Render),
         );
