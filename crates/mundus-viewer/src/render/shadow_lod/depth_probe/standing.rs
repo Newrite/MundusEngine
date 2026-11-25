@@ -27,6 +27,7 @@ struct StandingShot {
     path: PathBuf,
     requested_row: Option<u64>,
     scoped_receiver: bool,
+    wait_reported: bool,
 }
 
 pub(super) fn install(app: &mut App, path: PathBuf) {
@@ -37,8 +38,10 @@ pub(super) fn install(app: &mut App, path: PathBuf) {
     app.insert_resource(StandingShot {
         path,
         requested_row: None,
+        wait_reported: false,
         scoped_receiver: has_fixture
-            && std::env::var_os("MUNDUS_C3_RECEIVER_SCOPED_CAPTURE").as_deref() == Some("1".as_ref()),
+            && std::env::var_os("MUNDUS_C3_RECEIVER_SCOPED_CAPTURE").as_deref()
+                == Some("1".as_ref()),
     })
     .add_systems(
         Update,
@@ -104,19 +107,35 @@ fn request(
     }
     // After the startup material shot, its retained generation is historical.
     // Only a live witness can relax the ordinary material streaming gate.
-    let live_material = coverage.as_deref().filter(|p| {
-        p.is_material_witness() && !p.witness_captured()
-    });
-    let scoped = shot.scoped_receiver && (route.material_witness().is_none() || live_material.is_some());
+    let live_material = coverage
+        .as_deref()
+        .filter(|p| p.is_material_witness() && !p.witness_captured());
+    let scoped =
+        shot.scoped_receiver && (route.material_witness().is_none() || live_material.is_some());
     // Request evidence for this eye while other assets stream. The rendered
     // receiver/control depths, HDR colors and physical C3 write establish the result.
     if scoped {
+        let room = stream.ready_forest_room(&pilot.space, eye);
+        let coverage = terrain.startup_coverage(&pilot.space, transform.translation);
+        let material_ready = live_material.is_none_or(|p| p.target_generation().is_some());
         if route.receiver_fixture().is_none()
             || !optics.is_active
-            || stream.ready_forest_room(&pilot.space, eye).is_none()
-            || !terrain.startup_coverage(&pilot.space, transform.translation).ready
-            || live_material.is_some_and(|p| p.target_generation().is_none())
+            || room.is_none()
+            || !coverage.ready
+            || !material_ready
         {
+            if !shot.wait_reported {
+                shot.wait_reported = true;
+                info!(
+                    flight_row = row,
+                    ?eye,
+                    active = optics.is_active,
+                    ?room,
+                    ?coverage,
+                    material_ready,
+                    "scoped C3 receiver awaiting coverage"
+                );
+            }
             return;
         }
     } else if !meshes.settled()
