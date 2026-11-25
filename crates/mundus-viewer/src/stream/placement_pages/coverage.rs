@@ -11,9 +11,15 @@ pub(in crate::stream) struct ViewSettings {
     pub mirror_height: Option<f32>,
     pub sun: Option<([f32; 3], f32)>,
     pub proposed_sun: Option<[f32; 3]>,
-    pub motion_sun_far: Option<f32>,
+    pub motion_sun: Option<MotionSunCoverage>,
     pub shadow_map_size: usize,
     pub all: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::stream) struct MotionSunCoverage {
+    pub receiver_far: f32,
+    pub sample_cascade_far: f32,
 }
 
 struct Frustum {
@@ -126,7 +132,7 @@ impl Volume {
         pose: Pose,
         settings: ViewSettings,
         local_lights: &[Bounds],
-        limit: Option<f32>,
+        limit: Option<MotionSunCoverage>,
     ) -> Self {
         let camera = crate::transform(pose);
         let make = |eye| {
@@ -134,11 +140,13 @@ impl Volume {
             let shadow = settings.sun.map(|(rays, distance)| {
                 let far = distance.min(settings.far);
                 let slope_y = f64::from((PerspectiveProjection::default().fov * 0.5).tan());
-                let span = f64::from(far) * (1. + 2. * slope_y * (1. + f64::from(settings.aspect)));
+                let sample_far = limit.map_or(far, |limit| limit.sample_cascade_far);
+                let span = f64::from(sample_far)
+                    * (1. + 2. * slope_y * (1. + f64::from(settings.aspect)));
                 // Cover cascade stabilization, the normal bias, and the stock
                 // shadow filter footprint at the most distant split.
                 let margin = 16. * span / settings.shadow_map_size.max(1) as f64;
-                let receiver_far = limit.map_or(far, |limit| far.min(limit));
+                let receiver_far = limit.map_or(far, |limit| far.min(limit.receiver_far));
                 DirectionalReceivers {
                     view: Frustum::new(eye, settings.aspect, receiver_far),
                     rays: DVec3::from_array(rays.map(f64::from)),
@@ -379,7 +387,7 @@ mod tests {
             mirror_height: None,
             sun: None,
             proposed_sun: None,
-            motion_sun_far: None,
+            motion_sun: None,
             all: false,
         }
     }
@@ -392,12 +400,39 @@ mod tests {
             ..settings()
         };
         let full = Volume::new(Pose::IDENTITY, settings, &[]);
-        let motion = Volume::with_receiver_limit(Pose::IDENTITY, settings, &[], Some(200.));
+        let motion = Volume::with_receiver_limit(
+            Pose::IDENTITY,
+            settings,
+            &[],
+            Some(MotionSunCoverage {
+                receiver_far: 200.,
+                sample_cascade_far: 400.,
+            }),
+        );
         let distant_caster = cube([-600., 0., -400.]);
         assert!(full.includes(distant_caster));
         assert!(!motion.includes(distant_caster));
         assert!(motion.includes(cube([-600., 0., -40.])));
         assert!(motion.includes(cube([0., 0., -400.])));
+    }
+
+    #[test]
+    fn motion_padding_includes_the_blended_cascade_without_the_far_cascade_halo() {
+        let settings = ViewSettings {
+            sun: Some(([1., 0., 0.], 5800.)),
+            ..settings()
+        };
+        let limit = MotionSunCoverage {
+            receiver_far: 200.,
+            sample_cascade_far: 1100.,
+        };
+        let motion = Volume::with_receiver_limit(Pose::IDENTITY, settings, &[], Some(limit));
+        assert!(motion.includes(cube([-1200., 0., -212.])));
+
+        let behind_eye = cube([-1200., 0., 50.]);
+        assert!(!motion.includes(behind_eye));
+        let full = Volume::new(Pose::IDENTITY, settings, &[]);
+        assert!(full.includes(behind_eye));
     }
 
     fn cube(center: [f32; 3]) -> Bounds {

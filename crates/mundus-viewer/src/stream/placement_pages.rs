@@ -2,7 +2,7 @@ use super::*;
 mod authored;
 mod coverage;
 pub(crate) mod shadow_visibility;
-pub(in crate::stream) use coverage::ViewSettings;
+pub(in crate::stream) use coverage::{MotionSunCoverage, ViewSettings};
 use mundus_world::Pose;
 use std::{
     cmp::Reverse,
@@ -1107,7 +1107,7 @@ impl PageRoom {
             return false;
         }
         let mut covering = demand.required.iter().chain(&demand.pending_sun).copied();
-        let Some(receiver_limit) = self.motion_sun_far() else {
+        let Some(receiver_limit) = self.motion_sun() else {
             return covering.all(|index| self.prepared(index));
         };
         self.prepared_in_receiver_volume(covering, || {
@@ -1125,20 +1125,20 @@ impl PageRoom {
     }
 
     pub(super) fn covered_motion_pose(&self, pose: Pose) -> bool {
-        self.covered_pose_through(pose, self.motion_sun_far())
+        self.covered_pose_through(pose, self.motion_sun())
     }
 
-    pub(super) fn motion_sun_far(&self) -> Option<f32> {
+    pub(super) fn motion_sun(&self) -> Option<MotionSunCoverage> {
         let settings = self.demand.as_ref()?.settings;
         if self.main_ready_once && !settings.all {
-            settings.motion_sun_far
+            settings.motion_sun
         } else {
             None
         }
     }
 
     fn motion_demand(&self) -> Option<(coverage::Volume, Option<coverage::Volume>)> {
-        let receiver_limit = self.motion_sun_far()?;
+        let receiver_limit = self.motion_sun()?;
         let demand = self.demand.as_ref()?;
         let volume = |pose| {
             coverage::Volume::with_receiver_limit(
@@ -1151,7 +1151,7 @@ impl PageRoom {
         Some((volume(demand.pose), demand.attempted.map(volume)))
     }
 
-    fn covered_pose_through(&self, pose: Pose, receiver_limit: Option<f32>) -> bool {
+    fn covered_pose_through(&self, pose: Pose, receiver_limit: Option<MotionSunCoverage>) -> bool {
         let Ok((settings, cached)) = self.pose_coverage(pose) else {
             return false;
         };
@@ -1195,7 +1195,7 @@ impl PageRoom {
         pose: Pose,
     ) -> Result<MissingPlacementPages, PlacementCoverageBlocker> {
         let (settings, cached) = self.pose_coverage(pose)?;
-        let receiver_limit = self.motion_sun_far();
+        let receiver_limit = self.motion_sun();
         let volume = coverage::Volume::with_receiver_limit(
             pose,
             settings,
@@ -2246,7 +2246,7 @@ mod tests {
                     mirror_height: None,
                     sun: Some((authored.direction, authored.shadow_distance)),
                     proposed_sun: room.sun_updates.proposed_direction(),
-                    motion_sun_far: None,
+                    motion_sun: None,
                     shadow_map_size: 2048,
                     all: false,
                 },
@@ -2382,7 +2382,7 @@ mod tests {
             mirror_height: None,
             sun: None,
             proposed_sun: None,
-            motion_sun_far: None,
+            motion_sun: None,
             shadow_map_size: 2048,
             all: false,
         };
@@ -2964,7 +2964,7 @@ mod tests {
                 mirror_height: None,
                 sun: None,
                 proposed_sun: None,
-                motion_sun_far: None,
+                motion_sun: None,
                 shadow_map_size: 2048,
                 all: false,
             },

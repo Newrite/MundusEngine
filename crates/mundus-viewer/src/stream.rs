@@ -454,7 +454,7 @@ impl Resident {
     }
 
     fn motion_view(&self) -> Option<RoomView> {
-        if self.pages.as_ref().and_then(PageRoom::motion_sun_far).is_some() {
+        if self.pages.as_ref().and_then(PageRoom::motion_sun).is_some() {
             self.prepared_view()
         } else {
             self.ready_view()
@@ -3081,12 +3081,15 @@ pub fn stream_spaces(
             .filter(|sun| shadow_override.unwrap_or(sun.shadows))
             .map(|sun| (sun.direction, sun.shadow_distance));
         // In a settled room C0 and C1 protect the nearby receivers during
-        // motion. Current C2+ casters continue streaming in the full demand.
-        let motion_sun_far = sun
+        // motion. Those receivers can also sample C2 in the split overlap.
+        let motion_sun = sun
             .and(room.sun)
             .and_then(|sun| cascades.get(sun).ok())
             .and_then(|cascades| match cascades.bounds.as_slice() {
-                [_, second, _, ..] => Some(*second),
+                [_, second, third, ..] => Some(placement_pages::MotionSunCoverage {
+                    receiver_far: *second,
+                    sample_cascade_far: *third,
+                }),
                 _ => None,
             });
         // A portal destination can become the main eye on this very step.
@@ -3104,7 +3107,7 @@ pub fn stream_spaces(
                 all,
                 mirror_height,
                 proposed_sun: room.sun_updates.proposed_direction(),
-                motion_sun_far,
+                motion_sun,
                 shadow_map_size,
             },
         );
