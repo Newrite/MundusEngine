@@ -16,7 +16,7 @@ use wgpu::{IndexFormat, QuerySet, RenderPass};
 use bevy_log::trace;
 
 mod fragment_counts;
-pub use fragment_counts::{FragmentClasses, FragmentCounts, FragmentSegments};
+pub use fragment_counts::{FragmentClasses, FragmentCounts, FragmentDrawRole, FragmentSegments};
 mod pipeline_binding;
 use pipeline_binding::PipelineBinding;
 
@@ -253,10 +253,22 @@ impl<'a> TrackedRenderPass<'a> {
         census.fragment_segments = Some(Box::new(segments));
     }
 
-    pub fn begin_fragment_proxy_suffix(&mut self) {
-        if let Some(segments) = self.draw_census.as_mut().and_then(|census|census.fragment_segments.as_mut()) {
-            segments.proxy_suffix(&mut self.pass);
-        }
+    /// Attribute only the physical draws inside this scope to a forest proxy.
+    pub fn with_forest_proxy_draws(&mut self, draw: impl FnOnce(&mut Self)) {
+        let set_role = |pass: &mut Self, role| {
+            if let Some(segments) = pass
+                .draw_census
+                .as_mut()
+                .and_then(|c| c.fragment_segments.as_mut())
+            {
+                core::mem::replace(&mut segments.role, role)
+            } else {
+                FragmentDrawRole::Stock
+            }
+        };
+        let previous = set_role(self, FragmentDrawRole::ForestProxy);
+        draw(self);
+        set_role(self, previous);
     }
 
     pub fn finish_fragment_segments(&mut self) -> Option<FragmentCounts> {

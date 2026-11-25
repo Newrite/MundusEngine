@@ -1230,8 +1230,25 @@ where
         view: Entity,
         mut filter: impl FnMut(&BPI, PreparedBinnedItemKind) -> ControlFlow<(), bool>,
     ) -> Result<bool, DrawError> {
+        self.render_with_replacements(render_pass, world, view, |_, item, kind| filter(item, kind))
+    }
+
+    /// Visit prepared items in physical order, allowing the callback to record
+    /// replacements into this pass before deciding whether to draw the item.
+    /// The callback runs under the draw-function lock and must not acquire it.
+    pub fn render_with_replacements<'w>(
+        &self,
+        render_pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        mut replace: impl FnMut(
+            &mut TrackedRenderPass<'w>,
+            &BPI,
+            PreparedBinnedItemKind,
+        ) -> ControlFlow<(), bool>,
+    ) -> Result<bool, DrawError> {
         self.with_prepared_draws(world, |draw_functions, item, kind| {
-            let ControlFlow::Continue(include) = filter(item, kind) else {
+            let ControlFlow::Continue(include) = replace(render_pass, item, kind) else {
                 return Ok(false);
             };
             if include && let Some(draw) = draw_functions.get_mut(item.draw_function()) {

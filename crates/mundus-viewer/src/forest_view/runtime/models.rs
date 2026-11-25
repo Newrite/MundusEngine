@@ -204,7 +204,7 @@ impl Models {
                     draw,
                     &node.layout,
                     room,
-                    key.indices.get(),
+                    key,
                     mesh,
                     material,
                     true,

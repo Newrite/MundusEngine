@@ -24,6 +24,8 @@ use std::sync::{
 
 /// Shared model storage, equivalent to the current ordinary canonical rows.
 pub struct ForestDirectionalModel {
+    /// Stable authored mesh variant and material content witness for sampled comparisons.
+    pub authored_binding: u64,
     pub storage: MainEntity,
     pub source: OpaqueShadowSource,
     pub poses: Weak<[Affine3A]>,
@@ -139,6 +141,27 @@ mod tests {
     use super::ForestDirectionalReceipt;
 
     #[test]
+    fn each_cohort_replaces_its_first_physical_member_and_preserves_interleaved_stock() {
+        use super::{
+            ForestDirectionalOrder,
+            ForestPlacement::{Omit, Proxy, Stock},
+        };
+        let phase = [Some(1), None, Some(0), Some(1), None, Some(0)];
+        let encode = |order: ForestDirectionalOrder| {
+            let mut emitted = [false; 2];
+            phase.map(|member| order.placement(member, &mut emitted))
+        };
+        assert_eq!(
+            encode(ForestDirectionalOrder::Anchored),
+            [Proxy(1), Stock, Proxy(0), Omit, Stock, Omit]
+        );
+        assert_eq!(
+            encode(ForestDirectionalOrder::Suffix),
+            [Omit, Stock, Omit, Omit, Stock, Omit]
+        );
+    }
+
+    #[test]
     fn late_completion_cannot_reactivate_a_refused_cut() {
         let receipt = ForestDirectionalReceipt::default();
         receipt.record(u32::MAX);
@@ -151,6 +174,33 @@ mod tests {
 
         receipt.record(1);
         assert_eq!(receipt.frame(), Some(1));
+    }
+}
+
+/// Functional control for comparing two recording orders of the same prepared cut.
+#[derive(Resource, Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForestDirectionalOrder {
+    #[default]
+    Anchored,
+    Suffix,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ForestPlacement {
+    Stock,
+    Omit,
+    Proxy(usize),
+}
+
+impl ForestDirectionalOrder {
+    fn placement(self, cohort: Option<usize>, emitted: &mut [bool]) -> ForestPlacement {
+        match cohort {
+            None => ForestPlacement::Stock,
+            Some(i) if self == Self::Anchored && !core::mem::replace(&mut emitted[i], true) => {
+                ForestPlacement::Proxy(i)
+            }
+            Some(_) => ForestPlacement::Omit,
+        }
     }
 }
 
@@ -226,6 +276,11 @@ impl ForestDirectionalCuts {
             replay,
             stamp,
             covered: MainEntityHashMap::default(),
+            cohorts: Vec::new(),
+            order: world
+                .get_resource::<ForestDirectionalOrder>()
+                .copied()
+                .unwrap_or_default(),
             draws: Vec::new(),
             receipts: Vec::new(),
             stock_indices: 0,
@@ -313,10 +368,12 @@ impl ForestDirectionalCuts {
                                 )
                             })
                             .collect::<Option<Vec<_>>>()?;
+                        let stock_before = draw.stock_indices;
                         for original in &originals {
                             draw.stock_indices =
                                 draw.stock_indices.checked_add(original.index_references)?;
                         }
+                        let first = prepared.draws.len() + draw.draws.len();
                         for model in &group.models {
                             let proxy = PreparedDraw::new(
                                 world,
@@ -331,11 +388,17 @@ impl ForestDirectionalCuts {
                             )?;
                             draw.draws.push(proxy);
                         }
+                        let cohort = prepared.cohorts.len() + draw.cohorts.len();
+                        draw.cohorts.push(PreparedCohort {
+                            draws: first..prepared.draws.len() + draw.draws.len(),
+                            stock_draws: originals.len(),
+                            stock_indices: draw.stock_indices - stock_before,
+                        });
                         draw.covered.extend(
                             group
                                 .sources
                                 .iter()
-                                .map(|member| (member.main, member.render)),
+                                .map(|member| (member.main, (member.render, cohort))),
                         );
                         draw.masked_groups += usize::from(matches!(
                             group.models[0].alpha,
@@ -359,6 +422,7 @@ impl ForestDirectionalCuts {
             prepared.stock_indices = prepared.stock_indices.checked_add(choice.stock_indices)?;
             prepared.proxy_indices = prepared.proxy_indices.checked_add(choice.proxy_indices)?;
             prepared.draws.extend(choice.draws);
+            prepared.cohorts.extend(choice.cohorts);
             prepared.covered.extend(choice.covered);
             prepared.receipts.push(receipt);
             prepared.masked_groups += choice.masked_groups;
@@ -372,9 +436,16 @@ impl ForestDirectionalCuts {
     }
 }
 
+struct PreparedCohort {
+    draws: Range<usize>,
+    stock_draws: usize,
+    stock_indices: u64,
+}
+
 #[derive(Default)]
 struct PreparedSelection<'w> {
-    covered: MainEntityHashMap<Entity>,
+    covered: MainEntityHashMap<(Entity, usize)>,
+    cohorts: Vec<PreparedCohort>,
     draws: Vec<PreparedDraw<'w>>,
     stock_indices: u64,
     proxy_indices: u64,
@@ -382,9 +453,11 @@ struct PreparedSelection<'w> {
 }
 
 pub(in crate::render) struct PreparedForestDirectional<'w> {
+    order: ForestDirectionalOrder,
     replay: RigidShadowReplay<'w>,
     stamp: ShadowOverlayView,
-    covered: MainEntityHashMap<Entity>,
+    covered: MainEntityHashMap<(Entity, usize)>,
+    cohorts: Vec<PreparedCohort>,
     draws: Vec<PreparedDraw<'w>>,
     receipts: Vec<Arc<ForestDirectionalReceipt>>,
     stock_indices: u64,
@@ -395,6 +468,45 @@ pub(in crate::render) struct PreparedForestDirectional<'w> {
 }
 
 impl PreparedForestDirectional<'_> {
+    /// Same-binary, cross-process witness for paired functional samples. Hash
+    /// authored slab identities and row ranges, never process-local GPU handles.
+    pub(in crate::render) fn sampled_cut_key(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut cohorts = Vec::with_capacity(self.cohorts.len());
+        for cohort in &self.cohorts {
+            let mut models = Vec::with_capacity(cohort.draws.len());
+            for draw in &self.draws[cohort.draws.clone()] {
+                let mut hash = DefaultHasher::new();
+                let canonical = &draw.source_model.canonical;
+                for run in canonical.runs() {
+                    canonical.basis().slabs()[run.slab as usize]
+                        .identity
+                        .hash(&mut hash);
+                    run.rows.hash(&mut hash);
+                }
+                let cutoff = match draw.source_model.alpha {
+                    ForestDirectionalAlpha::Opaque => None,
+                    ForestDirectionalAlpha::Mask { cutoff_bits, .. } => Some(cutoff_bits),
+                };
+                (
+                    draw.source_model.authored_binding,
+                    cutoff,
+                    draw.indices.len(),
+                    draw.instances.len(),
+                )
+                    .hash(&mut hash);
+                models.push(hash.finish());
+            }
+            models.sort_unstable();
+            cohorts.push((cohort.stock_draws, cohort.stock_indices, models));
+        }
+        cohorts.sort_unstable();
+        let mut hash = DefaultHasher::new();
+        cohorts.hash(&mut hash);
+        hash.finish()
+    }
+
     pub(in crate::render) fn completion(&self) -> impl FnOnce() + Send + 'static {
         let receipts = self.receipts.clone();
         let frame = self.stamp.frame;
@@ -417,23 +529,44 @@ impl PreparedForestDirectional<'_> {
     ) -> Result<(), DrawError> {
         let started = Instant::now();
         let mut omitted = 0;
-        let result = phase.render_filtered(pass, world, self.stamp.view, |item, kind| {
-            let covered = kind == PreparedBinnedItemKind::Unbatchable
-                && self.covered.get(&item.main_entity()) == Some(&item.entity());
-            omitted += usize::from(covered);
-            ControlFlow::Continue(!covered)
-        });
-        pass.begin_fragment_proxy_suffix();
-        for draw in &self.draws {
-            draw.record(&self.replay, pass);
-        }
+        let mut emitted = vec![false; self.cohorts.len()];
+        let record = |pass: &mut TrackedRenderPass<'w>, draws: &'w [PreparedDraw<'w>]| {
+            // The same tracked pass sees every proxy binding. Following stock
+            // commands rebind their own pipeline, groups and buffers normally.
+            pass.with_forest_proxy_draws(|pass| {
+                for draw in draws {
+                    draw.record(&self.replay, pass);
+                }
+            });
+        };
+        let result =
+            phase.render_with_replacements(pass, world, self.stamp.view, |pass, item, kind| {
+                let cohort = (kind == PreparedBinnedItemKind::Unbatchable)
+                    .then(|| self.covered.get(&item.main_entity()))
+                    .flatten()
+                    .and_then(|&(entity, i)| (entity == item.entity()).then_some(i));
+                match self.order.placement(cohort, &mut emitted) {
+                    ForestPlacement::Stock => return ControlFlow::Continue(true),
+                    ForestPlacement::Proxy(i) => {
+                        record(pass, &self.draws[self.cohorts[i].draws.clone()])
+                    }
+                    ForestPlacement::Omit => {}
+                }
+                omitted += 1;
+                ControlFlow::Continue(false)
+            });
         if result.is_ok() {
             debug_assert_eq!(omitted, self.covered.len());
+            if self.order == ForestDirectionalOrder::Suffix {
+                record(pass, &self.draws);
+            } else {
+                debug_assert!(emitted.iter().all(|&seen| seen));
+            }
         }
         tracing::debug!(
             frame = self.stamp.frame, ?self.stamp.retained, shadow_view = ?self.stamp.view,
             checked_stock_draws = self.checks, omitted_stock_draws = omitted,
-            physical_proxy_draws = self.draws.len(),
+            physical_proxy_draws = self.draws.len(), order = ?self.order,
             omitted_stock_indices = self.stock_indices, proxy_indices = self.proxy_indices,
             masked_groups = self.masked_groups,
             prepare_us = self.prepare_us, encode_us = started.elapsed().as_micros() as u64,
@@ -500,6 +633,7 @@ impl Original {
 }
 
 struct PreparedDraw<'w> {
+    source_model: &'w ForestDirectionalModel,
     pipeline_id: CachedRenderPipelineId,
     pipeline: &'w RenderPipeline,
     model: BindGroup,
@@ -517,7 +651,7 @@ impl<'w> PreparedDraw<'w> {
         world: &'w World,
         stock: &ShadowDepthSeedDraws<'w>,
         replay: &RigidShadowReplay<'w>,
-        target: &ForestDirectionalModel,
+        target: &'w ForestDirectionalModel,
         originals: &[Original],
     ) -> Option<Self> {
         let (model, instances) =
@@ -628,6 +762,7 @@ impl<'w> PreparedDraw<'w> {
             let vertex_offset = u64::from(vertex.range.start)
                 .checked_mul(render_mesh.layout.0.layout().array_stride)?;
             return Some(Self {
+                source_model: target,
                 pipeline_id: pipeline,
                 pipeline: pipelines.get_render_pipeline(pipeline)?,
                 model,

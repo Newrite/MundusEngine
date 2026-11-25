@@ -3469,7 +3469,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
                 world,
                 &view,
                 raster,
-                forest.is_some(),
+                forest.as_ref().map(|cut| cut.sampled_cut_key()),
                 static_depth.is_some(),
                 invalid.or_else(|| classes.is_none().then_some("unverified_phase_membership")),
             )?;

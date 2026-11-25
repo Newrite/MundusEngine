@@ -1,6 +1,7 @@
 //! Coalesced stock model buffers for fully visible authenticated upper tiers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::sync::{
     Arc,
@@ -71,6 +72,7 @@ pub(in crate::forest_view) struct ModelAllocation {
     range: StaticMeshInstanceRange,
     mesh: Handle<Mesh>,
     binding: BindingMesh,
+    authored_binding: u64,
     material: Handle<StandardMaterial>,
     recipe: Material,
     pub(in crate::forest_view) rows: u32,
@@ -118,6 +120,7 @@ impl ModelAllocation {
         };
         (canonical.row_count() == self.rows).then(|| {
             ForestDirectionalModel {
+                authored_binding: self.authored_binding,
                 storage: self.storage.into(),
                 source: OpaqueShadowSource {
                     mesh: self.mesh.id(),
@@ -366,7 +369,7 @@ pub(super) fn stage(
                 scope.room,
                 eye,
                 &layers,
-                identity.indices.get(),
+                identity,
                 mesh,
                 material,
                 &mut stream,
@@ -402,7 +405,7 @@ fn stage_binding(
     room: Entity,
     eye: Entity,
     layers: &RenderLayers,
-    indices_per_instance: u32,
+    identity: &NodeTierBinding,
     mesh: Handle<Mesh>,
     material: Handle<StandardMaterial>,
     stream: &mut Stream,
@@ -413,7 +416,7 @@ fn stage_binding(
         draw,
         layout,
         room,
-        indices_per_instance,
+        identity,
         mesh,
         material,
         super::draw_requested(),
@@ -433,7 +436,7 @@ pub(in crate::forest_view) fn stage_allocation(
     draw: &Draw,
     layout: &Layout,
     room: Entity,
-    indices_per_instance: u32,
+    identity: &NodeTierBinding,
     mesh: Handle<Mesh>,
     material: Handle<StandardMaterial>,
     parent_only: bool,
@@ -442,6 +445,7 @@ pub(in crate::forest_view) fn stage_allocation(
     device: &RenderDevice,
     commands: &mut Commands,
 ) -> Option<Arc<ModelAllocation>> {
+    let indices_per_instance = identity.indices.get();
     if draw.rows == 0 || draw.rows > StaticMeshInstances::capacity(device) {
         return None;
     }
@@ -500,6 +504,14 @@ pub(in crate::forest_view) fn stage_allocation(
         instances,
         NotShadowCaster,
     ));
+    let mut hash = DefaultHasher::new();
+    (
+        &identity.mesh,
+        identity.variant_lod,
+        identity.mesh_body.digest,
+        identity.material,
+    )
+        .hash(&mut hash);
     Some(Arc::new(ModelAllocation {
         storage,
         room,
@@ -508,6 +520,7 @@ pub(in crate::forest_view) fn stage_allocation(
         range,
         mesh,
         binding: draw.mesh.clone(),
+        authored_binding: hash.finish(),
         material,
         recipe: draw.material,
         rows: draw.rows,

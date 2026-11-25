@@ -18,14 +18,21 @@ impl FragmentClasses {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentDrawRole {
+    #[default]
+    Stock,
+    ForestProxy,
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct FragmentCounts {
     pub mask_draws: u64,
     pub other_draws: u64,
     pub unknown_draws: u64,
-    pub intervals: u32,
-    /// First query slot and masked draw count at the stock-to-proxy boundary.
-    pub proxy_start: Option<(u32, u64)>,
+    /// Recording order of the physically opened mask queries.
+    pub interval_roles: Vec<FragmentDrawRole>,
+    pub proxy_mask_draws: u64,
     pub raw: bool,
     pub saturated: bool,
 }
@@ -33,27 +40,35 @@ pub struct FragmentCounts {
 #[derive(Debug, Default)]
 struct Runs {
     counts: FragmentCounts,
-    active: bool,
+    active: Option<FragmentDrawRole>,
 }
 
 impl Runs {
-    fn next(&mut self, class: Option<bool>, capacity: u32) -> (bool, Option<u32>) {
+    fn next(
+        &mut self,
+        class: Option<bool>,
+        role: FragmentDrawRole,
+        capacity: u32,
+    ) -> (bool, Option<u32>) {
         match class {
-            Some(true) => self.counts.mask_draws += 1,
+            Some(true) => {
+                self.counts.mask_draws += 1;
+                self.counts.proxy_mask_draws += u64::from(role == FragmentDrawRole::ForestProxy);
+            }
             Some(false) => self.counts.other_draws += 1,
             None => self.counts.unknown_draws += 1,
         }
-        let end = self.active && class != Some(true);
+        let end = self.active.is_some() && (class != Some(true) || self.active != Some(role));
         if end {
-            self.active = false;
+            self.active = None;
         }
-        if class == Some(true) && !self.active {
-            let index = self.counts.intervals;
+        if class == Some(true) && self.active.is_none() {
+            let index = self.counts.interval_roles.len() as u32;
             if index == capacity {
                 self.counts.saturated = true;
             } else {
-                self.counts.intervals += 1;
-                self.active = true;
+                self.counts.interval_roles.push(role);
+                self.active = Some(role);
                 return (end, Some(index));
             }
         }
@@ -67,6 +82,7 @@ pub struct FragmentSegments {
     classes: FragmentClasses,
     queries: QuerySet,
     runs: Runs,
+    pub(super) role: FragmentDrawRole,
 }
 impl FragmentSegments {
     pub fn new(queries: QuerySet, classes: FragmentClasses) -> Self {
@@ -74,6 +90,7 @@ impl FragmentSegments {
             classes,
             queries,
             runs: Runs::default(),
+            role: FragmentDrawRole::Stock,
         }
     }
     pub(super) fn draw(
@@ -85,7 +102,7 @@ impl FragmentSegments {
         let class = direct
             .then(|| pipeline.and_then(|p| self.classes.0.get(&p).copied().flatten()))
             .flatten();
-        let (end, begin) = self.runs.next(class, self.queries.count());
+        let (end, begin) = self.runs.next(class, self.role, self.queries.count());
         if end {
             pass.end_pipeline_statistics_query();
         }
@@ -93,24 +110,15 @@ impl FragmentSegments {
             pass.begin_pipeline_statistics_query(&self.queries, index);
         }
     }
-    pub(super) fn proxy_suffix(&mut self, pass: &mut RenderPass) {
-        if self.runs.active {
-            pass.end_pipeline_statistics_query();
-            self.runs.active = false;
-        }
-        self.runs.counts.proxy_start =
-            Some((self.runs.counts.intervals, self.runs.counts.mask_draws));
-    }
-
     pub(super) fn unknown_raw(&mut self, pass: &mut RenderPass) {
-        if self.runs.active {
+        if self.runs.active.is_some() {
             pass.end_pipeline_statistics_query();
-            self.runs.active = false;
+            self.runs.active = None;
         }
         self.runs.counts.raw = true;
     }
     pub(super) fn finish(self, pass: &mut RenderPass) -> FragmentCounts {
-        if self.runs.active {
+        if self.runs.active.is_some() {
             pass.end_pipeline_statistics_query();
         }
         self.runs.counts
@@ -121,18 +129,58 @@ impl FragmentSegments {
 mod tests {
     use super::*;
     #[test]
+    fn interleaved_roles_split_only_masked_physical_commands() {
+        use FragmentDrawRole::{ForestProxy, Stock};
+        let mut runs = Runs::default();
+        for (role, transition) in [
+            (Stock, (false, Some(0))),
+            (ForestProxy, (true, Some(1))),
+            (ForestProxy, (false, None)),
+            (Stock, (true, Some(2))),
+            (ForestProxy, (true, Some(3))),
+        ] {
+            assert_eq!(runs.next(Some(true), role, 4), transition);
+        }
+        assert_eq!(
+            runs.counts.interval_roles,
+            [Stock, ForestProxy, Stock, ForestProxy]
+        );
+        assert_eq!(
+            (runs.counts.mask_draws, runs.counts.proxy_mask_draws),
+            (5, 3)
+        );
+        assert_eq!(runs.next(Some(true), Stock, 4), (true, None));
+        assert!(runs.counts.saturated);
+    }
+
+    #[test]
     fn physical_order_coalesces_masks_and_refuses_truncated_totals() {
         let mut runs = Runs::default();
-        assert_eq!(runs.next(Some(true), 2), (false, Some(0)));
-        assert_eq!(runs.next(Some(true), 2), (false, None));
-        assert_eq!(runs.next(Some(false), 2), (true, None));
-        assert_eq!(runs.next(Some(true), 2), (false, Some(1)));
-        assert_eq!(runs.next(None, 2), (true, None));
-        assert_eq!(runs.next(Some(true), 2), (false, None));
+        assert_eq!(
+            runs.next(Some(true), FragmentDrawRole::Stock, 2),
+            (false, Some(0))
+        );
+        assert_eq!(
+            runs.next(Some(true), FragmentDrawRole::Stock, 2),
+            (false, None)
+        );
+        assert_eq!(
+            runs.next(Some(false), FragmentDrawRole::Stock, 2),
+            (true, None)
+        );
+        assert_eq!(
+            runs.next(Some(true), FragmentDrawRole::Stock, 2),
+            (false, Some(1))
+        );
+        assert_eq!(runs.next(None, FragmentDrawRole::Stock, 2), (true, None));
+        assert_eq!(
+            runs.next(Some(true), FragmentDrawRole::Stock, 2),
+            (false, None)
+        );
         assert!(runs.counts.saturated);
         assert_eq!(
             (
-                runs.counts.intervals,
+                runs.counts.interval_roles.len(),
                 runs.counts.mask_draws,
                 runs.counts.other_draws,
                 runs.counts.unknown_draws

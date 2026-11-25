@@ -59,7 +59,7 @@ pub use forest_shadow_packet::{ForestShadowHeld, ForestShadowMember, ForestShado
 mod forest_directional;
 pub use forest_directional::{
     ForestDirectionalAlpha, ForestDirectionalCuts, ForestDirectionalGroup,
-    ForestDirectionalModel, ForestDirectionalOffer, ForestDirectionalReceipt,
+    ForestDirectionalModel, ForestDirectionalOffer, ForestDirectionalOrder, ForestDirectionalReceipt,
     ForestDirectionalSelection,
 };
 

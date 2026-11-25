@@ -24,7 +24,7 @@ pub struct ShadowFragmentProbe {
         &World,
         &ShadowOverlayView,
         [u32; 4],
-        bool,
+        Option<u64>,
         bool,
         Option<&'static str>,
     ) -> Option<QuerySet>,

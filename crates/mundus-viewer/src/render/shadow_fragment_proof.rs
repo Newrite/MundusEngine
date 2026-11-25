@@ -2,11 +2,14 @@
 use super::Surface;
 use bevy::{
     diagnostic::FrameCount,
-    pbr::{PlanarWaterCapture, PlanarWaterReceiver, ShadowFragmentProbe, ShadowOverlayView},
+    pbr::{
+        ForestDirectionalOrder, PlanarWaterCapture, PlanarWaterReceiver, ShadowFragmentProbe,
+        ShadowOverlayView,
+    },
     prelude::*,
     render::{
         Extract, ExtractSchedule, RenderApp, RenderStartup,
-        render_phase::FragmentCounts,
+        render_phase::{FragmentCounts, FragmentDrawRole},
         renderer::{
             PendingCommandBuffers, PendingSubmitBoundary, RenderAdapterInfo, RenderContext,
             RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue,
@@ -116,7 +119,14 @@ pub(crate) fn install(
         rows: frames.iter().map(|&f| (f, Row::default())).collect(),
         ..default()
     }));
+    let order = match std::env::var_os("MUNDUS_SHADOW_FOREST_ORDER").as_deref() {
+        None => ForestDirectionalOrder::Anchored,
+        Some(value) if value == "anchored" => ForestDirectionalOrder::Anchored,
+        Some(value) if value == "suffix" => ForestDirectionalOrder::Suffix,
+        _ => return Err("expected MUNDUS_SHADOW_FOREST_ORDER=anchored or suffix".into()),
+    };
     app.sub_app_mut(RenderApp)
+        .insert_resource(order)
         .insert_resource(Request {
             eye,
             cascade,
@@ -249,7 +259,7 @@ fn begin(
     world: &World,
     view: &ShadowOverlayView,
     raster: [u32; 4],
-    forest: bool,
+    forest_cut_key: Option<u64>,
     static_seed: bool,
     invalid: Option<&'static str>,
 ) -> Option<wgpu::QuerySet> {
@@ -266,7 +276,7 @@ fn begin(
     row.metadata = json!({"render_view":view.view.to_bits(),"camera":view.retained.auxiliary_entity?.id().to_bits(),
         "sun":view.retained.main_entity.id().to_bits(),"light_index":view.light_index,
         "texture":format!("{:?}",view.stock_texture),"layer":view.layer,"size":view.size,"raster":raster,
-        "clip_bits":view.clip_from_world,"depth_bias_bits":view.depth_bias,"normal_bias_bits":view.normal_bias,"forest_cut":forest,"static_depth_seed":static_seed});
+        "clip_bits":view.clip_from_world,"depth_bias_bits":view.depth_bias,"normal_bias_bits":view.normal_bias,"forest_cut":forest_cut_key.is_some(),"forest_cut_key":forest_cut_key.map(|key|format!("{key:016x}")),"forest_order": if forest_cut_key.is_some() { world.get_resource::<ForestDirectionalOrder>().map(|o| format!("{o:?}")) } else { None },"static_depth_seed":static_seed});
     let gpu = world.get_resource::<Gpu>();
     row.error = invalid
         .or_else(|| busy.then_some("previous_readback_busy"))
@@ -294,7 +304,7 @@ fn finish(
     {
         let mut state = progress.lock().unwrap();
         let row = state.rows.get_mut(&frame).unwrap();
-        row.counts = Some(counts);
+        row.counts = Some(counts.clone());
         let error = if !ok {
             Some("partial_shadow_phase")
         } else if counts.saturated {
@@ -312,9 +322,10 @@ fn finish(
     }
     let gpu = world.resource::<Gpu>();
     let encoder = ctx.command_encoder();
-    let size = u64::from(counts.intervals.max(1)) * 8;
-    if counts.intervals != 0 {
-        encoder.resolve_query_set(&gpu.queries, 0..counts.intervals, &gpu.resolve, 0);
+    let intervals = counts.interval_roles.len() as u32;
+    let size = u64::from(intervals.max(1)) * 8;
+    if intervals != 0 {
+        encoder.resolve_query_set(&gpu.queries, 0..intervals, &gpu.resolve, 0);
     } else {
         encoder.clear_buffer(&gpu.resolve, 0, Some(8));
     }
@@ -326,7 +337,7 @@ fn finish(
                 .slice(0..size)
                 .get_mapped_range()
                 .map_err(|_| "readback_range_error")
-                .and_then(|bytes| fragment_totals(&bytes, counts));
+                .and_then(|bytes| fragment_totals(&bytes, &counts));
             buffer.unmap();
             value
         });
@@ -345,21 +356,17 @@ fn finish(
     });
 }
 
-fn fragment_totals(bytes: &[u8], counts: FragmentCounts) -> Result<(u64, u64), &'static str> {
-    let slots = counts.intervals as usize;
+fn fragment_totals(bytes: &[u8], counts: &FragmentCounts) -> Result<(u64, u64), &'static str> {
+    let slots = counts.interval_roles.len();
     if bytes.len() != slots.max(1) * 8 {
         return Err("invalid_query_readback_size");
     }
-    let first_proxy = counts.proxy_start.map_or(slots, |(i, _)| i as usize);
-    if first_proxy > slots {
-        return Err("invalid_proxy_query_boundary");
-    }
     let mut total = 0u64;
     let mut proxy = 0u64;
-    for (i, word) in bytes.chunks_exact(8).take(slots).enumerate() {
+    for (role, word) in counts.interval_roles.iter().zip(bytes.chunks_exact(8)) {
         let value = u64::from_le_bytes(word.try_into().unwrap());
         total = total.checked_add(value).ok_or("fragment_count_overflow")?;
-        if i >= first_proxy {
+        if *role == FragmentDrawRole::ForestProxy {
             proxy += value;
         }
     }
@@ -381,11 +388,11 @@ impl Output {
             json!({
                 "app_frame": frame, "eye": format!("{:?}", self.eye), "cascade": self.cascade,
                 "status": status, "physical": row.metadata, "queue_id": row.queue.map(|q| q.0),
-                "submission_id": row.queue.map(|q| q.1), "mask_draws": row.counts.map(|c| c.mask_draws),
-                "proxy_mask_draws": row.counts.map(|c| c.proxy_start.map_or(0,|(_,d)|c.mask_draws-d)),
-                "other_draws": row.counts.map(|c| c.other_draws),
-                "unknown_draws": row.counts.map(|c| c.unknown_draws), "raw": row.counts.map(|c| c.raw),
-                "query_intervals": row.counts.map(|c| c.intervals),
+                "submission_id": row.queue.map(|q| q.1), "mask_draws": row.counts.as_ref().map(|c| c.mask_draws),
+                "proxy_mask_draws": row.counts.as_ref().map(|c| c.proxy_mask_draws),
+                "other_draws": row.counts.as_ref().map(|c| c.other_draws),
+                "unknown_draws": row.counts.as_ref().map(|c| c.unknown_draws), "raw": row.counts.as_ref().map(|c| c.raw),
+                "query_intervals": row.counts.as_ref().map(|c| c.interval_roles.len()),
                 "masked_fragment_shader_invocations": valid,
                 "forest_proxy_masked_fragment_shader_invocations": proxy,
                 "stock_residual_masked_fragment_shader_invocations": valid.zip(proxy).map(|(v,p)|v-p),
@@ -401,19 +408,22 @@ impl Output {
 mod tests {
     use super::*;
     #[test]
-    fn fragment_words_keep_real_proxy_boundary_and_reject_overflow() {
+    fn fragment_words_follow_interleaved_roles_and_reject_overflow() {
         let counts = FragmentCounts {
-            intervals: 3,
-            proxy_start: Some((2, 10)),
+            interval_roles: vec![
+                FragmentDrawRole::ForestProxy,
+                FragmentDrawRole::Stock,
+                FragmentDrawRole::ForestProxy,
+            ],
             ..default()
         };
         let words = [11u64, 2, 7].map(u64::to_le_bytes).concat();
-        assert_eq!(fragment_totals(&words, counts), Ok((20, 7)));
-        assert!(fragment_totals(&words[8..], counts).is_err());
+        assert_eq!(fragment_totals(&words, &counts), Ok((20, 18)));
+        assert!(fragment_totals(&words[8..], &counts).is_err());
         let overflow = [u64::MAX, 1, 0].map(u64::to_le_bytes).concat();
-        assert!(fragment_totals(&overflow, counts).is_err());
+        assert!(fragment_totals(&overflow, &counts).is_err());
         assert_eq!(
-            fragment_totals(&[0; 8], FragmentCounts::default()),
+            fragment_totals(&[0; 8], &FragmentCounts::default()),
             Ok((0, 0))
         );
     }
