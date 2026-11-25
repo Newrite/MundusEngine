@@ -172,6 +172,8 @@ where
     gpu_preprocessing_mode: GpuPreprocessingMode,
 
     pub(crate) direct_capture: Option<Box<direct_capture::DirectCapture<BPI::BinKey>>>,
+    has_model_owned_marks: bool,
+    pub(crate) model_owned_direct_count: usize,
 }
 
 /// Position of a prepared item in the stock binned traversal.
@@ -963,6 +965,99 @@ pub struct UnbatchableBinnedEntities {
 
     /// The GPU array buffer indices of each unbatchable binned entity.
     pub(crate) buffer_indices: UnbatchableBinnedEntityIndexSet,
+    // Only nominated bins allocate a slot table. Entity identities keep a missing
+    // input from shifting every following draw to its neighbour's output uniform.
+    model_owned_direct: Option<Box<ModelOwnedDirect>>,
+}
+
+#[derive(Default)]
+struct ModelOwnedDirect {
+    requested: MainEntityHashMap<Entity>,
+    slots: Vec<(MainEntity, Entity, DirectRow)>,
+    complete: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DirectRow {
+    Missing,
+    ModelOwned,
+    Generated(u32),
+}
+
+impl UnbatchableBinnedEntities {
+    pub(crate) fn prepare_model_owned_direct(
+        &mut self,
+        mut input: impl FnMut(MainEntity) -> Option<NonMaxU32>,
+        mut generate: impl FnMut(NonMaxU32) -> u32,
+    ) -> Option<usize> {
+        let marked = self.model_owned_direct.as_deref_mut()?;
+        if marked.requested.is_empty() || !marked.slots.is_empty() {
+            return None;
+        }
+        let mut skipped = 0;
+        marked.complete = true;
+        marked.slots.reserve(self.entities.len());
+        for (&main, &render) in &self.entities {
+            let row = match input(main) {
+                None => {
+                    marked.complete = false;
+                    DirectRow::Missing
+                }
+                Some(_) if marked.requested.get(&main) == Some(&render) => {
+                    skipped += 1;
+                    DirectRow::ModelOwned
+                }
+                Some(index) => {
+                    marked.requested.remove(&main);
+                    DirectRow::Generated(generate(index))
+                }
+            };
+            marked.slots.push((main, render, row));
+        }
+        Some(skipped)
+    }
+
+    fn model_owned_rows(&self) -> Option<&ModelOwnedDirect> {
+        self.model_owned_direct
+            .as_deref()
+            .filter(|rows| !rows.slots.is_empty())
+    }
+}
+
+impl ModelOwnedDirect {
+    fn indices(
+        &self,
+        ordinal: Option<usize>,
+        main: MainEntity,
+        render: Entity,
+    ) -> Option<UnbatchableBinnedEntityIndices> {
+        let mut entry = ordinal.and_then(|ordinal| self.slots.get(ordinal));
+        if entry.is_none_or(|r| (r.0, r.1) != (main, render)) {
+            // Single-item callers lack the ordinal. A late bin mutation can also shift it.
+            entry = self.slots.iter().find(|r| (r.0, r.1) == (main, render));
+        }
+        let instance_index = match entry?.2 {
+            DirectRow::Missing => return None,
+            // The stock draw binds its own instance range. This placeholder
+            // is never a valid ordinal for direct preprocessing capture.
+            DirectRow::ModelOwned => 0,
+            DirectRow::Generated(index) => index,
+        };
+        Some(UnbatchableBinnedEntityIndices {
+            instance_index,
+            extra_index: PhaseItemExtraIndex::None,
+        })
+    }
+
+    fn forget(&mut self, main: MainEntity) {
+        self.requested.remove(&main);
+        if !self.slots.is_empty() {
+            self.complete = false;
+            if let Some(row) = self.slots.iter_mut().find(|row| row.0 == main) {
+                row.2 = DirectRow::Missing;
+            }
+        }
+    }
 }
 
 /// Information about [`BinnedRenderPhaseType::NonMesh`] entities.
@@ -1164,6 +1259,7 @@ where
                         entry.insert(UnbatchableBinnedEntities {
                             entities,
                             buffer_indices: default(),
+                            model_owned_direct: None,
                         });
                     }
                 }
@@ -1204,6 +1300,7 @@ where
         main_entity: MainEntity,
         cached_bin_key: Option<CachedBinKey<BPI>>,
     ) {
+        self.clear_model_owned_direct_member(main_entity);
         let new_cached_binned_entity = CachedBinnedEntity { cached_bin_key };
         self.cached_entity_bin_keys
             .insert(main_entity, new_cached_binned_entity);
@@ -1378,9 +1475,61 @@ where
         result.map(|_| (removed, verified && seed.peek().is_none()))
     }
 
-    /// Checks whether this exact source has a prepared direct item. For a
-    /// complete contiguous bin, membership establishes a valid instance slot
-    /// without computing the source's ordinal in the bin.
+    /// Nominate a stock draw that binds and indexes its own model rows even when
+    /// a replacement is refused. Call after queue and before phase batching.
+    /// The nomination expires at the next frame.
+    pub fn mark_model_owned_direct(
+        &mut self,
+        batch: &BPI::BatchSetKey,
+        bin: &BPI::BinKey,
+        main: MainEntity,
+        render: Entity,
+    ) -> bool {
+        if self.gpu_preprocessing_mode != GpuPreprocessingMode::PreprocessingOnly
+            || self.direct_capture_requested()
+            || !self.queued_bin(main).is_some_and(|key| {
+                key.phase_type == BinnedRenderPhaseType::UnbatchableMesh
+                    && &key.batch_set_key == batch
+                    && &key.bin_key == bin
+            })
+        {
+            return false;
+        }
+        let Some(group) = self
+            .unbatchable_meshes
+            .get_mut(&(batch.clone(), bin.clone()))
+        else {
+            return false;
+        };
+        if group.entities.get(&main) != Some(&render)
+            || !matches!(
+                group.buffer_indices,
+                UnbatchableBinnedEntityIndexSet::NoEntities
+            )
+        {
+            return false;
+        }
+        let data = group
+            .model_owned_direct
+            .get_or_insert_with(Default::default);
+        if !data.slots.is_empty() {
+            return false;
+        }
+        data.requested.insert(main, render);
+        self.has_model_owned_marks = true;
+        true
+    }
+
+    pub(crate) fn should_prepare_model_owned_direct(&self) -> bool {
+        self.has_model_owned_marks && !self.direct_capture_requested()
+    }
+
+    /// Actual direct preprocessing work items omitted in the last preparation of this frame.
+    pub fn model_owned_direct_count(&self) -> usize {
+        self.model_owned_direct_count
+    }
+
+    /// Checks whether this exact source has a prepared direct item in a complete bin.
     pub fn has_prepared_direct_unbatchable(
         &self,
         batch: BPI::BatchSetKey,
@@ -1410,6 +1559,15 @@ where
         render: Option<Entity>,
     ) -> bool {
         let Some(group) = self.unbatchable_meshes.get(&(batch, bin)) else { return false; };
+        if let Some(rows) = group.model_owned_rows() {
+            return rows.complete
+                && rows.slots.len() == group.entities.len()
+                && group.entities.get(&main).is_some_and(|&current| {
+                    render.is_none_or(|render| render == current)
+                        && (rows.requested.get(&main) == Some(&current)
+                            || rows.indices(None, main, current).is_some())
+                });
+        }
         let UnbatchableBinnedEntityIndexSet::Sparse {
             instance_range,
             first_indirect_parameters_index: None,
@@ -1419,8 +1577,8 @@ where
             && group.entities.get(&main).is_some_and(|current| render.is_none_or(|render| *current == render))
     }
 
-    /// Resolve a prepared unbatchable item in its stock direct bin. Sparse direct bins
-    /// assign consecutive GPU outputs in entity iteration order.
+    /// Resolve a prepared item in its stock direct bin. Model-owned draws use the
+    /// same placeholder as the stock command and have no preprocessing output slot.
     pub fn prepared_direct_unbatchable(
         &self,
         batch: BPI::BatchSetKey,
@@ -1431,6 +1589,16 @@ where
         let group = self.unbatchable_meshes.get(&(batch.clone(), bin.clone()))?;
         if group.entities.get(&main) != Some(&render) {
             return None;
+        }
+        if let Some(rows) = group.model_owned_rows() {
+            let slot = rows.indices(None, main, render)?;
+            return Some(BPI::new(
+                batch,
+                bin,
+                (render, main),
+                slot.instance_index..slot.instance_index + 1,
+                slot.extra_index,
+            ));
         }
         let UnbatchableBinnedEntityIndexSet::Sparse {
             instance_range,
@@ -1675,34 +1843,17 @@ where
         for (batch_set_key, bin_key) in self.unbatchable_meshes.keys() {
             let unbatchable_entities =
                 &self.unbatchable_meshes[&(batch_set_key.clone(), bin_key.clone())];
+            let model_owned_rows = unbatchable_entities.model_owned_rows();
             for (entity_index, entity) in unbatchable_entities.entities.iter().enumerate() {
-                let unbatchable_dynamic_offset = match &unbatchable_entities.buffer_indices {
-                    UnbatchableBinnedEntityIndexSet::NoEntities => {
-                        // Shouldn't happen…
-                        continue;
-                    }
-                    UnbatchableBinnedEntityIndexSet::Sparse {
-                        instance_range,
-                        first_indirect_parameters_index,
-                    } => UnbatchableBinnedEntityIndices {
-                        instance_index: instance_range.start + entity_index as u32,
-                        extra_index: match first_indirect_parameters_index {
-                            None => PhaseItemExtraIndex::None,
-                            Some(first_indirect_parameters_index) => {
-                                let first_indirect_parameters_index_for_entity =
-                                    u32::from(*first_indirect_parameters_index)
-                                        + entity_index as u32;
-                                PhaseItemExtraIndex::IndirectParametersIndex {
-                                    range: first_indirect_parameters_index_for_entity
-                                        ..(first_indirect_parameters_index_for_entity + 1),
-                                    batch_set_index: None,
-                                }
-                            }
-                        },
-                    },
-                    UnbatchableBinnedEntityIndexSet::Dense(dynamic_offsets) => {
-                        dynamic_offsets[entity_index].clone()
-                    }
+                let indices = if let Some(rows) = model_owned_rows {
+                    rows.indices(Some(entity_index), *entity.0, *entity.1)
+                } else {
+                    unbatchable_entities
+                        .buffer_indices
+                        .indices_for_entity_index(entity_index as u32)
+                };
+                let Some(unbatchable_dynamic_offset) = indices else {
+                    continue;
                 };
 
                 let binned_phase_item = BPI::new(
@@ -1757,9 +1908,16 @@ where
     pub fn prepare_for_new_frame(&mut self) {
         self.invalidate_direct_capture();
         self.batch_sets.clear();
+        self.has_model_owned_marks = false;
+        self.model_owned_direct_count = 0;
 
         for unbatchable_bin in self.unbatchable_meshes.values_mut() {
             unbatchable_bin.buffer_indices.clear();
+            if let Some(data) = unbatchable_bin.model_owned_direct.as_deref_mut() {
+                data.requested.clear();
+                data.slots.clear();
+                data.complete = false;
+            }
         }
     }
 
@@ -1798,11 +1956,33 @@ where
             .as_ref()
     }
 
+    fn clear_model_owned_direct_member(&mut self, main: MainEntity) {
+        if !self.has_model_owned_marks {
+            return;
+        }
+        let Some(key) = self
+            .cached_entity_bin_keys
+            .get(&main)
+            .and_then(|cached| cached.cached_bin_key.as_ref())
+        else {
+            return;
+        };
+        if key.phase_type == BinnedRenderPhaseType::UnbatchableMesh
+            && let Some(group) = self
+                .unbatchable_meshes
+                .get_mut(&(key.batch_set_key.clone(), key.bin_key.clone()))
+            && let Some(data) = group.model_owned_direct.as_deref_mut()
+        {
+            data.forget(main);
+        }
+    }
+
     /// Removes a single entity from its bin.
     ///
     /// If doing so makes the bin empty, this method removes the bin as well.
     pub fn remove(&mut self, main_entity: MainEntity) {
         self.invalidate_direct_capture();
+        self.clear_model_owned_direct_member(main_entity);
         let Some(cached_binned_entity) = self.cached_entity_bin_keys.remove(&main_entity) else {
             return;
         };
@@ -1919,6 +2099,8 @@ where
             },
             cached_entity_bin_keys: MainEntityHashMap::default(),
             direct_capture: None,
+            has_model_owned_marks: false,
+            model_owned_direct_count: 0,
             gpu_preprocessing_mode: gpu_preprocessing,
         }
     }

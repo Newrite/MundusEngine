@@ -214,6 +214,12 @@ impl<BPI: BinnedPhaseItem> BinnedRenderPhase<BPI> {
         capture.meshes = bins;
     }
 
+    pub(crate) fn direct_capture_requested(&self) -> bool {
+        self.direct_capture
+            .as_deref()
+            .is_some_and(|capture| capture.request.is_some())
+    }
+
     pub fn release_direct_capture(&mut self) {
         self.direct_capture = None;
     }
@@ -486,6 +492,7 @@ mod tests {
             entities: (0..count)
                 .map(|_| (world.spawn_empty().id().into(), world.spawn_empty().id()))
                 .collect(),
+            model_owned_direct: None,
             buffer_indices: UnbatchableBinnedEntityIndexSet::Sparse {
                 instance_range,
                 first_indirect_parameters_index: None,
@@ -569,6 +576,157 @@ mod tests {
             .insert((BatchKey, 2), bin(&mut world, 4, 16..19));
         seal(&mut phase, Duration::from_secs(1), 4096);
         assert!(phase.prepared_direct_capture(12).is_none());
+    }
+
+    #[test]
+    fn model_owned_direct_keeps_stock_order_and_skips_only_real_gpu_inputs() {
+        use crate::render_phase::UnbatchableBinnedEntityIndices;
+        use nonmax::NonMaxU32;
+
+        let mut phase = BinnedRenderPhase::<Item>::new(GpuPreprocessingMode::PreprocessingOnly);
+        let mut world = World::new();
+        for _ in 0..5 {
+            let main = world.spawn_empty().id().into();
+            phase.add(
+                BatchKey,
+                1,
+                (Entity::PLACEHOLDER, main),
+                InputUniformIndex(0),
+                BinnedRenderPhaseType::UnbatchableMesh,
+            );
+        }
+        let key = (BatchKey, 1);
+        let order: Vec<_> = phase.unbatchable_meshes[&key]
+            .entities
+            .keys()
+            .copied()
+            .collect();
+        let owned = order[1];
+        let missing = order[2];
+        let missing_owned = order[3];
+        let render = Entity::PLACEHOLDER;
+        assert!(!phase.mark_model_owned_direct(&BatchKey, &1, owned, world.spawn_empty().id()));
+        assert!(!phase.mark_model_owned_direct(&BatchKey, &2, owned, render));
+        for main in [owned, missing_owned, owned] {
+            assert!(phase.mark_model_owned_direct(&BatchKey, &1, main, render));
+        }
+        let mut generated = 40..;
+        let skipped = phase.unbatchable_meshes[&key].prepare_model_owned_direct(
+            |main| (main != missing && main != missing_owned).then(|| NonMaxU32::new(1).unwrap()),
+            |_| generated.next().unwrap(),
+        );
+        assert_eq!(skipped, Some(1));
+        assert_eq!(generated.next(), Some(42));
+        let mut stock = Vec::new();
+        phase
+            .visit_prepared::<()>(&world, |item, kind| {
+                assert_eq!(kind, PreparedBinnedItemKind::Unbatchable);
+                stock.push((item.main_entity(), item.range));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(
+            stock,
+            [(order[0], 40..41), (owned, 0..1), (order[4], 41..42)]
+        );
+        assert!(!phase.has_prepared_direct_unbatchable_pair(BatchKey, 1, owned, render));
+        assert!(
+            phase
+                .prepared_direct_unbatchable(BatchKey, 1, missing, render)
+                .is_none()
+        );
+        seal(&mut phase, Duration::from_secs(1), 4096);
+        assert!(phase.prepared_direct_capture(12).is_none());
+
+        phase.prepare_for_new_frame();
+        assert!(
+            phase.unbatchable_meshes[&key]
+                .prepare_model_owned_direct(|_| unreachable!(), |_| unreachable!())
+                .is_none()
+        );
+        assert!(phase.mark_model_owned_direct(&BatchKey, &1, owned, render));
+        let mixed = &mut phase.unbatchable_meshes[&key];
+        assert_eq!(
+            mixed.prepare_model_owned_direct(|_| NonMaxU32::new(2), |_| 51),
+            Some(1)
+        );
+        assert!(phase.has_prepared_direct_unbatchable_pair(BatchKey, 1, owned, render));
+        let item = phase
+            .prepared_direct_unbatchable(BatchKey, 1, owned, render)
+            .unwrap();
+        assert_eq!(item.range, 0..1);
+        phase.prepare_for_new_frame();
+        assert!(phase.mark_model_owned_direct(&BatchKey, &1, owned, render));
+        assert!(phase.should_prepare_model_owned_direct());
+        phase.request_direct_capture(13, vec![1], Duration::from_secs(1), 4096);
+        assert!(!phase.should_prepare_model_owned_direct());
+        assert!(!phase.mark_model_owned_direct(&BatchKey, &1, owned, render));
+        for i in 0..5 {
+            phase.unbatchable_meshes[&key]
+                .buffer_indices
+                .add(UnbatchableBinnedEntityIndices {
+                    instance_index: 40 + i,
+                    extra_index: PhaseItemExtraIndex::None,
+                });
+        }
+        phase
+            .direct_capture
+            .as_deref_mut()
+            .unwrap()
+            .seal(&phase.unbatchable_meshes);
+        assert_eq!(phase.prepared_direct_capture(13).unwrap().phase_items(), 5);
+    }
+
+    #[test]
+    fn model_owned_marks_follow_current_queue_mutations_and_the_view_mode() {
+        let mut world = World::new();
+        let main = world.spawn_empty().id().into();
+        let render = Entity::PLACEHOLDER;
+        for mode in [GpuPreprocessingMode::None, GpuPreprocessingMode::Culling] {
+            let mut phase = BinnedRenderPhase::<Item>::new(mode);
+            phase.add(
+                BatchKey,
+                1,
+                (render, main),
+                InputUniformIndex(1),
+                BinnedRenderPhaseType::UnbatchableMesh,
+            );
+            assert!(!phase.mark_model_owned_direct(&BatchKey, &1, main, render));
+        }
+        let mut phase = BinnedRenderPhase::<Item>::new(GpuPreprocessingMode::PreprocessingOnly);
+        for kind in [
+            BinnedRenderPhaseType::NonMesh,
+            BinnedRenderPhaseType::BatchableMesh,
+        ] {
+            phase.add(BatchKey, 1, (render, main), InputUniformIndex(1), kind);
+            assert!(!phase.mark_model_owned_direct(&BatchKey, &1, main, render));
+            phase.remove(main);
+        }
+        phase.add(
+            BatchKey,
+            1,
+            (render, main),
+            InputUniformIndex(1),
+            BinnedRenderPhaseType::UnbatchableMesh,
+        );
+        assert!(phase.mark_model_owned_direct(&BatchKey, &1, main, render));
+        let replacement = world.spawn_empty().id();
+        phase.add(
+            BatchKey,
+            1,
+            (replacement, main),
+            InputUniformIndex(2),
+            BinnedRenderPhaseType::UnbatchableMesh,
+        );
+        assert!(
+            phase.unbatchable_meshes[&(BatchKey, 1)]
+                .prepare_model_owned_direct(|_| unreachable!(), |_| unreachable!())
+                .is_none()
+        );
+        assert!(!phase.mark_model_owned_direct(&BatchKey, &1, main, render));
+        assert!(phase.mark_model_owned_direct(&BatchKey, &1, main, replacement));
+        phase.remove(main);
+        assert!(!phase.mark_model_owned_direct(&BatchKey, &1, main, replacement));
     }
 
     #[test]

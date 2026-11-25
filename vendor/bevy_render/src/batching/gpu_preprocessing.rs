@@ -2146,7 +2146,30 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
 
         // Prepare unbatchables.
 
+        let model_owned_allowed = no_indirect_drawing
+            && !gpu_occlusion_culling
+            && phase.should_prepare_model_owned_direct();
+        phase.model_owned_direct_count = 0;
         for (key, unbatchables) in &mut phase.unbatchable_meshes {
+            if model_owned_allowed
+                && let Some(skipped) = unbatchables.prepare_model_owned_direct(
+                    |main| GFBD::get_binned_index(&system_param_item, main),
+                    |input| {
+                        let output = data_buffer.add() as u32;
+                        work_item_buffer.push(
+                            key.0.indexed(),
+                            PreprocessWorkItem {
+                                input_index: input.into(),
+                                output_or_indirect_parameters_index: output,
+                            },
+                        );
+                        output
+                    },
+                )
+            {
+                phase.model_owned_direct_count += skipped;
+                continue;
+            }
             // Allocate the indirect parameters if necessary.
             let mut indirect_parameters_offset = if no_indirect_drawing {
                 None
