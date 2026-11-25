@@ -162,7 +162,7 @@ impl LocalShadowVisibility<'_, '_> {
                 },
             );
             let bounded = &self.bounded;
-            self.pages.visit(cut, mask, |members, mask, hit| {
+            self.pages.visit(cut, mask, |_, members, mask, hit| {
                 let mut queue = queues.borrow_local_mut();
                 queue.work.hit_pages += usize::from(hit);
                 queue.work.fallback_pages += usize::from(!hit);

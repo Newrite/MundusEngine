@@ -71,6 +71,10 @@ impl LocalShadowMap {
 /// member's entire stock raster lies in the supplied world-space box.
 pub trait ShadowReceiverRegion: Send + Sync {
     fn outside(&self, bounds: &Aabb) -> bool;
+    /// Certifies that no enclosed member can be rejected by this receiver region.
+    fn contains(&self, _bounds: &Aabb) -> bool {
+        false
+    }
 }
 
 /// Whether this light has a bounded fixed-tap sampling radius.
@@ -90,6 +94,7 @@ pub(crate) struct DirectionalCut {
     frusta: Vec<Frustum>,
     domains: EntityHashMap<PageCut>,
     pub(crate) receiver: Option<(usize, Arc<dyn ShadowReceiverRegion>)>,
+    pub(crate) receiver_interior: EntityHashSet,
     range_sphere: Option<[f32; 4]>,
 }
 
@@ -131,9 +136,11 @@ impl ShadowCasterCuts {
         view: DirectionalShadowView,
         cascade: usize,
         region: Arc<dyn ShadowReceiverRegion>,
+        interior_pages: impl IntoIterator<Item = Entity>,
     ) {
         if let Some(cut) = self.directional.get_mut(&view) {
             cut.receiver = Some((cascade, region));
+            cut.receiver_interior.extend(interior_pages);
         }
     }
 
@@ -191,12 +198,14 @@ fn publish<K: Ord>(
         frusta: frusta.to_vec(),
         domains: Default::default(),
         receiver: None,
+        receiver_interior: Default::default(),
         range_sphere,
     });
     if !cut.matches(frusta) || cut.range_sphere != range_sphere {
         cut.range_sphere = range_sphere;
         cut.domains.clear();
         cut.receiver = None;
+        cut.receiver_interior.clear();
         cut.frusta = frusta.to_vec();
     }
     cut.domains.remove(&domain);
@@ -258,7 +267,7 @@ impl SpatialPages<'_, '_> {
         &mut self,
         cut: &DirectionalCut,
         full: u8,
-        page: impl Fn(&EntityHashSet, u8, bool) + Send + Sync,
+        page: impl Fn(Entity, &EntityHashSet, u8, bool) + Send + Sync,
     ) {
         let selected = &mut *self.selected;
         selected.clear();
@@ -282,7 +291,7 @@ impl SpatialPages<'_, '_> {
                 .for_each(|roster| {
                     if let Ok((root, members)) = roster {
                         let (mask, hit) = selected[&root];
-                        page(&members.0, mask, hit);
+                        page(root, &members.0, mask, hit);
                     }
                 });
         }

@@ -370,6 +370,8 @@ pub struct DirectionalShadowScopeStats {
     pub receiver_tests: usize,
     /// Caster/cascade jobs removed before ordinary geometry visibility testing.
     pub receiver_rejected: usize,
+    /// Indexed members covered by a whole-page receiver proof.
+    pub receiver_interior_members: usize,
     /// Aggregate-cascade tests before selecting lists.
     pub aggregate_tests: usize,
     /// Stock scope IDs visited once for all unresolved cascades.
@@ -649,6 +651,7 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
             stats.spatial_member_visits += recorded.spatial_member_visits;
             stats.receiver_tests += recorded.receiver_tests;
             stats.receiver_rejected += recorded.receiver_rejected;
+            stats.receiver_interior_members += recorded.receiver_interior_members;
             stats.aggregate_tests += recorded.aggregate_tests;
             stats.original_visits += recorded.original_visits;
             stats.residual_visits += recorded.residual_visits;
@@ -754,18 +757,24 @@ impl PageVisibility<'_, '_> {
                 admit(item, full, queue);
             },
         );
-        self.pages.visit(cut, full, |members, lanes, hit| {
+        self.pages.visit(cut, full, |root, members, lanes, hit| {
             let mut queue = queues.borrow_local_mut();
             queue.lists.resize(view.frusta.len(), Vec::new());
             queue.stats.spatial_hit_pages += usize::from(hit);
             queue.stats.spatial_fallback_pages += usize::from(!hit);
+            let mut boundary = cut
+                .receiver
+                .as_ref()
+                .filter(|(cascade, _)| hit && lanes & (1 << cascade) != 0);
+            if boundary.is_some() && cut.receiver_interior.contains(&root) {
+                queue.stats.receiver_interior_members += members.len();
+                boundary = None;
+            }
             for &entity in members {
                 queue.stats.spatial_member_visits += 1;
                 if let Ok(item) = self.bounded.get(entity) {
                     let mut lanes = lanes;
-                    if hit
-                        && let Some((cascade, receiver)) = &cut.receiver
-                        && lanes & (1 << cascade) != 0
+                    if let Some((cascade, receiver)) = boundary
                         && let Some(bounds) = item.3
                         && item.4.is_some_and(|t| t.affine() == Affine3A::IDENTITY)
                         && item.8.is_none()
@@ -1453,7 +1462,7 @@ mod tests {
         assert!(offer_pages(&mut app, view, room, 1, vec![(page, 15)]));
         app.world_mut()
             .resource_mut::<ShadowCasterCuts>()
-            .set_directional_receiver(view, 3, Arc::new(Right));
+            .set_directional_receiver(view, 3, Arc::new(Right), []);
         app.update();
         assert!(!visible(&app, view, 3, left));
         assert!(visible(&app, view, 2, left));
@@ -1464,6 +1473,27 @@ mod tests {
             .stats(view)
             .unwrap();
         assert_eq!((stats.receiver_tests, stats.receiver_rejected), (2, 1));
+        struct Everywhere;
+        impl ShadowReceiverRegion for Everywhere {
+            fn outside(&self, _: &Aabb) -> bool {
+                panic!("enclosed page should skip every member receiver test");
+            }
+        }
+        assert!(offer_pages(&mut app, view, room, 1, vec![(page, 15)]));
+        app.world_mut()
+            .resource_mut::<ShadowCasterCuts>()
+            .set_directional_receiver(view, 3, Arc::new(Everywhere), [page]);
+        app.update();
+        let work = app
+            .world()
+            .resource::<DirectionalShadowCandidateScopes>()
+            .stats(view)
+            .unwrap();
+        assert_eq!(
+            (work.receiver_tests, work.receiver_interior_members),
+            (0, 2)
+        );
+        assert!(visible(&app, view, 3, left));
         assert!(offer_pages(&mut app, view, room, 1, vec![(page, 15)]));
         app.update();
         assert!(visible(&app, view, 3, left));

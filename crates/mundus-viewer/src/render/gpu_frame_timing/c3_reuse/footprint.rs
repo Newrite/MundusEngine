@@ -59,6 +59,10 @@ impl bevy::light::shadow_spatial::ShadowReceiverRegion for Slabs {
     fn outside(&self, bounds: &Aabb) -> bool {
         self.outside(bounds)
     }
+
+    fn contains(&self, bounds: &Aabb) -> bool {
+        self.test::<true>(bounds)
+    }
 }
 
 pub(super) struct Slabs {
@@ -137,6 +141,10 @@ impl Slabs {
     }
 
     pub(super) fn outside(&self, aabb: &Aabb) -> bool {
+        self.test::<false>(aabb)
+    }
+
+    fn test<const CONTAINMENT: bool>(&self, aabb: &Aabb) -> bool {
         let center = aabb.center.as_dvec3();
         let half = aabb.half_extents.as_dvec3();
         let offset = center - self.origin;
@@ -144,11 +152,20 @@ impl Slabs {
         let pad = 64.
             * f64::from(f32::EPSILON)
             * (center.abs() + self.origin.abs() + half + DVec3::ONE).element_sum();
-        self.planes.iter().any(|&(axis, low, high)| {
+        let separated_or_crossing = self.planes.iter().any(|&(axis, low, high)| {
             let p = axis.dot(offset);
             let radius = axis.abs().dot(half) + pad;
-            p + radius < low || p - radius > high
-        })
+            if CONTAINMENT {
+                p - radius < low || p + radius > high
+            } else {
+                p + radius < low || p - radius > high
+            }
+        });
+        if CONTAINMENT {
+            !separated_or_crossing
+        } else {
+            separated_or_crossing
+        }
     }
 }
 
@@ -252,6 +269,7 @@ pub(super) fn sample(
             info!(
                 frame = frame.0,
                 physical_edge = g.owner.size, roster = ?roster, rejected_bounds = current.rejected_bounds,
+                interior_members = work.receiver_interior_members,
                 receiver_tests = work.receiver_tests,
                 receiver_rejected = work.receiver_rejected,
                 member_visits = work.spatial_member_visits,

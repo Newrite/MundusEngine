@@ -83,6 +83,10 @@ fn lanes(bounds: Bounds, mask: u8, frusta: &[Frustum], sphere: Option<&Sphere>) 
     lanes_for_receivers(bounds, mask, frusta, sphere, None)
 }
 
+// Main C3 authority is available only for an exactly four-cascade view. The
+// next traversal bit carries an enclosing receiver proof through its subtree.
+const INSIDE_C3: u8 = 1 << 4;
+
 fn lanes_for_receivers(
     bounds: Bounds,
     mask: u8,
@@ -125,7 +129,12 @@ fn lanes_for_receivers(
         center,
         half_extents,
     };
-    let mut surviving = mask;
+    let interior = receivers.is_some() && mask & INSIDE_C3 != 0;
+    let mut surviving = if receivers.is_some() {
+        mask & !INSIDE_C3
+    } else {
+        mask
+    };
     for (i, frustum) in frusta.iter().enumerate() {
         if mask & (1 << i) != 0
             && !frustum.intersects_obb(&bounds, &Affine3A::IDENTITY, sphere.is_some(), true)
@@ -135,10 +144,15 @@ fn lanes_for_receivers(
     }
     if surviving & (1 << 3) != 0
         && let Some((region, rejected)) = receivers
-        && region.outside(&bounds)
     {
-        rejected.set(rejected.get() + 1);
-        surviving &= !(1 << 3);
+        if interior {
+            surviving |= INSIDE_C3;
+        } else if region.outside(&bounds) {
+            rejected.set(rejected.get() + 1);
+            surviving &= !(1 << 3);
+        } else if region.contains(&bounds) {
+            surviving |= INSIDE_C3;
+        }
     }
     surviving
 }
@@ -246,7 +260,8 @@ impl PageRoom {
         frusta: &[Frustum],
         sphere: Option<&Sphere>,
         receivers: Option<&dyn ShadowReceiverRegion>,
-    ) -> (Vec<(Entity, u8)>, usize) {
+    ) -> (Vec<(Entity, u8)>, Vec<Entity>, usize) {
+        let mut interior = Vec::new();
         let rejected = Cell::new(0);
         let mut selected = Vec::new();
         let mask = ((1u16 << frusta.len()) - 1) as u8;
@@ -264,12 +279,17 @@ impl PageRoom {
             |i| self.source.descriptor(i).bounds,
             |i, mask| {
                 if let Some(&page) = self.spatial.roots.get(&self.source.descriptor(i).id) {
-                    selected.push((page, mask));
+                    if receivers.is_some() && mask & INSIDE_C3 != 0 {
+                        interior.push(page);
+                        selected.push((page, mask & !INSIDE_C3));
+                    } else {
+                        selected.push((page, mask));
+                    }
                 }
                 true
             },
         );
-        (selected, rejected.get())
+        (selected, interior, rejected.get())
     }
 }
 
@@ -301,7 +321,7 @@ pub(crate) fn publish(
                     .and_then(|early| early.region.as_ref())
                     .filter(|(owner, _)| *owner == view)
                     .map(|(_, region)| region.clone());
-                let (hits, rejected) = pages.shadow_cut(frusta, None, region.as_deref());
+                let (hits, interior, rejected) = pages.shadow_cut(frusta, None, region.as_deref());
                 let published = cuts.publish_directional(
                     view,
                     frusta,
@@ -310,7 +330,7 @@ pub(crate) fn publish(
                     hits,
                 );
                 if published && let Some(region) = region {
-                    cuts.set_directional_receiver(view, 3, region);
+                    cuts.set_directional_receiver(view, 3, region, interior);
                     if let Some(early) = early.as_mut() {
                         early.applied = true;
                         early.rejected_bounds += rejected;
@@ -470,12 +490,23 @@ mod tests {
             fn outside(&self, bounds: &Aabb) -> bool {
                 bounds.max().x < 0.
             }
+            fn contains(&self, bounds: &Aabb) -> bool {
+                bounds.min().x > 0.
+            }
         }
         let common = [frustum(0.); 4];
         let left = Bounds {
             min: [-2., 0., 0.],
             max: [-1., 1., 1.],
         };
+        let right = Bounds {
+            min: [1., 0., 0.],
+            max: [2., 1., 1.],
+        };
+        assert_eq!(
+            lanes_for_receivers(right, 15, &common, None, Some((&PositiveX, &Cell::new(0)))),
+            15 | INSIDE_C3
+        );
         let crosses = Bounds {
             max: [1., 1., 1.],
             ..left
