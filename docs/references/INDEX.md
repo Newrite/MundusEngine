@@ -22,7 +22,7 @@ The ignored `materials/` and `examples/` directories belong to the primary check
 | Directory in `materials/` | Entry points and when to read |
 | --- | --- |
 | `lighting-2026-11-23/` | `READING_MAP_RU.md` routes CSM, terrain shadows, AO, GI, reflections and timing questions to source papers and bundled offline references. |
-| `lighting-recovery-2026-11-23/` | `READING_MAP_RU.md` maps three Unreal Fest talks to hitch diagnosis, shadow geometry, streaming and queue budgets. The accompanying `transcripts/` contain supplied text with transcription uncertainty. |
+| `lighting-recovery-2026-11-23/` | `READING_MAP_RU.md` maps three Unreal Fest talks to hitch diagnosis, shadow geometry, streaming and queue budgets. The accompanying `transcripts/` contain supplied text with transcription uncertainty. `README_lightningGoal.md` and `evidence/README.md` are the original offline audit and reducer entry points. They use the local report ZIP under `artifacts/handoffs/`. |
 | `lighting-resume-2026-11-23/` | `references/INDEX.md` identifies primary publications and source versions. Use `05_RESEARCH_MAP_RU.md` for applicability to engine problems and `07_FLAX_STREAMING_RU.md` for Flax texture allocations, upload handoff and priority. |
 | `hlod-addendum-2026-11-24/` | `references/SOURCES_RU.md` collects source references for HLOD, impostors, derivation caches, Stride and mesh processing. `02_DESIGN_NOTES_RU.md` discusses local rebuild and invalidation after edits and mods. |
 

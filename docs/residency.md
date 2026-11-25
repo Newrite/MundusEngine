@@ -34,7 +34,7 @@ The shared broker covers the live shadow producer's caster buffers and alpha mip
 
 Keep logical charge, allocator growth, sampled device usage and host commitment distinct. Compare cold and warm starts on the original world, then traverse the distinct cooked assets in the Expanded world. Include holds, turns and repeated visits, memory pressure and recovery, game and editor, queue latency, reads/reuse/uploads, bound detail, retirement and frame-critical CPU. Match the view and submitted work across arms. [Workloads](benchmarks.md) · [Measurement](performance.md)
 
-Historical Windows RTX 4070 release measurements at `b5f4f326` used these workloads. The original startup comparison at `5fce4266` measured 8.375/4.531 s cold/warm in the game and 4.046/3.437 s in the editor.
+Historical Windows RTX 4070 release measurements at `b5f4f326` used these workloads. Startup was timed from process launch to the viewer’s `GPU ready` marker. Cold and warm describe the private application caches. OS file-cache state and complete target-detail coverage were outside that measurement. The original startup comparison at `5fce4266` measured 8.375/4.531 s cold/warm in the game and 4.046/3.437 s in the editor.
 
 | Workload at b5f4f326 | Observation |
 | --- | --- |

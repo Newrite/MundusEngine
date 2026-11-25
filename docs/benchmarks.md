@@ -53,7 +53,7 @@ $expanded = 'local-data/coastal-expanded'
 & "$bin/examples/coastal_streaming_corpus.exe" verify "$expanded/authoring" "$expanded/pack"
 ```
 
-The `straight` route follows the terrain axis. The `sweep` variant varies heading, pitch and altitude. `snap-turn` holds at the eastern endpoint and alternates views. For an ordinary Original game route and a matched Expanded editor startup case:
+The `straight` route follows the terrain axis. The `sweep` variant varies heading, pitch and altitude. `snap-turn` holds at the eastern endpoint and alternates views. These commands launch the Original game sweep and the Expanded editor. For a startup comparison, run the same world, view, mode and cache state on each revision and record the same readiness endpoint.
 
 ```powershell
 $config = 'config/viewer-coastal-continental.json'
