@@ -52,8 +52,9 @@ use bevy_render::occlusion_culling::{
 };
 use bevy_render::sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet, RenderEntity};
 use bevy_render::view::{
-    RenderExtractedShadowMapVisibleEntities, RenderShadowLodOrigin, RenderShadowMapVisibleEntities,
-    RenderVisibleEntities, RenderVisibleEntitiesClass, VisibilityExtractionSystemParam,
+    RenderExtractedShadowMapVisibleEntities, RenderExtractedVisibleEntities, RenderShadowLodOrigin,
+    RenderShadowMapVisibleEntities, RenderVisibleEntities, RenderVisibleEntitiesClass,
+    VisibilityExtractionSystemParam,
 };
 use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
@@ -340,6 +341,118 @@ pub fn extract_ambient_light(
     }
     *previous_len = values.len();
     commands.try_insert_batch(values);
+}
+
+fn directional_mesh_pairs(
+    view: &mut RenderExtractedVisibleEntities,
+) -> &mut Vec<(Entity, MainEntity)> {
+    &mut view
+        .classes
+        .entry(TypeId::of::<Mesh3d>())
+        .or_default()
+        .entities
+}
+
+fn extract_directional_caster_list(
+    output: &mut RenderExtractedShadowMapVisibleEntities,
+    view: RetainedViewEntity,
+    ordinary: Option<&VisibleMeshEntities>,
+    visible: &CascadesVisibleEntities,
+    cascades: &Cascades,
+    mut map: impl FnMut(Entity) -> Entity,
+) {
+    let Some(ordinary) = ordinary else {
+        directional_mesh_pairs(output.subviews.entry(view).or_default()).clear();
+        return;
+    };
+    let eye = view
+        .auxiliary_entity
+        .map_or(Entity::PLACEHOLDER, |e| e.id());
+    let index = view.subview_index as usize;
+    let shared_with = |eye| cascades.cascades.get(&eye)?.get(index)?.shared_with;
+    let counterpart = shared_with(eye).and_then(|other| {
+        Some((
+            other,
+            visible
+                .entities
+                .get(&other)?
+                .get(index)?
+                .entities
+                .as_slice(),
+        ))
+    });
+    let mut pair = |&id: &Entity| (map(id), MainEntity::from(id));
+    let ordinary = ordinary.entities.as_slice();
+    let fill_ordinary =
+        |out: &mut Vec<_>, own: &[Entity], other: Option<&[Entity]>, pair: &mut _| {
+            out.clear();
+            out.extend(own.iter().map(&mut *pair));
+            if let Some(other) = other
+                && own != other
+            {
+                let mut own = own.iter().peekable();
+                out.extend(
+                    other
+                        .iter()
+                        .filter(|candidate| {
+                            while own.next_if(|id| id < candidate).is_some() {}
+                            own.peek() != Some(candidate)
+                        })
+                        .map(pair),
+                );
+            }
+        };
+    if let Some((other, other_ids)) = counterpart
+        && view.auxiliary_entity.is_some()
+        && other != Entity::PLACEHOLDER
+        && other != eye
+        && shared_with(other) == Some(eye)
+    {
+        // Both current logical lists exist. Pick one side irrespective of the
+        // hash iteration order. The renderer can still use either list alone.
+        if eye < other {
+            let peer = RetainedViewEntity {
+                auxiliary_entity: Some(MainEntity::from(other)),
+                ..view
+            };
+            output.subviews.entry(view).or_default();
+            output.subviews.entry(peer).or_default();
+            let [Some(own), Some(other)] = output.subviews.get_disjoint_mut([&view, &peer]) else {
+                unreachable!("both current cascade lists were inserted");
+            };
+            let own = directional_mesh_pairs(own);
+            let other = directional_mesh_pairs(other);
+            if ordinary == other_ids {
+                fill_ordinary(own, ordinary, None, &mut pair);
+            } else if ordinary.is_sorted_by(|a, b| a < b) && other_ids.is_sorted_by(|a, b| a < b) {
+                // Per-eye spatial and warmup policy can contribute extra rows.
+                // Merge both sorted rosters before looking up each render ID.
+                own.clear();
+                let (mut left, mut right) = (ordinary, other_ids);
+                while let (Some((&a, rest_left)), Some((&b, rest_right))) =
+                    (left.split_first(), right.split_first())
+                {
+                    if a <= b {
+                        left = rest_left;
+                    }
+                    if b <= a {
+                        right = rest_right;
+                    }
+                    own.push(pair(&a.min(b)));
+                }
+                own.extend(left.iter().chain(right).map(&mut pair));
+            } else {
+                // Keep the ordinary per-eye behavior for noncanonical input.
+                fill_ordinary(own, ordinary, Some(other_ids), &mut pair);
+                fill_ordinary(other, other_ids, Some(ordinary), &mut pair);
+                return;
+            }
+            other.clone_from(own);
+        }
+        return;
+    }
+    let output = directional_mesh_pairs(output.subviews.entry(view).or_default());
+    fill_ordinary(output, ordinary, counterpart.map(|(_, ids)| ids), &mut pair);
 }
 
 pub fn extract_lights(
@@ -856,43 +969,14 @@ pub fn extract_lights(
                         .entry(retained_view_entity)
                         .or_insert_with(|| (system_change_tick.this_run(), Default::default()));
 
-                    // Extract the visible CPU culled entities to the list.
-                    let extracted_entities = &mut existing_extracted_shadow_map_visible_entities
-                        .subviews
-                        .entry(retained_view_entity)
-                        .or_default()
-                        .classes
-                        .entry(TypeId::of::<Mesh3d>())
-                        .or_default()
-                        .entities;
-                    extracted_entities.clear();
-                    let Some(visible_mesh_entities) =
-                        visible_mesh_entities_list.get(subview_index as usize)
-                    else {
-                        continue;
-                    };
-                    let ordinary = &visible_mesh_entities.entities;
-                    let counterpart = cascades.cascades.get(main_auxiliary_entity)
-                        .and_then(|maps| maps.get(subview_index as usize))
-                        .and_then(|map| map.shared_with)
-                        .and_then(|other| visible_entities.entities.get(&other))
-                        .and_then(|maps| maps.get(subview_index as usize));
-                    let pair = |main_entity: &Entity| {
-                        let render = mapper.get(*main_entity).map_or(Entity::PLACEHOLDER, |r| **r);
-                        (render, MainEntity::from(*main_entity))
-                    };
-                    extracted_entities.extend(ordinary.iter().map(pair));
-                    // Both main-world paths return sorted IDs. A scoped spatial cut or
-                    // a per-camera warmup can include additional off-eye casters.
-                    if let Some(other) = counterpart
-                        && ordinary != &other.entities
-                    {
-                        let mut own = ordinary.iter().peekable();
-                        extracted_entities.extend(other.entities.iter().filter(|candidate| {
-                            while own.next_if(|id| id < candidate).is_some() {}
-                            own.peek() != Some(candidate)
-                        }).map(pair));
-                    }
+                    extract_directional_caster_list(
+                        &mut existing_extracted_shadow_map_visible_entities,
+                        retained_view_entity,
+                        visible_mesh_entities_list.get(subview_index as usize),
+                        visible_entities,
+                        cascades,
+                        |id| mapper.get(id).map_or(Entity::PLACEHOLDER, |r| **r),
+                    );
                 }
             }
 
@@ -4070,6 +4154,152 @@ pub fn extract_shadow_lod_origin(
 #[cfg(test)]
 mod stock_shadow_tests {
     use super::*;
+
+    #[test]
+    fn reciprocal_directional_cascades_map_one_union_into_independent_current_lists() {
+        let mut world = World::new();
+        let light = world.spawn_empty().id().into();
+        let mut eyes = [world.spawn_empty().id(), world.spawn_empty().id()];
+        eyes.sort_unstable();
+        let mut casters = core::array::from_fn::<_, 3, _>(|_| world.spawn_empty().id());
+        casters.sort_unstable();
+        let [a, b, c] = casters;
+        let old_render = world.spawn_empty().id();
+        let new_render = world.spawn_empty().id();
+        let other_render = world.spawn_empty().id();
+        world.entity_mut(c).insert(RenderEntity::from(other_render));
+        let mut cascades = Cascades::default();
+        let mut visible = CascadesVisibleEntities::default();
+        for i in 0..eyes.len() {
+            cascades.cascades.insert(
+                eyes[i],
+                vec![
+                    Cascade {
+                        shared_with: Some(eyes[1 - i]),
+                        ..default()
+                    };
+                    4
+                ],
+            );
+            let ids = if i == 0 { vec![a, b] } else { vec![b, c] };
+            visible
+                .entities
+                .insert(eyes[i], vec![VisibleMeshEntities { entities: ids }; 4]);
+        }
+        let mut output = RenderExtractedShadowMapVisibleEntities::default();
+        for index in [2, 3] {
+            let views = eyes.map(|eye| RetainedViewEntity::new(light, Some(eye.into()), index));
+            for render in [old_render, new_render] {
+                world.entity_mut(a).insert(RenderEntity::from(render));
+                let mut mapped = Vec::new();
+                for i in [1, 0] {
+                    extract_directional_caster_list(
+                        &mut output,
+                        views[i],
+                        visible.entities[&eyes[i]].get(index as usize),
+                        &visible,
+                        &cascades,
+                        |id| {
+                            mapped.push(id);
+                            world
+                                .get::<RenderEntity>(id)
+                                .map_or(Entity::PLACEHOLDER, |id| **id)
+                        },
+                    );
+                }
+                assert_eq!(mapped, casters);
+                let expected = [
+                    (render, a.into()),
+                    (Entity::PLACEHOLDER, b.into()),
+                    (other_render, c.into()),
+                ];
+                for view in views {
+                    assert_eq!(
+                        directional_mesh_pairs(output.subviews.get_mut(&view).unwrap()),
+                        &expected
+                    );
+                }
+                // A later per-eye receiver filter can still mutate its logical list.
+                directional_mesh_pairs(output.subviews.get_mut(&views[0]).unwrap()).pop();
+                assert_eq!(
+                    directional_mesh_pairs(output.subviews.get_mut(&views[1]).unwrap()),
+                    &expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn directional_cascade_copy_requires_both_current_reciprocal_lists() {
+        let mut world = World::new();
+        let light = world.spawn_empty().id().into();
+        let mut eyes = [world.spawn_empty().id(), world.spawn_empty().id()];
+        eyes.sort_unstable();
+        let caster = world.spawn_empty().id();
+        let views = eyes.map(|eye| RetainedViewEntity::new(light, Some(eye.into()), 0));
+        let mut cascades = Cascades::default();
+        let mut visible = CascadesVisibleEntities::default();
+        for i in 0..eyes.len() {
+            cascades.cascades.insert(
+                eyes[i],
+                vec![Cascade {
+                    shared_with: Some(eyes[1 - i]),
+                    ..default()
+                }],
+            );
+            visible
+                .entities
+                .insert(eyes[i], vec![VisibleMeshEntities::default()]);
+        }
+        let mut output = RenderExtractedShadowMapVisibleEntities::default();
+        let mut extract = |visible: &CascadesVisibleEntities, cascades: &Cascades| {
+            for (i, eye) in eyes.iter().enumerate() {
+                if let Some(lists) = visible.entities.get(eye) {
+                    extract_directional_caster_list(
+                        &mut output,
+                        views[i],
+                        lists.first(),
+                        visible,
+                        cascades,
+                        |id| id,
+                    );
+                }
+            }
+            // The same retained-key rule used after extracting the current views.
+            output.subviews.retain(|view, _| {
+                view.auxiliary_entity
+                    .is_some_and(|eye| visible.entities.contains_key(&eye.id()))
+            });
+            views.map(|view| {
+                output
+                    .subviews
+                    .get_mut(&view)
+                    .map(|view| directional_mesh_pairs(view).len())
+            })
+        };
+        visible.entities.get_mut(&eyes[1]).unwrap()[0]
+            .entities
+            .push(caster);
+        assert_eq!(extract(&visible, &cascades), [Some(1), Some(1)]);
+        visible.entities.get_mut(&eyes[1]).unwrap()[0]
+            .entities
+            .clear();
+        assert_eq!(extract(&visible, &cascades), [Some(0), Some(0)]);
+        visible.entities.get_mut(&eyes[0]).unwrap()[0]
+            .entities
+            .push(caster);
+        visible.entities.get_mut(&eyes[1]).unwrap().clear();
+        assert_eq!(extract(&visible, &cascades), [Some(1), Some(0)]);
+        visible
+            .entities
+            .get_mut(&eyes[1])
+            .unwrap()
+            .push(VisibleMeshEntities::default());
+        cascades.cascades.get_mut(&eyes[0]).unwrap()[0].shared_with = None;
+        assert_eq!(extract(&visible, &cascades), [Some(1), Some(1)]);
+        visible.entities.remove(&eyes[0]);
+        assert_eq!(extract(&visible, &cascades), [None, Some(0)]);
+    }
 
     #[test]
     fn off_frustum_warmups_are_specialization_only() {
