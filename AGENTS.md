@@ -16,6 +16,12 @@
 - Keep correctness and scalability in both the ordinary and fallback paths. Prefer efficient production defaults over narrow optimized exceptions that revert to expensive work. Reuse valid work across views and frames where appropriate.
 - Treat LODs, proxies, and other approximations as intentional quality-performance trade-offs. Evaluate perceptual quality, temporal stability, and performance at the intended distance and use case. Do not require pixel-perfect equivalence unless explicitly specified. Never confuse a permitted approximation with a correctness failure.
 - Design for variable hardware capabilities and arbitrary content scale. Fixed allocation granularity must not become fixed system capacity. Adapt resource usage to runtime budgets and workload.
+- Distinguish correctness invariants from quality heuristics.
+  Approximation and temporal reuse must be evaluated by their
+  intended perceptual quality and net performance benefit,
+  not exact equivalence to the original representation.
+  Validation and eligibility checks must not negate the
+  optimization they protect.
 
 # Production Integration and Acceptance
 
@@ -23,6 +29,16 @@
 - Integrate features into the ordinary production path and validate at representative scale. An isolated proof, opt-in pilot, or successful unit test is not full feature completion. Report incomplete integration explicitly.
 - Use matched, representative measurements to establish causality for performance changes. Investigate material regressions and their causes; weigh measured costs and benefits against the goal instead of rejecting every measurable difference. Do not hide correctness failures or regressions.
 - Keep planning, instrumentation, tests, and reviews proportional to risk. Stop repeating experiments once the evidence is sufficient to make the decision. Prioritize resolving the largest proven bottlenecks and completing the current goal over polishing incidental metrics or expanding scope.
+
+# Documentation and Navigation
+
+- Keep documentation concise, current, and focused on lasting project knowledge.
+- Use progressive disclosure: start from the repository overview and read subsystem documentation only as needed.
+- Maintain short local README files describing module responsibilities, source layout, and non-obvious contracts.
+- Document why non-obvious decisions were made. Avoid restating implementation details that are evident from the code.
+- Keep a single authoritative definition of each requirement and architectural contract.
+- Remove obsolete plans, superseded documentation, temporary investigation notes, and completed task journals. Use Git history for historical recovery.
+- Update relevant documentation when changing implementation or architectural contracts. Do not maintain parallel descriptions of the same system.
 
 # Data
 
