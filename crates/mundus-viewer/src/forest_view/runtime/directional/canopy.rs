@@ -93,8 +93,8 @@ impl Regions {
         });
     }
 
-    pub(super) fn current(&self, pass: DirectionalForestPass) -> impl Iterator<Item = &Plan> {
-        self.views.get(&pass).into_iter().flatten().map(Arc::as_ref)
+    pub(super) fn current(&self, pass: DirectionalForestPass) -> impl Iterator<Item = &Arc<Plan>> {
+        self.views.get(&pass).into_iter().flatten()
     }
 }
 
@@ -104,8 +104,8 @@ pub(super) struct Plan {
     logical: Vec<(AssetId<StandardMaterial>, StaticMeshCanonicalRows)>,
     materials: BTreeMap<AssetId<StandardMaterial>, Material>,
     stock: StaticMeshStockRoster,
-    selected: BTreeSet<Entity>,
-    receipt: Arc<ForestDirectionalReceipt>,
+    pub(super) selected: BTreeSet<Entity>,
+    pub(super) receipt: Arc<ForestDirectionalReceipt>,
 }
 
 impl Plan {

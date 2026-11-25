@@ -101,7 +101,20 @@ impl ForestDirectionalCanopy {
         self.index_count
     }
 
-    pub(super) fn eligible(&self, world: &World, stamp: &ShadowOverlayView) -> Option<()> {
+    pub(super) fn eligible(&self, projection: CanopyProjection) -> bool {
+        projection.texel >= self.min_texel
+            && (self.light_elevation[0]..=self.light_elevation[1]).contains(&projection.elevation)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CanopyProjection {
+    texel: f64,
+    elevation: f64,
+}
+
+impl CanopyProjection {
+    pub(super) fn current(world: &World, stamp: &ShadowOverlayView) -> Option<Self> {
         let clip = Mat4::from_cols_array(&stamp.clip_from_world.map(f32::from_bits));
         let projection = clip.transpose();
         let [width, height] = stamp.size;
@@ -114,11 +127,10 @@ impl ForestDirectionalCanopy {
         let light = world.get::<ExtractedDirectionalLight>(*light_entity)?;
         let up = light.transform.back().dot(Vec3::Y);
         let elevation = f64::from(up.clamp(-1., 1.)).asin().to_degrees();
-        (x.is_finite()
-            && y.is_finite()
-            && f64::from(x.min(y)) >= self.min_texel
-            && (self.light_elevation[0]..=self.light_elevation[1]).contains(&elevation))
-        .then_some(())
+        (x.is_finite() && y.is_finite() && elevation.is_finite()).then_some(Self {
+            texel: f64::from(x.min(y)),
+            elevation,
+        })
     }
 }
 

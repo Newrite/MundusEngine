@@ -28,6 +28,16 @@ struct Draw {
     instances: Range<u32>,
 }
 
+#[derive(Default, Debug)]
+struct CanopyAdmission {
+    offered: usize,
+    admitted: usize,
+    over_budget: usize,
+    outside_quality: usize,
+    source_or_index_cost: usize,
+    waiting_geometry: usize,
+}
+
 struct CanopyDraw {
     pipeline_id: CachedRenderPipelineId,
     pipeline: RenderPipeline,
@@ -109,7 +119,9 @@ impl View {
             .collect();
         let frame = self.ownership.frame;
         if tracing::enabled!(tracing::Level::DEBUG) {
-            let omitted_indices = self.selections.values()
+            let omitted_indices = self
+                .selections
+                .values()
                 .filter(|s| s.issued.load(Ordering::Acquire))
                 .map(|s| s.stock_indices)
                 .sum::<u64>();
@@ -118,17 +130,25 @@ impl View {
                 .values()
                 .filter(|s| s.issued.load(Ordering::Acquire))
                 .map(|selection| match &selection.draws {
-                    SelectionDraws::Forest(draws) => (draws.len(), draws.iter().map(|draw| {
-                        draw.indices.len() as u64 * draw.instances.len() as u64
-                    }).sum::<u64>()),
+                    SelectionDraws::Forest(draws) => (
+                        draws.len(),
+                        draws
+                            .iter()
+                            .map(|draw| draw.indices.len() as u64 * draw.instances.len() as u64)
+                            .sum::<u64>(),
+                    ),
                     SelectionDraws::Canopy(draw) => (1, u64::from(draw.resident.index_count)),
                 })
                 .fold((0, 0), |(count, indices), (added_count, added_indices)| {
                     (count + added_count, indices + added_indices)
                 });
-            let canopy_draws = self.selections.values().filter(|s| {
-                matches!(s.draws, SelectionDraws::Canopy(_)) && s.issued.load(Ordering::Acquire)
-            }).count();
+            let canopy_draws = self
+                .selections
+                .values()
+                .filter(|s| {
+                    matches!(s.draws, SelectionDraws::Canopy(_)) && s.issued.load(Ordering::Acquire)
+                })
+                .count();
             tracing::debug!(
                 frame,
                 ?view,
@@ -184,7 +204,12 @@ impl QueuedDirectionalForest {
         let retained_eyes: MainEntityHashSet = retained_eyes.iter(world).copied().collect();
         let cuts = world.resource::<ForestDirectionalCuts>();
         if let Some(geometry) = canopy_geometry.as_mut() {
-            geometry.begin(world, cuts.canopies.iter().map(ForestDirectionalCanopyOffer::fingerprint));
+            geometry.begin(
+                world,
+                cuts.canopies
+                    .iter()
+                    .map(ForestDirectionalCanopyOffer::fingerprint),
+            );
         }
         if (!cuts.offers.is_empty() || !cuts.canopies.is_empty())
             && world
@@ -211,7 +236,9 @@ impl QueuedDirectionalForest {
                 {
                     continue;
                 }
-                if let Some(mut view) = Self::prepare_view(world, cuts, &stamp, canopy_geometry.as_mut()) {
+                if let Some(mut view) =
+                    Self::prepare_view(world, cuts, &stamp, canopy_geometry.as_mut())
+                {
                     if let Some(prior) = previous.remove(&entity)
                         && prior.covered == view.covered
                     {
@@ -234,8 +261,12 @@ impl QueuedDirectionalForest {
         stamp: &ShadowOverlayView,
         canopy_geometry: Option<&mut ForestCanopyGeometry>,
     ) -> Option<View> {
-        let mut offers = cuts.offers_for(stamp.retained, stamp.clip_from_world).peekable();
-        let mut canopies = cuts.canopies_for(stamp.retained, stamp.clip_from_world).peekable();
+        let mut offers = cuts
+            .offers_for(stamp.retained, stamp.clip_from_world)
+            .peekable();
+        let mut canopies = cuts
+            .canopies_for(stamp.retained, stamp.clip_from_world)
+            .peekable();
         if offers.peek().is_none() && canopies.peek().is_none() {
             return None;
         }
@@ -290,18 +321,35 @@ impl QueuedDirectionalForest {
         let mut refused = Vec::new();
         let mut remaining = cuts.max_source_draws;
         // Prefer the opaque product before existing child and same-material cuts.
+        let offers_canopy = canopies.peek().is_some();
+        let mut canopy_admission = CanopyAdmission::default();
+        let projection = offers_canopy
+            .then(|| canopy::CanopyProjection::current(world, stamp))
+            .flatten();
         if let Some(owner) = canopy_geometry
-            && canopies.peek().is_some()
+            && let Some(projection) = projection
             && let Some((pipeline_id, pipeline)) = owner.pipeline(world)
         {
             let device = world.get_resource::<RenderDevice>()?;
+            let mut source_meshes = std::collections::BTreeMap::new();
             for offer in canopies {
+                canopy_admission.offered += 1;
                 let canopy = &offer.canopy;
-                let checks = canopy.sources.iter().map(|s| s.members.len()).sum::<usize>();
-                if checks > remaining || canopy.eligible(world, stamp).is_none() {
+                let checks = canopy
+                    .sources
+                    .iter()
+                    .map(|s| s.members.len())
+                    .sum::<usize>();
+                if !canopy.eligible(projection) {
+                    canopy_admission.outside_quality += 1;
+                    continue;
+                }
+                if checks > remaining {
+                    canopy_admission.over_budget += 1;
                     continue;
                 }
                 remaining -= checks;
+                let waiting_before = canopy_admission.waiting_geometry;
                 let prepared = (|| {
                     let mut sources = CoveredShadowCasters::default();
                     let mut carrier = None;
@@ -310,7 +358,11 @@ impl QueuedDirectionalForest {
                         if !layers.intersects(&source.layers) {
                             return None;
                         }
-                        let ForestDirectionalAlpha::Mask { image, texture, cutoff_bits } = source.alpha
+                        let ForestDirectionalAlpha::Mask {
+                            image,
+                            texture,
+                            cutoff_bits,
+                        } = source.alpha
                         else {
                             return None;
                         };
@@ -333,48 +385,72 @@ impl QueuedDirectionalForest {
                             }
                             if covered.contains_key(&member.main)
                                 || sources.insert(member.main, member.render).is_some()
-                                || models.direct_shadow_source_with_poses(member.main, member.poses.as_ref()?)?
-                                    != member.source
+                                || models.direct_shadow_source_with_poses(
+                                    member.main,
+                                    member.poses.as_ref()?,
+                                )? != member.source
                                 || inputs.material_instances.mesh_material(member.main)?
                                     != material_id.untyped()
                             {
                                 return None;
                             }
                             let StockShadowQueueResult::Ready(
-                                mut batch, bin, _, BinnedRenderPhaseType::UnbatchableMesh,
-                            ) = inputs.classify(member.main, specialized, layers) else {
+                                mut batch,
+                                bin,
+                                _,
+                                BinnedRenderPhaseType::UnbatchableMesh,
+                            ) = inputs.classify(member.main, specialized, layers)
+                            else {
                                 return None;
                             };
                             if bin.asset_id != member.source.mesh.untyped()
                                 || batch.draw_function != commands.material
                                 || batch.material_bind_group_index != Some(material.binding.group.0)
-                                || models.bound_material_slot(member.main) != Some(material.binding.slot)
+                                || models.bound_material_slot(member.main)
+                                    != Some(material.binding.slot)
                             {
                                 return None;
                             }
                             let effective = match lods {
-                                Some(lods) => lods.queue_candidate(stamp.view, stamp.frame, member.source.mesh)?,
+                                Some(lods) => lods.queue_candidate(
+                                    stamp.view,
+                                    stamp.frame,
+                                    member.source.mesh,
+                                )?,
                                 None => member.source.mesh,
                             };
-                            if world.get_resource::<PairedShadowCards>().is_some_and(|cards| {
-                                cards.may_own_at_draw(stamp.retained, effective)
-                            }) {
-                                return None;
-                            }
-                            let mesh = meshes.get(effective)?;
-                            let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info else {
-                                return None;
-                            };
-                            let descriptor = pipelines.get_render_pipeline_descriptor(batch.pipeline);
-                            if !PairedShadowCards::stock_mask_pipeline(descriptor)
-                                || !supported_shadow_raster(descriptor)
-                                || descriptor.primitive.cull_mode != Some(Face::Back)
-                                || crate::render::mesh::mask_vertex_offsets(mesh, descriptor).is_none()
-                                || pipelines.get_render_pipeline(batch.pipeline).is_none()
+                            if world
+                                .get_resource::<PairedShadowCards>()
+                                .is_some_and(|cards| {
+                                    cards.may_own_at_draw(stamp.retained, effective)
+                                })
                             {
                                 return None;
                             }
-                            stock_indices = stock_indices.checked_add(u64::from(count) * u64::from(member.source.members))?;
+                            let count = *source_meshes
+                                .entry((effective, batch.pipeline))
+                                .or_insert_with(|| {
+                                    let mesh = meshes.get(effective)?;
+                                    let RenderMeshBufferInfo::Indexed { count, .. } =
+                                        mesh.buffer_info
+                                    else {
+                                        return None;
+                                    };
+                                    let descriptor =
+                                        pipelines.get_render_pipeline_descriptor(batch.pipeline);
+                                    (PairedShadowCards::stock_mask_pipeline(descriptor)
+                                        && supported_shadow_raster(descriptor)
+                                        && descriptor.primitive.cull_mode == Some(Face::Back)
+                                        && crate::render::mesh::mask_vertex_offsets(
+                                            mesh, descriptor,
+                                        )
+                                        .is_some()
+                                        && pipelines.get_render_pipeline(batch.pipeline).is_some())
+                                    .then_some(count)
+                                });
+                            let count = count?;
+                            stock_indices = stock_indices
+                                .checked_add(u64::from(count) * u64::from(member.source.members))?;
                             if carrier.is_none() {
                                 batch.draw_function = command;
                                 carrier = Some(((member.render, member.main), batch, bin));
@@ -385,30 +461,44 @@ impl QueuedDirectionalForest {
                     if u64::from(canopy.index_count()) >= stock_indices {
                         return None;
                     }
-                    let resident = owner.resident(device, canopy)?;
+                    let Some(resident) = owner.resident(device, canopy) else {
+                        canopy_admission.waiting_geometry += 1;
+                        return None;
+                    };
                     batch.pipeline = pipeline_id;
                     batch.material_bind_group_index = None;
-                    Some((sources, Selection {
-                        carrier: pair,
-                        batch,
-                        bin,
-                        draws: SelectionDraws::Canopy(CanopyDraw {
-                            pipeline_id,
-                            pipeline: pipeline.clone(),
-                            resident,
-                        }),
-                        stock_indices,
-                        receipt: canopy.receipt.clone(),
-                        issued: AtomicBool::new(false),
-                    }))
+                    Some((
+                        sources,
+                        Selection {
+                            carrier: pair,
+                            batch,
+                            bin,
+                            draws: SelectionDraws::Canopy(CanopyDraw {
+                                pipeline_id,
+                                pipeline: pipeline.clone(),
+                                resident,
+                            }),
+                            stock_indices,
+                            receipt: canopy.receipt.clone(),
+                            issued: AtomicBool::new(false),
+                        },
+                    ))
                 })();
                 if let Some((sources, selection)) = prepared {
+                    canopy_admission.admitted += 1;
                     covered.extend(sources);
                     selections.insert(selection.carrier.1, selection);
+                } else if waiting_before == canopy_admission.waiting_geometry {
+                    canopy_admission.source_or_index_cost += 1;
                 }
             }
         }
-        let fragment_probe = world.get_resource::<crate::ShadowFragmentProbe>()
+        if offers_canopy {
+            tracing::debug!(frame = stamp.frame, view = ?stamp.view, ?projection, ?canopy_admission,
+                "directional canopy admission");
+        }
+        let fragment_probe = world
+            .get_resource::<crate::ShadowFragmentProbe>()
             .is_some_and(|probe| probe.matches(stamp));
         for offer in offers.filter(|_| !fragment_probe) {
             for choice in core::iter::once(&offer.primary).chain(offer.standby.iter()) {
@@ -705,26 +795,29 @@ impl RenderCommand<Shadow> for DrawQueuedDirectionalForest {
         else {
             return RenderCommandResult::Skip;
         };
-        pass.with_forest_proxy_draws(|pass| {
-            match &selection.draws {
-                SelectionDraws::Canopy(draw) => {
-                    let resident = &draw.resident;
+        pass.with_forest_proxy_draws(|pass| match &selection.draws {
+            SelectionDraws::Canopy(draw) => {
+                let resident = &draw.resident;
+                pass.set_item_pipeline(draw.pipeline_id, &draw.pipeline);
+                pass.set_bind_group(0, &plan.view_group, &[plan.view_offset]);
+                pass.set_vertex_buffer(0, resident.buffer.slice(..resident.index_offset));
+                pass.set_index_buffer(
+                    resident.buffer.slice(resident.index_offset..),
+                    IndexFormat::Uint32,
+                );
+                pass.draw_indexed(0..resident.index_count, 0, 0..1);
+            }
+            SelectionDraws::Forest(draws) => {
+                for draw in draws {
                     pass.set_item_pipeline(draw.pipeline_id, &draw.pipeline);
                     pass.set_bind_group(0, &plan.view_group, &[plan.view_offset]);
-                    pass.set_vertex_buffer(0, resident.buffer.slice(..resident.index_offset));
-                    pass.set_index_buffer(resident.buffer.slice(resident.index_offset..), IndexFormat::Uint32);
-                    pass.draw_indexed(0..resident.index_count, 0, 0..1);
+                    pass.set_bind_group(1, &plan.empty_group, &[]);
+                    pass.set_bind_group(2, &draw.model, &[]);
+                    pass.set_bind_group(3, &draw.material, &[]);
+                    pass.set_vertex_buffer(0, draw.vertex.slice(draw.vertex_offset..));
+                    pass.set_index_buffer(draw.index.slice(..), draw.format);
+                    pass.draw_indexed(draw.indices.clone(), 0, draw.instances.clone());
                 }
-                SelectionDraws::Forest(draws) => for draw in draws {
-                    pass.set_item_pipeline(draw.pipeline_id, &draw.pipeline);
-                pass.set_bind_group(0, &plan.view_group, &[plan.view_offset]);
-                pass.set_bind_group(1, &plan.empty_group, &[]);
-                pass.set_bind_group(2, &draw.model, &[]);
-                pass.set_bind_group(3, &draw.material, &[]);
-                pass.set_vertex_buffer(0, draw.vertex.slice(draw.vertex_offset..));
-                pass.set_index_buffer(draw.index.slice(..), draw.format);
-                pass.draw_indexed(draw.indices.clone(), 0, draw.instances.clone());
-                },
             }
         });
         selection.issued.store(true, Ordering::Release);

@@ -295,7 +295,9 @@ pub(super) fn install(app: &mut App, trace: bool) {
             .init_resource::<ForestDirectionalCuts>()
             .add_systems(ExtractSchedule, directional::extract);
     }
-    if directional_policy.is_some_and(|policy| policy.visibility_replay) {
+    let has_canopy_policy = app.world().get_resource::<ForestTierStartup>()
+        .is_some_and(ForestTierStartup::has_canopy_policy);
+    if directional_policy.is_some_and(|policy| policy.visibility_replay || has_canopy_policy) {
         directional::visibility::install(app);
     }
 }

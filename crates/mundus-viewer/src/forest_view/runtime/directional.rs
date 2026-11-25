@@ -631,14 +631,27 @@ pub(super) fn extract(
                     standby,
                 });
             }
+            let mut canopy_payload_pending = 0;
+            let mut canopy_sources_refused = 0;
+            let mut canopy_payloads = 0;
             for canopy in driver.directional().canopy.current(view.pass) {
                 demand.insert(canopy.product.fingerprint().digest, canopy.product.clone());
-                let Some(bytes) = canopy_loader.loaded(&canopy.product) else { continue };
+                let Some(bytes) = canopy_loader.loaded(&canopy.product) else {
+                    canopy_payload_pending += 1;
+                    continue;
+                };
                 if let Some(offer) = canopy.offer(view, &live, &layers, bytes) {
+                    canopy_payloads += 1;
                     canopy_offers.push(offer);
+                } else {
+                    canopy_sources_refused += 1;
                 }
             }
-            debug!(?view.pass, bounded_source_checks = limit - remaining, certified, reused, "directional forest extraction");
+            debug!(
+                ?view.pass, bounded_source_checks = limit - remaining, certified, reused,
+                canopy_payloads, canopy_payload_pending, canopy_sources_refused,
+                "directional forest extraction"
+            );
         }
         canopy_loader.request(&startup, &memory, demand);
     }

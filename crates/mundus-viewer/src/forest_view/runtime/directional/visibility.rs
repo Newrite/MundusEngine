@@ -21,9 +21,9 @@ use mundus_world::hlod::HlodNode;
 
 use crate::forest_discovery::dispatch::DispatchForestDiscovery;
 
-use super::{DirectionalForestViews, Driver, ForestTierStartup, Group, Stream};
+use super::{DirectionalForestViews, Driver, ForestTierStartup, Group, Stream, canopy};
 
-type Address = (HlodNode, AssetId<StandardMaterial>);
+type Address = (HlodNode, Option<AssetId<StandardMaterial>>);
 
 #[derive(Resource, Default)]
 struct VisibilityOwner {
@@ -33,7 +33,7 @@ struct VisibilityOwner {
 
 struct MemberScope {
     root: Entity,
-    group: Arc<Group>,
+    owner: ScopeOwner,
     ids: Box<[Entity]>,
     replays: BTreeMap<DirectionalShadowView, Replay>,
 }
@@ -43,9 +43,34 @@ struct Replay {
     scope: Option<DirectionalShadowScope>,
 }
 
+enum ScopeOwner {
+    Forest(Arc<Group>, usize),
+    Canopy(Arc<canopy::Plan>),
+}
+
+impl ScopeOwner {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Forest(a, left), Self::Forest(b, right)) => left == right && Arc::ptr_eq(a, b),
+            (Self::Canopy(a), Self::Canopy(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn source_ids(&self) -> Box<[Entity]> {
+        match self {
+            Self::Forest(group, part) => group.materials[*part]
+                .stock
+                .draws()
+                .map(|draw| draw.id())
+                .collect(),
+            Self::Canopy(plan) => plan.selected.iter().copied().collect(),
+        }
+    }
+}
+
 struct Desired {
-    group: Arc<Group>,
-    part: usize,
+    owner: ScopeOwner,
     views: BTreeMap<DirectionalShadowView, BTreeSet<usize>>,
 }
 
@@ -71,6 +96,41 @@ fn desired(world: &World) -> Option<BTreeMap<Address, Desired>> {
         .request_scope(world.get_resource::<Stream>()?)?;
     let views = world.get_resource::<DirectionalForestViews>()?;
     let mut result = BTreeMap::new();
+    let mut canopy_sources = BTreeSet::new();
+    // The canopy has first ownership of its source scope. The ordinary forest
+    // scope can still serve draw groups outside that committed mask set.
+    for view in views.current(&scope) {
+        let mut remaining = policy.max_source_draws.get() as usize;
+        for plan in driver.directional().canopy.current(view.pass) {
+            if plan.selected.len() > remaining
+                || plan
+                    .receipt
+                    .frame()
+                    .is_none_or(|issued| frame.wrapping_sub(issued) > 1)
+                || plan.selected.iter().any(|id| canopy_sources.contains(id))
+            {
+                continue;
+            }
+            remaining -= plan.selected.len();
+            canopy_sources.extend(plan.selected.iter().copied());
+            result
+                .entry((plan.product.node(), None))
+                .or_insert_with(|| Desired {
+                    owner: ScopeOwner::Canopy(plan.clone()),
+                    views: BTreeMap::new(),
+                })
+                .views
+                .entry(DirectionalShadowView {
+                    camera: view.pass.eye,
+                    light: view.pass.sun,
+                })
+                .or_default()
+                .insert(view.pass.cascade as usize);
+        }
+    }
+    if !policy.visibility_replay {
+        return Some(result);
+    }
     for view in views.current(&scope) {
         let mut remaining = policy.max_source_draws.get() as usize;
         let cascade = usize::try_from(view.pass.cascade).ok()?;
@@ -101,11 +161,17 @@ fn desired(world: &World) -> Option<BTreeMap<Address, Desired>> {
                     continue;
                 }
                 for (index, part) in group.materials.iter().enumerate() {
+                    if part
+                        .stock
+                        .draws()
+                        .any(|id| canopy_sources.contains(&id.id()))
+                    {
+                        continue;
+                    }
                     result
-                        .entry((group.node, part.material))
+                        .entry((group.node, Some(part.material)))
                         .or_insert_with(|| Desired {
-                            group: group.clone(),
-                            part: index,
+                            owner: ScopeOwner::Forest(group.clone(), index),
                             views: BTreeMap::new(),
                         })
                         .views
@@ -125,7 +191,7 @@ fn bind(world: &mut World) {
         owner.scopes.retain(|key, scope| {
             if wanted
                 .get(key)
-                .is_some_and(|next| Arc::ptr_eq(&next.group, &scope.group))
+                .is_some_and(|next| next.owner.same(&scope.owner))
             {
                 return true;
             }
@@ -137,11 +203,7 @@ fn bind(world: &mut World) {
             let scope = match owner.scopes.entry(key) {
                 Entry::Occupied(scope) => scope.into_mut(),
                 Entry::Vacant(slot) => {
-                    let mut ids: Box<[_]> = next.group.materials[next.part]
-                        .stock
-                        .draws()
-                        .map(|draw| draw.id())
-                        .collect();
+                    let mut ids = next.owner.source_ids();
                     ids.sort_unstable();
                     if ids.iter().any(|&id| {
                         world.get_entity(id).is_err()
@@ -157,7 +219,7 @@ fn bind(world: &mut World) {
                     }
                     slot.insert(MemberScope {
                         root,
-                        group: next.group,
+                        owner: next.owner,
                         ids,
                         replays: BTreeMap::new(),
                     })

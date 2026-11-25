@@ -122,6 +122,10 @@ impl ForestCanopyReader {
 }
 
 impl ForestTierStartup {
+    pub(crate) fn has_canopy_policy(&self) -> bool {
+        self.vfs.resource_len(mundus_world::hlod::forest_canopy::FOREST_CANOPY_RECIPE_KEY).is_ok()
+    }
+
     pub(crate) fn canopy_reader(&self) -> ForestCanopyReader {
         ForestCanopyReader {
             output: self.job.output.clone(),
