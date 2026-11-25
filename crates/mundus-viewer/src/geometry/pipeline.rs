@@ -748,7 +748,9 @@ impl MeshStream {
         owner: shadow::Owner,
         mesh_range: MeshRange,
     ) -> bool {
-        let certify = owner != shadow::Owner::Forest && self.shadow.certifies_pair(tier);
+        let required_pair = owner != shadow::Owner::Forest && self.shadow.certifies_pair(tier);
+        let optional_pair =
+            owner != shadow::Owner::Forest && self.shadow.offers_optional_c2_pair(tier);
         let bytes = mesh_range.bytes;
         let admission_priority = if owner == shadow::Owner::Visible
             && self.active(tier.slot).is_none()
@@ -767,27 +769,36 @@ impl MeshStream {
         {
             return false;
         }
-        let host_retained_bytes = if let Some(account) = &self.memory {
-            let Some((cost, peak)) = self
-                .staging_cost(tier, &mesh_range, certify)
-                .and_then(|cost| Some((cost, cost.host_peak_bytes()?)))
-            else {
-                return false;
-            };
+        let (host_retained_bytes, certify) = if let Some(account) = &self.memory {
             let cold_main = admission_priority == ManagedMeshPriority::Coverage;
-            let lease = if cold_main {
-                account.reserve_coverage_staged(bytes, peak, cost.gpu_upload_bytes)
-            } else {
-                account.reserve_staged(bytes, peak, cost.gpu_upload_bytes)
+            let reserve = |certify, protect_coverage| {
+                let cost = self.staging_cost(tier, &mesh_range, certify)?;
+                let peak = cost.host_peak_bytes()?;
+                let lease = if protect_coverage {
+                    account.reserve_coverage_staged(bytes, peak, cost.gpu_upload_bytes)
+                } else {
+                    account.reserve_staged(bytes, peak, cost.gpu_upload_bytes)
+                }?;
+                Some((lease, cost.host_retained_bytes, certify))
             };
-            let Some(lease) = lease else {
+            // Optional C2 indices use ordinary headroom. Essential coverage
+            // can always fall through to the exact source's original grant.
+            let decision = optional_pair
+                .then(|| reserve(true, false))
+                .flatten()
+                .or_else(|| reserve(required_pair, cold_main));
+            let Some((lease, retained, certify)) = decision else {
                 return false;
             };
             self.memory_leases.insert(self.generation + 1, lease);
-            cost.host_retained_bytes
+            (retained, certify)
         } else {
-            0
+            (0, required_pair || optional_pair)
         };
+        if optional_pair && !certify {
+            debug!(mesh = %self.index.meshes[tier.slot].id, level = tier.level,
+                "category C2 pair proof skipped under current host grant");
+        }
         let vfs = self.vfs.clone();
         let index = self.index.clone();
         let forest = (owner == shadow::Owner::Forest).then(|| {
@@ -845,6 +856,11 @@ impl MeshStream {
                     let _zone = info_span!("streaming.worker.geometry.decode_mesh").entered();
                     let asset = forest::registered_asset(&index, forest.as_deref(), tier.slot);
                     let mut decoded = decode_mesh(asset, tier, certify, &read.bytes);
+                    if optional_pair && certify && let Ok(mesh) = &decoded {
+                        debug!(mesh = %asset.id, level = tier.level,
+                            paired_indices = mesh.paired_indices.as_ref().map_or(0, |(indices, _)| indices.len()),
+                            "category C2 exact pair geometry proof");
+                    }
                     if attest_compact_source && asset.skin.is_none()
                         && let Ok(mesh) = &mut decoded
                     {

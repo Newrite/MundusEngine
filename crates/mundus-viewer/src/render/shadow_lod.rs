@@ -77,6 +77,8 @@ struct Candidates {
     capture_frame: Option<u64>,
     paired: Option<AssetId<Mesh>>,
     paired_c2: HashSet<AssetId<Mesh>>,
+    paired_c2_category: HashMap<AssetId<Mesh>, usize>,
+    paired_c2_category_frame: Option<u64>,
     paired_c3: HashSet<AssetId<Mesh>>,
     paired_mirror_c3: HashSet<AssetId<Mesh>>,
     paired_sources: HashMap<AssetId<Mesh>, PairedIndexSource>,
@@ -182,7 +184,7 @@ pub(crate) fn install(
     if policy.far_cascade_lods {
         app.sub_app_mut(RenderApp).add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
     }
-    if policy.has_paired_mask() {
+    if policy.prepares_paired_masks() {
         app.sub_app_mut(RenderApp)
             .insert_resource(PairedShadowCards::new(policy.paired_mask_pipeline_at_draw))
             .add_systems(
@@ -207,6 +209,8 @@ pub(crate) fn install(
             capture_frame: None,
             paired: None,
             paired_c2: HashSet::default(),
+            paired_c2_category: HashMap::default(),
+            paired_c2_category_frame: None,
             paired_c3: HashSet::default(),
             paired_mirror_c3: HashSet::default(),
             paired_sources: HashMap::default(),
@@ -243,6 +247,10 @@ fn extract(
         None
     };
     c.paired_c2.clear();
+    c.paired_c2_category.clear();
+    c.paired_c2_category_frame = (c.policy.paired_mask_c2_category
+        && bevy::log::tracing::enabled!(bevy::log::Level::DEBUG))
+    .then(|| meshes.frame());
     c.paired_c3.clear();
     c.paired_mirror_c3.clear();
     c.paired_sources.clear();
@@ -264,6 +272,12 @@ fn extract(
     }
     if c.camera_sun.is_some() {
         c.paired_c2.extend(meshes.paired_c2_shadow_sources());
+        meshes.visit_paired_c2_category_sources(|id, level, certified| {
+            c.paired_c2_category.insert(id, level);
+            if certified {
+                c.paired_c2.insert(id);
+            }
+        });
         c.paired_c3.extend(meshes.paired_c3_shadow_sources());
         c.paired_mirror_c3
             .extend(meshes.paired_mirror_c3_shadow_sources());
@@ -292,20 +306,38 @@ fn extract(
     if let Some(cards) = cards.as_deref_mut() {
         let Some((eye, sun)) = c.camera_sun else {
             cards.declare_queue_candidates([]);
+            cards.declare_category_c2_candidates([]);
             return;
         };
         let scope = |camera: Entity, cascade| {
             bevy::render::view::RetainedViewEntity::new(sun.into(), Some(camera.into()), cascade)
         };
-        let mirror = receivers.get(eye).ok().filter(|link| link.0.eye == eye)
+        let mirror = receivers
+            .get(eye)
+            .ok()
+            .filter(|link| link.0.eye == eye)
             .map(|link| link.0.mirror);
         let main_c2 = c.paired_c2.iter().map(|&mesh| (scope(eye, 2), mesh));
-        let main_c3 = c.paired_c3.iter().copied().chain(c.paired)
+        let main_c3 = c
+            .paired_c3
+            .iter()
+            .copied()
+            .chain(c.paired)
             .map(|mesh| (scope(eye, 3), mesh));
-        let mirror_c3 = c.paired_mirror_c3.iter()
+        let mirror_c3 = c
+            .paired_mirror_c3
+            .iter()
             .filter_map(|&mesh| Some((scope(mirror?, 3), mesh)));
-        cards.declare_queue_candidates(main_c2.chain(main_c3).chain(mirror_c3)
-            .filter(|(_, mesh)| c.paired_sources.contains_key(mesh)));
+        cards.declare_queue_candidates(
+            main_c2
+                .chain(main_c3)
+                .chain(mirror_c3)
+                .filter(|(_, mesh)| c.paired_sources.contains_key(mesh)),
+        );
+        cards.declare_category_c2_candidates(c.paired_c2_category.keys().filter_map(|&mesh| {
+            let pair = c.paired_sources.get(&mesh)?;
+            c.paired_c2.contains(&mesh).then_some((scope(eye, 2), mesh, pair.certificate))
+        }));
     }
 }
 
@@ -381,10 +413,12 @@ fn prepare_paired(
             },
             c.capture_frame,
         );
+        cards.measure_main_c2(c.paired_c2_category_frame);
         stage_primary_cards(world, c, &mut cards);
         let assigned = (|| {
             let (main, sun) = c.camera_sun?;
-            if c.paired_c2.is_empty() && c.paired_c3.is_empty() && c.paired_mirror_c3.is_empty() {
+            if c.paired_c2.is_empty() && c.paired_c2_category.is_empty()
+                && c.paired_c3.is_empty() && c.paired_mirror_c3.is_empty() {
                 return None;
             }
             let camera = cameras
@@ -419,7 +453,8 @@ fn prepare_paired(
                 } else {
                     continue;
                 };
-                if wanted.is_empty()
+                let category_c2 = slot == 0 && c.policy.paired_mask_c2_category;
+                if (wanted.is_empty() && !category_c2)
                     || world
                         .get::<MipBias>(entity)
                         .is_some_and(|bias| bias.0 != 0.)
@@ -432,6 +467,7 @@ fn prepare_paired(
                 let bins = &mut bins[slot];
                 bins.replacements.extend(lods.candidates(entity));
                 let legacy = cards.legacy_source(entity);
+                let mut category_candidates = [0usize; 3];
                 for (batch, bin) in phase.unbatchable_meshes.keys() {
                     if bin.asset_id.type_id() != TypeId::of::<Mesh>() {
                         continue;
@@ -442,25 +478,33 @@ fn prepare_paired(
                         .get(&original)
                         .copied()
                         .unwrap_or(original);
-                    if Some(id) == legacy {
-                        continue;
-                    }
-                    if !wanted.contains(&id) {
-                        continue;
-                    }
-                    if !bins.sources.contains(&id) {
-                        let Some(source) = c.paired_sources.get(&id) else {
-                            continue;
-                        };
-                        if !paired_render_mesh(meshes.get(id), source.certificate.count)
-                            || allocator.mesh_vertex_slice(&id).is_none()
-                            || allocator.mesh_index_slice(&id).is_none()
-                        {
+                    // The authored LOD choice may fail its draw-time material
+                    // check. Prepare the exact original too when C2 can use it.
+                    for id in [Some(id), (category_c2 && original != id).then_some(original)].into_iter().flatten() {
+                        let category = category_c2 && c.paired_c2_category.contains_key(&id);
+                        if Some(id) == legacy || !wanted.contains(&id) {
+                            category_candidates[0] += usize::from(category);
                             continue;
                         }
-                        bins.sources.insert(id);
+                        if !bins.sources.contains(&id) {
+                            let Some(source) = c.paired_sources.get(&id) else { continue; };
+                            if !paired_render_mesh(meshes.get(id), source.certificate.count)
+                                || allocator.mesh_vertex_slice(&id).is_none()
+                                || allocator.mesh_index_slice(&id).is_none()
+                            {
+                                category_candidates[1] += usize::from(category);
+                                continue;
+                            }
+                            bins.sources.insert(id);
+                        }
+                        category_candidates[2] += usize::from(category);
+                        bins.pipelines.insert(batch.pipeline);
                     }
-                    bins.pipelines.insert(batch.pipeline);
+                }
+                if category_c2 && let Some(mesh_frame) = c.paired_c2_category_frame {
+                    let [uncertified_bins, waiting_geometry_bins, qualified_bins] = category_candidates;
+                    debug!(mesh_frame, view = ?entity, uncertified_bins, waiting_geometry_bins, qualified_bins,
+                        "category C2 pair phase qualification");
                 }
                 prepared[slot] = Some(entity);
             }
@@ -480,6 +524,7 @@ fn prepare_paired(
                 world.resource::<RenderDevice>(),
             ),
             c.paired_gpu_bytes,
+            c.policy.paired_mask_c2_category,
         );
         // The GPU cache retains only certificates. Drop upload inputs at the end
         // of this prepare pass so they cannot pin an optional CPU payload.
@@ -487,7 +532,16 @@ fn prepare_paired(
     });
 }
 
-fn report_paired(c: Res<PairedShadowCards>) {
+fn report_paired(c: Res<PairedShadowCards>, candidates: Res<Candidates>) {
+    for (frame, view, source, draws, triangles, _, index_bytes) in c.main_c2_measurements() {
+        if draws == 0 {
+            continue;
+        }
+        debug!(mesh_frame = frame, ?view, source = %crate::geometry::handle_text(source),
+            effective_lod = ?candidates.paired_c2_category.get(&source), draws,
+            submitted_indices = triangles * 3, eliminated_indices = triangles * 3, index_bytes,
+            "category C2 paired mask submitted");
+    }
     if let Some((frame, draws, triangles, ns)) = c.measurement() {
         info!(
             "paired_mask_shadow mesh_frame={frame} draws={draws} alternate_pipeline_sets={draws} indexed_triangles={triangles} eliminated_indices={} command_encode_ns={ns}",

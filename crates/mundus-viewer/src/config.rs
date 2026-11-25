@@ -606,6 +606,9 @@ pub struct StaticShadowLod {
     #[serde(default)]
     pub retain_ready_tiers: bool,
     pub paired_mask_indices: Option<PairedMaskIndices>,
+    /// Certify paired masked cards at the effective main C2 tier of this category.
+    #[serde(default)]
+    pub paired_mask_c2_category: bool,
     /// Certify exact paired LOD0 index ranges for main C2 masks from these mesh IDs.
     #[serde(default)]
     pub paired_mask_c2_mesh_ids: Vec<String>,
@@ -688,6 +691,10 @@ impl StaticShadowLod {
             || !self.paired_mask_c2_mesh_ids.is_empty()
             || !self.paired_mask_c3_mesh_ids.is_empty()
             || !self.paired_mask_mirror_c3_mesh_ids.is_empty()
+    }
+
+    pub(crate) fn prepares_paired_masks(&self) -> bool {
+        self.paired_mask_c2_category || self.has_paired_mask()
     }
 }
 
@@ -1442,6 +1449,11 @@ impl Overrides {
                     "static_shadow_lod.paired_mask_pipeline_at_draw needs paired_mask_indices"
                         .into(),
                 );
+            }
+            if lod.paired_mask_c2_category
+                && (lod.category.is_none() || !lod.paired_mask_c2_mesh_ids.is_empty())
+            {
+                return Err("static_shadow_lod.paired_mask_c2_category requires a category and cannot be combined with paired_mask_c2_mesh_ids".into());
             }
             if let Some(card) = &lod.paired_mask_indices
                 && lod.category.is_none()

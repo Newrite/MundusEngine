@@ -124,6 +124,7 @@ impl IndexBudget {
 #[derive(Resource, Default)]
 pub struct PairedShadowCards {
     queue_candidates: Option<HashSet<(RetainedViewEntity, AssetId<Mesh>)>>,
+    category_c2_candidates: HashMap<(RetainedViewEntity, AssetId<Mesh>), PairedIndexCertificate>,
     primary_bind_at_draw: bool,
     primary: Option<(Entity, AssetId<Mesh>)>,
     direct: [DirectCards; 3],
@@ -131,6 +132,7 @@ pub struct PairedShadowCards {
     index_budget: IndexBudget,
     variants: HashMap<CachedRenderPipelineId, Variant>,
     measure: Option<u64>,
+    measure_main_c2: Option<u64>,
     counts: Measurement,
 }
 
@@ -180,8 +182,41 @@ impl PairedShadowCards {
         set.extend(candidates);
     }
 
+    /// Current extracted certificates for the independently enabled category.
+    pub fn declare_category_c2_candidates(
+        &mut self,
+        candidates: impl IntoIterator<
+            Item = (RetainedViewEntity, AssetId<Mesh>, PairedIndexCertificate),
+        >,
+    ) {
+        self.category_c2_candidates.clear();
+        self.category_c2_candidates.extend(
+            candidates
+                .into_iter()
+                .map(|(view, mesh, cert)| ((view, mesh), cert)),
+        );
+    }
+
+    /// Conservative stock index cost for a current C2 nomination. Draw-time
+    /// residency and mask rejection can only restore the larger exact draw.
+    pub fn category_c2_stock_index_floor(
+        &self,
+        view: RetainedViewEntity,
+        mesh: AssetId<Mesh>,
+        stock_indices: u32,
+    ) -> Option<u32> {
+        let certificate = self.category_c2_candidates.get(&(view, mesh))?;
+        (view.subview_index == 2
+            && certificate.count > 0
+            && certificate.count.is_multiple_of(3)
+            && u64::from(stock_indices) == u64::from(certificate.count) * 2)
+            .then_some(certificate.count)
+    }
+
     pub(crate) fn may_own_at_draw(&self, view: RetainedViewEntity, mesh: AssetId<Mesh>) -> bool {
-        self.queue_candidates.as_ref().is_none_or(|set| set.contains(&(view, mesh)))
+        self.queue_candidates
+            .as_ref()
+            .is_none_or(|set| set.contains(&(view, mesh)))
     }
 
     /// Cached alternate used by the paired card draw when it is ready.
@@ -221,9 +256,15 @@ impl PairedShadowCards {
         self.indices
             .retain(|id, old| resident(*id, old.certificate));
         self.measure = frame;
+        self.measure_main_c2 = None;
         if frame.is_some() {
             self.counts = Measurement::default();
         }
+    }
+
+    /// Count actual main C2 submissions without timing each draw.
+    pub fn measure_main_c2(&mut self, frame: Option<u64>) {
+        self.measure_main_c2 = frame;
     }
 
     /// Stage the legacy C3 candidate and compile variants of its stock commands.
@@ -238,8 +279,8 @@ impl PairedShadowCards {
         self.prepare_variants(pipelines, cache, self.measure);
     }
 
-    /// Reserve legacy main C3, main C2, expanded main C3, and mirror C3 in that
-    /// order. Keep idle resident buffers in the space left by current draws.
+    /// Preserve existing C3 admission when the category offers additional C2
+    /// sources. Keep idle resident buffers in the space left by current draws.
     pub fn prepare_cascades(
         &mut self,
         primary: Option<AssetId<Mesh>>,
@@ -247,6 +288,7 @@ impl PairedShadowCards {
         sources: &HashMap<AssetId<Mesh>, PairedIndexSource>,
         (cache, device): (&PipelineCache, &RenderDevice),
         max_bytes: u64,
+        optional_c2_category: bool,
     ) {
         let budget = &mut self.index_budget;
         budget.free = max_bytes;
@@ -265,8 +307,13 @@ impl PairedShadowCards {
         {
             self.primary = None;
         }
-        for (scope, view) in views.iter().enumerate() {
-            let Some(view) = view else { continue };
+        let order = if optional_c2_category {
+            [1, 2, 0]
+        } else {
+            [0, 1, 2]
+        };
+        for scope in order {
+            let Some(view) = &views[scope] else { continue };
             for &id in view.sources {
                 if admit(budget, id) {
                     self.direct[scope].counts.insert(id, Measurement::default());
@@ -384,25 +431,35 @@ impl PairedShadowCards {
         &self,
         cascade: u32,
     ) -> impl Iterator<Item = (u64, Entity, AssetId<Mesh>, u64, u64, u64, u64)> + '_ {
-        self.direct_measurements(match cascade {
-            2 => self.direct.first(),
-            3 => self.direct.get(1),
-            _ => None,
-        })
+        self.direct_measurements(
+            self.measure,
+            match cascade {
+                2 => self.direct.first(),
+                3 => self.direct.get(1),
+                _ => None,
+            },
+        )
     }
 
     /// Physical indexed commands issued for each source in the linked mirror C3.
     pub fn mirror_measurements(
         &self,
     ) -> impl Iterator<Item = (u64, Entity, AssetId<Mesh>, u64, u64, u64, u64)> + '_ {
-        self.direct_measurements(self.direct.get(2))
+        self.direct_measurements(self.measure, self.direct.get(2))
+    }
+
+    pub fn main_c2_measurements(
+        &self,
+    ) -> impl Iterator<Item = (u64, Entity, AssetId<Mesh>, u64, u64, u64, u64)> + '_ {
+        self.direct_measurements(self.measure_main_c2, self.direct.first())
     }
 
     fn direct_measurements<'a>(
         &'a self,
+        frame: Option<u64>,
         cards: Option<&'a DirectCards>,
     ) -> impl Iterator<Item = (u64, Entity, AssetId<Mesh>, u64, u64, u64, u64)> + 'a {
-        self.measure
+        frame
             .zip(cards)
             .into_iter()
             .flat_map(move |(frame, cards)| {
@@ -468,13 +525,16 @@ impl PairedShadowCards {
         }
         let allocation = self.indices.get(&effective)?;
         let cached = variant.cached;
+        let timed = self.measure.is_some();
+        let measure =
+            timed || (self.measure_main_c2.is_some() && self.direct[0].view == Some(view));
         Some(CardDraw {
             indices: &allocation.buffer,
             count: allocation.certificate.count,
             stock: item.batch_set_key.pipeline,
             cached,
             pipeline: cache.get_render_pipeline(cached)?,
-            measure: self.measure.map(|_| counts),
+            measure: measure.then_some((counts, timed)),
         })
     }
 }
@@ -485,7 +545,7 @@ pub(super) struct CardDraw<'a> {
     stock: CachedRenderPipelineId,
     pub(super) cached: CachedRenderPipelineId,
     pipeline: &'a RenderPipeline,
-    measure: Option<&'a Measurement>,
+    measure: Option<(&'a Measurement, bool)>,
 }
 
 impl<'a> CardDraw<'a> {
@@ -493,19 +553,21 @@ impl<'a> CardDraw<'a> {
         (self.indices.id(), 0..self.count, self.pipeline.id())
     }
     pub(super) fn draw(&self, pass: &mut TrackedRenderPass<'a>, base: i32, instances: Range<u32>) {
-        let start = self.measure.map(|_| Instant::now());
+        let start = self.measure.and_then(|(_, timed)| timed.then(Instant::now));
         let count = instances.len() as u64;
         pass.set_compatible_pipeline_variant(self.stock, self.pipeline);
         pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint32);
         pass.draw_indexed(0..self.count, base, instances);
-        if let (Some(measure), Some(start)) = (self.measure, start) {
+        if let Some((measure, _)) = self.measure {
             measure.draws.fetch_add(1, Ordering::Relaxed);
             measure
                 .triangles
                 .fetch_add(u64::from(self.count / 3) * count, Ordering::Relaxed);
-            measure
-                .ns
-                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if let Some(start) = start {
+                measure
+                    .ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -536,6 +598,35 @@ mod tests {
         assert!(!cards.may_own_at_draw(c2, other));
         cards.declare_queue_candidates([]);
         assert!(!cards.may_own_at_draw(c2, mesh));
+    }
+
+    #[test]
+    fn category_c2_stock_floor_requires_current_effective_count_and_view() {
+        let mut world = World::new();
+        let sun = world.spawn_empty().id().into();
+        let eye = world.spawn_empty().id().into();
+        let c2 = RetainedViewEntity::new(sun, Some(eye), 2);
+        let c3 = RetainedViewEntity::new(sun, Some(eye), 3);
+        let coarse = AssetId::default();
+        let fine = AssetId::Uuid {
+            uuid: bevy_asset::uuid::Uuid::from_u128(17),
+        };
+        let cert = PairedIndexCertificate {
+            generation: 4,
+            count: 12,
+            digest: [6; 32],
+        };
+        let mut cards = PairedShadowCards::default();
+        cards.declare_category_c2_candidates([(c2, coarse, cert)]);
+        assert_eq!(
+            cards.category_c2_stock_index_floor(c2, coarse, 24),
+            Some(12)
+        );
+        assert_eq!(cards.category_c2_stock_index_floor(c2, coarse, 30), None);
+        assert_eq!(cards.category_c2_stock_index_floor(c2, fine, 24), None);
+        assert_eq!(cards.category_c2_stock_index_floor(c3, coarse, 24), None);
+        cards.declare_category_c2_candidates([]);
+        assert_eq!(cards.category_c2_stock_index_floor(c2, coarse, 24), None);
     }
 
     #[test]

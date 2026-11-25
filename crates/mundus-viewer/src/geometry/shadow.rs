@@ -11,7 +11,7 @@ use bevy::{
     light::Cascades,
     render::{occlusion_culling::OcclusionCulling, view::NoIndirectDrawing},
 };
-use mundus_world::Bounds;
+use mundus_world::{Bounds, shadow_geometry::ShadowLayout};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::atomic::{AtomicBool, Ordering},
@@ -77,6 +77,7 @@ const SHADOW_RECLAIM_PER_UPDATE: usize = 16;
 pub(super) struct Prefetch {
     pub(super) paired_tier: Option<Tier>,
     paired_c2: BTreeSet<Tier>,
+    paired_c2_category: BTreeSet<usize>,
     paired_c3: BTreeSet<usize>,
     paired_mirror_c3: BTreeSet<usize>,
     pub(super) paired_indices: HashMap<AssetId<Mesh>, PairedIndexSource>,
@@ -104,7 +105,7 @@ pub(crate) fn enable_cooked_bounds(app: &mut App) {
 }
 
 pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
-    if policy.has_paired_mask() {
+    if policy.prepares_paired_masks() {
         let mut meshes = app.world_mut().resource_mut::<MeshStream>();
         let tier = |id: &str, level: usize| {
             let slot = *meshes.slots.get(id)?;
@@ -125,6 +126,26 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
             .iter()
             .filter_map(|id| tier(id, 0).map(|tier| tier.slot))
             .collect();
+        let paired_c2_category = if policy.paired_mask_c2_category {
+            let selected = policy
+                .mesh_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            meshes
+                .index
+                .base_objects
+                .iter()
+                .filter_map(|base| {
+                    let (id, layout) = ShadowLayout::for_base(base).ok()?;
+                    (layout == ShadowLayout::PositionUv && selected.contains(id))
+                        .then(|| tier(id, 0).map(|tier| tier.slot))
+                        .flatten()
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let paired_mirror_c3 = policy
             .paired_mask_mirror_c3_mesh_ids
             .iter()
@@ -132,10 +153,13 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
             .collect();
         meshes.shadow.paired_tier = paired_tier;
         meshes.shadow.paired_c2 = paired_c2;
+        meshes.shadow.paired_c2_category = paired_c2_category;
         meshes.shadow.paired_c3 = paired_c3;
         meshes.shadow.paired_mirror_c3 = paired_mirror_c3;
     }
-    if policy.has_paired_mask() || app.world().resource::<MeshStream>().cooked_bounds.is_some() {
+    if policy.prepares_paired_masks()
+        || app.world().resource::<MeshStream>().cooked_bounds.is_some()
+    {
         install_source_invalidation(app);
     }
     if !policy.prefetch {
@@ -347,6 +371,24 @@ impl MeshStream {
             .filter_map(|&tier| self.paired_source_for(tier))
     }
 
+    /// Confirmed authored handles potentially used by a physical C2 draw.
+    /// The render side still selects the effective mesh of its current stock bin.
+    pub(crate) fn visit_paired_c2_category_sources(
+        &self,
+        mut visit: impl FnMut(AssetId<Mesh>, usize, bool),
+    ) {
+        let mut levels = Vec::new();
+        for &slot in &self.shadow.paired_c2_category {
+            if !self.demand.contains_key(&slot) {
+                continue;
+            }
+            let _ = self.resident_shadow_levels(&self.index.meshes[slot].id, &mut levels);
+            for &(level, id, _) in &levels {
+                visit(id, level, self.shadow.paired_indices.contains_key(&id));
+            }
+        }
+    }
+
     pub(crate) fn paired_c3_shadow_sources(&self) -> impl Iterator<Item = AssetId<Mesh>> + '_ {
         self.paired_shadow_tiers(&self.shadow.paired_c3)
     }
@@ -486,11 +528,16 @@ fn update_view(
 }
 
 impl Prefetch {
+    /// Existing explicit diagnostics include the proof in their original grant.
     pub(super) fn certifies_pair(&self, tier: Tier) -> bool {
         self.paired_tier == Some(tier)
             || self.paired_c2.contains(&tier)
             || self.paired_c3.contains(&tier.slot)
             || self.paired_mirror_c3.contains(&tier.slot)
+    }
+
+    pub(super) fn offers_optional_c2_pair(&self, tier: Tier) -> bool {
+        self.paired_c2_category.contains(&tier.slot) && !self.certifies_pair(tier)
     }
 
     fn set_target(&mut self, slot: usize, target: Option<usize>, main_draw: bool) {
@@ -1017,6 +1064,63 @@ mod tests {
         stream.retire(old, "evict");
         assert_eq!(resident(&stream), expected);
         assert!(!stream.shadow.paired_indices.contains_key(&id));
+    }
+
+    #[test]
+    fn c2_category_offers_optional_pairs_for_each_current_resident_level() {
+        let (mut stream, _assets) = warm(2);
+        for slot in 0..2 {
+            let name = format!("mask-{slot}");
+            Arc::make_mut(&mut stream.index).meshes[slot].id = name.clone();
+            stream.slots.insert(name, slot);
+        }
+        stream.shadow.paired_c2_category.insert(0);
+        let level0 = Tier { slot: 0, level: 0 };
+        let last = Tier { slot: 0, level: 3 };
+        let other = Tier { slot: 1, level: 0 };
+        assert!(stream.shadow.offers_optional_c2_pair(level0));
+        assert!(stream.shadow.offers_optional_c2_pair(last));
+        assert!(!stream.shadow.offers_optional_c2_pair(other));
+        assert!(
+            !stream.shadow.certifies_pair(last),
+            "ordinary admission has its original grant"
+        );
+        let (old, current) = (
+            stream.confirmed_handle(level0).id(),
+            stream.confirmed_handle(last).id(),
+        );
+        let generation = stream.confirmed(last).unwrap().allocation.generation;
+        stream
+            .shadow
+            .paired_indices
+            .insert(current, pair(generation));
+
+        let offered = |stream: &MeshStream| {
+            let mut levels = BTreeSet::new();
+            stream.visit_paired_c2_category_sources(|id, level, certified| {
+                levels.insert((id, level, certified));
+            });
+            levels
+        };
+        assert!(offered(&stream).contains(&(old, 0, false)));
+        assert!(offered(&stream).contains(&(current, 3, true)));
+        assert!(
+            !offered(&stream)
+                .iter()
+                .any(|(id, _, _)| *id == stream.confirmed_handle(other).id())
+        );
+        assert!(stream.paired_c3_shadow_sources().next().is_none());
+        stream.revoke_paired_indices(current);
+        assert!(offered(&stream).contains(&(current, 3, false)));
+        let coarsest = stream
+            .live
+            .get_mut(&last)
+            .expect("coarse source remains live");
+        coarsest.allocation.authored_bytes_current = false;
+        assert!(
+            offered(&stream).is_empty(),
+            "overridden geometry stays on exact stock"
+        );
     }
 
     #[test]
