@@ -3,8 +3,8 @@
 use super::*;
 use bevy::{
     pbr::{
-        ForestCanopySource, ForestDirectionalCanopy, ForestDirectionalCanopyOffer,
-        StaticMeshCanonicalRows,
+        ForestCanopyRoster, ForestCanopySource, ForestDirectionalCanopy,
+        ForestDirectionalCanopyOffer, PreparedStandardMask,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
@@ -15,10 +15,7 @@ use mundus_world::{
 
 use crate::memory::{BackingKind, Consumer, Lease, Memory};
 
-use super::super::super::upper::{
-    Material, material_from_bucket,
-    models::{ModelImage, material_image},
-};
+use super::super::super::upper::{Material, material_from_bucket};
 use super::super::{canonical::CanonicalSlabs, driver::stable_root, source::SourceRoster};
 
 #[derive(Default)]
@@ -110,9 +107,8 @@ pub(super) struct Plan {
     pub(super) product: Arc<ForestCanopyProxy>,
     bounds: Bounds,
     source: SourceRoster,
-    logical: Vec<(AssetId<StandardMaterial>, StaticMeshCanonicalRows)>,
     materials: BTreeMap<AssetId<StandardMaterial>, Material>,
-    stock: StaticMeshStockRoster,
+    stock: ForestCanopyRoster,
     pub(super) selected: BTreeSet<Entity>,
     pub(super) receipt: Arc<ForestDirectionalReceipt>,
 }
@@ -170,13 +166,15 @@ impl Plan {
                 return None;
             }
         }
+        let selected = stock.draws().map(|draw| draw.id()).collect();
+        let logical: Vec<_> = materials.into_iter().zip(logical).collect();
+        let stock = ForestCanopyRoster::new(stock, &logical)?;
         Some(Self {
             product,
             bounds: tier.bounds()?,
             source,
-            logical: materials.into_iter().zip(logical).collect(),
             materials: by_material,
-            selected: stock.draws().map(|draw| draw.id()).collect(),
+            selected,
             stock,
             receipt: Arc::default(),
         })
@@ -188,40 +186,53 @@ impl Plan {
         live: &capture::Live,
         layers: &RenderLayers,
         bytes: Arc<[u8]>,
-    ) -> Option<ForestDirectionalCanopyOffer> {
+    ) -> Result<ForestDirectionalCanopyOffer, Rejection> {
         let proxy = &self.product;
         let mesh = &proxy.mesh;
         let bounds = Bounds {
             min: core::array::from_fn(|axis| mesh.origin[axis] + mesh.bounds.min[axis]),
             max: core::array::from_fn(|axis| mesh.origin[axis] + mesh.bounds.max[axis]),
         };
-        if proxy.request() != live.request || !view.intersects(bounds) {
-            return None;
+        if proxy.request() != live.request {
+            return Err(Rejection::RequestChanged);
+        }
+        if !view.intersects(bounds) {
+            return Err(Rejection::ProxyOutsideFrustum);
         }
         let mut by_material = BTreeMap::<_, Vec<_>>::new();
-        for draw in
-            self.source
-                .source_inputs_for_stock(live.stream, live.request, &self.selected)?
-        {
-            if live.geometry.shadow_mesh_bytes_tainted(draw.mesh_slot?) {
-                return None;
+        let draws = self
+            .source
+            .source_inputs_for_stock(live.stream, live.request, &self.selected)
+            .ok_or(Rejection::StockRoster)?;
+        for draw in draws {
+            let slot = draw
+                .mesh_slot
+                .ok_or(Rejection::SourceMeshSlot(draw.entity))?;
+            if live.geometry.shadow_mesh_bytes_tainted(slot) {
+                return Err(Rejection::TaintedMesh(slot));
             }
-            let poses = draw.poses?;
+            let poses = draw.poses.ok_or(Rejection::SourcePoses(draw.entity))?;
             let source = OpaqueShadowSource {
-                mesh: draw.mesh?,
+                // An unresolved source still owns its authenticated authored rows.
+                // A visible group must also resolve its actual render model and mesh.
+                mesh: draw.mesh.unwrap_or_default(),
                 material: draw.material,
                 members: draw.instances,
             };
-            let (_, _, _, _, _, _, actual_layers) = live.stock.get(draw.entity).ok()?;
-            if actual_layers.unwrap_or_default() != layers {
-                return None;
-            }
+            let render = capture::stock_render_with_layers(
+                live.stock,
+                draw.entity,
+                &poses,
+                source,
+                Some(layers),
+            )
+            .map_err(Rejection::Stock)?;
             by_material
                 .entry(draw.material)
                 .or_default()
                 .push(ForestShadowMember {
                     main: draw.entity.into(),
-                    render: capture::stock_render(live.stock, draw.entity, &poses, source).ok()?,
+                    render,
                     source,
                     poses: Some(poses),
                 });
@@ -229,30 +240,50 @@ impl Plan {
         let sources = by_material
             .into_iter()
             .map(|(material, members)| {
-                let recipe = *self.materials.get(&material)?;
+                let recipe = *self
+                    .materials
+                    .get(&material)
+                    .ok_or(Rejection::SourceRecipe(material))?;
                 let mundus_world::BaseAlpha::Mask { cutoff } = recipe.alpha else {
-                    return None;
+                    return Err(Rejection::SourceRecipe(material));
                 };
-                let ModelImage::Texture(image, texture) =
-                    material_image(recipe, material, live.textures, live.materials)?
-                else {
-                    return None;
+                let actual = live
+                    .materials
+                    .get(material)
+                    .ok_or(Rejection::SourceMaterial(material))?;
+                if PreparedStandardMask::raster_cutoff(actual) != Some(cutoff.to_bits()) {
+                    return Err(Rejection::MaterialRasterChanged(material));
+                }
+                let image = match (
+                    recipe.textures.base_color(),
+                    actual.base_color_texture.as_ref(),
+                ) {
+                    (Some(slot), Some(image)) => {
+                        match live.textures.shadow_image_bytes_current(slot, image.id()) {
+                            Some(true) => {}
+                            Some(false) => return Err(Rejection::TaintedImage(slot)),
+                            None => return Err(Rejection::MaterialTextureChanged(material)),
+                        }
+                        live.textures
+                            .confirmed_tail(slot)
+                            .filter(|(current, _, _)| *current == image.id())
+                            .map(|(image, gpu, _)| (image, gpu))
+                    }
+                    (Some(slot), None) if live.textures.confirmed_tail(slot).is_none() => None,
+                    (None, None) => None,
+                    _ => return Err(Rejection::MaterialTextureChanged(material)),
                 };
-                Some(ForestCanopySource {
+                Ok(ForestCanopySource {
                     members: members.into_boxed_slice(),
-                    alpha: bevy::pbr::ForestDirectionalAlpha::Mask {
-                        image,
-                        texture,
-                        cutoff_bits: cutoff.to_bits(),
-                    },
+                    cutoff_bits: cutoff.to_bits(),
+                    image,
                     layers: layers.clone(),
                 })
             })
-            .collect::<Option<Box<[_]>>>()?;
+            .collect::<Result<Box<[_]>, Rejection>>()?;
         let canopy = ForestDirectionalCanopy::new(
             sources,
             &self.stock,
-            &self.logical,
             proxy.fingerprint().digest,
             bytes,
             mesh.vertices,
@@ -260,14 +291,32 @@ impl Plan {
             proxy.quality.min_world_units_per_texel,
             proxy.quality.light_elevation_degrees,
             self.receipt.clone(),
-        )?;
-        Some(ForestDirectionalCanopyOffer {
+        )
+        .ok_or(Rejection::Coverage)?;
+        Ok(ForestDirectionalCanopyOffer {
             eye: view.pass.eye.into(),
             sun: view.pass.sun.into(),
             clip_from_world: view.clip_from_world,
             canopy: Arc::new(canopy),
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rejection {
+    RequestChanged,
+    ProxyOutsideFrustum,
+    StockRoster,
+    SourceMeshSlot(Entity),
+    TaintedMesh(usize),
+    SourcePoses(Entity),
+    Stock(capture::Rejection),
+    SourceRecipe(AssetId<StandardMaterial>),
+    SourceMaterial(AssetId<StandardMaterial>),
+    MaterialRasterChanged(AssetId<StandardMaterial>),
+    MaterialTextureChanged(AssetId<StandardMaterial>),
+    TaintedImage(usize),
+    Coverage,
 }
 
 #[derive(Default)]

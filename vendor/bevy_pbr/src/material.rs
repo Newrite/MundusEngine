@@ -1630,7 +1630,8 @@ pub struct PreparedStandardMask {
 }
 
 impl PreparedStandardMask {
-    fn from_source(source: &StandardMaterial) -> Option<Self> {
+    /// Validate the authored alpha raster independently of GPU texture readiness.
+    pub fn raster_cutoff(source: &StandardMaterial) -> Option<u32> {
         let AlphaMode::Mask(cutoff) = source.alpha_mode else {
             return None;
         };
@@ -1646,9 +1647,13 @@ impl PreparedStandardMask {
         {
             return None;
         }
+        Some(cutoff.to_bits())
+    }
+
+    fn from_source(source: &StandardMaterial) -> Option<Self> {
         Some(Self {
             image: source.base_color_texture.as_ref()?.id(),
-            cutoff_bits: cutoff.to_bits(),
+            cutoff_bits: Self::raster_cutoff(source)?,
         })
     }
 }

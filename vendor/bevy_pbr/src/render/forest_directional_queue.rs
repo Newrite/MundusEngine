@@ -36,6 +36,8 @@ struct CanopyAdmission {
     outside_quality: usize,
     source_or_index_cost: usize,
     waiting_geometry: usize,
+    waiting_mask_binding: usize,
+    clipped_cohorts: usize,
 }
 
 struct CanopyDraw {
@@ -349,21 +351,29 @@ impl QueuedDirectionalForest {
                     continue;
                 }
                 remaining -= checks;
-                let waiting_before = canopy_admission.waiting_geometry;
+                let waiting_before =
+                    canopy_admission.waiting_geometry + canopy_admission.waiting_mask_binding;
                 let prepared = (|| {
                     let mut sources = CoveredShadowCasters::default();
                     let mut carrier = None;
                     let mut stock_indices = 0u64;
                     for source in &canopy.sources {
+                        let mut surviving = source
+                            .members
+                            .iter()
+                            .filter(|member| {
+                                visible.entity_pair_is_visible(member.render, member.main)
+                            })
+                            .peekable();
+                        if surviving.peek().is_none() {
+                            canopy_admission.clipped_cohorts += 1;
+                            continue;
+                        }
                         if !layers.intersects(&source.layers) {
                             return None;
                         }
-                        let ForestDirectionalAlpha::Mask {
-                            image,
-                            texture,
-                            cutoff_bits,
-                        } = source.alpha
-                        else {
+                        let Some((image, texture)) = source.image else {
+                            canopy_admission.waiting_mask_binding += 1;
                             return None;
                         };
                         let material_id = source.members.first()?.source.material;
@@ -372,17 +382,14 @@ impl QueuedDirectionalForest {
                         let gpu = world.get_resource::<RenderAssets<GpuImage>>()?.get(image)?;
                         if !material.properties.shadows_enabled
                             || mask.image != image
-                            || mask.cutoff_bits != cutoff_bits
+                            || mask.cutoff_bits != source.cutoff_bits
                             || gpu.texture.id() != texture
                             || material.standard_base_color_binding(allocators)?
                                 != (gpu.texture_view.id(), gpu.sampler.id())
                         {
                             return None;
                         }
-                        for member in &source.members {
-                            if !visible.entity_pair_is_visible(member.render, member.main) {
-                                continue;
-                            }
+                        for member in surviving {
                             if covered.contains_key(&member.main)
                                 || sources.insert(member.main, member.render).is_some()
                                 || models.direct_shadow_source_with_poses(
@@ -488,7 +495,9 @@ impl QueuedDirectionalForest {
                     canopy_admission.admitted += 1;
                     covered.extend(sources);
                     selections.insert(selection.carrier.1, selection);
-                } else if waiting_before == canopy_admission.waiting_geometry {
+                } else if waiting_before
+                    == canopy_admission.waiting_geometry + canopy_admission.waiting_mask_binding
+                {
                     canopy_admission.source_or_index_cost += 1;
                 }
             }

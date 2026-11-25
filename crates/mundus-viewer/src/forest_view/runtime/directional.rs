@@ -634,6 +634,8 @@ pub(super) fn extract(
             }
             let mut canopy_payload_pending = 0;
             let mut canopy_sources_refused = 0;
+            let mut canopy_rejections = Vec::new();
+            let trace_canopy = bevy::log::tracing::enabled!(bevy::log::Level::DEBUG);
             let mut canopy_payloads = 0;
             for canopy in driver.directional().canopy.current(view.pass) {
                 demand.push(canopy.product.clone());
@@ -641,16 +643,22 @@ pub(super) fn extract(
                     canopy_payload_pending += 1;
                     continue;
                 };
-                if let Some(offer) = canopy.offer(view, &live, &layers, bytes) {
-                    canopy_payloads += 1;
-                    canopy_offers.push(offer);
-                } else {
-                    canopy_sources_refused += 1;
+                match canopy.offer(view, &live, &layers, bytes) {
+                    Ok(offer) => {
+                        canopy_payloads += 1;
+                        canopy_offers.push(offer);
+                    }
+                    Err(reason) => {
+                        canopy_sources_refused += 1;
+                        if trace_canopy {
+                            canopy_rejections.push((canopy.product.node(), reason));
+                        }
+                    }
                 }
             }
             debug!(
                 ?view.pass, bounded_source_checks = limit - remaining, certified, reused,
-                canopy_payloads, canopy_payload_pending, canopy_sources_refused,
+                canopy_payloads, canopy_payload_pending, canopy_sources_refused, ?canopy_rejections,
                 "directional forest extraction"
             );
         }

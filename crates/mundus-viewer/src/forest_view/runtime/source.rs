@@ -655,8 +655,14 @@ impl SourceRoster {
         request: HlodRequest,
         selected: &BTreeSet<Entity>,
     ) -> Option<Vec<ForestSourceDraw>> {
-        self.draws.iter().filter(|draw| selected.contains(&draw.entity))
-            .map(|draw| draw.live(stream, request)).collect()
+        let mut draws = Vec::with_capacity(selected.len());
+        for section in &self.sections {
+            // Validate the page-generation anchors once for this slab.
+            // The canopy roster already identifies complete stock draws.
+            draws.extend(section.proof.partition.replaced_draws(stream, request)?
+                .filter(|draw| selected.contains(&draw.entity)));
+        }
+        (draws.len() == selected.len()).then_some(draws)
     }
 
     pub(super) fn visit_binding_revisions(

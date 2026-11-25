@@ -14,11 +14,27 @@ use bevy_render::{
 };
 use std::collections::BTreeMap;
 
-/// A current masked material covered by an opaque canopy product.
+/// The authored masked cohort stays in the logical roster even while its
+/// physical image binding is unavailable. A visible member requires the binding.
 pub struct ForestCanopySource {
     pub members: Box<[ForestShadowMember]>,
-    pub alpha: ForestDirectionalAlpha,
+    pub cutoff_bits: u32,
+    pub image: Option<(AssetId<Image>, TextureId)>,
     pub layers: RenderLayers,
+}
+
+/// Immutable authored runs and the complete ordinary draw roster covering them.
+pub struct ForestCanopyRoster(StaticMeshStockRoster);
+
+impl ForestCanopyRoster {
+    pub fn new(
+        stock: StaticMeshStockRoster,
+        logical: &[(AssetId<StandardMaterial>, StaticMeshCanonicalRows)],
+    ) -> Option<Self> {
+        stock
+            .matches_rows(logical.iter().map(|(material, rows)| (*material, rows)))
+            .then_some(Self(stock))
+    }
 }
 
 /// Certified source coverage is independent of the proxy's single physical row.
@@ -42,8 +58,7 @@ impl ForestDirectionalCanopy {
     )]
     pub fn new(
         sources: Box<[ForestCanopySource]>,
-        roster: &StaticMeshStockRoster,
-        logical: &[(AssetId<StandardMaterial>, StaticMeshCanonicalRows)],
+        roster: &ForestCanopyRoster,
         fingerprint: [u8; 32],
         bytes: Arc<[u8]>,
         vertex_count: u32,
@@ -67,12 +82,12 @@ impl ForestDirectionalCanopy {
                 let Some(first) = source.members.first() else {
                     return true;
                 };
-                !matches!(source.alpha, ForestDirectionalAlpha::Mask { .. })
+                !(0. ..=1.).contains(&f32::from_bits(source.cutoff_bits))
                     || source.members.iter().any(|member| {
                         !ids.insert(member.main)
                             || member.poses.is_none()
                             || member.source.material != first.source.material
-                            || !roster.binding(
+                            || !roster.0.binding(
                                 member.main,
                                 member.source.material,
                                 member.source.members,
@@ -80,8 +95,7 @@ impl ForestDirectionalCanopy {
                     })
             })
             || ids.is_empty()
-            || !roster.permits(&ids)
-            || !roster.matches_rows(logical.iter().map(|(material, rows)| (*material, rows)))
+            || !roster.0.permits(&ids)
         {
             return None;
         }
@@ -314,12 +328,9 @@ mod tests {
         }]))
         .unwrap();
         let poses: Arc<[Affine3A]> = Arc::from([Affine3A::IDENTITY; 8]);
-        let mask = ForestDirectionalAlpha::Mask {
-            image: AssetId::default(),
-            texture: TextureId::new(),
-            cutoff_bits: 0.5_f32.to_bits(),
-        };
-        let offer = |alpha, selected_rows, count| {
+        let offer = |cutoff: f32, selected_rows, count| {
+            let roster =
+                ForestCanopyRoster::new(stock.clone(), &[(material, rows(selected_rows))])?;
             ForestDirectionalCanopy::new(
                 Box::new([ForestCanopySource {
                     members: Box::new([ForestShadowMember {
@@ -332,11 +343,11 @@ mod tests {
                         },
                         poses: Some(Arc::downgrade(&poses)),
                     }]),
-                    alpha,
+                    cutoff_bits: cutoff.to_bits(),
+                    image: None,
                     layers: RenderLayers::default(),
                 }]),
-                &stock,
-                &[(material, rows(selected_rows))],
+                &roster,
                 [1; 32],
                 Arc::from([0; 48]),
                 3,
@@ -346,9 +357,9 @@ mod tests {
                 Arc::default(),
             )
         };
-        assert!(offer(mask, 8, 3).is_some());
-        assert!(offer(mask, 7, 3).is_none());
-        assert!(offer(mask, 8, 4).is_none());
-        assert!(offer(ForestDirectionalAlpha::Opaque, 8, 3).is_none());
+        assert!(offer(0.5, 8, 3).is_some());
+        assert!(offer(0.5, 7, 3).is_none());
+        assert!(offer(0.5, 8, 4).is_none());
+        assert!(offer(f32::NAN, 8, 3).is_none());
     }
 }

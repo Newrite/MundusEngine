@@ -41,6 +41,7 @@ pub(super) enum Rejection {
     StockRowsChanged(Entity),
     StockMeshChanged(Entity),
     StockMaterialChanged(Entity),
+    StockLayersChanged(Entity),
     StockMeshTainted(usize),
     ModelStorage(Entity),
     ModelTransform(Entity),
@@ -109,7 +110,17 @@ pub(super) fn stock_render(
     poses: &Weak<[Affine3A]>,
     source: OpaqueShadowSource,
 ) -> Result<Entity, Rejection> {
-    let (render, rows, pose, visible, mesh, material, _) = stock
+    stock_render_with_layers(stock, entity, poses, source, None)
+}
+
+pub(super) fn stock_render_with_layers(
+    stock: &Stock,
+    entity: Entity,
+    poses: &Weak<[Affine3A]>,
+    source: OpaqueShadowSource,
+    layers: Option<&RenderLayers>,
+) -> Result<Entity, Rejection> {
+    let (render, rows, pose, visible, mesh, material, actual_layers) = stock
         .get(entity)
         .map_err(|_| Rejection::StockQuery(entity))?;
     if !visible.get() {
@@ -126,6 +137,9 @@ pub(super) fn stock_render(
     }
     if material.id() != source.material {
         return Err(Rejection::StockMaterialChanged(entity));
+    }
+    if layers.is_some_and(|layers| actual_layers.unwrap_or_default() != layers) {
+        return Err(Rejection::StockLayersChanged(entity));
     }
     // Unsynced mesh instances use this same render ID in Bevy's cascade list.
     Ok(render.map_or(Entity::PLACEHOLDER, |render| render.id()))
