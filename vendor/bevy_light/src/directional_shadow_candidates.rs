@@ -23,7 +23,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
     DirectionalLight, NotShadowCaster,
-    shadow_spatial::{DirectionalCut, ShadowCasterCuts, ShadowCasterPage, SpatialPages},
+    shadow_spatial::{
+        DirectionalCut, PairedDirectionalFrusta, ShadowCasterCuts, ShadowCasterPage, SpatialPages,
+    },
 };
 
 /// A stock directional shadow caster belonging to an aggregate scope entity.
@@ -358,6 +360,13 @@ impl DirectionalShadowCandidateScopes {
 /// CPU candidate work recorded per physical camera/light pair.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DirectionalShadowScopeStats {
+    /// The two logical visibility lists were collected in one traversal. Physical work
+    /// is charged to the first canonical eye and is zero on its companion.
+    pub paired: bool,
+    /// Traversal plus list publication time, sampled only when the visibility census is enabled.
+    pub traversal_us: u64,
+    /// OBB results reused for the second logical eye in the same traversal.
+    pub paired_frustum_reuses: usize,
     /// Rows visited by the unmanaged and stock-exception query.
     pub stock_visits: usize,
     /// Nonempty page rosters selected by the hierarchy.
@@ -530,6 +539,7 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
         if published.is_none() && spatial.is_none() {
             return false;
         }
+        let started = traversal_timer();
         let current: EntityHashMap<_> = published
             .into_iter()
             .flatten()
@@ -634,13 +644,30 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
                 }
             }
         }
-        for list in output.iter_mut() {
+        let mut stats = self.finish(&mut [output], shared);
+        stats.traversal_us = started.map_or(0, |t| t.elapsed().as_micros() as u64);
+        if let Some(state) = self.selections.as_deref_mut() {
+            state.stats.insert(view, stats);
+        }
+        true
+    }
+
+    fn finish(
+        &mut self,
+        outputs: &mut [&mut [VisibleMeshEntities]],
+        shared: &Parallel<Vec<Entity>>,
+    ) -> DirectionalShadowScopeStats {
+        for list in outputs.iter_mut().flat_map(|o| o.iter_mut()) {
             list.entities.clear();
         }
         let mut shared = shared.borrow_local_mut();
         let mut stats = DirectionalShadowScopeStats::default();
         for queue in self.queues.iter_mut() {
-            for (list, found) in output.iter_mut().zip(&mut queue.lists) {
+            for (list, found) in outputs
+                .iter_mut()
+                .flat_map(|o| o.iter_mut())
+                .zip(&mut queue.lists)
+            {
                 list.entities.append(found);
             }
             shared.append(&mut queue.shared);
@@ -656,19 +683,78 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
             stats.original_visits += recorded.original_visits;
             stats.residual_visits += recorded.residual_visits;
             stats.frustum_tests += recorded.frustum_tests;
+            stats.paired_frustum_reuses += recorded.paired_frustum_reuses;
             stats.replay_bounds_checks += recorded.replay_bounds_checks;
             stats.replay_frustum_hits += recorded.replay_frustum_hits;
             stats.replay_frustum_misses += recorded.replay_frustum_misses;
         }
-        for list in output {
+        for list in outputs.iter_mut().flat_map(|o| o.iter_mut()) {
             list.shrink();
             list.entities.sort_unstable();
         }
+        stats
+    }
+
+    pub(super) fn check_pair(
+        &mut self,
+        frame: &FrameScopes,
+        light: Entity,
+        pair: &PairedDirectionalFrusta,
+        frusta: &bevy_camera::primitives::CascadesFrusta,
+        mask: &RenderLayers,
+        ranges: Option<&VisibleEntityRanges>,
+        outputs: [&mut Vec<VisibleMeshEntities>; 2],
+        shared: &Parallel<Vec<Entity>>,
+    ) -> bool {
+        let views = pair
+            .eyes
+            .map(|camera| DirectionalShadowView { camera, light });
+        // A scoped residual/replay or a receiver refinement belongs to its logical eye.
+        // Their independent cuts remain available for an exact stock evaluation.
+        let [Some(left), Some(right)] = views.map(|view| {
+            frame.pages.get(&view).filter(|cut| {
+                cut.current(&frusta.frusta[&view.camera])
+                    && cut.receiver.is_none()
+                    && !frame.forest.contains_key(&view)
+            })
+        }) else {
+            return false;
+        };
+        let world = views.map(|identity| View {
+            identity,
+            mask,
+            ranges,
+            frusta: &frusta.frusta[&identity.camera],
+        });
+        let started = traversal_timer();
+        self.spatial
+            .collect_pair(&world, [left, right], &self.queues);
+        let [left, right] = outputs;
+        let mut work = self.finish(&mut [left.as_mut_slice(), right.as_mut_slice()], shared);
+        work.traversal_us = started.map_or(0, |t| t.elapsed().as_micros() as u64);
         if let Some(state) = self.selections.as_deref_mut() {
-            state.stats.insert(view, stats);
+            state.stats.insert(
+                views[0],
+                DirectionalShadowScopeStats {
+                    paired: true,
+                    ..work
+                },
+            );
+            state.stats.insert(
+                views[1],
+                DirectionalShadowScopeStats {
+                    paired: true,
+                    ..Default::default()
+                },
+            );
         }
         true
     }
+}
+
+fn traversal_timer() -> Option<std::time::Instant> {
+    tracing::enabled!(target: "bevy_light::directional_shadow_candidates", tracing::Level::DEBUG)
+        .then(std::time::Instant::now)
 }
 
 /// The forest policy is orthogonal to spatial membership. Evaluate aggregate
@@ -681,6 +767,38 @@ struct ForestPolicy<'a> {
 }
 
 impl PageVisibility<'_, '_> {
+    fn collect_pair(
+        &mut self,
+        views: &[View; 2],
+        cuts: [&DirectionalCut; 2],
+        queues: &Parallel<Visible>,
+    ) {
+        self.stock.par_iter().for_each_init(
+            || {
+                let mut queue = queues.borrow_local_mut();
+                queue.lists.resize_with(8, Vec::new);
+                queue
+            },
+            |queue, item| {
+                queue.stats.stock_visits += 1;
+                admit_pair(views, item, [0b1111; 2], queue);
+            },
+        );
+        self.pages.visit_pair(cuts, |members, hits| {
+            let mut queue = queues.borrow_local_mut();
+            queue.lists.resize_with(8, Vec::new);
+            let fallback = hits.iter().any(|&(mask, hit)| mask != 0 && !hit);
+            queue.stats.spatial_fallback_pages += usize::from(fallback);
+            queue.stats.spatial_hit_pages += usize::from(!fallback);
+            for &entity in members {
+                queue.stats.spatial_member_visits += 1;
+                if let Ok(item) = self.bounded.get(entity) {
+                    admit_pair(views, item, hits.map(|(lanes, _)| lanes), &mut queue);
+                }
+            }
+        });
+    }
+
     fn collect(
         &mut self,
         view: &View,
@@ -799,30 +917,79 @@ struct View<'a> {
     ranges: Option<&'a VisibleEntityRanges>,
 }
 
+/// Each logical eye applies its own range, warmup and lane membership. Only an actual
+/// OBB intersection with an identical fitted far frustum can be reused by its peer.
+fn admit_pair(views: &[View; 2], item: Caster, lanes: [u8; 2], output: &mut Visible) {
+    let mut far_hits = [None; 2];
+    let mut any = false;
+    for (eye, view) in views.iter().enumerate() {
+        if lanes[eye] == 0 || !view.accepts(item) {
+            continue;
+        }
+        let bounds = view.bounds(item);
+        for cascade in 0usize..4 {
+            if lanes[eye] & (1 << cascade) == 0 {
+                continue;
+            }
+            if let Some((aabb, transform)) = &bounds {
+                let cached = cascade.checked_sub(2).and_then(|far| far_hits[far]);
+                let hit = if let Some(hit) = cached {
+                    output.stats.paired_frustum_reuses += 1;
+                    hit
+                } else {
+                    output.stats.frustum_tests += 1;
+                    let hit = view.frusta[cascade].intersects_obb(aabb, transform, false, true);
+                    if cascade >= 2 {
+                        far_hits[cascade - 2] = Some(hit);
+                    }
+                    hit
+                };
+                if !hit {
+                    continue;
+                }
+            }
+            output.lists[eye * 4 + cascade].push(item.0);
+            any = true;
+        }
+    }
+    if any {
+        output.shared.push(item.0);
+    }
+}
+
 impl View<'_> {
-    fn admit(
-        &self,
-        (entity, inherited, layers, aabb, transform, has_range, no_culling, _, warmup): Caster<'_>,
-        cascades: impl IntoIterator<Item = usize>,
-        output: &mut Visible,
-        replay: Option<(&VisibleBounds, &[usize])>,
-    ) {
-        if !inherited.get()
-            || !self.mask.intersects(layers.unwrap_or_default())
-            || (has_range
+    fn accepts(&self, item: Caster) -> bool {
+        let (entity, inherited, layers, _, _, has_range, _, _, _) = item;
+        inherited.get()
+            && self.mask.intersects(layers.unwrap_or_default())
+            && !(has_range
                 && self.ranges.is_some_and(|ranges| {
                     !ranges.entity_is_in_range_of_view(entity, self.identity.camera)
                 }))
-        {
-            return;
-        }
-        let bounds = aabb
-            .zip(transform)
+    }
+
+    fn bounds<'a>(&self, item: Caster<'a>) -> Option<(&'a Aabb, Affine3A)> {
+        let (_, _, _, aabb, transform, _, no_culling, _, warmup) = item;
+        aabb.zip(transform)
             .filter(|(bounds, transform)| {
                 !no_culling
                     || warmup.is_some_and(|warmup| warmup.culls(self.identity, bounds, transform))
             })
-            .map(|(aabb, transform)| (aabb, transform.affine()));
+            .map(|(aabb, transform)| (aabb, transform.affine()))
+    }
+
+    fn admit(
+        &self,
+        item: Caster,
+        cascades: impl IntoIterator<Item = usize>,
+        output: &mut Visible,
+        replay: Option<(&VisibleBounds, &[usize])>,
+    ) {
+        let entity = item.0;
+        if !self.accepts(item) {
+            return;
+        }
+        let bounds = self.bounds(item);
         let mut any = false;
         for cascade in cascades {
             if let Some((aabb, transform)) = &bounds {
@@ -1317,6 +1484,158 @@ mod tests {
         app.world_mut()
             .resource_mut::<ShadowCasterCuts>()
             .publish_directional(view, &frusta, domain, generation, hits)
+    }
+
+    #[test]
+    fn paired_pages_share_visits_preserve_both_lists_and_reject_stale_fits() {
+        use crate::{
+            cascade::Cascade,
+            shadow_spatial::{ShadowPageDomain, ShadowSpatialGeneration},
+        };
+        use bevy_camera::{Camera, visibility::check_visibility_ranges};
+
+        let mut app = app();
+        app.init_resource::<ShadowCasterCuts>()
+            .init_resource::<VisibleEntityRanges>()
+            .add_systems(
+                PostUpdate,
+                check_visibility_ranges.before(check_dir_light_mesh_visibility),
+            );
+        let a = app
+            .world_mut()
+            .spawn((Camera::default(), GlobalTransform::IDENTITY))
+            .id();
+        let b = app
+            .world_mut()
+            .spawn((
+                Camera::default(),
+                GlobalTransform::from_translation(Vec3::X * 100.),
+            ))
+            .id();
+        let sun = light(
+            &mut app,
+            [
+                (
+                    a,
+                    vec![frustum(0.), frustum(20.), frustum(0.), frustum(20.)],
+                ),
+                (
+                    b,
+                    vec![frustum(20.), frustum(0.), frustum(0.), frustum(20.)],
+                ),
+            ],
+        );
+        let views = [a, b].map(|camera| DirectionalShadowView { camera, light: sun });
+        let room = app.world_mut().spawn(ShadowSpatialGeneration(1)).id();
+        let page = app.world_mut().spawn(ShadowPageDomain(room)).id();
+        let forest = app.world_mut().spawn_empty().id();
+        let indexed = caster(&mut app, forest, 0.);
+        app.world_mut()
+            .entity_mut(indexed)
+            .insert(ShadowCasterPage(page));
+        let warm = ordinary_caster(&mut app, 0.);
+        app.world_mut().entity_mut(warm).insert((
+            Aabb {
+                center: Vec3A::splat(100.),
+                half_extents: Vec3A::ONE,
+            },
+            NoFrustumCulling,
+            DirectionalShadowWarmup(views[0]),
+        ));
+        let ranged = ordinary_caster(&mut app, 0.);
+        app.world_mut()
+            .entity_mut(ranged)
+            .insert(VisibilityRange::abrupt(0., 10.));
+        let excluded = ordinary_caster(&mut app, 0.);
+        app.world_mut()
+            .entity_mut(excluded)
+            .insert(RenderLayers::layer(1));
+        let offer = |app: &mut App| {
+            for view in views {
+                assert!(offer_pages(app, view, room, 1, vec![(page, 15)]));
+            }
+        };
+        offer(&mut app);
+        app.update();
+        let expected = views.map(|v| visible_sets(&app, v));
+        assert!(expected[0][2].contains(&ranged) && !expected[1][2].contains(&ranged));
+        assert!(!expected[0][3].contains(&warm) && expected[1][3].contains(&warm));
+        assert!(expected[0][0].contains(&indexed) && !expected[1][0].contains(&indexed));
+        for lists in &expected {
+            assert!(lists.iter().all(|list| !list.contains(&excluded)));
+        }
+        let fits = [a, b].map(|eye| {
+            let peer = if eye == a { b } else { a };
+            let mut maps = vec![Cascade::default(); 4];
+            for cascade in &mut maps[2..] {
+                cascade.shared_with = Some(peer);
+            }
+            (eye, maps)
+        });
+        app.world_mut().entity_mut(sun).insert(crate::Cascades {
+            cascades: fits.into_iter().collect(),
+        });
+        offer(&mut app);
+        app.update();
+        assert_eq!(views.map(|v| visible_sets(&app, v)), expected);
+        let stats = app.world().resource::<DirectionalShadowCandidateScopes>();
+        let pair = views.map(|view| *stats.stats(view).unwrap());
+        assert!(pair.iter().all(|s| s.paired));
+        assert_eq!(
+            pair.iter().map(|s| s.spatial_member_visits).sum::<usize>(),
+            1
+        );
+        assert_eq!(pair.iter().map(|s| s.stock_visits).sum::<usize>(), 3);
+        assert_eq!(
+            pair.iter().map(|s| s.paired_frustum_reuses).sum::<usize>(),
+            2
+        );
+        assert!(app.world().get::<ViewVisibility>(warm).unwrap().get());
+
+        // A logical scope changing one eye's list must retain its independent evaluator.
+        let scope = prepare(&mut app, forest, 4, [(2, Arc::from([]))]);
+        assert!(publish(&mut app, views[0], &scope));
+        offer(&mut app);
+        app.update();
+        assert!(!visible(&app, views[0], 2, indexed));
+        assert!(visible(&app, views[1], 2, indexed));
+        assert!(
+            !app.world()
+                .resource::<DirectionalShadowCandidateScopes>()
+                .stats(views[0])
+                .unwrap()
+                .paired
+        );
+
+        // An edit invalidates even an empty cut. The current member transform wins.
+        for view in views {
+            assert!(offer_pages(&mut app, view, room, 1, vec![]));
+        }
+        app.world_mut()
+            .entity_mut(room)
+            .insert(ShadowSpatialGeneration(2));
+        app.world_mut()
+            .entity_mut(indexed)
+            .insert(GlobalTransform::from_translation(Vec3::X * 20.));
+        app.update();
+        assert!(views.iter().all(|&view| visible(&app, view, 3, indexed)));
+        assert!(views.iter().all(|&view| !visible(&app, view, 2, indexed)));
+
+        // Keep the old reciprocal markers but change one actual plane to break the fit.
+        app.world_mut()
+            .get_mut::<CascadesFrusta>(sun)
+            .unwrap()
+            .frusta
+            .get_mut(&b)
+            .unwrap()[3] = frustum(100.);
+        for view in views {
+            assert!(offer_pages(&mut app, view, room, 2, vec![(page, 15)]));
+        }
+        app.update();
+        assert!(visible(&app, views[0], 3, indexed));
+        assert!(!visible(&app, views[1], 3, indexed));
+        let stats = app.world().resource::<DirectionalShadowCandidateScopes>();
+        assert!(views.iter().all(|&v| !stats.stats(v).unwrap().paired));
     }
 
     #[test]

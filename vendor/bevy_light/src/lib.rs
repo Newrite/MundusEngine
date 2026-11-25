@@ -361,6 +361,7 @@ pub fn check_dir_light_mesh_visibility(
             Entity,
             &DirectionalLight,
             &CascadesFrusta,
+            Option<&Cascades>,
             &mut CascadesVisibleEntities,
             Option<&RenderLayers>,
             &ViewVisibility,
@@ -389,6 +390,7 @@ pub fn check_dir_light_mesh_visibility(
     mut defer_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
     mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
     mut scoped: DirectionalShadowScopeVisibility,
+    mut paired_views: Local<Vec<Entity>>,
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
     let scopes = scoped.begin();
@@ -397,6 +399,7 @@ pub fn check_dir_light_mesh_visibility(
         light,
         directional_light,
         frusta,
+        fits,
         mut visible_entities,
         maybe_view_mask,
         light_view_visibility,
@@ -430,7 +433,30 @@ pub fn check_dir_light_mesh_visibility(
 
         let view_mask = maybe_view_mask.unwrap_or_default();
 
+        paired_views.clear();
         for (view, view_frusta) in &frusta.frusta {
+            if paired_views.contains(view) {
+                continue;
+            }
+            if let Some(pair) = fits.and_then(|fits| {
+                shadow_spatial::PairedDirectionalFrusta::current(*view, fits, frusta)
+            }) && let [Some(left), Some(right)] = visible_entities
+                .entities
+                .get_disjoint_mut(pair.eyes.each_ref())
+                && scoped.check_pair(
+                    &scopes,
+                    light,
+                    &pair,
+                    frusta,
+                    view_mask,
+                    visible_entity_ranges,
+                    [left, right],
+                    &defer_visible_entities_queue,
+                )
+            {
+                paired_views.extend(pair.eyes);
+                continue;
+            }
             if scoped.check(
                 &scopes,
                 DirectionalShadowView {

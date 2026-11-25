@@ -14,8 +14,8 @@ use bevy::{
         SimulationLightSystems,
         directional_shadow_candidates::{DirectionalShadowCandidateScopes, DirectionalShadowView},
         shadow_spatial::{
-            LocalShadowMap, PrepareShadowCasterCuts, ShadowCasterCuts, ShadowCasterPage,
-            ShadowPageDomain, ShadowReceiverRegion, ShadowSpatialGeneration,
+            LocalShadowMap, PairedDirectionalFrusta, PrepareShadowCasterCuts, ShadowCasterCuts,
+            ShadowCasterPage, ShadowPageDomain, ShadowReceiverRegion, ShadowSpatialGeneration,
         },
     },
     math::{Affine3A, DVec3, Vec3A},
@@ -262,8 +262,24 @@ impl PageRoom {
         receivers: Option<&dyn ShadowReceiverRegion>,
     ) -> (Vec<(Entity, u8)>, Vec<Entity>, usize) {
         let mut interior = Vec::new();
-        let rejected = Cell::new(0);
         let mut selected = Vec::new();
+        let rejected = self.visit_shadow_pages(frusta, sphere, receivers, |page, lanes, inside| {
+            if inside {
+                interior.push(page);
+            }
+            selected.push((page, lanes));
+        });
+        (selected, interior, rejected)
+    }
+
+    fn visit_shadow_pages(
+        &self,
+        frusta: &[Frustum],
+        sphere: Option<&Sphere>,
+        receivers: Option<&dyn ShadowReceiverRegion>,
+        mut visit: impl FnMut(Entity, u8, bool),
+    ) -> usize {
+        let rejected = Cell::new(0);
         let mask = ((1u16 << frusta.len()) - 1) as u8;
         self.index.visit_lanes(
             mask,
@@ -280,16 +296,15 @@ impl PageRoom {
             |i, mask| {
                 if let Some(&page) = self.spatial.roots.get(&self.source.descriptor(i).id) {
                     if receivers.is_some() && mask & INSIDE_C3 != 0 {
-                        interior.push(page);
-                        selected.push((page, mask & !INSIDE_C3));
+                        visit(page, mask & !INSIDE_C3, true);
                     } else {
-                        selected.push((page, mask));
+                        visit(page, mask, false);
                     }
                 }
                 true
             },
         );
-        (selected, interior, rejected.get())
+        rejected.get()
     }
 }
 
@@ -297,7 +312,12 @@ pub(crate) fn publish(
     mut early: Option<ResMut<crate::render::gpu_frame_timing::EarlyC3>>,
     stream: Res<Stream>,
     transforms: Query<&GlobalTransform>,
-    lights: Query<(Entity, &DirectionalLight, &CascadesFrusta)>,
+    lights: Query<(
+        Entity,
+        &DirectionalLight,
+        &CascadesFrusta,
+        Option<&bevy::light::Cascades>,
+    )>,
     mut cuts: ResMut<ShadowCasterCuts>,
 ) {
     for room in stream.resident.values() {
@@ -307,12 +327,42 @@ pub(crate) fn publish(
         if !pages.current_domain(room.root, &transforms) {
             continue;
         }
-        for (light, sun, cascades) in &lights {
+        for (light, sun, cascades, fits) in &lights {
             if !sun.shadow_maps_enabled {
                 continue;
             }
             for (&camera, frusta) in &cascades.frusta {
                 if !(1..=8).contains(&frusta.len()) {
+                    continue;
+                }
+                if let Some(pair) =
+                    fits.and_then(|fits| PairedDirectionalFrusta::current(camera, fits, cascades))
+                    && !early
+                        .as_deref()
+                        .and_then(|e| e.region.as_ref())
+                        .is_some_and(|(view, _)| {
+                            view.light == light && pair.eyes.contains(&view.camera)
+                        })
+                {
+                    if camera == pair.eyes[0] {
+                        let mut logical = [Vec::new(), Vec::new()];
+                        pages.visit_shadow_pages(&pair.frusta, None, None, |root, mask, _| {
+                            for (hits, lanes) in logical.iter_mut().zip(pair.eye_masks(mask)) {
+                                if lanes != 0 {
+                                    hits.push((root, lanes));
+                                }
+                            }
+                        });
+                        for (camera, hits) in pair.eyes.into_iter().zip(logical) {
+                            cuts.publish_directional(
+                                DirectionalShadowView { camera, light },
+                                &cascades.frusta[&camera],
+                                room.root,
+                                pages.spatial.generation,
+                                hits,
+                            );
+                        }
+                    }
                     continue;
                 }
                 let view = DirectionalShadowView { camera, light };
@@ -402,7 +452,12 @@ fn publish_local(
 }
 
 fn trace_work(
-    lights: Query<(Entity, &CascadesFrusta)>,
+    lights: Query<(
+        Entity,
+        &CascadesFrusta,
+        &bevy::camera::visibility::CascadesVisibleEntities,
+    )>,
+    frame: Option<Res<bevy::diagnostic::FrameCount>>,
     stats: Res<DirectionalShadowCandidateScopes>,
     local: Res<ShadowCasterCuts>,
     local_lights: Query<
@@ -431,17 +486,31 @@ fn trace_work(
             }
         }
     }
-    for (light, cascades) in &lights {
+    for (light, cascades, visible) in &lights {
         for &camera in cascades.frusta.keys() {
             if let Some(work) = stats.stats(DirectionalShadowView { camera, light }) {
                 debug!(
                     ?camera,
                     ?light,
+                    frame = frame.as_ref().map(|f| f.0),
+                    c2 = visible
+                        .entities
+                        .get(&camera)
+                        .and_then(|lists| lists.get(2))
+                        .map(|list| list.entities.len()),
+                    c3 = visible
+                        .entities
+                        .get(&camera)
+                        .and_then(|lists| lists.get(3))
+                        .map(|list| list.entities.len()),
+                    traversal_us = work.traversal_us,
                     hit_pages = work.spatial_hit_pages,
                     fallback_pages = work.spatial_fallback_pages,
                     member_visits = work.spatial_member_visits,
                     stock_visits = work.stock_visits,
                     frustum_tests = work.frustum_tests,
+                    paired = work.paired,
+                    paired_frustum_reuses = work.paired_frustum_reuses,
                     receiver_tests = work.receiver_tests,
                     receiver_rejected = work.receiver_rejected,
                     "directional page caster work"
