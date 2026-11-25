@@ -10,6 +10,8 @@ use bevy_ecs::{
 use std::{collections::BTreeMap, sync::Arc};
 
 mod local_visibility;
+mod projected_receivers;
+pub use projected_receivers::ProjectedShadowReceivers;
 pub use local_visibility::{LocalShadowVisibility, LocalShadowWork};
 
 /// A rigid bounded draw indexed by this page. Independent of replacement geometry.

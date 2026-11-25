@@ -1,5 +1,5 @@
 //! Current native eye and allocator evidence consumed before light visibility.
-use super::{footprint::Slabs, *};
+use super::*;
 use bevy::{
     camera::{MainPassResolutionOverride, NormalizedRenderTarget, RenderTarget},
     diagnostic::FrameCount,
@@ -22,6 +22,7 @@ pub(super) struct Receivers {
 #[derive(Resource, Default)]
 pub(crate) struct EarlyC3 {
     enabled: bool,
+    cull: bool,
     pub(crate) region: Option<(DirectionalShadowView, Arc<dyn ShadowReceiverRegion>)>,
     pub(crate) applied: bool,
     pub(crate) rejected_bounds: usize,
@@ -47,12 +48,13 @@ fn publish_physical(frame: Res<FrameCount>, targets: Res<StockShadowTargets>, ou
         .map(|(edge, maps)| (frame.0, edge, maps));
 }
 
-pub(super) fn install(app: &mut App, early: bool) {
+pub(super) fn install(app: &mut App, cull: bool, early: bool) {
     let physical = Physical::default();
     app.insert_resource(physical.clone())
         .init_resource::<Receivers>()
         .insert_resource(EarlyC3 {
             enabled: early,
+            cull,
             ..default()
         })
         .add_systems(
@@ -133,12 +135,12 @@ fn prepare(
         ),
         (With<crate::render::MainEye>, Direct),
     >,
-    lights: Query<
+    mut lights: Query<
         (
             &DirectionalLight,
             &GlobalTransform,
             &CascadeShadowConfig,
-            &Cascades,
+            &mut Cascades,
         ),
         Without<OcclusionCulling>,
     >,
@@ -151,17 +153,21 @@ fn prepare(
     state.geometry = (|| {
         let camera = surface?.main_camera;
         let sun = stream.exterior_sun(&pilot.space)?;
-        let (view, target, projection, filter, jitter, resolution) =
-            cameras.get(camera).ok()?;
-        let (light, sun_transform, config, cascades) = lights.get(sun).ok()?;
-        // A retained producer needs casters throughout its padded projection.
-        // Withhold current-split geometry from both simulation and render-side pruning.
-        if cascades.is_shared(camera, 3)
-            || cascades.cascades.get(&camera)?.get(3)?.receiver_guard_texels > 0.
-        {
+        let (view, target, projection, filter, jitter, resolution) = cameras.get(camera).ok()?;
+        let (light, sun_transform, config, mut cascades) = lights.get_mut(sun).ok()?;
+        if cascades.is_shared(camera, 3) {
             return None;
         }
-        let geometry = view_geometry(
+        let guard = cascades
+            .cascades
+            .get(&camera)?
+            .get(3)?
+            .receiver_guard_texels;
+        if guard > 0. && !early.cull {
+            // A diagnostic-only installation has no caster cut to certify or replay.
+            return None;
+        }
+        let mut geometry = view_geometry(
             camera,
             sun,
             view,
@@ -170,7 +176,7 @@ fn prepare(
             light,
             sun_transform,
             config,
-            cascades,
+            &cascades,
             &map,
         )?;
         let window = windows.single().ok()?;
@@ -192,14 +198,27 @@ fn prepare(
             && native_jitter
             && physical.covers(map.size)
             && bevy::light::shadow_spatial::fixed_directional_shadow_filter(light);
-        if early.enabled
-            && state.edge_certified
-            && lighting.is_none_or(|settings| !settings.volumetric_fog.enabled)
-        {
-            early.region = Some((
-                DirectionalShadowView { camera, light: sun },
-                Arc::new(Slabs::new(&geometry)),
-            ));
+        let surface_only = lighting.is_none_or(|settings| !settings.volumetric_fog.enabled);
+        let owner = DirectionalShadowView { camera, light: sun };
+        if guard > 0. {
+            if !state.edge_certified || !surface_only {
+                return None;
+            }
+            let region = Arc::new(footprint::guarded_receivers(&geometry, guard)?);
+            // The exact same immutable cut accompanies the physical producer into extraction,
+            // even if no complete room BVH is published and filtering runs in the render app.
+            cascades
+                .cascades
+                .get_mut(&camera)?
+                .get_mut(3)?
+                .caster_receiver_region = Some(region.clone());
+            geometry.caster_receiver_region = Some(region.clone());
+            if early.enabled {
+                early.region = Some((owner, region));
+            }
+        } else if early.enabled && state.edge_certified && surface_only {
+            early.region = footprint::ordinary_receivers(&geometry)
+                .map(|region| (owner, Arc::new(region) as Arc<dyn ShadowReceiverRegion>));
         }
         Some(geometry)
     })();

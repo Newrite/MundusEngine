@@ -46,6 +46,7 @@ struct Owner {
 
 #[derive(Clone)]
 struct Geometry {
+    caster_receiver_region: Option<std::sync::Arc<bevy::light::shadow_spatial::ProjectedShadowReceivers>>,
     owner: Owner,
     corners: [Vec3; 8],
     stock: Mat4,
@@ -62,7 +63,11 @@ impl Geometry {
         let corners = cascade.receiver_corners?;
         let stock = cascade.clip_from_world;
         let stock_texel = cascade.texel_size;
-        let guarded = cascade.with_receiver_guard(owner.size, GUARD)?;
+        let guarded = if cascade.receiver_guard_texels > 0. {
+            cascade.clone()
+        } else {
+            cascade.with_receiver_guard(owner.size, GUARD)?
+        };
         let texel = guarded.texel_size;
         let width = owner.size as f32 * texel;
         let producer = guarded.clip_from_world;
@@ -80,6 +85,7 @@ impl Geometry {
         let xy = (filter_texels * texel + bias_m + pixel_guard_m) * (2. / width);
         let margin = Vec3::new(xy, xy, (bias_m + pixel_guard_m) * guarded.clip_from_cascade.z_axis.z);
         let geometry = Self {
+            caster_receiver_region: None,
             owner,
             corners,
             stock,
@@ -396,7 +402,7 @@ fn observe(
 }
 
 pub(crate) fn install_c3_receivers(app: &mut App, cull: bool, early: bool) {
-    native::install(app, early);
+    native::install(app, cull, early);
     let render = app.sub_app_mut(RenderApp);
     render
         .init_resource::<Extracted>()
@@ -528,6 +534,9 @@ mod tests {
         owner.rotation = sun_pose.rotation;
         owner.split = split;
         owner.projection = camera_projection.get_clip_from_view();
+        let padded = cascade.with_receiver_guard(owner.size, GUARD).unwrap();
+        let managed = Geometry::from_cascade(owner.clone(), &padded).unwrap();
+        assert_eq!(managed.producer, managed.stock);
         let g = Geometry::from_cascade(owner, cascade).unwrap();
         assert_eq!(cascade.texel_size, 12_444.0 / 2048.0);
         let valley = g
@@ -536,7 +545,9 @@ mod tests {
         assert!(valley.x.abs() < 1. && valley.y.abs() < 1. && (0.0..1.).contains(&valley.z));
         // Grounded fine terrain at the valley and its first intersection along the
         // 5-degree ray. Both must survive, including the off-camera blocker.
-        let slabs = footprint::Slabs::new(&g);
+        use bevy::light::shadow_spatial::ShadowReceiverRegion;
+        let slabs = footprint::ordinary_receivers(&g).unwrap();
+        let guarded = footprint::guarded_receivers(&managed, GUARD).unwrap();
         let receiver = Vec3::new(5380., 94.18132, 5615.);
         let towards_sun = sun_pose.rotation * Vec3::Z;
         let hit = receiver + towards_sun * (2571.022 / towards_sun.xz().length());
@@ -546,6 +557,7 @@ mod tests {
                 half_extents: Vec3::splat(2.).into(),
             };
             assert!(!slabs.outside(&bounds));
+            assert!(!guarded.outside(&bounds));
         }
     }
 
@@ -570,6 +582,7 @@ mod tests {
             Mat4::from_scale_rotation_translation(Vec3::splat(1. / 1024.), Quat::IDENTITY, Vec3::Z);
         let cascade = Cascade {
             shared_with: None,
+            caster_receiver_region: None,
             world_from_cascade: Mat4::from_translation(position),
             clip_from_cascade: projection,
             clip_from_world: projection * Mat4::from_translation(-position),

@@ -17,7 +17,8 @@ use core::num::NonZeroU32;
 
 use crate::{
     DirectionalCasterContent, DirectionalDepthHistory, DirectionalDepthWrite, PlanarWaterCapture,
-    PlanarWaterReceiver, render::directional_shadow_source::linked_planar_views,
+    PlanarWaterReceiver,
+    render::{directional_shadow_source::linked_planar_views, light::PendingDirectionalView},
 };
 
 /// Cadence of the ordinary far directional maps. One requests a new map each
@@ -73,6 +74,7 @@ pub(super) struct Claim {
     pub layer: u32,
     pub preprocessing: GpuPreprocessingMode,
     pub candidate: Option<Candidate>,
+    pub pending_view: Option<PendingDirectionalView>,
 }
 
 pub(super) struct Candidate {
@@ -82,6 +84,7 @@ pub(super) struct Candidate {
     pub bias: [f32; 2],
     pub direction: Vec3,
     pub light_layers: RenderLayers,
+    pub has_caster_receiver_region: bool,
 }
 
 impl Candidate {
@@ -102,6 +105,7 @@ impl Candidate {
             bias,
             direction,
             light_layers: light_layers.clone(),
+            has_caster_receiver_region: cascade.caster_receiver_region.is_some(),
         })
     }
 }
@@ -119,7 +123,7 @@ pub(super) type Cameras<'w, 's> = Query<'w, 's, CameraInfo<'static>>;
 pub(super) struct Frame<'a> {
     pub policy: DirectionalCascadeCadence,
     pub history: &'a DirectionalDepthHistory,
-    pub revision: Option<u64>,
+    pub content: Option<&'a DirectionalCasterContent>,
     pub texture: TextureId,
     pub queue: Option<u64>,
     pub frame: u32,
@@ -139,7 +143,8 @@ impl Frame<'_> {
         if period <= 1 || self.frame % period == u32::from(cascade == 3) {
             return Err("scheduled_update");
         }
-        let revision = self.revision.ok_or("content_unavailable")?;
+        let content = self.content.ok_or("content_unavailable")?;
+        let current_revision = content.revision().ok_or("content_unavailable")?;
         let write = self
             .history
             .submitted(
@@ -160,9 +165,6 @@ impl Frame<'_> {
                 > self.policy.max_age_seconds
         {
             return Err("age_limit");
-        }
-        if write.content_revision != Some(revision) {
-            return Err("caster_change");
         }
         if write.producer.retained != primary.retained {
             return Err("different_writer");
@@ -236,6 +238,11 @@ impl Frame<'_> {
             if candidate.light_layers != write.light_layers {
                 return Err("light_layers_changed");
             }
+            if write.sampling.caster_receiver_region.is_some()
+                && !candidate.has_caster_receiver_region
+            {
+                return Err("receiver_scope_changed");
+            }
             if !covers(
                 clip,
                 UVec2::new(view.viewport.z, view.viewport.w),
@@ -253,6 +260,19 @@ impl Frame<'_> {
             ) {
                 return Err("sun_drift");
             }
+        }
+        if !write.content_revision.is_some_and(|revision| {
+            revision == current_revision
+                || (write.spatial_caster_validation
+                    && content.valid_since(
+                        revision,
+                        self.frame,
+                        &write.caster_frustum,
+                        &write.light_layers,
+                        write.sampling.caster_receiver_region.as_deref(),
+                    ))
+        }) {
+            return Err("caster_change");
         }
         Ok(write)
     }
@@ -277,6 +297,20 @@ fn covers(
         + corners[4].distance(corners[5]) / viewport.y as f32;
     let texel = old.sampling.texel_size;
     let bias = candidate.bias[0].abs() + candidate.bias[1].abs() * texel;
+    if old
+        .sampling
+        .caster_receiver_region
+        .as_ref()
+        .is_some_and(|region| {
+            let margin =
+                (filter_texels + candidate.bias[1].abs()) * texel * core::f32::consts::SQRT_2
+                    + candidate.bias[0].abs()
+                    + pixel;
+            !region.covers_receivers(&corners, f64::from(margin))
+        })
+    {
+        return false;
+    }
     let margin_xy =
         2. * (pixel + bias + filter_texels * texel) / (old.producer.size[0] as f32 * texel);
     let margin_z = (pixel + bias) / depth_span(clip);

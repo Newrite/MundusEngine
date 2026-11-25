@@ -194,6 +194,10 @@ pub struct Cascade {
     pub receiver_corners: Option<[Vec3; 8]>,
     /// Margin added to the producer projection, in texels of the unguarded map.
     pub receiver_guard_texels: f32,
+    /// Additional projected receiver cut applied to this producer's caster roster.
+    /// None leaves the full stock projection as the coverage authority.
+    #[reflect(ignore)]
+    pub caster_receiver_region: Option<std::sync::Arc<crate::shadow_spatial::ProjectedShadowReceivers>>,
     /// The transform of the light, i.e. the view to world matrix.
     pub world_from_cascade: Mat4,
     /// The orthographic projection for this cascade.
@@ -262,6 +266,7 @@ impl Cascade {
             clip_from_cascade,
             texel_size,
             receiver_guard_texels: guard_texels,
+            caster_receiver_region: None,
             ..self.clone()
         })
     }
@@ -480,6 +485,7 @@ fn cascade_from_bounds(
         shared_with: None,
         receiver_corners: None,
         receiver_guard_texels: 0.,
+        caster_receiver_region: None,
         world_from_cascade,
         clip_from_cascade,
         clip_from_world,

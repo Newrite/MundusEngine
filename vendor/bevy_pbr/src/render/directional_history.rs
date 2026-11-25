@@ -2,10 +2,11 @@
 //! receiver coverage are separate prerequisites for sampling a previous frame.
 use alloc::sync::Arc;
 use bevy_app::SubApp;
-use bevy_camera::visibility::RenderLayers;
+use bevy_camera::{primitives::Frustum, visibility::RenderLayers};
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::{Component, Resource};
 use bevy_ecs::prelude::{IntoScheduleConfigs, Res, ResMut};
+use bevy_light::shadow_spatial::ProjectedShadowReceivers;
 use bevy_math::Vec3;
 use bevy_platform::time::Instant;
 use bevy_render::{
@@ -21,11 +22,12 @@ use std::sync::Mutex;
 use crate::ShadowOverlayView;
 
 /// Receiver parameters copied from the light and cascade uniforms for this write.
-#[derive(Clone, Copy, Component, Debug)]
+#[derive(Clone, Component, Debug)]
 pub struct DirectionalDepthSampling {
     pub texel_size: f32,
     pub dir_to_light: Vec3,
     pub guarded: bool,
+    pub caster_receiver_region: Option<Arc<ProjectedShadowReceivers>>,
 }
 
 /// A completed, full, direct C2/C3 raster. The producer identifies the retained
@@ -37,7 +39,9 @@ pub struct DirectionalDepthWrite {
     pub sampling: DirectionalDepthSampling,
     pub shared_with: Option<MainEntity>,
     pub light_layers: RenderLayers,
+    pub caster_frustum: Frustum,
     pub content_revision: Option<u64>,
+    pub spatial_caster_validation: bool,
     pub recorded_at: Instant,
 }
 
@@ -102,7 +106,13 @@ impl DirectionalDepthHistory {
         (slot.queue == Some(queue)).then(|| slot.write.clone())
     }
 
-    pub(super) fn encoded(&self, texture: TextureId, layer: u32, ticket: &Arc<AtomicBool>) {
+    pub(super) fn encoded(
+        &self,
+        texture: TextureId,
+        layer: u32,
+        ticket: &Arc<AtomicBool>,
+        spatial_caster_validation: bool,
+    ) {
         let mut history = self.0.lock().unwrap();
         if let Some(slot) = history
             .as_mut()
@@ -112,6 +122,7 @@ impl DirectionalDepthHistory {
             && Arc::ptr_eq(&slot.complete, ticket)
         {
             slot.encoded = true;
+            slot.write.spatial_caster_validation = spatial_caster_validation;
         }
     }
 
@@ -243,10 +254,15 @@ mod tests {
                 texel_size: 1.0,
                 dir_to_light: Vec3::Y,
                 guarded: true,
+                caster_receiver_region: None,
             },
             shared_with: None,
             light_layers: RenderLayers::default(),
+            caster_frustum: Frustum(bevy_shape::ViewFrustum::from_clip_from_world(
+                &bevy_math::Mat4::IDENTITY,
+            )),
             content_revision: Some(1),
+            spatial_caster_validation: false,
             recorded_at: Instant::now(),
         };
         history.select(target);
@@ -258,14 +274,14 @@ mod tests {
             .unwrap();
         first.store(true, Ordering::Release);
         assert!(history.completed(texture, 3).is_none());
-        history.encoded(texture, 3, &first);
+        history.encoded(texture, 3, &first, true);
         history.confirm_submitted(5, 4);
         assert!(history.submitted(texture, 3, 4).is_none());
-        history.encoded(texture, 3, &second);
+        history.encoded(texture, 3, &second, true);
         history.confirm_submitted(6, 4);
         assert!(history.submitted(texture, 3, 4).is_none());
         history.confirm_submitted(5, 4);
-        assert!(history.submitted(texture, 3, 4).is_some());
+        assert!(history.submitted(texture, 3, 4).unwrap().spatial_caster_validation);
         assert!(history.submitted(texture, 3, 5).is_none());
         assert!(history.completed(texture, 3).is_none());
         second.store(true, Ordering::Release);

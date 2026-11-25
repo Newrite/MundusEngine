@@ -7,19 +7,24 @@
 
 use alloc::sync::Weak;
 use core::any::TypeId;
+use std::collections::VecDeque;
 
 use bevy_app::App;
 use bevy_asset::{AssetEvent, AssetId, Assets, UntypedAssetId};
 use bevy_camera::{
-    primitives::Aabb,
+    primitives::{Aabb, Frustum},
     visibility::{
         InheritedVisibility, NoCpuCulling, NoFrustumCulling, RenderLayers, VisibilityRange,
     },
 };
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::{prelude::*, query::QueryItem, system::lifetimeless::Read};
 use bevy_image::Image;
-use bevy_light::{DirectionalLight, NotShadowCaster};
-use bevy_math::{Affine2, Affine3A};
+use bevy_light::{
+    DirectionalLight, NotShadowCaster,
+    shadow_spatial::{ProjectedShadowReceivers, ShadowReceiverRegion},
+};
+use bevy_math::{Affine2, Affine3A, DVec3, Vec3A};
 use bevy_mesh::{Mesh, Mesh3d, MeshTag, UvChannel, morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
@@ -32,6 +37,7 @@ use bevy_render::{
     texture::GpuImage,
 };
 use bevy_shader::Shader;
+use bevy_shape::ViewFrustum;
 use bevy_transform::components::GlobalTransform;
 use smallvec::SmallVec;
 
@@ -112,10 +118,11 @@ enum Pending {
 #[derive(Resource, Default)]
 pub struct DirectionalCasterContent {
     revision: u64,
-    prepared: bool,
+    prepared_frame: Option<u32>,
     last_prepared: bool,
     mesh_extraction_seen: bool,
-    dirty: bool,
+    global_dirty: bool,
+    history: ChangeHistory,
     unsupported_casters: usize,
     casters: MainEntityHashMap<Caster>,
     bindings: MainEntityHashMap<SmallVec<[UntypedAssetId; 1]>>,
@@ -174,7 +181,30 @@ impl DirectionalCasterContent {
 
     /// Read after `PrepareMeshes`, before choosing a retained layer.
     pub fn revision(&self) -> Option<u64> {
-        self.prepared.then_some(self.revision)
+        self.prepared_frame.map(|_| self.revision)
+    }
+
+    /// The previous revision is still valid for the guarded caster volume
+    /// populated by the physical writer. Supply the light's caster layers and
+    /// the current render frame, after `PrepareMeshes`. An optional receiver
+    /// region must be the padded region used by that same writer.
+    pub fn valid_since(
+        &self,
+        revision: u64,
+        frame: u32,
+        caster_frustum: &Frustum,
+        layers: &RenderLayers,
+        caster_receivers: Option<&ProjectedShadowReceivers>,
+    ) -> bool {
+        self.prepared_frame == Some(frame)
+            && (revision == self.revision
+                || (revision < self.revision
+                    && self.history.valid_since(
+                        revision,
+                        caster_frustum,
+                        layers,
+                        caster_receivers,
+                    )))
     }
 
     pub(super) fn finish_mesh_extraction(&mut self) {
@@ -187,17 +217,18 @@ impl DirectionalCasterContent {
         }
         let binding = self.binding(entity);
         if let Some(old) = self.casters.remove(&entity) {
+            self.add_changed_occurrence(&old);
             remove_ref(&mut self.meshes, old.mesh);
             self.unsupported_casters -= usize::from(old.unsupported);
             self.remove_material_ref(binding);
         }
         if let Some(next) = next {
+            self.add_changed_occurrence(&next);
             *self.meshes.entry(next.mesh).or_default() += 1;
             self.unsupported_casters += usize::from(next.unsupported);
             self.add_material_ref(binding);
             self.casters.insert(entity, next);
         }
-        self.dirty = true;
     }
 
     pub(crate) fn observe_material<M: Material>(
@@ -222,10 +253,22 @@ impl DirectionalCasterContent {
             self.bindings.remove(&entity);
         }
         let next = self.binding(entity);
-        if old != next && self.casters.contains_key(&entity) {
+        if old != next
+            && let Some(caster) = self.casters.get(&entity)
+        {
+            if self.last_prepared && !self.global_dirty && !self.history.push(caster) {
+                self.global_dirty = true;
+            }
             self.remove_material_ref(old);
             self.add_material_ref(next);
-            self.dirty = true;
+        }
+    }
+
+    fn add_changed_occurrence(&mut self, caster: &Caster) {
+        // The first ready frame has no previous drawable sample. Coalesce all
+        // of its startup changes into the readiness transition.
+        if self.last_prepared && !self.global_dirty && !self.history.push(caster) {
+            self.global_dirty = true;
         }
     }
 
@@ -253,6 +296,183 @@ impl DirectionalCasterContent {
             self.missing_bindings -= 1;
         }
     }
+}
+
+// Limits apply only to retained evidence. An expired or overflowing history
+// requests a current raster and never limits the number of world casters.
+const HISTORY_FRAMES: u32 = 16;
+const OCCURRENCES_PER_FRAME: usize = 1024;
+
+#[derive(Default)]
+struct ChangeHistory {
+    /// A producer older than this revision has lost required evidence.
+    floor: u64,
+    epochs: VecDeque<ChangeEpoch>,
+    pending: Vec<ChangedOccurrence>,
+}
+
+struct ChangeEpoch {
+    frame: u32,
+    revision: u64,
+    changed: Vec<ChangedOccurrence>,
+}
+
+#[derive(PartialEq)]
+struct ChangedOccurrence {
+    bounds: Option<WorldBounds>,
+    layers: RenderLayers,
+}
+
+impl ChangeHistory {
+    fn push(&mut self, caster: &Caster) -> bool {
+        let changed = ChangedOccurrence {
+            bounds: WorldBounds::of(caster),
+            layers: caster.layers.clone().unwrap_or_default(),
+        };
+        if self.pending.last() == Some(&changed) {
+            return true;
+        }
+        if self.pending.len() == OCCURRENCES_PER_FRAME {
+            return false;
+        }
+        self.pending.push(changed);
+        true
+    }
+
+    fn finish(&mut self, frame: u32, revision: u64, global: bool) {
+        if global {
+            self.epochs.clear();
+            self.pending.clear();
+            self.floor = revision;
+            return;
+        }
+        while self
+            .epochs
+            .front()
+            .is_some_and(|epoch| frame.wrapping_sub(epoch.frame) >= HISTORY_FRAMES)
+        {
+            self.floor = self.epochs.pop_front().unwrap().revision;
+        }
+        if !self.pending.is_empty() {
+            self.epochs.push_back(ChangeEpoch {
+                frame,
+                revision,
+                changed: core::mem::take(&mut self.pending),
+            });
+        }
+    }
+
+    fn valid_since(
+        &self,
+        revision: u64,
+        caster_frustum: &Frustum,
+        layers: &RenderLayers,
+        caster_receivers: Option<&ProjectedShadowReceivers>,
+    ) -> bool {
+        if revision < self.floor {
+            return false;
+        }
+        let valid_planes = caster_planes(caster_frustum).all(|plane| {
+            let normal = plane.normal();
+            normal.is_finite() && normal.length_squared() > 0. && plane.d().is_finite()
+        });
+        valid_planes
+            && self
+                .epochs
+                .iter()
+                .rev()
+                .take_while(|epoch| epoch.revision > revision)
+                .all(|epoch| {
+                    epoch.changed.iter().all(|change| {
+                        !change.layers.intersects(layers)
+                            || change.bounds.is_some_and(|bounds| {
+                                bounds.outside(caster_frustum)
+                                    || caster_receivers.is_some_and(|region| {
+                                        bounds.as_aabb().is_some_and(|bound| region.outside(&bound))
+                                    })
+                            })
+                    })
+                })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct WorldBounds {
+    center: DVec3,
+    half: DVec3,
+}
+
+impl WorldBounds {
+    fn of(caster: &Caster) -> Option<Self> {
+        let local = caster.bounds?;
+        // StaticMeshInstances explicitly requires a local AABB enclosing the
+        // union of its immutable rows. A generic culling bypass carries no
+        // such guarantee. Treat its change as unbounded for matching layers.
+        if caster.unsupported
+            || (caster.no_frustum && caster.instances.is_none())
+            || !local.center.is_finite()
+            || !local.half_extents.is_finite()
+            || !local.half_extents.cmpge(Vec3A::ZERO).all()
+        {
+            return None;
+        }
+
+        let c = local.center.as_dvec3();
+        let h = local.half_extents.as_dvec3();
+        let [x, y, z] = [
+            caster.pose.matrix3.x_axis,
+            caster.pose.matrix3.y_axis,
+            caster.pose.matrix3.z_axis,
+        ]
+        .map(|axis| axis.as_dvec3());
+        let translation = caster.pose.translation.as_dvec3();
+        let center = translation + x * c.x + y * c.y + z * c.z;
+        let size = c.abs() + h;
+        let magnitude = translation.abs() + x.abs() * size.x + y.abs() * size.y + z.abs() * size.z;
+        if !magnitude.is_finite() || magnitude.max_element() >= f64::from(f32::MAX) {
+            return None;
+        }
+        // Budget roundoff from the f32 affine transform, including large
+        // cancelling terms. An identity root reuses the grower's union AABB.
+        let padding = magnitude.max(DVec3::ONE) * (32. * f64::from(f32::EPSILON));
+        let half = x.abs() * h.x + y.abs() * h.y + z.abs() * h.z + padding;
+        Some(Self { center, half })
+    }
+
+    fn outside(self, frustum: &Frustum) -> bool {
+        caster_planes(frustum).any(|plane| {
+            let normal = plane.normal().as_dvec3();
+            let plane_d = f64::from(plane.d());
+            let abs = normal.abs();
+            let farthest = normal.dot(self.center) + plane_d + abs.dot(self.half);
+            let rounding = (abs.dot(self.center.abs() + self.half) + plane_d.abs()).max(1.)
+                * (32. * f64::from(f32::EPSILON));
+            farthest < -rounding
+        })
+    }
+
+    fn as_aabb(self) -> Option<Aabb> {
+        let center = self.center.as_vec3a();
+        let rounded_half = (self.half + (self.center - center.as_dvec3()).abs()).as_vec3a();
+        let half_extents = Vec3A::new(
+            rounded_half.x.next_up(),
+            rounded_half.y.next_up(),
+            rounded_half.z.next_up(),
+        );
+        (center.is_finite() && half_extents.is_finite()).then_some(Aabb {
+            center,
+            half_extents,
+        })
+    }
+}
+
+fn caster_planes(frustum: &Frustum) -> impl Iterator<Item = &bevy_shape::HalfSpace> {
+    // Directional visibility admits upstream casters beyond the near plane.
+    frustum
+        .half_spaces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, plane)| (i != ViewFrustum::NEAR_PLANE_IDX).then_some(plane))
 }
 
 fn remove_ref<K: Copy + Eq + core::hash::Hash>(refs: &mut HashMap<K, usize>, key: K) -> bool {
@@ -387,10 +607,23 @@ fn extract_material_inputs<M: Material>(
             continue;
         }
         let next = source.get(id.typed::<M>()).and_then(inputs.0);
-        if content.material_inputs.get(&id) != Some(&next) {
+        let previous = content.material_inputs.get(&id);
+        let had_previous = previous.is_some();
+        if previous != Some(&next) {
+            // The caster observations already locate a newly referenced
+            // material. A mutation to a shared input lacks that scope.
+            content.global_dirty |= had_previous;
             content.material_inputs.insert(id, next);
-            content.dirty = true;
         }
+    }
+}
+
+fn asset_mutation<A: bevy_asset::Asset>(event: &AssetEvent<A>) -> Option<AssetId<A>> {
+    match *event {
+        AssetEvent::Modified { id } | AssetEvent::Removed { id } | AssetEvent::Unused { id } => {
+            Some(id)
+        }
+        AssetEvent::Added { .. } | AssetEvent::LoadedWithDependencies { .. } => None,
     }
 }
 
@@ -400,27 +633,36 @@ fn extract_source_events(
     mut shaders: Extract<MessageReader<AssetEvent<Shader>>>,
     mut content: ResMut<DirectionalCasterContent>,
 ) {
-    content.prepared = false;
-    for id in meshes.read().filter_map(event_id) {
-        if content.meshes.contains_key(&id) {
-            content.dirty = true;
-        }
-    }
+    content.prepared_frame = None;
+    let mesh_dirty = meshes.read().fold(false, |dirty, event| {
+        dirty
+            || match *event {
+                // A physically issued authored alternative need not have an ECS
+                // Mesh3d of its own. Its old depth must be withdrawn on live edits.
+                AssetEvent::Modified { .. } | AssetEvent::Removed { .. } => true,
+                AssetEvent::Added { id } | AssetEvent::Unused { id } => {
+                    content.meshes.contains_key(&id)
+                }
+                AssetEvent::LoadedWithDependencies { .. } => false,
+            }
+    });
+    content.global_dirty |= mesh_dirty;
     content
         .changed_images
-        .extend(images.read().filter_map(event_id));
+        .extend(images.read().filter_map(asset_mutation));
     if shaders.read().any(|event| {
         matches!(
             event,
             AssetEvent::Modified { .. } | AssetEvent::Removed { .. }
         )
     }) {
-        content.dirty = true;
+        content.global_dirty = true;
     }
 }
 
 fn prepare_revision(
     mut content: ResMut<DirectionalCasterContent>,
+    frame: Res<FrameCount>,
     meshes: Res<RenderAssets<RenderMesh>>,
     images: Res<RenderAssets<GpuImage>>,
     materials: Res<ErasedRenderAssets<PreparedMaterial>>,
@@ -465,21 +707,58 @@ fn prepare_revision(
         content.pending = pending;
     }
     content.changed_images.clear();
-    if content.dirty || image_changed || ready != content.last_prepared {
+    let readiness_changed = ready != content.last_prepared;
+    let global = content.global_dirty || image_changed || readiness_changed;
+    let occurrences = content.history.pending.len();
+    if global || occurrences != 0 {
         content.revision = content
             .revision
             .checked_add(1)
             .expect("directional caster content revision");
+        tracing::debug!(
+            frame = frame.0,
+            revision = content.revision,
+            global,
+            occurrences,
+            source_or_overflow = content.global_dirty,
+            image_changed,
+            readiness_changed,
+            "directional caster content revision"
+        );
     }
-    content.dirty = false;
-    content.prepared = ready;
+    let revision = content.revision;
+    content.history.finish(frame.0, revision, global);
+    content.global_dirty = false;
+    content.prepared_frame = ready.then_some(frame.0);
     content.last_prepared = ready;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::sync::Arc;
     use bevy_color::Color;
+    use bevy_math::{Mat4, Vec3, Vec3A};
+
+    fn caster_at(x: f32, layers: usize) -> Caster {
+        Caster {
+            mesh: AssetId::<Mesh>::default(),
+            pose: Affine3A::from_translation(Vec3::new(x, 0., 0.5)),
+            bounds: Some(Aabb {
+                center: Vec3A::ZERO,
+                half_extents: Vec3A::splat(0.25),
+            }),
+            layers: Some(RenderLayers::layer(layers)),
+            tag: None,
+            instances: None,
+            no_frustum: false,
+            unsupported: false,
+        }
+    }
+
+    fn caster_frustum() -> Frustum {
+        Frustum(ViewFrustum::from_clip_from_world(&Mat4::IDENTITY))
+    }
 
     #[test]
     fn standard_depth_inputs_ignore_color_changes_and_track_mask_dependencies() {
@@ -510,24 +789,14 @@ mod tests {
         let entity = Entity::PLACEHOLDER.into();
         let material = AssetId::<StandardMaterial>::default();
         let mesh = AssetId::<Mesh>::default();
-        let caster = || Caster {
-            mesh,
-            pose: Affine3A::IDENTITY,
-            bounds: None,
-            layers: None,
-            tag: None,
-            instances: None,
-            no_frustum: false,
-            unsupported: false,
-        };
-        content.observe_caster(entity, Some(caster()));
+        content.observe_caster(entity, Some(caster_at(0., 0)));
         assert_eq!(content.missing_bindings, 1);
         content.observe_material(entity, Some(material));
         assert_eq!(content.missing_bindings, 0);
-        content.dirty = false;
-        content.observe_caster(entity, Some(caster()));
+        content.last_prepared = true;
+        content.observe_caster(entity, Some(caster_at(0., 0)));
         content.observe_material(entity, Some(material));
-        assert!(!content.dirty);
+        assert!(content.history.pending.is_empty());
         assert_eq!(content.materials.get(&material.untyped()), Some(&1));
         assert_eq!(content.meshes.get(&mesh), Some(&1));
 
@@ -536,5 +805,57 @@ mod tests {
         assert_eq!(content.missing_bindings, 0);
         assert!(content.materials.is_empty());
         assert!(content.meshes.is_empty());
+    }
+
+    #[test]
+    fn changed_casters_test_old_and_new_support_and_light_layers() {
+        let entity = Entity::PLACEHOLDER.into();
+        let mut content = DirectionalCasterContent::default();
+        let frustum = caster_frustum();
+        let light = RenderLayers::layer(0);
+        content.observe_caster(entity, Some(caster_at(20., 0)));
+        content.last_prepared = true;
+        content.observe_caster(entity, Some(caster_at(25., 0)));
+        content.history.finish(2, 2, false);
+        assert!(content.history.valid_since(1, &frustum, &light, None));
+
+        content.observe_caster(entity, Some(caster_at(0., 1)));
+        content.history.finish(3, 3, false);
+        assert!(content.history.valid_since(2, &frustum, &light, None));
+        let other_light = RenderLayers::layer(1);
+        assert!(!content.history.valid_since(2, &frustum, &other_light, None));
+
+        content.observe_caster(entity, None);
+        content.history.finish(4, 4, false);
+        assert!(!content.history.valid_since(3, &frustum, &other_light, None));
+        assert!(content.history.valid_since(4, &frustum, &other_light, None));
+        content.history.finish(4 + HISTORY_FRAMES, 4, false);
+        assert!(!content.history.valid_since(1, &frustum, &light, None));
+    }
+
+    #[test]
+    fn static_group_supplied_union_is_bounded_even_when_color_skips_culling() {
+        let mut history = ChangeHistory::default();
+        let frustum = caster_frustum();
+        let light = RenderLayers::layer(0);
+        let mut caster = caster_at(5., 0);
+        caster.no_frustum = true;
+        assert!(history.push(&caster));
+        history.finish(1, 1, false);
+        assert!(!history.valid_since(0, &frustum, &light, None));
+
+        let rows: Arc<[Affine3A]> = Arc::new([Affine3A::IDENTITY]);
+        caster.instances = Some(Arc::downgrade(&rows));
+        assert!(history.push(&caster));
+        history.finish(2, 2, false);
+        assert!(history.valid_since(1, &frustum, &light, None));
+
+        caster.bounds.as_mut().unwrap().half_extents.x = 9.;
+        assert!(history.push(&caster));
+        history.finish(3, 3, false);
+        assert!(!history.valid_since(2, &frustum, &light, None));
+        history.finish(4, 4, true);
+        assert!(!history.valid_since(3, &frustum, &light, None));
+        assert!(history.valid_since(4, &frustum, &light, None));
     }
 }

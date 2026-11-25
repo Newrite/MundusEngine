@@ -1236,6 +1236,84 @@ struct CameraLights {
     views: Vec<Entity>,
 }
 
+pub(super) struct PendingDirectionalView {
+    extracted: ExtractedView,
+    frustum: Frustum,
+    light: Entity,
+    light_layers: RenderLayers,
+    light_index: usize,
+    layer: u32,
+    frame: u32,
+    direct: bool,
+    occlusion_culling: bool,
+    sampling: Option<DirectionalDepthSampling>,
+}
+
+impl PendingDirectionalView {
+    fn prepare(self, commands: &mut Commands, view: Entity, texture: &Texture) {
+        let depth_texture_view = texture.create_view(&TextureViewDescriptor {
+            label: Some("directional_light_shadow_map_array_texture_view"),
+            format: None,
+            dimension: Some(TextureViewDimension::D2),
+            usage: None,
+            aspect: TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: None,
+            base_array_layer: self.layer,
+            array_layer_count: Some(1),
+        });
+
+        // Each directional view needs a fresh clear, even when cameras use the same layer.
+        let depth_attachment = DepthStencilViewAttachment::new(
+            DepthStencilViews::DepthOnly {
+                depth_view: depth_texture_view.clone(),
+            },
+            Some(0.0),
+            None,
+        );
+        let light_index = self.light_index;
+        let cascade_index = self.extracted.retained_view_entity.subview_index as usize;
+        let mut entity = commands.entity(view);
+        entity.insert((
+            ShadowView {
+                depth_attachment,
+                pass_name: format!("shadow_directional_light_{light_index}_cascade_{cascade_index}"),
+            },
+            DirectionalShadowLayer {
+                stock_texture: texture.id(),
+                attachment: depth_texture_view.id(),
+                layer: self.layer,
+                light_index: light_index as u32,
+                frame: self.frame,
+                direct: self.direct,
+                occlusion_culling: self.occlusion_culling,
+            },
+            self.extracted,
+            self.frustum,
+            LightEntity::Directional {
+                light_entity: self.light,
+                cascade_index,
+            },
+            self.light_layers,
+        ));
+        if self.direct {
+            entity.insert(NoIndirectDrawing);
+        }
+        if self.occlusion_culling {
+            entity.insert((
+                OcclusionCulling,
+                OcclusionCullingSubview {
+                    depth_texture_view,
+                    depth_texture_size: texture.width(),
+                },
+            ));
+        }
+        if let Some(sampling) = self.sampling {
+            entity.insert(sampling);
+        }
+    }
+}
+
 #[derive(SystemParam)]
 pub struct DirectionalCadencePreparation<'w, 's> {
     policy: Option<Res<'w, DirectionalCascadeCadence>>,
@@ -1616,7 +1694,7 @@ pub fn prepare_lights(
         directional_cadence::Frame {
             policy,
             history,
-            revision: caster_content.as_deref().and_then(DirectionalCasterContent::revision),
+            content: caster_content.as_deref(),
             texture: directional_light_depth_texture.texture.id(),
             queue: render_queue.submission_snapshot().map(|queue| queue.queue_id),
             frame: frame.0,
@@ -2170,40 +2248,14 @@ pub fn prepare_lights(
                     depth_offset: gpu_light.dir_to_light * light.shadow_depth_bias,
                 };
 
-                if history.is_some() && matches!(cascade_index, 2 | 3) {
-                    commands.entity(view_light_entity).insert(DirectionalDepthSampling {
+                let sampling = (history.is_some() && matches!(cascade_index, 2 | 3))
+                    .then(|| DirectionalDepthSampling {
                         texel_size: gpu_light.cascades[cascade_index].texel_size,
                         dir_to_light: gpu_light.dir_to_light,
                         guarded: cascade.receiver_guard_texels > 0.,
+                        caster_receiver_region: cascade.caster_receiver_region.clone(),
                     });
-                }
                 let physical_layer = directional_depth_texture_array_index;
-                let depth_texture_view =
-                    directional_light_depth_texture
-                        .texture
-                        .create_view(&TextureViewDescriptor {
-                            label: Some("directional_light_shadow_map_array_texture_view"),
-                            format: None,
-                            dimension: Some(TextureViewDimension::D2),
-                            usage: None,
-                            aspect: TextureAspect::All,
-                            base_mip_level: 0,
-                            mip_level_count: None,
-                            base_array_layer: physical_layer,
-                            array_layer_count: Some(1u32),
-                        });
-
-                // NOTE: For point and spotlights, we reuse the same depth attachment for all views.
-                // However, for directional lights, we want a new depth attachment for each view,
-                // so that the view is cleared for each view.
-                let depth_attachment = DepthStencilViewAttachment::new(
-                    DepthStencilViews::DepthOnly {
-                        depth_view: depth_texture_view.clone(),
-                    },
-                    Some(0.0),
-                    None,
-                );
-
                 directional_depth_texture_array_index += 1;
 
                 let mut frustum = *frustum;
@@ -2220,23 +2272,8 @@ pub fn prepare_lights(
                     cascade_index as u32,
                 );
 
-                commands.entity(view_light_entity).insert((
-                    ShadowView {
-                        depth_attachment,
-                        pass_name: format!(
-                            "shadow_directional_light_{light_index}_cascade_{cascade_index}"
-                        ),
-                    },
-                    DirectionalShadowLayer {
-                        stock_texture: directional_light_depth_texture.texture.id(),
-                        attachment: depth_texture_view.id(),
-                        layer: physical_layer,
-                        light_index: light_index as u32,
-                        frame: frame.0,
-                        direct: !matches!(gpu_preprocessing_mode, GpuPreprocessingMode::Culling),
-                        occlusion_culling: light.occlusion_culling,
-                    },
-                    ExtractedView {
+                let pending_view = PendingDirectionalView {
+                    extracted: ExtractedView {
                         retained_view_entity,
                         viewport: UVec4::new(0, 0, directional_size, directional_size),
                         world_from_view: GlobalTransform::from(cascade.world_from_cascade),
@@ -2247,28 +2284,20 @@ pub fn prepare_lights(
                         invert_culling: false,
                     },
                     frustum,
-                    LightEntity::Directional {
-                        light_entity: *light_entity,
-                        cascade_index,
-                    },
-                    (*light_render_layers).clone(),
-                ));
-
-                if !matches!(gpu_preprocessing_mode, GpuPreprocessingMode::Culling) {
-                    commands.entity(view_light_entity).insert(NoIndirectDrawing);
-                }
+                    light: *light_entity,
+                    light_layers: (*light_render_layers).clone(),
+                    light_index,
+                    layer: physical_layer,
+                    frame: frame.0,
+                    direct: !matches!(gpu_preprocessing_mode, GpuPreprocessingMode::Culling),
+                    occlusion_culling: light.occlusion_culling,
+                    sampling,
+                };
 
                 view_lights.push(view_light_entity);
 
                 // If this light is using occlusion culling, add the appropriate components.
                 if light.occlusion_culling {
-                    commands.entity(view_light_entity).insert((
-                        OcclusionCulling,
-                        OcclusionCullingSubview {
-                            depth_texture_view,
-                            depth_texture_size: directional_size,
-                        },
-                    ));
                     view_occlusion_culling_lights.push(view_light_entity);
                 }
 
@@ -2295,8 +2324,14 @@ pub fn prepare_lights(
                         layer: physical_layer,
                         preprocessing: gpu_preprocessing_mode,
                         candidate,
+                        pending_view: Some(pending_view),
                     });
                 } else {
+                    pending_view.prepare(
+                        &mut commands,
+                        view_light_entity,
+                        &directional_light_depth_texture.texture,
+                    );
                     shadow_render_phases
                         .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
                     live_shadow_mapping_lights.insert(retained_view_entity);
@@ -2355,11 +2390,12 @@ pub fn prepare_lights(
     if let Some(cadence) = cadence {
         directional_claims.sort_unstable_by_key(|claim| (claim.layer, claim.camera_index));
         let now = bevy_platform::time::Instant::now();
-        for claims in directional_claims.chunk_by(|a, b| a.layer == b.layer) {
+        for claims in directional_claims.chunk_by_mut(|a, b| a.layer == b.layer) {
             let decision = cadence.retain(claims, &cadence_cameras, &sorted_cameras, now);
             for claim in claims {
                 let retained = claim.retained;
                 let cascade = retained.subview_index;
+                let eye_bits = retained.auxiliary_entity.unwrap().id().to_bits();
                 if let Ok(write) = &decision {
                     let camera = &mut camera_lights[claim.camera_index];
                     let gpu = &mut camera.gpu.directional_lights[claim.light_index].cascades[cascade as usize];
@@ -2368,14 +2404,19 @@ pub fn prepare_lights(
                     gpu.depth_offset = write.sampling.dir_to_light * f32::from_bits(write.producer.depth_bias);
                     camera.views.retain(|&view| view != claim.view);
                     commands.entity(claim.view).remove::<(
-                        ShadowView, DirectionalShadowLayer, DirectionalDepthSampling, LightEntity, ExtractedView,
+                        ShadowView, DirectionalShadowLayer, DirectionalDepthSampling, LightEntity, ExtractedView, Frustum,
                     )>();
                     tracing::debug!(target: "bevy_pbr::directional_cadence",
                         frame = frame.0, cascade, view = ?write.producer.view,
-                        camera = ?claim.camera, source_frame = write.producer.frame,
+                        camera = ?claim.camera, eye_bits, source_frame = write.producer.frame,
                         action = "reuse", reason = "within_budget", queued = false,
                         "directional cascade decision");
                 } else {
+                    claim.pending_view.take().unwrap().prepare(
+                        &mut commands,
+                        claim.view,
+                        &directional_light_depth_texture.texture,
+                    );
                     // A dormant phase has no retained bins or material specialization.
                     if !shadow_render_phases.contains_key(&retained) {
                         dirty_shadows.views.insert(retained);
@@ -2384,7 +2425,7 @@ pub fn prepare_lights(
                     live_shadow_mapping_lights.insert(retained);
                     if matches!(cascade, 2 | 3) {
                         tracing::debug!(target: "bevy_pbr::directional_cadence",
-                            frame = frame.0, cascade, view = ?claim.view, camera = ?claim.camera,
+                            frame = frame.0, cascade, view = ?claim.view, camera = ?claim.camera, eye_bits,
                             action = "update", reason = decision.as_ref().err().copied().unwrap_or("update"),
                             queued = true, "directional cascade decision");
                     }
@@ -3769,7 +3810,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
                 .is_none_or(|plan| plan.view.view != view_light_entity);
         let candidate = full.then(|| {
             let producer = ShadowOverlayView::current(world, view_light_entity)?;
-            let sampling = *world.get::<DirectionalDepthSampling>(view_light_entity)?;
+            let sampling = world.get::<DirectionalDepthSampling>(view_light_entity)?.clone();
+            let caster_frustum = *world.get::<Frustum>(view_light_entity)?;
             let light_layers = world.get::<RenderLayers>(view_light_entity)?.clone();
             let content_revision = world.get_resource::<DirectionalCasterContent>()
                 .and_then(DirectionalCasterContent::revision)
@@ -3779,7 +3821,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
             let shared_with = shared_pass.and_then(|pass| world.get::<MainEntity>(pass.mirror)).copied();
             (sampling.texel_size.is_finite() && sampling.texel_size > 0.0
                 && sampling.dir_to_light.is_normalized())
-                .then(|| DirectionalDepthWrite { producer, sampling, shared_with, content_revision, light_layers,
+                .then(|| DirectionalDepthWrite { producer, sampling, shared_with, content_revision, light_layers, caster_frustum,
+                    spatial_caster_validation: false,
                     recorded_at: bevy_platform::time::Instant::now() })
         }).flatten();
         let check_content = candidate.as_ref().is_some_and(|write| write.content_revision.is_some());
@@ -4162,7 +4205,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
             result.is_ok() && (!check || phase_draws_complete)
         });
         if encoded && let Some((ticket, _)) = history_write.as_ref() {
-            history.encoded(layer.stock_texture, layer.layer, ticket);
+            // Regional replacements can cover space outside any single member's bounds.
+            let bounded_casters = forest.is_none()
+                && queued_forest.is_none_or(|plan| plan.covered.is_empty());
+            history.encoded(layer.stock_texture, layer.layer, ticket, bounded_casters);
         }
         tracing::debug!(target: "bevy_pbr::directional_cadence", frame = layer.frame,
             view = ?view_light_entity, cascade = extracted_light_view.retained_view_entity.subview_index,

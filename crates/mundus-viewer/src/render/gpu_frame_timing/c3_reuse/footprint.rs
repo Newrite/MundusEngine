@@ -2,6 +2,7 @@
 //! No depth limit toward the sun: an arbitrarily distant up-sun blocker may contribute.
 use super::*;
 use crate::render::shadow_lod::near_receiver::{NearCaster, NearReceiverRefinement};
+use bevy::light::shadow_spatial::{ProjectedShadowReceivers, ShadowReceiverRegion};
 use bevy::{
     app::SubApp,
     camera::{
@@ -55,117 +56,75 @@ impl Culling {
     }
 }
 
-impl bevy::light::shadow_spatial::ShadowReceiverRegion for Slabs {
-    fn outside(&self, bounds: &Aabb) -> bool {
-        self.outside(bounds)
-    }
-
-    fn contains(&self, bounds: &Aabb) -> bool {
-        self.test::<true>(bounds)
-    }
+fn sampling_margin(g: &Geometry, texel: f32) -> f64 {
+    // Full Gaussian footprint on both axes, receiver normal/depth bias, and native jitter.
+    f64::from(texel) * (3. + f64::from(g.owner.normal_bias.abs())) * std::f64::consts::SQRT_2
+        + f64::from(g.owner.depth_bias.abs())
+        + f64::from(g.pixel_guard_m)
 }
 
-pub(super) struct Slabs {
+pub(super) fn ordinary_receivers(g: &Geometry) -> Option<ProjectedShadowReceivers> {
+    ProjectedShadowReceivers::new(
+        &g.corners,
+        (g.owner.rotation * Vec3::Z).as_dvec3(),
+        sampling_margin(g, g.texel),
+    )
+}
+
+pub(super) fn guarded_receivers(
+    g: &Geometry,
+    guard_texels: f32,
+) -> Option<ProjectedShadowReceivers> {
+    let sampling = sampling_margin(g, g.stock_texel);
+    let guard = f64::from(guard_texels) * f64::from(g.stock_texel);
+    let region = ProjectedShadowReceivers::from_projection(&g.corners, g.stock, sampling + guard)?;
+    region
+        .covers_receivers(&g.corners, sampling)
+        .then_some(region)
+}
+
+// Only the narrow near-tier nomination also limits downstream depth. The retained
+// producer certificate always remains unbounded along the physical shadow ray.
+struct NearReceivers {
+    projected: ProjectedShadowReceivers,
     origin: DVec3,
-    planes: Vec<(DVec3, f64, f64)>,
+    depth: DVec3,
+    minimum: f64,
 }
 
-impl Slabs {
-    pub(super) fn new(g: &Geometry) -> Self {
-        let sun = (g.owner.rotation * Vec3::Z).as_dvec3();
-        let origin = g.corners[0].as_dvec3();
-        // Three Gaussian texels along both light axes, plus normal and depth
-        // offsets. The guarded texel is strictly coarser than the actual C3 texel.
-        let margin = f64::from(g.texel)
-            * (3. + f64::from(g.owner.normal_bias.abs()))
-            * std::f64::consts::SQRT_2
-            + f64::from(g.owner.depth_bias.abs())
-            + f64::from(g.pixel_guard_m);
-        // Every edge of the projected convex hull comes from an edge of the
-        // original convex polyhedron. The 12 receiver and 3 box edge directions
-        // therefore include all separating axes in the plane normal to the sun.
-        // Redundant parallel edges are harmless. A degenerate edge is skipped.
-        let edges: [(usize, usize); 12] = [
-            (0, 1),
-            (1, 2),
-            (2, 3),
-            (3, 0),
-            (4, 5),
-            (5, 6),
-            (6, 7),
-            (7, 4),
-            (0, 4),
-            (1, 5),
-            (2, 6),
-            (3, 7),
-        ];
-        let directions = edges
-            .into_iter()
-            .map(|(a, b)| g.corners[b].as_dvec3() - g.corners[a].as_dvec3())
-            .chain([DVec3::X, DVec3::Y, DVec3::Z]);
-        let planes = directions
-            .filter_map(|edge| sun.cross(edge).try_normalize())
-            .map(|normal| {
-                let dots = g.corners.map(|p| normal.dot(p.as_dvec3() - origin));
-                (
-                    normal,
-                    dots.into_iter().fold(f64::INFINITY, f64::min) - margin,
-                    dots.into_iter().fold(f64::NEG_INFINITY, f64::max) + margin,
-                )
-            })
-            .collect();
-        Self { origin, planes }
-    }
-
-    fn for_near_receivers(g: &Geometry) -> Option<Self> {
+impl NearReceivers {
+    fn new(g: &Geometry) -> Option<Self> {
         if g.stock.row(3) != Vec4::W {
             return None;
         }
         let depth = g.stock.row(2).truncate().as_dvec3().try_normalize()?;
-        let mut footprint = Self::new(g);
-        // Stock C3 uses reverse Z. A box wholly below the receiver depth can
-        // never occlude this slice, even when it overlaps in the light plane.
+        let origin = g.corners[0].as_dvec3();
         let receiver_min = g
             .corners
             .iter()
-            .map(|corner| depth.dot(corner.as_dvec3() - footprint.origin))
+            .map(|corner| depth.dot(corner.as_dvec3() - origin))
             .fold(f64::INFINITY, f64::min);
         let bias =
             f64::from(g.owner.normal_bias.abs()) * f64::from(g.texel) * std::f64::consts::SQRT_2
                 + f64::from(g.owner.depth_bias.abs())
                 + f64::from(g.pixel_guard_m);
-        footprint
-            .planes
-            .push((depth, receiver_min - bias, f64::INFINITY));
-        Some(footprint)
+        Some(Self {
+            projected: ordinary_receivers(g)?,
+            origin,
+            depth,
+            minimum: receiver_min - bias,
+        })
     }
 
-    pub(super) fn outside(&self, aabb: &Aabb) -> bool {
-        self.test::<false>(aabb)
-    }
-
-    fn test<const CONTAINMENT: bool>(&self, aabb: &Aabb) -> bool {
+    fn outside(&self, aabb: &Aabb) -> bool {
         let center = aabb.center.as_dvec3();
         let half = aabb.half_extents.as_dvec3();
-        let offset = center - self.origin;
-        // Roundoff allowance for the renderer's original world-space f32 transforms.
         let pad = 64.
             * f64::from(f32::EPSILON)
             * (center.abs() + self.origin.abs() + half + DVec3::ONE).element_sum();
-        let separated_or_crossing = self.planes.iter().any(|&(axis, low, high)| {
-            let p = axis.dot(offset);
-            let radius = axis.abs().dot(half) + pad;
-            if CONTAINMENT {
-                p - radius < low || p + radius > high
-            } else {
-                p + radius < low || p - radius > high
-            }
-        });
-        if CONTAINMENT {
-            !separated_or_crossing
-        } else {
-            separated_or_crossing
-        }
+        self.projected.outside(aabb)
+            || self.depth.dot(center - self.origin) + self.depth.abs().dot(half) + pad
+                < self.minimum
     }
 }
 
@@ -303,15 +262,24 @@ pub(super) fn sample(
     else {
         return;
     };
-    let slabs = Slabs::new(g);
+    let ordinary;
+    let slabs = if let Some(region) = g.caster_receiver_region.as_deref() {
+        region
+    } else {
+        let Some(region) = ordinary_receivers(g) else {
+            return;
+        };
+        ordinary = region;
+        &ordinary
+    };
     let mut near = refinement
         .as_deref_mut()
-        .filter(|_| culling.is_some())
+        .filter(|_| culling.is_some() && g.caster_receiver_region.is_none())
         .and_then(|refinement| {
             let mut narrow = g.clone();
             narrow.corners =
                 interior_corners(g.corners, g.owner.split, refinement.policy.receiver_depth_m)?;
-            let footprint = Slabs::for_near_receivers(&narrow)?;
+            let footprint = NearReceivers::new(&narrow)?;
             refinement.frame = frame.0;
             refinement.view = Some(id);
             refinement.clip = g.stock.to_cols_array().map(f32::to_bits);
@@ -483,6 +451,7 @@ mod tests {
             )
         });
         let mut geometry = Geometry {
+            caster_receiver_region: None,
             owner: Owner {
                 view: RetainedViewEntity::new(
                     Entity::PLACEHOLDER.into(),
@@ -506,9 +475,9 @@ mod tests {
             pixel_guard_m: 0.1,
             margin: Vec3::ZERO,
         };
-        let broad = Slabs::new(&geometry);
+        let broad = ordinary_receivers(&geometry).unwrap();
         geometry.corners = interior_corners(points, geometry.owner.split, [3., 5.]).unwrap();
-        let near = Slabs::for_near_receivers(&geometry).unwrap();
+        let near = NearReceivers::new(&geometry).unwrap();
         let caster = |x, z| Aabb {
             center: Vec3::new(x, 0., z).into(),
             half_extents: Vec3::splat(0.2).into(),
@@ -563,27 +532,5 @@ mod tests {
             }
             assert_eq!(extracted, stock);
         }
-    }
-    #[test]
-    fn unlimited_sun_depth_and_partial_contact_are_retained() {
-        let slabs = Slabs {
-            origin: DVec3::ZERO,
-            planes: [
-                DVec3::X,
-                DVec3::Y,
-                (DVec3::X + DVec3::Y).normalize(),
-                (DVec3::X - DVec3::Y).normalize(),
-            ]
-            .map(|n| (n, -10., 10.))
-            .to_vec(),
-        };
-        let box_at = |x, y, z| Aabb {
-            center: Vec3::new(x, y, z).into(),
-            half_extents: Vec3::ONE.into(),
-        };
-        assert!(!slabs.outside(&box_at(0., 0., 100000.)));
-        assert!(!slabs.outside(&box_at(10.75, 0., 100.)));
-        assert!(slabs.outside(&box_at(9., 9., 100.)));
-        assert!(slabs.outside(&box_at(-30., 0., -100.)));
     }
 }
