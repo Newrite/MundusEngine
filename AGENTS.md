@@ -41,6 +41,8 @@ Start with the [repository overview](README.md). Follow the map to the relevant 
 - Keep a single authoritative definition of each requirement and architectural contract.
 - Remove obsolete plans, superseded documentation, temporary investigation notes, and completed task journals. Use Git history for historical recovery.
 - Update relevant documentation when changing implementation or architectural contracts. Do not maintain parallel descriptions of the same system.
+- Do not accumulate historical benchmark results, experiment reports, completed implementation plans, or development journals in permanent project documentation. Retain current requirements, reusable verification procedures, and lasting technical knowledge.
+- Establish fresh, representative performance baselines when needed. Historical measurements and experimental outcomes are not permanent architectural constraints.
 
 # Data
 
