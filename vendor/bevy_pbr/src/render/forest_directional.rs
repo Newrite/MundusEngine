@@ -28,7 +28,10 @@ pub use queue::{LateDirectionalShadowRefinement, QueuedDirectionalForest};
 pub(crate) use queue::DrawQueuedDirectionalForest;
 #[path = "forest_directional_canopy.rs"]
 mod canopy;
-pub use canopy::{ForestCanopyGeometry, ForestCanopyRoster, ForestCanopySource, ForestDirectionalCanopy, ForestDirectionalCanopyOffer};
+pub use canopy::{
+    ForestCanopyGeometry, ForestCanopyMaskBinding, ForestCanopyRoster, ForestCanopySource,
+    ForestDirectionalCanopy, ForestDirectionalCanopyOffer,
+};
 
 /// Shared model storage, equivalent to the current ordinary canonical rows.
 pub struct ForestDirectionalModel {

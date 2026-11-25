@@ -1,8 +1,11 @@
 //! Capture-only identity join. Unknown casters remain explicit in the saved ledger.
-use crate::{Pilot, geometry::handle_text, terrain::TerrainStream, texture::TextureStream};
-use bevy::{
-    image::ImageSampler, math::Affine3A, pbr::StaticMeshInstances, prelude::*, render::MainWorld,
+use crate::{
+    Pilot,
+    geometry::handle_text,
+    terrain::TerrainStream,
+    texture::{TextureStream, is_white_base_color_placeholder},
 };
+use bevy::{math::Affine3A, pbr::StaticMeshInstances, prelude::*, render::MainWorld};
 use serde::Serialize;
 use std::{collections::HashMap, path::PathBuf};
 
@@ -28,14 +31,6 @@ fn add_pose(hash: &mut blake3::Hasher, pose: Affine3A) {
     for value in pose.to_cols_array() {
         hash.update(&value.to_bits().to_le_bytes());
     }
-}
-
-fn stock_default_image(image: &Image) -> bool {
-    let expected = Image::default();
-    image.data == expected.data
-        && image.texture_descriptor == expected.texture_descriptor
-        && image.texture_view_descriptor == expected.texture_view_descriptor
-        && matches!(image.sampler, ImageSampler::Default)
 }
 
 impl Snapshot {
@@ -71,7 +66,7 @@ impl Snapshot {
         let default_white = main
             .get_resource::<Assets<Image>>()
             .and_then(|images| images.get(AssetId::<Image>::default()))
-            .is_some_and(stock_default_image);
+            .is_some_and(is_white_base_color_placeholder);
         let mut material_keys = HashMap::new();
         for (entity, world, group, placement, mesh, material) in groups {
             if group.is_none() && placement.is_none_or(|p| p.space.as_ref() != space.as_str()) {
@@ -276,10 +271,10 @@ fn an_ordinary_placement_requires_matching_render_mesh_and_prepared_material() {
 #[test]
 fn substituted_default_image_cannot_authenticate_an_untracked_caster() {
     let mut image = Image::default();
-    assert!(stock_default_image(&image));
+    assert!(is_white_base_color_placeholder(&image));
     image.data.as_mut().unwrap()[0] = 0;
-    assert!(!stock_default_image(&image));
+    assert!(!is_white_base_color_placeholder(&image));
     let mut image = Image::default();
-    image.sampler = ImageSampler::nearest();
-    assert!(!stock_default_image(&image));
+    image.sampler = bevy::image::ImageSampler::nearest();
+    assert!(!is_white_base_color_placeholder(&image));
 }

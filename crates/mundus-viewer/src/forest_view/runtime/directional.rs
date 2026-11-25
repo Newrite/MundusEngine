@@ -518,6 +518,7 @@ pub(super) fn extract(
     frame: Extract<Res<FrameCount>>,
     geometry: Extract<Res<MeshStream>>,
     textures: Extract<Res<TextureStream>>,
+    images: Extract<Res<Assets<Image>>>,
     materials: Extract<Res<Assets<StandardMaterial>>>,
     memory: Extract<Res<crate::memory::Memory>>,
     stock: Extract<Stock>,
@@ -540,6 +541,7 @@ pub(super) fn extract(
             storage: &storage,
             geometry: &geometry,
             textures: &textures,
+            white_placeholder_current: textures.white_base_color_placeholder_current(&images),
             materials: &materials,
         };
         let mut groups = BTreeMap::new();

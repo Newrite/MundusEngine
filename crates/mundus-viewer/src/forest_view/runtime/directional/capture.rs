@@ -16,6 +16,7 @@ pub(super) struct Live<'a, 'w, 's> {
     pub storage: &'a Storage<'w, 's>,
     pub geometry: &'a MeshStream,
     pub textures: &'a TextureStream,
+    pub white_placeholder_current: bool,
     pub materials: &'a Assets<StandardMaterial>,
 }
 

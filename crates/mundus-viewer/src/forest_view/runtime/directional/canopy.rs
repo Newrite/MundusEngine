@@ -3,10 +3,9 @@
 use super::*;
 use bevy::{
     pbr::{
-        ForestCanopyRoster, ForestCanopySource, ForestDirectionalCanopy,
+        ForestCanopyMaskBinding, ForestCanopyRoster, ForestCanopySource, ForestDirectionalCanopy,
         ForestDirectionalCanopyOffer, PreparedStandardMask,
     },
-    render::render_resource::TextureId,
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use mundus_world::{
@@ -276,11 +275,11 @@ impl Plan {
         let sources = by_material
             .into_iter()
             .map(|(material, members)| {
-                let (cutoff_bits, image) = self.mask_binding(material, live)?;
+                let (cutoff_bits, mask_binding) = self.mask_binding(material, live)?;
                 Ok(ForestCanopySource {
                     members: members.into_boxed_slice(),
                     cutoff_bits,
-                    image,
+                    mask_binding,
                     layers: layers.clone(),
                 })
             })
@@ -319,7 +318,7 @@ impl Plan {
         &self,
         material: AssetId<StandardMaterial>,
         live: &capture::Live,
-    ) -> Result<(u32, Option<(AssetId<Image>, TextureId)>), Rejection> {
+    ) -> Result<(u32, ForestCanopyMaskBinding), Rejection> {
         let recipe = *self
             .materials
             .get(&material)
@@ -334,13 +333,13 @@ impl Plan {
         if PreparedStandardMask::raster_cutoff(actual) != Some(cutoff.to_bits()) {
             return Err(Rejection::MaterialRasterChanged(material));
         }
-        let image = match (
+        let binding = match (
             recipe.textures.base_color(),
             actual.base_color_texture.as_ref(),
         ) {
             (Some(slot), Some(image)) => live
                 .textures
-                .shadow_mask_binding(slot, image.id())
+                .shadow_mask_binding(slot, image.id(), live.white_placeholder_current)
                 .map_err(|error| match error {
                     crate::texture::ShadowMaskBindingError::Foreign => {
                         Rejection::MaterialTextureChanged(material)
@@ -348,11 +347,14 @@ impl Plan {
                     crate::texture::ShadowMaskBindingError::Tainted => {
                         Rejection::TaintedImage(slot)
                     }
+                    crate::texture::ShadowMaskBindingError::UntrustedPlaceholder => {
+                        Rejection::UntrustedPlaceholder
+                    }
                 })?,
-            (None, None) => None,
+            (None, None) => ForestCanopyMaskBinding::Pending,
             _ => return Err(Rejection::MaterialTextureChanged(material)),
         };
-        Ok((cutoff.to_bits(), image))
+        Ok((cutoff.to_bits(), binding))
     }
 }
 
@@ -389,7 +391,7 @@ impl Binding {
         for cohort in self.canopy.sources() {
             let material = cohort.members[0].source.material;
             if &cohort.layers != layers
-                || (cohort.cutoff_bits, cohort.image) != plan.mask_binding(material, live)?
+                || (cohort.cutoff_bits, cohort.mask_binding) != plan.mask_binding(material, live)?
                 || !render_entities_current(&cohort.members, live.stock, layers)?
             {
                 return Ok(false);
@@ -431,6 +433,7 @@ pub(super) enum Rejection {
     MaterialRasterChanged(AssetId<StandardMaterial>),
     MaterialTextureChanged(AssetId<StandardMaterial>),
     TaintedImage(usize),
+    UntrustedPlaceholder,
     Coverage,
 }
 

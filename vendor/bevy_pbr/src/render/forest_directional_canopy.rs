@@ -14,12 +14,27 @@ use bevy_render::{
 };
 use std::collections::BTreeMap;
 
+/// The current stock binding for a cooked authored-alpha canopy cohort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForestCanopyMaskBinding {
+    /// The texture streamer owns the resident authored mask.
+    Authored {
+        image: AssetId<Image>,
+        texture: TextureId,
+    },
+    /// Extraction verified the stream's canonical white default image before
+    /// the authored mask became resident. Queueing still verifies the live binding.
+    WhitePlaceholder,
+    /// Keep a cohort without a usable stock mask binding in the logical roster.
+    Pending,
+}
+
 /// The authored masked cohort stays in the logical roster even while its
-/// physical image binding is unavailable. A visible member requires the binding.
+/// physical image binding is unavailable. A visible member requires a proof.
 pub struct ForestCanopySource {
     pub members: Box<[ForestShadowMember]>,
     pub cutoff_bits: u32,
-    pub image: Option<(AssetId<Image>, TextureId)>,
+    pub mask_binding: ForestCanopyMaskBinding,
     pub layers: RenderLayers,
 }
 
@@ -349,7 +364,7 @@ mod tests {
                         poses: Some(Arc::downgrade(&poses)),
                     }]),
                     cutoff_bits: cutoff.to_bits(),
-                    image: None,
+                    mask_binding: ForestCanopyMaskBinding::Pending,
                     layers: RenderLayers::default(),
                 }]),
                 &roster,

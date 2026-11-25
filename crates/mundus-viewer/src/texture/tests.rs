@@ -257,19 +257,37 @@ fn authored_shadow_mask_recognizes_only_its_streamed_base_color_binding() {
         .unwrap()
         .id();
     assert_eq!(fallback, AssetId::default());
-    assert_eq!(textures.shadow_mask_binding(0, fallback), Ok(None));
+    let mut images = Assets::default();
+    images.insert(fallback, Image::default()).unwrap();
+    let white = textures.white_base_color_placeholder_current(&images);
     assert_eq!(
-        textures.shadow_mask_binding(1, fallback),
+        textures.shadow_mask_binding(0, fallback, white),
+        Ok(ForestCanopyMaskBinding::WhitePlaceholder)
+    );
+    assert_eq!(
+        textures.shadow_mask_binding(1, fallback, white),
         Err(ShadowMaskBindingError::Foreign)
     );
 
-    let mut images = Assets::default();
     let foreign = images.add(Image::default()).id();
     assert_eq!(
-        textures.shadow_mask_binding(0, foreign),
+        textures.shadow_mask_binding(0, foreign, white),
         Err(ShadowMaskBindingError::Foreign)
     );
-    confirm_next_texture(&mut textures, &mut images);
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images).unwrap();
+    let staging = textures.uploads[&0].stage.image.id();
+    assert_eq!(
+        textures.shadow_mask_binding(0, staging, white),
+        Ok(ForestCanopyMaskBinding::Pending)
+    );
+    assert_eq!(
+        textures.shadow_mask_binding(0, fallback, white),
+        Ok(ForestCanopyMaskBinding::WhitePlaceholder)
+    );
+    textures.uploads.get_mut(&0).unwrap().stage.confirmed = Some(TextureId::new());
+    textures.poll_jobs(&mut images).unwrap();
     let (image, texture, _) = textures.confirmed_tail(0).unwrap();
     textures.bind_forest_material(recipe, material.id(), &mut materials);
     assert_eq!(
@@ -283,18 +301,56 @@ fn authored_shadow_mask_recognizes_only_its_streamed_base_color_binding() {
         image
     );
     assert_eq!(
-        textures.shadow_mask_binding(0, image),
-        Ok(Some((image, texture)))
+        textures.shadow_mask_binding(0, image, white),
+        Ok(ForestCanopyMaskBinding::Authored { image, texture })
     );
     assert_eq!(
-        textures.shadow_mask_binding(0, fallback),
+        textures.shadow_mask_binding(0, fallback, white),
         Err(ShadowMaskBindingError::Foreign)
     );
 
     textures.taint_authored_image(image);
     assert_eq!(
-        textures.shadow_mask_binding(0, image),
+        textures.shadow_mask_binding(0, image, white),
         Err(ShadowMaskBindingError::Tainted)
+    );
+    textures.demands.clear();
+    textures.evict_unrequested(None, None);
+    textures.bind_forest_material(recipe, material.id(), &mut materials);
+    let rebound = materials
+        .get(&material)
+        .unwrap()
+        .base_color_texture
+        .as_ref()
+        .unwrap()
+        .id();
+    assert_eq!(rebound, fallback);
+    assert_eq!(
+        textures.shadow_mask_binding(0, image, white),
+        Err(ShadowMaskBindingError::Foreign)
+    );
+    assert_eq!(
+        textures.shadow_mask_binding(0, rebound, white),
+        Ok(ForestCanopyMaskBinding::WhitePlaceholder)
+    );
+}
+
+#[test]
+fn canopy_white_placeholder_proof_rejects_changed_and_replaced_default_images() {
+    let (_dir, mut textures) = scheduler(false, 112, &[1]);
+    let mut images = Assets::default();
+    let fallback = AssetId::default();
+    assert!(!textures.white_base_color_placeholder_current(&images));
+    images.insert(fallback, Image::transparent()).unwrap();
+    assert!(!textures.white_base_color_placeholder_current(&images));
+
+    images.insert(fallback, Image::default()).unwrap();
+    assert!(textures.white_base_color_placeholder_current(&images));
+    textures.taint_authored_image(fallback);
+    let white = textures.white_base_color_placeholder_current(&images);
+    assert_eq!(
+        textures.shadow_mask_binding(0, fallback, white),
+        Err(ShadowMaskBindingError::UntrustedPlaceholder)
     );
 }
 

@@ -25,6 +25,8 @@ use std::{
 use bevy::{
     app::AppExit,
     asset::AssetEvent,
+    image::ImageSampler,
+    pbr::ForestCanopyMaskBinding,
     prelude::*,
     render::{
         MainWorld,
@@ -433,6 +435,17 @@ impl MaterialBindings {
 pub(crate) enum ShadowMaskBindingError {
     Foreign,
     Tainted,
+    UntrustedPlaceholder,
+}
+
+pub(crate) fn is_white_base_color_placeholder(image: &Image) -> bool {
+    let expected = Image::default_uninit();
+    image.data.as_deref() == Some(&[255; 4][..])
+        && image.texture_descriptor == expected.texture_descriptor
+        && image.texture_view_descriptor == expected.texture_view_descriptor
+        && image.asset_usage == expected.asset_usage
+        && !image.copy_on_resize
+        && matches!(image.sampler, ImageSampler::Default)
 }
 
 #[derive(Resource)]
@@ -454,6 +467,7 @@ pub struct TextureStream {
     release_fences: Vec<ReleaseFence>,
     reads: BTreeMap<usize, ReadJob>,
     uploads: BTreeMap<usize, Job<Upload>>,
+    white_placeholder_tainted: bool,
     pressure_scan: PressureScan,
     read_ahead: bool,
     budgets: Budgets,
@@ -512,6 +526,7 @@ impl TextureStream {
             release_fences: default(),
             reads: default(),
             uploads: default(),
+            white_placeholder_tainted: false,
             pressure_scan: default(),
             read_ahead,
             budgets,
@@ -569,13 +584,22 @@ impl TextureStream {
         ]
     }
 
-    /// Recognize the base-color binding this slot currently owns. The default
-    /// handle is the stream's explicit fallback and never proves a physical mask.
+    /// The main image must still be canonical in this extraction. A previous
+    /// mutation can have reused the same GPU texture and view.
+    pub(crate) fn white_base_color_placeholder_current(&self, images: &Assets<Image>) -> bool {
+        !self.white_placeholder_tainted
+            && images
+                .get(AssetId::<Image>::default())
+                .is_some_and(is_white_base_color_placeholder)
+    }
+
+    /// Recognize the current base-color binding of a cooked canopy source.
     pub(crate) fn shadow_mask_binding(
         &self,
         slot: usize,
         image: AssetId<Image>,
-    ) -> Result<Option<(AssetId<Image>, TextureId)>, ShadowMaskBindingError> {
+        white_placeholder_current: bool,
+    ) -> Result<ForestCanopyMaskBinding, ShadowMaskBindingError> {
         if !self
             .metadata
             .get(slot)
@@ -587,7 +611,10 @@ impl TextureStream {
         if let Some(tail) = resident.filter(|tail| tail.image.id() == image) {
             return tail
                 .authored_bytes_current
-                .then_some(Some((image, tail.gpu)))
+                .then_some(ForestCanopyMaskBinding::Authored {
+                    image,
+                    texture: tail.gpu,
+                })
                 .ok_or(ShadowMaskBindingError::Tainted);
         }
         if let Some(upload) = self
@@ -598,11 +625,15 @@ impl TextureStream {
             return upload
                 .stage
                 .authored_bytes_current
-                .then_some(None)
+                .then_some(ForestCanopyMaskBinding::Pending)
                 .ok_or(ShadowMaskBindingError::Tainted);
         }
-        let fallback = image == AssetId::default() && resident.is_none();
-        fallback.then_some(None).ok_or(ShadowMaskBindingError::Foreign)
+        if image == AssetId::default() && resident.is_none() {
+            return white_placeholder_current
+                .then_some(ForestCanopyMaskBinding::WhitePlaceholder)
+                .ok_or(ShadowMaskBindingError::UntrustedPlaceholder);
+        }
+        Err(ShadowMaskBindingError::Foreign)
     }
 
     pub(crate) fn confirmed_tail(&self, slot: usize) -> Option<(AssetId<Image>, TextureId, u32)> {
@@ -621,6 +652,10 @@ impl TextureStream {
     }
 
     fn taint_authored_image(&mut self, id: AssetId<Image>) {
+        if id == AssetId::default() {
+            self.white_placeholder_tainted = true;
+            return;
+        }
         if let Some(standby) = self.standby.remove_image(id) {
             self.retire(standby, Retire::StandbyInvalid);
         }
@@ -1803,7 +1838,7 @@ pub fn update(
     }
 }
 
-/// Revokes authored-tail trust before render extraction can consume it.
+/// Revokes tail or placeholder trust before render extraction can consume it.
 pub(crate) fn track_authored_image_changes(
     mut events: MessageReader<AssetEvent<Image>>,
     mut textures: ResMut<TextureStream>,

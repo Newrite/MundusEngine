@@ -32,6 +32,7 @@ struct Draw {
 struct CanopyAdmission {
     offered: usize,
     admitted: usize,
+    white_placeholder_admitted: usize,
     over_budget: usize,
     outside_quality: usize,
     source_or_index_cost: usize,
@@ -701,6 +702,7 @@ impl QueuedDirectionalForest {
                     let mut sources = CoveredShadowCasters::default();
                     let mut carrier = None;
                     let mut stock_indices = 0u64;
+                    let mut uses_white_placeholder = false;
                     for source in &canopy.sources {
                         let mut surviving = source
                             .members
@@ -716,9 +718,18 @@ impl QueuedDirectionalForest {
                         if !layers.intersects(&source.layers) {
                             return None;
                         }
-                        let Some((image, texture)) = source.image else {
-                            canopy_admission.waiting_mask_binding += 1;
-                            return None;
+                        let (image, texture) = match source.mask_binding {
+                            ForestCanopyMaskBinding::Authored { image, texture } => {
+                                (image, Some(texture))
+                            }
+                            ForestCanopyMaskBinding::WhitePlaceholder => {
+                                uses_white_placeholder = true;
+                                (AssetId::default(), None)
+                            }
+                            ForestCanopyMaskBinding::Pending => {
+                                canopy_admission.waiting_mask_binding += 1;
+                                return None;
+                            }
                         };
                         let material_id = source.members.first()?.source.material;
                         let material = inputs.materials.get(material_id.untyped())?;
@@ -727,7 +738,7 @@ impl QueuedDirectionalForest {
                         if !material.properties.shadows_enabled
                             || mask.image != image
                             || mask.cutoff_bits != source.cutoff_bits
-                            || gpu.texture.id() != texture
+                            || texture.is_some_and(|texture| gpu.texture.id() != texture)
                             || material.standard_base_color_binding(allocators)?
                                 != (gpu.texture_view.id(), gpu.sampler.id())
                         {
@@ -846,10 +857,13 @@ impl QueuedDirectionalForest {
                             issued: AtomicBool::new(false),
                         },
                         displaced,
+                        uses_white_placeholder,
                     ))
                 })();
-                if let Some((sources, selection, displaced)) = prepared {
+                if let Some((sources, selection, displaced, uses_white_placeholder)) = prepared {
                     canopy_admission.admitted += 1;
+                    canopy_admission.white_placeholder_admitted +=
+                        usize::from(uses_white_placeholder);
                     canopy_admission.displaced_incumbents += displaced.len();
                     for carrier in displaced {
                         incumbents.remove(carrier, &mut covered);

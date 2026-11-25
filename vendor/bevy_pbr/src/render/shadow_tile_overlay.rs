@@ -58,10 +58,11 @@ pub use forest_shadow_packet::{ForestShadowHeld, ForestShadowMember, ForestShado
 #[path = "forest_directional.rs"]
 mod forest_directional;
 pub use forest_directional::{
-    ForestCanopyGeometry, ForestCanopyRoster, ForestCanopySource, ForestDirectionalCanopy, ForestDirectionalCanopyOffer,
-    ForestDirectionalAlpha, ForestDirectionalCuts, ForestDirectionalGroup,
-    ForestDirectionalModel, ForestDirectionalOffer, ForestDirectionalOrder, ForestDirectionalReceipt,
-    ForestDirectionalSelection, LateDirectionalShadowRefinement, QueuedDirectionalForest,
+    ForestCanopyGeometry, ForestCanopyMaskBinding, ForestCanopyRoster, ForestCanopySource,
+    ForestDirectionalAlpha, ForestDirectionalCanopy, ForestDirectionalCanopyOffer,
+    ForestDirectionalCuts, ForestDirectionalGroup, ForestDirectionalModel, ForestDirectionalOffer,
+    ForestDirectionalOrder, ForestDirectionalReceipt, ForestDirectionalSelection,
+    LateDirectionalShadowRefinement, QueuedDirectionalForest,
 };
 pub(crate) use forest_directional::DrawQueuedDirectionalForest;
 #[path = "directional_stock_runs.rs"]
