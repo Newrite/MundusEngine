@@ -37,17 +37,21 @@ impl Regions {
         view: DirectionalForestView,
         bands: HlodDistanceBands,
         input: &Inputs<'_>,
-        slabs: &mut BTreeSet<HlodNode>,
+        demand: &mut Demand,
     ) {
         if !view.pass.is_main() || view.pass.cascade != 3 {
             return;
         }
+        if !input.canopies.enabled() {
+            self.plans.clear();
+            return;
+        }
         self.plans.retain(|node, plan| {
             plan.product.request() == input.tiers.request
+                && input.canopies.accepts(&plan.product)
                 && input
-                    .tiers
                     .canopies
-                    .get(node)
+                    .ready(input.tiers, *node)
                     .is_none_or(|current| current.fingerprint() == plan.product.fingerprint())
                 && plan.source.matches_window(input.tiers)
                 && plan.source.current(input.stream, input.tiers.request)
@@ -57,25 +61,35 @@ impl Regions {
                 && HlodDistance::to_bounds(view.position, bounds)
                     .is_ok_and(|distance| bands.band(node.level()).wants_proxy(distance, retained))
         };
-        for (&node, product) in input.tiers.canopies {
+        for (&node, tier) in input.tiers.plans {
             if self.plans.contains_key(&node) {
                 continue;
             }
-            let Some(bounds) = input.tiers.plans.get(&node).and_then(|tier| tier.bounds()) else {
+            let Some(bounds) = tier.bounds() else {
                 continue;
             };
             if !eligible(node, bounds, false) {
                 continue;
             }
+            let Some(product) = input.canopies.ready(input.tiers, node) else {
+                if input.canopies.needs_fit(input.tiers, node) {
+                    demand.canopies.push(node);
+                }
+                continue;
+            };
             let root = stable_root(node);
             let Some(shape) = SourceShape::proxies(root, [node], input.tiers) else {
                 continue;
             };
-            slabs.extend(shape.requests());
-            if let Some(plan) = Plan::new(root, product.clone(), &shape, input).map(Arc::new) {
+            demand.slabs.extend(shape.requests());
+            if let Some(plan) = Plan::new(root, product, &shape, input).map(Arc::new) {
                 self.plans.insert(node, plan);
             }
         }
+        demand
+            .canopies
+            .sort_unstable_by_key(|node| (std::cmp::Reverse(node.level()), *node));
+        demand.canopies.dedup();
         let offered = self.views.entry(view.pass).or_default();
         offered.extend(self.plans.iter().filter_map(|(&node, plan)| {
             let retained = plan.receipt.frame().is_some();

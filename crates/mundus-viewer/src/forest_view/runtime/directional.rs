@@ -102,6 +102,7 @@ pub(super) struct Demand {
     pub(super) models: Vec<(ForestPreparationIntent, HlodNode)>,
     pub(super) slabs: BTreeSet<HlodNode>,
     pub(super) lead_nodes: Vec<HlodNode>,
+    pub(super) canopies: Vec<HlodNode>,
 }
 
 pub(super) struct Inputs<'a> {
@@ -111,6 +112,7 @@ pub(super) struct Inputs<'a> {
     pub(super) stream: &'a Stream,
     pub(super) geometry: &'a MeshStream,
     pub(super) index: &'a crate::SceneIndex,
+    pub(super) canopies: &'a crate::forest_tier_startup::CanopyJobs,
 }
 
 impl Directional {
@@ -131,7 +133,7 @@ impl Directional {
         self.refused
             .retain(|_, refused| frame.wrapping_sub(*refused) < REFUSAL_RETRY_FRAMES);
         for view in views {
-            self.canopy.select(view, bands, input, &mut demand.slabs);
+            self.canopy.select(view, bands, input, &mut demand);
             let started = Instant::now();
             let mut visited = 0;
             let mut offered = 0;

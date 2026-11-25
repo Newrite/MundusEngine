@@ -98,6 +98,7 @@ type MainCutQuery<'w, 's> = Query<
 struct MainInputs<'w, 's> {
     eye: MainCutQuery<'w, 's>,
     startup: Res<'w, ForestTierStartup>,
+    canopy_jobs: ResMut<'w, crate::forest_tier_startup::CanopyJobs>,
     stream: ResMut<'w, Stream>,
     pilot: Res<'w, Pilot>,
     index: Res<'w, SceneIndex>,
@@ -295,9 +296,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
             .init_resource::<ForestDirectionalCuts>()
             .add_systems(ExtractSchedule, directional::extract);
     }
-    let has_canopy_policy = app.world().get_resource::<ForestTierStartup>()
-        .is_some_and(ForestTierStartup::has_canopy_policy);
-    if directional_policy.is_some_and(|policy| policy.visibility_replay || has_canopy_policy) {
+    if directional_policy.is_some() {
         directional::visibility::install(app);
     }
 }
@@ -313,6 +312,7 @@ fn update(
     mut commands: Commands,
 ) {
     let driver = &mut *driver;
+    input.canopy_jobs.set_wanted(Vec::new());
     if let Some(progress) = shadow_progress.as_deref_mut() {
         progress.mesh_work(
             driver
@@ -516,10 +516,12 @@ fn update(
                         stream: &input.stream,
                         geometry: &input.geometry,
                         index: &input.index,
+                        canopies: &input.canopy_jobs,
                     },
                 ),
                 _ => directional::Demand::default(),
             };
+            input.canopy_jobs.set_wanted(shadow_demand.canopies);
             if let Some(progress) = shadow_progress.as_deref_mut() {
                 progress.offered(|node| driver.directional.offered_groups(node));
             }

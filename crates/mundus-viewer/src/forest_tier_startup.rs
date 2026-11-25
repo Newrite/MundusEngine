@@ -13,9 +13,10 @@ use mundus_cook::hlod::forest_tiers::ForestTierPolicy;
 use mundus_vfs::{ResourceFingerprint, Vfs};
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::hlod::forest_canopy::{ForestCanopyMeshData, ForestCanopyProxy};
-use mundus_world::hlod::service::{HlodProductService, HlodProductTarget, HlodPublicationGrant};
+use mundus_world::hlod::forest_geometry::ForestGeometry;
 use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
 use mundus_world::hlod::selection::HlodDistanceBands;
+use mundus_world::hlod::service::{HlodProductService, HlodProductTarget, HlodPublicationGrant};
 use mundus_world::hlod::{HlodNode, HlodRequest};
 use mundus_world::{PlacementPages, WorldError, WorldIndex};
 
@@ -24,6 +25,8 @@ use crate::forest_startup::ForestStartup;
 use crate::geometry::MeshStream;
 use crate::stream::{self, Stream};
 
+mod canopy;
+pub(crate) use canopy::CanopyJobs;
 pub(crate) mod cook;
 mod requests;
 use requests::Requests;
@@ -64,7 +67,7 @@ enum TierState {
 struct ReadyTiers {
     request: HlodRequest,
     lower: Arc<ForestPacketPolicy>,
-    geometry_manifest: ResourceFingerprint,
+    geometry: Arc<ForestGeometry>,
     spatial: Option<ForestSpatialIndex>,
     plans: BTreeMap<HlodNode, NodeTierPlan>,
     slabs: BTreeMap<HlodNode, Arc<NodeTierSlab>>,
@@ -92,6 +95,7 @@ pub(crate) struct CurrentForestTiers<'a> {
     pub(crate) vfs: &'a Arc<Vfs>,
     pub(crate) world: &'a Arc<WorldIndex>,
     pub(crate) geometry_manifest: ResourceFingerprint,
+    pub(crate) geometry: &'a Arc<ForestGeometry>,
     pub(crate) spatial: Option<ForestSpatialTiers<'a>>,
     pub(crate) plans: &'a BTreeMap<HlodNode, NodeTierPlan>,
     pub(crate) slabs: &'a BTreeMap<HlodNode, Arc<NodeTierSlab>>,
@@ -122,15 +126,14 @@ impl ForestCanopyReader {
 }
 
 impl ForestTierStartup {
-    pub(crate) fn has_canopy_policy(&self) -> bool {
-        self.vfs.resource_len(mundus_world::hlod::forest_canopy::FOREST_CANOPY_RECIPE_KEY).is_ok()
-    }
-
     pub(crate) fn canopy_reader(&self) -> ForestCanopyReader {
         ForestCanopyReader {
             output: self.job.output.clone(),
             target: self.job.lower.target().clone(),
-            grant: self.job.policy.publication_grant(self.job.lower.publication_grant()),
+            grant: self
+                .job
+                .policy
+                .publication_grant(self.job.lower.publication_grant()),
             current: self.current.clone(),
         }
     }
@@ -162,6 +165,7 @@ impl ReadyTiers {
         scope: &'a ForestTierRequestScope,
         vfs: &'a Arc<Vfs>,
     ) -> CurrentForestTiers<'a> {
+        let geometry_manifest = self.geometry.fingerprint();
         CurrentForestTiers {
             space: &scope.source.space().id,
             room: scope.room,
@@ -172,14 +176,15 @@ impl ReadyTiers {
             request: scope.request,
             vfs,
             world: scope.source.source().1,
-            geometry_manifest: self.geometry_manifest,
+            geometry_manifest,
+            geometry: &self.geometry,
             spatial: self.spatial.as_ref().map(|index| {
                 index.current(
                     ForestTierScope {
                         room: scope.room,
                         authority: scope.authority,
                         request: scope.request,
-                        geometry_manifest: self.geometry_manifest,
+                        geometry_manifest,
                     },
                     &self.plans,
                 )
@@ -250,28 +255,29 @@ pub(crate) fn install(
     } else {
         TierState::Pending
     };
-    app.insert_resource(ForestTierStartup {
-        space,
-        vfs: vfs.clone(),
-        pages,
-        authority,
-        request: HlodRequest {
-            source_generation: 1,
-            sequence: 1,
-        },
-        current: Arc::new(AtomicBool::new(true)),
-        job: Arc::new(TierJob {
-            policy,
-            lower,
-            output,
-            bands,
-        }),
-        state,
-        requests: Requests::default(),
-        started: Instant::now(),
-        announced: false,
-    })
-    .add_systems(Update, poll.after(stream::stream_spaces));
+    app.insert_resource(CanopyJobs::from_source(vfs))
+        .insert_resource(ForestTierStartup {
+            space,
+            vfs: vfs.clone(),
+            pages,
+            authority,
+            request: HlodRequest {
+                source_generation: 1,
+                sequence: 1,
+            },
+            current: Arc::new(AtomicBool::new(true)),
+            job: Arc::new(TierJob {
+                policy,
+                lower,
+                output,
+                bands,
+            }),
+            state,
+            requests: Requests::default(),
+            started: Instant::now(),
+            announced: false,
+        })
+        .add_systems(Update, poll.after(stream::stream_spaces));
     Ok(())
 }
 
@@ -279,9 +285,12 @@ fn poll(
     stream: Res<Stream>,
     lower: Option<Res<ForestStartup>>,
     mut owner: ResMut<ForestTierStartup>,
+    mut canopies: ResMut<CanopyJobs>,
+    memory: Res<crate::memory::Memory>,
 ) {
     if !owner.selected_source_is_current(&stream) {
         owner.current.store(false, Ordering::Release);
+        canopies.invalidate();
         if !matches!(owner.state, TierState::Working(_)) {
             owner.state = TierState::Unavailable;
         }
@@ -343,6 +352,12 @@ fn poll(
         return;
     }
     owner.poll_requests(&stream, lower.as_deref());
+    canopies.poll(
+        &owner,
+        &stream,
+        &memory,
+        !lower.as_ref().is_some_and(|lower| lower.worker_pending()),
+    );
 
     if owner.announced {
         return;
@@ -387,7 +402,11 @@ fn prepare_tiers(
     shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     current: impl Fn() -> bool,
 ) -> Result<Option<ReadyTiers>, WorldError> {
-    let Some(cook::Prepared { report, slabs, canopies }) = (cook::Window {
+    let Some(cook::Prepared {
+        report,
+        slabs,
+        canopies,
+    }) = (cook::Window {
         policy: &job.policy,
         lower: &job.lower,
         output: &job.output,
@@ -404,7 +423,7 @@ fn prepare_tiers(
     Ok(Some(ReadyTiers {
         request: report.request,
         lower: job.lower.clone(),
-        geometry_manifest: report.geometry.fingerprint(),
+        geometry: report.geometry,
         spatial,
         plans: report.plans,
         slabs: slabs.by_node,

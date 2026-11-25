@@ -399,7 +399,7 @@ fn admit(policy: &ForestTierPolicy, offers: impl IntoIterator<Item = ForestTierR
     }
 }
 
-fn transient(error: &WorldError) -> bool {
+pub(super) fn transient(error: &WorldError) -> bool {
     match error {
         WorldError::Resource { source, .. } => transient(source),
         WorldError::ReadGrant { .. } => true,
