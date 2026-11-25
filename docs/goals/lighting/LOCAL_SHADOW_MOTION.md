@@ -38,3 +38,15 @@ python docs/goals/lighting/local_shadow_motion_fixture.py $fixture --grouped-coo
 The two static blockers now belong to separate opaque rigid groups. Each group has the original optical blocker and a second member above the measured rays. Normal static batching supplies their `NoAutoAabb` bounds and two model rows. The source mesh has authored levels of 192, 48 and 12 triangles with the same box silhouette. The runtime mover remains an ordinary mesh entity.
 
 The grouped verifier matches both authored transforms to one exact group, checks its current prepared backing and requires one recorded direct draw for that group in each stationary receiver's shared shadow view. It correlates the draw with the completed GPU pass for the same view and frame. Its summary includes the adapter preprocessing mode, source index count, submitted index count and instance count. The primitive witness still uses the original generator invocation.
+
+## Independent compact tiers
+
+Generate a third fixture and run the same game and editor commands with this root and fresh caches.
+
+```powershell
+$fixture = 'F:/MundusEngine/local-data/local-shadow-motion-compact'
+python docs/goals/lighting/local_shadow_motion_fixture.py $fixture --grouped-cooker $cooker --compact-tier
+& $cooker --placement-pages "$fixture/authoring" "$fixture/pack"
+```
+
+The box silhouette and receiver positions match the grouped fixture. All three meshes cover the same surface. The authored error bounds allow the stationary point face to use compact LOD1 with 144 submitted indices and require the stationary spot slice to use compact LOD0 with 576. Both grouped source draws use LOD2 with 36 indices. Each stationary hold waits for a direct draw with the exact physical view, source handle, two model rows, compact tier and index count. That frame must have no confirmed ordinary or standby full mesh at the requested compact tier. The route and verifier continue to require the original GPU pass, rotation, translation, range, dynamic caster and optical controls.

@@ -54,6 +54,8 @@ def validate(fixture, receipt, lines, mode):
     previous = None
     owners = {}
     grouped = fixture.get("grouped_blockers") is not None
+    compact = fixture.get("compact_witness")
+    require(compact is None or grouped, "compact witness requires authored groups")
     group_owners = None
     group_samples = {}
     for stage, spec in zip(stages, specification):
@@ -108,8 +110,21 @@ def validate(fixture, receipt, lines, mode):
                          if draw["view"] == view["view"] and draw["group"] == group_owners[slot]]
                 require(view["queued"][slot] and len(draws) == 1,
                         f"{name}: stationary receiver lacks its actual grouped shadow draw")
-                group_samples[kind] = dict(preprocessing=sub["preprocessing"], **draws[0],
-                                           source_elements=groups[slot]["source_elements"])
+                draw, source = draws[0], groups[slot]
+                sample = dict(preprocessing=sub["preprocessing"], **draw, source_elements=source["source_elements"])
+                if compact is not None:
+                    backing = source.get("compact_source") or {}
+                    target = compact["shadows"][slot]
+                    require(backing.get("tier") == compact["source"]["tier"]
+                            and source["source_elements"] == compact["source"]["elements"]
+                            and backing.get("full_target_resident") is False
+                            and draw["mesh"] == source["mesh"]
+                            and target["tier"] != backing["tier"]
+                            and draw.get("compact_tier") == target["tier"]
+                            and draw["elements"] == target["elements"] != source["source_elements"],
+                            f"{name}: missing the authored compact tier with absent full-mesh backing")
+                    sample.update(source_tier=backing["tier"], full_target_resident=False)
+                group_samples[kind] = sample
         for kind in ("point", "spot"):
             wanted, actual = spec[kind], applied[kind]
             dot = sum(a * b for a, b in zip(wanted["rotation"], actual["rotation"]))

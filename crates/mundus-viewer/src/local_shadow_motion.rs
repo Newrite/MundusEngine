@@ -34,6 +34,7 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(90);
+const STATIONARY_STAGES: [&str; 2] = ["point-stationary", "spot-stationary"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,8 +46,24 @@ struct Fixture {
     blockers: [String; 2],
     #[serde(default)]
     grouped_blockers: Option<[[[f32; 3]; 2]; 2]>,
+    #[serde(default)]
+    compact_witness: Option<CompactWitness>,
     caster_size: [f32; 3],
     steps: Vec<Step>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactWitness {
+    source: DrawTier,
+    shadows: [DrawTier; 2],
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrawTier {
+    tier: usize,
+    elements: u32,
 }
 
 #[derive(Deserialize)]
@@ -120,6 +137,18 @@ impl Fixture {
                     || groups.iter().any(|poses| {
                         poses[0] == poses[1]
                             || poses.iter().any(|p| !Vec3::from_array(*p).is_finite())
+                    })
+            })
+            || fixture.compact_witness.is_some_and(|witness| {
+                fixture.grouped_blockers.is_none()
+                    || STATIONARY_STAGES
+                        .iter()
+                        .any(|name| !fixture.steps.iter().any(|step| step.name == *name))
+                    || [witness.source, witness.shadows[0], witness.shadows[1]]
+                        .iter()
+                        .any(|draw| draw.elements == 0 || draw.elements % 3 != 0)
+                    || witness.shadows.iter().any(|draw| {
+                        draw.tier == witness.source.tier || draw.elements == witness.source.elements
                     })
             })
             || !fixture
@@ -423,6 +452,7 @@ fn drive(mut commands: Commands, mut route: ResMut<Route>, mut scene: Scene) {
             lights: [point, spot],
             casters: [a, b, caster],
             grouped: route.fixture.grouped_blockers.is_some(),
+            compact: route.fixture.compact_witness,
         });
         route.segment = Some(now);
         return;
@@ -561,10 +591,16 @@ fn read_receivers(
             );
             return;
         }
-        if !submission.complete() {
+        let compact_ready = route.fixture.compact_witness.is_none_or(|witness| {
+            STATIONARY_STAGES
+                .iter()
+                .position(|&name| name == step.name)
+                .is_none_or(|slot| submission.has_compact_draw(slot, witness))
+        });
+        if !submission.complete() || !compact_ready {
             debug!(stage = %step.name, frame = submission.frame, queue = submission.queue_status,
                 timestamps = submission.timestamp_status, prepared = submission.prepared.len(),
-                submitted = submission.submitted.len(), "waiting for complete local shadow submission");
+                submitted = submission.submitted.len(), compact_ready, "waiting for complete local shadow submission");
             route.last_rejected_submission = Some(submission);
             route.settled = 0;
             return;

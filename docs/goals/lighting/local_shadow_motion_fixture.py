@@ -24,6 +24,7 @@ STATIC_SIZE = (0.36, 0.36, 0.26)
 DYNAMIC_SIZE = (0.27, 0.33, 0.24)
 PLACEMENT_POLICY = SOURCE.parent / "coastal-packed-placements/settings/packed-placements.json"
 GROUP_MESH = "motion-shadow-blocker"
+GROUP_GRIDS = (4, 2, 1)
 
 
 def segment(origin, point, t):
@@ -67,12 +68,15 @@ def box_geometry(grid):
     return dict(vertices=vertices, indices=indices)
 
 
-def grouped_blockers(root, source, index, scene, cooker):
+def grouped_blockers(root, source, index, scene, cooker, compact_tier):
     key = f"assets/{GROUP_MESH}.mesh"
+    # The same box is exact at all tiers. The bounded error declared for LOD1
+    # fits the point face's projection at the blocker, and exceeds the spot slice's.
+    errors = (0.0014, 0.02) if compact_tier else (0.002, 0.01)
     write_json(root, "blocker-source.json", dict(
-        id=GROUP_MESH, key=key, geometry=box_geometry(4),
+        id=GROUP_MESH, key=key, geometry=box_geometry(GROUP_GRIDS[0]),
         authored_lods=[dict(geometry=box_geometry(grid), error=error)
-                       for grid, error in ((2, 0.002), (1, 0.01))]))
+                       for grid, error in zip(GROUP_GRIDS[1:], errors)]))
     product = root / "blocker-mesh"
     subprocess.run([str(cooker), "mesh", str(root / "blocker-source.json"), str(product)], check=True)
     index["meshes"].append(json.loads((product / "mesh.json").read_bytes()))
@@ -89,7 +93,7 @@ def grouped_blockers(root, source, index, scene, cooker):
     return groups
 
 
-def prepare(root, cooker=None):
+def prepare(root, cooker=None, compact_tier=False):
     root.mkdir(parents=True, exist_ok=False)
     source = root / "authoring"
     index = json.loads((SOURCE / INDEX_KEY).read_text(encoding="utf-8"))
@@ -150,7 +154,7 @@ def prepare(root, cooker=None):
     step("spot-caster-block", [SPOT_DYNAMIC, SPOT_LIT], caster=segment(SPOT, SPOT_DYNAMIC, 0.3))
     step("settled-return", spot_pair)
 
-    groups = grouped_blockers(root, source, index, scene, cooker) if cooker else None
+    groups = grouped_blockers(root, source, index, scene, cooker, compact_tier) if cooker else None
     write_json(source, INDEX_KEY, index)
     write_json(source, scene_key, scene)
     write_json(source, f"local-lights/{SPACE}.json", lights)
@@ -165,6 +169,9 @@ def prepare(root, cooker=None):
     if groups is not None:
         motion["grouped_blockers"] = groups
         viewer.update(static_mesh_batch=True, static_mesh_batch_cell_meters=16)
+    if compact_tier:
+        tiers = [dict(tier=level, elements=36 * grid ** 2) for level, grid in enumerate(GROUP_GRIDS)]
+        motion["compact_witness"] = dict(source=tiers[2], shadows=[tiers[1], tiers[0]])
     write_json(root, "motion.json", motion)
     write_json(root, "viewer.json", viewer)
 
@@ -173,5 +180,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--grouped-cooker", type=Path, help="mundus-cook executable for the grouped rigid mesh arm")
+    parser.add_argument("--compact-tier", action="store_true", help="require independent compact point and spot tiers")
     args = parser.parse_args()
-    prepare(args.directory, args.grouped_cooker)
+    if args.compact_tier and args.grouped_cooker is None:
+        parser.error("--compact-tier requires --grouped-cooker")
+    prepare(args.directory, args.grouped_cooker, args.compact_tier)

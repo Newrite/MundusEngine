@@ -1,6 +1,7 @@
 //! Opt-in observation of the ordinary local shadow phases and submitted GPU intervals.
 
-use super::Route;
+use super::{CompactWitness, Route};
+use crate::geometry::MeshStream;
 use bevy::{
     diagnostic::FrameCount,
     pbr::{
@@ -36,6 +37,7 @@ pub(super) struct Owners {
     pub lights: [Entity; 2],
     pub casters: [Entity; 3],
     pub grouped: bool,
+    pub(super) compact: Option<CompactWitness>,
 }
 
 #[derive(Serialize)]
@@ -92,6 +94,40 @@ impl Submission {
                     == 1
             })
     }
+
+    pub(super) fn has_compact_draw(&self, slot: usize, witness: CompactWitness) -> bool {
+        let Some(source) = self
+            .groups
+            .as_ref()
+            .and_then(|groups| groups[slot].as_ref())
+        else {
+            return false;
+        };
+        let (kind, face) = [("point", 4), ("spot", 0)][slot];
+        let Some(phase) = self
+            .prepared
+            .iter()
+            .find(|phase| phase.kind == kind && phase.face == face)
+        else {
+            return false;
+        };
+        let expected = witness.shadows[slot];
+        phase.queued[slot]
+            && source.source_elements == witness.source.elements
+            && source.instances == 2
+            && source.compact_source.is_some_and(|source| {
+                source.tier == witness.source.tier && !source.full_target_resident
+            })
+            && self.group_draws.iter().any(|draw| {
+                draw.frame == self.frame
+                    && draw.view == phase.view
+                    && draw.group == source.group
+                    && draw.mesh == source.mesh
+                    && draw.instances == source.instances
+                    && draw.compact_tier == Some(expected.tier)
+                    && draw.elements == expected.elements
+            })
+    }
 }
 
 #[derive(Serialize)]
@@ -121,6 +157,14 @@ pub(super) struct GroupBacking {
     mesh: String,
     source_elements: u32,
     instances: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compact_source: Option<CompactSource>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct CompactSource {
+    tier: usize,
+    full_target_resident: bool,
 }
 
 #[derive(Serialize)]
@@ -131,6 +175,8 @@ pub(super) struct GroupDraw {
     mesh: String,
     elements: u32,
     instances: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compact_tier: Option<usize>,
 }
 
 #[derive(Resource, Default)]
@@ -141,6 +187,7 @@ struct Capture {
     prepared: Vec<Phase>,
     inbox: Inbox,
     groups: Option<[Option<GroupBacking>; 2]>,
+    compact_sources: [Option<(AssetId<Mesh>, CompactSource)>; 2],
     preprocessing: &'static str,
     group_draws: Arc<Mutex<Vec<LocalShadowGroupDraw>>>,
 }
@@ -177,6 +224,8 @@ fn latch(
     mut commands: Commands,
     route: Extract<Res<Route>>,
     frame: Extract<Res<FrameCount>>,
+    stream: Extract<Res<MeshStream>>,
+    source_meshes: Extract<Query<&Mesh3d>>,
     mut capture: ResMut<Capture>,
     mut queue: ResMut<RenderQueue>,
     mut pending: ResMut<PendingCommandBuffers>,
@@ -190,8 +239,27 @@ fn latch(
     capture.before = None;
     capture.prepared.clear();
     capture.groups = None;
+    capture.compact_sources = [None; 2];
     capture.group_draws.lock().unwrap().clear();
     if let Some((_, _, owners)) = capture.tag.filter(|(_, _, owners)| owners.grouped) {
+        if let Some(witness) = owners.compact {
+            let mut resident = Vec::new();
+            capture.compact_sources = std::array::from_fn(|slot| {
+                let mesh = source_meshes.get(owners.casters[slot]).ok()?.id();
+                let (asset, tier) = stream.caster_asset(mesh)?;
+                stream.resident_shadow_levels(&asset.id, &mut resident)?;
+                let full_target_resident = resident
+                    .iter()
+                    .any(|&(level, _, _)| level == witness.shadows[slot].tier);
+                Some((
+                    mesh,
+                    CompactSource {
+                        tier,
+                        full_target_resident,
+                    },
+                ))
+            });
+        }
         let draws = capture.group_draws.clone();
         commands.insert_resource(LocalShadowGroupDrawProbe::new(
             [owners.casters[0], owners.casters[1]].map(MainEntity::from),
@@ -225,6 +293,7 @@ fn observe(
         GpuPreprocessingMode::Culling => "culling",
     };
     if owners.grouped {
+        let compact_sources = capture.compact_sources;
         capture.groups = Some(std::array::from_fn(|i| {
             let entity = owners.casters[i];
             let main = MainEntity::from(entity);
@@ -237,6 +306,9 @@ fn observe(
                 mesh: format!("{mesh:?}"),
                 source_elements: count,
                 instances: model_rows.instance_count(main, mesh)?,
+                compact_source: compact_sources[i]
+                    .filter(|&(observed, _)| observed == mesh)
+                    .map(|(_, source)| source),
             })
         }));
     }
@@ -317,6 +389,7 @@ fn submitted(
                 mesh: format!("{:?}", row.mesh),
                 elements: row.elements,
                 instances: row.instances,
+                compact_tier: row.compact_tier,
             })
         })
         .collect();
