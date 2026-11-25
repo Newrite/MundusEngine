@@ -688,9 +688,13 @@ mod tests {
         for &e in &entities {
             app.world_mut()
                 .entity_mut(e)
-                // Supply the mesh binding and inherited visibility normally
-                // published by extraction/readiness for these real group AABBs.
-                .insert((Mesh3d::default(), InheritedVisibility::VISIBLE))
+                // The headless fixture does not install VisibilityPlugin,
+                // which normally adds visibility components to Mesh3d.
+                .insert((
+                    Mesh3d::default(),
+                    InheritedVisibility::VISIBLE,
+                    ViewVisibility::default(),
+                ))
                 .remove::<NoFrustumCulling>();
         }
         let eye = app.world_mut().spawn_empty().id();
