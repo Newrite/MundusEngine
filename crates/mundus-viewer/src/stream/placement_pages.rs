@@ -1137,6 +1137,20 @@ impl PageRoom {
         }
     }
 
+    fn motion_demand(&self) -> Option<(coverage::Volume, Option<coverage::Volume>)> {
+        let receiver_limit = self.motion_sun_far()?;
+        let demand = self.demand.as_ref()?;
+        let volume = |pose| {
+            coverage::Volume::with_receiver_limit(
+                pose,
+                demand.settings,
+                &self.local_lights.active,
+                Some(receiver_limit),
+            )
+        };
+        Some((volume(demand.pose), demand.attempted.map(volume)))
+    }
+
     fn covered_pose_through(&self, pose: Pose, receiver_limit: Option<f32>) -> bool {
         let Ok((settings, cached)) = self.pose_coverage(pose) else {
             return false;
@@ -1584,7 +1598,27 @@ pub(super) fn schedule(
                 return;
             }
         }
-        for page in pages.candidates(&stream.page_work, generation, false) {
+        let mut candidates = pages.candidates(&stream.page_work, generation, false);
+        let mut foreground = Vec::new();
+        let mut background = Vec::new();
+        if let Some((current, attempted)) = pages.motion_demand() {
+            // Give available jobs to missing motion coverage before optional
+            // distant casters. Keep the existing order within either class.
+            let available = jobs - stream.page_work.loads.len();
+            for page in candidates.by_ref() {
+                if current.includes(page.bounds)
+                    || attempted.as_ref().is_some_and(|volume| volume.includes(page.bounds))
+                {
+                    foreground.push(page);
+                    if foreground.len() == available {
+                        break;
+                    }
+                } else if background.len() < available {
+                    background.push(page);
+                }
+            }
+        }
+        for page in foreground.into_iter().chain(background).chain(candidates) {
             let read_bytes = page.input_bytes;
             if !can_read(reserved.read_bytes, read_bytes, read_budget) {
                 // Retain the oldest distance priority until it can be funded.

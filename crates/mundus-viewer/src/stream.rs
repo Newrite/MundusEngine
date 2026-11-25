@@ -448,6 +448,14 @@ impl Resident {
             .filter(|_| self.pages.as_ref().is_none_or(PageRoom::ready))
     }
 
+    fn motion_view(&self) -> Option<RoomView> {
+        if self.pages.as_ref().and_then(PageRoom::motion_sun_far).is_some() {
+            self.prepared_view()
+        } else {
+            self.ready_view()
+        }
+    }
+
     fn draws(&self) -> impl Iterator<Item = RenderDrawAsset> + '_ {
         self.placements
             .draws()
@@ -795,7 +803,7 @@ impl Stream {
 
     pub(crate) fn ready_shadow_room(&self, space: &str, camera: Entity) -> Option<Entity> {
         let room = self.resident.get(space)?;
-        let view = room.ready_view()?;
+        let view = room.motion_view()?;
         (self.aperture_ready && view.camera == camera && view.shadows).then_some(room.root)
     }
 
@@ -1056,13 +1064,7 @@ impl Stream {
 
     pub(crate) fn motion_ready(&self, space: &str) -> bool {
         self.aperture_ready
-            && self.resident.get(space).is_some_and(|room| {
-                if room.pages.as_ref().and_then(PageRoom::motion_sun_far).is_some() {
-                    room.prepared_view().is_some()
-                } else {
-                    room.ready_view().is_some()
-                }
-            })
+            && self.resident.get(space).and_then(Resident::motion_view).is_some()
     }
 
     pub(crate) fn placement_pick_context(

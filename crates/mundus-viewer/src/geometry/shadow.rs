@@ -450,7 +450,7 @@ fn update_view(
     let s = &mut meshes.shadow;
     s.admit = texel.is_some()
         && stream.loading().is_none()
-        && stream.ready(&pilot.space)
+        && stream.motion_ready(&pilot.space)
         && surface
             .terrain_eye
             .as_ref()
