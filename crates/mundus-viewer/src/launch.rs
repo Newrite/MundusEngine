@@ -411,11 +411,13 @@ pub(super) fn parse_args(
 
 pub(super) fn print_usage() {
     println!("{USAGE}");
-    println!(r#"Use --local-shadow-motion-route OUTPUT_DIR --local-shadow-motion-fixture PATH with the native local-light motion world.
+    println!(
+        r#"Use --local-shadow-motion-route OUTPUT_DIR --local-shadow-motion-fixture PATH with the native local-light motion world.
 The packed game reads placement startup policy from settings/packed-placements.json. --hlod-cache DIR overrides its private placement cache location.
 For editor HLOD file builds, supply --hlod-editor-base PACK and --hlod-cache DIR with --editor. Cook PACK with mundus-cook --placement-pages --authoring-provenance. --hlod-recipe-root DIR supplies a loose recipe overlay for editor builds or an opted-in packed game donor.
 Use --export-shadow-atlas DIR --shadow-atlas-export-staging-bytes N --shadow-atlas-export-storage-bytes N with a packed world and stock shadow consumers. Add --shadow-atlas-export-resident-layers N for a standalone bounded bake, or --terrain-flight-route to export the whole resident atlas.
-Set MUNDUS_MEMORY_PRESSURE_SCRIPT to apply staged memory limits during ordinary launches or --terrain-flight-route. Combined stage frame counts use accepted flight steps or observed standing views."#);
+Set MUNDUS_MEMORY_PRESSURE_SCRIPT to apply staged memory limits during ordinary launches or --terrain-flight-route. Combined stage frame counts use accepted flight steps or observed standing views."#
+    );
 }
 
 #[cfg(test)]
