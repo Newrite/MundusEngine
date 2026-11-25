@@ -127,7 +127,6 @@ fn prepare(
             &Camera,
             &RenderTarget,
             &Projection,
-            &GlobalTransform,
             Option<&ShadowFilteringMethod>,
             Option<&TemporalJitter>,
             Option<&MainPassResolutionOverride>,
@@ -152,7 +151,7 @@ fn prepare(
     state.geometry = (|| {
         let camera = surface?.main_camera;
         let sun = stream.exterior_sun(&pilot.space)?;
-        let (view, target, projection, transform, filter, jitter, resolution) =
+        let (view, target, projection, filter, jitter, resolution) =
             cameras.get(camera).ok()?;
         let (light, sun_transform, config, cascades) = lights.get(sun).ok()?;
         if cascades.is_shared(camera, 3) {
@@ -163,7 +162,6 @@ fn prepare(
             sun,
             view,
             projection,
-            transform,
             filter,
             light,
             sun_transform,

@@ -58,32 +58,14 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn from_cascade(owner: Owner, corners: [Vec3; 8], cascade: &Cascade) -> Option<Self> {
+    fn from_cascade(owner: Owner, cascade: &Cascade) -> Option<Self> {
+        let corners = cascade.receiver_corners?;
         let stock = cascade.clip_from_world;
-        let size = owner.size as f32;
         let stock_texel = cascade.texel_size;
-        let guard = GUARD * stock_texel;
-        let texel = stock_texel * (1. + 2. * GUARD / size);
-        let width = size * texel;
-        let depth = cascade.clip_from_cascade.z_axis.z.recip();
-        let guarded_depth = depth + 2. * guard;
-        if size < 1. || stock_texel <= 0. || depth <= 0. || !stock.is_finite() {
-            return None;
-        }
-        let light_from_world = Mat4::from_quat(owner.rotation).transpose();
-        let center =
-            light_from_world.transform_point3(cascade.world_from_cascade.w_axis.truncate());
-        let snapped = (center.truncate() / texel).floor() * texel;
-        let scale_xy = stock_texel / texel;
-        let scale_z = depth / guarded_depth;
-        let offset = (center.truncate() - snapped) * (2. / width);
-        let remap = Mat4::from_cols(
-            Vec4::X * scale_xy,
-            Vec4::Y * scale_xy,
-            Vec4::Z * scale_z,
-            Vec4::new(offset.x, offset.y, (1. - scale_z) * 0.5, 1.),
-        );
-        let producer = remap * stock;
+        let guarded = cascade.with_receiver_guard(owner.size, GUARD)?;
+        let texel = guarded.texel_size;
+        let width = owner.size as f32 * texel;
+        let producer = guarded.clip_from_world;
         let filter_texels = match owner.filter {
             ShadowFilteringMethod::Hardware2x2 => 1.,
             ShadowFilteringMethod::Gaussian => 3.,
@@ -96,7 +78,7 @@ impl Geometry {
         let pixel_guard_m = corners[4].distance(corners[7]) / owner.viewport.x as f32
             + corners[4].distance(corners[5]) / owner.viewport.y as f32;
         let xy = (filter_texels * texel + bias_m + pixel_guard_m) * (2. / width);
-        let margin = Vec3::new(xy, xy, (bias_m + pixel_guard_m) / guarded_depth);
+        let margin = Vec3::new(xy, xy, (bias_m + pixel_guard_m) * guarded.clip_from_cascade.z_axis.z);
         let geometry = Self {
             owner,
             corners,
@@ -167,7 +149,6 @@ fn view_geometry(
     sun: Entity,
     view: &Camera,
     projection: &Projection,
-    transform: &GlobalTransform,
     filter: Option<&ShadowFilteringMethod>,
     light: &DirectionalLight,
     sun_transform: &GlobalTransform,
@@ -188,9 +169,6 @@ fn view_geometry(
         config.bounds[2] * (1. - config.overlap_proportion),
         config.bounds[3],
     ];
-    let corners = projection
-        .get_frustum_corners(-split[0], -split[1])
-        .map(|p| transform.transform_point(Vec3::from(p)));
     // The ordinary viewer and DLAA both render at native resolution. A
     // scaled camera requires its internal pixel footprint for the jitter bound.
     let viewport = view.physical_viewport_size()?;
@@ -208,7 +186,7 @@ fn view_geometry(
         normal_bias: light.shadow_normal_bias,
         depth_bias: light.shadow_depth_bias,
     };
-    Geometry::from_cascade(owner, corners, cascades.cascades.get(&camera)?.get(3)?)
+    Geometry::from_cascade(owner, cascades.cascades.get(&camera)?.get(3)?)
 }
 
 fn extract(
@@ -550,10 +528,7 @@ mod tests {
         owner.rotation = sun_pose.rotation;
         owner.split = split;
         owner.projection = camera_projection.get_clip_from_view();
-        let corners = camera_projection
-            .get_frustum_corners(-split[0], -split[1])
-            .map(|c| camera_pose.transform_point(c.into()));
-        let g = Geometry::from_cascade(owner, corners, cascade).unwrap();
+        let g = Geometry::from_cascade(owner, cascade).unwrap();
         assert_eq!(cascade.texel_size, 12_444.0 / 2048.0);
         let valley = g
             .producer
@@ -599,15 +574,15 @@ mod tests {
             clip_from_cascade: projection,
             clip_from_world: projection * Mat4::from_translation(-position),
             texel_size: 1.,
+            receiver_corners: Some(std::array::from_fn(|i| {
+                Vec3::new(
+                    if i & 1 == 0 { -1024. } else { 1024. },
+                    if i & 2 == 0 { -1024. } else { 1024. },
+                    z + if i & 4 == 0 { -512. } else { 512. },
+                )
+            })),
         };
-        let corners = std::array::from_fn(|i| {
-            Vec3::new(
-                if i & 1 == 0 { -1024. } else { 1024. },
-                if i & 2 == 0 { -1024. } else { 1024. },
-                z + if i & 4 == 0 { -512. } else { 512. },
-            )
-        });
-        Geometry::from_cascade(owner, corners, &cascade).unwrap()
+        Geometry::from_cascade(owner, &cascade).unwrap()
     }
 
     #[test]

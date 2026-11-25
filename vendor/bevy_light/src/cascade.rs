@@ -2,7 +2,7 @@
 
 use bevy_camera::{Camera, Projection};
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
-use bevy_math::{ops, Mat4, Vec3A, Vec4};
+use bevy_math::{ops, Mat4, Vec3, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
 use bevy_transform::components::GlobalTransform;
 
@@ -189,6 +189,9 @@ impl Cascades {
 pub struct Cascade {
     /// Main-world camera of the other receiver of a fitted, current-light projection.
     pub shared_with: Option<Entity>,
+    /// This eye's world-space receiver split, in the near/far corner order of
+    /// `CameraProjection::get_frustum_corners`. Shared projections retain each eye's own split.
+    pub receiver_corners: Option<[Vec3; 8]>,
     /// The transform of the light, i.e. the view to world matrix.
     pub world_from_cascade: Mat4,
     /// The orthographic projection for this cascade.
@@ -199,6 +202,66 @@ pub struct Cascade {
     pub clip_from_world: Mat4,
     /// Size of each shadow map texel in world units.
     pub texel_size: f32,
+}
+
+impl Cascade {
+    /// Add a margin to the fitted projection, including both depth planes,
+    /// and snap its center to the enlarged projection's texel grid.
+    pub fn with_receiver_guard(&self, atlas_edge: u32, guard_texels: f32) -> Option<Self> {
+        let size = atlas_edge as f32;
+        let stock_texel = self.texel_size;
+        let depth = self.clip_from_cascade.z_axis.z.recip();
+        if atlas_edge == 0
+            || !guard_texels.is_finite()
+            || guard_texels < 0.
+            || !stock_texel.is_finite()
+            || stock_texel <= 0.
+            || !depth.is_finite()
+            || depth <= 0.
+            || !self.clip_from_world.is_finite()
+            || !self.clip_from_cascade.is_finite()
+        {
+            return None;
+        }
+        if guard_texels == 0. {
+            return Some(self.clone());
+        }
+
+        let guard = guard_texels * stock_texel;
+        let texel_size = stock_texel * (1. + 2. * guard_texels / size);
+        let width = size * texel_size;
+        let depth_scale = depth / (depth + 2. * guard);
+        let world_from_light = Mat4::from_cols(
+            self.world_from_cascade.x_axis,
+            self.world_from_cascade.y_axis,
+            self.world_from_cascade.z_axis,
+            Vec4::W,
+        );
+        let center = world_from_light
+            .transpose()
+            .transform_point3(self.world_from_cascade.w_axis.truncate())
+            .truncate();
+        let snapped = (center / texel_size).floor() * texel_size;
+        let offset = (center - snapped) * (2. / width);
+        let remap = Mat4::from_cols(
+            Vec4::X * (stock_texel / texel_size),
+            Vec4::Y * (stock_texel / texel_size),
+            Vec4::Z * depth_scale,
+            Vec4::new(offset.x, offset.y, (1. - depth_scale) * 0.5, 1.),
+        );
+        let clip_from_world = remap * self.clip_from_world;
+        let clip_from_cascade = remap * self.clip_from_cascade;
+        (width.is_finite()
+            && depth_scale > 0.
+            && clip_from_world.is_finite()
+            && clip_from_cascade.is_finite())
+        .then(|| Self {
+            clip_from_world,
+            clip_from_cascade,
+            texel_size,
+            ..self.clone()
+        })
+    }
 }
 
 /// Sets up [`Cascades`] for all shadow mapped [`DirectionalLight`]s.
@@ -256,6 +319,7 @@ pub fn build_directional_light_cascades(
                         directional_light_shadow_map.size as f32,
                         world_from_light,
                         light_view_from_camera,
+                        world_from_view,
                     )
                 })
                 .collect();
@@ -275,14 +339,19 @@ fn calculate_cascade(
     cascade_texture_size: f32,
     world_from_light: Mat4,
     light_from_camera: Mat4,
+    world_from_view: Mat4,
 ) -> Cascade {
     let mut min = Vec3A::splat(f32::MAX);
     let mut max = Vec3A::splat(f32::MIN);
-    for corner_camera_view in frustum_corners {
+    let mut finite_receivers = true;
+    let receiver_corners = frustum_corners.map(|corner_camera_view| {
         let corner_light_view = light_from_camera.transform_point3a(corner_camera_view);
         min = min.min(corner_light_view);
         max = max.max(corner_light_view);
-    }
+        let world_corner = world_from_view.transform_point3a(corner_camera_view);
+        finite_receivers &= world_corner.is_finite();
+        Vec3::from(world_corner)
+    });
 
     // NOTE: Use the larger of the frustum slice far plane diagonal and body diagonal lengths as this
     //       will be the maximum possible projection size. Use the ceiling to get an integer which is
@@ -295,7 +364,10 @@ fn calculate_cascade(
     let far_plane_diagonal = (frustum_corners[4] - frustum_corners[6]).length_squared();
     let cascade_diameter = body_diagonal.max(far_plane_diagonal).sqrt().ceil();
 
-    cascade_from_bounds(min, max, cascade_diameter, cascade_texture_size, world_from_light)
+    Cascade {
+        receiver_corners: finite_receivers.then_some(receiver_corners),
+        ..cascade_from_bounds(min, max, cascade_diameter, cascade_texture_size, world_from_light)
+    }
 }
 
 /// Fit both complete receiver slices on the finer native texel grid. The normal stock
@@ -334,8 +406,16 @@ pub fn fit_directional_cascade_pair(
     if !common.clip_from_world.is_finite() {
         return false;
     }
-    *a = Cascade { shared_with: Some(second), ..common.clone() };
-    *b = Cascade { shared_with: Some(first), ..common };
+    *a = Cascade {
+        shared_with: Some(second),
+        receiver_corners: a.receiver_corners,
+        ..common.clone()
+    };
+    *b = Cascade {
+        shared_with: Some(first),
+        receiver_corners: b.receiver_corners,
+        ..common
+    };
     true
 }
 
@@ -389,9 +469,71 @@ fn cascade_from_bounds(
     let clip_from_world = clip_from_cascade * cascade_from_world;
     Cascade {
         shared_with: None,
+        receiver_corners: None,
         world_from_cascade,
         clip_from_cascade,
         clip_from_world,
         texel_size: cascade_texel_size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_projection_keeps_each_eyes_current_world_split() {
+        let corners = Projection::default().get_frustum_corners(-10., -20.);
+        let poses =
+            [Vec3::new(300., 12., 80.), Vec3::new(300., 10., 80.)].map(Mat4::from_translation);
+        let light = Mat4::from_rotation_y(0.3);
+        let size = 2048.;
+        let [mut main, mut mirror] = poses
+            .map(|world| calculate_cascade(corners, size, light, light.transpose() * world, world));
+        let expected =
+            poses.map(|world| corners.map(|corner| world.transform_point3(Vec3::from(corner))));
+        assert_ne!(expected[0], expected[1]);
+        assert_eq!(main.receiver_corners, Some(expected[0]));
+        assert_eq!(mirror.receiver_corners, Some(expected[1]));
+        let [a, b] = [1, 2].map(Entity::from_bits);
+        assert!(fit_directional_cascade_pair(
+            [
+                (a, corners, poses[0], &mut main),
+                (b, corners, poses[1], &mut mirror)
+            ],
+            light,
+            size,
+            0.,
+        ));
+        assert_eq!(main.clip_from_world, mirror.clip_from_world);
+        assert_eq!(main.clone().receiver_corners, Some(expected[0]));
+        assert_eq!(mirror.clone().receiver_corners, Some(expected[1]));
+
+        let [guarded_main, guarded_mirror] = [&main, &mirror]
+            .map(|cascade| cascade.with_receiver_guard(size as u32, 32.).unwrap());
+        assert_eq!(guarded_main.clip_from_world, guarded_mirror.clip_from_world);
+        assert!(guarded_main.texel_size > main.texel_size);
+        for (guarded, corners) in [guarded_main, guarded_mirror].into_iter().zip(expected) {
+            assert_eq!(guarded.receiver_corners, Some(corners));
+            for corner in corners {
+                let clip = guarded.clip_from_world.transform_point3(corner);
+                assert!(clip.x.abs() < 1. && clip.y.abs() < 1. && (0.0..1.).contains(&clip.z));
+            }
+        }
+        assert!(main.with_receiver_guard(0, 32.).is_none());
+        assert!(main.with_receiver_guard(size as u32, f32::NAN).is_none());
+
+        assert!(!fit_directional_cascade_pair(
+            [
+                (a, corners, poses[0], &mut main),
+                (b, corners, poses[1], &mut mirror)
+            ],
+            light,
+            size,
+            100.,
+        ));
+        assert_eq!(main.receiver_corners, Some(expected[0]));
+        assert_eq!(mirror.receiver_corners, Some(expected[1]));
+        assert_eq!(Cascade::default().receiver_corners, None);
     }
 }
