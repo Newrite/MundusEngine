@@ -391,6 +391,10 @@ impl ForestGeometry {
         Arc::ptr_eq(vfs, &self.vfs) && Arc::ptr_eq(world, &self.world)
     }
 
+    pub fn matches_placement_source(&self, vfs: &Vfs, world: &Arc<WorldIndex>) -> bool {
+        Arc::ptr_eq(world, &self.world) && self.vfs.shares_packed_snapshot(vfs)
+    }
+
     pub fn assets(&self) -> &[ForestGeometryAsset] {
         &self.assets
     }

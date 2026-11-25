@@ -17,6 +17,7 @@ use crate::{
 
 pub mod cache;
 pub mod donors;
+pub mod forest_canopy;
 pub mod forest_geometry;
 mod node;
 pub mod node_packet;

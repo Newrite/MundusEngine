@@ -4,6 +4,7 @@
 //! all staged parent receipts and packets in one replacement of the pack catalog.
 
 mod batch;
+mod canopy;
 
 pub use batch::{
     NodePacketBatch, PreparedNodePacketBatch, PublishedNodePacketBatch, PublishedNodePacketEntry,

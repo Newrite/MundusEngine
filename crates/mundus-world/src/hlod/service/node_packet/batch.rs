@@ -6,6 +6,10 @@ use mundus_vfs::DeltaPublication;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
+use crate::hlod::forest_canopy::{
+    CanopyProduct, CanopyRecord, ForestCanopyBuild, ForestCanopyMesh,
+};
+use crate::hlod::forest_geometry::ForestGeometry;
 use crate::hlod::node_packet::tier::{
     NodeTierGrant, NodeTierPlan, NodeTierSlabReceipt, TierRecord,
 };
@@ -54,6 +58,7 @@ pub struct PreparedNodePacketBatch {
     predecessor: Option<Body>,
     stage: Option<TempDir>,
     changed: Vec<String>,
+    removed: Vec<String>,
     entries: Vec<PublishedNodePacketEntry>,
     request: HlodRequest,
     write_bytes: u64,
@@ -74,6 +79,71 @@ pub struct PublishedNodePacketBatch {
 }
 
 impl NodePacketStore {
+    /// Commit one optional canopy outcome against an already published ordinary tier.
+    pub fn publish_canopy_if_current(
+        &self,
+        source: NodePacketSource<'_>,
+        plan: &NodeTierPlan,
+        geometry: &ForestGeometry,
+        recipe: ResourceFingerprint,
+        canopy: Option<ForestCanopyBuild>,
+        grant: NodeTierGrant,
+        current: impl Fn() -> bool,
+    ) -> Result<DeltaPublishStats, WorldError> {
+        let request = plan.request();
+        if !current()
+            || self.canopy_recipe(source, geometry)? != Some(recipe)
+            || self.reopen_tier(source, plan, grant)?.is_none()
+        {
+            return Err(invalid(
+                "canopy publication requires its current ordinary tier and recipe",
+            ));
+        }
+        let mut batch = self.prepare_batch(source, request, [])?;
+        let (key, mesh_key) = self.canopy_keys(plan.node())?;
+        let limit = self
+            .grant
+            .product_bytes
+            .min(self.grant.staged_product_bytes);
+        let proxy = if let Some(canopy) = canopy {
+            let (bytes, bounds) = canopy.mesh.encode(limit)?;
+            let body = Body::of(&bytes);
+            let mesh = ForestCanopyMesh {
+                key: mesh_key.clone(),
+                body: ResourceFingerprint::from(body).into(),
+                vertices: canopy.mesh.positions.len() as u32,
+                indices: canopy.mesh.indices.len() as u32,
+                origin: canopy.origin,
+                bounds,
+            };
+            if super::fingerprint(&self.derived, &mesh_key)? != Some(body) {
+                let mut file = stage_file(ensure_stage(&mut batch.prepared.stage)?, &mesh_key)?;
+                file.write_all(&bytes)
+                    .map_err(|error| resource_io(&mesh_key, error))?;
+                batch.prepared.changed.push(mesh_key);
+            }
+            Some(CanopyProduct {
+                mesh,
+                quality: canopy.quality,
+                source_draws: canopy.source_draws,
+            })
+        } else {
+            if super::fingerprint(&self.derived, &mesh_key)?.is_some() {
+                batch.prepared.removed.push(mesh_key);
+            }
+            None
+        };
+        let record = CanopyRecord::new(plan, geometry, recipe, proxy)?;
+        let bytes = batch.prepared.stage_record(
+            &key,
+            &record,
+            grant.record_bytes.min(batch.write_metadata),
+        )?;
+        batch.write_metadata -= bytes;
+        batch.prepared.changed.push(key);
+        Ok(batch.finish()?.publish_if_current(request, current)?.stats)
+    }
+
     /// Publish the selected tier plans with one CAS on the existing node-packet
     /// publication marker. Their exact lower slabs must already be current.
     pub fn publish_tiers_if_current<'p>(
@@ -138,6 +208,7 @@ impl NodePacketStore {
                 predecessor,
                 stage: None,
                 changed: Vec::new(),
+                removed: Vec::new(),
                 entries: Vec::new(),
                 request,
                 write_bytes: self.grant.write_bytes,
@@ -385,6 +456,7 @@ impl PreparedNodePacketBatch {
             return Err(invalid("HLOD node publication request changed"));
         }
         let changed: Vec<_> = self.changed.iter().map(String::as_str).collect();
+        let removed: Vec<_> = self.removed.iter().map(String::as_str).collect();
         let stats = publish_staged_delta(
             self.stage.as_ref(),
             &self.output,
@@ -392,7 +464,7 @@ impl PreparedNodePacketBatch {
                 marker: &self.marker,
                 expected_marker: self.predecessor.map(Into::into),
                 changed: &changed,
-                removed: &[],
+                removed: &removed,
                 aliases: &[],
                 max_written_bytes: self.write_bytes,
             },
