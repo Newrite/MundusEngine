@@ -299,8 +299,8 @@ pub(super) fn install(app: &mut App, trace: bool) {
                 ExtractSchedule,
                 directional::extract.after(bevy::pbr::ExtractStaticMeshInstances),
             );
-        // Same-binary control for measuring the whole producer and consumer.
-        if std::env::var("MUNDUS_FOREST_PAGE_PROOF").as_deref() != Ok("0") {
+        // The whole-world publisher is available for timed comparisons.
+        if std::env::var("MUNDUS_FOREST_PAGE_PROOF").as_deref() == Ok("1") {
             render.init_resource::<bevy::pbr::StaticShadowCasterPageRevisions>();
         }
     }
