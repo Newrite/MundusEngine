@@ -3,6 +3,18 @@ import unittest
 from verify_portal_lab_textures import replay
 
 
+def row(frame, event, texture, gpu="", reserved=0, *, main="0", portal="", mip="0",
+        width=1, levels=1, start=0, end=4, allowance=64, read_budget=16, read_bound=None):
+    logical = end - start
+    return dict(frame=str(frame), event=event, texture=texture, main_mip=main, portal_mip=portal,
+                mip=mip, width=str(width), height=str(int(bool(mip))),
+                mip_count=str(levels), start=str(start), end=str(end),
+                logical_bytes=str(logical), read_bound=str(logical if read_bound is None else read_bound),
+                payload_bytes_read=str(logical if event in {"read", "discard_read"} else 0),
+                gpu_texture=gpu, gpu_reserved_bytes=str(reserved), gpu_budget=str(allowance),
+                read_budget=str(read_budget))
+
+
 def paired_trace():
     # Each independent, one-pixel image reserves four bytes through release.
     events = [
@@ -12,34 +24,43 @@ def paired_trace():
         (3, "bind", "a", "A", 8), (3, "read", "b", "", 8),
         (3, "gpu_ready", "b", "B", 8), (4, "bind", "b", "B", 8),
     ]
-    return [
-        dict(frame=str(frame), event=event, texture=slot, main_mip="0", portal_mip="",
-             mip="0", width="1", height="1", mip_count="1", start="0", end="4",
-             logical_bytes="4", read_bound="4", payload_bytes_read="4" if event == "read" else "0",
-             gpu_texture=gpu, gpu_reserved_bytes=str(reserved), gpu_budget="8", read_budget="4")
-        for frame, event, slot, gpu, reserved in events
+    return [row(*event, allowance=8, read_budget=4) for event in events]
+
+
+def pressure_request():
+    def level_zero(frame, event, gpu="", reserved=0, portal=""):
+        return row(frame, event, "a", gpu, reserved, portal=portal, width=2, levels=2, end=12)
+
+    rows = [
+        level_zero(1, "demand"), level_zero(1, "request", reserved=12),
+        level_zero(2, "read", reserved=12), level_zero(3, "gpu_ready", "A", 12),
+        level_zero(4, "bind", "A", 12),
+        row(5, "request_pressure_downgrade", "a", reserved=16, mip="1", start=8, end=12),
+        row(6, "demand", "b", reserved=16, main="", portal="0"),
     ]
+    return rows, level_zero
 
 
 class TexturePipelineTests(unittest.TestCase):
     def test_overlapping_distinct_slots_and_unfinished_cut(self):
         rows = paired_trace()
         result = replay(rows, "pair", require_settled=True)
-        self.assertEqual(result["overlaps"], [
-            dict(line=6, frame=2, reader_texture="b", reader_mip=0, upload_texture="a", upload_mip=0)
-        ])
+        self.assertEqual(result["overlaps"], 1)
         self.assertEqual((result["peak_reserved"], result["peak_read_reserved"]), (8, 4))
         cut = replay(rows[:6], "active")
-        self.assertEqual((cut["pending_upload"]["gpu"], cut["pending_read"]["texture"]), ("A", "b"))
+        self.assertEqual(cut["pending_uploads"][0]["gpu"], "A")
+        self.assertEqual(cut["pending_reads"][0]["texture"], "b")
         with self.assertRaisesRegex(SystemExit, "unfinished"):
             replay(rows[:6], "active", require_settled=True)
 
     def test_illegal_overlap_or_allocation_rejected(self):
         for name, index, change, reason in [
-            ("same slot", 4, {"texture": "a"}, "already uploading"),
-            ("second read", 3, {"event": "request", "payload_bytes_read": "0"}, "second simultaneous texture reader"),
-            ("second upload", 5, {"event": "read", "texture": "b", "gpu_texture": "", "payload_bytes_read": "4"},
-             "second simultaneous texture upload"),
+            ("same slot", 4, {"texture": "a"}, "already reading or uploading"),
+            ("regressed frame", 4, {"frame": "1"}, "texture frame regressed"),
+            ("payload exceeds range", 3, {"payload_bytes_read": "5"}, "invalid VFS range read"),
+            ("second upload in frame", 5,
+             {"event": "read", "texture": "b", "gpu_texture": "", "payload_bytes_read": "4"},
+             "upload staging window exceeded"),
             ("no read reservation", 4, {"gpu_reserved_bytes": "4"}, "reservations disagree"),
             ("wrong bind", 9, {"gpu_texture": "A"}, "exact GPU image"),
         ]:
@@ -48,6 +69,68 @@ class TexturePipelineTests(unittest.TestCase):
                 rows[index].update(change)
                 with self.assertRaisesRegex(SystemExit, reason):
                     replay(rows, "invalid")
+
+    def test_read_window_counts_independent_slots(self):
+        rows = [row(1, "demand", slot) for slot in ("a", "b", "c")]
+        rows.append(row(1, "request", "a", reserved=4))
+        rows.append(row(2, "request", "b", reserved=8))
+        self.assertEqual(len(replay(rows, "window")["pending_reads"]), 2)
+        rows.append(row(3, "request", "c", reserved=12))
+        with self.assertRaisesRegex(SystemExit, "read window exceeded"):
+            replay(rows, "full window")
+
+    def test_pressure_replacement_survives_other_slots_demand_change(self):
+        rows, level_zero = pressure_request()
+        rows += [
+            level_zero(6, "demand", "A", 16, portal="0"),
+            row(7, "read", "a", reserved=16, portal="0", mip="1", start=8, end=12),
+            row(8, "gpu_ready", "a", "B", 16, portal="0", mip="1", start=8, end=12),
+            level_zero(9, "retire", "A", 16, portal="0"),
+            row(9, "downgrade_pressure", "a", "B", 16, portal="0", mip="1", start=8, end=12),
+            level_zero(10, "gpu_release", "A", 16, portal="0"),
+            row(11, "material_main", "a", "B", 4, portal="0", mip="1", start=8, end=12,
+                allowance=4),
+        ]
+        result = replay(rows, "pressure", require_settled=True)
+        self.assertEqual(result["tiers"], {("a", "downgrade")})
+        self.assertEqual(result["limited"], set())
+        self.assertEqual(result["peak_reserved"], 16)
+
+        rows[-1]["gpu_reserved_bytes"] = "17"
+        with self.assertRaisesRegex(SystemExit, "reservations disagree"):
+            replay(rows, "unattributed bytes")
+
+    def test_pressure_replacement_goes_stale_when_its_main_view_leaves(self):
+        rows, level_zero = pressure_request()
+        demand = level_zero(6, "demand", "A", 16, portal="0")
+        demand["main_mip"] = ""
+        rows.append(demand)
+        rows.append(row(7, "discard_read", "a", reserved=12,
+                        main="", portal="0", mip="1", start=8, end=12))
+        replay(rows, "discard pressure", require_settled=True)
+
+        rows[-1].update(event="read", gpu_reserved_bytes="16")
+        with self.assertRaisesRegex(SystemExit, "stale reader published"):
+            replay(rows, "stale pressure completed")
+
+    def test_reuse_of_rg8_tail_keeps_the_existing_charge(self):
+        def normal(frame, event, gpu="", reserved=0, main="0", mip="0"):
+            return row(frame, event, "normal", gpu, reserved, main=main, mip=mip, end=2)
+
+        rows = [
+            normal(1, "demand"), normal(1, "request", reserved=2),
+            normal(2, "read", reserved=2), normal(3, "gpu_ready", "A", 2),
+            normal(4, "bind", "A", 2),
+            row(5, "demand", "normal", "A", 2, main="", mip="", width=0, levels=0, end=0),
+            normal(5, "texture_standby", "A", 2, main=""),
+            normal(6, "demand", reserved=2), normal(6, "texture_reuse", "A", 2),
+        ]
+        result = replay(rows, "reuse", require_settled=True)
+        self.assertEqual(result["read_bytes"], 2)
+        self.assertEqual(result["peak_reserved"], 2)
+        rows[-1]["gpu_texture"] = "B"
+        with self.assertRaisesRegex(SystemExit, "matching standby image"):
+            replay(rows, "wrong standby")
 
 
 if __name__ == "__main__":

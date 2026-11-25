@@ -6,32 +6,62 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 
+# Maximum windows in TextureStream. Disabling read-ahead reduces both to one.
+READ_WINDOW = 2
+UPLOAD_WINDOW = 3
+REQUEST = {"request", "request_limited", "request_pressure_downgrade"}
+READ_COMPLETE = {"read", "discard_read", "discard_read_error"}
+PUBLICATION = {"bind", "upgrade", "downgrade", "downgrade_pressure"}
+BOUND_RETIRE = {"retire", "evict", "texture_release_pressure", "shadow_tail_release_pressure"}
+STANDBY_RETIRE = {"texture_standby_release_pressure", "texture_standby_discard", "texture_standby_invalid"}
+HOLD = {"texture_recent_hold", "texture_baseline_hold", "shadow_tail_hold"}
+
+
 @dataclass
 class Job:
     texture: str
     mip: int
     requested: int
+    incumbent: str = ""
+    pressure: bool = False
+    after_release: bool = False
     stale: bool = False
     gpu: str = ""
-    replaced_mip: int | None = None
 
 
 def replay(rows, path, *, require_settled=False):
-    """Replay the uploader and its byte reservations from the beginning of a trace."""
-    reader = upload = None
-    live = {}
-    bound = {}
+    """Replay each slot and account for charged bytes, including GPU retirement."""
+    reads, uploads = {}, {}
+    live, bound, standby, displaced = {}, {}, {}, {}
     retired = set()
-    descriptors = {}
-    demands = {}
-    budgets = None
-    overlaps = []
+    descriptors, layouts, demands = {}, {}, {}
+    configured_read_budget = None
+    overlap_count = 0
     peak_reserved = peak_read = reserved = requested_bytes = read_bytes = 0
-    last_frame = published_frame = -1
+    fenced = releasing = 0
+    last_frame = requested_frame = read_frame = -1
+    tiers = set()
+    limited = set()
+    cold_reloads = set()
+    stale_reads = set()
+    retried_reads = set()
+    released = set()
 
     def check(condition, message):
         if not condition:
             raise SystemExit(f"{path}: line {line}: {message}")
+
+    def record_publication(texture, old, mip, job=None):
+        if old is not None and old != mip:
+            tiers.add((texture, "upgrade" if old > mip else "downgrade"))
+        if job is None:
+            return
+        if texture in stale_reads:
+            retried_reads.add(texture)
+        if not job.pressure and mip > job.requested:
+            limited.add(texture)
+        if job.after_release:
+            cold_reloads.add(texture)
 
     for line, row in enumerate(rows, start=2):
         event, texture, gpu = (row[k] for k in ("event", "texture", "gpu_texture"))
@@ -46,118 +76,210 @@ def replay(rows, path, *, require_settled=False):
             )
         )
         gpu_budget, read_budget = int(row["gpu_budget"]), int(row["read_budget"])
-        if budgets is None:
-            budgets = (gpu_budget, read_budget)
-        check(budgets == (gpu_budget, read_budget), "configured budgets changed")
-        if event == "demand":
-            check(mip == desired, "demand does not match its view mips")
-            demands[texture] = views
-        else:
-            check(demands.get(texture, (None, None)) == views, "view demand changed without a demand event")
-        tail = (texture, mip, logical)
-        check(frame >= last_frame, "texture frame regressed")
+        if configured_read_budget is None:
+            configured_read_budget = read_budget
+        check(gpu_budget >= 0 and read_budget > 0 and read_budget == configured_read_budget,
+              "invalid GPU allowance or changing VFS read budget")
+        check(frame >= 0 and frame >= last_frame, "texture frame regressed")
+        if frame != last_frame:
+            check(not displaced, "incomplete texture replacement at end of frame")
+        if frame != last_frame or event != "gpu_release":
+            releasing = 0
         last_frame = frame
-        check(0 <= start <= end and logical == end - start, "invalid logical range")
-        if mip is not None:
+
+        tail = (texture, mip, logical)
+        if mip is None:
+            check((width, height, levels, start, end, logical, read_bound) == (0,) * 7,
+                  "range supplied without a mip")
+        else:
+            check(mip >= 0 and width > 0 and height > 0 and levels == max(width, height).bit_length(),
+                  "invalid texture tail descriptor")
+            texels = sum(max(1, width >> n) * max(1, height >> n) for n in range(levels))
+            # The trace omits TextureFormat. A valid tail uses either RG8 or RGBA8,
+            # with the same byte stride across the whole resource.
+            bytes_per_texel, extra = divmod(logical, texels)
+            check(not extra and bytes_per_texel in (2, 4) and 0 <= start < end
+                  and logical == end - start and logical <= read_bound <= end,
+                  "invalid logical range or texture byte count")
             descriptor = (width, height, levels, start, end, read_bound)
             check(descriptors.setdefault((texture, mip), descriptor) == descriptor,
                   "descriptor changed for the same texture mip")
+            base_mip, base_w, base_h, depth, resource_size, stride = layouts.setdefault(
+                texture, (mip, width, height, mip + levels, end, bytes_per_texel))
+            if mip < base_mip:
+                shift = base_mip - mip
+                check((max(1, width >> shift), max(1, height >> shift)) == (base_w, base_h),
+                      "texture tail dimensions disagree")
+                layouts[texture] = (mip, width, height, depth, resource_size, stride)
+            else:
+                shift = mip - base_mip
+                check((max(1, base_w >> shift), max(1, base_h >> shift)) == (width, height),
+                      "texture tail dimensions disagree")
+            check(depth == mip + levels and resource_size == end and stride == bytes_per_texel,
+                  "texture tails disagree on resource extent or texel stride")
+        if texture in layouts:
+            check(all(0 <= view < layouts[texture][3] for view in views if view is not None),
+                  "view demand outside the texture mip range")
+
         if event not in {"read", "discard_read"}:
             check(payload == 0, "unexpected read payload")
-
+        previous_views = demands.get(texture, (None, None))
         if event == "demand":
-            for job in (reader, upload):
-                if job and job.texture == texture and job.requested != desired:
+            check(mip == desired and gpu == bound.get(texture, ""),
+                  "demand does not match its view mips or current GPU image")
+            demands[texture] = views
+            for job in (reads.get(texture), uploads.get(texture)):
+                if job and (job.requested != desired or (
+                    job.pressure and (previous_views[0] is None) != (views[0] is None)
+                )):
                     job.stale = True
-        elif event in {"request", "request_limited"}:
-            check(reader is None, "second simultaneous texture reader")
-            check(mip is not None and desired is not None and
-                  (mip == desired if event == "request" else mip > desired),
-                  "requested mip disagrees with view demand")
-            check(0 < logical <= read_bound <= read_budget, "request exceeds read budget")
-            if upload:
-                check(upload.texture != texture, "texture slot already uploading or awaiting bind")
-                check(event == "request", "limited read-ahead during an active upload")
-                overlaps.append(dict(line=line, frame=frame, reader_texture=texture, reader_mip=mip,
-                                     upload_texture=upload.texture, upload_mip=upload.mip))
-            reader = Job(texture, mip, desired)
+        else:
+            check(previous_views == views, "view demand changed without a demand event")
+
+        if event in REQUEST:
+            check(not gpu and texture not in reads and texture not in uploads,
+                  "texture slot already reading or uploading")
+            check(len(reads) < READ_WINDOW and frame != requested_frame, "read window exceeded")
+            check(mip is not None and desired is not None, "request requires current demand")
+            incumbent = bound.get(texture, "")
+            pressure = event == "request_pressure_downgrade"
+            if pressure:
+                check(not (reads or uploads) and incumbent and mip >= desired and mip > live[incumbent][1],
+                      "invalid pressure replacement request")
+            else:
+                check(mip == desired if event == "request" else mip > desired,
+                      "requested mip disagrees with view demand")
+                check(not any(j.pressure for j in (*reads.values(), *uploads.values())),
+                      "normal work started during a pressure replacement")
+            check(read_bound <= read_budget, "request exceeds read budget")
+            if reads or uploads:
+                check(event == "request" or (views[0] is not None and not incumbent and levels == 1),
+                      "limited read-ahead requires minimum main-view coverage")
+                overlap_count += 1
+            reads[texture] = Job(texture, mip, desired, incumbent, pressure, texture in released)
+            requested_frame = frame
             reserved += logical
             peak_read = max(peak_read, read_bound)
-        elif event in {"read", "discard_read", "discard_read_error"}:
-            check(reader and (reader.texture, reader.mip) == (texture, mip),
-                  "unexpected read completion")
-            check(reader.stale == (event != "read"), "stale reader published or current reader discarded")
+        elif event in READ_COMPLETE:
+            job = reads.pop(texture, None)
+            check(job and mip == job.mip and not gpu, "unexpected read completion")
             if event != "discard_read_error":
-                check(0 < logical <= payload <= read_bound <= read_budget, "invalid VFS range read")
+                check(logical <= payload <= read_bound <= read_budget, "invalid VFS range read")
                 requested_bytes += logical
                 read_bytes += payload
             if event == "read":
-                check(upload is None, "second simultaneous texture upload")
-                upload = reader
+                check(not job.stale, "stale reader published")
+                check(len(uploads) < UPLOAD_WINDOW and frame != read_frame, "upload staging window exceeded")
+                uploads[texture] = job
+                read_frame = frame
             else:
+                current = bound.get(texture)
+                check(job.stale or job.pressure or (current and live[current][1] >= mip),
+                      "reader discarded without a possible stale cause")
                 reserved -= logical
-            reader = None
-        elif event == "gpu_ready":
-            check(upload and (upload.texture, upload.mip) == (texture, mip) and not upload.gpu,
-                  "GPU image lacks a matching upload")
+                stale_reads.add(texture)
+        elif event in {"gpu_ready", "gpu_invalid"}:
+            job = uploads.get(texture)
+            check(job and job.mip == mip and not job.gpu, "GPU image lacks a matching upload")
             check(gpu and gpu not in live, "duplicate or missing GPU image")
-            check(width > 0 and height > 0 and 0 < levels <= max(width, height).bit_length(),
-                  "invalid GPU descriptor")
-            chain_bytes = 4 * sum(max(1, width >> n) * max(1, height >> n) for n in range(levels))
-            check(chain_bytes == logical, "GPU descriptor byte count mismatch")
+            check(event == "gpu_ready" or job.pressure, "ordinary upload has an invalid GPU descriptor")
+            job.gpu = gpu
+            job.stale |= event == "gpu_invalid"
             live[gpu] = tail
-            upload.gpu = gpu
-        elif event in {"retire", "evict"}:
-            check(bound.get(texture) == gpu and live.get(gpu) == tail, "retired image is not bound")
-            if event == "evict":
-                check(desired is None, "texture evicted while a view still wanted it")
-            else:
-                check(upload and upload.texture == texture and upload.gpu and not upload.stale
-                      and upload.replaced_mip is None, "retire lacks a confirmed replacement")
-                upload.replaced_mip = mip
+        elif event in BOUND_RETIRE or event == "texture_standby":
+            check(gpu and bound.get(texture) == gpu and live.get(gpu) == tail,
+                  "removed image is not bound")
             del bound[texture]
-            retired.add(gpu)
-        elif event in {"bind", "upgrade", "downgrade", "discard_gpu"}:
-            check(upload and (upload.texture, upload.mip, upload.gpu) == (texture, mip, gpu)
-                  and live.get(gpu) == tail, "binding lacks its exact GPU image")
-            check(upload.stale == (event == "discard_gpu"), "stale GPU image bound or current image discarded")
+            if event == "retire" or (event == "texture_standby" and desired is not None):
+                displaced[texture] = gpu
+            elif event in BOUND_RETIRE:
+                check(desired is None, "texture released while a view still wanted it")
+            if event == "texture_standby":
+                check((texture, mip) not in standby, "duplicate standby mip")
+                standby[texture, mip] = gpu
+            else:
+                retired.add(gpu)
+        elif event in PUBLICATION or event == "discard_gpu":
+            job = uploads.pop(texture, None)
+            check(job and (job.mip, job.gpu) == (mip, gpu) and live.get(gpu) == tail,
+                  "publication lacks its exact GPU image")
             if event == "discard_gpu":
-                check(upload.replaced_mip is None, "stale upload displaced an existing binding")
+                current = bound.get(texture)
+                check(texture not in displaced and (job.stale or job.pressure
+                      or (current and live[current][1] >= mip)),
+                      "GPU image discarded without a possible stale cause")
                 retired.add(gpu)
             else:
-                old = upload.replaced_mip
-                check(texture not in bound and old != mip, "replacement lacks a distinct retired tier")
-                expected = "bind" if old is None else ("upgrade" if old > mip else "downgrade")
-                check(event == expected, "incorrect mip replacement direction")
-                check(frame != published_frame, "two texture publications in one update")
-                published_frame = frame
+                previous = displaced.pop(texture, None)
+                old = live[previous][1] if previous else None
+                check(texture not in bound and not job.stale and desired == job.requested,
+                      "stale upload or publication without disposing of its old binding")
+                if job.pressure:
+                    check(event == "downgrade_pressure" and previous == job.incumbent and mip > old,
+                          "pressure downgrade lost its incumbent")
+                else:
+                    expected = "bind" if old is None else ("upgrade" if old > mip else "downgrade")
+                    # An authored-content change can replace the exact same mip.
+                    # The superseded image must retire rather than enter standby.
+                    check(event == expected and (old != mip or previous in retired),
+                          "incorrect mip publication direction")
                 bound[texture] = gpu
-            upload = None
+                record_publication(texture, old, mip, job)
+        elif event == "texture_reuse":
+            check(desired is not None and mip is not None and mip >= desired
+                  and texture not in bound and standby.get((texture, mip)) == gpu and live.get(gpu) == tail,
+                  "reuse lacks the matching standby image or demand")
+            previous = displaced.pop(texture, None)
+            old = live[previous][1] if previous else None
+            check(old != mip, "reuse replaced the same mip")
+            del standby[texture, mip]
+            bound[texture] = gpu
+            record_publication(texture, old, mip)
+        elif event in STANDBY_RETIRE:
+            check(gpu and standby.get((texture, mip)) == gpu and live.get(gpu) == tail,
+                  "retirement lacks its standby image")
+            del standby[texture, mip]
+            retired.add(gpu)
         elif event == "gpu_release":
             check(gpu in retired and live.get(gpu) == tail, "GPU release lacks its retired allocation")
             retired.remove(gpu)
             del live[gpu]
             reserved -= logical
-        elif event in {"material_main", "material_portal"}:
-            check(bound.get(texture) == gpu and live.get(gpu) == tail,
-                  "material lacks its current GPU image")
+            releasing += logical
+            released.add(texture)
+        elif event in HOLD or event in {"material_main", "material_portal"}:
+            check(gpu and bound.get(texture) == gpu and live.get(gpu) == tail,
+                  "bound-image witness lacks its current GPU image")
+            if event in HOLD:
+                check(desired is None, "idle texture hold has active demand")
         elif event in {"fallback_main", "fallback_portal"}:
-            check(texture not in bound and not gpu and mip is None, "fallback with a bound GPU image")
+            check(texture not in bound and texture not in displaced and not gpu and mip is None,
+                  "fallback with a bound GPU image")
         elif event == "budget_hold":
-            check(reader is None and upload is None, "speculative budget hold during active work")
+            check(desired is not None and mip == desired and not gpu, "budget hold lacks matching demand")
         else:
-            check(False, f"unknown texture event {event!r}")
+            check(event == "demand", f"unknown texture event {event!r}")
 
-        check(0 <= reserved == int(row["gpu_reserved_bytes"]) <= gpu_budget,
-              f"GPU reservations disagree with trace or exceed budget (replayed {reserved})")
-        peak_reserved = max(peak_reserved, reserved)
+        observed = int(row["gpu_reserved_bytes"])
+        # gpu_release observes RenderAssets removal. The queue acknowledges its
+        # fence asynchronously and has no CSV event. The same-frame release
+        # batch is still charged on these rows, and earlier fences may drain.
+        carry = observed - reserved
+        check(0 <= reserved and releasing <= carry <= fenced + (logical if event == "gpu_release" else 0),
+              f"GPU reservations disagree with trace (active, pending and retired {reserved}; observed {observed})")
+        # allowance() includes this account's live charge. A callback can drop
+        # the lease between the reservation and allowance reads, during note().
+        check(reserved <= gpu_budget, "GPU reservations exceed shared allowance")
+        fenced = carry
+        peak_reserved = max(peak_reserved, observed)
 
-    if require_settled and (reader or upload or retired):
+    if displaced or (require_settled and (reads or uploads or retired)):
         raise SystemExit(f"{path}: unfinished texture read, upload or GPU retirement at route exit")
-    return dict(overlaps=overlaps, pending_read=asdict(reader) if reader else None,
-                pending_upload=asdict(upload) if upload else None, retired=sorted(retired),
-                requested_bytes=requested_bytes, read_bytes=read_bytes,
-                peak_reserved=peak_reserved, peak_read_reserved=peak_read)
+    return dict(overlaps=overlap_count, pending_reads=[asdict(job) for job in reads.values()],
+                pending_uploads=[asdict(job) for job in uploads.values()], retired=sorted(retired),
+                requested_bytes=requested_bytes, read_bytes=read_bytes, peak_reserved=peak_reserved,
+                peak_read_reserved=peak_read, tiers=tiers, limited=limited, cold_reloads=cold_reloads,
+                retried_reads=retried_reads)
 
 
 def verify(path, limited):
@@ -171,52 +293,32 @@ def verify(path, limited):
 
     require(result["read_bytes"] > 0, "no measured texture reads")
     material_views = {}
-    mosaic_events = set()
-    stale_mosaic = retried_mosaic = shared_demand = shared_image = limited_mosaic = False
-    mosaic_request_limited = False
-    solar_images = set()
-    solar_evicted = set()
-    solar_released = False
+    shared_demand = shared_image = False
     for row in rows:
         event, texture, gpu = (row[key] for key in ("event", "texture", "gpu_texture"))
-        if texture == "mosaic":
-            shared_demand |= bool(row["main_mip"] and row["portal_mip"])
-            if event in {"request", "request_limited"}:
-                mosaic_request_limited = event == "request_limited"
-            if event in {"discard_read", "discard_read_error"}:
-                stale_mosaic = True
-            if event in {"bind", "upgrade", "downgrade"}:
-                retried_mosaic |= stale_mosaic
-                mosaic_events.add(event)
-                limited_mosaic |= mosaic_request_limited
-            if event in {"material_main", "material_portal"}:
-                views = material_views.setdefault(gpu, set())
-                views.add(event)
-                shared_image |= len(views) == 2
-            if event == "gpu_release":
-                material_views.pop(gpu, None)
-        if texture == "solar":
-            if event == "gpu_ready":
-                solar_images.add(gpu)
-            if event == "evict":
-                solar_evicted.add(gpu)
-            if event == "gpu_release":
-                solar_images.remove(gpu)
-                solar_released |= gpu in solar_evicted
-                solar_evicted.discard(gpu)
+        if texture != "mosaic":
+            continue
+        shared_demand |= bool(row["main_mip"] and row["portal_mip"])
+        if event in {"material_main", "material_portal"}:
+            views = material_views.setdefault(gpu, set())
+            views.add(event)
+            shared_image |= len(views) == 2
+        if event == "gpu_release":
+            material_views.pop(gpu, None)
 
-    require(solar_released, "the observatory-only texture did not release")
-    require(not solar_images, "an observatory-only image was still live at route exit")
+    # The route deliberately invalidates mosaic standby tails to force a
+    # cold request. A valid solar tail can remain parked after leaving its room.
+    require("mosaic" in result["cold_reloads"], "the route did not release and reload a mosaic image")
     if limited:
-        require(limited_mosaic, "the budget did not select a coarser mosaic allocation")
+        require("mosaic" in result["limited"], "the budget did not select a coarser mosaic allocation")
     else:
-        require({"upgrade", "downgrade"} <= mosaic_events, "no real mosaic upgrade and downgrade")
-        require(stale_mosaic and retried_mosaic, "no stale mosaic read followed by a retry")
-        require(shared_demand and shared_image,
-                "no shared GPU mosaic used by both views")
+        require({("mosaic", "upgrade"), ("mosaic", "downgrade")} <= result["tiers"],
+                "no real mosaic upgrade and downgrade")
+        require("mosaic" in result["retried_reads"], "no stale mosaic read followed by a retry")
+        require(shared_demand and shared_image, "no shared GPU mosaic used by both views")
     print(f"{path}: verified, logical_bytes={result['requested_bytes']}, "
           f"payload_bytes_read={result['read_bytes']}, peak_reserved_bytes={result['peak_reserved']}, "
-          f"overlaps={len(result['overlaps'])}")
+          f"overlaps={result['overlaps']}")
 
 
 if __name__ == "__main__":
@@ -224,4 +326,7 @@ if __name__ == "__main__":
     parser.add_argument("trace", type=Path)
     parser.add_argument("--limited", action="store_true")
     args = parser.parse_args()
-    verify(args.trace, args.limited)
+    try:
+        verify(args.trace, args.limited)
+    except (OSError, KeyError, TypeError, ValueError, csv.Error) as error:
+        parser.exit(1, f"{args.trace}: {error}\n")
