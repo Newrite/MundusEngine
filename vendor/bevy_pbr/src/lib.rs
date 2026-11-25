@@ -375,6 +375,7 @@ impl Plugin for PbrPlugin {
 
         // Extract the required data from the main world
         render_app
+            .init_resource::<DirectionalShadowPipelineWarmups>()
             .add_systems(
                 RenderStartup,
                 (init_shadow_samplers, init_global_clusterable_object_meta),
@@ -392,6 +393,7 @@ impl Plugin for PbrPlugin {
                 ExtractSchedule,
                 (
                     extract_lights,
+                    extract_directional_shadow_warmups,
                     extract_ambient_light_resource,
                     extract_ambient_light,
                     extract_shadow_filtering_method,

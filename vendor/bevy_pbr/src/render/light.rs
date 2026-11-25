@@ -7,8 +7,8 @@ use bevy_camera::primitives::{
     face_index_to_name, CascadesFrusta, CubeMapFace, CubemapFrusta, Frustum, CUBE_MAP_FACES,
 };
 use bevy_camera::visibility::{
-    CascadesVisibleEntities, CubemapVisibleEntities, RenderLayers, ViewVisibility,
-    VisibleMeshEntities,
+    CascadesVisibleEntities, CubemapVisibleEntities, NoFrustumCulling, RenderLayers,
+    ViewVisibility, VisibleMeshEntities,
 };
 use bevy_camera::{Camera, Camera3d, RenderTarget, ShadowLodOrigin};
 use bevy_color::ColorToComponents;
@@ -23,6 +23,8 @@ use bevy_ecs::{
     system::{SystemParam, SystemState},
 };
 use bevy_light::cascade::Cascade;
+use bevy_light::cluster::assign::{ClusterableObjectType, calculate_cluster_factors};
+use bevy_light::directional_shadow_candidates::DirectionalShadowWarmup;
 use bevy_light::cluster::assign::{calculate_cluster_factors, ClusterableObjectType};
 use bevy_light::SunDisk;
 use bevy_light::{
@@ -52,7 +54,7 @@ use bevy_render::occlusion_culling::{
 use bevy_render::sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet, RenderEntity};
 use bevy_render::view::{
     RenderExtractedShadowMapVisibleEntities, RenderShadowLodOrigin, RenderShadowMapVisibleEntities,
-    RenderVisibleEntities, VisibilityExtractionSystemParam,
+    RenderVisibleEntities, RenderVisibleEntitiesClass, VisibilityExtractionSystemParam,
 };
 use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
@@ -2520,9 +2522,49 @@ pub(crate) struct ShadowSpecializationWorkItem {
 #[derive(Default, Deref, DerefMut, Resource)]
 pub struct PendingShadowQueues(pub PendingQueues);
 
+/// Draws warming directional shader variants without becoming visible casters.
+#[derive(Default, Resource)]
+pub(crate) struct DirectionalShadowPipelineWarmups(
+    HashMap<(MainEntity, MainEntity), Vec<(Entity, MainEntity)>>,
+);
+
+pub(crate) fn extract_directional_shadow_warmups(
+    mut warmups: ResMut<DirectionalShadowPipelineWarmups>,
+    draws: Extract<
+        Query<
+            (Entity, Option<&RenderEntity>, &DirectionalShadowWarmup),
+            (With<Mesh3d>, With<NoFrustumCulling>),
+        >,
+    >,
+) {
+    warmups.0.values_mut().for_each(Vec::clear);
+    for (main, render, warmup) in &draws {
+        warmups
+            .0
+            .entry((warmup.0.light.into(), warmup.0.camera.into()))
+            .or_default()
+            .push((
+                render.map_or(Entity::PLACEHOLDER, |render| render.id()),
+                main.into(),
+            ));
+    }
+    warmups.0.retain(|_, draws| !draws.is_empty());
+}
+
+fn off_frustum_warmups<'a>(
+    requested: &'a [(Entity, MainEntity)],
+    visible: &'a RenderVisibleEntitiesClass,
+) -> impl Iterator<Item = &'a (Entity, MainEntity)> + Clone {
+    requested
+        .iter()
+        .filter(|&&(render, main)| !visible.entity_pair_is_visible(render, main))
+}
+
 #[derive(SystemParam)]
 pub(crate) struct SpecializeShadowsSystemParam<'w, 's> {
     mask_bypass: Option<Res<'w, ShadowMaskBypass>>,
+    warmups: Res<'w, DirectionalShadowPipelineWarmups>,
+    frame: Res<'w, FrameCount>,
     render_meshes: Res<'w, RenderAssets<RenderMesh>>,
     render_mesh_instances: Res<'w, RenderMeshInstances>,
     render_materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
@@ -2549,6 +2591,8 @@ pub(crate) fn specialize_shadows(
     {
         let SpecializeShadowsSystemParam {
             mask_bypass,
+            warmups,
+            frame,
             render_meshes,
             render_mesh_instances,
             render_materials,
@@ -2610,16 +2654,39 @@ pub(crate) fn specialize_shadows(
             // NOTE: Lights with shadow mapping disabled will have no visible entities
             // so no meshes will be queued
 
-            let Some(visible_entities) = visible_entities.get::<Mesh3d>() else {
-                continue;
+            let retained = extracted_view_light.retained_view_entity;
+            let requested = retained
+                .auxiliary_entity
+                .and_then(|camera| warmups.0.get(&(retained.main_entity, camera)))
+                .map_or(&[][..], Vec::as_slice);
+            let empty = default();
+            let visible_entities = match visible_entities.get::<Mesh3d>() {
+                Some(visible) => visible,
+                None if !requested.is_empty() => &empty,
+                None => continue,
             };
+            let warm_only = off_frustum_warmups(requested, visible_entities);
+            if !requested.is_empty() {
+                tracing::debug!(
+                    frame = frame.0,
+                    ?retained,
+                    requested = requested.len(),
+                    warm_only = warm_only.clone().count(),
+                    "directional shadow pipeline warmup"
+                );
+            }
 
-            // Now process all shadow meshes that need to be re-specialized.
-            for (render_entity, visible_entity) in dirty_specializations.iter_to_specialize(
-                extracted_view_light.retained_view_entity,
-                visible_entities,
-                &view_pending_shadow_queues.prev_frame,
-            ) {
+            // Shader-only requests never enter the physical draw retry queue.
+            let physical = dirty_specializations
+                .iter_to_specialize(
+                    retained,
+                    visible_entities,
+                    &view_pending_shadow_queues.prev_frame,
+                )
+                .map(|pair| (pair, true));
+            let warm_only = warm_only.map(|(render, main)| ((render, main), false));
+            let pending = &mut view_pending_shadow_queues.current_frame;
+            for ((render_entity, visible_entity), physical) in physical.chain(warm_only) {
                 if maybe_specialized_shadow_material_pipeline_cache
                     .as_ref()
                     .is_some_and(|specialized_shadow_material_pipeline_cache| {
@@ -2628,6 +2695,11 @@ pub(crate) fn specialize_shadows(
                 {
                     continue;
                 }
+                let mut defer = || {
+                    if physical {
+                        pending.insert((*render_entity, *visible_entity));
+                    }
+                };
 
                 // Check for material instance, mesh, and material. If any of
                 // these fail, it's probably because the relevant asset hasn't
@@ -2636,23 +2708,17 @@ pub(crate) fn specialize_shadows(
                 let Some(material_instance) =
                     render_material_instances.instances.get(visible_entity)
                 else {
-                    view_pending_shadow_queues
-                        .current_frame
-                        .insert((*render_entity, *visible_entity));
+                    defer();
                     continue;
                 };
                 let Some(mesh_instance) =
                     render_mesh_instances.render_mesh_queue_data(*visible_entity)
                 else {
-                    view_pending_shadow_queues
-                        .current_frame
-                        .insert((*render_entity, *visible_entity));
+                    defer();
                     continue;
                 };
                 let Some(material) = render_materials.get(material_instance.asset_id) else {
-                    view_pending_shadow_queues
-                        .current_frame
-                        .insert((*render_entity, *visible_entity));
+                    defer();
                     continue;
                 };
 
@@ -3936,6 +4002,20 @@ pub fn extract_shadow_lod_origin(
 #[cfg(test)]
 mod stock_shadow_tests {
     use super::*;
+
+    #[test]
+    fn off_frustum_warmups_are_specialization_only() {
+        let mut world = World::new();
+        let visible_pair = (Entity::PLACEHOLDER, world.spawn_empty().id().into());
+        let warm_pair = (Entity::PLACEHOLDER, world.spawn_empty().id().into());
+        let mut visibility = RenderVisibleEntitiesClass::default();
+        visibility.update_cpu_culled_entities(&[visible_pair]);
+        let requested = [visible_pair, warm_pair];
+        let mut warm_only = off_frustum_warmups(&requested, &visibility);
+        assert_eq!(warm_only.next(), Some(&warm_pair));
+        assert_eq!(warm_only.next(), None);
+        assert!(!visibility.entity_pair_is_visible(warm_pair.0, warm_pair.1));
+    }
 
     #[test]
     fn first_and_last_shadow_users_switch_binding_extents() {

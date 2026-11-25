@@ -63,7 +63,9 @@ pub use directional_light::{
 };
 pub mod directional_shadow_candidates;
 pub mod shadow_spatial;
-use directional_shadow_candidates::{DirectionalShadowScopeVisibility, DirectionalShadowView};
+use directional_shadow_candidates::{
+    DirectionalShadowScopeVisibility, DirectionalShadowView, DirectionalShadowWarmup,
+};
 mod rect_light;
 pub use rect_light::RectLight;
 /// Provides gizmo drawing for visualizing light positions.
@@ -374,6 +376,7 @@ pub fn check_dir_light_mesh_visibility(
             Option<&GlobalTransform>,
             Has<VisibilityRange>,
             Has<NoFrustumCulling>,
+            Option<&DirectionalShadowWarmup>,
         ),
         (
             Without<NotShadowCaster>,
@@ -464,6 +467,7 @@ pub fn check_dir_light_mesh_visibility(
                     maybe_transform,
                     has_visibility_range,
                     has_no_frustum_culling,
+                    warmup,
                 )| {
                     if !inherited_visibility.get() {
                         return;
@@ -484,13 +488,24 @@ pub fn check_dir_light_mesh_visibility(
                     }
 
                     if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
+                        let cull = !has_no_frustum_culling
+                            || warmup.is_some_and(|warmup| {
+                                warmup.culls(
+                                    DirectionalShadowView {
+                                        camera: *view,
+                                        light,
+                                    },
+                                    aabb,
+                                    transform,
+                                )
+                            });
                         let mut visible = false;
                         for (frustum, frustum_visible_entities) in view_frusta
                             .iter()
                             .zip(view_visible_entities_local_queue.iter_mut())
                         {
                             // Disable near-plane culling, as a shadow caster could lie before the near plane.
-                            if !has_no_frustum_culling
+                            if cull
                                 && !frustum.intersects_obb(aabb, &transform.affine(), false, true)
                             {
                                 continue;

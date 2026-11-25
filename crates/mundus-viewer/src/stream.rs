@@ -28,12 +28,16 @@ use bevy::{
     asset::{StrongHandle, UntypedAssetId},
     camera::visibility::{NoAutoAabb, NoFrustumCulling, RenderLayers},
     ecs::system::SystemParam,
-    light::{CascadeShadowConfig, DirectionalLightShadowMap, NotShadowCaster},
+    light::{
+        CascadeShadowConfig, DirectionalLightShadowMap, NotShadowCaster,
+        directional_shadow_candidates::{DirectionalShadowView, DirectionalShadowWarmup},
+    },
     material::OpaqueRendererMethod,
     pbr::{
         ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
-        PreprocessPipelines, Shadow, SpecializedMaterialPipelineCache, StaticMeshInstanceBuffers,
-        StaticMeshInstances,
+        PreprocessPipelines, RenderMaterialInstances, RenderMeshInstances, Shadow,
+        SpecializedMaterialPipelineCache, SpecializedShadowMaterialPipelineCache,
+        StaticMeshInstanceBuffers, StaticMeshInstances,
     },
     prelude::*,
     render::{
@@ -47,7 +51,7 @@ use bevy::{
         render_resource::{CachedPipelineState, CachedRenderPipelineId, PipelineCache},
         renderer::RenderDevice,
         sync_world::{MainEntity, RenderEntity},
-        view::RetainedViewEntity,
+        view::{RenderShadowMapVisibleEntities, RenderVisibleEntitiesClass, RetainedViewEntity},
     },
     shader::ShaderCacheError,
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -1213,6 +1217,7 @@ impl Stream {
         &mut self,
         space: &str,
         camera: Entity,
+        main: bool,
         reactivated: bool,
         lights: &Query<&DirectionalLight>,
         commands: &mut Commands,
@@ -1227,6 +1232,7 @@ impl Stream {
                 .shadow_maps_enabled
         });
         let view = RoomView { camera, shadows };
+        let published_main = main && shadows && room.prepared_view() == Some(view);
         if room.preparation.assign(view, reactivated) {
             // Warm all layouts even if the current pose faces away from them.
             for (entity, _, _) in room.draws() {
@@ -1234,11 +1240,25 @@ impl Stream {
             }
         }
         if let Some(pages) = &mut room.pages {
+            let warmup = room.sun.filter(|_| published_main && pages.main_ready_once);
             for (id, page) in &mut pages.resident {
                 if page.assign(view, reactivated) {
                     pages.spatial.changed(*id);
                     for (entity, _, _) in page.draws.draws() {
-                        commands.entity(entity).insert(NoFrustumCulling);
+                        commands
+                            .entity(entity)
+                            .insert(NoFrustumCulling)
+                            .remove::<DirectionalShadowWarmup>();
+                    }
+                    if let Some(light) = warmup {
+                        let first = page.draws.static_draws.start;
+                        let count = page.draws.static_draws.counts.len();
+                        // Each rigid batch owns a conservative aggregate at its identity transform.
+                        for &(entity, _, _) in &page.draws.assets[first..first + count] {
+                            commands.entity(entity).insert(DirectionalShadowWarmup(
+                                DirectionalShadowView { camera, light },
+                            ));
+                        }
                     }
                 }
             }
@@ -2401,20 +2421,38 @@ fn pipeline_state_ready(state: &CachedPipelineState) -> Result<bool, String> {
 
 #[derive(SystemParam)]
 pub struct SunReadiness<'w, 's> {
-    lights: Query<'w, 's, (&'static MainEntity, &'static ExtractedDirectionalLight)>,
+    lights: Query<
+        'w,
+        's,
+        (
+            &'static MainEntity,
+            &'static ExtractedDirectionalLight,
+            Option<&'static RenderShadowMapVisibleEntities>,
+        ),
+    >,
     phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
     pending: Res<'w, PendingShadowQueues>,
+    specialized: Res<'w, SpecializedShadowMaterialPipelineCache>,
+    mesh_instances: Res<'w, RenderMeshInstances>,
+    material_instances: Res<'w, RenderMaterialInstances>,
+    materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
 }
 
 type ShadowCascade<'a> = (&'a BinnedRenderPhase<Shadow>, &'a ViewPendingQueues);
+
+struct SunCascade<'a> {
+    retained: RetainedViewEntity,
+    queue: ShadowCascade<'a>,
+    visible: Option<&'a RenderVisibleEntitiesClass>,
+}
 
 impl SunReadiness<'_, '_> {
     fn cascades(
         &self,
         sun: Entity,
         view: RoomView,
-    ) -> Option<impl Iterator<Item = Option<ShadowCascade<'_>>> + '_> {
-        let (_, light) = self.lights.iter().find(|(id, _)| id.id() == sun)?;
+    ) -> Option<impl Iterator<Item = Option<SunCascade<'_>>> + '_> {
+        let (_, light, visible) = self.lights.iter().find(|(id, ..)| id.id() == sun)?;
         if light.shadow_maps_enabled != view.shadows {
             return None;
         }
@@ -2426,7 +2464,16 @@ impl SunReadiness<'_, '_> {
         Some((0..count).map(move |index| {
             let retained =
                 RetainedViewEntity::new(sun.into(), Some(view.camera.into()), index as u32);
-            self.phases.get(&retained).zip(self.pending.get(&retained))
+            Some(SunCascade {
+                retained,
+                queue: self
+                    .phases
+                    .get(&retained)
+                    .zip(self.pending.get(&retained))?,
+                visible: visible
+                    .and_then(|views| views.subviews.get(&retained))
+                    .and_then(|(_, view)| view.get::<Mesh3d>()),
+            })
         }))
     }
 
@@ -2441,7 +2488,11 @@ impl SunReadiness<'_, '_> {
         };
         let mut batch_count = 0;
         for cascade in cascades {
-            let Some((phase, queue)) = cascade else {
+            let Some(SunCascade {
+                queue: (phase, queue),
+                ..
+            }) = cascade
+            else {
                 return Ok(None);
             };
             if !queue.current_frame.is_empty() {
@@ -2485,11 +2536,81 @@ impl SunReadiness<'_, '_> {
                     world.get::<RenderEntity>(entity).map(|render| render.id()),
                 )
             });
-            if !page_shadow_cascade_ready(cascade, draws, |id| pipeline_ready(pipelines, id))? {
+            if !page_shadow_cascade_ready(
+                cascade.queue,
+                draws,
+                |id| pipeline_ready(pipelines, id),
+                |main, render| {
+                    self.shadow_ready_without_bin(&cascade, main, render, world, pipelines)
+                },
+            )? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    fn shadow_ready_without_bin(
+        &self,
+        cascade: &SunCascade<'_>,
+        main: MainEntity,
+        render: Option<Entity>,
+        world: &World,
+        pipelines: &PipelineCache,
+    ) -> Result<bool, String> {
+        let entity = main.id();
+        let warm = world
+            .get::<DirectionalShadowWarmup>(entity)
+            .is_some_and(|warmup| {
+                cascade.retained.main_entity.id() == warmup.0.light
+                    && cascade
+                        .retained
+                        .auxiliary_entity
+                        .is_some_and(|eye| eye.id() == warmup.0.camera)
+            });
+        let visible = cascade.visible.is_some_and(|visible| {
+            visible.entity_pair_is_visible(render.unwrap_or(Entity::PLACEHOLDER), main)
+                || visible.entity_pair_is_visible(Entity::PLACEHOLDER, main)
+        });
+        if !warm && !visible {
+            return Ok(true);
+        }
+        if world.get::<NotShadowCaster>(entity).is_some() {
+            return Ok(true);
+        }
+        let Some((mesh, material)) = world
+            .get::<Mesh3d>(entity)
+            .zip(world.get::<MeshMaterial3d<StandardMaterial>>(entity))
+        else {
+            return Ok(false);
+        };
+        let material = material.id().untyped();
+        if self.mesh_instances.mesh_asset_id(main) != Some(mesh.id())
+            || self
+                .material_instances
+                .instances
+                .get(&main)
+                .map(|instance| instance.asset_id)
+                != Some(material)
+        {
+            return Ok(false);
+        }
+        let Some(material) = self.materials.get(material) else {
+            return Ok(false);
+        };
+        if !material.properties.shadows_enabled {
+            return Ok(true);
+        }
+        // A real caster needs a successful specialization even when the current
+        // frustum excludes it or a selected cut owns its physical contribution.
+        let Some(&(id, _, _)) = self
+            .specialized
+            .get(&cascade.retained)
+            .and_then(|view| view.get(&main))
+        else {
+            return Ok(false);
+        };
+        pipeline_ready(pipelines, id)
     }
 }
 
@@ -2497,6 +2618,7 @@ fn page_shadow_cascade_ready(
     (phase, queue): ShadowCascade<'_>,
     draws: impl Iterator<Item = (MainEntity, Option<Entity>)>,
     pipeline_ready: impl Fn(CachedRenderPipelineId) -> Result<bool, String>,
+    ready_without_bin: impl Fn(MainEntity, Option<Entity>) -> Result<bool, String>,
 ) -> Result<bool, String> {
     for (main, render) in draws {
         // GPU culling uses main-world identities with a placeholder render entity.
@@ -2505,11 +2627,11 @@ fn page_shadow_cascade_ready(
         {
             return Ok(false);
         }
-        // A culled/noncasting draw or a source covered by the selected atlas or
-        // forest cut may be absent from stock queueing entirely.
-        if let Some(batch) = phase.queued_batch(main)
-            && !pipeline_ready(batch.pipeline)?
-        {
+        let ready = match phase.queued_batch(main) {
+            Some(batch) => pipeline_ready(batch.pipeline)?,
+            None => ready_without_bin(main, render)?,
+        };
+        if !ready {
             return Ok(false);
         }
     }
@@ -2753,7 +2875,7 @@ pub fn gpu_readiness(
                                 page.confirm_ray(view, extracted_mesh);
                             }
                             for (entity, _, _) in page.draws.draws() {
-                                world.entity_mut(entity).remove::<NoFrustumCulling>();
+                                world.entity_mut(entity).remove::<(NoFrustumCulling, DirectionalShadowWarmup)>();
                             }
                             debug!(space = name, ?id, generation = ?room.root, "placement page GPU ready");
                         }
@@ -4100,13 +4222,24 @@ mod tests {
         let ready_page = || std::iter::once((ready_main, None));
         let waiting_page = || std::iter::once((waiting_main, Some(waiting_render)));
         let unexpected_pipeline = |_| panic!("no pipeline should be consulted");
+        let ready_without_bin = |_, _| Ok(true);
         assert!(
-            page_shadow_cascade_ready((&*phase, &queue), ready_page(), unexpected_pipeline)
-                .unwrap()
+            page_shadow_cascade_ready(
+                (&*phase, &queue),
+                ready_page(),
+                unexpected_pipeline,
+                ready_without_bin
+            )
+            .unwrap()
         );
         assert!(
-            !page_shadow_cascade_ready((&*phase, &queue), waiting_page(), unexpected_pipeline)
-                .unwrap()
+            !page_shadow_cascade_ready(
+                (&*phase, &queue),
+                waiting_page(),
+                unexpected_pipeline,
+                ready_without_bin
+            )
+            .unwrap()
         );
 
         queue.current_frame.remove(&waiting_pair);
@@ -4116,24 +4249,54 @@ mod tests {
             Ok(false)
         };
         assert!(
-            !page_shadow_cascade_ready((&*phase, &queue), waiting_page(), pending_pipeline)
-                .unwrap()
+            !page_shadow_cascade_ready(
+                (&*phase, &queue),
+                waiting_page(),
+                pending_pipeline,
+                ready_without_bin
+            )
+            .unwrap()
         );
         assert!(
-            page_shadow_cascade_ready((&*phase, &queue), waiting_page(), |_| Ok(true)).unwrap()
+            page_shadow_cascade_ready(
+                (&*phase, &queue),
+                waiting_page(),
+                |_| Ok(true),
+                ready_without_bin
+            )
+            .unwrap()
         );
 
         phase.remove(waiting_main);
         assert!(
-            page_shadow_cascade_ready((&*phase, &queue), waiting_page(), unexpected_pipeline)
-                .unwrap()
+            !page_shadow_cascade_ready(
+                (&*phase, &queue),
+                waiting_page(),
+                unexpected_pipeline,
+                |_, _| Ok(false)
+            )
+            .unwrap()
+        );
+        assert!(
+            page_shadow_cascade_ready(
+                (&*phase, &queue),
+                waiting_page(),
+                unexpected_pipeline,
+                ready_without_bin
+            )
+            .unwrap()
         );
         queue
             .current_frame
             .insert((Entity::PLACEHOLDER, ready_main));
         assert!(
-            !page_shadow_cascade_ready((&*phase, &queue), ready_page(), unexpected_pipeline)
-                .unwrap()
+            !page_shadow_cascade_ready(
+                (&*phase, &queue),
+                ready_page(),
+                unexpected_pipeline,
+                ready_without_bin
+            )
+            .unwrap()
         );
     }
 

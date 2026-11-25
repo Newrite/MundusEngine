@@ -46,6 +46,26 @@ pub struct DirectionalShadowView {
     pub light: Entity,
 }
 
+/// A rigid placement draw warming its color pipelines with `NoFrustumCulling`.
+/// The named directional view specializes the draw without forcing it into the cascade.
+#[derive(Component)]
+pub struct DirectionalShadowWarmup(pub DirectionalShadowView);
+
+impl DirectionalShadowWarmup {
+    pub(super) fn culls(
+        &self,
+        view: DirectionalShadowView,
+        bounds: &Aabb,
+        transform: &GlobalTransform,
+    ) -> bool {
+        self.0 == view
+            && transform.affine() == Affine3A::IDENTITY
+            && bounds.center.is_finite()
+            && bounds.half_extents.is_finite()
+            && bounds.half_extents.min_element() >= 0.0
+    }
+}
+
 /// Retained ordinary residuals for an exact scope membership revision.
 /// Obtain it from [`DirectionalShadowScopeReader::prepare`].
 #[derive(Clone)]
@@ -382,6 +402,7 @@ type CasterData = (
     Has<VisibilityRange>,
     Has<NoFrustumCulling>,
     Option<&'static DirectionalShadowCandidateOf>,
+    Option<&'static DirectionalShadowWarmup>,
 );
 
 type CasterFilter = (
@@ -521,7 +542,7 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
             return false;
         }
         let world = View {
-            camera: view.camera,
+            identity: view,
             mask,
             frusta,
             ranges,
@@ -742,7 +763,7 @@ impl PageVisibility<'_, '_> {
 }
 
 struct View<'a> {
-    camera: Entity,
+    identity: DirectionalShadowView,
     mask: &'a RenderLayers,
     frusta: &'a [Frustum],
     ranges: Option<&'a VisibleEntityRanges>,
@@ -751,7 +772,7 @@ struct View<'a> {
 impl View<'_> {
     fn admit(
         &self,
-        (entity, inherited, layers, aabb, transform, has_range, no_culling, _): Caster<'_>,
+        (entity, inherited, layers, aabb, transform, has_range, no_culling, _, warmup): Caster<'_>,
         cascades: impl IntoIterator<Item = usize>,
         output: &mut Visible,
         replay: Option<(&VisibleBounds, &[usize])>,
@@ -759,15 +780,18 @@ impl View<'_> {
         if !inherited.get()
             || !self.mask.intersects(layers.unwrap_or_default())
             || (has_range
-                && self
-                    .ranges
-                    .is_some_and(|ranges| !ranges.entity_is_in_range_of_view(entity, self.camera)))
+                && self.ranges.is_some_and(|ranges| {
+                    !ranges.entity_is_in_range_of_view(entity, self.identity.camera)
+                }))
         {
             return;
         }
         let bounds = aabb
             .zip(transform)
-            .filter(|_| !no_culling)
+            .filter(|(bounds, transform)| {
+                !no_culling
+                    || warmup.is_some_and(|warmup| warmup.culls(self.identity, bounds, transform))
+            })
             .map(|(aabb, transform)| (aabb, transform.affine()));
         let mut any = false;
         for cascade in cascades {
@@ -902,6 +926,54 @@ mod tests {
             .entities[&view.camera][cascade]
             .entities
             .contains(&caster)
+    }
+
+    #[test]
+    fn rigid_warmup_keeps_directional_geometry_culled_in_the_named_view() {
+        let mut app = app();
+        let camera = app.world_mut().spawn_empty().id();
+        let other_eye = app.world_mut().spawn_empty().id();
+        let sun = light(
+            &mut app,
+            [
+                (camera, vec![frustum(0.), frustum(20.)]),
+                (other_eye, vec![frustum(0.), frustum(20.)]),
+            ],
+        );
+        let view = DirectionalShadowView { camera, light: sun };
+        let other_view = DirectionalShadowView {
+            camera: other_eye,
+            light: sun,
+        };
+        let root = app.world_mut().spawn_empty().id();
+        let warming = caster(&mut app, root, 20.);
+        app.world_mut().entity_mut(warming).insert((
+            DirectionalShadowWarmup(view),
+            NoFrustumCulling,
+            GlobalTransform::IDENTITY,
+            Aabb {
+                center: Vec3A::new(20., 0., 0.),
+                half_extents: Vec3A::splat(0.25),
+            },
+        ));
+        let unbounded = caster(&mut app, root, 20.);
+        app.world_mut()
+            .entity_mut(unbounded)
+            .insert((DirectionalShadowWarmup(view), NoFrustumCulling))
+            .remove::<Aabb>();
+
+        app.update();
+        assert!(!visible(&app, view, 0, warming));
+        assert!(visible(&app, view, 1, warming));
+        assert!(visible(&app, other_view, 0, warming));
+        assert!(visible(&app, view, 0, unbounded));
+
+        let scope = prepare(&mut app, root, 2, []);
+        assert!(publish(&mut app, view, &scope));
+        app.update();
+        assert!(!visible(&app, view, 0, warming));
+        assert!(visible(&app, view, 1, warming));
+        assert!(visible(&app, view, 0, unbounded));
     }
 
     #[test]

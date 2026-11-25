@@ -399,6 +399,7 @@ pub fn update_views(
     stream.prepare_view(
         &pilot.space,
         surface.main_camera,
+        true,
         false,
         &lights,
         &mut commands,
@@ -409,6 +410,7 @@ pub fn update_views(
         stream.prepare_view(
             &c.target.space,
             surface.portal_camera,
+            false,
             !surface.active && c.visible,
             &lights,
             &mut commands,
