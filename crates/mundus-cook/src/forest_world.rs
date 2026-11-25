@@ -6,11 +6,13 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use mundus_cook::hlod::forest_packets::{self, ForestPacketPolicy};
+use mundus_cook::hlod::forest_tiers::canopy::ForestCanopyRecipe;
 use mundus_cook::hlod::forest_tiers::{self, ForestTierPolicy, ForestTierWork};
 use mundus_cook::source_provenance::AuthoringProvenance;
 use mundus_vfs::{Mount, PublishStats, Vfs, publish};
 use mundus_world::hlod::HlodRequest;
 use mundus_world::hlod::donors::DonorResolver;
+use mundus_world::hlod::forest_canopy::{FOREST_CANOPY_RECIPE_BYTES, FOREST_CANOPY_RECIPE_KEY};
 use mundus_world::hlod::forest_geometry::FOREST_RECIPE_BYTES;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::selection::HlodDistanceBands;
@@ -36,12 +38,21 @@ pub(super) fn stage_settings(
     let bands = read_settings(source, BANDS_KEY, BANDS_BYTES)?;
     HlodDistanceBands::from_bytes(&bands)?;
     let recipe = read_settings(source, RECIPE_KEY, FOREST_RECIPE_BYTES)?;
-    for (key, bytes) in [
+    let mut settings = vec![
         (forest_tiers::POLICY_KEY, tiers),
         (forest_packets::POLICY_KEY, packets),
         (BANDS_KEY, bands),
         (RECIPE_KEY, recipe),
-    ] {
+    ];
+    match read_settings(source, FOREST_CANOPY_RECIPE_KEY, FOREST_CANOPY_RECIPE_BYTES) {
+        Ok(bytes) => {
+            ForestCanopyRecipe::from_bytes(&bytes)?;
+            settings.push((FOREST_CANOPY_RECIPE_KEY, bytes));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    for (key, bytes) in settings {
         crate::staged_file(stage, key)?.write_all(&bytes)?;
         if let Some(provenance) = provenance {
             provenance.borrow_mut().observe_record(key, &bytes);

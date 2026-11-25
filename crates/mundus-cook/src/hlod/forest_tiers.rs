@@ -1,5 +1,7 @@
 //! Bounded forest tier cooking over current, authenticated 256 m pose slabs.
 
+pub mod canopy;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -229,6 +231,10 @@ impl ForestTierPolicy {
 
     pub fn max_rows_per_node(&self) -> u32 {
         self.limits.max_rows_per_node.get()
+    }
+
+    pub fn node_tier_grant(&self) -> NodeTierGrant {
+        self.limits.node_grant()
     }
 
     /// Ordered, deduplicated roots and local dependencies within the authored grant.
