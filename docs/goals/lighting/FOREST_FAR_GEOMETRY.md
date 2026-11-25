@@ -41,7 +41,7 @@ With the prepared packs above, run the reader test to check current catalog iden
 $env:MUNDUS_COASTAL_INPUTS = (Get-Location).Path
 $env:MUNDUS_FOREST_FAR_PACKS = (Resolve-Path $proof).Path
 cargo test -p mundus-world forest_geometry_reopens_current_packed_variants -- --ignored
-cargo test -p mundus-viewer packed_forest_mesh_is_shared_withdrawn_and_keeps_ordinary_lod2 -- --ignored
+cargo test -p mundus-viewer packed_forest_mesh_is_shared_reused_and_keeps_ordinary_lod2 -- --ignored
 ```
 
 ## Historical packed input proof
