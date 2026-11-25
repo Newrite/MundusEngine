@@ -4,7 +4,7 @@ Mundus is a Rust and Bevy engine for streaming and editing large, moddable world
 
 ## Build and run
 
-Use the Rust version in [rust-toolchain.toml](rust-toolchain.toml). Run from the workspace root. Interactive rendering requires a working wgpu adapter.
+Use the Rust version in [rust-toolchain.toml](rust-toolchain.toml). Run from the workspace root. On x64 Windows, Cargo uses the bundled LLVM linker alongside the MSVC libraries and Windows SDK. Interactive rendering requires a working wgpu adapter. [Cargo configuration](.cargo/config.toml)
 
 ```powershell
 cargo build --locked --workspace
