@@ -1,4 +1,4 @@
-//! One consumer's complete coverage choice for an authenticated forest tier.
+//! Authenticated forest tier footprints and preparation queries.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -12,7 +12,7 @@ use mundus_world::hlod::node_packet::tier::{
 };
 use mundus_world::hlod::selection::{
     HlodCoverage, HlodCoverageCheck, HlodCoverageReadiness, HlodCoverageReceipt, HlodDistance,
-    HlodDistanceBands, HlodFrontier,
+    HlodDistanceBands,
 };
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{Bounds, WorldError};
@@ -48,58 +48,6 @@ pub(crate) enum ForestBoundsVisibility {
     Outside,
     Intersecting,
     Inside,
-}
-
-pub(crate) struct ForestTierCandidate<'a> {
-    pub(crate) scope: ForestTierScope,
-    pub(crate) check: HlodCoverageCheck,
-    /// For a child request this proves the required footprint. The consumer's
-    /// token may describe the child's proxy or an already complete finer cut.
-    pub(crate) plan: &'a NodeTierPlan,
-}
-
-pub(crate) struct ForestTierReady<T> {
-    pub(crate) scope: ForestTierScope,
-    pub(crate) check: HlodCoverageCheck,
-    /// The consumer's exact prepared draw/frontier identity.
-    pub(crate) token: T,
-}
-
-impl<T> ForestTierReady<T> {
-    fn for_candidate(self, scope: ForestTierScope, check: HlodCoverageCheck) -> Option<T> {
-        (self.scope == scope && self.check == check).then_some(self.token)
-    }
-}
-
-pub(crate) struct ForestSpatialSelection<'a, T> {
-    pub(crate) cut: ForestSpatialCut<'a, T>,
-    pub(crate) prefetch: Option<ForestSpatialPrefetch>,
-}
-
-pub(crate) enum ForestSpatialCut<'a, T> {
-    /// No occupied slab can contribute to this consumer's view. Keep any retained
-    /// selection history for subsequent checks.
-    Outside,
-    /// The current authenticated recipe proves the entire node empty.
-    Empty,
-    /// Restore the current ordinary source as one complete cut. The caller
-    /// keeps any drawable prior cut until that restoration can swap atomically.
-    Source,
-    Proxy {
-        proxy: ForestTierProxy<'a>,
-        ready: T,
-    },
-    Children([ForestTierChild<T>; 4]),
-}
-
-pub(crate) struct ForestTierChild<T> {
-    pub(crate) node: HlodNode,
-    pub(crate) coverage: ForestChildCoverage<T>,
-}
-
-pub(crate) enum ForestChildCoverage<T> {
-    Empty,
-    Complete(T),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -239,112 +187,43 @@ impl<'a> ForestSpatialTiers<'a> {
         })
     }
 
-    /// Select a single complete cut of an authenticated 512 or 1024 m node.
-    /// Keep the current drawable cut until the returned cut can be applied
-    /// atomically. Each consumer supplies its own last applied coverage and
-    /// readiness tokens for the same view and placement generation. A ready
-    /// token covers all rows, even when this view culls some. Supply the eye and
-    /// classifier in the same world coordinates as the packet bounds.
-    pub(crate) fn select<T>(
+    /// Preparation demand for a visible upper tier queried from ordinary source coverage.
+    /// Empty child plans are already covered. Every nonempty alternative still needs
+    /// a draw receipt from the consumer before it can replace source coverage.
+    pub(crate) fn prefetch(
         self,
         node: HlodNode,
         eye: [f32; 3],
-        previous: HlodCoverage,
         classify: impl FnMut(Bounds) -> ForestBoundsVisibility,
-        mut ready: impl FnMut(ForestTierCandidate<'a>) -> Option<ForestTierReady<T>>,
-    ) -> Result<Option<ForestSpatialSelection<'a, T>>, WorldError> {
+    ) -> Option<ForestSpatialPrefetch> {
         if !matches!(node.level(), HlodLevel::Cell512 | HlodLevel::Cell1024) {
-            return Ok(None);
+            return None;
         }
-        let Some(plan) = self.plans.get(&node) else {
-            return Ok(None);
-        };
-        let Some(bounds) = plan.bounds() else {
-            return Ok(Some(ForestSpatialSelection {
-                cut: ForestSpatialCut::Empty,
-                prefetch: None,
-            }));
-        };
-        let Some(proxy) = self.proxy(node, classify) else {
-            return Ok(Some(ForestSpatialSelection {
-                cut: ForestSpatialCut::Outside,
-                prefetch: None,
-            }));
-        };
-        let children = node
-            .children()
-            .ok_or_else(|| invalid("coarse forest tier lacks its aligned children"))?;
-        let distance = HlodDistance::to_bounds(eye, bounds)?;
+        let proxy = self.proxy(node, classify)?;
+        let distance = HlodDistance::to_bounds(eye, proxy.plan.bounds()?).ok()?;
         let request = self.scope.request;
-        let mut proxy_ready = None;
-        let mut child_ready = children.map(|_| None);
-        let selection = self.index.bands.select(node, distance, previous, |check| {
-            let receipt = match check {
-                HlodCoverageCheck::Proxy(_) => {
-                    proxy_ready = ready(ForestTierCandidate {
-                        scope: self.scope,
-                        check,
-                        plan,
-                    })
-                    .and_then(|receipt| receipt.for_candidate(self.scope, check));
-                    proxy_ready
-                        .as_ref()
-                        .map(|_| HlodCoverageReceipt::Complete(request))
-                }
-                HlodCoverageCheck::Child(child) => children
-                    .iter()
-                    .position(|&node| node == child)
-                    .and_then(|index| {
-                        let plan = self.plans.get(&child)?;
-                        let (cover, receipt) = if plan.membership() == NodeChildMembership::Empty {
-                            (
-                                ForestChildCoverage::Empty,
-                                HlodCoverageReceipt::Empty(request),
-                            )
-                        } else {
-                            let token = ready(ForestTierCandidate {
-                                scope: self.scope,
-                                check,
-                                plan,
-                            })?
-                            .for_candidate(self.scope, check)?;
-                            (
-                                ForestChildCoverage::Complete(token),
-                                HlodCoverageReceipt::Complete(request),
-                            )
-                        };
-                        child_ready[index] = Some(ForestTierChild {
-                            node: child,
-                            coverage: cover,
-                        });
-                        Some(receipt)
-                    }),
-                HlodCoverageCheck::Source(_) => None,
-            };
-            HlodCoverageReadiness {
-                current: request,
-                receipt,
-            }
-        });
-        let cut = match selection.frontier {
-            HlodFrontier::Source => ForestSpatialCut::Source,
-            HlodFrontier::Proxy(_) => ForestSpatialCut::Proxy {
-                proxy,
-                ready: proxy_ready.ok_or_else(|| invalid("forest proxy receipt was lost"))?,
-            },
-            HlodFrontier::Children(_) => {
-                let [Some(a), Some(b), Some(c), Some(d)] = child_ready else {
-                    return Err(invalid("forest child receipts were incomplete"));
+        let selection = self
+            .index
+            .bands
+            .select(node, distance, HlodCoverage::Source, |check| {
+                let receipt = match check {
+                    HlodCoverageCheck::Child(child) => self
+                        .plans
+                        .get(&child)
+                        .filter(|plan| plan.membership() == NodeChildMembership::Empty)
+                        .map(|_| HlodCoverageReceipt::Empty(request)),
+                    _ => None,
                 };
-                ForestSpatialCut::Children([a, b, c, d])
-            }
-        };
-        let prefetch = match selection.prefetch {
+                HlodCoverageReadiness {
+                    current: request,
+                    receipt,
+                }
+            });
+        match selection.prefetch {
             Some(HlodCoverage::Proxy) => Some(ForestSpatialPrefetch::Proxy(node)),
-            Some(HlodCoverage::Children) => Some(ForestSpatialPrefetch::Children(children)),
+            Some(HlodCoverage::Children) => Some(ForestSpatialPrefetch::Children(node.children()?)),
             _ => None,
-        };
-        Ok(Some(ForestSpatialSelection { cut, prefetch }))
+        }
     }
 }
 
@@ -523,11 +402,6 @@ fn band_io(source: std::io::Error) -> WorldError {
 mod tests {
     use super::*;
 
-    const CURRENT: HlodRequest = HlodRequest {
-        source_generation: 3,
-        sequence: 2,
-    };
-
     fn bounds(x: [f32; 2], height: f32) -> Bounds {
         Bounds {
             min: [x[0], 0., 0.],
@@ -580,42 +454,6 @@ mod tests {
         assert_eq!(whole.slab_mask, footprint.occupied);
         assert_eq!(whole.partial_mask, 0);
         assert_eq!(visits, 1);
-    }
-
-    #[test]
-    fn readiness_tokens_require_the_current_scope_and_exact_frontier() {
-        let node = HlodNode::new(HlodLevel::Cell1024, [-2, 3]).unwrap();
-        let scope = ForestTierScope {
-            room: Entity::PLACEHOLDER,
-            authority: [1; 32],
-            request: CURRENT,
-            geometry_manifest: ResourceFingerprint {
-                len: 1,
-                digest: [2; 32],
-            },
-        };
-        let check = HlodCoverageCheck::Proxy(node);
-        let token = |scope, check| ForestTierReady {
-            scope,
-            check,
-            token: 42,
-        };
-        assert_eq!(token(scope, check).for_candidate(scope, check), Some(42));
-        let stale = ForestTierScope {
-            request: HlodRequest {
-                source_generation: 2,
-                ..CURRENT
-            },
-            ..scope
-        };
-        assert_eq!(token(stale, check).for_candidate(scope, check), None);
-        let wrong_source = ForestTierScope {
-            authority: [3; 32],
-            ..scope
-        };
-        assert_eq!(token(wrong_source, check).for_candidate(scope, check), None);
-        let wrong_cut = HlodCoverageCheck::Child(node.children().unwrap()[0]);
-        assert_eq!(token(scope, wrong_cut).for_candidate(scope, check), None);
     }
 
     #[test]

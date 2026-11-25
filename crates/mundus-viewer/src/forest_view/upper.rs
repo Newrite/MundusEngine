@@ -30,7 +30,7 @@ use mundus_world::{
             NodePacket, NodePacketBucket,
             tier::{NodeTierBinding, NodeTierPayload, NodeTierPlan, NodeTierRun, NodeTierSlab},
         },
-        selection::{HlodCoverage, HlodDistance},
+        selection::HlodDistance,
     },
 };
 
@@ -435,7 +435,10 @@ fn bind_run(
     Some(((key, material_from_bucket(bucket, index)?), rows))
 }
 
-pub(super) fn material_from_bucket(bucket: &NodePacketBucket, index: &SceneIndex) -> Option<Material> {
+pub(super) fn material_from_bucket(
+    bucket: &NodePacketBucket,
+    index: &SceneIndex,
+) -> Option<Material> {
     if matches!(bucket.alpha, BaseAlpha::Blend { .. }) {
         return None;
     }
@@ -573,10 +576,10 @@ fn observe(
                 enter,
                 stay,
                 visibility: layout.visibility(spatial, frustum, &geometry),
-                prefetch: spatial.select::<()>(
-                    layout.node, transform.translation().to_array(), HlodCoverage::Source,
-                    |bounds| classify(frustum, bounds), |_| None,
-                ).ok().flatten().and_then(|selected| selected.prefetch),
+                prefetch: spatial.prefetch(
+                    layout.node, transform.translation().to_array(),
+                    |bounds| classify(frustum, bounds),
+                ),
             };
             if *previous != Some(projected) {
                 *previous = Some(projected);

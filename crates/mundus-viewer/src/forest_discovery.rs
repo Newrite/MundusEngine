@@ -33,47 +33,11 @@ pub(crate) enum ForestDiscoveryIntent {
     Prefetch,
 }
 
-pub(crate) struct ForestDiscoveryCandidate<'a> {
+pub(crate) struct ForestDiscoveryCandidate {
     pub(crate) node: HlodNode,
     pub(crate) bounds: Bounds,
     pub(crate) distance: HlodDistance,
     pub(crate) intent: ForestDiscoveryIntent,
-    pub(crate) source: ForestDiscoverySource<'a>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ForestDiscoverySource<'a> {
-    index: &'a ForestDiscovery,
-    node: HlodNode,
-    pub(crate) rows_upper_bound: u64,
-    pub(crate) source_bytes: u64,
-}
-
-pub(crate) struct ForestDiscoverySlab<'a> {
-    pub(crate) node: HlodNode,
-    pub(crate) bounds: Option<Bounds>,
-    /// Ordered category-bearing shards in the exact current index. Mixed shards
-    /// include other bases. A missing descriptor is never a draw readiness receipt.
-    pub(crate) shards: &'a [PlacementPageId],
-    pub(crate) rows_upper_bound: u64,
-    pub(crate) source_bytes: u64,
-}
-
-impl<'a> ForestDiscoverySource<'a> {
-    /// All canonical storage cells in packet order, including empty bindings the
-    /// existing packet authority must authenticate before a cut can be applied.
-    pub(crate) fn slabs(self) -> impl Iterator<Item = ForestDiscoverySlab<'a>> {
-        slab_nodes(self.node).map(move |node| {
-            let source = self.index.nodes.get(&node);
-            ForestDiscoverySlab {
-                node,
-                bounds: source.map(|source| source.bounds),
-                shards: source.map_or(&[], |source| &self.index.shards[source.shards.clone()]),
-                rows_upper_bound: source.map_or(0, |source| source.rows_upper_bound),
-                source_bytes: source.map_or(0, |source| source.source_bytes),
-            }
-        })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -117,14 +81,15 @@ struct NodeSource {
     // Populated only for canonical 256 m cells. Coarse nodes reuse these ranges.
     shards: Range<usize>,
     rows_upper_bound: u64,
-    source_bytes: u64,
 }
 
 impl NodeSource {
-    fn add(&mut self, bounds: Bounds, rows: u64, bytes: u64) -> Result<(), WorldError> {
+    fn add(&mut self, bounds: Bounds, rows: u64) -> Result<(), WorldError> {
         self.bounds = union(self.bounds, bounds);
-        self.rows_upper_bound = checked_sum(self.rows_upper_bound, rows)?;
-        self.source_bytes = checked_sum(self.source_bytes, bytes)?;
+        self.rows_upper_bound = self
+            .rows_upper_bound
+            .checked_add(rows)
+            .ok_or_else(overflow)?;
         Ok(())
     }
 }
@@ -154,14 +119,10 @@ impl ForestDiscovery {
             request,
             bands,
             pages.pages().iter().filter_map(|page| {
-                page.bases.iter().any(|base| bases.contains(base)).then(|| {
-                    (
-                        page.id,
-                        page.bounds,
-                        page.placement_count as u64,
-                        page.byte_len(),
-                    )
-                })
+                page.bases
+                    .iter()
+                    .any(|base| bases.contains(base))
+                    .then_some((page.id, page.bounds, page.placement_count as u64))
             }),
         )
     }
@@ -171,7 +132,7 @@ impl ForestDiscovery {
         authority: [u8; 32],
         request: HlodRequest,
         bands: HlodDistanceBands,
-        shards: impl IntoIterator<Item = (PlacementPageId, Bounds, u64, u64)>,
+        shards: impl IntoIterator<Item = (PlacementPageId, Bounds, u64)>,
     ) -> Result<Self, WorldError> {
         let mut index = Self {
             fingerprint,
@@ -183,7 +144,7 @@ impl ForestDiscovery {
             roots: Vec::new(),
             cursor_identity: Arc::new(()),
         };
-        for (id, bounds, rows, bytes) in shards {
+        for (id, bounds, rows) in shards {
             let cell = HlodNode::new(HlodLevel::Cell256, id.cell)?;
             let ordinal = index.shards.len();
             index.shards.push(id);
@@ -192,9 +153,8 @@ impl ForestDiscovery {
                     bounds,
                     shards: ordinal..ordinal,
                     rows_upper_bound: 0,
-                    source_bytes: 0,
                 });
-                source.add(bounds, rows, bytes)?;
+                source.add(bounds, rows)?;
                 if node == cell {
                     source.shards.end = index.shards.len();
                 }
@@ -241,7 +201,7 @@ impl ForestDiscovery {
         budget: ForestDiscoveryBudget,
         mut visible: impl FnMut(Bounds) -> bool,
         mut previous: impl FnMut(HlodNode) -> HlodCoverage,
-        mut visit: impl FnMut(ForestDiscoveryCandidate<'_>) -> bool,
+        mut visit: impl FnMut(ForestDiscoveryCandidate) -> bool,
     ) -> Result<ForestDiscoveryQuery, WorldError> {
         if !eye.into_iter().all(f32::is_finite) {
             return Err(WorldError::Invalid(
@@ -302,7 +262,7 @@ impl ForestDiscovery {
         eye: [f32; 3],
         budget: ForestDiscoveryBudget,
         mut visible: impl FnMut(Bounds) -> bool,
-        mut visit: impl FnMut(ForestDiscoveryCandidate<'_>, u64),
+        mut visit: impl FnMut(ForestDiscoveryCandidate, u64),
     ) -> Result<ForestDiscoveryQuery, WorldError> {
         if !eye.into_iter().all(f32::is_finite) {
             return Err(WorldError::Invalid(
@@ -389,7 +349,7 @@ impl ForestDiscovery {
         max_rows: u64,
         mut visible: impl FnMut(Bounds) -> bool,
         mut ready: impl FnMut(PlacementPageId) -> bool,
-        mut visit: impl FnMut(ForestDiscoveryCandidate<'_>, u64),
+        mut visit: impl FnMut(ForestDiscoveryCandidate, u64),
     ) {
         let mut slabs = BTreeMap::new();
         for slab in slab_nodes(root) {
@@ -471,7 +431,7 @@ impl ForestDiscovery {
         cursor: &mut ForestDiscoveryCursor,
         visible: &mut impl FnMut(Bounds) -> bool,
         previous: &mut impl FnMut(HlodNode) -> HlodCoverage,
-        visit: &mut impl FnMut(ForestDiscoveryCandidate<'_>) -> bool,
+        visit: &mut impl FnMut(ForestDiscoveryCandidate) -> bool,
     ) -> Result<bool, WorldError> {
         let source = &self.nodes[&node];
         if !visible(source.bounds) {
@@ -552,19 +512,13 @@ impl ForestDiscovery {
         node: HlodNode,
         intent: ForestDiscoveryIntent,
         distance: HlodDistance,
-    ) -> ForestDiscoveryCandidate<'_> {
+    ) -> ForestDiscoveryCandidate {
         let source = &self.nodes[&node];
         ForestDiscoveryCandidate {
             node,
             bounds: source.bounds,
             distance,
             intent,
-            source: ForestDiscoverySource {
-                index: self,
-                node,
-                rows_upper_bound: source.rows_upper_bound,
-                source_bytes: source.source_bytes,
-            },
         }
     }
 }
@@ -631,10 +585,6 @@ fn union(a: Bounds, b: Bounds) -> Bounds {
         min: std::array::from_fn(|axis| a.min[axis].min(b.min[axis])),
         max: std::array::from_fn(|axis| a.max[axis].max(b.max[axis])),
     }
-}
-
-fn checked_sum(left: u64, right: u64) -> Result<u64, WorldError> {
-    left.checked_add(right).ok_or_else(overflow)
 }
 
 fn overflow() -> WorldError {

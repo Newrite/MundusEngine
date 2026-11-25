@@ -861,7 +861,7 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn directional(candidate: super::ForestDiscoveryCandidate<'_>, directional_rows: u64) -> Self {
+    fn directional(candidate: super::ForestDiscoveryCandidate, directional_rows: u64) -> Self {
         Self {
             request: ForestTierRequest {
                 node: candidate.node,
@@ -907,7 +907,7 @@ impl Scan {
             max_visits: grant.saturating_mul(VISITS_PER_NODE_PER_UPDATE),
             max_candidates: max_candidates.saturating_sub(self.candidates.len()),
         };
-        let mut push = |candidate: super::ForestDiscoveryCandidate<'_>, directional_rows| {
+        let mut push = |candidate: super::ForestDiscoveryCandidate, directional_rows| {
             let intent = if candidate.intent == ForestDiscoveryIntent::Prefetch {
                 ForestTierIntent::Prefetch
             } else {

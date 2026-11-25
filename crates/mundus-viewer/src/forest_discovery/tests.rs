@@ -8,7 +8,7 @@ const BUDGET: ForestDiscoveryBudget = ForestDiscoveryBudget {
     max_candidates: 16,
 };
 
-type Shard = (PlacementPageId, Bounds, u64, u64);
+type Shard = (PlacementPageId, Bounds, u64);
 
 fn shard(cell: [i128; 2], shard: u64, min_x: f32, max_x: f32) -> Shard {
     (
@@ -18,7 +18,6 @@ fn shard(cell: [i128; 2], shard: u64, min_x: f32, max_x: f32) -> Shard {
             max: [max_x, 20.0, 1.0],
         },
         4,
-        128,
     )
 }
 
@@ -134,12 +133,11 @@ fn preserves_canonical_shards_and_negative_root_order() {
                 assert_eq!(candidate.node, HlodNode::new(Cell1024, [-1, -1]).unwrap());
                 assert_eq!(candidate.intent, Current);
                 assert_eq!(candidate.bounds, union(first.1, last.1));
-                assert_eq!(candidate.source.rows_upper_bound, 12);
-                assert_eq!(candidate.source.source_bytes, 384);
-                let slabs = candidate.source.slabs().collect::<Vec<_>>();
-                assert_eq!(slabs.len(), 16);
+                let source = &index.nodes[&candidate.node];
+                assert_eq!(source.rows_upper_bound, 12);
+                let slabs = slab_nodes(candidate.node).collect::<Vec<_>>();
                 assert_eq!(
-                    slabs.iter().map(|slab| slab.node.xz()).collect::<Vec<_>>(),
+                    slabs.iter().map(|slab| slab.xz()).collect::<Vec<_>>(),
                     [
                         [-4, -4],
                         [-4, -3],
@@ -159,15 +157,16 @@ fn preserves_canonical_shards_and_negative_root_order() {
                         [-1, -1],
                     ],
                 );
-                assert_eq!(slabs[0].bounds, Some(union(first.1, second.1)));
-                assert_eq!(slabs[0].shards, [first.0, second.0]);
-                assert_eq!(slabs[0].rows_upper_bound, 8);
-                assert_eq!(slabs[0].source_bytes, 256);
-                assert_eq!(slabs[15].shards, [last.0]);
+                let first_slab = &index.nodes[&slabs[0]];
+                assert_eq!(first_slab.bounds, union(first.1, second.1));
+                assert_eq!(index.shards[first_slab.shards.clone()], [first.0, second.0]);
+                assert_eq!(first_slab.rows_upper_bound, 8);
+                let last_slab = &index.nodes[&slabs[15]];
+                assert_eq!(index.shards[last_slab.shards.clone()], [last.0]);
                 assert!(
                     slabs[1..15]
                         .iter()
-                        .all(|slab| slab.shards.is_empty() && slab.bounds.is_none())
+                        .all(|slab| !index.nodes.contains_key(slab))
                 );
                 true
             },
@@ -330,7 +329,7 @@ fn budgeted_walk_resumes_in_deterministic_order_and_restarts_for_a_new_index() {
 #[test]
 fn rejects_overflow_and_nonfinite_view_positions() {
     let mut first = shard([0, 0], 0, 0.0, 10.0);
-    first.3 = u64::MAX;
+    first.2 = u64::MAX;
     assert!(index([first, shard([0, 0], 1, 0.0, 10.0)]).is_err());
     let empty = index([]).unwrap();
     assert!(
