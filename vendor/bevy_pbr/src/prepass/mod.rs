@@ -102,10 +102,12 @@ impl Plugin for PrepassPipelinePlugin {
             )
             .add_systems(
                 Render,
-                prepare_prepass_view_bind_group.in_set(RenderSystems::PrepareBindGroups),
-                prepare_no_motion_prepass_view_bind_group
-                    .after(bevy_render::view::prepare_view_uniforms)
-                    .before(RenderSystems::Queue),
+                (
+                    prepare_prepass_view_bind_group.in_set(RenderSystems::PrepareBindGroups),
+                    prepare_no_motion_prepass_view_bind_group
+                        .after(bevy_render::view::prepare_view_uniforms)
+                        .before(RenderSystems::Queue),
+                ),
             )
             .init_gpu_resource::<SpecializedMeshPipelines<PrepassPipelineSpecializer>>();
     }
