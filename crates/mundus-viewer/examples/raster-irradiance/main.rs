@@ -109,7 +109,7 @@ fn retire_overlap(
     request: Res<RetireOverlap>,
     images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
-    pipeline: Res<retire::Retire>,
+    pipeline: Res<retire::AtlasFill>,
     mut ctx: bevy::render::renderer::RenderContext,
     mut retired: Local<bool>,
 ) {

@@ -3,6 +3,7 @@ use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     camera::{RenderTarget, ScalingMode, primitives::Aabb},
     core_pipeline::{Core3d, Core3dSystems},
+    diagnostic::FrameCount,
     light::CascadeShadowConfigBuilder,
     math::Affine3A,
     pbr::{
@@ -297,6 +298,7 @@ fn setup(
 }
 
 fn choose_lod(
+    frame: Res<FrameCount>,
     source: Option<Res<Sources>>,
     views: Query<(Entity, &ExtractedView), With<bevy::pbr::ShadowView>>,
     mut lods: ResMut<StaticMeshShadowLods>,
@@ -312,12 +314,13 @@ fn choose_lod(
             .then_some(id)
         })
     });
-    lods.begin(view);
-    if let Some(source) = source.filter(|_| view.is_some()) {
+    lods.begin(frame.0, view);
+    if let (Some(source), Some(view)) = (source, view) {
         // Deliberately exercise one compatible stock substitution in this fixture.
         lods.try_insert(
-            source.mesh[1].id(),
-            source.mesh[2].id(),
+            view,
+            source.mesh[SOURCE_TIERS[1]].id(),
+            source.mesh[EFFECTIVE_TIERS[1]].id(),
             &meshes,
             &allocator,
         );
