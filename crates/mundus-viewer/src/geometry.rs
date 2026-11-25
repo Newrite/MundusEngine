@@ -1049,16 +1049,15 @@ impl MeshStream {
             0
         };
         let mut waiting_for_coarse = false;
-        let mut attempted_shadow_prefetch = false;
+        let mut attempted_caster_geometry = false;
         let mut free = self.free_gpu_bytes();
         for ((_, _, slot), d, current) in order.into_iter().skip(managed_coverage) {
-            // All cold requests are ordered before covered detail. Give a
-            // current shadow caster a chance before color refinements fill
-            // the remaining ordinary preparation slots.
-            if current.is_some() && !attempted_shadow_prefetch {
-                attempted_shadow_prefetch = true;
+            // Cold coverage gets first use of the shared workers and leases.
+            // Give current caster geometry a turn before covered refinement.
+            if current.is_some() && !attempted_caster_geometry {
+                attempted_caster_geometry = true;
                 if !waiting_for_coarse && !self.ready_deferred {
-                    self.schedule_shadow_with_budget(free, budget);
+                    self.schedule_caster_geometry(budget);
                     free = self.free_gpu_bytes();
                 }
             }
@@ -1284,9 +1283,14 @@ impl MeshStream {
                 return;
             }
         }
-        if !attempted_shadow_prefetch && !waiting_for_coarse && !self.ready_deferred {
-            self.schedule_shadow_with_budget(free, budget);
+        if !attempted_caster_geometry && !waiting_for_coarse && !self.ready_deferred {
+            self.schedule_caster_geometry(budget);
         }
+    }
+
+    fn schedule_caster_geometry(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
+        self.schedule_shadow_with_budget(self.free_gpu_bytes(), budget);
+        self.schedule_forest_geometry(budget);
     }
 
     fn still_needs_coverage(&self, tier: Tier) -> bool {
@@ -1682,7 +1686,6 @@ pub fn update(
     }
     if geometry.memory_coverage.is_empty() {
         geometry.schedule_main_detail(&mut budget);
-        geometry.schedule_forest_geometry(&mut budget);
     }
     // Small cold reads can finish during binding and reach this frame's extract.
     if let Err(err) = geometry.poll_with_budget(

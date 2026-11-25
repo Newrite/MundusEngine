@@ -118,6 +118,20 @@ impl MeshStream {
     ) -> io::Result<()> {
         let wanted = self.resolve_forest_demand(tiers)?;
         if let Some(forest) = &mut self.forest {
+            if wanted != forest.upper_wanted
+                && bevy::log::tracing::enabled!(bevy::log::Level::DEBUG)
+            {
+                let ordinary_meshes = self.index.meshes.len();
+                let describe = |tier: &Tier| {
+                    let mesh = &forest.catalog.assets()[tier.slot - ordinary_meshes].mesh;
+                    (mesh.id.as_str(), tier.level)
+                };
+                debug!(
+                    added = ?wanted.difference(&forest.upper_wanted).map(describe).collect::<Vec<_>>(),
+                    withdrawn = ?forest.upper_wanted.difference(&wanted).map(describe).collect::<Vec<_>>(),
+                    "forest runtime mesh tier demand changed"
+                );
+            }
             forest.upper_wanted = wanted;
         }
         Ok(())
@@ -125,7 +139,10 @@ impl MeshStream {
 
     pub(crate) fn upper_forest_geometry_preparing(&self) -> bool {
         self.forest.as_ref().is_some_and(|forest| {
-            forest.upper_wanted.iter().any(|tier| self.jobs.contains_key(tier))
+            forest
+                .upper_wanted
+                .iter()
+                .any(|tier| self.jobs.contains_key(tier))
         })
     }
 
@@ -317,7 +334,15 @@ impl MeshStream {
                 .then_some((tier, range))
             });
         if let Some((tier, range)) = tier {
-            let _ = budget.run(|| Some(self.start(tier, tier.level, Owner::Forest, range)));
+            if budget.run(|| Some(self.start(tier, tier.level, Owner::Forest, range))) == Some(true)
+            {
+                debug!(
+                    mesh = %self.asset(tier.slot).id,
+                    level = tier.level,
+                    generation = self.generation,
+                    "forest mesh tier worker admitted"
+                );
+            }
         }
     }
 }
@@ -331,12 +356,90 @@ impl ForestMeshes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::UploadState;
+    use crate::geometry::{Demand, ManagedMeshPriority, UploadState};
     use bevy::tasks::{IoTaskPool, TaskPool};
     use mundus_vfs::{Mount, Vfs};
     use mundus_world::WORLD_INDEX_KEY;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    #[ignore = "requires a packed expanded Coastal world with current far-forest assets"]
+    fn current_forest_progress_follows_cold_coverage_and_precedes_covered_refinements() {
+        let path = PathBuf::from(
+            std::env::var_os("MUNDUS_FOREST_ADMISSION_PACK").expect("expanded Coastal pack"),
+        );
+        let vfs = Arc::new(Vfs::new(vec![Mount::packed(&path).unwrap()]));
+        let index = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        IoTaskPool::get_or_init(TaskPool::default);
+        for covered in [false, true] {
+            let catalog = ForestGeometry::open(
+                vfs.clone(),
+                index.clone(),
+                "forest-far",
+                "settings/forest-far-lods.json",
+                1 << 20,
+            )
+            .unwrap()
+            .unwrap();
+            let (_, memory) = crate::memory::install(&mut App::new(), Default::default());
+            let mut stream =
+                MeshStream::new(vfs.clone(), index.clone(), default(), Duration::ZERO, None)
+                    .unwrap()
+                    .with_memory(memory);
+            stream.install_forest_geometry(catalog).unwrap();
+            stream.max_buffer_size = Some(u64::MAX);
+            let (forest, _) = stream
+                .forest_geometry_variant("valley-oak-crown", HlodLevel::Cell512)
+                .unwrap();
+            stream.set_upper_forest_geometry_demand([forest]).unwrap();
+            let preparation_slots = stream.mesh_start_room(ManagedMeshPriority::Coverage);
+            let ordinary: Vec<_> = index
+                .meshes
+                .iter()
+                .enumerate()
+                .filter(|(_, asset)| asset.skin.is_none() && asset.lods.len() > 1)
+                .take(preparation_slots + 1)
+                .map(|(slot, _)| slot)
+                .collect();
+            assert_eq!(ordinary.len(), preparation_slots + 1);
+            let mut meshes = Assets::default();
+            for slot in ordinary {
+                stream.demand.insert(
+                    slot,
+                    Demand {
+                        main: Some(0),
+                        ..default()
+                    },
+                );
+                if covered {
+                    stream.confirm_test_lod(&mut meshes, slot, stream.coarse(slot));
+                }
+            }
+            stream.schedule();
+            if covered {
+                let job = &stream.jobs[&forest.tier];
+                assert_eq!(job.allocation.owner, Owner::Forest);
+                assert_eq!(job.admission_priority, ManagedMeshPriority::Ordinary);
+                assert!(
+                    stream
+                        .jobs
+                        .values()
+                        .all(|other| job.allocation.generation <= other.allocation.generation)
+                );
+                assert_eq!(stream.jobs.len(), preparation_slots - 1);
+            } else {
+                assert!(!stream.jobs.contains_key(&forest.tier));
+                assert_eq!(stream.jobs.len(), preparation_slots);
+                assert!(
+                    stream
+                        .jobs
+                        .values()
+                        .all(|job| job.admission_priority == ManagedMeshPriority::Coverage)
+                );
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires the Coastal packs and the regenerated recipe and far-geometry overlays"]
