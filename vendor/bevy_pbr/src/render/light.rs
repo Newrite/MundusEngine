@@ -3423,6 +3423,62 @@ fn view_shadow_pass<const IS_LATE: bool>(
                 .prepare(world, view_light_entity, shadow_phase, static_depth.map(|(seed, _)| &*seed.covered))
         })
         .flatten();
+    // Inspect phase membership only for the requested, actually selected physical pass.
+    let fragment_sample = world
+        .get_resource::<super::ShadowFragmentProbe>()
+        .and_then(|probe| {
+            if IS_LATE
+                || probe.cascade != extracted_light_view.retained_view_entity.subview_index
+                || extracted_light_view
+                    .retained_view_entity
+                    .auxiliary_entity
+                    .map(|e| e.id())
+                    != Some(probe.eye)
+                || world.resource::<FrameCount>().0 != probe.frame
+            {
+                return None;
+            }
+            let view = crate::ShadowOverlayView::current(world, view_light_entity)?;
+            if !probe.matches(&view) {
+                return None;
+            }
+            let raster = match footprint {
+                Footprint::Full => [0, 0, view.size[0], view.size[1]],
+                Footprint::Scissor(rect) => rect.to_array(),
+                Footprint::ClearOnly => [0; 4],
+            };
+            let overlap = world.contains_resource::<RawGpuPassSpans>()
+                || observed_view.is_some()
+                || retention.is_some()
+                || world.contains_resource::<ShadowPassTimeProbe>()
+                || world
+                    .get_resource::<ShadowDepthSeedOmissions>()
+                    .is_some_and(|plan| plan.view.view == view_light_entity);
+            let invalid = if overlap {
+                Some("overlapping_observer")
+            } else if !clear || occlusion_culling || raster[2] == 0 || raster[3] == 0 {
+                Some("unsupported_shadow_raster")
+            } else {
+                None
+            };
+            let classes = invalid
+                .is_none()
+                .then(|| super::shadow_fragments::classes(world, shadow_phase))
+                .flatten();
+            let query = (probe.begin)(
+                world,
+                &view,
+                raster,
+                forest.is_some(),
+                static_depth.is_some(),
+                invalid.or_else(|| classes.is_none().then_some("unverified_phase_membership")),
+            )?;
+            Some((
+                view,
+                bevy_render::render_phase::FragmentSegments::new(query, classes?),
+                probe.finish,
+            ))
+        });
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(&view_light.pass_name),
         color_attachments: &[],
@@ -3437,7 +3493,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
-    let pass_span = diagnostics.map(|recorder| {
+    // Pipeline statistics cannot nest. Only the sampled pass uses this query set.
+    let pass_span = diagnostics.filter(|_| fragment_sample.is_none()).map(|recorder| {
         let name = match footprint {
             Footprint::Full if static_depth.is_some() => format!("{}_cached", view_light.pass_name),
             Footprint::Scissor(_) if static_depth.is_some() => format!("{}_mirror_scissor_cached", view_light.pass_name),
@@ -3475,6 +3532,12 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if measure_commands {
         render_pass.start_draw_census();
     }
+    // An optional static depth seed has already been issued. It is a known
+    // fullscreen depth restore, excluded from both mask commands and intervals.
+    let fragment_receipt = fragment_sample.map(|(view, segments, finish)| {
+        render_pass.start_fragment_segments(segments);
+        (view, finish)
+    });
     let defer_pipeline = !IS_LATE
         && !occlusion_culling
         && world
@@ -3601,6 +3664,11 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if defer_pipeline {
         render_pass.end_pipeline_deferral();
     }
+    let fragment_receipt = fragment_receipt.and_then(|(view, finish)| {
+        render_pass
+            .finish_fragment_segments()
+            .map(|counts| (view, finish, counts))
+    });
     let counts = measure_commands
         .then(|| render_pass.end_draw_census())
         .flatten();
@@ -3641,6 +3709,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
     drop(render_pass);
+    if let Some((view, finish, counts)) = fragment_receipt {
+        finish(world, &view, counts, result.is_ok(), ctx);
+    }
     if result.is_ok() && let Some(forest) = &forest {
         ctx.command_encoder().on_submitted_work_done(forest.completion());
     }

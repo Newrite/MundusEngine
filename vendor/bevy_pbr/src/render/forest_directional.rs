@@ -423,6 +423,7 @@ impl PreparedForestDirectional<'_> {
             omitted += usize::from(covered);
             ControlFlow::Continue(!covered)
         });
+        pass.begin_fragment_proxy_suffix();
         for draw in &self.draws {
             draw.record(&self.replay, pass);
         }

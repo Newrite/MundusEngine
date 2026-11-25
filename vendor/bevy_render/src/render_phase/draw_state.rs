@@ -15,6 +15,8 @@ use wgpu::{IndexFormat, QuerySet, RenderPass};
 #[cfg(feature = "detailed_trace")]
 use bevy_log::trace;
 
+mod fragment_counts;
+pub use fragment_counts::{FragmentClasses, FragmentCounts, FragmentSegments};
 mod pipeline_binding;
 use pipeline_binding::PipelineBinding;
 
@@ -143,6 +145,7 @@ pub struct DrawCommandCensus {
     pub replay_view_binds: u64,
     pub replay_draws: u64,
     pub replay_draw_tags: u8,
+    fragment_segments: Option<Box<FragmentSegments>>,
     replay_item: Option<(CachedRenderPipelineId, RenderPipelineId, u8)>,
 }
 
@@ -160,6 +163,7 @@ impl Default for DrawCommandCensus {
             replay_view_binds: 0,
             replay_draws: 0,
             replay_draw_tags: 0,
+            fragment_segments: None,
             replay_item: None,
         }
     }
@@ -243,10 +247,30 @@ impl<'a> TrackedRenderPass<'a> {
         self.draw_census.take().map(|census| *census)
     }
 
+    /// Attach disjoint statistics intervals to the actual draws of a sampled pass.
+    pub fn start_fragment_segments(&mut self, segments: FragmentSegments) {
+        let census = self.draw_census.get_or_insert_with(Box::default);
+        census.fragment_segments = Some(Box::new(segments));
+    }
+
+    pub fn begin_fragment_proxy_suffix(&mut self) {
+        if let Some(segments) = self.draw_census.as_mut().and_then(|census|census.fragment_segments.as_mut()) {
+            segments.proxy_suffix(&mut self.pass);
+        }
+    }
+
+    pub fn finish_fragment_segments(&mut self) -> Option<FragmentCounts> {
+        let segments = self.draw_census.as_mut()?.fragment_segments.take()?;
+        Some(segments.finish(&mut self.pass))
+    }
+
     #[inline]
     fn observe_draw(&mut self, direct: Option<[u32; 6]>) {
         self.flush_pending_pipeline();
         if let Some(census) = self.draw_census.as_mut() {
+            if let Some(segments) = &mut census.fragment_segments {
+                segments.draw(&mut self.pass, self.state.pipeline, direct.is_some());
+            }
             census.draws += 1;
             if let Some((id, physical, tag)) = census.replay_item
                 && self.state.is_pipeline_set(physical)
@@ -275,6 +299,9 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn wgpu_pass(&mut self) -> &mut RenderPass<'a> {
         self.keep_pipeline_immediate();
         if let Some(census) = self.draw_census.as_mut() {
+            if let Some(segments) = &mut census.fragment_segments {
+                segments.unknown_raw(&mut self.pass);
+            }
             census.raw_accesses += 1;
         }
         self.state.reset_tracking();

@@ -1,3 +1,5 @@
+mod shadow_fragments;
+pub use shadow_fragments::ShadowFragmentProbe;
 mod directional_shadow_source;
 mod fog;
 mod gpu_preprocess;

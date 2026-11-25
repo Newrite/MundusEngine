@@ -1750,6 +1750,15 @@ where
         })
     }
 
+    /// Current queued members, including every member merged into a prepared batch.
+    pub fn queued_member_bins(&self, limit: usize) -> Option<impl Iterator<Item = (MainEntity, &CachedBinKey<BPI>)>> {
+        (self.cached_entity_bin_keys.len() <= limit).then(|| {
+            self.cached_entity_bin_keys.iter().filter_map(|(&entity, cached)| {
+                cached.cached_bin_key.as_ref().map(|key| (entity, key))
+            })
+        })
+    }
+
     fn queued_bin(&self, entity: MainEntity) -> Option<&CachedBinKey<BPI>> {
         self.cached_entity_bin_keys
             .get(&entity)?

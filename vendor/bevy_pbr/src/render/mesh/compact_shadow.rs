@@ -141,6 +141,10 @@ impl CompactShadowGeometry {
             backing_bytes: 0,
         }
     }
+    pub(crate) fn prepared_variant(&self, stock: CachedRenderPipelineId, layout: CompactShadowLayout) -> Option<CachedRenderPipelineId> {
+        self.variants.get(&(stock,layout)).copied().flatten()
+    }
+
     pub fn demanded(&self) -> impl Iterator<Item = CompactShadowKey> + '_ {
         self.demanded.iter().copied()
     }

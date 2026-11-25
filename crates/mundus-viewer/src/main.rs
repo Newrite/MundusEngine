@@ -1411,6 +1411,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     } else {
         None
     };
+    let shadow_fragment_proof = render::shadow_fragment_proof::install(
+        &mut app, alpha_evidence.as_deref(), settings.gpu_frame_timing || settings.gpu_pass_rows,
+    )?;
     let alpha_mask_proof = render::alpha_mask_proof::install(
         &mut app,
         alpha_evidence.as_deref(),
@@ -1443,6 +1446,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         writer.join().map_err(|_| "lighting memory writer panicked")??;
     }
     if let Some(proof) = atmosphere_proof {
+        proof.save()?;
+    }
+    if let Some(proof) = shadow_fragment_proof {
         proof.save()?;
     }
     if let Some(proof) = alpha_mask_proof {
