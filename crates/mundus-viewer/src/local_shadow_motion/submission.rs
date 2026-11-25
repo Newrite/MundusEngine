@@ -5,8 +5,8 @@ use crate::geometry::MeshStream;
 use bevy::{
     diagnostic::FrameCount,
     pbr::{
-        LightEntity, LocalShadowGroupDraw, LocalShadowGroupDrawProbe, RenderMeshInstances, Shadow,
-        ShadowView, StaticMeshInstanceBuffers,
+        CompactShadowProductTier, LightEntity, LocalShadowGroupDraw, LocalShadowGroupDrawProbe,
+        RenderMeshInstances, Shadow, ShadowView, StaticMeshInstanceBuffers,
     },
     prelude::*,
     render::{
@@ -177,6 +177,7 @@ pub(super) struct GroupDraw {
     instances: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     compact_tier: Option<usize>,
+    compact_generated: bool,
 }
 
 #[derive(Resource, Default)]
@@ -389,7 +390,11 @@ fn submitted(
                 mesh: format!("{:?}", row.mesh),
                 elements: row.elements,
                 instances: row.instances,
-                compact_tier: row.compact_tier,
+                compact_tier: match row.compact_tier {
+                    Some(CompactShadowProductTier::Authored(level)) => Some(level),
+                    _ => None,
+                },
+                compact_generated: row.compact_tier == Some(CompactShadowProductTier::Generated),
             })
         })
         .collect();

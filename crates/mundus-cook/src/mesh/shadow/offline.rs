@@ -23,6 +23,7 @@ pub fn prewarm(
             source_bytes: 0,
             product_header_bytes: 0,
             staged_bytes: STORE_BYTES.len() as u64,
+            working_bytes: 0,
             publish_bytes: 0,
         };
         while let Some(&(id, layout)) = selections.peek() {
@@ -34,32 +35,20 @@ pub fn prewarm(
             {
                 break;
             }
-            let Ok(recipe) = compiler.recipe(id, layout)? else {
-                unreachable!()
-            };
-            let header = recipe.header_len() as u64;
-            let mut staged = header;
-            for (level, tier) in mesh.lods.iter().enumerate() {
-                let read = Vfs::range_read_bound(mesh.range(level).unwrap(), source_len).unwrap();
-                work.source_bytes = work
-                    .source_bytes
-                    .checked_add(read)
-                    .ok_or("shadow source grant overflow")?;
-                staged = staged
-                    .checked_add(
-                        u64::from(tier.vertices.min(tier.indices)) * layout.stride() as u64
-                            + u64::from(tier.indices) * 4,
-                    )
-                    .ok_or("shadow size overflow")?;
-            }
+            let asset = ShadowWork::for_asset(mesh, layout).ok_or("shadow asset grant overflow")?;
+            work.source_bytes = work
+                .source_bytes
+                .checked_add(asset.source_bytes)
+                .ok_or("shadow source grant overflow")?;
             work.staged_bytes = work
                 .staged_bytes
-                .checked_add(staged)
+                .checked_add(asset.staged_bytes - STORE_BYTES.len() as u64)
                 .ok_or("shadow staging grant overflow")?;
             work.product_header_bytes = work
                 .product_header_bytes
-                .checked_add(Vfs::range_read_bound(0..header, staged).unwrap())
+                .checked_add(asset.product_header_bytes)
                 .ok_or("shadow header grant overflow")?;
+            work.working_bytes = work.working_bytes.max(asset.working_bytes);
             batch.push(selections.next().unwrap());
         }
         // Keep space for the predecessor catalog and added entries, including their
@@ -77,6 +66,16 @@ pub fn prewarm(
         total.built += result.built;
         total.staged_bytes += result.staged_bytes;
         total.source_bytes += result.source_bytes;
+        total.generated += result.generated;
+        total.reused_generated += result.reused_generated;
+        total.generated_source_triangles += result.generated_source_triangles;
+        total.generated_triangles += result.generated_triangles;
+        total.max_generated_surface_error = total
+            .max_generated_surface_error
+            .max(result.max_generated_surface_error);
+        total.max_generated_meshopt_error = total
+            .max_generated_meshopt_error
+            .max(result.max_generated_meshopt_error);
     }
     Ok(total)
 }

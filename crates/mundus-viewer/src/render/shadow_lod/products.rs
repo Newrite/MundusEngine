@@ -5,15 +5,19 @@ use std::{collections::HashMap, fs, io, path::PathBuf};
 use bevy::{
     pbr::{
         CompactShadowCertificate, CompactShadowGeometry, CompactShadowKey, CompactShadowLayout,
-        CompactShadowTier,
+        CompactShadowProductTier, CompactShadowTier, GeneratedCasterTier, LightEntity, ShadowView,
     },
     prelude::*,
-    render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems, renderer::RenderDevice},
+    render::{
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        occlusion_culling::OcclusionCulling,
+        renderer::RenderDevice,
+        view::{ExtractedView, NoIndirectDrawing},
+    },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
-use mundus_cook::mesh::shadow::{CompileError, ShadowCache, ShadowWork};
-use mundus_vfs::Vfs;
-use mundus_world::{MeshVertex, shadow_geometry::ShadowLayout};
+use mundus_cook::mesh::shadow::{CompileError, SHADOW_CACHE_DIRECTORY, ShadowCache, ShadowWork};
+use mundus_world::shadow_geometry::ShadowLayout;
 
 use crate::{
     Pilot,
@@ -25,7 +29,7 @@ use crate::{
 #[derive(SystemSet, Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) struct PublishCompactShadow;
 
-pub(crate) fn install(app: &mut App, paths: Paths) {
+pub(crate) fn install(app: &mut App, paths: Paths, directional_error_texels: f32) {
     app.world_mut()
         .resource_mut::<MeshStream>()
         .enable_compact_shadow_sources();
@@ -39,6 +43,7 @@ pub(crate) fn install(app: &mut App, paths: Paths) {
         .insert_resource(Products {
             paths,
             account,
+            directional_error_texels: f64::from(directional_error_texels),
             cache: None,
             worker: None,
             pending: None,
@@ -75,7 +80,7 @@ impl Stores {
             || crate::placement_startup::native_cache_root(&authored),
             Ok,
         )?;
-        let private_path = root.join("shadow-geometry-v1");
+        let private_path = root.join(SHADOW_CACHE_DIRECTORY);
         let private = ShadowCache::open(&private_path, authored.iter().copied(), &current)?;
         let prewarmed = paths
             .prewarmed
@@ -99,6 +104,7 @@ impl Stores {
 struct Products {
     paths: Paths,
     account: Account,
+    directional_error_texels: f64,
     cache: Option<Stores>,
     worker: Option<Task<Built>>,
     pending: Option<(CompactShadowKey, Product)>,
@@ -115,6 +121,7 @@ struct Built {
 
 struct Product {
     certificate: CompactShadowCertificate,
+    generated: Option<GeneratedCasterTier>,
     bytes: Vec<u8>,
     _staging: Lease,
 }
@@ -134,6 +141,8 @@ fn request(
             debug!(
                 opaque_draws = opaque.draws,
                 opaque_indices = opaque.indices,
+                generated_draws = opaque.generated_draws,
+                generated_indices = opaque.generated_indices,
                 masked_draws = masked.draws,
                 masked_indices = masked.indices,
                 backing_bytes = compact.backing_bytes(),
@@ -141,16 +150,15 @@ fn request(
             );
         }
     }
-    let current = |key: CompactShadowKey, generation| {
-        meshes.compact_shadow_source_generation(key.mesh) == Some(generation)
-    };
-    compact.retain_current(|key, certificate| current(key, certificate.generation));
+    let current =
+        |mesh, generation| meshes.compact_shadow_source_generation(mesh) == Some(generation);
+    compact.retain_current(current);
     products
         .failed
-        .retain(|&key, &mut generation| current(key, generation));
+        .retain(|key, generation| current(key.mesh, *generation));
     products
         .receipts
-        .retain(|&key, certificate| current(key, certificate.generation));
+        .retain(|key, certificate| current(key.mesh, certificate.generation));
     if let Some(built) = products
         .worker
         .as_mut()
@@ -158,9 +166,14 @@ fn request(
     {
         products.worker = None;
         products.cache = built.cache;
-        if current(built.key, built.generation) {
+        if current(built.key.mesh, built.generation) {
             match built.result {
-                Ok(Some(product)) => products.pending = Some((built.key, product)),
+                Ok(Some(product)) => {
+                    if let Some(tier) = product.generated {
+                        compact.record_generated_tier(built.key.mesh, tier);
+                    }
+                    products.pending = Some((built.key, product));
+                }
                 Ok(None) => {
                     products.failed.insert(built.key, built.generation);
                 }
@@ -179,7 +192,7 @@ fn request(
         }
     }
     if products.pending.as_ref().is_some_and(|(key, product)| {
-        !current(*key, product.certificate.generation)
+        !current(key.mesh, product.certificate.generation)
             || !compact.demanded().any(|demand| demand == *key)
     }) {
         products.pending = None;
@@ -204,17 +217,24 @@ fn request(
         })
         .filter_map(|key| {
             let (asset, source_level) = meshes.caster_asset(key.mesh)?;
-            let level = requested_level(key.tier, source_level);
             let source = asset.lods.get(source_level)?;
-            let target = asset.lods.get(level)?;
-            let max_bytes = u64::from(target.vertices.min(target.indices))
-                * layout(key).stride() as u64
-                + u64::from(target.indices) * 4;
+            let (vertices, indices) = match requested_tier(key.tier, source_level) {
+                CompactShadowProductTier::Authored(level) => {
+                    let tier = asset.lods.get(level)?;
+                    (tier.vertices, tier.indices)
+                }
+                CompactShadowProductTier::Generated => {
+                    let tier = compact.generated_tier(key.mesh)?;
+                    (tier.vertices, tier.indices)
+                }
+            };
+            let max_bytes = u64::from(vertices.min(indices)) * layout(key).stride() as u64
+                + u64::from(indices) * 4;
             (max_bytes <= max_buffer_size).then_some((
                 key,
-                source_level != level,
-                source.indices.saturating_sub(target.indices),
-                target.indices,
+                key.tier != CompactShadowTier::Exact,
+                source.indices.saturating_sub(indices),
+                indices,
             ))
         })
         .collect();
@@ -227,7 +247,8 @@ fn request(
         candidates.into_iter().find_map(|(key, _, _, _)| {
             let ticket = meshes.compact_shadow_ticket(key.mesh)?;
             let layout = layout(key);
-            let (work, peak) = limits(&ticket, layout)?;
+            let work = ShadowWork::for_asset(&ticket.asset, layout)?;
+            let peak = ticket.capture_bytes().checked_add(work.working_bytes)?;
             let staging = products.account.reserve_staged(0, peak, 0)?;
             Some((key, ticket, layout, work, staging))
         })
@@ -246,7 +267,7 @@ fn request(
             prepare(
                 cache.as_mut().expect("opened caster cache"),
                 &ticket,
-                requested_level(key.tier, ticket.level()),
+                requested_tier(key.tier, ticket.level()),
                 layout,
                 work,
                 staging,
@@ -261,10 +282,11 @@ fn request(
     }));
 }
 
-fn requested_level(tier: CompactShadowTier, source: usize) -> usize {
+fn requested_tier(tier: CompactShadowTier, source: usize) -> CompactShadowProductTier {
     match tier {
-        CompactShadowTier::Exact => source,
-        CompactShadowTier::Authored(level) => level,
+        CompactShadowTier::Exact => CompactShadowProductTier::Authored(source),
+        CompactShadowTier::Authored(level) => CompactShadowProductTier::Authored(level),
+        CompactShadowTier::Generated => CompactShadowProductTier::Generated,
     }
 }
 
@@ -277,9 +299,27 @@ fn layout(key: CompactShadowKey) -> ShadowLayout {
 
 fn publish(
     device: Res<RenderDevice>,
+    directional: Query<
+        (Entity, &ExtractedView, &LightEntity),
+        (
+            With<ShadowView>,
+            With<NoIndirectDrawing>,
+            Without<OcclusionCulling>,
+        ),
+    >,
     mut products: ResMut<Products>,
     mut compact: ResMut<CompactShadowGeometry>,
 ) {
+    compact.directional_errors(directional.iter().filter_map(|(entity, view, light)| {
+        if !matches!(light, LightEntity::Directional { .. }) {
+            return None;
+        }
+        let clip = view.clip_from_view;
+        let width = f64::from(clip.x_axis.x.abs()) * f64::from(view.viewport.z);
+        let height = f64::from(clip.y_axis.y.abs()) * f64::from(view.viewport.w);
+        let error = 2. * products.directional_error_texels / width.max(height);
+        (width > 0. && height > 0. && error.is_finite() && error > 0.).then_some((entity, error))
+    }));
     let Some((key, product)) = &products.pending else {
         return;
     };
@@ -302,46 +342,10 @@ fn publish(
     }
 }
 
-fn limits(ticket: &ShadowMeshTicket, layout: ShadowLayout) -> Option<(ShadowWork, u64)> {
-    let mesh = &ticket.asset;
-    let source_size = mesh.byte_len()?;
-    let header = 40 + 4 * u64::try_from(mesh.lods.len()).ok()?;
-    let mut staged = header;
-    let mut source_bytes = 0u64;
-    let mut tier_peak = 0;
-    for (level, tier) in mesh.lods.iter().enumerate() {
-        let range = mesh.range(level)?;
-        let read = Vfs::range_read_bound(range, source_size)?;
-        let vertices = u64::from(tier.vertices);
-        let indices = u64::from(tier.indices) * 4;
-        let output = vertices
-            .checked_mul(layout.stride() as u64)?
-            .checked_add(indices)?;
-        staged = staged.checked_add(output)?;
-        source_bytes = source_bytes.checked_add(read)?;
-        // Typed source geometry, the remap table and growing output Vec can
-        // coexist. Budget a full hash-table growth and packed verification.
-        let remap_slot = size_of::<([u32; 5], u32)>() as u64 + 1;
-        let temporary = read
-            .checked_mul(2)?
-            .checked_add(vertices.checked_mul(size_of::<MeshVertex>() as u64 + remap_slot * 4)?)?
-            .checked_add(output.checked_mul(2)?)?
-            .checked_add(indices)?;
-        tier_peak = tier_peak.max(temporary);
-    }
-    let work = ShadowWork {
-        source_bytes,
-        product_header_bytes: Vfs::range_read_bound(0..header, staged)?,
-        staged_bytes: staged.checked_add(64)?,
-        publish_bytes: 0,
-    };
-    Some((work, ticket.capture_bytes().checked_add(tier_peak)?))
-}
-
 fn prepare(
     stores: &mut Stores,
     ticket: &ShadowMeshTicket,
-    level: usize,
+    tier: CompactShadowProductTier,
     layout: ShadowLayout,
     mut work: ShadowWork,
     staging: Lease,
@@ -380,29 +384,58 @@ fn prepare(
     let Some(product) = product.filter(|_| ticket.current()) else {
         return Ok(None);
     };
-    let Some(tier) = product.tiers().get(level) else {
-        return Ok(None);
-    };
-    let certificate = CompactShadowCertificate {
-        generation: ticket.generation(),
-        product: product.fingerprint().digest,
-        tier: level,
+    let generation = ticket.generation();
+    let fingerprint = product.fingerprint().digest;
+    let generated = product.generated_tier().map(|tier| GeneratedCasterTier {
+        generation,
+        product: fingerprint,
         vertices: tier.vertices,
         indices: tier.indices,
+        surface_error: tier.surface_error,
+    });
+    let (vertices, indices, bytes) = match tier {
+        CompactShadowProductTier::Authored(level) => {
+            let Some(exact) = product.tiers().get(level) else {
+                return Ok(None);
+            };
+            let bound = product.read_bound(level).expect("validated compact tier");
+            (
+                exact.vertices,
+                exact.indices,
+                product.read_tier(level, bound)?,
+            )
+        }
+        CompactShadowProductTier::Generated => {
+            let Some(generated) = generated else {
+                return Ok(None);
+            };
+            let bound = product
+                .generated_read_bound()
+                .expect("validated generated caster tier");
+            (
+                generated.vertices,
+                generated.indices,
+                product.read_generated(bound)?,
+            )
+        }
     };
-    let bytes = product.read_tier(
-        level,
-        product.read_bound(level).expect("validated compact tier"),
-    )?;
+    let certificate = CompactShadowCertificate {
+        generation,
+        product: fingerprint,
+        tier,
+        vertices,
+        indices,
+    };
     debug!(
         recipe = product.key(),
-        level,
+        ?tier,
         reused,
         bytes = bytes.len(),
         "prepared compact caster geometry"
     );
     Ok(ticket.current().then_some(Product {
         certificate,
+        generated,
         bytes,
         _staging: staging,
     }))

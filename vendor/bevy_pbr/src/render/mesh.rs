@@ -3,7 +3,8 @@ mod shadow_lods;
 mod paired_cards;
 mod compact_shadow;
 pub use compact_shadow::{
-    CompactShadowCertificate, CompactShadowGeometry, CompactShadowKey, CompactShadowLayout, CompactShadowTier,
+    CompactShadowCertificate, CompactShadowGeometry, CompactShadowKey, CompactShadowLayout,
+    CompactShadowProductTier, CompactShadowTier, GeneratedCasterTier,
     CompactShadowStats, LocalShadowGeometry, PrepareLocalShadowGeometry, PreparedLocalShadowGeometry, ReadyCompactShadow,
 };
 mod masked_shadow;
@@ -4911,6 +4912,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
         Option<SRes<CompactShadowGeometry>>,
         Option<SRes<crate::LocalShadowGroupDrawProbe>>,
         SRes<FrameCount>,
+        Option<SRes<super::directional_shadow_source::StaticShadowPlans>>,
     );
     type ViewQuery = (Entity, Has<PreprocessBindGroups>, Has<NoIndirectDrawing>);
     type ItemQuery = ();
@@ -4919,7 +4921,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
         item: &Shadow,
         (view, preprocess, direct): ROQueryItem<Self::ViewQuery>,
         _: Option<()>,
-        (params, lods, materials, cards, prepared, packet, compact, probe, frame): SystemParamItem<'w, '_, Self::Param>,
+        (params, lods, materials, cards, prepared, packet, compact, probe, frame, static_depth): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         if let Some(packet) = packet
@@ -4947,6 +4949,10 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
             None
         };
         let cards = cards.map(|cards| cards.into_inner());
+        let groups = Res::clone(&params.7).into_inner();
+        let exact_seed = direct && compact.is_some() && super::directional_shadow_source::queued_seed(
+            static_depth.as_deref(), view, frame.0,
+        ).is_some();
         DrawMesh::render_geometry(
             item,
             None,
@@ -4980,7 +4986,8 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                 let mut geometry = alternate
                     .or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
                 geometry.compact = compact.select(
-                    view, geometry.id, geometry.mesh, item, &materials, &prepared, pipelines,
+                    view, geometry.id, geometry.mesh, item, (static_group && !exact_seed).then_some(groups),
+                    &materials, &prepared, pipelines,
                 );
                 Some(geometry)
             },
@@ -5153,7 +5160,7 @@ impl DrawMesh {
             &'w MeshAllocator,
             &'w PipelineCache,
         ) -> Option<ShadowDrawGeometry<'w>>,
-        mut submitted_static: impl FnMut(AssetId<Mesh>, u32, u32, Option<usize>),
+        mut submitted_static: impl FnMut(AssetId<Mesh>, u32, u32, Option<CompactShadowProductTier>),
     ) -> RenderCommandResult {
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if

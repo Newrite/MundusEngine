@@ -146,7 +146,7 @@ impl<'a> ShadowDrawGeometry<'a> {
     }
 
     /// Physical mesh handle, element count and compact tier of an indexed draw.
-    pub(super) fn indexed_submission(&self) -> Option<(AssetId<Mesh>, u32, Option<usize>)> {
+    pub(super) fn indexed_submission(&self) -> Option<(AssetId<Mesh>, u32, Option<CompactShadowProductTier>)> {
         if let Some(compact) = &self.compact {
             return Some((compact.mesh, compact.indices(), Some(compact.tier)));
         }

@@ -1,12 +1,12 @@
-//! Independent authored geometry for the physical point faces and spot slices.
+//! Independent geometry for the physical point faces and spot slices.
 
 use bevy::{
     camera::primitives::Aabb,
     diagnostic::FrameCount,
     math::{Affine3A, Vec3A},
     pbr::{
-        ExtractedPointLight, LightEntity, LocalShadowGroupCommands, PrepareLocalShadowGeometry,
-        Shadow, StaticMeshInstanceBuffers, StaticMeshShadowLods,
+        CompactShadowTier, ExtractedPointLight, LightEntity, LocalShadowGroupCommands,
+        PrepareLocalShadowGeometry, Shadow, StaticMeshInstanceBuffers, StaticMeshShadowLods,
     },
     platform::collections::{HashMap, HashSet},
     prelude::*,
@@ -167,7 +167,10 @@ fn prepare(
                         break;
                     }
                 }
-                levels.preferred_alternate(error_limit).filter(|&level| level != fallback_level)
+                    levels.preferred_alternate(error_limit)
+                        .filter(|&level| level != fallback_level)
+                        .map(CompactShadowTier::Authored)
+                        .or_else(|| compact.generated_preference(group.source.mesh, error_limit))
                 });
                 compact.prepare(
                     entity, main, batch, key, preferred, &choices, &groups, &meshes, &allocator,

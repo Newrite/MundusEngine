@@ -927,7 +927,8 @@ impl<'w> RigidShadowReplay<'w> {
         let pipeline = pipelines.get_render_pipeline(key.pipeline)?;
         let entity = item.main_entity();
         let mesh = draws.instances?.mesh_asset_id(entity)?;
-        let StaticInstanceDraw::Ready(model, instances) = draws.models?.draw(item, Some(mesh))
+        let models = draws.models?;
+        let StaticInstanceDraw::Ready(model, instances) = models.draw(item, Some(mesh))
         else {
             return None;
         };
@@ -953,6 +954,12 @@ impl<'w> RigidShadowReplay<'w> {
             pipelines,
         )
         .or_else(|| ShadowDrawGeometry::get(mesh, meshes, allocator))?;
+        if let Some(owner) = draws.compact
+            && let Some(material) = materials.mesh_material(entity).and_then(|id| prepared.get(id))
+            && owner.draws_generated_directional(draws.view, &geometry, item, models, material, pipelines)
+        {
+            return None;
+        }
         geometry
             .draw_ready_indexed(pass, instances, |pass| {
                 pass.set_item_pipeline(key.pipeline, pipeline);
@@ -981,6 +988,7 @@ struct OpaqueDraws<'w> {
     allocator: Option<&'w MeshAllocator>,
     lods: Option<&'w StaticMeshShadowLods>,
     cards: Option<&'w PairedShadowCards>,
+    compact: Option<&'w crate::CompactShadowGeometry>,
 }
 
 impl<'w> OpaqueDraws<'w> {
@@ -1003,6 +1011,9 @@ impl<'w> OpaqueDraws<'w> {
                         && preprocess.pipelines_are_loaded(pipelines, support)
                 })
         });
+        let exact_seed = world.get_resource::<FrameCount>().is_some_and(|frame| {
+            super::directional_shadow_source::queued_seed(world.get_resource(), view, frame.0).is_some()
+        });
         Some(Self {
             view,
             stock,
@@ -1019,6 +1030,7 @@ impl<'w> OpaqueDraws<'w> {
             allocator: world.get_resource(),
             lods: world.get_resource(),
             cards: world.get_resource(),
+            compact: if exact_seed { None } else { world.get_resource() },
         })
     }
 
@@ -1132,6 +1144,11 @@ impl<'w> OpaqueDraws<'w> {
         .or_else(|| ShadowDrawGeometry::get(mesh, meshes, allocator))
         .ok_or(MeshBuffers)?;
         if !allow_shadow_lod && geometry.id != mesh {
+            return Err(ShadowLod);
+        }
+        if self.compact.is_some_and(|owner| owner.draws_generated_directional(
+            self.view, &geometry, item, models, material, pipelines,
+        )) {
             return Err(ShadowLod);
         }
         let (render_mesh, vertex, index) = geometry.stock_indexed().ok_or(MeshBuffers)?;

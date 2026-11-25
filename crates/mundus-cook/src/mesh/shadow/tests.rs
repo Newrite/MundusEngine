@@ -8,6 +8,7 @@ const WORK: ShadowWork = ShadowWork {
     source_bytes: 1 << 20,
     product_header_bytes: 1 << 20,
     staged_bytes: 1 << 20,
+    working_bytes: 1 << 20,
     publish_bytes: 1 << 20,
 };
 
@@ -69,6 +70,193 @@ fn open(roots: &[&Path]) -> ShadowCompiler {
         1 << 20,
     )
     .unwrap()
+}
+
+fn grid(side: u32) -> (Value, Vec<u8>) {
+    let mut body = Vec::new();
+    for y in 0..side {
+        for x in 0..side {
+            let x = x as f32 / (side - 1) as f32;
+            let y = y as f32 / (side - 1) as f32;
+            for word in [x, y, 0., 0., 0., 1., x, y] {
+                body.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    for y in 0..side - 1 {
+        for x in 0..side - 1 {
+            let start = x + y * side;
+            for index in [
+                start,
+                start + 1,
+                start + side,
+                start + 1,
+                start + side + 1,
+                start + side,
+            ] {
+                body.extend_from_slice(&index.to_le_bytes());
+            }
+        }
+    }
+    let mut record = world();
+    record["meshes"][0]["bounds"] = json!({"min":[0,0,0], "max":[1,1,0]});
+    record["meshes"][0]["lods"] =
+        json!([{"vertices": side * side, "indices": 6 * (side - 1).pow(2), "error": 0}]);
+    (record, body)
+}
+
+#[test]
+fn generates_and_warm_reuses_a_certified_opaque_tier_with_an_authored_override() {
+    let temp = tempfile::tempdir().unwrap();
+    let (record, body) = grid(13);
+    let base = pack(
+        temp.path(),
+        "grid",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&record).unwrap()),
+            (MESH_KEY, &body),
+        ],
+    );
+    let compiler = open(&[&base]);
+    let output = ShadowCache::beside(&base).unwrap();
+    let stats = prewarm(&output, std::slice::from_ref(&base), || true).unwrap();
+    assert_eq!((stats.built, stats.generated), (2, 1));
+    assert_eq!(stats.generated_source_triangles, 288);
+    assert!(stats.generated_triangles < stats.generated_source_triangles);
+    assert!(stats.max_generated_surface_error <= 0.01);
+    assert!(stats.max_generated_meshopt_error.is_finite());
+    let mut cache = ShadowCache::open(&output, [base.as_path()], || true).unwrap();
+    let layout = ShadowLayout::Position;
+    let recipe = compiler.recipe("receiver-panel", layout).unwrap().unwrap();
+    let work = ShadowWork::for_asset(recipe.mesh(), layout).unwrap();
+    let standard = compiler
+        .lookup(&recipe, &cache, work.product_header_bytes)
+        .unwrap()
+        .unwrap();
+    let generated = standard.generated_tier().unwrap();
+    let bytes = standard
+        .read_generated(standard.generated_read_bound().unwrap())
+        .unwrap();
+    assert_eq!(
+        bytes.len(),
+        generated.vertices as usize * 12 + generated.indices as usize * 4
+    );
+    assert!(standard.read_generated(0).is_err());
+    assert_eq!(standard.tiers()[0].indices, 864);
+    let warm = prewarm(&output, std::slice::from_ref(&base), || true).unwrap();
+    assert_eq!(
+        (
+            warm.built,
+            warm.reused,
+            warm.reused_generated,
+            warm.source_bytes
+        ),
+        (0, 2, 1, 0)
+    );
+
+    let exact = standard
+        .read_tier(0, standard.read_bound(0).unwrap())
+        .unwrap();
+    let mut override_bytes = recipe
+        .header(&[standard.tiers()[0].vertices], None)
+        .unwrap();
+    override_bytes.extend_from_slice(&exact);
+    let overlay = pack(
+        temp.path(),
+        "exact-only",
+        &[(standard.key(), &override_bytes)],
+    );
+    let compiler = open(&[&base, &overlay]);
+    let recipe = compiler.recipe("receiver-panel", layout).unwrap().unwrap();
+    let override_product = compiler
+        .lookup(&recipe, &cache, work.product_header_bytes)
+        .unwrap()
+        .unwrap();
+    assert!(override_product.generated_tier().is_none());
+    assert_ne!(override_product.fingerprint(), standard.fingerprint());
+    let stats = compiler
+        .reconcile(
+            &mut cache,
+            [("receiver-panel", layout)],
+            ShadowWork {
+                source_bytes: 0,
+                staged_bytes: 0,
+                working_bytes: 0,
+                publish_bytes: 0,
+                ..work
+            },
+            || true,
+        )
+        .unwrap();
+    assert_eq!(
+        (stats.built, stats.reused, stats.reused_generated),
+        (0, 1, 0)
+    );
+
+    let mut corrupt = cache
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .read(standard.key())
+        .unwrap();
+    corrupt[recipe.header_len() - 4..recipe.header_len()].copy_from_slice(&f32::NAN.to_le_bytes());
+    let overlay = pack(temp.path(), "invalid-bound", &[(standard.key(), &corrupt)]);
+    let compiler = open(&[&base, &overlay]);
+    let recipe = compiler.recipe("receiver-panel", layout).unwrap().unwrap();
+    assert!(
+        compiler
+            .lookup(&recipe, &cache, work.product_header_bytes)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_locked_border_persists_an_exact_only_cache_hit_even_without_working_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let (record, body) = grid(2);
+    let base = pack(
+        temp.path(),
+        "card",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&record).unwrap()),
+            (MESH_KEY, &body),
+        ],
+    );
+    let compiler = open(&[&base]);
+    let layout = ShadowLayout::Position;
+    let recipe = compiler.recipe("receiver-panel", layout).unwrap().unwrap();
+    assert!(layout.can_generate(recipe.mesh()));
+    let mut cache =
+        ShadowCache::open(&temp.path().join("cache"), [base.as_path()], || true).unwrap();
+    let denied = ShadowWork {
+        working_bytes: 0,
+        ..WORK
+    };
+    assert!(
+        compiler
+            .reconcile(&mut cache, [("receiver-panel", layout)], denied, || true)
+            .is_err()
+    );
+    assert!(
+        compiler
+            .lookup(&recipe, &cache, WORK.product_header_bytes)
+            .unwrap()
+            .is_none()
+    );
+    let cold = compiler
+        .reconcile(&mut cache, [("receiver-panel", layout)], WORK, || true)
+        .unwrap();
+    assert_eq!((cold.built, cold.generated), (1, 0));
+    let found = compiler
+        .lookup(&recipe, &cache, WORK.product_header_bytes)
+        .unwrap()
+        .unwrap();
+    assert!(found.generated_tier().is_none());
+    assert!(found.generated_read_bound().is_none());
+    let warm = compiler
+        .reconcile(&mut cache, [("receiver-panel", layout)], denied, || true)
+        .unwrap();
+    assert_eq!((warm.built, warm.reused, warm.source_bytes), (0, 1, 0));
 }
 
 #[test]

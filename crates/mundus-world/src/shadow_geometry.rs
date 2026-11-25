@@ -1,4 +1,4 @@
-//! Light-independent, exact depth streams for rigid mesh assets.
+//! Light-independent exact and generated depth streams for rigid mesh assets.
 use std::{io, ops::Range};
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
@@ -8,8 +8,9 @@ use crate::{
     invalid, resource_io,
 };
 
-const MAGIC: &[u8; 8] = b"MCAST001";
+const MAGIC: &[u8; 8] = b"MCAST002";
 const PREFIX_BYTES: usize = 40;
+const GENERATED_BYTES: usize = 12;
 
 mod source;
 pub use source::ShadowMeshSource;
@@ -52,6 +53,12 @@ impl ShadowLayout {
             Self::PositionUv => 20,
         }
     }
+
+    pub fn can_generate(self, mesh: &MeshAsset) -> bool {
+        self == Self::Position
+            && mesh.skin.is_none()
+            && matches!(mesh.lods.as_slice(), [base] if base.indices >= 6)
+    }
 }
 
 /// Resolved from a validated descriptor and an immutable source for its exact bytes.
@@ -92,7 +99,7 @@ impl<'a> ShadowRecipe<'a> {
         layout: ShadowLayout,
         body: ResourceFingerprint,
     ) -> Self {
-        let mut hash = blake3::Hasher::new_derive_key("mundus.shadow-geometry/exact-rigid-v1");
+        let mut hash = blake3::Hasher::new_derive_key("mundus.shadow-geometry/rigid-v2");
         hash.update(&body.digest);
         hash.update(&[layout.stride() as u8, u8::from(mesh.tangents)]);
         for value in mesh.bounds.min.into_iter().chain(mesh.bounds.max) {
@@ -139,14 +146,22 @@ impl<'a> ShadowRecipe<'a> {
         self.layout
     }
     pub fn key(&self) -> String {
-        format!("shadow-geometry/v1/{}.caster", self.digest.to_hex())
+        format!("shadow-geometry/v2/{}.caster", self.digest.to_hex())
     }
     pub fn header_len(&self) -> usize {
-        PREFIX_BYTES + 4 * self.mesh.lods.len()
+        Self::header_len_for(self.mesh)
+    }
+    pub fn header_len_for(mesh: &MeshAsset) -> usize {
+        PREFIX_BYTES + 4 * mesh.lods.len() + GENERATED_BYTES
     }
 
-    /// Vertex counts are recorded after welding. Other layout fields are bound by the recipe.
-    pub fn header(&self, vertices: &[u32]) -> Result<Vec<u8>, WorldError> {
+    /// Exact vertex counts are recorded after welding. A zeroed generated
+    /// record records a completed recipe with no suitable alternate.
+    pub fn header(
+        &self,
+        vertices: &[u32],
+        generated: Option<GeneratedShadowTier>,
+    ) -> Result<Vec<u8>, WorldError> {
         if vertices.len() != self.mesh.lods.len() {
             return Err(invalid("invalid shadow tier count"));
         }
@@ -157,7 +172,30 @@ impl<'a> ShadowRecipe<'a> {
             check_count(count, source)?;
             header.extend_from_slice(&count.to_le_bytes());
         }
+        if let Some(tier) = generated {
+            self.check_generated(tier)?;
+            header.extend_from_slice(&tier.vertices.to_le_bytes());
+            header.extend_from_slice(&tier.indices.to_le_bytes());
+            header.extend_from_slice(&tier.surface_error.to_le_bytes());
+        } else {
+            header.extend_from_slice(&[0; GENERATED_BYTES]);
+        }
         Ok(header)
+    }
+
+    fn check_generated(&self, tier: GeneratedShadowTier) -> Result<(), WorldError> {
+        if !self.layout.can_generate(self.mesh)
+            || tier.indices == 0
+            || !tier.indices.is_multiple_of(3)
+            || tier.indices >= self.mesh.lods[0].indices
+            || tier.vertices == 0
+            || tier.vertices > self.mesh.lods[0].vertices.min(tier.indices)
+            || !tier.surface_error.is_finite()
+            || tier.surface_error < 0.
+        {
+            return Err(invalid("invalid generated shadow tier"));
+        }
+        Ok(())
     }
 
     /// An absent key is a normal miss. Malformed or unreadable candidates return an error.
@@ -184,7 +222,8 @@ impl<'a> ShadowRecipe<'a> {
             ));
         }
         let mut tiers = Vec::with_capacity(self.mesh.lods.len());
-        for (chunk, source) in header[PREFIX_BYTES..].chunks_exact(4).zip(&self.mesh.lods) {
+        let (exact, candidate) = header[PREFIX_BYTES..].split_at(self.mesh.lods.len() * 4);
+        for (chunk, source) in exact.chunks_exact(4).zip(&self.mesh.lods) {
             let vertices = u32::from_le_bytes(chunk.try_into().unwrap());
             check_count(vertices, source)?;
             let vertex_bytes = u64::from(vertices) * self.layout.stride() as u64;
@@ -199,6 +238,26 @@ impl<'a> ShadowRecipe<'a> {
             });
             offset = end;
         }
+        let generated = if candidate == [0; GENERATED_BYTES] {
+            None
+        } else {
+            let word = |i| <[u8; 4]>::try_from(&candidate[i..i + 4]).unwrap();
+            let tier = GeneratedShadowTier {
+                vertices: u32::from_le_bytes(word(0)),
+                indices: u32::from_le_bytes(word(4)),
+                surface_error: f32::from_le_bytes(word(8)),
+            };
+            self.check_generated(tier)?;
+            let end = offset
+                .checked_add(
+                    u64::from(tier.vertices) * self.layout.stride() as u64
+                        + u64::from(tier.indices) * 4,
+                )
+                .ok_or_else(|| invalid("generated shadow product layout overflow"))?;
+            let bytes = offset..end;
+            offset = end;
+            Some((tier, bytes))
+        };
         if offset != len {
             return Err(invalid(
                 "shadow product length differs from its tier layout",
@@ -211,6 +270,7 @@ impl<'a> ShadowRecipe<'a> {
             bounds: self.mesh.bounds,
             fingerprint,
             tiers,
+            generated,
         }))
     }
 }
@@ -251,6 +311,7 @@ pub struct ShadowProduct {
     bounds: Bounds,
     fingerprint: ResourceFingerprint,
     tiers: Vec<ShadowTier>,
+    generated: Option<(GeneratedShadowTier, Range<u64>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -259,6 +320,14 @@ pub struct ShadowTier {
     pub indices: u32,
     pub error: f32,
     pub bytes: Range<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeneratedShadowTier {
+    pub vertices: u32,
+    pub indices: u32,
+    /// Certified two-way surface displacement bound in local metres.
+    pub surface_error: f32,
 }
 
 impl ShadowProduct {
@@ -282,21 +351,47 @@ impl ShadowProduct {
         Vfs::range_read_bound(self.tiers.get(level)?.bytes.clone(), self.fingerprint.len)
     }
 
+    pub fn generated_tier(&self) -> Option<&GeneratedShadowTier> {
+        self.generated.as_ref().map(|(tier, _)| tier)
+    }
+
+    pub fn generated_read_bound(&self) -> Option<u64> {
+        let (_, bytes) = self.generated.as_ref()?;
+        Vfs::range_read_bound(bytes.clone(), self.fingerprint.len)
+    }
+
+    pub fn read_generated(&self, read_grant: u64) -> Result<Vec<u8>, WorldError> {
+        let (tier, bytes) = self
+            .generated
+            .as_ref()
+            .ok_or_else(|| invalid("missing generated shadow tier"))?;
+        self.read_stream(tier.vertices, bytes.clone(), read_grant)
+    }
+
     /// Validated interleaved little-endian vertices followed by little-endian u32 triangles.
     pub fn read_tier(&self, level: usize, read_grant: u64) -> Result<Vec<u8>, WorldError> {
         let tier = self
             .tiers
             .get(level)
             .ok_or_else(|| invalid("unknown shadow tier"))?;
+        self.read_stream(tier.vertices, tier.bytes.clone(), read_grant)
+    }
+
+    fn read_stream(
+        &self,
+        vertex_count: u32,
+        range: Range<u64>,
+        read_grant: u64,
+    ) -> Result<Vec<u8>, WorldError> {
         let bytes = read_range(
             &self.store,
             &self.key,
             self.fingerprint.len,
-            tier.bytes.clone(),
+            range,
             read_grant,
         )?;
         let stride = self.layout.stride();
-        let (vertices, indices) = bytes.split_at(tier.vertices as usize * stride);
+        let (vertices, indices) = bytes.split_at(vertex_count as usize * stride);
         for vertex in vertices.chunks_exact(stride) {
             let float = |i: usize| f32::from_le_bytes(vertex[i..i + 4].try_into().unwrap());
             if !self.bounds.contains([float(0), float(4), float(8)])
@@ -307,7 +402,7 @@ impl ShadowProduct {
             }
         }
         for index in indices.chunks_exact(4) {
-            if u32::from_le_bytes(index.try_into().unwrap()) >= tier.vertices {
+            if u32::from_le_bytes(index.try_into().unwrap()) >= vertex_count {
                 return Err(invalid("invalid shadow vertex index"));
             }
         }

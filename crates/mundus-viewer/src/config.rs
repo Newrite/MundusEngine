@@ -461,6 +461,7 @@ pub struct ExteriorShadows {
     pub c3_receiver_culling: bool,
     pub hardware_2x2_main_eye: bool,
     pub(crate) local_lod_error_texels: f32,
+    pub(crate) directional_lod_error_texels: f32,
     pub(crate) forest_hlod: Option<DirectionalForestHlod>,
 }
 
@@ -482,6 +483,7 @@ impl Default for ExteriorShadows {
             c3_receiver_culling: false,
             hardware_2x2_main_eye: false,
             local_lod_error_texels: 0.5,
+            directional_lod_error_texels: 0.5,
             forest_hlod: None,
         }
     }
@@ -1291,6 +1293,12 @@ impl Overrides {
             !shadows.local_lod_error_texels.is_finite() || shadows.local_lod_error_texels <= 0.
         }) {
             return Err("exterior_shadows.local_lod_error_texels must be finite and positive".into());
+        }
+        if settings.exterior_view.shadows.is_some_and(|shadows| {
+            !shadows.directional_lod_error_texels.is_finite()
+                || shadows.directional_lod_error_texels <= 0.
+        }) {
+            return Err("exterior_shadows.directional_lod_error_texels must be finite and positive".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
             if lod.forest_shadow_packet.is_some() && !lod.primary_c3_lod_before_queue {

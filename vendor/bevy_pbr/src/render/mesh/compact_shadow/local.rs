@@ -183,6 +183,16 @@ impl PrepareLocalShadowGeometry<'_> {
         }
     }
 
+    pub fn generated_preference(
+        &self,
+        mesh: AssetId<Mesh>,
+        error_limit: f64,
+    ) -> Option<CompactShadowTier> {
+        self.owner
+            .as_deref()?
+            .generated_preference(mesh, error_limit)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -190,7 +200,7 @@ impl PrepareLocalShadowGeometry<'_> {
         main: MainEntity,
         batch: &ShadowBatchSetKey,
         bin: &ShadowBinKey,
-        preferred: Option<usize>,
+        preferred: Option<CompactShadowTier>,
         choices: &StaticMeshShadowLods,
         groups: &StaticMeshInstanceBuffers,
         meshes: &RenderAssets<RenderMesh>,
@@ -361,7 +371,7 @@ mod tests {
             certificate: CompactShadowCertificate {
                 generation: 2,
                 product: [3; 32],
-                tier: 1,
+                tier: CompactShadowProductTier::Authored(1),
                 vertices: 3,
                 indices: 3,
             },

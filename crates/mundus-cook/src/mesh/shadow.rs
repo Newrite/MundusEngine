@@ -1,4 +1,4 @@
-//! Shared incremental compiler for exact rigid caster streams.
+//! Shared incremental compiler for exact and generated rigid caster streams.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     error::Error,
@@ -10,18 +10,20 @@ use std::{
 
 use mundus_vfs::{DeltaPublication, Mount, Vfs, publish_delta_if_current};
 use mundus_world::{
-    MeshGeometry, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
+    MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
     shadow_geometry::{ShadowLayout, ShadowProduct, ShadowRecipe, SourceRaster},
 };
 
 pub type CompileError = Box<dyn Error + Send + Sync>;
 pub use mundus_world::shadow_geometry::ShadowMeshSource;
+mod generated;
 mod offline;
 pub use offline::prewarm;
 #[cfg(test)]
 mod tests;
-const STORE_MARKER: &str = "shadow-geometry/store-v1";
-const STORE_BYTES: &[u8] = b"mundus private rigid shadow geometry v1\n";
+const STORE_MARKER: &str = "shadow-geometry/store-v2";
+const STORE_BYTES: &[u8] = b"mundus private rigid shadow geometry v2\n";
+pub const SHADOW_CACHE_DIRECTORY: &str = "shadow-geometry-v2";
 
 /// Aggregate work limits per reconciliation. Packed integrity block reads count in full.
 #[derive(Clone, Copy, Debug)]
@@ -29,8 +31,67 @@ pub struct ShadowWork {
     pub source_bytes: u64,
     pub product_header_bytes: u64,
     pub staged_bytes: u64,
+    /// Peak compiler scratch, excluding a caller's captured source buffer.
+    pub working_bytes: u64,
     /// Includes the VFS transaction catalog.
     pub publish_bytes: u64,
+}
+
+impl ShadowWork {
+    /// Bounds one recipe before opening source payloads or invoking the compiler.
+    /// The staged bound includes a potential private store marker. Publication
+    /// depends on the caller's predecessor catalog and is granted separately.
+    pub fn for_asset(mesh: &MeshAsset, layout: ShadowLayout) -> Option<Self> {
+        let source_len = mesh.byte_len()?;
+        let header = u64::try_from(ShadowRecipe::header_len_for(mesh)).ok()?;
+        let mut source_bytes = 0u64;
+        let mut staged = header;
+        let mut peak = 0u64;
+        let cooked_layout = layout.stride() as u64;
+        for (level, tier) in mesh.lods.iter().enumerate() {
+            let range = mesh.range(level)?;
+            let read = Vfs::range_read_bound(range.clone(), source_len)?;
+            let read_buffer = Vfs::range_read_memory_bound(range, source_len)?;
+            source_bytes = source_bytes.checked_add(read)?;
+            let vertices = u64::from(tier.vertices);
+            let indices = u64::from(tier.indices);
+            let exact = vertices
+                .min(indices)
+                .checked_mul(cooked_layout)?
+                .checked_add(indices.checked_mul(4)?)?;
+            staged = staged.checked_add(exact)?;
+            let decoded = vertices
+                .checked_mul(size_of::<MeshVertex>() as u64 + 16)?
+                .checked_add(indices.checked_mul(4)?)?;
+            let remap_slot = size_of::<([u32; 5], u32)>() as u64 + 1;
+            let remap = decoded
+                .checked_add(vertices.min(indices).checked_mul(4 * remap_slot)?)?
+                .checked_add(exact.checked_mul(2)?)?;
+            let read_and_decode = read_buffer
+                .output_bytes
+                .checked_add(read_buffer.verification_scratch_bytes)?
+                .checked_add(decoded)?;
+            let mut tier_peak = remap.max(read_and_decode);
+            if layout.can_generate(mesh) {
+                // A generated candidate must save both index work and backing bytes.
+                staged = staged.checked_add(exact)?;
+                let generated = exact
+                    .checked_mul(2)?
+                    .checked_add(generated::working_bytes(vertices.min(indices), indices)?)?;
+                tier_peak = tier_peak.max(generated);
+            }
+            peak = peak.max(tier_peak);
+        }
+        Some(Self {
+            source_bytes,
+            product_header_bytes: Vfs::range_read_bound(0..header, staged)?,
+            staged_bytes: staged.checked_add(STORE_BYTES.len() as u64)?,
+            working_bytes: peak
+                .checked_add(header.checked_mul(2)?)?
+                .checked_add(8192)?,
+            publish_bytes: 0,
+        })
+    }
 }
 
 #[derive(Default, Debug)]
@@ -39,6 +100,12 @@ pub struct ShadowBuild {
     pub reused: usize,
     pub source_bytes: u64,
     pub staged_bytes: u64,
+    pub generated: usize,
+    pub reused_generated: usize,
+    pub generated_source_triangles: u64,
+    pub generated_triangles: u64,
+    pub max_generated_surface_error: f32,
+    pub max_generated_meshopt_error: f64,
 }
 
 pub struct ShadowCompiler {
@@ -196,6 +263,7 @@ impl ShadowCache {
             if let Some(product) = self.lookup_recipe(&recipe, header_grant)? {
                 header_grant -= product.header_read_bound();
                 stats.reused += 1;
+                stats.reused_generated += usize::from(product.generated_tier().is_some());
                 continue;
             }
             let stage = match &stage {
@@ -273,10 +341,12 @@ impl ShadowCache {
             Err(e) => return Err(e.into()),
         };
         let store = Vfs::new(vec![mount]);
-        if store.resource_len(STORE_MARKER)? != STORE_BYTES.len() as u64
+        if store.resource_len(STORE_MARKER).ok() != Some(STORE_BYTES.len() as u64)
             || store.read(STORE_MARKER)? != STORE_BYTES
         {
-            return Err("unrecognized shadow geometry store".into());
+            return Err(
+                "unrecognized shadow geometry store, expected the current v2 format".into(),
+            );
         }
         self.snapshot = Some(store);
         Ok(())
@@ -284,7 +354,8 @@ impl ShadowCache {
 
     pub fn beside(base_pack: &Path) -> Result<PathBuf, CompileError> {
         let mut name = OsString::from(base_pack.file_name().ok_or("expected a named base pack")?);
-        name.push(".shadow-geometry-v1");
+        name.push(".");
+        name.push(SHADOW_CACHE_DIRECTORY);
         Ok(base_pack.with_file_name(name))
     }
 }
@@ -308,14 +379,24 @@ fn compile(
 ) -> Result<u64, CompileError> {
     let mesh = recipe.mesh();
     let layout = recipe.layout();
+    let work = ShadowWork::for_asset(mesh, layout).ok_or("shadow compile size overflow")?;
+    if work.working_bytes > grant.working_bytes {
+        return Err("shadow compile scratch exceeds working grant".into());
+    }
+    if recipe.authored_products().is_some()
+        && work.source_bytes > grant.source_bytes - stats.source_bytes
+    {
+        return Err("shadow source read exceeds work grant".into());
+    }
     let header_len = recipe.header_len();
     let mut size = header_len as u64;
     let available = grant.staged_bytes - stats.staged_bytes;
-    if size > available {
-        return Err("shadow header exceeds staging grant".into());
+    if work.staged_bytes - STORE_BYTES.len() as u64 > available {
+        return Err("shadow recipe exceeds staging grant".into());
     }
     out.seek(SeekFrom::Start(size))?;
     let mut counts = Vec::with_capacity(mesh.lods.len());
+    let mut generated_tier = None;
     for (level, lod) in mesh.lods.iter().enumerate() {
         check_current(current)?;
         let (geometry, read) =
@@ -328,14 +409,42 @@ fn compile(
             return Err("shadow stream exceeds staging grant".into());
         }
         out.write_all(&vertices)?;
-        for index in indices {
+        for &index in &indices {
             out.write_all(&index.to_le_bytes())?;
         }
         counts.push(count);
         size += bytes;
+        if layout.can_generate(mesh)
+            && let Some(candidate) = generated::generate(&vertices, &indices, mesh.bounds, current)?
+        {
+            let tier = candidate.tier;
+            let bytes =
+                u64::from(tier.vertices) * layout.stride() as u64 + u64::from(tier.indices) * 4;
+            if bytes > available - size {
+                return Err("generated shadow stream exceeds staging grant".into());
+            }
+            for position in candidate.positions {
+                for component in position {
+                    out.write_all(&component.to_le_bytes())?;
+                }
+            }
+            for index in candidate.indices {
+                out.write_all(&index.to_le_bytes())?;
+            }
+            size += bytes;
+            stats.generated += 1;
+            stats.generated_source_triangles += u64::from(lod.indices / 3);
+            stats.generated_triangles += u64::from(tier.indices / 3);
+            stats.max_generated_surface_error =
+                stats.max_generated_surface_error.max(tier.surface_error);
+            stats.max_generated_meshopt_error = stats
+                .max_generated_meshopt_error
+                .max(candidate.meshopt_error);
+            generated_tier = Some(tier);
+        }
     }
     out.seek(SeekFrom::Start(0))?;
-    out.write_all(&recipe.header(&counts)?)?;
+    out.write_all(&recipe.header(&counts, generated_tier)?)?;
     Ok(size)
 }
 

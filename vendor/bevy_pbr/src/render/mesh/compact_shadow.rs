@@ -1,4 +1,4 @@
-//! Exact rigid depth streams shared by direct stock shadow views.
+//! Rigid depth streams shared by direct stock shadow views.
 use super::*;
 mod local;
 use bevy_ecs::entity::EntityHashMap;
@@ -28,13 +28,22 @@ impl CompactShadowLayout {
     }
 }
 
-/// Which authored tier to read from the verified product for a physical render source.
+/// Which tier to read from the verified product for a physical render source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CompactShadowTier {
     /// The tier consumed by the stock render mesh.
     Exact,
     /// Another authored tier of the same asset, certified against the same source.
     Authored(usize),
+    /// A generated opaque tier selected against the physical light's error allowance.
+    Generated,
+}
+
+/// Actual tier in immutable caster backing. Exact requests resolve to an authored tier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum CompactShadowProductTier {
+    Authored(usize),
+    Generated,
 }
 
 /// A selected physical render source and the stock surface's depth contract.
@@ -51,7 +60,7 @@ pub struct CompactShadowKey {
 pub struct CompactShadowCertificate {
     pub generation: u64,
     pub product: [u8; 32],
-    pub tier: usize,
+    pub tier: CompactShadowProductTier,
     pub vertices: u32,
     pub indices: u32,
 }
@@ -66,16 +75,19 @@ impl CompactShadowCertificate {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct BackingKey {
     product: [u8; 32],
-    tier: usize,
+    tier: CompactShadowProductTier,
     layout: CompactShadowLayout,
 }
 
 impl CompactShadowKey {
     fn backing(self, certificate: CompactShadowCertificate) -> Option<BackingKey> {
-        if let CompactShadowTier::Authored(tier) = self.tier
-            && tier != certificate.tier
-        {
-            return None;
+        match (self.tier, certificate.tier) {
+            (CompactShadowTier::Exact, CompactShadowProductTier::Authored(_)) => {}
+            (CompactShadowTier::Authored(wanted), CompactShadowProductTier::Authored(actual))
+                if wanted == actual => {}
+            (CompactShadowTier::Generated, CompactShadowProductTier::Generated)
+                if self.layout == CompactShadowLayout::Position => {}
+            _ => return None,
         }
         certificate.bytes(self.layout)?;
         Some(BackingKey {
@@ -94,6 +106,16 @@ struct Allocation {
     last_used: u64,
 }
 
+/// Counts and certified source-space error are available before GPU residency.
+#[derive(Clone, Copy, Debug)]
+pub struct GeneratedCasterTier {
+    pub generation: u64,
+    pub product: [u8; 32],
+    pub vertices: u32,
+    pub indices: u32,
+    pub surface_error: f32,
+}
+
 type VariantKey = (CachedRenderPipelineId, CompactShadowLayout);
 
 /// Physical submissions in the most recently finished render. Indices include
@@ -103,6 +125,8 @@ pub struct CompactShadowStats {
     pub draws: u64,
     pub instances: u64,
     pub indices: u64,
+    pub generated_draws: u64,
+    pub generated_indices: u64,
 }
 #[derive(Default)]
 struct Observed {
@@ -120,6 +144,8 @@ pub struct CompactShadowGeometry {
     // A live alias authorizes a draw. Immutable backing can survive source revocation
     // and is reusable for a newly attested alias under the same physical key.
     aliases: HashMap<CompactShadowKey, CompactShadowCertificate>,
+    generated: HashMap<AssetId<Mesh>, GeneratedCasterTier>,
+    directional_errors: EntityHashMap<f64>,
     allocations: HashMap<BackingKey, Allocation>,
     variants: HashMap<VariantKey, Option<CachedRenderPipelineId>>,
     observed: Parallel<Observed>,
@@ -137,6 +163,8 @@ impl CompactShadowGeometry {
             budget,
             queue: None,
             aliases: default(),
+            generated: default(),
+            directional_errors: default(),
             allocations: default(),
             variants: default(),
             observed: default(),
@@ -185,11 +213,95 @@ impl CompactShadowGeometry {
     }
 
     /// Revoke changed source generations before draw encoding.
-    pub fn retain_current(
-        &mut self,
-        mut current: impl FnMut(CompactShadowKey, CompactShadowCertificate) -> bool,
-    ) {
-        self.aliases.retain(|&key, cert| current(key, *cert));
+    pub fn retain_current(&mut self, mut current: impl FnMut(AssetId<Mesh>, u64) -> bool) {
+        self.aliases
+            .retain(|key, cert| current(key.mesh, cert.generation));
+        self.generated
+            .retain(|&mesh, tier| current(mesh, tier.generation));
+    }
+
+    pub fn record_generated_tier(&mut self, mesh: AssetId<Mesh>, tier: GeneratedCasterTier) {
+        if tier.vertices > 0
+            && tier.indices > 0
+            && tier.indices.is_multiple_of(3)
+            && tier.surface_error.is_finite()
+            && tier.surface_error >= 0.
+        {
+            self.generated.insert(mesh, tier);
+        }
+    }
+
+    pub fn generated_tier(&self, mesh: AssetId<Mesh>) -> Option<GeneratedCasterTier> {
+        self.generated.get(&mesh).copied()
+    }
+
+    pub fn directional_errors(&mut self, errors: impl IntoIterator<Item = (Entity, f64)>) {
+        self.directional_errors.clear();
+        self.directional_errors.extend(errors);
+    }
+
+    fn generated_preference(
+        &self,
+        mesh: AssetId<Mesh>,
+        error_limit: f64,
+    ) -> Option<CompactShadowTier> {
+        let tier = self.generated_tier(mesh)?;
+        (f64::from(tier.surface_error) <= error_limit).then_some(CompactShadowTier::Generated)
+    }
+
+    fn directional_preference(
+        &self,
+        view: Entity,
+        mesh: AssetId<Mesh>,
+        groups: &StaticMeshInstanceBuffers,
+        item: &Shadow,
+    ) -> Option<(AssetId<Mesh>, CompactShadowTier)> {
+        let world_error = self.directional_errors.get(&view)?;
+        let tier = self.generated_tier(mesh)?;
+        let group = groups.local_shadow_group(item.main_entity())?;
+        (group.source.mesh == mesh
+            && f64::from(tier.surface_error) * group.max_scale <= *world_error)
+            .then_some((mesh, CompactShadowTier::Generated))
+    }
+
+    /// Exact-geometry consumers keep the live draw when it uses a distinct
+    /// generated tier. Match the same current variant, caster and allocation.
+    pub(crate) fn draws_generated_directional(
+        &self,
+        view: Entity,
+        geometry: &ShadowDrawGeometry<'_>,
+        item: &Shadow,
+        groups: &StaticMeshInstanceBuffers,
+        material: &PreparedMaterial,
+        pipelines: &PipelineCache,
+    ) -> bool {
+        let Some(preferred) = self.directional_preference(view, geometry.id, groups, item) else {
+            return false;
+        };
+        let layout = CompactShadowLayout::Position;
+        let key = CompactShadowKey {
+            mesh: geometry.id,
+            tier: preferred.1,
+            layout,
+        };
+        if !self.aliases.contains_key(&key)
+            || self
+                .prepared_variant(item.batch_set_key.pipeline, layout)
+                .is_none()
+        {
+            return false;
+        }
+        self.resolve(
+            view,
+            geometry.id,
+            Some(preferred),
+            geometry.mesh,
+            &item.batch_set_key,
+            material,
+            pipelines,
+            |_| {},
+        )
+        .is_some_and(|(ready, _)| ready.key == key)
     }
 
     /// Attest another handle to an already admitted identical recipe, tier and layout.
@@ -267,7 +379,7 @@ impl CompactShadowGeometry {
         &'w self,
         view: Entity,
         effective: AssetId<Mesh>,
-        preferred: Option<(AssetId<Mesh>, usize)>,
+        preferred: Option<(AssetId<Mesh>, CompactShadowTier)>,
         mesh: &RenderMesh,
         batch: &ShadowBatchSetKey,
         material: &PreparedMaterial,
@@ -312,10 +424,21 @@ impl CompactShadowGeometry {
             layout,
             tier: CompactShadowTier::Exact,
         };
+        let preferred = preferred.filter(|(_, tier)| {
+            *tier != CompactShadowTier::Generated || layout == CompactShadowLayout::Position
+        });
         let (key, cert, allocation) = choose_tier(exact, preferred, demand, |key| {
             let &cert = self.aliases.get(&key)?;
             if key.tier == CompactShadowTier::Exact && cert.indices != count {
                 return None;
+            }
+            if key.tier == CompactShadowTier::Generated {
+                let tier = self.generated_tier(key.mesh)?;
+                if (cert.generation, cert.product, cert.vertices, cert.indices)
+                    != (tier.generation, tier.product, tier.vertices, tier.indices)
+                {
+                    return None;
+                }
             }
             let allocation = self.allocations.get(&key.backing(cert)?)?;
             Some((key, cert, allocation))
@@ -336,6 +459,7 @@ impl CompactShadowGeometry {
         effective: AssetId<Mesh>,
         mesh: &RenderMesh,
         item: &Shadow,
+        groups: Option<&StaticMeshInstanceBuffers>,
         materials: &RenderMaterialInstances,
         prepared: &ErasedRenderAssets<PreparedMaterial>,
         pipelines: &'w PipelineCache,
@@ -344,10 +468,12 @@ impl CompactShadowGeometry {
         if material.type_id() != TypeId::of::<StandardMaterial>() {
             return None;
         }
+        let preferred =
+            groups.and_then(|groups| self.directional_preference(view, effective, groups, item));
         let (_, draw) = self.resolve(
             view,
             effective,
-            None,
+            preferred,
             mesh,
             &item.batch_set_key,
             prepared.get(material)?,
@@ -407,19 +533,19 @@ impl CompactShadowGeometry {
     }
 }
 
-// Request the authored choice first. While it prepares, use an already admitted
+// Request the preferred tier first. While it prepares, use an already admitted
 // exact compact fallback or the caller's current full geometry. A cold fallback
 // does not compete with the preferred tier for preparation.
 fn choose_tier<T>(
     exact: CompactShadowKey,
-    preferred: Option<(AssetId<Mesh>, usize)>,
+    preferred: Option<(AssetId<Mesh>, CompactShadowTier)>,
     mut demand: impl FnMut(CompactShadowKey),
     mut ready: impl FnMut(CompactShadowKey) -> Option<T>,
 ) -> Option<T> {
     let desired = preferred.map_or(exact, |(mesh, tier)| CompactShadowKey {
         mesh,
         layout: exact.layout,
-        tier: CompactShadowTier::Authored(tier),
+        tier,
     });
     demand(desired);
     if let Some(draw) = ready(desired) {
@@ -444,7 +570,7 @@ impl Drop for CompactShadowGeometry {
 
 pub(super) struct CompactDraw<'a> {
     pub(super) mesh: AssetId<Mesh>,
-    pub(super) tier: usize,
+    pub(super) tier: CompactShadowProductTier,
     view: Entity,
     stock: CachedRenderPipelineId,
     pipeline: &'a RenderPipeline,
@@ -466,9 +592,14 @@ impl<'a> CompactDraw<'a> {
         pass.set_index_buffer(allocation.buffer.slice(offset..), IndexFormat::Uint32);
         self.observed.scope(|s| {
             let stats = &mut s.draws.entry(self.view).or_default()[self.layout as usize];
+            let indices = u64::from(count) * instances.len() as u64;
             stats.draws += 1;
             stats.instances += instances.len() as u64;
-            stats.indices += u64::from(count) * instances.len() as u64;
+            stats.indices += indices;
+            if self.tier == CompactShadowProductTier::Generated {
+                stats.generated_draws += 1;
+                stats.generated_indices += indices;
+            }
         });
         pass.draw_indexed(0..count, 0, instances);
     }
@@ -508,6 +639,8 @@ pub(crate) fn cleanup(
                     totals.draws += here.draws;
                     totals.instances += here.instances;
                     totals.indices += here.indices;
+                    totals.generated_draws += here.generated_draws;
+                    totals.generated_indices += here.generated_indices;
                 }
             }
         }
@@ -667,7 +800,7 @@ mod tests {
         let cert = CompactShadowCertificate {
             generation: 1,
             product: [1; 32],
-            tier: 2,
+            tier: CompactShadowProductTier::Authored(2),
             vertices: 3,
             indices: 3,
         };
@@ -678,11 +811,17 @@ mod tests {
         let id = exact.backing(cert).unwrap();
         assert_eq!(alternate.backing(refreshed), Some(id));
         assert_eq!(
-            alternate.backing(CompactShadowCertificate { tier: 1, ..cert }),
+            alternate.backing(CompactShadowCertificate {
+                tier: CompactShadowProductTier::Authored(1),
+                ..cert
+            }),
             None
         );
         assert_ne!(
-            exact.backing(CompactShadowCertificate { tier: 1, ..cert }),
+            exact.backing(CompactShadowCertificate {
+                tier: CompactShadowProductTier::Authored(1),
+                ..cert
+            }),
             Some(id)
         );
         assert_ne!(
@@ -703,7 +842,7 @@ mod tests {
         let mut owner = CompactShadowGeometry::new(DedicatedGpuBudget::new(|_| None, || 0));
         owner.aliases.insert(exact, cert);
         owner.aliases.insert(alternate, refreshed);
-        owner.retain_current(|key, certificate| key.mesh == second && certificate.generation == 7);
+        owner.retain_current(|mesh, generation| mesh == second && generation == 7);
         assert!(!owner.resident(exact, cert));
         assert!(owner.resident(alternate, refreshed));
         assert!(!owner.resident(alternate, cert));
@@ -732,13 +871,62 @@ mod tests {
             let mut demanded = Vec::new();
             let selected = choose_tier(
                 exact,
-                Some((source, 1)),
+                Some((source, CompactShadowTier::Authored(1))),
                 |key| demanded.push(key),
                 |key| available.contains(&key).then_some(key),
             );
             assert_eq!(selected, expected);
             assert_eq!(demanded, requests);
         }
+    }
+
+    #[test]
+    fn generated_tier_requires_certified_opaque_backing_and_current_error() {
+        let mesh = AssetId::default();
+        let key = CompactShadowKey {
+            mesh,
+            layout: CompactShadowLayout::Position,
+            tier: CompactShadowTier::Generated,
+        };
+        let cert = CompactShadowCertificate {
+            generation: 2,
+            product: [0; 32],
+            tier: CompactShadowProductTier::Generated,
+            vertices: 6,
+            indices: 12,
+        };
+        assert!(key.backing(cert).is_some());
+        assert!(
+            CompactShadowKey {
+                tier: CompactShadowTier::Exact,
+                ..key
+            }
+            .backing(cert)
+            .is_none()
+        );
+        assert!(
+            CompactShadowKey {
+                layout: CompactShadowLayout::PositionUv,
+                ..key
+            }
+            .backing(cert)
+            .is_none()
+        );
+        let mut owner = CompactShadowGeometry::new(DedicatedGpuBudget::new(|_| None, || 0));
+        owner.record_generated_tier(
+            mesh,
+            GeneratedCasterTier {
+                generation: cert.generation,
+                product: cert.product,
+                vertices: cert.vertices,
+                indices: cert.indices,
+                surface_error: 0.125,
+            },
+        );
+        assert_eq!(owner.generated_preference(mesh, 0.124), None);
+        assert_eq!(owner.generated_preference(mesh, 0.125), Some(key.tier));
+        owner.retain_current(|_, generation| generation == 3);
+        assert_eq!(owner.generated_preference(mesh, 0.125), None);
     }
 
     #[test]
@@ -753,7 +941,7 @@ mod tests {
         let certificate = CompactShadowCertificate {
             generation: 1,
             product: [0; 32],
-            tier: 0,
+            tier: CompactShadowProductTier::Authored(0),
             vertices: 9,
             indices: 12,
         };

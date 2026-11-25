@@ -59,7 +59,7 @@ pub struct LocalShadowGroupDraw {
     pub group: MainEntity,
     pub mesh: AssetId<Mesh>,
     /// Actual tier in the compact caster product when the draw used compact backing.
-    pub compact_tier: Option<usize>,
+    pub compact_tier: Option<crate::CompactShadowProductTier>,
     pub elements: u32,
     pub instances: u32,
 }
