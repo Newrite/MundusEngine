@@ -2068,7 +2068,10 @@ fn refresh_authoring_page(
     {
         page.assign(view, true);
         for (entity, _, _) in page.draws.draws() {
-            commands.entity(entity).insert(NoFrustumCulling);
+            commands
+                .entity(entity)
+                .insert(NoFrustumCulling)
+                .remove::<DirectionalShadowWarmup>();
         }
     }
     page.revision = request.revision;

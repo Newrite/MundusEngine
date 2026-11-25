@@ -23,7 +23,6 @@ use bevy_ecs::{
     system::{SystemParam, SystemState},
 };
 use bevy_light::cascade::Cascade;
-use bevy_light::cluster::assign::{ClusterableObjectType, calculate_cluster_factors};
 use bevy_light::directional_shadow_candidates::DirectionalShadowWarmup;
 use bevy_light::cluster::assign::{calculate_cluster_factors, ClusterableObjectType};
 use bevy_light::SunDisk;
