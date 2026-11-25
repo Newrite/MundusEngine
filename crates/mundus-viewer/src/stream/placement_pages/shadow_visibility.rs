@@ -319,7 +319,7 @@ pub(crate) fn publish(
                 let region = early
                     .as_deref()
                     .and_then(|early| early.region.as_ref())
-                    .filter(|(owner, _)| *owner == view)
+                    .filter(|(owner, _)| *owner == view && frusta.len() == 4)
                     .map(|(_, region)| region.clone());
                 let (hits, interior, rejected) = pages.shadow_cut(frusta, None, region.as_deref());
                 let published = cuts.publish_directional(

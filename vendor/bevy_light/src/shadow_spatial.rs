@@ -70,6 +70,7 @@ impl LocalShadowMap {
 /// A physical cascade receiver region. The page owner certifies that a bounded
 /// member's entire stock raster lies in the supplied world-space box.
 pub trait ShadowReceiverRegion: Send + Sync {
+    /// True when the entire world bound misses the guarded caster region.
     fn outside(&self, bounds: &Aabb) -> bool;
     /// Certifies that no enclosed member can be rejected by this receiver region.
     fn contains(&self, _bounds: &Aabb) -> bool {

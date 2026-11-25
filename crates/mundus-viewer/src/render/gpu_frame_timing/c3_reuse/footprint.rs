@@ -246,10 +246,9 @@ pub(super) fn sample(
         refinement.view = None;
     }
     if current.early {
-        if frame
-            .0
-            .is_multiple_of(super::super::shadows::CADENCE as u32)
-            && route.is_some()
+        if let Some(row) = route.as_ref().map(|route| route.recorded_rows())
+            && row != 0
+            && row.is_multiple_of(super::super::shadows::CADENCE)
             && let Some(g) = &current.geometry
             && let Some(camera) = g.owner.view.auxiliary_entity
             && let Some(work) = scope_stats.as_ref().and_then(|s| {
@@ -268,6 +267,7 @@ pub(super) fn sample(
                 .map(|list| list.entities.len());
             info!(
                 frame = frame.0,
+                flight_row = row,
                 physical_edge = g.owner.size, roster = ?roster, rejected_bounds = current.rejected_bounds,
                 interior_members = work.receiver_interior_members,
                 receiver_tests = work.receiver_tests,
