@@ -4,7 +4,8 @@ from verify_portal_lab_textures import observatory_departed, replay
 
 
 def row(frame, event, texture, gpu="", reserved=0, *, main="0", portal="", mip="0",
-        width=1, levels=1, start=0, end=4, allowance=64, read_budget=16, read_bound=None):
+        width=1, levels=1, start=0, end=4, allowance=64, read_budget=16, read_bound=None,
+        read_window=2, upload_window=4):
     logical = end - start
     return dict(frame=str(frame), event=event, texture=texture, main_mip=main, portal_mip=portal,
                 mip=mip, width=str(width), height=str(int(bool(mip))),
@@ -12,7 +13,8 @@ def row(frame, event, texture, gpu="", reserved=0, *, main="0", portal="", mip="
                 logical_bytes=str(logical), read_bound=str(logical if read_bound is None else read_bound),
                 payload_bytes_read=str(logical if event in {"read", "discard_read"} else 0),
                 gpu_texture=gpu, gpu_reserved_bytes=str(reserved), gpu_budget=str(allowance),
-                read_budget=str(read_budget))
+                read_budget=str(read_budget), read_window=str(read_window),
+                upload_window=str(upload_window))
 
 
 def paired_trace():
@@ -67,9 +69,9 @@ class TexturePipelineTests(unittest.TestCase):
             ("same slot", 4, {"texture": "a"}, "already reading or uploading"),
             ("regressed frame", 4, {"frame": "1"}, "texture frame regressed"),
             ("payload exceeds range", 3, {"payload_bytes_read": "5"}, "invalid VFS range read"),
-            ("second upload in frame", 5,
+            ("upload batch exceeds byte budget", 5,
              {"event": "read", "texture": "b", "gpu_texture": "", "payload_bytes_read": "4"},
-             "upload staging window exceeded"),
+             "upload staging wave exceeds byte budget"),
             ("no read reservation", 4, {"gpu_reserved_bytes": "4"}, "reservations disagree"),
             ("wrong bind", 9, {"gpu_texture": "A"}, "exact GPU image"),
         ]:
@@ -87,6 +89,20 @@ class TexturePipelineTests(unittest.TestCase):
         rows.append(row(3, "request", "c", reserved=12))
         with self.assertRaisesRegex(SystemExit, "read window exceeded"):
             replay(rows, "full window")
+
+    def test_same_frame_requests_and_staging_within_budget(self):
+        rows = [row(1, "demand", slot, read_budget=8) for slot in ("a", "b")]
+        rows += [
+            row(1, "request", "a", reserved=4, read_budget=8),
+            row(1, "request", "b", reserved=8, read_budget=8),
+            row(2, "read", "a", reserved=8, read_budget=8),
+            row(2, "read", "b", reserved=8, read_budget=8),
+        ]
+        self.assertEqual(len(replay(rows, "batch")["pending_uploads"]), 2)
+        for entry in rows:
+            entry["read_budget"] = "7"
+        with self.assertRaisesRegex(SystemExit, "request wave exceeds read budget"):
+            replay(rows, "over-budget batch")
 
     def test_pressure_replacement_survives_other_slots_demand_change(self):
         rows, level_zero = pressure_request()

@@ -17,6 +17,7 @@ use crate::{
     texture::TextureStream,
 };
 use bevy::{
+    app::AppExit,
     diagnostic::FrameCount,
     pbr::{PreparedMaterial, StaticMeshInstanceBuffers},
     prelude::*,
@@ -122,6 +123,7 @@ struct Acknowledgement {
     generation: u64,
     render_frame: u32,
     materials: HashMap<MaterialSlot, (AssetId<Image>, TextureId)>,
+    group_query: Arc<[StaticGroup]>,
     groups: usize,
     witness_ready: bool,
 }
@@ -129,6 +131,7 @@ struct Acknowledgement {
 #[derive(Clone, Default, Serialize)]
 struct TextureSlot {
     id: String,
+    base_color: bool,
     required_mip: u32,
     resident_mip: Option<u32>,
     budget_hold: bool,
@@ -142,12 +145,17 @@ struct TextureSlot {
 }
 
 impl TextureSlot {
-    fn ready(&self) -> bool {
-        self.resident_mip
-            .is_some_and(|mip| mip <= self.required_mip)
+    fn textured(&self) -> bool {
+        self.resident_mip.is_some()
             && self.bindings != 0
             && self.cpu_confirmed == self.bindings
             && self.render_confirmed == self.bindings
+    }
+
+    fn ready(&self) -> bool {
+        self.resident_mip
+            .is_some_and(|mip| mip <= self.required_mip)
+            && self.textured()
     }
 }
 
@@ -166,6 +174,8 @@ struct Sample {
     meshes: StartupMeshCoverage,
     textures_required: usize,
     textures_confirmed: usize,
+    base_colors_required: usize,
+    base_colors_confirmed: usize,
     textures: Vec<TextureSlot>,
     native_groups_required: usize,
     native_groups_confirmed: usize,
@@ -177,6 +187,8 @@ struct Report {
     status: &'static str,
     coarse_ready_ms: Option<f64>,
     coarse_readback_ms: Option<f64>,
+    geometry_ready_ms: Option<f64>,
+    initial_base_color_ready_ms: Option<f64>,
     target_ready_ms: Option<f64>,
     target_readback_ms: Option<f64>,
     target_ready_generation: Option<u64>,
@@ -378,6 +390,7 @@ fn sample(
     window: Single<&Window, With<PrimaryWindow>>,
     route: Res<crate::route::TerrainFlightRoute>,
     physical_meshes: Query<&Mesh3d>,
+    mut exit: MessageWriter<AppExit>,
 ) {
     let space = &pilot.space;
     let evaluated = projected.evaluated_for(&stream, space);
@@ -395,15 +408,14 @@ fn sample(
         let crate::texture::StartupMip {
             slot,
             id,
+            role,
             required: required_mip,
             allocation: resident,
             budget_hold,
         } = target;
         let mut cpu_confirmed = 0;
         let handles = by_slot.get(&slot).map(Vec::as_slice).unwrap_or_default();
-        if let Some((mip, image, gpu)) = resident
-            && mip <= required_mip
-        {
+        if let Some((_, image, gpu)) = resident {
             for &(material, role) in handles {
                 if materials
                     .get(material)
@@ -422,6 +434,7 @@ fn sample(
         }
         slots.push(TextureSlot {
             id: id.to_owned(),
+            base_color: role == TextureFormat::BaseColorSrgb,
             resident_image: resident.map(|r| crate::geometry::handle_text(r.1)),
             resident_gpu: resident.map(|r| format!("{:?}", r.2)),
             render_image: None,
@@ -475,7 +488,7 @@ fn sample(
     let mut offset = 0;
     for slot in &mut slots {
         let bound = &query.bindings[offset..offset + slot.cpu_confirmed];
-        if let Some(ack) = ack {
+        if let Some(ack) = probe.ack.as_ref() {
             for b in bound {
                 if let Some(&(image, gpu)) = ack.materials.get(&b.slot)
                     && image == b.image
@@ -492,8 +505,26 @@ fn sample(
         offset += slot.cpu_confirmed;
     }
     let textures_confirmed = slots.iter().filter(|s| s.ready()).count();
+    let base_colors_required = slots.iter().filter(|slot| slot.base_color).count();
+    let base_colors_confirmed = slots
+        .iter()
+        .filter(|slot| slot.base_color && slot.textured())
+        .count();
     let native_groups_required = query.groups.len();
-    let native_groups_confirmed = ack.map_or(0, |a| a.groups);
+    let group_ack = probe
+        .ack
+        .as_ref()
+        .filter(|a| Arc::ptr_eq(&a.group_query, &query.groups));
+    let native_groups_confirmed = group_ack.map_or(0, |a| a.groups);
+    let color_pages_published = evaluated && stream.startup_color_pages_published(space);
+    let geometry_ready = color_pages_published
+        && terrain.ready
+        && meshes
+            .slots
+            .iter()
+            .all(|slot| slot.draws != 0 && slot.confirmed_draws == slot.draws)
+        && group_ack.is_some()
+        && native_groups_confirmed == native_groups_required;
     let reason = if !evaluated {
         "projection_pending"
     } else if !terrain.ready {
@@ -523,11 +554,30 @@ fn sample(
         meshes,
         textures_required: slots.len(),
         textures_confirmed,
+        base_colors_required,
+        base_colors_confirmed,
         textures: slots,
         native_groups_required,
         native_groups_confirmed,
         reason,
     });
+    let mut milestone = false;
+    if geometry_ready && probe.report.geometry_ready_ms.is_none() {
+        probe.report.geometry_ready_ms = Some(route.elapsed_ms());
+        milestone = true;
+    }
+    if color_pages_published
+        && base_colors_required != 0
+        && base_colors_confirmed == base_colors_required
+        && probe.report.initial_base_color_ready_ms.is_none()
+    {
+        probe.report.initial_base_color_ready_ms = Some(route.elapsed_ms());
+        milestone = true;
+    }
+    if milestone && let Err(error) = probe.save() {
+        error!(%error, "recording startup coverage milestones");
+        exit.write(AppExit::error());
+    }
 }
 
 #[derive(Resource, Default)]
@@ -622,6 +672,7 @@ fn confirm(
         generation: q.generation,
         render_frame: frame.0,
         materials,
+        group_query: Arc::clone(&q.groups),
         groups,
         witness_ready: false,
     });

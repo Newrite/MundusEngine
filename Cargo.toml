@@ -5,7 +5,7 @@ members = [
     "crates/mundus-viewer",
     "crates/mundus-world",
 ]
-exclude = ["vendor/bevy_camera", "vendor/bevy_core_pipeline", "vendor/bevy_grass", "vendor/bevy_light", "vendor/bevy_pbr", "vendor/bevy_render", "vendor/bevy_water", "vendor/bevy_wilderness", "vendor/offset-allocator"]
+exclude = ["vendor/bevy_camera", "vendor/bevy_core_pipeline", "vendor/bevy_grass", "vendor/bevy_light", "vendor/bevy_pbr", "vendor/bevy_render", "vendor/bevy_water", "vendor/bevy_wilderness", "vendor/offset-allocator", "vendor/wgpu-core"]
 resolver = "3"
 
 [patch.crates-io]
@@ -15,3 +15,4 @@ bevy_light = { path = "vendor/bevy_light" }
 bevy_pbr = { path = "vendor/bevy_pbr" }
 bevy_render = { path = "vendor/bevy_render" }
 offset-allocator = { path = "vendor/offset-allocator" }
+wgpu-core = { path = "vendor/wgpu-core" }

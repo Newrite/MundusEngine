@@ -555,6 +555,10 @@ impl SpecializedRenderPipeline for ScreenshotToScreenPipeline {
 pub(crate) type SubmitScreenshotCommandsState<'w, 's> =
     Query<'w, 's, (MainEntity, &'s ExtractedWindow)>;
 
+pub(crate) fn has_prepared_screenshots(world: &World) -> bool {
+    !world.resource::<RenderScreenshotsPrepared>().is_empty()
+}
+
 pub(crate) fn submit_screenshot_commands(
     world: &World,
     state: &mut SystemState<SubmitScreenshotCommandsState>,

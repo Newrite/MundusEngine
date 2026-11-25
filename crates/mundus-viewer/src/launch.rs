@@ -13,7 +13,7 @@ use std::{
 pub(super) const DEFAULT_PACK: &str = "local-data/portal-lab";
 
 const USAGE: &str = r#"mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]
-mundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR | --ray-editor-route OUTPUT_DIR]
+mundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR | --ray-editor-route OUTPUT_DIR]
 Use --ray-sun-cost-route OUTPUT_DIR to measure held packed RT sun and reference arms.
 Use --ray-sun-route OUTPUT_DIR with the packed RT sun segment fixture to verify hardware blocker, clear and live source withdrawal.
 Use --lighting-profile-route OUTPUT_DIR to verify the applied Portal Lab lighting profile. Add --lighting-profile-edit with a fresh --editor USER_DIR to save a custom profile. Add --authored-sun-edit with --editor to verify the authored sun edit, undo, redo and save.
@@ -23,6 +23,7 @@ Use --capture-spawn-ao FILE to save pre-lighting ambient visibility. This captur
 Use --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).
 Use --flight-profile straight|sweep|valley-still|sea-still|snap-turn with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path. Standing profiles hold at the eastern endpoint for eight seconds per view. Valley looks west, sea looks east, and snap-turn alternates six views starting west. Standing profiles take no speed or lap count. Use --flight-west-hold-seconds N to extend only the west-facing snap-turn holds.
 Use --flight-span-meters METERS to center a shorter moving flight inside the full route (at least one terrain page wide).
+Use --flight-coverage-control for the terrain-pressure fixture with confirmed coarse coverage and held screenshot checkpoints.
 Use --flight-sun-degrees-per-second RATE to sweep the mounted sun azimuth after startup. A signed rate rotates the sun; zero records the unchanged authored sun. Both write flight_sun.csv.
 Use --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12, standing -4).
 Use --flight-altitude METERS to set the route's baseline world height inside the room. With sweep, --flight-sweep-rise METERS overrides the peak rise, which must fit under the room ceiling (default up to 40 m).
@@ -135,6 +136,7 @@ pub(super) struct LaunchOptions {
     pub(super) flight_altitude: Option<f32>,
     pub(super) flight_sweep_rise: Option<f32>,
     pub(super) flight_west_hold: Option<route::FlightWestHold>,
+    pub(super) flight_coverage_control: bool,
     pub(super) expect_terrain_edit_hold: bool,
     pub(super) config_path: Option<PathBuf>,
     pub(super) hlod_cache: Option<PathBuf>,
@@ -191,6 +193,10 @@ pub(super) fn parse_args(
             }
             "--tracy" => {
                 options.overrides.profiling.tracy = Some(true);
+                continue;
+            }
+            "--flight-coverage-control" => {
+                options.flight_coverage_control = true;
                 continue;
             }
             _ => {}
@@ -291,6 +297,11 @@ pub(super) fn parse_args(
     }
     if options.flight_pitch.is_some() && options.flight_evidence.is_none() {
         return Err("--flight-pitch requires --terrain-flight-route".into());
+    }
+    if options.flight_coverage_control
+        && (options.flight_evidence.is_none() || options.user_dir.is_some())
+    {
+        return Err("--flight-coverage-control requires a cooked game flight".into());
     }
     if options.flight_profile.is_some() && options.flight_evidence.is_none() {
         return Err("--flight-profile requires --terrain-flight-route".into());

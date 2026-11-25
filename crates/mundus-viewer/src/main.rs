@@ -186,6 +186,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         flight_altitude,
         flight_sweep_rise,
         flight_west_hold,
+        flight_coverage_control,
         expect_terrain_edit_hold,
         config_path,
         hlod_cache,
@@ -217,9 +218,6 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }
     if expect_terrain_edit_hold && edit_evidence.is_none() {
         return Err("--expect-terrain-edit-hold requires --terrain-edit-route".into());
-    }
-    if flight_evidence.is_some() && user_dir.is_some() {
-        return Err("--terrain-flight-route requires a compiled world without --editor".into());
     }
     if flight_evidence.is_none() && (flight_laps.is_some() || flight_speed.is_some()) {
         return Err("--flight-laps and --flight-speed require --terrain-flight-route".into());
@@ -555,10 +553,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     .with_span(flight_span_meters)
                     .with_west_hold(flight_west_hold),
                 started,
+                flight_coverage_control,
             )
             .and_then(|mut route| {
                 route.first_turn_only = settings.flight_first_turn_only;
                 route.settled_startup_capture = settings.flight_settled_startup_capture;
+                route.capture_checkpoints |=
+                    settings.startup_coverage || settings.flight_settled_startup_capture;
                 route.with_sun_motion(flight_sun_degrees_per_second)
             })
         })
@@ -938,7 +939,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if settings.tracy {
         render::turn_probe::install(&mut app);
     }
-    if settings.terrain_publish_before_motion && author.is_none() {
+    if flight_coverage_control {
+        app.insert_resource(portal::FlightTerrainCoverageControl);
+    }
+    if settings.terrain_publish_before_motion && flight_coverage_control {
         app.add_systems(
             Update,
             terrain::publish_before_motion
@@ -968,7 +972,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 )
                     .chain(),
             );
-            if output.is_none() && capture_spawn.is_none() && local_shadow_motion_evidence.is_none()
+            if (output.is_none() || flight_evidence.is_some())
+                && capture_spawn.is_none()
+                && local_shadow_motion_evidence.is_none()
             {
                 render::viewport_depth::install(&mut app);
                 app.add_systems(

@@ -35,8 +35,9 @@ validates JSON and resolves launch settings before the world opens.
 
 ## Interaction and rendering
 
-- [portal.rs](portal.rs) computes endpoint visibility, camera transfer, and
-  gated crossing. [aperture.wesl](aperture.wesl) samples the portal camera.
+- [portal.rs](portal.rs) applies free-flight input, computes endpoint visibility,
+  and gates transfer into a prepared destination room.
+  [aperture.wesl](aperture.wesl) samples the portal camera.
 - [editor.rs](editor.rs) owns the interactive authoring session and shares
   resident placement and terrain paths with runtime. [Editor](editor/README.md)
 - [environment.rs](environment.rs) turns authored sun, local light, and water

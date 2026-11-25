@@ -13,7 +13,7 @@ def lifecycle(x):
 
 
 def row(leg, guard, coarse, have):
-    return dict(space="yard", leg=leg, guard=guard, coarse=coarse, proposed_x=1, proposed_z=0,
+    return dict(space="yard", leg=leg, speed=8 if leg else 0, guard=guard, coarse=coarse, proposed_x=1, proposed_z=0,
                 proposed_required=3, proposed_confirmed=have, actual_x=0, actual_z=0,
                 required=2, confirmed=2, room_ready_before="true", frame_interval_ms=12)
 
@@ -42,6 +42,15 @@ class GuardReplayTests(unittest.TestCase):
         self.assertEqual(result["held_rows"], 0)
         with self.assertRaisesRegex(ValueError, "unexpected pre-motion event"):
             replay(rows, [*events[:-1], {**events[-1], "event": "request"}], (0, 0), 1, (3, 1))
+
+    def test_ordinary_flight_can_observe_unpublished_terrain(self):
+        accepted = {**row(1, "accepted", 2, 2), "actual_x": 1, "required": 3}
+        rows = [row(0, "startup", 2, 0), accepted]
+        events = [*lifecycle(0), event("attach", 1), *lifecycle(1), event("attach", 2, x=1)]
+        result = replay(rows, events, (0, 0), 1, (3, 1), coverage_control=False)
+        self.assertEqual(result["held_rows"], 0)
+        with self.assertRaisesRegex(ValueError, "accepted without coverage"):
+            replay(rows, events, (0, 0), 1, (3, 1))
 
     def test_retention_replay_counts_only_prior_retired_allocations_within_budget(self):
         replay = RetentionReplay(10)

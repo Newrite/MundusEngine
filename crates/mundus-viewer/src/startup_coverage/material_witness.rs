@@ -335,6 +335,7 @@ pub(super) fn confirm(
         generation: query.generation,
         render_frame: frame.0,
         materials,
+        group_query: query.groups.clone(),
         groups: 0,
         witness_ready,
     });

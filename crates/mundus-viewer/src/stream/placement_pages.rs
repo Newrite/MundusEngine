@@ -910,11 +910,10 @@ impl PageRoom {
             proposed_sun: None,
             ..settings
         };
-        let select = |pose| {
+        let select = |volume: &coverage::Volume| {
             let mut indices = Vec::new();
-            let volume = coverage::Volume::new(pose, current, &self.local_lights.active);
             self.index.visit(
-                &volume,
+                volume,
                 |index| self.source.descriptor(index).bounds,
                 |i| {
                     indices.push(i);
@@ -923,8 +922,17 @@ impl PageRoom {
             );
             indices
         };
-        let required = select(pose);
-        let approaching = attempted.map(select).unwrap_or_default();
+        let current_volume = coverage::Volume::new(pose, current, &self.local_lights.active);
+        let required = select(&current_volume);
+        let approaching = attempted
+            .map(|pose| {
+                select(&coverage::Volume::new(
+                    pose,
+                    current,
+                    &self.local_lights.active,
+                ))
+            })
+            .unwrap_or_default();
         let mut pending_sun = Vec::new();
         if !settings.all
             && settings
@@ -984,7 +992,16 @@ impl PageRoom {
         };
         let mut ranked = required.clone();
         let active_eye = Vec3::from_array(pose.translation);
-        ranked.sort_by_cached_key(|&i| (distance(i, active_eye).to_bits(), i));
+        // A page seen directly can contribute both geometry and material
+        // demand. Shadow-only pages retain their normal distance order.
+        ranked.sort_by_cached_key(|&i| {
+            let bounds = self.source.descriptor(i).bounds;
+            (
+                !settings.all && !current_volume.sees_main(bounds),
+                distance(i, active_eye).to_bits(),
+                i,
+            )
+        });
         if let Some(next) = attempted {
             let eye = Vec3::from_array(next.translation);
             let first = ranked.len();
@@ -1082,6 +1099,22 @@ impl PageRoom {
                 .demand
                 .as_ref()
                 .is_some_and(|d| d.required.iter().all(|&i| self.prepared(i)))
+    }
+
+    pub(super) fn main_color_published(&self) -> bool {
+        let Some(demand) = &self.demand else {
+            return false;
+        };
+        let volume = coverage::Volume::new(demand.pose, demand.settings, &[]);
+        !self.has_pending_edits()
+            && demand.required.iter().all(|&index| {
+                let page = self.source.descriptor(index);
+                !volume.sees_main(page.bounds)
+                    || self
+                        .resident
+                        .get(&page.id)
+                        .is_some_and(|resident| resident.revision == page.revision)
+            })
     }
 
     fn has_pending_edits(&self) -> bool {

@@ -1,6 +1,6 @@
 # Local dependency patches
 
-[Workspace Cargo patches](../Cargo.toml) select the local Bevy crates and `offset-allocator` for registry dependencies. The [viewer manifest](../crates/mundus-viewer/Cargo.toml) selects Grass, Water and Wilderness by path. Keep these crates on the same resolved Bevy API and shader contracts.
+[Workspace Cargo patches](../Cargo.toml) select the local Bevy crates, `offset-allocator` and `wgpu-core` for registry dependencies. The [viewer manifest](../crates/mundus-viewer/Cargo.toml) selects Grass, Water and Wilderness by path. Keep these crates on the same resolved Bevy API and shader contracts.
 
 ## Bevy 0.20.1
 
@@ -12,7 +12,7 @@ The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e47
 | [Light](bevy_light) | Spatial pages supply eligible point, spot and directional candidates. Fitted directional cascades can share work across compatible eyes. Held candidates still depend on current stock eligibility and scoped scene changes. | Compare fitted and fallback cascade coverage and local-light caster lists during motion, publication and invalidation. |
 | [Core Pipeline](bevy_core_pipeline/UPSTREAM.md) | Forward and deferred prepasses expose timing at their attachment boundaries. AO replay records normal-on and normal-off variants on scratch attachments before the stock pass. | Check paired attachment, draw and submission receipts in a [contact trace](../tools/verify_contact_trace_probe.py). |
 | [PBR](bevy_pbr) | Exact shader/layout keys reuse stock material and prepass pipelines. Direct rigid instance groups, prepared forest and compact shadow geometry, and retained local or directional depth extend stock passes. Effects include contact shadows, full and half VBAO, atmosphere/probe reuse, opaque exports, SSR history and fog. | Check indexed and non-indexed instance draws, LOD replacement, shadows and reflection readbacks. Match optical and GPU checks to the pass affected. |
-| [Render](bevy_render) | Managed mesh preparation and dedicated GPU backing pass through physical memory admission. Prepared draw ranges, capture receipts and render timestamps preserve exact asset, view and submission identity. | Confirm admission, reuse, rejection and fenced retirement under shared pressure. Validate ordinary and Tracy timestamp joins and phase coverage. |
+| [Render](bevy_render) | Managed mesh preparation and dedicated GPU backing pass through physical memory admission. Prepared draw ranges, capture receipts and render timestamps preserve exact asset, view and submission identity. The trailing queue submit flushes writes and advances callbacks even on frames with no readback commands. | Confirm admission, reuse, rejection and fenced retirement under shared pressure. Validate screenshots, readbacks, ordinary and Tracy timestamp joins, and phase coverage. |
 
 ## Exterior renderers and allocator
 
@@ -22,6 +22,12 @@ The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e47
 | [Bevy Water](bevy_water) 0.20.0, [`8968963c`](https://github.com/Neopallium/bevy_water/tree/8968963c40cd011fa6c85cffc2ce508b8545b017) | Authored finite surfaces compose current SSR and their room's planar reflection and consume the available fog prefix. Reflection backing follows viewer and render-world ownership. | Run the viewer's `water-reflection` readback and exercise room invalidation and fallback. |
 | [Bevy Wilderness](bevy_wilderness/UPSTREAM.md) 0.1.0, [`324ef095`](https://github.com/stevesloan/bevy_wilderness/tree/324ef095dd759e49ad4f0c3431a6892584760d4d) | `StreamedTerrainPlugin` renders independently resident page cuts. Surface displacement agrees across forward, prepass and shadow draws. Terrain evaluates screen-space AO once after resolving albedo and rejects its own receiver plane in contact rays. | Run `wilderness_shader`, the terrain editor and traversal readbacks, and the contact slope and blocker controls. |
 | [Offset Allocator](offset-allocator/README.md) 0.2.0, [`9449d4d8`](https://github.com/pcwalton/offset-allocator/tree/9449d4d81be91396938b05894fad443f63093077) | `allocate_within` reuses free nodes wholly inside committed backing. Bounded search may inspect eligible bins when the ordinary allocation points outside that range. | Run the allocator's in-crate tests and the managed mesh reuse and pressure tests. |
+
+## wgpu-core 30.0.2
+
+The fork starts from the [registry release](https://crates.io/crates/wgpu-core/30.0.2) and carries the upstream [MIT](wgpu-core/LICENSE.MIT) and [Apache 2.0](wgpu-core/LICENSE.APACHE) licenses. Render-pass replay merges each live bind group's immutable resource usages once per pass. First use registers buffer initialization and initialization for textures that cannot be discarded as render attachments. A pass reuses destroyed-resource checks for ordinary dependencies under the same device read guard. Groups with external texture objects still recheck their dependencies, and submission validates every group. Dynamic offsets, HAL bindings and acceleration-structure use checks retain their order. Compute dispatches retain their per-dispatch tracking.
+
+Texture initialization registration remembers when all subresources of a texture without render-attachment usage are initialized. This fact is monotonic and reused across passes and command buffers. Attachment discards are indexed by the owning live texture and retain their subresource order. Rebinding a mixed group in the same render pass revisits only its attachment-capable textures, in their original order. Coverage checks for attachments and partially initialized textures still consult their init trackers.
 
 ## Provenance and updates
 
@@ -37,5 +43,6 @@ Registry archive SHA-256 values below are from the existing import records and p
 | `bevy_render` | `0c74591faf8ff1b84beb59e93f05b233a03c62d1cbc446874bd2231b72dde184` |
 | `bevy_water` | `ca0ac215ef93ff22443af4e0102853ebc3214f9c0a1c14689b3ee628127b8f2` |
 | `offset-allocator` | `e234d535da3521eb95106f40f0b73483d80bfb3aacf27c40d7e2b72f1a3e00a2` |
+| `wgpu-core` | `ad661da2ee99f208c30090b585284b2ab5b8bf2358ddf2d2215592808ec62f1a` |
 
 For an upgrade, compare the local directory with the verified upstream source to identify patches to carry forward. Preserve provenance and licenses and verify each affected contract. [Diagnostic tools](../tools/README.md)

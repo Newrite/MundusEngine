@@ -6,9 +6,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 
-# Maximum windows in TextureStream. Disabling read-ahead reduces both to one.
-READ_WINDOW = 2
-UPLOAD_WINDOW = 3
 REQUEST = {"request", "request_limited", "request_pressure_downgrade"}
 READ_COMPLETE = {"read", "discard_read", "discard_read_error"}
 PUBLICATION = {"bind", "upgrade", "downgrade", "downgrade_pressure"}
@@ -35,11 +32,12 @@ def replay(rows, path, *, require_settled=False):
     live, bound, standby, displaced = {}, {}, {}, {}
     retired = set()
     descriptors, layouts, demands = {}, {}, {}
-    configured_read_budget = None
+    limits = None
     overlap_count = 0
     peak_reserved = peak_read = reserved = requested_bytes = read_bytes = 0
     fenced = releasing = 0
-    last_frame = requested_frame = read_frame = -1
+    last_frame = -1
+    scheduled_bytes = staged_bytes = 0
     tiers = set()
     limited = set()
     cold_reloads = set()
@@ -77,13 +75,16 @@ def replay(rows, path, *, require_settled=False):
             )
         )
         gpu_budget, read_budget = int(row["gpu_budget"]), int(row["read_budget"])
-        if configured_read_budget is None:
-            configured_read_budget = read_budget
-        check(gpu_budget >= 0 and read_budget > 0 and read_budget == configured_read_budget,
-              "invalid GPU allowance or changing VFS read budget")
+        read_window, upload_window = int(row["read_window"]), int(row["upload_window"])
+        if limits is None:
+            limits = read_budget, read_window, upload_window
+        check(gpu_budget >= 0 and read_budget > 0 and 0 < read_window <= upload_window
+              and (read_budget, read_window, upload_window) == limits,
+              "invalid GPU allowance or changing texture pipeline limits")
         check(frame >= 0 and frame >= last_frame, "texture frame regressed")
         if frame != last_frame:
             check(not displaced, "incomplete texture replacement at end of frame")
+            scheduled_bytes = staged_bytes = 0
         if frame != last_frame or event != "gpu_release":
             releasing = 0
         last_frame = frame
@@ -130,9 +131,8 @@ def replay(rows, path, *, require_settled=False):
                   "demand does not match its view mips or current GPU image")
             demands[texture] = views
             for job in (reads.get(texture), uploads.get(texture)):
-                if job and (job.requested != desired or (
-                    job.pressure and (previous_views[0] is None) != (views[0] is None)
-                )):
+                if job and (desired is None or (bound.get(texture) and job.requested != desired)
+                            or (job.pressure and (previous_views[0] is None) != (views[0] is None))):
                     job.stale = True
         else:
             check(previous_views == views, "view demand changed without a demand event")
@@ -140,7 +140,9 @@ def replay(rows, path, *, require_settled=False):
         if event in REQUEST:
             check(not gpu and texture not in reads and texture not in uploads,
                   "texture slot already reading or uploading")
-            check(len(reads) < READ_WINDOW and frame != requested_frame, "read window exceeded")
+            check(len(reads) < read_window, "read window exceeded")
+            if read_window == 1:
+                check(not (reads or uploads), "serial texture pipeline overlapped work")
             check(mip is not None and desired is not None, "request requires current demand")
             incumbent = bound.get(texture, "")
             pressure = event == "request_pressure_downgrade"
@@ -152,14 +154,14 @@ def replay(rows, path, *, require_settled=False):
                       "requested mip disagrees with view demand")
                 check(not any(j.pressure for j in (*reads.values(), *uploads.values())),
                       "normal work started during a pressure replacement")
-            check(read_bound <= read_budget, "request exceeds read budget")
+            scheduled_bytes += read_bound
+            check(scheduled_bytes <= read_budget, "request wave exceeds read budget")
             if reads or uploads:
                 check(event == "request" or (views[0] is not None and not incumbent and levels == 1),
                       "limited read-ahead requires minimum main-view coverage")
                 overlap_count += 1
             after_release = not incumbent and mip in released_mips.get(texture, ()) and (texture, mip) not in standby
             reads[texture] = Job(texture, mip, desired, incumbent, pressure, after_release)
-            requested_frame = frame
             reserved += logical
             peak_read = max(peak_read, read_bound)
         elif event in READ_COMPLETE:
@@ -171,9 +173,10 @@ def replay(rows, path, *, require_settled=False):
                 read_bytes += payload
             if event == "read":
                 check(not job.stale, "stale reader published")
-                check(len(uploads) < UPLOAD_WINDOW and frame != read_frame, "upload staging window exceeded")
+                check(len(uploads) < upload_window, "upload staging window exceeded")
+                staged_bytes += logical
+                check(staged_bytes <= read_budget, "upload staging wave exceeds byte budget")
                 uploads[texture] = job
-                read_frame = frame
             else:
                 current = bound.get(texture)
                 check(job.stale or job.pressure or (current and live[current][1] >= mip),
@@ -214,7 +217,8 @@ def replay(rows, path, *, require_settled=False):
             else:
                 previous = displaced.pop(texture, None)
                 old = live[previous][1] if previous else None
-                check(texture not in bound and not job.stale and desired == job.requested,
+                check(texture not in bound and not job.stale and desired is not None
+                      and (old is None or desired == job.requested),
                       "stale upload or publication without disposing of its old binding")
                 if job.pressure:
                     check(event == "downgrade_pressure" and previous == job.incumbent and mip > old,
@@ -236,6 +240,9 @@ def replay(rows, path, *, require_settled=False):
             check(old != mip, "reuse replaced the same mip")
             del standby[texture, mip]
             bound[texture] = gpu
+            job = reads.get(texture) or uploads.get(texture)
+            if job and (job.requested != desired or job.mip == mip):
+                job.stale = True
             record_publication(texture, old, mip)
         elif event in STANDBY_RETIRE:
             check(gpu and standby.get((texture, mip)) == gpu and live.get(gpu) == tail,

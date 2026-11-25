@@ -2,6 +2,8 @@
 
 The [materials library](../../materials/README.md) groups local publications, videos, transcripts and source snapshots by topic. The [supplied-file manifest](materials-manifest.json) records provenance, hashes and reading ranges for the original ten files. The optional `materials/` and `examples/` directories are ignored and may only be present in the primary checkout. Architecture and implementation contracts live with [project documentation](../architecture.md) and [source READMEs](../../crates/README.md).
 
+For distant world streaming, Roblox SLIM illustrates how lightweight visual stand-ins preserve coverage when full model instances stream out. The [local streaming collection](../../materials/world-streaming-hlod/README.md#roblox-slim) includes both the engineering article and the creator guide. [Roblox engineering](https://about.roblox.com/newsroom/2025/12/introducing-roblox-slim-scalable-lightweight-interactive-models) · [Creator documentation](https://github.com/Roblox/creator-docs/blob/main/content/en-us/workspace/streaming/slim.md)
+
 ## Local checkouts
 
 These optional checkouts are under `examples/` in the primary checkout. The entries are a reading guide, not an exhaustive list of relevant subsystems. Use the actual checkout revision and its license when citing or reusing code.

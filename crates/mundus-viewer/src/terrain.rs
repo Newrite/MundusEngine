@@ -755,8 +755,8 @@ impl TerrainStream {
         })
     }
 
-    /// Root coverage is sufficient for terrain-only preview. Once placements
-    /// appear the nearby terrain that supports them must own the actual draws.
+    /// Near coverage permits promotion to the regular room layer. Until then
+    /// the main view can use the available root coverage during refinement.
     pub(crate) fn initial_near_visible(&self, space: &str, root: Entity) -> bool {
         if !self.initial_cover_available(space, root) {
             return false;

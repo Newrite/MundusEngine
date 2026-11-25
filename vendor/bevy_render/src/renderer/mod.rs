@@ -99,13 +99,22 @@ pub fn render_system(
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
 
-        let mut encoder =
-            render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-
-        crate::view::screenshot::submit_screenshot_commands(world, screenshot_state, &mut encoder);
-        crate::gpu_readback::submit_readback_commands(world, &mut encoder);
-
-        render_queue.submit([encoder.finish()]);
+        let readback_commands = (crate::view::screenshot::has_prepared_screenshots(world)
+            || crate::gpu_readback::has_requested_readbacks(world))
+        .then(|| {
+            let mut encoder =
+                render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            crate::view::screenshot::submit_screenshot_commands(
+                world,
+                screenshot_state,
+                &mut encoder,
+            );
+            crate::gpu_readback::submit_readback_commands(world, &mut encoder);
+            encoder.finish()
+        });
+        // Flush writes from graph finish systems and service pending callbacks even
+        // on frames where the graph or readback path recorded no command buffers.
+        render_queue.submit(readback_commands);
     }
 
     {

@@ -212,15 +212,13 @@ def verify_frames(folder, laps, gpu_budget, expect_holds, pitch=DEFAULT_PITCH, p
         leg = int(row["leg"])
         require(last_leg <= leg <= min(last_leg + 1, 2 * laps), f"frame {frame}: leg skipped")
         forward = east if leg == 0 or leg % 2 else west
-        turn_ready = row.get("turn_ready_before", "true") == "true"
-        placement_ready = row.get("placement_ready_before", "true") == "true"
         if profile == "sweep":
             _, forward = sweep_camera(proposed[0], leg, pitch, altitude=altitude, sweep_rise=sweep_rise)
             verify_heading(proposed[3:], forward, frame)
-        if leg == 0 or turn_ready:
+        if row["guard"] != "held":
             verify_heading(actual[3:], forward, frame)
         else:
-            require(actual[3:] == before[3:], f"frame {frame}: unprepared turn changed heading")
+            require(actual[3:] == proposed[3:], f"frame {frame}: terrain hold suppressed rotation")
         last_leg = leg
         residency.advance(frame)
         require(coarse == len(residency.live), f"frame {frame}: unaccounted coarse allocation")
@@ -233,24 +231,20 @@ def verify_frames(folder, laps, gpu_budget, expect_holds, pitch=DEFAULT_PITCH, p
         core = {(x, z) for x in range(column - 1, column + 2) for z in range(31, 34)}
         require(core <= residency.live.keys(), f"frame {frame}: GPU trace lacks the actual 3x3 core")
         require(
-            row["room_ready"] == "true" and int(row["required"]) == int(row["confirmed"]) == len(core),
+            int(row["required"]) == int(row["confirmed"]) == len(core),
             f"frame {frame}: actual camera lacked confirmed coverage",
         )
         x_step = (proposed[0] - before[0]) * (1 if leg % 2 else -1)
         require(0 <= x_step <= PAGE_WIDTH / 2, f"frame {frame}: movement exceeded half a page")
         require(row["direction"] == direction(leg), f"frame {frame}: wrong flight direction")
-        ready = (
-            row["room_ready_before"] == "true"
-            and int(row["proposed_required"]) == int(row["proposed_confirmed"]) == len(core)
-            and turn_ready and placement_ready
-        )
+        ready = int(row["proposed_required"]) == int(row["proposed_confirmed"]) == len(core)
         outcome = row["guard"]
         if outcome == "accepted":
             require(ready and actual == proposed and actual != before, f"frame {frame}: unsafe motion accepted")
             accepted += 1
         elif outcome == "held":
             require(not ready and proposed != before and actual[:3] == before[:3]
-                    and actual[3:] == (proposed if turn_ready else before)[3:],
+                    and actual[3:] == proposed[3:],
                     f"frame {frame}: incorrect motion hold")
             holds += 1
         elif outcome == "stationary":

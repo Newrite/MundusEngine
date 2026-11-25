@@ -188,6 +188,10 @@ impl Volume {
         self.eyes.iter().any(|eye| eye.sees(bounds))
     }
 
+    pub(super) fn sees_main(&self, bounds: Bounds) -> bool {
+        self.eyes[0].sees(bounds)
+    }
+
     pub(super) fn includes(&self, bounds: Bounds) -> bool {
         self.all
             || self

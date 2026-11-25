@@ -19,7 +19,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bevy::{
@@ -256,6 +256,7 @@ fn admit_for(
 pub(crate) struct StartupMip<'a> {
     pub slot: usize,
     pub id: &'a str,
+    pub role: TextureFormat,
     pub required: u32,
     pub allocation: Option<(u32, AssetId<Image>, TextureId)>,
     pub budget_hold: bool,
@@ -282,10 +283,11 @@ struct TailRead {
 
 type ReadJob = Job<Task<io::Result<TailRead>>>;
 
-// Bound CPU-side work and the render acknowledgement window independently.
-// Every in-flight tail still needs exact shared host and GPU reservations.
-const TEXTURE_READ_WINDOW: usize = 2;
-const TEXTURE_UPLOAD_WINDOW: usize = 3;
+// Bound handoff bookkeeping even on machines with many I/O workers. The read
+// window allows lookahead while the separate upload window spans extraction
+// and render acknowledgement. Both windows remain subject to shared leases.
+const MAX_TEXTURE_STAGE_JOBS: usize = 64;
+const TEXTURE_STAGE_BUDGET: Duration = Duration::from_micros(1000);
 
 struct Job<T> {
     memory: Option<crate::memory::Lease>,
@@ -305,16 +307,24 @@ impl<T> Job<T> {
         under_pressure: bool,
     ) {
         let demand = demands.get(&self.tier.slot);
-        self.stale |= demand.and_then(|d| d.requested()) != Some(self.requested)
-            || match self.replacement {
-                Some(replacement) => {
-                    !replacement.is_current(demand_room, demand, resident.get(&self.tier.slot))
-                }
-                None => resident.get(&self.tier.slot).is_some_and(|a| {
-                    (a.authored_bytes_current && a.tier.mip == self.tier.mip)
-                        || (under_pressure && self.tier.bytes > a.tier.bytes)
-                }),
-            };
+        let current = resident.get(&self.tier.slot);
+        let requested = demand.and_then(|d| d.requested());
+        self.stale |= match self.replacement {
+            Some(replacement) => {
+                requested != Some(self.requested)
+                    || !replacement.is_current(demand_room, demand, current)
+            }
+            // A mip change while an untextured slot stays visible can still
+            // leave this tail useful as its first binding. Refine from it.
+            None => {
+                requested.is_none()
+                    || current.is_some_and(|a| {
+                        requested != Some(self.requested)
+                            || (a.authored_bytes_current && a.tier.mip == self.tier.mip)
+                            || (under_pressure && self.tier.bytes > a.tier.bytes)
+                    })
+            }
+        };
     }
 }
 
@@ -493,7 +503,7 @@ impl TextureStream {
         let trace = evidence.map(|dir| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut writer = BufWriter::new(TraceFile::create(dir.join("textures.csv"))?);
-            writeln!(writer, "frame,event,texture,main_mip,portal_mip,mip,width,height,mip_count,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_texture,gpu_reserved_bytes,gpu_budget,read_budget")?;
+            writeln!(writer, "frame,event,texture,main_mip,portal_mip,mip,width,height,mip_count,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_texture,gpu_reserved_bytes,gpu_budget,read_budget,read_window,upload_window")?;
             Ok(writer)
         }).transpose()?;
         let metadata = assets
@@ -567,6 +577,23 @@ impl TextureStream {
                 .memory
                 .as_ref()
                 .map(|account| (account, self.row_pitch)),
+        }
+    }
+
+    fn read_window(&self) -> usize {
+        if self.read_ahead {
+            let readers = IoTaskPool::try_get().map_or(1, |pool| pool.thread_num());
+            (2 * readers).clamp(2, MAX_TEXTURE_STAGE_JOBS)
+        } else {
+            1
+        }
+    }
+
+    fn upload_window(&self) -> usize {
+        if self.read_ahead {
+            (2 * self.read_window()).min(MAX_TEXTURE_STAGE_JOBS)
+        } else {
+            1
         }
     }
 
@@ -761,6 +788,7 @@ impl TextureStream {
         Some(StartupMip {
             slot,
             id: &self.metadata.get(slot)?.asset.id,
+            role: self.metadata[slot].asset.format,
             required,
             allocation,
             budget_hold: self.blocked.contains_key(&slot),
@@ -808,10 +836,12 @@ impl TextureStream {
             Vfs::range_read_bound(start..end, meta.layout.byte_len()).unwrap_or_default();
         let gpu = gpu.map(|g| format!("{g:?}")).unwrap_or_default();
         let gpu_limit = self.gpu_limit();
+        let read_window = self.read_window();
+        let upload_window = self.upload_window();
         let writer = self.trace.as_mut().expect("checked trace");
         if let Err(e) = writeln!(
             writer,
-            "{},{},{},{},{},{},{w},{h},{count},{start},{end},{},{read_bound},{payload},{gpu},{reserved},{},{}",
+            "{},{},{},{},{},{},{w},{h},{count},{start},{end},{},{read_bound},{payload},{gpu},{reserved},{},{},{read_window},{upload_window}",
             self.frame,
             event,
             meta.asset.id,
@@ -1203,11 +1233,12 @@ impl TextureStream {
                 under_pressure,
             );
         }
-        while let Some((slot, gpu)) = self
+        let confirmed: Vec<_> = self
             .uploads
             .iter()
-            .find_map(|(&slot, job)| job.stage.confirmed.map(|gpu| (slot, gpu)))
-        {
+            .filter_map(|(&slot, job)| job.stage.confirmed.map(|gpu| (slot, gpu)))
+            .collect();
+        for (slot, gpu) in confirmed {
             let job = self.uploads.remove(&slot).expect("confirmed upload");
             let Tier { slot, mip, .. } = job.tier;
             let next = Allocation {
@@ -1256,38 +1287,39 @@ impl TextureStream {
     }
 
     fn poll_reads(&mut self, images: &mut Assets<Image>) -> io::Result<()> {
-        let mut slots = std::array::from_fn::<_, TEXTURE_READ_WINDOW, _>({
-            let mut pending = self.reads.keys().copied();
-            move |_| pending.next()
-        });
+        if self.reads.is_empty() {
+            return Ok(());
+        }
+        let mut slots = [0; MAX_TEXTURE_STAGE_JOBS];
+        let slots = &mut slots[..self.reads.len()];
+        for (slot, &pending) in slots.iter_mut().zip(self.reads.keys()) {
+            *slot = pending;
+        }
         slots.sort_unstable_by_key(|slot| {
-            slot.and_then(|slot| {
-                self.demands
-                    .get(&slot)
-                    .map(|&d| Self::work_priority(slot, d))
-            })
+            self.demands
+                .get(slot)
+                .map(|&d| self.work_priority(*slot, d))
         });
-        let upload_window = if self.read_ahead {
-            TEXTURE_UPLOAD_WINDOW
-        } else {
-            1
-        };
-        let required_read = self.reads.iter().any(|(&slot, job)| {
-            !job.stale && self.demands.get(&slot).is_some_and(|d| d.main.is_some())
-        });
-        let mut staged = false;
-        for slot in slots.into_iter().flatten() {
+        let upload_window = self.upload_window();
+        let started = Instant::now();
+        let mut staged_bytes = 0_u64;
+        for &slot in slots.iter() {
             let read = self.reads.get_mut(&slot).expect("pending read");
-            let main = self.demands.get(&slot).is_some_and(|d| d.main.is_some());
-            let may_stage = !staged
-                && self.uploads.len() < upload_window
-                && (main || !required_read || self.uploads.len() + 1 < upload_window);
+            let first_main = !self.resident.contains_key(&slot)
+                && self.demands.get(&slot).is_some_and(|d| d.main.is_some());
+            let reserve = usize::from(self.read_ahead && !first_main);
+            let may_stage = self.uploads.len() < upload_window - reserve
+                && (staged_bytes == 0
+                    || (read.tier.bytes <= self.budgets.read_bytes.saturating_sub(staged_bytes)
+                        && started.elapsed() < TEXTURE_STAGE_BUDGET));
             // A completed task keeps its lease while waiting for staging. Stale
             // work can drain independently and never consumes an upload slot.
             if (read.stale || may_stage)
                 && let Some(result) = block_on(poll_once(&mut read.stage))
             {
-                staged |= !read.stale;
+                if !read.stale {
+                    staged_bytes += read.tier.bytes;
+                }
                 self.finish_read(slot, result, images)?;
             }
         }
@@ -1345,12 +1377,17 @@ impl TextureStream {
         Ok(())
     }
 
-    fn work_priority(slot: usize, demand: Demand) -> (bool, std::cmp::Reverse<u32>, usize) {
-        (
-            demand.main.is_none(),
-            std::cmp::Reverse(demand.pixels),
-            slot,
-        )
+    fn work_priority(&self, slot: usize, demand: Demand) -> (u8, std::cmp::Reverse<u32>, usize) {
+        let phase = if demand.main.is_none() {
+            3
+        } else if self.resident.contains_key(&slot) {
+            2
+        } else if self.metadata[slot].asset.format == TextureFormat::BaseColorSrgb {
+            0
+        } else {
+            1
+        };
+        (phase, std::cmp::Reverse(demand.pixels), slot)
     }
 
     fn pending_for_slot(&self, slot: usize) -> Option<(u32, bool)> {
@@ -1366,8 +1403,9 @@ impl TextureStream {
         if let Some(account) = &self.memory {
             account.set_staged_coverage_need(None);
         }
-        let speculative = !self.reads.is_empty() || !self.uploads.is_empty();
-        if self.reads.len() == TEXTURE_READ_WINDOW
+        let mut speculative = !self.reads.is_empty() || !self.uploads.is_empty();
+        let read_window = self.read_window();
+        if self.reads.len() >= read_window
             || (speculative && !self.read_ahead)
             || self.device_dimension == 0
             || self.reads.values().any(|j| j.replacement.is_some())
@@ -1381,11 +1419,23 @@ impl TextureStream {
         if !speculative && self.schedule_pressure_replacement() {
             return;
         }
+        let mut order: Vec<_> = self
+            .demands
+            .iter()
+            .filter(|&(&slot, &demand)| {
+                self.resident.get(&slot).map(|a| a.tier.mip) != demand.requested()
+            })
+            .map(|(&slot, &demand)| (self.work_priority(slot, demand), demand))
+            .collect();
+        if order.is_empty() {
+            return;
+        }
+        order.sort_unstable_by_key(|&(priority, _)| priority);
         let allows_growth = self
             .memory
             .as_ref()
             .is_none_or(crate::memory::Account::allows_growth);
-        let transient_free = self.memory.as_ref().map_or_else(
+        let mut transient_free = self.memory.as_ref().map_or_else(
             || self.budgets.gpu_bytes.saturating_sub(self.reserved()),
             crate::memory::Account::free,
         );
@@ -1414,28 +1464,31 @@ impl TextureStream {
             .values()
             .map(|j| &j.tier)
             .chain(self.uploads.values().map(|j| &j.tier));
-        let pending_growth: u64 = pending_tiers
+        let mut pending_growth: u64 = pending_tiers
             .clone()
             .map(|tier| {
                 tier.bytes
                     .saturating_sub(self.resident.get(&tier.slot).map_or(0, |a| a.tier.bytes))
             })
             .sum();
-        let pending_can_downgrade = pending_tiers.clone().any(|tier| !tier.terminal);
+        let mut pending_can_downgrade = pending_tiers.clone().any(|tier| !tier.terminal);
         let can_downgrade = self.resident.values().filter(|a| !a.tier.terminal).count();
-        let mut order: Vec<_> = self.demands.iter().map(|(&slot, &d)| (slot, d)).collect();
-        // Visible main before portal; within each class, largest screen extent first.
-        order.sort_unstable_by_key(|&(slot, d)| Self::work_priority(slot, d));
+        let started = Instant::now();
+        let mut scheduled_bytes = 0_u64;
         let mut main_pending = false;
-        for (slot, demand) in order {
-            if main_pending && demand.main.is_none() {
+        for ((_, _, slot), demand) in order {
+            if self.reads.len() >= read_window
+                || (scheduled_bytes != 0 && started.elapsed() >= TEXTURE_STAGE_BUDGET)
+                || (main_pending && demand.main.is_none())
+            {
                 break;
             }
             let desired = demand.requested().expect("active demand");
             let previous = self.resident.get(&slot);
             let current = previous.map(|a| a.tier.mip);
-            if current == Some(desired) {
-                continue;
+            let first_main = current.is_none() && demand.main.is_some();
+            if !first_main && self.read_ahead && self.reads.len() + 1 >= read_window {
+                break;
             }
             if !allows_growth && current.is_some() {
                 if current.is_some_and(|mip| mip > desired)
@@ -1521,7 +1574,18 @@ impl TextureStream {
                 }
             }
             if speculative && selected.as_ref().is_none_or(|a| a.mip != desired) {
-                return;
+                if self
+                    .admission_limits()
+                    .tails(meta.layout, desired)
+                    .next()
+                    .is_some_and(|tail| tail.mip == desired)
+                {
+                    // In-flight allocations can temporarily block this lead.
+                    // Do not consume its backing on a lower-priority request.
+                    return;
+                }
+                main_pending |= demand.main.is_some();
+                continue;
             }
             // Keep an adequate current tier when an upgrade cannot fit beside it.
             if selected
@@ -1549,6 +1613,10 @@ impl TextureStream {
             if self.activate_standby(slot, selected.mip) {
                 return;
             }
+            if selected.read_bound > self.budgets.read_bytes.saturating_sub(scheduled_bytes) {
+                main_pending |= demand.main.is_some();
+                continue;
+            }
             let memory = if let Some(account) = &self.memory {
                 let staged = selected
                     .staging
@@ -1570,8 +1638,19 @@ impl TextureStream {
             } else {
                 None
             };
+            scheduled_bytes += selected.read_bound;
+            pending_growth += selected.payload.saturating_sub(old_bytes);
+            pending_can_downgrade |= !selected.terminal;
+            if demand.main.is_some() && selected.mip != desired {
+                main_pending = true;
+            }
+            let payload = selected.payload;
             self.start_read(slot, desired, selected, memory, None);
-            break;
+            transient_free = self.memory.as_ref().map_or_else(
+                || transient_free.saturating_sub(payload),
+                crate::memory::Account::free,
+            );
+            speculative = true;
         }
     }
 
@@ -1593,7 +1672,7 @@ impl TextureStream {
             .filter_map(|(&slot, demand)| {
                 Some((slot, *demand, self.minimum_coverage_admission(slot)?))
             })
-            .max_by_key(|(slot, demand, _)| (demand.pixels, std::cmp::Reverse(*slot)));
+            .min_by_key(|(slot, demand, _)| self.work_priority(*slot, *demand));
         let Some((slot, demand, minimum)) = coverage else {
             return false;
         };
@@ -1882,23 +1961,24 @@ pub fn observe_gpu(
         textures.row_pitch = row_pitch;
         textures.pressure_scan = PressureScan::default();
     }
-    let mut confirmed = [None; TEXTURE_UPLOAD_WINDOW];
-    for (observed, job) in confirmed.iter_mut().zip(textures.uploads.values()) {
-        if job.stage.confirmed.is_none()
-            && let Some(gpu) = images.get(job.stage.image.id())
-            && let Some(tail) = textures.metadata[job.tier.slot].layout.tail(job.tier.mip)
-        {
-            *observed = Some((
+    let confirmed: Vec<_> = textures
+        .uploads
+        .values()
+        .filter(|job| job.stage.confirmed.is_none())
+        .filter_map(|job| {
+            let gpu = images.get(job.stage.image.id())?;
+            let tail = textures.metadata[job.tier.slot].layout.tail(job.tier.mip)?;
+            Some((
                 job.tier.slot,
                 job.tier.mip,
                 gpu.texture.id(),
                 tail::matches_tail(gpu, &tail),
-            ));
-        }
-    }
+            ))
+        })
+        .collect();
     let mut completed_uploads = Vec::new();
     let mut invalid_descriptor = false;
-    for (slot, mip, id, valid) in confirmed.into_iter().flatten() {
+    for (slot, mip, id, valid) in confirmed {
         let upload = textures.uploads.get_mut(&slot).expect("observed upload");
         if !valid && upload.replacement.is_none() {
             invalid_descriptor = true;

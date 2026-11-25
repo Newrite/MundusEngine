@@ -1095,6 +1095,7 @@ fn ordinary_texture_baseline_requires_current_opaque_role_and_source_bytes() {
 #[test]
 fn independent_upload_transfers_its_reservation_before_older_acknowledgement() {
     let (_dir, mut stream) = scheduler(true, 192, &[1, 0, 0]);
+    let deferred = stream.demands.split_off(&1);
     let mut images = Assets::default();
     stream.schedule();
     await_read(&stream);
@@ -1111,6 +1112,7 @@ fn independent_upload_transfers_its_reservation_before_older_acknowledgement() {
     stream.schedule();
     await_read(&stream);
     stream.poll_jobs(&mut images).unwrap();
+    stream.demands.extend(deferred);
     stream.schedule();
     await_read(&stream);
     stream.poll_jobs(&mut images).unwrap();
@@ -1150,33 +1152,17 @@ fn bounded_reads_overlap_a_slow_peer_and_staging_keeps_typed_images_exact() {
     let (_dir, mut stream) = scheduler_with_formats(
         true,
         1024,
-        &[
-            (BaseColorSrgb, 0),
-            (NormalXy, 0),
-            (MetallicRoughness, 0),
-            (BaseColorSrgb, 0),
-            (BaseColorSrgb, 0),
-            (BaseColorSrgb, 0),
-        ],
+        &[(BaseColorSrgb, 0), (NormalXy, 0), (MetallicRoughness, 0)],
     );
+    let deferred = stream.demands.split_off(&1);
     let mut images = Assets::default();
     stream.schedule();
     await_read_slot(&stream, 0);
     stream.poll_jobs(&mut images).unwrap();
+    stream.demands.insert(1, deferred[&1]);
     stream.schedule();
-    let (release, held) = std::sync::mpsc::channel();
-    stream.reads.get_mut(&1).unwrap().stage = IoTaskPool::get().spawn(async move {
-        held.recv_timeout(Duration::from_secs(5)).unwrap();
-        let read = RangeRead {
-            bytes: vec![1; 42],
-            payload_bytes_read: 42,
-        };
-        Ok(TailRead {
-            digest: blake3::hash(&read.bytes),
-            read,
-        })
-    });
-    stream.schedule();
+    stream.reads.get_mut(&1).unwrap().stage = IoTaskPool::get().spawn(std::future::pending());
+    stream.demands.insert(2, deferred[&2]);
     stream.schedule();
     assert_eq!(stream.reads.keys().copied().collect::<Vec<_>>(), [1, 2]);
     await_read_slot(&stream, 2);
@@ -1190,7 +1176,16 @@ fn bounded_reads_overlap_a_slow_peer_and_staging_keeps_typed_images_exact() {
     );
     assert_eq!(images.get(mr).unwrap().data, Some(vec![2; 84]));
 
-    release.send(()).unwrap();
+    stream.reads.get_mut(&1).unwrap().stage = IoTaskPool::get().spawn(async {
+        let read = RangeRead {
+            bytes: vec![1; 42],
+            payload_bytes_read: 42,
+        };
+        Ok(TailRead {
+            digest: blake3::hash(&read.bytes),
+            read,
+        })
+    });
     await_read_slot(&stream, 1);
     stream.poll_jobs(&mut images).unwrap();
     let normal = stream.uploads[&1].stage.image.id();
@@ -1199,24 +1194,33 @@ fn bounded_reads_overlap_a_slow_peer_and_staging_keeps_typed_images_exact() {
         GpuFormat::Rg8Unorm
     );
     assert_eq!(images.get(normal).unwrap().data, Some(vec![1; 42]));
-    stream.schedule();
-    stream.schedule();
-    stream.schedule();
-    assert_eq!(stream.reads.keys().copied().collect::<Vec<_>>(), [3, 4]);
-    await_read_slot(&stream, 3);
-    await_read_slot(&stream, 4);
-    stream.poll_jobs(&mut images).unwrap();
-    assert_eq!(stream.uploads.len(), TEXTURE_UPLOAD_WINDOW);
-    assert_eq!(stream.reads.len(), TEXTURE_READ_WINDOW);
-
     stream.uploads.get_mut(&2).unwrap().stage.confirmed = Some(TextureId::new());
     stream.poll_jobs(&mut images).unwrap();
     assert_eq!(stream.confirmed_tail(2).unwrap().0, mr);
-    assert_eq!(
-        stream.uploads.keys().copied().collect::<Vec<_>>(),
-        [0, 1, 3]
+    assert_eq!(stream.uploads.keys().copied().collect::<Vec<_>>(), [0, 1]);
+}
+
+#[test]
+fn one_update_dispatches_and_stages_a_batch_of_missing_main_base_colors() {
+    let (_dir, mut stream) = scheduler_with_formats(
+        true,
+        512,
+        &[
+            (TextureFormat::NormalXy, 0),
+            (TextureFormat::BaseColorSrgb, 0),
+            (TextureFormat::BaseColorSrgb, 0),
+        ],
     );
-    assert_eq!(stream.reads.keys().copied().collect::<Vec<_>>(), [4]);
+    stream.budgets.read_bytes = 168;
+    stream.demands.get_mut(&0).unwrap().pixels = 100;
+    stream.schedule();
+    assert_eq!(stream.reads.keys().copied().collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(stream.reserved(), 168);
+    await_read_slot(&stream, 1);
+    await_read_slot(&stream, 2);
+    stream.poll_jobs(&mut Assets::default()).unwrap();
+    assert!(stream.reads.is_empty());
+    assert_eq!(stream.uploads.keys().copied().collect::<Vec<_>>(), [1, 2]);
 }
 
 #[test]
@@ -1310,9 +1314,11 @@ fn sequential_control_waits_for_ack_with_enough_headroom() {
 fn both_jobs_remain_stale_after_request_returns_until_real_release() {
     let (_dir, mut stream) = scheduler(true, 172, &[0, 0]);
     let mut images = Assets::default();
+    let second = stream.demands.remove(&1).unwrap();
     stream.schedule();
     await_read(&stream);
     stream.poll_jobs(&mut images).unwrap();
+    stream.demands.insert(1, second);
     stream.schedule();
     let (unblock, wait) = std::sync::mpsc::channel();
     stream.reads.values_mut().next().unwrap().stage = IoTaskPool::get().spawn(async move {
@@ -1357,7 +1363,7 @@ fn both_jobs_remain_stale_after_request_returns_until_real_release() {
 }
 
 #[test]
-fn stale_or_limited_main_upload_cannot_be_bypassed_by_portal_read_ahead() {
+fn changing_or_limited_first_main_upload_stays_useful_and_ahead_of_portal() {
     for (device_limit, change_demand) in [(4096, true), (2, false)] {
         let (_dir, mut stream) = scheduler(true, 512, &[0, 2]);
         stream.demands.insert(
@@ -1376,12 +1382,18 @@ fn stale_or_limited_main_upload_cannot_be_bypassed_by_portal_read_ahead() {
         if change_demand {
             stream.demands.get_mut(&0).unwrap().main = Some(1);
             stream.poll_jobs(&mut images).unwrap();
-            assert!(stream.uploads.values().next().unwrap().stale);
+            assert!(!stream.uploads.values().next().unwrap().stale);
         } else {
             assert_eq!(stream.uploads.values().next().unwrap().tier.mip, 1);
         }
         stream.schedule();
         assert!(stream.reads.is_empty());
         assert!(stream.blocked.is_empty());
+        stream.uploads.values_mut().next().unwrap().stage.confirmed = Some(TextureId::new());
+        stream.poll_jobs(&mut images).unwrap();
+        assert_eq!(
+            stream.confirmed_tail(0).unwrap().2,
+            u32::from(!change_demand)
+        );
     }
 }

@@ -31,12 +31,19 @@ enum PendingCommandBuffer {
     Buffer(CommandBuffer),
     Encoder {
         encoder: CommandEncoder,
-        #[cfg(feature = "trace")]
-        name: Cow<'static, str>,
+        name: Option<Cow<'static, str>>,
     },
 }
 
 wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(PendingCommandBuffersInner));
+
+fn observe_encoder_finish() -> bool {
+    cfg!(not(target_arch = "wasm32"))
+        && bevy_log::tracing::enabled!(
+            target: "bevy_render::renderer::encoder_finish",
+            bevy_log::Level::DEBUG
+        )
+}
 
 /// A resource that holds command buffers and encoders that are pending submission to the render queue.
 #[derive(Resource)]
@@ -62,13 +69,9 @@ impl PendingCommandBuffers {
     }
 
     pub fn push_encoder(&mut self, encoder: CommandEncoder, name: impl Into<Cow<'static, str>>) {
-        #[cfg(not(feature = "trace"))]
-        let _ = name;
-
         self.0.commands.push(PendingCommandBuffer::Encoder {
             encoder,
-            #[cfg(feature = "trace")]
-            name: name.into(),
+            name: (cfg!(feature = "trace") || observe_encoder_finish()).then(|| name.into()),
         });
     }
 
@@ -131,6 +134,7 @@ fn finish_sequential(
 fn finish_parallel(
     commands: impl Iterator<Item = PendingCommandBuffer>,
 ) -> impl Iterator<Item = CommandBuffer> {
+    let observe = observe_encoder_finish();
     let mut command_buffers = Vec::with_capacity(commands.size_hint().0);
     let mut finished_encoders = ComputeTaskPool::get().scope(|scope| {
         for (index, command) in commands.into_iter().enumerate() {
@@ -138,16 +142,25 @@ fn finish_parallel(
                 PendingCommandBuffer::Buffer(command_buffer) => {
                     command_buffers.push((index, command_buffer));
                 }
-                PendingCommandBuffer::Encoder {
-                    encoder,
-                    #[cfg(feature = "trace")]
-                    name,
-                } => {
+                PendingCommandBuffer::Encoder { encoder, name } => {
                     scope.spawn(async move {
+                        let started = observe.then(std::time::Instant::now);
+                        let name = name.as_deref().unwrap_or("unnamed");
                         #[cfg(feature = "trace")]
-                        let _span =
-                            info_span!("finish_command_buffer", system = name.as_ref()).entered();
-                        (index, encoder.finish())
+                        let _span = info_span!("finish_command_buffer", system = name).entered();
+                        let buffer = encoder.finish();
+                        if let Some(finish) = started.map(|start| start.elapsed())
+                            && finish >= std::time::Duration::from_millis(5)
+                        {
+                            bevy_log::debug!(
+                                target: "bevy_render::renderer::encoder_finish",
+                                system = name,
+                                encoder_index = index,
+                                finish_us = finish.as_micros() as u64,
+                                "finished command encoder"
+                            );
+                        }
+                        (index, buffer)
                     });
                 }
             }
@@ -173,8 +186,7 @@ impl RenderContextStateInner {
         if let Some(encoder) = self.command_encoder.take() {
             self.commands.push(PendingCommandBuffer::Encoder {
                 encoder,
-                #[cfg(feature = "trace")]
-                name: "RenderContextState::flush_encoder".into(),
+                name: None,
             });
         }
     }
@@ -216,19 +228,19 @@ impl RenderContextState {
 }
 
 impl SystemBuffer for RenderContextState {
-    fn queue(&mut self, _system_meta: &SystemMeta, mut world: DeferredWorld) {
+    fn queue(&mut self, system_meta: &SystemMeta, mut world: DeferredWorld) {
         #[cfg(feature = "trace")]
-        let _span =
-            info_span!("RenderContextState::apply", system = %_system_meta.name()).entered();
+        let _span = info_span!("RenderContextState::apply", system = %system_meta.name()).entered();
 
         let inner = &mut *self.0;
 
         inner.flush_encoder();
 
-        #[cfg(feature = "trace")]
-        for command in &mut inner.commands {
-            if let PendingCommandBuffer::Encoder { name, .. } = command {
-                *name = _system_meta.name().clone().into();
+        if cfg!(feature = "trace") || observe_encoder_finish() {
+            for command in &mut inner.commands {
+                if let PendingCommandBuffer::Encoder { name, .. } = command {
+                    *name = Some(system_meta.name().clone().into());
+                }
             }
         }
 
@@ -308,8 +320,7 @@ impl<'w, 's> RenderContext<'w, 's> {
         self.state.flush_encoder();
         self.state.0.commands.push(PendingCommandBuffer::Encoder {
             encoder,
-            #[cfg(feature = "trace")]
-            name: "RenderContext::add_command_encoder".into(),
+            name: None,
         });
     }
 }

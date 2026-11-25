@@ -408,7 +408,7 @@ impl FlightPath {
         } else {
             self.midpoint()
         };
-        let step = distance.min(self.max_step) * leg.sign();
+        let step = distance * leg.sign();
         self.eye((x + step).clamp(x.min(target), x.max(target)), leg, camera)
     }
 }
@@ -479,15 +479,9 @@ impl StandingHold {
         expected: Pose,
         sample: &MotionSample,
         actual: Pose,
-    ) -> Result<bool, &'static str> {
-        if sample.proposed == expected && sample.before.translation == expected.translation {
-            if actual == expected && (actual == sample.before || sample.allowed()) {
-                return Ok(true);
-            }
-            if self.start.is_none() && actual == sample.before && !sample.allowed() {
-                // Keep the old confirmed direction while the attempted cut loads.
-                return Ok(false);
-            }
+    ) -> Result<(), &'static str> {
+        if sample.proposed == expected && actual == expected {
+            return Ok(());
         }
         Err("standing camera did not render its requested fixed pose")
     }
@@ -538,18 +532,14 @@ struct MotionSample {
     proposed: Pose,
     coverage: Coverage,
     room_ready: bool,
-    turn_ready: bool,
+    turn_ready: Option<bool>,
     turn_coverage: Option<Result<MissingPlacementPages, PlacementCoverageBlocker>>,
-    placement_ready: bool,
+    placement_ready: Option<bool>,
     delta: Duration,
     speed: f32,
 }
 
 impl MotionSample {
-    fn allowed(&self) -> bool {
-        self.room_ready && self.coverage.ready() && self.turn_ready && self.placement_ready
-    }
-
     fn outcome(&self, phase: Phase, actual: Pose) -> &'static str {
         if matches!(phase, Phase::Startup) {
             "startup"
@@ -557,10 +547,9 @@ impl MotionSample {
             "accepted"
         } else if self.before == self.proposed && actual == self.before {
             "stationary"
-        } else if actual == self.before
-            || (actual.translation == self.before.translation
-                && actual.rotation == self.proposed.rotation
-                && self.proposed.translation != self.before.translation)
+        } else if actual.translation == self.before.translation
+            && actual.rotation == self.proposed.rotation
+            && self.proposed.translation != self.before.translation
         {
             "held"
         } else {
@@ -573,6 +562,8 @@ impl MotionSample {
 pub(crate) struct TerrainFlightRoute {
     pub(crate) first_turn_only: bool,
     pub(crate) settled_startup_capture: bool,
+    pub(crate) capture_checkpoints: bool,
+    coverage_control: bool,
     path: FlightPath,
     camera: FlightCamera,
     directory: PathBuf,
@@ -612,6 +603,10 @@ pub(crate) struct TerrainFlightRoute {
 }
 
 impl TerrainFlightRoute {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The scripted route records its layout and coverage control at construction"
+    )]
     pub(crate) fn new(
         directory: &Path,
         vfs: &Vfs,
@@ -620,13 +615,14 @@ impl TerrainFlightRoute {
         speed: Option<f32>,
         camera: FlightCamera,
         started: Instant,
+        coverage_control: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let speed = speed.unwrap_or(DEFAULT_SPEED);
         if speed <= 0.0 || !(speed * RETURN_SPEED_MULTIPLIER).is_finite() {
             return Err("--flight-speed must be positive and finite in both directions".into());
         }
-        if index.representation != WorldRepresentation::Cooked {
-            return Err("--terrain-flight-route requires a compiled world".into());
+        if coverage_control && index.representation != WorldRepresentation::Cooked {
+            return Err("--flight-coverage-control requires a cooked world".into());
         }
         let layout_started = Instant::now();
         let space = index
@@ -635,7 +631,8 @@ impl TerrainFlightRoute {
         let scene = SpaceScene::from_bytes(&vfs.read(&space.scene)?)?;
         let layout = scene
             .terrain_pages
-            .ok_or("terrain flight spawn space needs a compiled terrain layout")?;
+            .or_else(|| scene.terrain.as_ref().map(TerrainLayout::from))
+            .ok_or("terrain flight spawn space needs terrain")?;
         let path = FlightPath::new(space, layout, camera)?;
         let receiver_fixture = if let Some(path) = std::env::var_os(RECEIVER_FIXTURE_ENV) {
             if camera.profile != FlightProfile::ValleyStill {
@@ -650,6 +647,7 @@ impl TerrainFlightRoute {
         let mut setup = serde_json::json!({
             "pitch_degrees": camera.pitch.degrees,
             "layout_prepare_ms": layout_prepare_ms,
+            "coverage_control": coverage_control,
             "west_endpoint": path.west.to_array(),
             "east_endpoint": [path.east, path.west.y, path.west.z],
             "span_meters": f64::from(path.east) - f64::from(path.west.x),
@@ -757,6 +755,8 @@ impl TerrainFlightRoute {
             camera,
             first_turn_only: false,
             settled_startup_capture: false,
+            capture_checkpoints: coverage_control || receiver_fixture.is_some(),
+            coverage_control,
             directory: directory.to_owned(),
             trace,
             turn_coverage,
@@ -828,6 +828,10 @@ impl TerrainFlightRoute {
 
     pub(crate) fn recorded_at(&self) -> Option<Instant> {
         self.last_frame
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> f64 {
+        ms(self.started.elapsed())
     }
 
     pub(crate) fn camera(&self) -> Pose {
@@ -993,7 +997,7 @@ impl TerrainFlightRoute {
     fn start_leg(&mut self, leg: Leg, at: Vec3) -> io::Result<()> {
         self.phase = Phase::Flying {
             leg,
-            captured: false,
+            captured: !self.capture_checkpoints,
         };
         self.event(
             "leg_started",
@@ -1062,11 +1066,11 @@ impl TerrainFlightRoute {
             coverage.required,
             coverage.confirmed,
             ms(terrain.update_duration()),
-            sample.turn_ready,
-            sample.placement_ready,
+            readiness_field(sample.turn_ready),
+            readiness_field(sample.placement_ready),
         )?;
         self.recorded_rows += 1;
-        if outcome == "held" && actual.rotation == sample.before.rotation {
+        if sample.turn_coverage.is_some() {
             self.record_turn_coverage(sample)?;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1226,6 +1230,14 @@ impl TerrainFlightRoute {
             }
         }
         match self.phase {
+            Phase::Startup if !self.capture_checkpoints => {
+                self.last_progress = Instant::now();
+                if let Some(hold) = self.camera.profile.hold(1) {
+                    self.phase = Phase::Standing(hold);
+                } else {
+                    self.start_leg(Leg(1), camera.translation)?;
+                }
+            }
             Phase::Startup => {
                 let motion_ready = room_ready && coverage.ready();
                 let capture_ready = !self.settled_startup_capture
@@ -1273,17 +1285,8 @@ impl TerrainFlightRoute {
                 }
             }
             Phase::Standing(mut hold) => {
-                if !room_ready
-                    || !coverage.ready()
-                    || !sample.room_ready
-                    || !sample.coverage.ready()
-                {
-                    return Err("standing camera lost its confirmed terrain coverage".into());
-                }
                 let expected = pose(self.standing_camera(hold.direction));
-                if !hold.observe_pose(expected, &sample, actual)? {
-                    return Ok(false);
-                }
+                hold.observe_pose(expected, &sample, actual)?;
                 let observed = self.last_frame.expect("recorded this flight row");
                 self.last_progress = observed;
                 let duration = self
@@ -1319,18 +1322,18 @@ impl TerrainFlightRoute {
                 self.phase = Phase::Standing(hold);
             }
             Phase::Flying { leg, captured } => {
-                if !room_ready || !coverage.ready() {
-                    return Err("rendered camera lost its confirmed terrain coverage".into());
+                if self.coverage_control && !coverage.ready() {
+                    return Err("terrain coverage control lost its confirmed core".into());
                 }
-                let allowed = sample.allowed();
                 match outcome {
-                    "accepted" if allowed => self.last_progress = Instant::now(),
-                    "held" if !allowed => {}
+                    "accepted" => self.last_progress = Instant::now(),
+                    "held" if self.coverage_control && !sample.coverage.ready() => {}
                     "stationary" => {}
-                    _ => return Err(format!(
-                        "flight motion guard disagreed with coverage ({outcome}, allowed={allowed})"
-                    )
-                    .into()),
+                    _ => {
+                        return Err(
+                            format!("flight did not apply the requested pose ({outcome})").into(),
+                        );
+                    }
                 }
                 if !captured && x == self.path.midpoint() {
                     self.request_capture(commands, camera.translation, None)?;
@@ -1414,6 +1417,10 @@ fn leg_fields(leg: Option<Leg>) -> (u32, &'static str) {
     leg.map_or((0, ""), |leg| (leg.0, leg.direction()))
 }
 
+fn readiness_field(ready: Option<bool>) -> &'static str {
+    ready.map_or("", |ready| if ready { "true" } else { "false" })
+}
+
 pub(crate) fn drive(
     mut route: ResMut<TerrainFlightRoute>,
     time: Res<Time<Real>>,
@@ -1429,13 +1436,15 @@ pub(crate) fn drive(
         Phase::Standing(hold) => (route.standing_camera(hold.direction), 0.0),
         Phase::Flying { leg, captured } => {
             let speed = leg.speed(route.speed);
-            let eye = route.path.step(
-                before.translation[0],
-                leg,
-                captured,
-                time.delta_secs() * speed,
-                route.camera,
-            );
+            let distance = time.delta_secs() * speed;
+            let distance = if route.coverage_control {
+                distance.min(route.path.max_step)
+            } else {
+                distance
+            };
+            let eye = route
+                .path
+                .step(before.translation[0], leg, captured, distance, route.camera);
             (eye, speed)
         }
     };
@@ -1448,9 +1457,9 @@ pub(crate) fn drive(
         proposed,
         coverage: Coverage::default(),
         room_ready: false,
-        turn_ready: false,
+        turn_ready: None,
         turn_coverage: None,
-        placement_ready: false,
+        placement_ready: None,
         delta: time.delta(),
         speed,
     });
@@ -1468,15 +1477,22 @@ pub(crate) fn sample_guard(
     };
     sample.coverage = Coverage::at(&terrain, &pilot.space, sample.proposed.translation.into());
     sample.room_ready = stream.motion_ready(&pilot.space);
+    if !trace_turn_coverage {
+        return;
+    }
     let turn = Pose {
         rotation: sample.proposed.rotation,
         ..sample.before
     };
-    sample.turn_ready = sample.before.rotation == sample.proposed.rotation
+    let turn_ready = sample.before.rotation == sample.proposed.rotation
         || stream.placements_cover_motion_pose(&pilot.space, turn);
-    sample.placement_ready = stream.placements_cover_motion_pose(&pilot.space, sample.proposed);
-    if trace_turn_coverage && !sample.turn_ready {
-        // Match portal::advance by querying the proposed rotation at the current position.
+    sample.turn_ready = Some(turn_ready);
+    sample.placement_ready = Some(if turn == sample.proposed && turn != sample.before {
+        turn_ready
+    } else {
+        stream.placements_cover_motion_pose(&pilot.space, sample.proposed)
+    });
+    if !turn_ready {
         sample.turn_coverage = Some(stream.missing_placement_coverage(&pilot.space, turn));
     }
 }
@@ -1516,6 +1532,8 @@ pub(crate) fn record(
         };
         let sample_sun = route.sun_motion.is_some()
             && matches!(route.phase, Phase::Flying { .. } | Phase::Standing(_));
+        let capture_assets_ready =
+            route.settled_startup_capture && meshes.settled() && textures.settled();
         let previous_row = route.recorded_rows;
         route
             .update(
@@ -1523,7 +1541,7 @@ pub(crate) fn record(
                 **camera,
                 room_ready,
                 &terrain,
-                meshes.settled() && textures.settled(),
+                capture_assets_ready,
                 probe.as_deref_mut(),
                 startup_timeout,
             )
@@ -1567,13 +1585,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pending_placement_turn_holds_the_full_pose_with_terrain_ready() {
+    fn unprepared_placement_coverage_can_apply_the_full_pose() {
         let before = Pose::IDENTITY;
         let proposed = Pose {
             translation: [6.0, 0.0, 0.0],
             rotation: Quat::from_rotation_y(1.0).to_array(),
         };
-        let mut sample = MotionSample {
+        let sample = MotionSample {
             before,
             proposed,
             coverage: Coverage {
@@ -1581,9 +1599,9 @@ mod tests {
                 confirmed: 9,
             },
             room_ready: true,
-            turn_ready: false,
+            turn_ready: Some(false),
             turn_coverage: None,
-            placement_ready: false,
+            placement_ready: Some(false),
             delta: Duration::from_millis(16),
             speed: 150.0,
         };
@@ -1591,9 +1609,7 @@ mod tests {
             leg: Leg(2),
             captured: false,
         };
-        assert!(!sample.allowed());
-        assert_eq!(sample.outcome(phase, before), "held");
-        sample.turn_ready = true;
+        assert_eq!(sample.outcome(phase, before), "unexpected");
         assert_eq!(
             sample.outcome(
                 phase,
@@ -1604,19 +1620,17 @@ mod tests {
             ),
             "held",
         );
-        sample.placement_ready = true;
-        assert!(sample.allowed());
         assert_eq!(sample.outcome(phase, proposed), "accepted");
     }
 
     #[test]
-    fn standing_turn_start_waits_for_the_confirmed_placement_cut() {
+    fn standing_turn_is_observed_before_placement_coverage() {
         let before = Pose::IDENTITY;
         let proposed = Pose {
             rotation: Quat::from_rotation_y(1.0).to_array(),
             ..before
         };
-        let mut sample = MotionSample {
+        let sample = MotionSample {
             before,
             proposed,
             coverage: Coverage {
@@ -1624,28 +1638,21 @@ mod tests {
                 confirmed: 9,
             },
             room_ready: true,
-            turn_ready: false,
+            turn_ready: Some(false),
             turn_coverage: None,
-            placement_ready: false,
+            placement_ready: Some(false),
             delta: Duration::from_millis(16),
             speed: 0.,
         };
         let mut hold = FlightProfile::SnapTurn.hold(2).unwrap();
         let phase = Phase::Standing(hold);
-        assert_eq!(sample.outcome(phase, before), "held");
-        assert_eq!(hold.observe_pose(proposed, &sample, before), Ok(false));
-        assert!(hold.observe_pose(proposed, &sample, proposed).is_err());
-        assert!(hold.start.is_none());
-
-        sample.turn_ready = true;
-        sample.placement_ready = true;
+        assert_eq!(sample.outcome(phase, before), "unexpected");
         assert!(hold.observe_pose(proposed, &sample, before).is_err());
-        assert_eq!(hold.observe_pose(proposed, &sample, proposed), Ok(true));
+        assert_eq!(hold.observe_pose(proposed, &sample, proposed), Ok(()));
         assert_eq!(
             hold.boundary(Instant::now(), STANDING_HOLD),
             Some("hold_started")
         );
-        sample.turn_ready = false;
         assert!(hold.observe_pose(proposed, &sample, before).is_err());
     }
 
@@ -1790,13 +1797,13 @@ mod tests {
             assert_eq!(path.max_step, full.max_step);
             assert_eq!(path.sweep_top, full.sweep_top);
             assert_eq!(
-                path.step(west, Leg(1), false, f32::MAX, camera)
+                path.step(west, Leg(1), false, path.max_step, camera)
                     .translation
                     .x,
                 west + path.max_step,
             );
             assert_eq!(
-                path.step(east, Leg(2), false, f32::MAX, camera)
+                path.step(east, Leg(2), false, path.max_step, camera)
                     .translation
                     .x,
                 east - path.max_step,
@@ -1814,7 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn flight_steps_are_capped_and_stop_at_the_readback_and_leg_end() {
+    fn flight_steps_stop_at_the_configured_checkpoints() {
         let path = FlightPath {
             west: Vec3::ZERO,
             east: 80.,
@@ -1826,7 +1833,8 @@ mod tests {
             FlightProfile::Straight.with_pitch(Some("0".parse().unwrap())),
             FlightProfile::Sweep.with_pitch(None),
         ] {
-            assert_eq!(path.step(0., Leg(1), false, 80., camera).translation.x, 3.6);
+            assert_eq!(path.step(0., Leg(1), false, 80., camera).translation.x, 40.);
+            assert_eq!(path.step(0., Leg(1), true, 80., camera).translation.x, 80.);
             assert_eq!(
                 path.step(39., Leg(1), false, 80., camera).translation.x,
                 40.
@@ -2009,9 +2017,17 @@ mod tests {
             ),
         ] {
             let output = temp.path().join(subdir);
-            let route =
-                TerrainFlightRoute::new(&output, &vfs, &index, None, None, camera, Instant::now())
-                    .unwrap();
+            let route = TerrainFlightRoute::new(
+                &output,
+                &vfs,
+                &index,
+                None,
+                None,
+                camera,
+                Instant::now(),
+                false,
+            )
+            .unwrap();
             let setup: serde_json::Value =
                 serde_json::from_slice(&fs::read(output.join("flight_setup.json")).unwrap())
                     .unwrap();

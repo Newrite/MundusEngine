@@ -122,7 +122,7 @@ class RetentionReplay:
                     other_held_rows_by_leg=dict(self.unrequested_or_ineligible))
 
 
-def replay(flight, terrain, origin, width, counts, retention_bytes=0):
+def replay(flight, terrain, origin, width, counts, retention_bytes=0, *, coverage_control=True):
     require(len(origin) == len(counts) == 2 and all(map(isfinite, origin)) and
             isfinite(width) and width > 0 and min(counts) > 0, "invalid page grid")
     require(retention_bytes >= 0, "negative retention budget")
@@ -149,17 +149,16 @@ def replay(flight, terrain, origin, width, counts, retention_bytes=0):
             early.add((int(event["page_x"]), int(event["page_z"])))
             early_attachments += 1
             event = next(events, None)
-        moving_leg = int(row["leg"]) > 0
+        moving_leg = float(row["speed"]) > 0
         blockers = []
         if moving_leg:
             core = window(row, "proposed", origin, width, counts)
             require(early <= set(core), f"row {i}: early attachment outside proposed core")
             missing = [c for c in core if c not in pages.resident]
-            require((len(core), len(core) - len(missing)) ==
-                    (int(row["proposed_required"]), int(row["proposed_confirmed"])),
+            proposed = int(row["proposed_required"]), int(row["proposed_confirmed"])
+            require(proposed == (len(core), len(core) - len(missing))
+                    or (not coverage_control and proposed == (0, 0) and not pages.resident),
                     f"row {i}: proposed coverage differs from pre-update replay")
-            placement_ready = all(row.get(key, "true") == "true" for key in
-                                  ("turn_ready_before", "placement_ready_before"))
             if row["guard"] == "held":
                 for cell in missing:
                     pending = pages.pending.get(cell, {})
@@ -167,15 +166,12 @@ def replay(flight, terrain, origin, width, counts, retention_bytes=0):
                     blockers.append({"page": cell, "pending": dict(pending)})
                 if retention:
                     retention.guard(int(row["leg"]), blockers)
-                require(missing or row["room_ready_before"] == "false" or not placement_ready,
-                        f"row {i}: unexplained hold")
+                require(coverage_control and missing, f"row {i}: unexplained hold")
                 holds.append({"flight_row": i, "leg": int(row["leg"]), "room_ready_before": row["room_ready_before"],
-                              "placement_ready": placement_ready,
                               "interval_ms": float(row["frame_interval_ms"]), "missing": blockers})
             elif row["guard"] == "accepted":
                 accepted_early_rows += bool(early)
-                require(not missing and row["room_ready_before"] == "true" and placement_ready,
-                        f"row {i}: accepted without coverage")
+                require(not coverage_control or not missing, f"row {i}: accepted without coverage")
         while event is not None and int(event["frame"]) <= i:
             frame = int(event["frame"])
             require(frame == i, f"row {i}: unordered terrain frame {frame}")
@@ -196,8 +192,13 @@ def replay(flight, terrain, origin, width, counts, retention_bytes=0):
         require(len(pages.resident) == int(row["coarse"]), f"row {i}: coarse resident count mismatch")
         if moving_leg:
             core = window(row, "actual", origin, width, counts)
-            require(len(core) == int(row["required"]) == int(row["confirmed"]) and
-                    all(c in pages.resident for c in core), f"row {i}: actual eye lacks confirmed coverage")
+            confirmed = sum(c in pages.resident for c in core)
+            actual = int(row["required"]), int(row["confirmed"])
+            require(actual == (len(core), confirmed)
+                    or (not coverage_control and actual == (0, 0) and not pages.resident),
+                    f"row {i}: actual coverage differs from replay")
+            require(not coverage_control or len(core) == confirmed,
+                    f"row {i}: coverage control lost its confirmed core")
     require(space is not None and event is None, "empty flight or unjoined terrain frame")
     return {**({"retention_replay": retention.report()} if retention else {}),
             "held_rows": len(holds), "held_recorder_intervals_ms": sum(h["interval_ms"] for h in holds),
@@ -216,10 +217,12 @@ def main():
     p.add_argument("--retained-coarse-bytes", type=int, default=0, help="replay inactive cooked coarse allocation reuse")
     args = p.parse_args()
     try:
+        setup = json.loads((args.route / "flight_setup.json").read_text(encoding="utf-8"))
         with (args.route / "flight.csv").open(encoding="utf-8-sig", newline="") as flight, \
              (args.route / "terrain.csv").open(encoding="utf-8-sig", newline="") as terrain:
             result = replay(csv.DictReader(flight, strict=True), csv.DictReader(terrain, strict=True),
-                            args.origin, args.page_width, args.page_counts, args.retained_coarse_bytes)
+                            args.origin, args.page_width, args.page_counts, args.retained_coarse_bytes,
+                            coverage_control=setup.get("coverage_control", True))
         print(json.dumps(result, indent=2, allow_nan=False))
     except (OSError, ValueError, KeyError, csv.Error) as exc:
         p.exit(1, f"terrain hold replay: {exc}\n")

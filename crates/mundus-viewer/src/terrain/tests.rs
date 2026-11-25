@@ -1095,6 +1095,13 @@ fn movement_waits_for_the_diagonal_edge_core_and_keeps_rotation_when_held() {
     f.world.insert_resource(Motion(Some(target)));
     f.world.insert_resource(f.rooms);
     f.world.insert_resource(f.terrain);
+    let start_pose = f.world.resource::<Pilot>().pose;
+    f.world.run_system_once(advance).unwrap();
+    assert_eq!(f.world.resource::<Pilot>().pose, crate::pose(target));
+    f.world.resource_mut::<Pilot>().pose = start_pose;
+    f.world.resource_mut::<Motion>().0 = Some(target);
+    f.world
+        .insert_resource(crate::portal::FlightTerrainCoverageControl);
     f.world.run_system_once(advance).unwrap();
     let held = &f.world.resource::<Pilot>().pose;
     assert_eq!(held.translation, start.to_array());
@@ -1108,7 +1115,7 @@ fn movement_waits_for_the_diagonal_edge_core_and_keeps_rotation_when_held() {
     let charge = f.terrain.reserved;
     f.world.insert_resource(f.terrain);
     f.world.insert_resource(f.rooms);
-    // An unconsumed render acknowledgement cannot satisfy the ordinary movement guard.
+    // The coverage control requires publication of the acknowledged page.
     f.world.resource_mut::<Motion>().0 = Some(target);
     f.world.run_system_once(advance).unwrap();
     assert_eq!(

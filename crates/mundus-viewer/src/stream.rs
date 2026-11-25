@@ -1217,6 +1217,16 @@ impl Stream {
             })
     }
 
+    pub(crate) fn startup_color_pages_published(&self, space: &str) -> bool {
+        self.resident.get(space).is_some_and(|room| {
+            room.revision == room.requested_revision
+                && room
+                    .pages
+                    .as_ref()
+                    .is_none_or(PageRoom::main_color_published)
+        })
+    }
+
     pub fn prepare_view(
         &mut self,
         space: &str,
@@ -1244,7 +1254,7 @@ impl Stream {
             }
         }
         if let Some(pages) = &mut room.pages {
-            let warmup = room.sun.filter(|_| published_main && pages.main_ready_once);
+            let warmup = room.sun.filter(|_| published_main);
             for (id, page) in &mut pages.resident {
                 if page.assign(view, reactivated) {
                     pages.spatial.changed(*id);
@@ -1783,32 +1793,13 @@ impl Stream {
         space: &str,
         pose: mundus_world::Pose,
     ) -> bool {
-        self.covered_pose_using(terrain, space, pose, PageRoom::covered_pose)
-    }
-
-    pub(crate) fn covered_motion_pose(
-        &self,
-        terrain: &crate::terrain::TerrainStream,
-        space: &str,
-        pose: mundus_world::Pose,
-    ) -> bool {
-        self.covered_pose_using(terrain, space, pose, PageRoom::covered_motion_pose)
-    }
-
-    fn covered_pose_using(
-        &self,
-        terrain: &crate::terrain::TerrainStream,
-        space: &str,
-        pose: mundus_world::Pose,
-        covers_pages: impl FnOnce(&PageRoom, mundus_world::Pose) -> bool,
-    ) -> bool {
         self.resident.get(space).is_some_and(|r| {
             r.revision == r.requested_revision
                 && (r.terrain.is_none()
                     || terrain.covered_at(space, r.root, pose.translation.into()))
                 && r.pages
                     .as_ref()
-                    .is_none_or(|pages| covers_pages(pages, pose))
+                    .is_none_or(|pages| pages.covered_pose(pose))
         })
     }
 
@@ -1956,14 +1947,14 @@ impl Stream {
         match room.terrain_display {
             TerrainDisplay::Waiting => {
                 if terrain.initial_cover_available(space, room.root) {
-                    RenderLayers::layer(terrain_preview_layer(room.layer))
+                    layers.with(terrain_preview_layer(room.layer))
                 } else {
                     RenderLayers::none()
                 }
             }
             TerrainDisplay::Prepared if !terrain.initial_near_visible(space, room.root) => {
                 room.terrain_display = TerrainDisplay::Waiting;
-                RenderLayers::layer(terrain_preview_layer(room.layer))
+                layers.with(terrain_preview_layer(room.layer))
             }
             TerrainDisplay::Prepared => {
                 for entity in room.terrain_draws.keys().copied().chain(room.sun) {
@@ -2878,7 +2869,9 @@ pub fn gpu_readiness(
                     }
                 }
                 if let Some(pages) = &mut room.pages {
-                    let streaming_main = published_main.filter(|_| pages.main_ready_once);
+                    // Once the room has a prepared main view, a page can leave
+                    // warmup as soon as its own draws and casters are ready.
+                    let streaming_main = published_main;
                     let mut shadow_became_ready = false;
                     let packed_source = trace_placement_draws
                         .then(|| pages.packed_source().cloned())

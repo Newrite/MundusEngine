@@ -162,6 +162,10 @@ mod tests {
 #[derive(Resource, Default)]
 pub struct Motion(pub Option<Transform>);
 
+/// A terrain-pressure route can require a GPU-confirmed destination core.
+#[derive(Resource)]
+pub(crate) struct FlightTerrainCoverageControl;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Input and motion are separate ECS resources"
@@ -180,9 +184,6 @@ pub fn fly(
         return;
     }
     let mut eye = transform(pilot.pose);
-    if let Some(pending) = motion.0 {
-        eye.rotation = pending.rotation;
-    }
     if buttons.pressed(MouseButton::Right)
         && !gui
             .as_ref()
@@ -228,27 +229,20 @@ pub fn advance(
     mut terrain: ResMut<crate::terrain::TerrainStream>,
     mut pilot: ResMut<Pilot>,
     mut motion: ResMut<Motion>,
+    coverage_control: Option<Res<FlightTerrainCoverageControl>>,
 ) {
     let Some(mut eye) = motion.0.take() else {
         return;
     };
-    let turn = Pose {
-        rotation: eye.rotation.to_array(),
-        ..pilot.pose
-    };
-    if turn.rotation != pilot.pose.rotation
-        && !stream.placements_cover_motion_pose(&pilot.space, turn)
-    {
-        stream.request_placement_step((&pilot.space, turn), None);
-        motion.0 = Some(eye);
-        return;
-    }
-    pilot.pose.rotation = turn.rotation;
-    if !stream.motion_ready(&pilot.space) {
-        return;
-    }
+    pilot.pose.rotation = eye.rotation.to_array();
     let previous = pilot.pose.translation;
-    eye.translation = terrain.limit_step(&pilot.space, previous.into(), eye.translation);
+    if eye.translation == Vec3::from_array(previous) {
+        terrain.request_steps((&pilot.space, eye.translation), None, None);
+        return;
+    }
+    if coverage_control.is_some() {
+        eye.translation = terrain.limit_step(&pilot.space, previous.into(), eye.translation);
+    }
     let proposed = pose(eye);
     let first = index
         .portals(&pilot.space)
@@ -288,9 +282,6 @@ pub fn advance(
             (inside_opening && pilot.open).then_some((hit.destination_space, destination)),
         );
         terrain.request_steps((&pilot.space, intersection), exit_demand, None);
-        if !stream.covered_pose(&terrain, &pilot.space, at_frame) {
-            return;
-        }
         if inside_opening
             && pilot.open
             && stream.ready(hit.destination_space)
@@ -306,26 +297,20 @@ pub fn advance(
         } else if let Some((endpoint, _)) = portal.endpoints(&pilot.space) {
             let inward = Quat::from_array(endpoint.pose.rotation) * Vec3::Z;
             let held = intersection + HOLD_DISTANCE * inward;
-            if stream.covered_pose(
-                &terrain,
-                &pilot.space,
-                Pose {
-                    translation: held.to_array(),
-                    ..proposed
-                },
-            ) {
-                pilot.pose = Pose {
-                    translation: held.to_array(),
-                    ..proposed
-                };
-            }
+            pilot.pose = Pose {
+                translation: held.to_array(),
+                ..proposed
+            };
             pilot.blocked += 1;
         }
     } else {
         let delta = eye.translation.xz() - Vec3::from_array(previous).xz();
-        stream.request_placement_step((&pilot.space, proposed), None);
         terrain.request_steps((&pilot.space, eye.translation), None, Some(delta));
-        if stream.covered_motion_pose(&terrain, &pilot.space, proposed) {
+        if coverage_control.is_none()
+            || terrain
+                .flight_coverage(&pilot.space, eye.translation)
+                .is_some_and(|(required, confirmed)| required != 0 && required == confirmed)
+        {
             pilot.pose = proposed;
         }
     }
