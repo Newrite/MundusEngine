@@ -3,7 +3,7 @@ mod shadow_lods;
 mod paired_cards;
 mod compact_shadow;
 pub use compact_shadow::{
-    CompactShadowCertificate, CompactShadowGeometry, CompactShadowKey, CompactShadowLayout,
+    CompactShadowCertificate, CompactShadowGeometry, CompactShadowKey, CompactShadowLayout, CompactShadowTier,
     CompactShadowStats,
 };
 mod masked_shadow;
@@ -4941,6 +4941,12 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
             .filter(|_| (direct || LOCAL_GROUP) && matches!(item.extra_index(),
                 PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_)))
             .map(|owner| owner.into_inner());
+        let preferred = if LOCAL_GROUP && compact.is_some() {
+            lods.as_deref().and_then(|choices|
+                choices.compact_caster_tier(view, item.main_entity(), &params.7, &materials))
+        } else {
+            None
+        };
         let cards = cards.map(|cards| cards.into_inner());
         DrawMesh::render_geometry(
             item,
@@ -4969,14 +4975,14 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                 let mut geometry = alternate
                     .or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
                 geometry.compact = compact.select(
-                    view, geometry.id, geometry.mesh, item, &materials, &prepared, pipelines,
+                    view, geometry.id, preferred, geometry.mesh, item, &materials, &prepared, pipelines,
                 );
                 Some(geometry)
             },
-            |mesh, elements, instances| {
+            |mesh, elements, instances, compact_tier| {
                 if LOCAL_GROUP && let Some(probe) = probe.as_deref() {
                     probe.record(crate::LocalShadowGroupDraw {
-                        frame: frame.0, view, group: item.main_entity(), mesh, elements, instances,
+                        frame: frame.0, view, group: item.main_entity(), mesh, elements, instances, compact_tier,
                     });
                 }
             },
@@ -5090,7 +5096,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                 };
                 Self::color_geometry_override(source, main, planar, meshes, allocator)
             },
-            |mesh, count, instances| {
+            |mesh, count, instances, _| {
                 if let Some(phase) = phase {
                     phase.record(choice, mesh, count, instances);
                 }
@@ -5142,7 +5148,7 @@ impl DrawMesh {
             &'w MeshAllocator,
             &'w PipelineCache,
         ) -> Option<ShadowDrawGeometry<'w>>,
-        mut submitted_static: impl FnMut(AssetId<Mesh>, u32, u32),
+        mut submitted_static: impl FnMut(AssetId<Mesh>, u32, u32, Option<usize>),
     ) -> RenderCommandResult {
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if
@@ -5193,7 +5199,7 @@ impl DrawMesh {
         if let Some(parent) = &static_range
             && let Some((frontier, children)) = static_instances.partition_draws(item.main_entity())
         {
-            let RenderMeshBufferInfo::Indexed { count, .. } = geometry.mesh.buffer_info else {
+            let Some((submitted_mesh, count, tier)) = geometry.indexed_submission() else {
                 return RenderCommandResult::Skip;
             };
             let mut draw = |bit, span: core::ops::Range<u32>| {
@@ -5201,7 +5207,7 @@ impl DrawMesh {
                 if !geometry.draw_ready_indexed(pass, span, |_| {}) {
                     return false;
                 }
-                if require_static_rows { submitted_static(geometry.id, count, instances); }
+                if require_static_rows { submitted_static(submitted_mesh, count, instances, tier); }
                 static_instances.record_partition_draw::<P>(item.main_entity(), bit, instances, count);
                 true
             };
@@ -5219,7 +5225,7 @@ impl DrawMesh {
         if let Some(instances) = static_range.as_ref()
             && geometry.draw_ready_indexed(pass, instances.clone(), |_| {})
         {
-            if let RenderMeshBufferInfo::Indexed { count, .. } = geometry.mesh.buffer_info {
+            if let Some((submitted_mesh, count, tier)) = geometry.indexed_submission() {
                 static_instances.observe_primary::<P>(range_eye, item.main_entity(), count, instances.end - instances.start);
                 static_instances.record_range_draw::<P>(item.main_entity());
                 if tracing::enabled!(target: "mundus_static_ranges", tracing::Level::DEBUG)
@@ -5230,7 +5236,7 @@ impl DrawMesh {
                         mesh = ?geometry.id, first = instances.start, end = instances.end,
                         index_count = count, "submitted static indexed range");
                 }
-                submitted_static(geometry.id, count, instances.end - instances.start);
+                submitted_static(submitted_mesh, count, instances.end - instances.start, tier);
             }
             return RenderCommandResult::Success;
         }
@@ -5349,7 +5355,7 @@ impl DrawMesh {
                     let elements = vertices.end - vertices.start;
                     pass.draw(vertices, batch_range.clone());
                     if require_static_rows {
-                        submitted_static(geometry.id, elements, batch_range.end - batch_range.start);
+                        submitted_static(geometry.id, elements, batch_range.end - batch_range.start, None);
                     }
                 }
                 PhaseItemExtraIndex::IndirectParametersIndex {

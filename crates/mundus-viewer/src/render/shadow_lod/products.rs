@@ -3,7 +3,10 @@
 use std::{collections::HashMap, fs, io, path::PathBuf};
 
 use bevy::{
-    pbr::{CompactShadowCertificate, CompactShadowGeometry, CompactShadowKey, CompactShadowLayout},
+    pbr::{
+        CompactShadowCertificate, CompactShadowGeometry, CompactShadowKey, CompactShadowLayout,
+        CompactShadowTier,
+    },
     prelude::*,
     render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems, renderer::RenderDevice},
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -196,20 +199,35 @@ fn request(
                     .is_none_or(|receipt| !compact.resident(*key, *receipt))
         })
         .filter_map(|key| {
-            let (vertices, indices) = meshes.compact_shadow_source_counts(key.mesh)?;
-            let max_bytes = u64::from(vertices.min(indices)) * layout(key).stride() as u64
-                + u64::from(indices) * 4;
-            (max_bytes <= max_buffer_size).then_some((key, indices))
+            let (asset, source_level) = meshes.caster_asset(key.mesh)?;
+            let level = requested_level(key.tier, source_level);
+            let source = asset.lods.get(source_level)?;
+            let target = asset.lods.get(level)?;
+            let max_bytes = u64::from(target.vertices.min(target.indices))
+                * layout(key).stride() as u64
+                + u64::from(target.indices) * 4;
+            (max_bytes <= max_buffer_size).then_some((
+                key,
+                source_level != level,
+                source.indices.saturating_sub(target.indices),
+                target.indices,
+            ))
         })
         .collect();
-    candidates.sort_unstable_by_key(|(_, indices)| std::cmp::Reverse(*indices));
-    let Some((key, ticket, layout, work, staging)) = candidates.into_iter().find_map(|(key, _)| {
-        let ticket = meshes.compact_shadow_ticket(key.mesh)?;
-        let layout = layout(key);
-        let (work, peak) = limits(&ticket, layout)?;
-        let staging = products.account.reserve_staged(0, peak, 0)?;
-        Some((key, ticket, layout, work, staging))
-    }) else {
+    // A ready alternate changes raster work. Exact layout savings come after
+    // alternate tiers, ordered by their current source and replacement size.
+    candidates.sort_unstable_by_key(|&(_, alternate, saved, indices)| {
+        std::cmp::Reverse((alternate, saved, indices))
+    });
+    let Some((key, ticket, layout, work, staging)) =
+        candidates.into_iter().find_map(|(key, _, _, _)| {
+            let ticket = meshes.compact_shadow_ticket(key.mesh)?;
+            let layout = layout(key);
+            let (work, peak) = limits(&ticket, layout)?;
+            let staging = products.account.reserve_staged(0, peak, 0)?;
+            Some((key, ticket, layout, work, staging))
+        })
+    else {
         return;
     };
     let cache = products.cache.take();
@@ -224,6 +242,7 @@ fn request(
             prepare(
                 cache.as_mut().expect("opened caster cache"),
                 &ticket,
+                requested_level(key.tier, ticket.level()),
                 layout,
                 work,
                 staging,
@@ -236,6 +255,13 @@ fn request(
             result,
         }
     }));
+}
+
+fn requested_level(tier: CompactShadowTier, source: usize) -> usize {
+    match tier {
+        CompactShadowTier::Exact => source,
+        CompactShadowTier::Authored(level) => level,
+    }
 }
 
 fn layout(key: CompactShadowKey) -> ShadowLayout {
@@ -253,19 +279,21 @@ fn publish(
     let Some((key, product)) = &products.pending else {
         return;
     };
-    // Under shared pressure the product is already durable. Release transient
-    // staging and let current physical demand offer it again after recovery.
-    if products.account.pressure() > 0 {
+    let shared = compact.share(*key, product.certificate);
+    // A current alias needs no extra backing. Under pressure, defer a new
+    // allocation and let physical demand offer the durable product again.
+    if !shared && products.account.pressure() > 0 {
         products.pending = None;
         return;
     }
-    if compact.upload(*key, product.certificate, &product.bytes, &device) {
+    if shared || compact.upload(*key, product.certificate, &product.bytes, &device) {
         let (key, product) = products.pending.take().expect("uploaded caster product");
         products.receipts.insert(key, product.certificate);
         debug!(
             ?key,
-            bytes = product.bytes.len(),
-            "compact caster geometry uploaded"
+            upload_bytes = if shared { 0 } else { product.bytes.len() },
+            shared,
+            "compact caster geometry bound"
         );
     }
 }
@@ -309,6 +337,7 @@ fn limits(ticket: &ShadowMeshTicket, layout: ShadowLayout) -> Option<(ShadowWork
 fn prepare(
     stores: &mut Stores,
     ticket: &ShadowMeshTicket,
+    level: usize,
     layout: ShadowLayout,
     mut work: ShadowWork,
     staging: Lease,
@@ -347,11 +376,13 @@ fn prepare(
     let Some(product) = product.filter(|_| ticket.current()) else {
         return Ok(None);
     };
-    let level = ticket.level();
-    let tier = &product.tiers()[level];
+    let Some(tier) = product.tiers().get(level) else {
+        return Ok(None);
+    };
     let certificate = CompactShadowCertificate {
         generation: ticket.generation(),
         product: *blake3::hash(product.key().as_bytes()).as_bytes(),
+        tier: level,
         vertices: tier.vertices,
         indices: tier.indices,
     };

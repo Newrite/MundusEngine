@@ -94,15 +94,9 @@ impl MeshStream {
             .map(|source| source.generation)
     }
 
-    pub(crate) fn compact_shadow_source_counts(&self, id: AssetId<Mesh>) -> Option<(u32, u32)> {
+    pub(crate) fn caster_asset(&self, id: AssetId<Mesh>) -> Option<(&MeshAsset, usize)> {
         let tier = self.compact_shadow_sources.as_ref()?.get(&id)?.tier;
-        let lod = self.index.meshes.get(tier.slot)?.lods.get(tier.level)?;
-        Some((lod.vertices, lod.indices))
-    }
-
-    pub(crate) fn caster_asset_id(&self, handle: AssetId<Mesh>) -> Option<&str> {
-        let tier = self.compact_shadow_sources.as_ref()?.get(&handle)?.tier;
-        Some(&self.index.meshes.get(tier.slot)?.id)
+        Some((self.index.meshes.get(tier.slot)?, tier.level))
     }
 
     pub(crate) fn compact_shadow_ticket(&self, id: AssetId<Mesh>) -> Option<ShadowMeshTicket> {

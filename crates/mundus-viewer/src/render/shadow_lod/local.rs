@@ -19,13 +19,34 @@ use bevy::{
     },
 };
 
+use mundus_world::MeshLod;
+
 use crate::geometry::MeshStream;
 
 #[derive(Resource)]
 struct Casters {
     budget_texels: f64,
     requested: HashSet<AssetId<Mesh>>,
-    resident: HashMap<AssetId<Mesh>, Vec<(usize, AssetId<Mesh>, f32)>>,
+    source: HashMap<AssetId<Mesh>, CasterLods>,
+}
+
+#[derive(Default)]
+struct CasterLods {
+    source_level: usize,
+    authored: Vec<MeshLod>,
+    resident: Vec<(usize, AssetId<Mesh>, f32)>,
+}
+
+impl CasterLods {
+    fn preferred_alternate(&self, error_limit: f64) -> Option<usize> {
+        let (level, _) = self
+            .authored
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, lod)| f64::from(lod.error) <= error_limit)?;
+        (level != self.source_level).then_some(level)
+    }
 }
 
 pub(crate) fn install(app: &mut App, budget_texels: f32) {
@@ -34,7 +55,7 @@ pub(crate) fn install(app: &mut App, budget_texels: f32) {
         .insert_resource(Casters {
             budget_texels: f64::from(budget_texels),
             requested: HashSet::default(),
-            resident: HashMap::default(),
+            source: HashMap::default(),
         })
         .add_systems(ExtractSchedule, extract)
         .add_systems(
@@ -48,20 +69,26 @@ pub(crate) fn install(app: &mut App, budget_texels: f32) {
 
 fn extract(meshes: Extract<Res<MeshStream>>, mut casters: ResMut<Casters>) {
     let Casters {
-        requested,
-        resident,
-        ..
+        requested, source, ..
     } = &mut *casters;
-    resident.retain(|source, _| requested.contains(source));
-    for &source in requested.iter() {
-        if let Some(id) = meshes.caster_asset_id(source) {
-            let levels = resident.entry(source).or_default();
-            meshes.resident_shadow_levels(id, levels);
-            if !levels.iter().any(|&(_, handle, _)| handle == source) {
-                levels.clear();
+    source.retain(|mesh, _| requested.contains(mesh));
+    for &mesh in requested.iter() {
+        if let Some((asset, source_level)) = meshes.caster_asset(mesh) {
+            let levels = source.entry(mesh).or_default();
+            meshes.resident_shadow_levels(&asset.id, &mut levels.resident);
+            if levels
+                .resident
+                .iter()
+                .any(|&(level, handle, _)| level == source_level && handle == mesh)
+            {
+                levels.source_level = source_level;
+                levels.authored.clear();
+                levels.authored.extend_from_slice(&asset.lods);
+            } else {
+                source.remove(&mesh);
             }
         } else {
-            resident.remove(&source);
+            source.remove(&mesh);
         }
     }
 }
@@ -82,7 +109,7 @@ fn prepare(
     let Casters {
         budget_texels,
         requested,
-        resident,
+        source,
     } = &mut *casters;
     requested.clear();
     for (entity, light, view) in &views {
@@ -108,7 +135,7 @@ fn prepare(
                     continue;
                 };
                 requested.insert(group.source.mesh);
-                let Some(levels) = resident.get(&group.source.mesh) else {
+                let Some(levels) = source.get(&group.source.mesh) else {
                     continue;
                 };
                 let Some(error_limit) = allowed_error(
@@ -121,7 +148,8 @@ fn prepare(
                 ) else {
                     continue;
                 };
-                for &(_, target, error) in levels {
+                let mut fallback_level = levels.source_level;
+                for &(level, target, error) in &levels.resident {
                     if f64::from(error) > error_limit {
                         continue;
                     }
@@ -136,10 +164,16 @@ fn prepare(
                         &meshes,
                         &allocator,
                     ) {
+                        fallback_level = level;
                         debug!(frame = frame.0, ?entity, ?main, source = ?group.source.mesh, ?target,
                             error_m = error, error_limit_m = error_limit, "selected local caster tier");
                         break;
                     }
+                }
+                if let Some(level) = levels.preferred_alternate(error_limit)
+                    && level != fallback_level
+                {
+                    choices.try_insert_compact_caster_group(entity, main, &group, level);
                 }
             }
         }
@@ -201,6 +235,25 @@ fn world_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_authored_preferred_tier_can_be_absent_from_color_residency() {
+        let levels = CasterLods {
+            source_level: 1,
+            authored: [(12, 0.), (6, 0.25), (3, 0.5)]
+                .into_iter()
+                .map(|(indices, error)| MeshLod {
+                    vertices: indices,
+                    indices,
+                    error,
+                })
+                .collect(),
+            resident: vec![(1, AssetId::default(), 0.25)],
+        };
+        assert_eq!(levels.preferred_alternate(0.6), Some(2));
+        assert_eq!(levels.preferred_alternate(0.25), None);
+        assert_eq!(levels.preferred_alternate(0.1), Some(0));
+    }
 
     #[test]
     fn perspective_error_respects_physical_map_depth_resolution_and_cone() {

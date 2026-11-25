@@ -145,12 +145,24 @@ impl<'a> ShadowDrawGeometry<'a> {
         Some((self.mesh, &self.vertex, self.index.as_ref()?))
     }
 
+    /// Physical mesh handle, element count and compact tier of an indexed draw.
+    pub(super) fn indexed_submission(&self) -> Option<(AssetId<Mesh>, u32, Option<usize>)> {
+        if let Some(compact) = &self.compact {
+            return Some((compact.mesh, compact.indices(), Some(compact.tier)));
+        }
+        if let Some(paired) = &self.paired {
+            let (_, span, _) = paired.indexed();
+            return Some((self.id, span.end - span.start, None));
+        }
+        match self.mesh.buffer_info {
+            RenderMeshBufferInfo::Indexed { count, .. } => Some((self.id, count, None)),
+            RenderMeshBufferInfo::NonIndexed => None,
+        }
+    }
+
     /// Number of indexed triangles in the compatible alternate.
     pub fn indexed_triangles(&self) -> u64 {
-        match self.mesh.buffer_info {
-            RenderMeshBufferInfo::Indexed { count, .. } => u64::from(count / 3),
-            RenderMeshBufferInfo::NonIndexed => 0,
-        }
+        self.indexed_submission().map_or(0, |(_, count, _)| u64::from(count / 3))
     }
 }
 
@@ -158,6 +170,21 @@ impl<'a> ShadowDrawGeometry<'a> {
 struct ShadowLodTargets {
     meshes: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
     groups: HashMap<MainEntity, ShadowGroupLod>,
+    compact: HashMap<MainEntity, CompactGroupLod>,
+}
+
+struct CompactGroupLod {
+    source: OpaqueShadowSource,
+    generation: alloc::sync::Weak<()>,
+    tier: usize,
+}
+
+impl CompactGroupLod {
+    fn matches(&self, source: OpaqueShadowSource, material: UntypedAssetId, token: &Arc<()>) -> bool {
+        source == self.source
+            && material == self.source.material.untyped()
+            && Arc::as_ptr(token) == self.generation.as_ptr()
+    }
 }
 
 struct ShadowGroupLod {
@@ -223,6 +250,7 @@ impl StaticMeshShadowLods {
         for targets in &mut self.view_targets[..self.view_slots.len()] {
             targets.meshes.clear();
             targets.groups.clear();
+            targets.compact.clear();
         }
         self.view_slots.clear();
         self.frame = Some(frame);
@@ -433,6 +461,37 @@ impl StaticMeshShadowLods {
         true
     }
 
+    /// Nominate one authored compact tier using the current physical group's selection.
+    /// The viewer certifies the projected error; the source color mesh stays the fallback
+    /// and the compact producer independently attests the requested asset and tier.
+    pub fn try_insert_compact_caster_group(
+        &mut self,
+        view: Entity,
+        entity: MainEntity,
+        group: &LocalShadowGroup,
+        tier: usize,
+    ) -> bool {
+        let Some(&slot) = self.view_slots.get(&view) else { return false; };
+        self.view_targets[slot].compact.insert(entity, CompactGroupLod {
+            source: group.source,
+            generation: Arc::downgrade(&group.generation),
+            tier,
+        });
+        true
+    }
+
+    pub(super) fn compact_caster_tier(
+        &self,
+        view: Entity,
+        entity: MainEntity,
+        groups: &StaticMeshInstanceBuffers,
+        materials: &RenderMaterialInstances,
+    ) -> Option<(AssetId<Mesh>, usize)> {
+        let choice = self.view(view)?.compact.get(&entity)?;
+        choice.matches(groups.depth_source(entity)?, materials.mesh_material(entity)?,
+            &groups.depth_generation(entity)?).then_some((choice.source.mesh, choice.tier))
+    }
+
     /// Refine one current opaque main C3 draw while leaving its broad
     /// fallback intact. The caller certifies local receiver need and tier error.
     pub fn try_insert_opaque_group_refinement(
@@ -518,6 +577,36 @@ fn refinement_references(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_group_nomination_requires_current_rows_surface_and_light_view() {
+        let mut world = World::new();
+        let view = world.spawn_empty().id();
+        let group_id = MainEntity::from(world.spawn_empty().id());
+        let group = LocalShadowGroup {
+            source: OpaqueShadowSource {
+                mesh: AssetId::default(), material: AssetId::default(), members: 2,
+            },
+            aabb: bevy_camera::primitives::Aabb::default(),
+            world_from_local: bevy_math::Affine3A::IDENTITY,
+            max_scale: 1.,
+            generation: Arc::new(()),
+        };
+        let mut choices = StaticMeshShadowLods::default();
+        choices.begin(1, None);
+        assert!(!choices.try_insert_compact_caster_group(view, group_id, &group, 2));
+        choices.add_view(view);
+        assert!(choices.try_insert_compact_caster_group(view, group_id, &group, 2));
+        let nomination = &choices.view(view).unwrap().compact[&group_id];
+        let material = group.source.material.untyped();
+        assert_eq!(nomination.tier, 2);
+        assert!(nomination.matches(group.source, material, &group.generation));
+        assert!(!nomination.matches(group.source, material, &Arc::new(())));
+        assert!(!nomination.matches(group.source, group.source.mesh.untyped(), &group.generation));
+        assert!(!nomination.matches(OpaqueShadowSource { members: 1, ..group.source }, material, &group.generation));
+        choices.begin(2, Some(view));
+        assert!(choices.view(view).unwrap().compact.is_empty());
+    }
 
     #[test]
     fn local_group_refinement_requires_the_same_current_source_and_material() {
