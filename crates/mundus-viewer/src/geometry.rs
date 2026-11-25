@@ -515,27 +515,29 @@ impl MeshStream {
 
     pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {
         let slot = *self.slots.get(id)?;
-        (self.demand.contains_key(&slot) && self.index.meshes[slot].skin.is_none()).then(|| {
-            let [a, b, c] = self.spatial_lods(slot).levels;
-            let extra = self
-                .shadow
-                .confirmed(slot)
-                .or_else(|| self.main_detail_for_shadow(slot))
-                .map(|l| {
-                    let tier = l.allocation.tier;
-                    (
-                        tier,
-                        l.mesh.id(),
-                        self.index.meshes[slot].lods[tier.level].error,
-                    )
-                });
-            let mut levels = [a, b, c, extra];
-            if extra.is_some() {
-                levels
-                    .sort_unstable_by_key(|e| std::cmp::Reverse(e.map(|(tier, _, _)| tier.level)));
-            }
-            levels.map(|entry| entry.map(|(_, id, error)| (id, error)))
-        })
+        let asset = &self.index.meshes[slot];
+        // The authored errors bound comparisons only within the current
+        // cooked family. A live edit can change either end of a pair.
+        if !self.demand.contains_key(&slot)
+            || asset.skin.is_some()
+            || self.shadow_mesh_bytes_tainted(slot)
+        {
+            return None;
+        }
+        let [a, b, c] = self.spatial_lods(slot).levels;
+        let extra = self
+            .shadow
+            .confirmed(slot)
+            .or_else(|| self.main_detail_for_shadow(slot))
+            .map(|l| {
+                let tier = l.allocation.tier;
+                (tier, l.mesh.id(), asset.lods[tier.level].error)
+            });
+        let mut levels = [a, b, c, extra];
+        if extra.is_some() {
+            levels.sort_unstable_by_key(|e| std::cmp::Reverse(e.map(|(tier, _, _)| tier.level)));
+        }
+        Some(levels.map(|entry| entry.map(|(_, id, error)| (id, error))))
     }
 
     pub fn confirmed_handle(&self, tier: Tier) -> &Handle<Mesh> {

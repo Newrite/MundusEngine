@@ -173,6 +173,55 @@ fn dormant_mesh_edit_taints_the_generation_until_it_is_replaced() {
     assert!(!meshes.shadow_mesh_bytes_tainted(0));
 }
 
+#[test]
+fn live_position_edit_withdraws_directional_lod_pairs_until_replacement() {
+    for edited_level in [0, 2] {
+        let mut app = App::new();
+        let mut meshes = stream();
+        let mut assets = Assets::default();
+        publish(&mut meshes, &mut assets, 0);
+        publish(&mut meshes, &mut assets, 2);
+        let coarse = meshes.handle("test", 2).unwrap();
+        let fine = meshes.handle("test", 0).unwrap();
+        assert_eq!(
+            meshes.rigid_shadow_levels("test"),
+            Some([Some((coarse, 0.2)), Some((fine, 0.)), None, None])
+        );
+        let edited = meshes.handle("test", edited_level).unwrap();
+        app.insert_resource(meshes)
+            .add_message::<AssetEvent<Mesh>>();
+        install_authored_mesh_tracking(&mut app);
+
+        let mesh = assets.get_mut(edited).unwrap();
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("cube fixture has float32 positions");
+        };
+        positions[0][0] += 4.;
+        app.world_mut()
+            .write_message(AssetEvent::Modified { id: edited });
+        app.update();
+
+        let mut meshes = app.world_mut().resource_mut::<MeshStream>();
+        assert!(meshes.rigid_shadow_levels("test").is_none());
+        assert_eq!(meshes.selected(0).unwrap().1.id(), fine);
+        let mut resident = Vec::new();
+        assert_eq!(
+            meshes.resident_shadow_levels("test", &mut resident),
+            Some(0)
+        );
+        assert!(resident.is_empty());
+
+        publish(&mut meshes, &mut assets, edited_level);
+        let replacement = meshes.handle("test", edited_level).unwrap();
+        assert_ne!(replacement, edited);
+        let levels = meshes.rigid_shadow_levels("test").unwrap();
+        assert!(levels.iter().flatten().any(|(id, _)| *id == replacement));
+        assert!(levels.iter().flatten().all(|(id, _)| *id != edited));
+    }
+}
+
 impl MeshStream {
     pub(super) fn only_job(&self) -> Option<&Job> {
         assert!(self.jobs.len() <= 1);

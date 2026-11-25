@@ -143,6 +143,7 @@ pub(crate) fn install(
     terrain_omission: bool,
     cull_receivers: bool,
 ) {
+    crate::geometry::install_authored_mesh_tracking(app);
     let spatial_shadows = app.world().get_resource::<crate::config::ExteriorView>()
         .and_then(|view| view.shadows).is_some_and(|shadows| shadows.forest_hlod.is_some());
     configure_lod_schedule(app.sub_app_mut(RenderApp), policy.primary_c3_lod_before_queue || spatial_shadows);
