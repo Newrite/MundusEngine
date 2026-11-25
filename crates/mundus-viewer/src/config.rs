@@ -2840,7 +2840,7 @@ mod tests {
             "config/viewer-coastal-continental.json",
             "config/viewer-coastal-highlands.json",
             "config/viewer-exterior-stress.json",
-            "docs/goals/lighting/gi/coastal-hdr.json",
+            "docs/lighting/validation/gi/coastal-hdr.json",
         ] {
             let contents = fs::read(root.join(profile)).unwrap();
             if let Err(error) = serde_json::from_slice::<Overrides>(&contents) {

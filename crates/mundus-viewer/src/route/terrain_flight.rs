@@ -1660,7 +1660,7 @@ mod tests {
             max: [40240.0, 2080.0, 40240.0],
         };
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/goals/unified-residency/coastal-v8-material-witness.json");
+            .join("../../tools/fixtures/coastal-v8-material-witness.json");
         let fixture = ReceiverFixture::read(&fixture, &space).unwrap();
         let witness = fixture.material_witness.as_ref().unwrap();
         assert_eq!(witness.placement, "streaming-prop-000410");
