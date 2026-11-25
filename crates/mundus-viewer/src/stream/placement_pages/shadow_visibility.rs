@@ -1,6 +1,7 @@
 //! Publish conservative rigid page candidates for each physical shadow map.
 use std::{
     any::TypeId,
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
 };
 
@@ -14,7 +15,7 @@ use bevy::{
         directional_shadow_candidates::{DirectionalShadowCandidateScopes, DirectionalShadowView},
         shadow_spatial::{
             LocalShadowMap, PrepareShadowCasterCuts, ShadowCasterCuts, ShadowCasterPage,
-            ShadowPageDomain, ShadowSpatialGeneration,
+            ShadowPageDomain, ShadowReceiverRegion, ShadowSpatialGeneration,
         },
     },
     math::{Affine3A, DVec3, Vec3A},
@@ -77,7 +78,18 @@ fn contains(envelope: (DVec3, DVec3), caster: &Aabb) -> bool {
 
 /// Reuse each light type's stock OBB/frustum near-plane policy. Round
 /// the enclosing box outwards after converting its center back to f32.
+#[cfg(test)]
 fn lanes(bounds: Bounds, mask: u8, frusta: &[Frustum], sphere: Option<&Sphere>) -> u8 {
+    lanes_for_receivers(bounds, mask, frusta, sphere, None)
+}
+
+fn lanes_for_receivers(
+    bounds: Bounds,
+    mask: u8,
+    frusta: &[Frustum],
+    sphere: Option<&Sphere>,
+    receivers: Option<(&dyn ShadowReceiverRegion, &Cell<usize>)>,
+) -> u8 {
     let Some((lo, hi)) = envelope(bounds) else {
         return mask;
     };
@@ -121,6 +133,13 @@ fn lanes(bounds: Bounds, mask: u8, frusta: &[Frustum], sphere: Option<&Sphere>) 
             surviving &= !(1 << i);
         }
     }
+    if surviving & (1 << 3) != 0
+        && let Some((region, rejected)) = receivers
+        && region.outside(&bounds)
+    {
+        rejected.set(rejected.get() + 1);
+        surviving &= !(1 << 3);
+    }
     surviving
 }
 
@@ -133,6 +152,9 @@ pub(super) fn register(
         Has<NoAutoAabb>,
         Has<StaticMeshInstances>,
         Option<&ShadowCasterPage>,
+        Has<MeshMaterial3d<StandardMaterial>>,
+        Has<bevy::mesh::skinning::SkinnedMesh>,
+        Has<bevy::mesh::morph::MorphWeights>,
     )>,
 ) {
     if !stream.resident.values().any(|room| {
@@ -168,10 +190,15 @@ pub(super) fn register(
             let root = page.draws.root;
             let mut any = false;
             for &(entity, _, _) in &page.draws.assets[range] {
-                let Ok((bounds, transform, fixed, instances, owner)) = draws.get(entity) else {
+                let Ok((bounds, transform, fixed, instances, owner, standard, skinned, morphed)) =
+                    draws.get(entity)
+                else {
                     continue;
                 };
-                let eligible = fixed
+                let eligible = standard
+                    && !skinned
+                    && !morphed
+                    && fixed
                     && instances
                     && transform.is_some_and(|t| t.affine() == Affine3A::IDENTITY)
                     && bounds
@@ -214,12 +241,26 @@ impl PageRoom {
                 .is_ok_and(|t| t.affine() == Affine3A::IDENTITY)
     }
 
-    fn shadow_cut(&self, frusta: &[Frustum], sphere: Option<&Sphere>) -> Vec<(Entity, u8)> {
+    fn shadow_cut(
+        &self,
+        frusta: &[Frustum],
+        sphere: Option<&Sphere>,
+        receivers: Option<&dyn ShadowReceiverRegion>,
+    ) -> (Vec<(Entity, u8)>, usize) {
+        let rejected = Cell::new(0);
         let mut selected = Vec::new();
         let mask = ((1u16 << frusta.len()) - 1) as u8;
         self.index.visit_lanes(
             mask,
-            |bounds, mask| lanes(bounds, mask, frusta, sphere),
+            |bounds, mask| {
+                lanes_for_receivers(
+                    bounds,
+                    mask,
+                    frusta,
+                    sphere,
+                    receivers.map(|r| (r, &rejected)),
+                )
+            },
             |i| self.source.descriptor(i).bounds,
             |i, mask| {
                 if let Some(&page) = self.spatial.roots.get(&self.source.descriptor(i).id) {
@@ -228,11 +269,12 @@ impl PageRoom {
                 true
             },
         );
-        selected
+        (selected, rejected.get())
     }
 }
 
-fn publish(
+pub(crate) fn publish(
+    mut early: Option<ResMut<crate::render::gpu_frame_timing::EarlyC3>>,
     stream: Res<Stream>,
     transforms: Query<&GlobalTransform>,
     lights: Query<(Entity, &DirectionalLight, &CascadesFrusta)>,
@@ -253,13 +295,27 @@ fn publish(
                 if !(1..=8).contains(&frusta.len()) {
                     continue;
                 }
-                cuts.publish_directional(
-                    DirectionalShadowView { camera, light },
+                let view = DirectionalShadowView { camera, light };
+                let region = early
+                    .as_deref()
+                    .and_then(|early| early.region.as_ref())
+                    .filter(|(owner, _)| *owner == view)
+                    .map(|(_, region)| region.clone());
+                let (hits, rejected) = pages.shadow_cut(frusta, None, region.as_deref());
+                let published = cuts.publish_directional(
+                    view,
                     frusta,
                     room.root,
                     pages.spatial.generation,
-                    pages.shadow_cut(frusta, None),
+                    hits,
                 );
+                if published && let Some(region) = region {
+                    cuts.set_directional_receiver(view, 3, region);
+                    if let Some(early) = early.as_mut() {
+                        early.applied = true;
+                        early.rejected_bounds += rejected;
+                    }
+                }
             }
         }
     }
@@ -291,7 +347,7 @@ fn publish_local(
                     &sphere,
                     room.root,
                     pages.spatial.generation,
-                    pages.shadow_cut(frusta, Some(&sphere)),
+                    pages.shadow_cut(frusta, Some(&sphere), None).0,
                 );
             }
         }
@@ -366,6 +422,8 @@ fn trace_work(
                     member_visits = work.spatial_member_visits,
                     stock_visits = work.stock_visits,
                     frustum_tests = work.frustum_tests,
+                    receiver_tests = work.receiver_tests,
+                    receiver_rejected = work.receiver_rejected,
                     "directional page caster work"
                 );
             }
@@ -403,6 +461,40 @@ mod tests {
             ]
             .map(HalfSpace::new),
         })
+    }
+
+    #[test]
+    fn receiver_rejection_removes_only_the_far_cascade_lane() {
+        struct PositiveX;
+        impl ShadowReceiverRegion for PositiveX {
+            fn outside(&self, bounds: &Aabb) -> bool {
+                bounds.max().x < 0.
+            }
+        }
+        let common = [frustum(0.); 4];
+        let left = Bounds {
+            min: [-2., 0., 0.],
+            max: [-1., 1., 1.],
+        };
+        let crosses = Bounds {
+            max: [1., 1., 1.],
+            ..left
+        };
+        assert_eq!(
+            lanes_for_receivers(left, 15, &common, None, Some((&PositiveX, &Cell::new(0)))),
+            7
+        );
+        assert_eq!(
+            lanes_for_receivers(
+                crosses,
+                15,
+                &common,
+                None,
+                Some((&PositiveX, &Cell::new(0)))
+            ),
+            15
+        );
+        assert_eq!(lanes_for_receivers(left, 15, &common, None, None), 15);
     }
 
     #[test]

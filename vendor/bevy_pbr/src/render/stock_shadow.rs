@@ -313,6 +313,16 @@ pub struct StockShadowTargets {
 }
 
 impl StockShadowTargets {
+    /// Full-resolution physical capacity of the currently pinned directional/spot array.
+    /// A request of the same edge fitting these layers retains that edge even on
+    /// allocation denial. Cleanup retires only inactive targets.
+    pub fn directional_capacity(&self) -> Option<(u32, u32)> {
+        let layout = self.generations.active[Role::DirectionalSpot as usize]
+            .as_ref()?
+            .layout;
+        (layout.maps > 0).then_some((layout.edge, layout.maps))
+    }
+
     pub(super) fn withdraw_bindings(&mut self) -> bool {
         let had_bindings = self.generations.active.iter().any(Option::is_some);
         for role in [Role::Point, Role::DirectionalSpot] {
@@ -478,6 +488,43 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn active_directional_capacity_keeps_its_edge_for_any_fitting_request_under_pressure() {
+        let role = Role::DirectionalSpot;
+        let layout = Layout {
+            edge: 2048,
+            maps: 6,
+            copy: false,
+        };
+        for maps in 4..=layout.maps {
+            for copy in [false, true] {
+                let mut stock = Generations::default();
+                stock.activate(
+                    role,
+                    Generation {
+                        layout,
+                        image: (),
+                        charge: None,
+                    },
+                );
+                stock.select(
+                    role,
+                    Layout {
+                        maps,
+                        copy,
+                        ..layout
+                    },
+                    2,
+                    || u64::MAX,
+                    |_| None,
+                );
+                let kept = stock.active[role as usize].as_ref().unwrap().layout;
+                assert_eq!(kept.edge, layout.edge);
+                assert!(kept.maps >= maps);
+            }
+        }
     }
 
     #[test]

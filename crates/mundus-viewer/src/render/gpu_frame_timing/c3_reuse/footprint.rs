@@ -55,6 +55,12 @@ impl Culling {
     }
 }
 
+impl bevy::light::shadow_spatial::ShadowReceiverRegion for Slabs {
+    fn outside(&self, bounds: &Aabb) -> bool {
+        self.outside(bounds)
+    }
+}
+
 pub(super) struct Slabs {
     origin: DVec3,
     planes: Vec<(DVec3, f64, f64)>,
@@ -176,6 +182,10 @@ pub(super) fn sample(
     meshes: Extract<Res<crate::geometry::MeshStream>>,
     culling: Option<Res<Culling>>,
     current: Res<Extracted>,
+    scope_stats: Extract<
+        Option<Res<bevy::light::directional_shadow_candidates::DirectionalShadowCandidateScopes>>,
+    >,
+
     lights: Extract<Query<&CascadesVisibleEntities>>,
     frame: Extract<Res<bevy::diagnostic::FrameCount>>,
     materials: Extract<Option<Res<Assets<StandardMaterial>>>>,
@@ -213,9 +223,46 @@ pub(super) fn sample(
         .and_then(|v| v.requested_frame())
         .filter(|frame| *frame == meshes.frame());
     out.outside.clear();
+    out.cpu = Default::default();
     if let Some(refinement) = &mut refinement {
         refinement.casters.clear();
         refinement.view = None;
+    }
+    if current.early {
+        if frame
+            .0
+            .is_multiple_of(super::super::shadows::CADENCE as u32)
+            && route.is_some()
+            && let Some(g) = &current.geometry
+            && let Some(camera) = g.owner.view.auxiliary_entity
+            && let Some(work) = scope_stats.as_ref().and_then(|s| {
+                s.stats(
+                    bevy::light::directional_shadow_candidates::DirectionalShadowView {
+                        camera: camera.id(),
+                        light: g.owner.view.main_entity.id(),
+                    },
+                )
+            })
+        {
+            let roster = lights
+                .get(g.owner.view.main_entity.id())
+                .ok()
+                .and_then(|lists| lists.entities.get(&camera.id())?.get(3))
+                .map(|list| list.entities.len());
+            info!(
+                frame = frame.0,
+                physical_edge = g.owner.size, roster = ?roster, rejected_bounds = current.rejected_bounds,
+                receiver_tests = work.receiver_tests,
+                receiver_rejected = work.receiver_rejected,
+                member_visits = work.spatial_member_visits,
+                frustum_tests = work.frustum_tests,
+                "early C3 receiver visibility"
+            );
+        }
+        return;
+    }
+    if culling.is_some() && !current.edge_certified {
+        return;
     }
     if culling.is_none()
         && !route.as_ref().is_some_and(|route| {

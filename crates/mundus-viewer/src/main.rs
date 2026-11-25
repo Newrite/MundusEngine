@@ -1161,7 +1161,21 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         bevy_wilderness::streamed::StreamedTerrainPlugin::enable_planar_bounds(&mut app);
     }
     if cull_receivers || settings.c3_reuse_diagnostics {
-        render::gpu_frame_timing::install_c3_receivers(&mut app, cull_receivers);
+        let early = cull_receivers
+            && !settings.c3_reuse_diagnostics
+            && !terrain_omission
+            && shadow_atlas_export.is_none()
+            && settings.shadow_mask_bypass_cascade.is_none()
+            && settings.ray_irradiance.is_none()
+            && !settings.exterior_view.water.is_some_and(|water| water.planar_height_meters.is_some())
+            && settings.static_shadow_lod.as_ref().is_none_or(|lod| {
+                lod.cooked_upload.is_none()
+                    && lod.selected_opaque_c3.is_none()
+                    && lod.forest_shadow_packet.is_none()
+                    && lod.ordinary_receiver_refinement().is_none()
+                    && !lod.has_paired_mask()
+            });
+        render::gpu_frame_timing::install_c3_receivers(&mut app, cull_receivers, early);
     }
     grass::install(
         &mut app,

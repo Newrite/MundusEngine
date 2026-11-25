@@ -22,7 +22,9 @@ use bevy::{
 };
 use std::io::{self, Write};
 mod footprint;
+mod native;
 pub(super) use footprint::FootprintSample;
+pub(crate) use native::EarlyC3;
 
 // Study setting in units of the fresh map's texels per edge, including depth.
 const GUARD: f32 = 32.0;
@@ -124,6 +126,9 @@ impl Geometry {
 struct Extracted {
     geometry: Option<Geometry>,
     publication: [bool; 5],
+    edge_certified: bool,
+    early: bool,
+    rejected_bounds: usize,
 }
 
 #[expect(
@@ -154,77 +159,67 @@ struct Changes<'w, 's> {
 }
 
 #[expect(
-    clippy::type_complexity,
-    reason = "The extracted queries declare the camera and directional light constraints"
+    clippy::too_many_arguments,
+    reason = "The inputs bind the physical eye, sun and cascade"
 )]
+fn view_geometry(
+    camera: Entity,
+    sun: Entity,
+    view: &Camera,
+    projection: &Projection,
+    transform: &GlobalTransform,
+    filter: Option<&ShadowFilteringMethod>,
+    light: &DirectionalLight,
+    sun_transform: &GlobalTransform,
+    config: &CascadeShadowConfig,
+    cascades: &Cascades,
+    map: &DirectionalLightShadowMap,
+) -> Option<Geometry> {
+    if !view.is_active
+        || view.sub_camera_view.is_some()
+        || !matches!(projection, Projection::Perspective(_))
+        || view.clip_from_view() != projection.get_clip_from_view()
+        || !light.shadow_maps_enabled
+        || config.bounds.len() != 4
+    {
+        return None;
+    }
+    let split = [
+        config.bounds[2] * (1. - config.overlap_proportion),
+        config.bounds[3],
+    ];
+    let corners = projection
+        .get_frustum_corners(-split[0], -split[1])
+        .map(|p| transform.transform_point(Vec3::from(p)));
+    // The ordinary viewer and DLAA both render at native resolution. A
+    // scaled camera requires its internal pixel footprint for the jitter bound.
+    let viewport = view.physical_viewport_size()?;
+    if view.computed.target_info.as_ref()?.physical_size != viewport {
+        return None;
+    }
+    let owner = Owner {
+        view: RetainedViewEntity::new(sun.into(), Some(camera.into()), 3),
+        viewport,
+        size: map.size.try_into().ok()?,
+        rotation: sun_transform.rotation(),
+        projection: projection.get_clip_from_view(),
+        split,
+        filter: filter.copied().unwrap_or_default(),
+        normal_bias: light.shadow_normal_bias,
+        depth_bias: light.shadow_depth_bias,
+    };
+    Geometry::from_cascade(owner, corners, cascades.cascades.get(&camera)?.get(3)?)
+}
+
 fn extract(
-    surface: Extract<Option<Res<Surface>>>,
-    pilot: Extract<Res<Pilot>>,
-    stream: Extract<Res<Stream>>,
-    map: Extract<Res<DirectionalLightShadowMap>>,
-    cameras: Extract<
-        Query<
-            (
-                &Camera,
-                &Projection,
-                &GlobalTransform,
-                Option<&ShadowFilteringMethod>,
-            ),
-            (With<NoIndirectDrawing>, Without<OcclusionCulling>),
-        >,
-    >,
-    lights: Extract<
-        Query<
-            (
-                &DirectionalLight,
-                &GlobalTransform,
-                &CascadeShadowConfig,
-                &Cascades,
-            ),
-            Without<OcclusionCulling>,
-        >,
-    >,
+    state: Extract<Res<native::Receivers>>,
+    early: Extract<Res<EarlyC3>>,
     mut out: ResMut<Extracted>,
 ) {
-    out.geometry = (|| {
-        let camera = surface.as_ref()?.main_camera;
-        let sun = stream.exterior_sun(&pilot.space)?;
-        let (view, projection, transform, filter) = cameras.get(camera).ok()?;
-        let (light, sun_transform, config, cascades) = lights.get(sun).ok()?;
-        if !view.is_active
-            || view.sub_camera_view.is_some()
-            || !matches!(projection, Projection::Perspective(_))
-            || !light.shadow_maps_enabled
-            || config.bounds.len() != 4
-        {
-            return None;
-        }
-        let split = [
-            config.bounds[2] * (1. - config.overlap_proportion),
-            config.bounds[3],
-        ];
-        let corners = projection
-            .get_frustum_corners(-split[0], -split[1])
-            .map(|p| transform.transform_point(Vec3::from(p)));
-        // The ordinary viewer and DLAA both render at native resolution. A
-        // scaled camera requires its internal pixel footprint for the jitter bound.
-        let viewport = view.physical_viewport_size()?;
-        if view.computed.target_info.as_ref()?.physical_size != viewport {
-            return None;
-        }
-        let owner = Owner {
-            view: RetainedViewEntity::new(sun.into(), Some(camera.into()), 3),
-            viewport,
-            size: map.size.try_into().ok()?,
-            rotation: sun_transform.rotation(),
-            projection: projection.get_clip_from_view(),
-            split,
-            filter: filter.copied().unwrap_or_default(),
-            normal_bias: light.shadow_normal_bias,
-            depth_bias: light.shadow_depth_bias,
-        };
-        Geometry::from_cascade(owner, corners, cascades.cascades.get(&camera)?.get(3)?)
-    })();
+    out.geometry = state.geometry.clone();
+    out.edge_certified = state.edge_certified;
+    out.early = early.applied;
+    out.rejected_bounds = early.rejected_bounds;
 }
 
 fn publication(mut changes: Extract<Changes>, mut out: ResMut<Extracted>) {
@@ -422,7 +417,8 @@ fn observe(
     frame.c3_reuse = Some(Box::new(observation));
 }
 
-pub(crate) fn install_c3_receivers(app: &mut App, cull: bool) {
+pub(crate) fn install_c3_receivers(app: &mut App, cull: bool, early: bool) {
+    native::install(app, early);
     let render = app.sub_app_mut(RenderApp);
     render
         .init_resource::<Extracted>()

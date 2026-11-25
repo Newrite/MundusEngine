@@ -26,7 +26,7 @@ use std::{
 mod c3_reuse;
 mod camera_geometry;
 pub(crate) mod pass_rows;
-pub(crate) use c3_reuse::install_c3_receivers;
+pub(crate) use c3_reuse::{EarlyC3, install_c3_receivers};
 mod shadows;
 mod timeline;
 mod writer;

@@ -1,13 +1,13 @@
 //! Transient light-query hits from the owner's persistent spatial hierarchy.
 //! The renderer retains ordinary visibility predicates and stock fallbacks.
 use crate::directional_shadow_candidates::DirectionalShadowView;
-use bevy_camera::primitives::{Frustum, Sphere};
+use bevy_camera::primitives::{Aabb, Frustum, Sphere};
 use bevy_ecs::{
     entity::{EntityHashMap, EntityHashSet},
     prelude::*,
     system::SystemParam,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 mod local_visibility;
 pub use local_visibility::{LocalShadowVisibility, LocalShadowWork};
@@ -67,9 +67,29 @@ impl LocalShadowMap {
     }
 }
 
+/// A physical cascade receiver region. The page owner certifies that a bounded
+/// member's entire stock raster lies in the supplied world-space box.
+pub trait ShadowReceiverRegion: Send + Sync {
+    fn outside(&self, bounds: &Aabb) -> bool;
+}
+
+/// Whether this light has a bounded fixed-tap sampling radius.
+pub fn fixed_directional_shadow_filter(light: &crate::DirectionalLight) -> bool {
+    #[cfg(feature = "experimental_pbr_pcss")]
+    {
+        light.soft_shadow_size.is_none()
+    }
+    #[cfg(not(feature = "experimental_pbr_pcss"))]
+    {
+        let _ = light;
+        true
+    }
+}
+
 pub(crate) struct DirectionalCut {
     frusta: Vec<Frustum>,
     domains: EntityHashMap<PageCut>,
+    pub(crate) receiver: Option<(usize, Arc<dyn ShadowReceiverRegion>)>,
     range_sphere: Option<[f32; 4]>,
 }
 
@@ -102,6 +122,19 @@ impl ShadowCasterCuts {
             generation,
             pages,
         )
+    }
+
+    /// Also test boundary members inside the already-published page cut.
+    /// The producer supplies the same receiver region used to prune whole pages.
+    pub fn set_directional_receiver(
+        &mut self,
+        view: DirectionalShadowView,
+        cascade: usize,
+        region: Arc<dyn ShadowReceiverRegion>,
+    ) {
+        if let Some(cut) = self.directional.get_mut(&view) {
+            cut.receiver = Some((cascade, region));
+        }
     }
 
     /// Exact visibility work from the most recent check for this physical light.
@@ -157,11 +190,13 @@ fn publish<K: Ord>(
     let cut = cuts.entry(key).or_insert_with(|| DirectionalCut {
         frusta: frusta.to_vec(),
         domains: Default::default(),
+        receiver: None,
         range_sphere,
     });
     if !cut.matches(frusta) || cut.range_sphere != range_sphere {
         cut.range_sphere = range_sphere;
         cut.domains.clear();
+        cut.receiver = None;
         cut.frusta = frusta.to_vec();
     }
     cut.domains.remove(&domain);

@@ -366,6 +366,10 @@ pub struct DirectionalShadowScopeStats {
     pub spatial_fallback_pages: usize,
     /// Page member IDs looked up, including stock exceptions on a visited page.
     pub spatial_member_visits: usize,
+    /// Surviving indexed members tested against their physical cascade receivers.
+    pub receiver_tests: usize,
+    /// Caster/cascade jobs removed before ordinary geometry visibility testing.
+    pub receiver_rejected: usize,
     /// Aggregate-cascade tests before selecting lists.
     pub aggregate_tests: usize,
     /// Stock scope IDs visited once for all unresolved cascades.
@@ -643,6 +647,8 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
             stats.spatial_hit_pages += recorded.spatial_hit_pages;
             stats.spatial_fallback_pages += recorded.spatial_fallback_pages;
             stats.spatial_member_visits += recorded.spatial_member_visits;
+            stats.receiver_tests += recorded.receiver_tests;
+            stats.receiver_rejected += recorded.receiver_rejected;
             stats.aggregate_tests += recorded.aggregate_tests;
             stats.original_visits += recorded.original_visits;
             stats.residual_visits += recorded.residual_visits;
@@ -756,6 +762,20 @@ impl PageVisibility<'_, '_> {
             for &entity in members {
                 queue.stats.spatial_member_visits += 1;
                 if let Ok(item) = self.bounded.get(entity) {
+                    let mut lanes = lanes;
+                    if hit
+                        && let Some((cascade, receiver)) = &cut.receiver
+                        && lanes & (1 << cascade) != 0
+                        && let Some(bounds) = item.3
+                        && item.4.is_some_and(|t| t.affine() == Affine3A::IDENTITY)
+                        && item.8.is_none()
+                    {
+                        queue.stats.receiver_tests += 1;
+                        if receiver.outside(bounds) {
+                            queue.stats.receiver_rejected += 1;
+                            lanes &= !(1 << cascade);
+                        }
+                    }
                     admit(item, lanes, &mut queue);
                 }
             }
@@ -1395,6 +1415,58 @@ mod tests {
             );
         }
         assert!(app.world().get::<ViewVisibility>(upstream).unwrap().get());
+    }
+
+    #[test]
+    fn receiver_filters_indexed_members_before_stock_visibility_and_withdraws_in_one_frame() {
+        use crate::shadow_spatial::{
+            ShadowPageDomain, ShadowReceiverRegion, ShadowSpatialGeneration,
+        };
+        struct Right;
+        impl ShadowReceiverRegion for Right {
+            fn outside(&self, bounds: &Aabb) -> bool {
+                bounds.center.x < 0.0
+            }
+        }
+        let mut app = app();
+        app.init_resource::<ShadowCasterCuts>();
+        let eye = app.world_mut().spawn_empty().id();
+        let sun = light(&mut app, [(eye, vec![frustum(0.); 4])]);
+        let view = DirectionalShadowView {
+            camera: eye,
+            light: sun,
+        };
+        let room = app.world_mut().spawn(ShadowSpatialGeneration(1)).id();
+        let page = app.world_mut().spawn(ShadowPageDomain(room)).id();
+        let left = ordinary_caster(&mut app, 0.);
+        app.world_mut().entity_mut(left).insert((
+            Aabb {
+                center: Vec3A::new(-0.5, 0., 0.),
+                half_extents: Vec3A::splat(0.1),
+            },
+            ShadowCasterPage(page),
+        ));
+        let other = ordinary_caster(&mut app, 0.);
+        app.world_mut()
+            .entity_mut(other)
+            .insert(ShadowCasterPage(page));
+        assert!(offer_pages(&mut app, view, room, 1, vec![(page, 15)]));
+        app.world_mut()
+            .resource_mut::<ShadowCasterCuts>()
+            .set_directional_receiver(view, 3, Arc::new(Right));
+        app.update();
+        assert!(!visible(&app, view, 3, left));
+        assert!(visible(&app, view, 2, left));
+        assert!(visible(&app, view, 3, other));
+        let stats = app
+            .world()
+            .resource::<DirectionalShadowCandidateScopes>()
+            .stats(view)
+            .unwrap();
+        assert_eq!((stats.receiver_tests, stats.receiver_rejected), (2, 1));
+        assert!(offer_pages(&mut app, view, room, 1, vec![(page, 15)]));
+        app.update();
+        assert!(visible(&app, view, 3, left));
     }
 
     #[test]
