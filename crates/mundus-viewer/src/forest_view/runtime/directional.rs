@@ -433,7 +433,7 @@ type Stock<'w, 's> = Query<
     'w,
     's,
     (
-        &'static RenderEntity,
+        Option<&'static RenderEntity>,
         &'static StaticMeshInstances,
         &'static GlobalTransform,
         &'static InheritedVisibility,

@@ -127,7 +127,8 @@ fn stock_render(
     if material.id() != source.material {
         return Err(Rejection::StockMaterialChanged(entity));
     }
-    Ok(render.id())
+    // Unsynced mesh instances use this same render ID in Bevy's cascade list.
+    Ok(render.map_or(Entity::PLACEHOLDER, |render| render.id()))
 }
 
 fn model_binding(
@@ -237,7 +238,6 @@ mod tests {
         };
         let main = world
             .spawn((
-                RenderEntity::from(render),
                 mesh,
                 material,
                 original,
@@ -248,6 +248,8 @@ mod tests {
         let mut state = SystemState::<Stock>::new(&mut world);
         let mut check =
             |world: &mut World| stock_render(&state.get(world).unwrap(), main, &poses, source);
+        assert_eq!(check(&mut world), Ok(Entity::PLACEHOLDER));
+        world.entity_mut(main).insert(RenderEntity::from(render));
         assert_eq!(check(&mut world), Ok(render));
         world.entity_mut(main).insert(NotShadowCaster);
         assert_eq!(check(&mut world), Err(Rejection::StockQuery(main)));
