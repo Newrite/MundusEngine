@@ -39,10 +39,11 @@ use bevy::{
     render::{
         MainWorld,
         batching::{NoAutomaticBatching, gpu_preprocessing::GpuPreprocessingSupport},
+        camera::ViewPendingQueues,
         erased_render_asset::ErasedRenderAssets,
         mesh::RenderMesh,
         render_asset::RenderAssets,
-        render_phase::ViewBinnedRenderPhases,
+        render_phase::{BinnedRenderPhase, ViewBinnedRenderPhases},
         render_resource::{CachedPipelineState, CachedRenderPipelineId, PipelineCache},
         renderer::RenderDevice,
         sync_world::{MainEntity, RenderEntity},
@@ -2405,48 +2406,114 @@ pub struct SunReadiness<'w, 's> {
     pending: Res<'w, PendingShadowQueues>,
 }
 
+type ShadowCascade<'a> = (&'a BinnedRenderPhase<Shadow>, &'a ViewPendingQueues);
+
 impl SunReadiness<'_, '_> {
+    fn cascades(
+        &self,
+        sun: Entity,
+        view: RoomView,
+    ) -> Option<impl Iterator<Item = Option<ShadowCascade<'_>>> + '_> {
+        let (_, light) = self.lights.iter().find(|(id, _)| id.id() == sun)?;
+        if light.shadow_maps_enabled != view.shadows {
+            return None;
+        }
+        let count = if view.shadows {
+            light.cascade_shadow_config.bounds.len()
+        } else {
+            0
+        };
+        Some((0..count).map(move |index| {
+            let retained =
+                RetainedViewEntity::new(sun.into(), Some(view.camera.into()), index as u32);
+            self.phases.get(&retained).zip(self.pending.get(&retained))
+        }))
+    }
+
     fn ready_batches(
         &self,
         sun: Entity,
-        camera: Entity,
-        shadows: bool,
+        view: RoomView,
         pipelines: &PipelineCache,
     ) -> Result<Option<usize>, String> {
-        let Some((_, light)) = self.lights.iter().find(|(id, _)| id.id() == sun) else {
+        let Some(cascades) = self.cascades(sun, view) else {
             return Ok(None);
         };
-        if light.shadow_maps_enabled != shadows {
-            return Ok(None);
-        }
         let mut batch_count = 0;
-        if shadows {
-            for index in 0..light.cascade_shadow_config.bounds.len() {
-                let view = RetainedViewEntity::new(sun.into(), Some(camera.into()), index as u32);
-                let (Some(phase), Some(queue)) = (self.phases.get(&view), self.pending.get(&view))
-                else {
+        for cascade in cascades {
+            let Some((phase, queue)) = cascade else {
+                return Ok(None);
+            };
+            if !queue.current_frame.is_empty() {
+                return Ok(None);
+            }
+            // A legitimately empty cascade is ready. Check pipelines only for
+            // actual queued shadow draws, including the portal camera's cascades.
+            let batches = phase
+                .multidrawable_meshes
+                .keys()
+                .chain(phase.batchable_meshes.keys().map(|(batch, _)| batch))
+                .chain(phase.unbatchable_meshes.keys().map(|(batch, _)| batch));
+            for batch in batches {
+                batch_count += 1;
+                if !pipeline_ready(pipelines, batch.pipeline)? {
                     return Ok(None);
-                };
-                if !queue.current_frame.is_empty() {
-                    return Ok(None);
-                }
-                // A legitimately empty cascade is ready. Check pipelines only for
-                // actual queued shadow draws, including the portal camera's cascades.
-                let batches = phase
-                    .multidrawable_meshes
-                    .keys()
-                    .chain(phase.batchable_meshes.keys().map(|(batch, _)| batch))
-                    .chain(phase.unbatchable_meshes.keys().map(|(batch, _)| batch));
-                for batch in batches {
-                    batch_count += 1;
-                    if !pipeline_ready(pipelines, batch.pipeline)? {
-                        return Ok(None);
-                    }
                 }
             }
         }
         Ok(Some(batch_count))
     }
+
+    fn page_ready(
+        &self,
+        sun: Entity,
+        view: RoomView,
+        world: &World,
+        draws: &PlacementDraws,
+        pipelines: &PipelineCache,
+    ) -> Result<bool, String> {
+        let Some(cascades) = self.cascades(sun, view) else {
+            return Ok(false);
+        };
+        for cascade in cascades {
+            let Some(cascade) = cascade else {
+                return Ok(false);
+            };
+            let draws = draws.draws().map(|(entity, _, _)| {
+                (
+                    entity.into(),
+                    world.get::<RenderEntity>(entity).map(|render| render.id()),
+                )
+            });
+            if !page_shadow_cascade_ready(cascade, draws, |id| pipeline_ready(pipelines, id))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn page_shadow_cascade_ready(
+    (phase, queue): ShadowCascade<'_>,
+    draws: impl Iterator<Item = (MainEntity, Option<Entity>)>,
+    pipeline_ready: impl Fn(CachedRenderPipelineId) -> Result<bool, String>,
+) -> Result<bool, String> {
+    for (main, render) in draws {
+        // GPU culling uses main-world identities with a placeholder render entity.
+        if queue.current_frame.contains(&(Entity::PLACEHOLDER, main))
+            || render.is_some_and(|render| queue.current_frame.contains(&(render, main)))
+        {
+            return Ok(false);
+        }
+        // A culled/noncasting draw or a source covered by the selected atlas or
+        // forest cut may be absent from stock queueing entirely.
+        if let Some(batch) = phase.queued_batch(main)
+            && !pipeline_ready(batch.pipeline)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// DrawMesh skips even direct draws until GPU mesh preprocessing and the
@@ -2589,17 +2656,21 @@ pub fn gpu_readiness(
     let extracted_mesh = |entity: Entity| mesh_instances.mesh_asset_id(entity.into());
     let shadow_ready = |sun, view: RoomView| -> Result<Option<usize>, String> {
         match sun {
-            Some(sun) => sunlight.ready_batches(sun, view.camera, view.shadows, &pipelines),
+            Some(sun) => sunlight.ready_batches(sun, view, &pipelines),
             None => Ok(Some(0)),
         }
     };
     let result =
         main_world.resource_scope(|world, mut stream: Mut<Stream>| -> Result<(), String> {
             let copy_ready = !mixed || deferred.copy_ready(&pipelines)?;
+            let view_ready = |view: RoomView| -> Result<bool, String> {
+                Ok(copy_ready && (!mixed || deferred.view_ready(view.camera, &pipelines)?))
+            };
             if !stream.aperture_ready {
                 stream.aperture_ready = draw_ready(main, aperture)?;
             }
             for (name, room) in &mut stream.resident {
+                let published_main = room.prepared_view().filter(|view| view.camera == main);
                 let mut shadow_preparation = None;
                 let mut shadows_for = |view: RoomView| {
                     if let Some((previous, batches)) = shadow_preparation
@@ -2607,7 +2678,7 @@ pub fn gpu_readiness(
                     {
                         return Ok(batches);
                     }
-                    let batches = if copy_ready && (!mixed || deferred.view_ready(view.camera, &pipelines)?) {
+                    let batches = if view_ready(view)? {
                         shadow_ready(room.sun, view)?
                     } else {
                         None
@@ -2654,19 +2725,31 @@ pub fn gpu_readiness(
                     }
                 }
                 if let Some(pages) = &mut room.pages {
+                    let streaming_main = published_main.filter(|_| pages.main_ready_once);
                     let mut shadow_became_ready = false;
                     let packed_source = trace_placement_draws
                         .then(|| pages.packed_source().cloned())
                         .flatten();
                     for (id, page) in &mut pages.resident {
                         if let Some(view) = page.preparation.check()
-                            && shadows_for(view)?.is_some()
+                            && (if streaming_main == Some(view) {
+                                view_ready(view)?
+                                    && match room.sun {
+                                        Some(sun) => sunlight.page_ready(sun, view, world, &page.draws, &pipelines)?,
+                                        None => true,
+                                    }
+                            } else {
+                                shadows_for(view)?.is_some()
+                            })
                             && placement_ready(view, &page.draws)?
                         {
                             page.preparation = Preparation::Ready(view);
                             pages.spatial.changed(*id);
                             shadow_became_ready = true;
-                            if trace_placement_draws && !page.draws.independent_rigid_draws() {
+                            if trace_placement_draws
+                                && !page.draws.independent_rigid_draws()
+                                && shadows_for(view)?.is_some()
+                            {
                                 page.confirm_ray(view, extracted_mesh);
                             }
                             for (entity, _, _) in page.draws.draws() {
@@ -3977,6 +4060,82 @@ impl PlacementAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incoming_page_waits_for_its_own_current_shadow_work() {
+        use bevy::{
+            pbr::{ShadowBatchSetKey, ShadowBinKey},
+            render::{
+                batching::gpu_preprocessing::GpuPreprocessingMode,
+                render_phase::{BinnedRenderPhaseType, DrawFunctionId},
+            },
+        };
+
+        let mut world = World::new();
+        let view = RetainedViewEntity::new(world.spawn_empty().id().into(), None, 0);
+        let ready_main = world.spawn_empty().id().into();
+        let waiting_main = world.spawn_empty().id().into();
+        let waiting_render = world.spawn_empty().id();
+        let mut phases = ViewBinnedRenderPhases::<Shadow>::default();
+        phases.prepare_for_new_frame(view, GpuPreprocessingMode::PreprocessingOnly);
+        let phase = phases.get_mut(&view).unwrap();
+        phase.add(
+            ShadowBatchSetKey {
+                pipeline: CachedRenderPipelineId::INVALID,
+                draw_function: DrawFunctionId(0),
+                material_bind_group_index: None,
+                slabs: default(),
+            },
+            ShadowBinKey {
+                asset_id: AssetId::<Mesh>::default().untyped(),
+            },
+            (waiting_render, waiting_main),
+            default(),
+            BinnedRenderPhaseType::UnbatchableMesh,
+        );
+
+        let mut queue = ViewPendingQueues::default();
+        let waiting_pair = (waiting_render, waiting_main);
+        queue.current_frame.insert(waiting_pair);
+        let ready_page = || std::iter::once((ready_main, None));
+        let waiting_page = || std::iter::once((waiting_main, Some(waiting_render)));
+        let unexpected_pipeline = |_| panic!("no pipeline should be consulted");
+        assert!(
+            page_shadow_cascade_ready((&*phase, &queue), ready_page(), unexpected_pipeline)
+                .unwrap()
+        );
+        assert!(
+            !page_shadow_cascade_ready((&*phase, &queue), waiting_page(), unexpected_pipeline)
+                .unwrap()
+        );
+
+        queue.current_frame.remove(&waiting_pair);
+        queue.prev_frame.insert(waiting_pair);
+        let pending_pipeline = |id| {
+            assert_eq!(id, CachedRenderPipelineId::INVALID);
+            Ok(false)
+        };
+        assert!(
+            !page_shadow_cascade_ready((&*phase, &queue), waiting_page(), pending_pipeline)
+                .unwrap()
+        );
+        assert!(
+            page_shadow_cascade_ready((&*phase, &queue), waiting_page(), |_| Ok(true)).unwrap()
+        );
+
+        phase.remove(waiting_main);
+        assert!(
+            page_shadow_cascade_ready((&*phase, &queue), waiting_page(), unexpected_pipeline)
+                .unwrap()
+        );
+        queue
+            .current_frame
+            .insert((Entity::PLACEHOLDER, ready_main));
+        assert!(
+            !page_shadow_cascade_ready((&*phase, &queue), ready_page(), unexpected_pipeline)
+                .unwrap()
+        );
+    }
 
     #[test]
     fn normal_mapped_primitives_provide_finite_tangent_bases() {
