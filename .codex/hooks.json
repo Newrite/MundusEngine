@@ -1,5 +1,5 @@
 {
-  "description": "Restore the current AGENTS.md policy after context resets and when starting subagents.",
+  "description": "Restore the current AGENTS.md policy and periodically revisit relevant engineering references.",
   "hooks": {
     "SessionStart": [
       {
@@ -24,6 +24,20 @@
             "timeout": 5,
             "additionalContextLimit": 2000,
             "statusMessage": "Loading MundusEngine engineering policy"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(Bash|apply_patch)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B -c \"import pathlib, subprocess, runpy; result = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'], capture_output=True, encoding='utf-8'); paths = result.stdout.splitlines(); root, common = map(pathlib.Path, paths) if result.returncode == 0 and len(paths) == 2 else (None, None); script = root / '.codex/hooks/research_checkpoint.py' if root else None; script = script if script and script.is_file() else (common.parent / '.codex/hooks/research_checkpoint.py' if common else None); runpy.run_path(str(script), init_globals=dict(CHECKOUT_ROOT=root, GIT_COMMON_DIR=common), run_name='__main__') if script and script.is_file() else None\"",
+            "async": true,
+            "timeout": 5,
+            "additionalContextLimit": 500
           }
         ]
       }
