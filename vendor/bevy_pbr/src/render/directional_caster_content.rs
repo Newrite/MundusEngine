@@ -774,24 +774,24 @@ fn extract_source_events(
 ) {
     content.prepared_frame = None;
     for event in meshes.read() {
-        // An authored alternative can be drawn without an ECS reference, so
-        // current Mesh3d usage cannot rule it out of a live edit. A residency
-        // notification alone does not change the already rendered depth.
-        content.global_dirty |= matches!(
-            event,
-            AssetEvent::Modified { .. } | AssetEvent::Removed { .. }
-        );
+        // An in-place edit can affect a shadow-only alternative. Removing an
+        // unbound GPU source is residency. Its previously rasterized depth
+        // remains usable, and any changed Mesh3d binding has its own journal entry.
+        let changed = match event {
+            AssetEvent::Modified { .. } => true,
+            AssetEvent::Removed { id } => content.meshes.contains_key(id),
+            _ => false,
+        };
+        content.global_dirty |= changed;
     }
     content
         .changed_images
         .extend(images.read().filter_map(asset_mutation));
-    if shaders.read().any(|event| {
-        matches!(
+    for event in shaders.read() {
+        content.global_dirty |= matches!(
             event,
             AssetEvent::Modified { .. } | AssetEvent::Removed { .. }
-        )
-    }) {
-        content.global_dirty = true;
+        );
     }
 }
 
