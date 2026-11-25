@@ -134,11 +134,10 @@ impl Driver {
     fn directional_roots<'a>(
         canonical: &'a BTreeMap<HlodNode, Arc<CanonicalRoot>>,
         roots: &'a BTreeSet<HlodNode>,
-    ) -> impl Iterator<Item = (&'a ForestFrontierFootprints, &'a Arc<CanonicalSlabs>)> + Clone {
-        roots.iter().filter_map(|node| {
-            let (footprint, basis) = canonical.get(node)?.coverage.as_ref()?;
-            Some((footprint, basis))
-        })
+    ) -> impl Iterator<Item = &'a ForestFrontierFootprints> + Clone {
+        roots
+            .iter()
+            .filter_map(|node| canonical.get(node)?.footprint.as_ref())
     }
 }
 
@@ -158,8 +157,10 @@ struct EyeRoots {
 }
 
 struct CanonicalRoot {
-    stamp: Vec<NodeTierSlabReceipt>,
-    coverage: Option<(ForestFrontierFootprints, Arc<CanonicalSlabs>)>,
+    tier: ForestTierScope,
+    slabs: BTreeMap<[i128; 2], NodeTierSlabReceipt>,
+    footprint: Option<ForestFrontierFootprints>,
+    basis: Option<Arc<CanonicalSlabs>>,
 }
 
 struct CameraView<'w> {
@@ -428,14 +429,6 @@ fn update(
     let mut directional_leads = Vec::new();
     let mut completed = None;
     let mut shadow_roots = BTreeSet::new();
-    let frozen_roots: BTreeSet<_> = driver
-        .eyes
-        .iter()
-        .flat_map(|eye| &eye.roots)
-        .filter(|(_, root)| root.installed.is_some())
-        .map(|(&node, _)| node)
-        .chain(driver.directional.applied_roots())
-        .collect();
     if let Some(window) = &next_window {
         let visible: BTreeSet<_> = window.roots().iter().copied().map(stable_root).collect();
         let _ = window.with_current(&input.stream, |tiers| {
@@ -458,9 +451,22 @@ fn update(
                         &mut driver.canonical,
                         node,
                         &tiers,
-                        frozen_roots.contains(&node),
+                        frame,
                         driver.trace_frames,
                     ) {
+                        for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
+                            let Some((root, view)) = eye.roots.get_mut(&node).zip(view.as_mut())
+                            else {
+                                continue;
+                            };
+                            detach(
+                                root,
+                                view.cut.as_mut().unwrap(),
+                                view.selections.as_mut().unwrap(),
+                                &mut owner,
+                                &mut commands,
+                            );
+                        }
                         driver.models.discard_foreign_root(
                             node,
                             driver.canonical[&node].basis().map(Arc::as_ref),
@@ -711,7 +717,11 @@ impl EyeRoots {
                     })
                 }
             };
-            root.canonical = canonical.get(&node).cloned();
+            // Color promotion joins the incumbent and delta on exactly one
+            // row basis. Directional groups can use independently certified bases.
+            if root.installed.is_none() {
+                root.canonical = canonical.get(&node).cloned();
+            }
         }
     }
 }
@@ -838,7 +848,7 @@ fn select_eye(
         let Some((footprint, basis)) = root
             .canonical
             .as_ref()
-            .and_then(|root| root.coverage.as_ref())
+            .and_then(|root| root.footprint.as_ref().zip(root.basis()))
         else {
             continue;
         };
@@ -1075,46 +1085,89 @@ fn install_one(
 
 impl CanonicalRoot {
     fn basis(&self) -> Option<&Arc<CanonicalSlabs>> {
-        self.coverage.as_ref().map(|(_, basis)| basis)
+        self.basis.as_ref()
     }
 
+    /// Keep only authenticated metadata between waves. Return true when a
+    /// previously known receipt or source authority was replaced.
     fn refresh(
         bank: &mut BTreeMap<HlodNode, Arc<Self>>,
         node: HlodNode,
         tiers: &CurrentForestTiers<'_>,
-        frozen: bool,
+        frame: u32,
         trace: bool,
     ) -> bool {
-        let mut stamp = Vec::new();
-        for child in node.children().expect("stable 1024 m root") {
-            for slab in child.children().expect("512 m child") {
-                if let Some(slab) = tiers.slabs.get(&slab) {
-                    stamp.push(*slab.receipt());
-                }
-            }
-        }
-        // A submitted color cut can pin this root's layout. While it does,
-        // all consumers keep the same footprint and canonical row basis.
-        if bank.get(&node).is_some_and(|prior| {
-            prior.stamp == stamp
-                || (prior.coverage.is_some()
-                    && (frozen
-                        || (prior.stamp.len() > stamp.len()
-                            && stamp.iter().all(|slab| prior.stamp.contains(slab)))))
-        }) {
+        let tier = ForestTierScope {
+            room: tiers.room,
+            authority: tiers.authority,
+            request: tiers.request,
+            geometry_manifest: tiers.geometry_manifest,
+        };
+        let current = node
+            .children()
+            .expect("stable 1024 m root")
+            .into_iter()
+            .flat_map(|branch| branch.children().expect("512 m child"))
+            .filter_map(|node| Some((node.xz(), *tiers.slabs.get(&node)?.receipt())));
+        let prior = bank.get(&node);
+        let change = prior
+            .filter(|prior| prior.tier == tier)
+            .map_or(ReceiptChange::Changed, |prior| {
+                receipt_change(&prior.slabs, current.clone())
+            });
+        if change == ReceiptChange::Unchanged {
             return false;
         }
-        if trace {
-            info!(root = ?node, canonical_slabs = stamp.len(),
-                occupied_slabs = stamp.iter().filter(|slab| slab.rows != 0).count(),
-                "forest runtime root slab acquisition gate");
+        let compatible = prior.filter(|_| change == ReceiptChange::Extended);
+        let mut replaced = prior.is_some() && change == ReceiptChange::Changed;
+        let mut slabs = compatible.map_or_else(BTreeMap::new, |prior| prior.slabs.clone());
+        let previous_footprint = compatible.and_then(|prior| prior.footprint.as_ref());
+        slabs.extend(current);
+        let footprint = ForestFrontierFootprints::from_tiers(node, tiers, previous_footprint).ok();
+        if footprint.is_none() {
+            slabs.clear();
+            replaced |= prior.is_some();
         }
-        let coverage = ForestFrontierFootprints::from_tiers(node, tiers)
-            .ok()
-            .zip(CanonicalSlabs::current(node, tiers).map(Arc::new));
-        bank.insert(node, Arc::new(Self { stamp, coverage }));
-        true
+        let basis =
+            CanonicalSlabs::from_receipts(node, tiers, slabs.values().copied()).map(Arc::new);
+        if trace {
+            info!(app_frame = frame, root = ?node, canonical_slabs = slabs.len(),
+                occupied_slabs = slabs.values().filter(|slab| slab.rows != 0).count(),
+                replaced, "forest runtime root slab acquisition gate");
+        }
+        bank.insert(
+            node,
+            Arc::new(Self {
+                tier,
+                slabs,
+                footprint,
+                basis,
+            }),
+        );
+        replaced
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptChange {
+    Unchanged,
+    Extended,
+    Changed,
+}
+
+fn receipt_change(
+    known: &BTreeMap<[i128; 2], NodeTierSlabReceipt>,
+    current: impl IntoIterator<Item = ([i128; 2], NodeTierSlabReceipt)>,
+) -> ReceiptChange {
+    let mut change = ReceiptChange::Unchanged;
+    for (cell, receipt) in current {
+        match known.get(&cell) {
+            None => change = ReceiptChange::Extended,
+            Some(previous) if *previous != receipt => return ReceiptChange::Changed,
+            Some(_) => {}
+        }
+    }
+    change
 }
 
 pub(super) fn stable_root(mut node: HlodNode) -> HlodNode {
@@ -1138,6 +1191,39 @@ mod tests {
         math::Affine3A,
         shape::{HalfSpace, ViewFrustum},
     };
+
+    #[test]
+    fn rolling_window_keeps_absent_receipts_and_rejects_an_edited_slab() {
+        use mundus_world::hlod::node_packet::tier::NodeTierPayload;
+
+        let old = NodeTierSlabReceipt {
+            cell: [0, 0],
+            rows: 1,
+            membership: [1; 32],
+            layout: NodeTierPayload {
+                len: 16,
+                digest: [2; 32],
+            },
+        };
+        let new = NodeTierSlabReceipt {
+            cell: [1, 0],
+            ..old
+        };
+        let staged = BTreeMap::from([(old.cell, old)]);
+        assert_eq!(receipt_change(&staged, []), ReceiptChange::Unchanged);
+        assert_eq!(
+            receipt_change(&staged, [(new.cell, new)]),
+            ReceiptChange::Extended
+        );
+        let edited = NodeTierSlabReceipt {
+            membership: [3; 32],
+            ..old
+        };
+        assert_eq!(
+            receipt_change(&staged, [(new.cell, new), (edited.cell, edited)]),
+            ReceiptChange::Changed
+        );
+    }
 
     #[test]
     fn an_off_eye_directional_root_requests_models_without_a_color_cut() {
@@ -1166,15 +1252,17 @@ mod tests {
         driver.canonical.insert(
             root,
             Arc::new(CanonicalRoot {
-                stamp: Vec::new(),
-                coverage: Some((footprint, basis.clone())),
+                tier: footprint.scope_for(eye).tier,
+                slabs: BTreeMap::new(),
+                footprint: Some(footprint),
+                basis: Some(basis.clone()),
             }),
         );
         let bands = HlodDistanceBands::from_bytes(include_bytes!(
             "../../../../../data/coastal-forest-tiers/settings/forest-spatial-bands.json"
         ))
         .unwrap();
-        let (footprint, shared_basis) = Driver::directional_roots(&driver.canonical, &requested)
+        let footprint = Driver::directional_roots(&driver.canonical, &requested)
             .next()
             .unwrap();
         let cut = footprint
@@ -1192,8 +1280,6 @@ mod tests {
         assert!(cut.demand.iter().any(|item| item.node == root
             && item.preparation == ForestPreparation::Proxy
             && item.intent == ForestPreparationIntent::Current));
-        assert!(Arc::ptr_eq(shared_basis, &basis));
-
         driver.eyes[0].resolve(&requested, &driver.canonical, &mut driver.generation);
         let color_basis = driver.eyes[0].roots[&root]
             .canonical

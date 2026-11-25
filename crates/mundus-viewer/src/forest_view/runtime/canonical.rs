@@ -6,7 +6,7 @@ use bevy::pbr::{
     StaticMeshCanonicalRows, StaticMeshCanonicalRun, StaticMeshCoverageBasis,
     StaticMeshCoverageSlab,
 };
-use mundus_world::hlod::{HlodLevel, HlodNode, node_packet::tier::NodeTierSlabReceipt};
+use mundus_world::hlod::{HlodNode, node_packet::tier::NodeTierSlabReceipt};
 
 use crate::forest_tier_startup::CurrentForestTiers;
 
@@ -24,36 +24,23 @@ pub(super) struct CanonicalSlabs {
 }
 
 impl CanonicalSlabs {
-    pub(super) fn current(root: HlodNode, tiers: &CurrentForestTiers<'_>) -> Option<Self> {
-        if root.level() != HlodLevel::Cell1024 {
-            return None;
-        }
-        let mut slabs = Vec::new();
-        for branch in root.children()? {
-            for node in branch.children()? {
-                let Some(slab) = tiers.slabs.get(&node) else {
-                    continue;
-                };
-                let packet = slab.packet();
-                let receipt = *slab.receipt();
-                if packet.parent() != node
-                    || receipt.cell != node.xz()
-                    || !packet.matches_request(tiers.request)
-                    || packet.members().len() != receipt.rows as usize
-                {
-                    return None;
-                }
-                let Some(rows) = NonZeroU32::new(receipt.rows) else {
-                    continue;
-                };
-                slabs.push(CanonicalSlab {
-                    identity: identity(root, tiers, &receipt),
-                    rows,
-                    receipt,
-                });
-            }
-        }
-        Self::new(slabs)
+    pub(super) fn from_receipts(
+        root: HlodNode,
+        tiers: &CurrentForestTiers<'_>,
+        receipts: impl IntoIterator<Item = NodeTierSlabReceipt>,
+    ) -> Option<Self> {
+        Self::new(
+            receipts
+                .into_iter()
+                .filter_map(|receipt| {
+                    Some(CanonicalSlab {
+                        identity: identity(root, tiers, &receipt),
+                        rows: NonZeroU32::new(receipt.rows)?,
+                        receipt,
+                    })
+                })
+                .collect(),
+        )
     }
 
     fn new(mut slabs: Vec<CanonicalSlab>) -> Option<Self> {
@@ -102,6 +89,41 @@ impl CanonicalSlabs {
         self.basis.same_basis(&other.basis)
     }
 
+    pub(super) fn includes(&self, receipt: &NodeTierSlabReceipt) -> bool {
+        receipt.rows == 0 || self.slabs.iter().any(|slab| slab.receipt == *receipt)
+    }
+
+    /// Readdress the exact ordered rows without allocating another physical model.
+    pub(super) fn readdress(
+        &self,
+        source: &Self,
+        rows: &StaticMeshCanonicalRows,
+    ) -> Option<StaticMeshCanonicalRows> {
+        if !source.basis.same_basis(rows.basis()) {
+            return None;
+        }
+        if self.same_basis(source) {
+            return Some(rows.clone());
+        }
+        let runs = rows
+            .runs()
+            .iter()
+            .map(|run| {
+                let source_slab = source.slabs.get(run.slab as usize)?;
+                let slab = self.address(&source_slab.receipt, &run.rows)?;
+                // The receipt's layout is identical and belongs to the same mounted authority.
+                if self.slabs[slab as usize].identity != source_slab.identity {
+                    return None;
+                }
+                Some(StaticMeshCanonicalRun {
+                    slab,
+                    rows: run.rows.clone(),
+                })
+            })
+            .collect::<Option<Box<[_]>>>()?;
+        StaticMeshCanonicalRows::new(&self.basis, runs)
+    }
+
     pub(super) fn rows<'a>(
         &self,
         ranges: impl IntoIterator<Item = (&'a NodeTierSlabReceipt, Range<u32>)>,
@@ -148,4 +170,59 @@ fn identity(
     identity.update(&slab.layout.len.to_le_bytes());
     identity.update(&slab.layout.digest);
     *identity.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn larger_row_table_readdresses_models_and_preserves_the_incumbent_proof() {
+        let incumbent = CanonicalSlabs::test_basis();
+        let existing = &incumbent.slabs[0];
+        let row = incumbent.rows([(&existing.receipt, 0..1)]).unwrap();
+        let added = NodeTierSlabReceipt {
+            cell: [1, 0],
+            ..existing.receipt
+        };
+        let wider = CanonicalSlabs::new(vec![
+            CanonicalSlab {
+                identity: [0; 32],
+                rows: existing.rows,
+                receipt: added,
+            },
+            CanonicalSlab {
+                identity: existing.identity,
+                rows: existing.rows,
+                receipt: existing.receipt,
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(row.runs()[0].slab, 0);
+        let readdressed = wider.readdress(&incumbent, &row).unwrap();
+        assert_eq!(readdressed.runs()[0].slab, 1);
+        assert!(incumbent.basis.same_basis(row.basis()));
+        assert!(wider.basis.same_basis(readdressed.basis()));
+        assert!(wider.rows([(&added, 0..1)]).is_some());
+        assert!(incumbent.rows([(&added, 0..1)]).is_none());
+
+        let changed = CanonicalSlabs::new(vec![CanonicalSlab {
+            identity: [2; 32],
+            rows: existing.rows,
+            receipt: NodeTierSlabReceipt {
+                membership: [3; 32],
+                ..existing.receipt
+            },
+        }])
+        .unwrap();
+        assert!(changed.readdress(&incumbent, &row).is_none());
+        let foreign = CanonicalSlabs::new(vec![CanonicalSlab {
+            identity: [3; 32],
+            rows: existing.rows,
+            receipt: existing.receipt,
+        }])
+        .unwrap();
+        assert!(foreign.readdress(&incumbent, &row).is_none());
+    }
 }

@@ -51,7 +51,6 @@ use super::{
         upper::models::ModelAllocation,
     },
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope,
-    canonical::CanonicalSlabs,
     driver::Driver,
     models::Models,
     same_tiers,
@@ -85,7 +84,6 @@ enum Member {
 struct Group {
     node: HlodNode,
     bounds: Bounds,
-    basis: Arc<CanonicalSlabs>,
     source: SourceRoster,
     materials: Box<[MaterialGroup]>,
 }
@@ -116,7 +114,7 @@ impl Directional {
     pub(super) fn select<'a>(
         &mut self,
         views: impl IntoIterator<Item = DirectionalForestView>,
-        roots: impl Iterator<Item = (&'a ForestFrontierFootprints, &'a Arc<CanonicalSlabs>)> + Clone,
+        roots: impl Iterator<Item = &'a ForestFrontierFootprints> + Clone,
         bands: HlodDistanceBands,
         frame: u32,
         policy: DirectionalForestHlod,
@@ -132,7 +130,7 @@ impl Directional {
             let started = Instant::now();
             let mut visited = 0;
             let mut offered = 0;
-            for (footprint, basis) in roots.clone() {
+            for footprint in roots.clone() {
                 let scope = footprint.scope_for(view.pass.eye);
                 if !same_tiers(scope, input.tiers) {
                     continue;
@@ -149,16 +147,17 @@ impl Directional {
                     }
                 }
                 let old = self.incumbents.remove(&address);
-                let applied = last
-                    .as_ref()
-                    .filter(|cut| cut.receipt.frame().is_some())
-                    .cloned()
-                    .or(old)
-                    .filter(|cut| {
-                        cut.groups.iter().all(|group| {
-                            view.intersects(group.bounds) && group.current(basis, input)
-                        })
-                    });
+                let applied =
+                    last.as_ref()
+                        .filter(|cut| cut.receipt.frame().is_some())
+                        .cloned()
+                        .or(old)
+                        .filter(|cut| {
+                            same_tiers(cut.frontier.scope(), input.tiers)
+                                && cut.groups.iter().all(|group| {
+                                    view.intersects(group.bounds) && group.current(input)
+                                })
+                        });
                 let mut remaining = policy.max_source_draws.get() as usize;
                 let selection = footprint.select_directional(
                     view.pass.eye,
@@ -168,7 +167,7 @@ impl Directional {
                     |ready| match &*ready.token {
                         Member::Source => true,
                         Member::Proxy(group) => {
-                            view.intersects(group.bounds) && group.current(basis, input)
+                            view.intersects(group.bounds) && group.current(input)
                         }
                     },
                     |scope, member| {
@@ -183,7 +182,6 @@ impl Directional {
                                     scope,
                                     member.node,
                                     footprint.bounds(member.node)?,
-                                    basis,
                                     input,
                                 )?;
                                 // Leave oversized branches in current stock
@@ -263,7 +261,7 @@ impl Directional {
                         && same_tiers(cut.frontier.scope(), input.tiers)
                         && cut.groups.iter().all(|group| {
                             view.intersects(group.bounds)
-                                && group.current(&group.basis, input)
+                                && group.current(input)
                                 && HlodDistance::to_bounds(view.position, group.bounds).is_ok_and(
                                     |distance| {
                                         bands.band(group.node.level()).wants_proxy(distance, true)
@@ -303,16 +301,15 @@ impl Directional {
         scope: ForestFrontierScope,
         node: HlodNode,
         bounds: Bounds,
-        basis: &Arc<CanonicalSlabs>,
         input: &Inputs<'_>,
     ) -> Option<Arc<Group>> {
         if let Some(group) = self.groups.get(&node)
-            && group.current(basis, input)
+            && group.current(input)
         {
             return Some(group.clone());
         }
         self.groups.remove(&node);
-        let models = input.models.directional_ready(node, basis)?;
+        let (basis, models) = input.models.directional_ready(node)?;
         let shape = SourceShape::proxies(scope.root, [node], input.tiers)?;
         let source = input
             .source
@@ -348,11 +345,10 @@ impl Directional {
         let group = Arc::new(Group {
             node,
             bounds,
-            basis: basis.clone(),
             source,
             materials,
         });
-        if !group.current(basis, input) {
+        if !group.current(input) {
             return None;
         }
         self.groups.insert(node, group.clone());
@@ -426,8 +422,8 @@ impl Cut {
 }
 
 impl Group {
-    fn current(&self, basis: &CanonicalSlabs, input: &Inputs<'_>) -> bool {
-        self.basis.same_basis(basis)
+    fn current(&self, input: &Inputs<'_>) -> bool {
+        self.source.matches_window(input.tiers)
             && self.source.current(input.stream, input.tiers.request)
             && self
                 .materials
@@ -488,6 +484,24 @@ impl ExtractionRejections {
     }
 }
 
+fn reserve_source_checks(
+    checked: &mut BTreeSet<usize>,
+    remaining: &mut usize,
+    groups: impl Iterator<Item = (usize, usize)> + Clone,
+) -> bool {
+    let added = groups
+        .clone()
+        .filter(|(group, _)| !checked.contains(group))
+        .map(|(_, draws)| draws)
+        .sum::<usize>();
+    let Some(remaining_after) = remaining.checked_sub(added) else {
+        return false;
+    };
+    *remaining = remaining_after;
+    checked.extend(groups.map(|(group, _)| group));
+    true
+}
+
 pub(super) fn extract(
     driver: Extract<Res<Driver>>,
     startup: Extract<Res<ForestTierStartup>>,
@@ -520,18 +534,24 @@ pub(super) fn extract(
         let mut groups = BTreeMap::new();
         for view in views.current(&scope) {
             let mut remaining = limit;
+            let mut checked = BTreeSet::new();
             let mut certified = 0;
             let mut reused = 0;
             let mut capture_selection = |cut: &Cut| {
-                if cut.source_draws > remaining
-                    || cut
-                        .groups
-                        .iter()
-                        .any(|group| !view.intersects(group.bounds))
+                if cut
+                    .groups
+                    .iter()
+                    .any(|group| !view.intersects(group.bounds))
+                    || !reserve_source_checks(
+                        &mut checked,
+                        &mut remaining,
+                        cut.groups
+                            .iter()
+                            .map(|group| (Arc::as_ptr(group).addr(), group.source.covered.len())),
+                    )
                 {
                     return None;
                 }
-                remaining -= cut.source_draws;
                 let parts = cut
                     .groups
                     .iter()
@@ -602,4 +622,33 @@ pub(super) fn extract(
         }
     }
     cuts.replace(limit, offers);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widening_charges_an_incumbent_group_once_per_view() {
+        let mut checked = BTreeSet::new();
+        let mut remaining = 1024;
+        assert!(reserve_source_checks(
+            &mut checked,
+            &mut remaining,
+            [(1, 450)].into_iter()
+        ));
+        assert!(reserve_source_checks(
+            &mut checked,
+            &mut remaining,
+            [(1, 450), (2, 250)].into_iter()
+        ));
+        assert_eq!(remaining, 324);
+        assert!(!reserve_source_checks(
+            &mut checked,
+            &mut remaining,
+            [(3, 325)].into_iter()
+        ));
+        assert_eq!(checked, BTreeSet::from([1, 2]));
+        assert_eq!(remaining, 324);
+    }
 }

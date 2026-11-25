@@ -103,6 +103,12 @@ impl Run {
 }
 
 impl Layout {
+    pub(super) fn slab_receipts(
+        &self,
+    ) -> impl Iterator<Item = &mundus_world::hlod::node_packet::tier::NodeTierSlabReceipt> {
+        self.slabs.iter().map(|slab| slab.receipt())
+    }
+
     /// The slab receipt and source interval in the exact order used by the
     /// physical model upload. No placement rows are rediscovered here.
     pub(super) fn canonical_runs<'a>(

@@ -544,6 +544,18 @@ pub(super) struct SourceRoster {
 }
 
 impl SourceRoster {
+    /// A rolling window can omit an incumbent's slab. When it supplies that
+    /// cell again, an incompatible receipt revokes the old roster.
+    pub(super) fn matches_window(&self, tiers: &CurrentForestTiers<'_>) -> bool {
+        self.sections.iter().all(|section| {
+            let slab = &section.proof.slab;
+            tiers
+                .slabs
+                .get(&slab.packet().parent())
+                .is_none_or(|current| current.receipt() == slab.receipt())
+        })
+    }
+
     pub(super) fn source_sections(
         &self,
     ) -> impl Iterator<

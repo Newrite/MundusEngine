@@ -165,6 +165,7 @@ impl ForestFrontierFootprints {
     pub(crate) fn from_tiers(
         root: HlodNode,
         tiers: &CurrentForestTiers<'_>,
+        prior: Option<&Self>,
     ) -> Result<Self, WorldError> {
         if root.level() != HlodLevel::Cell1024 {
             return Err(WorldError::Invalid(
@@ -180,7 +181,9 @@ impl ForestFrontierFootprints {
         let mut snapshot = Self {
             root,
             tier,
-            nodes: BTreeMap::new(),
+            nodes: prior
+                .filter(|prior| prior.root == root && prior.tier == tier)
+                .map_or_else(BTreeMap::new, |prior| prior.nodes.clone()),
         };
         snapshot.read(root, tiers)?;
         Ok(snapshot)
@@ -194,13 +197,13 @@ impl ForestFrontierFootprints {
         let children = node.children().expect("slab or coarse node");
         let footprints = if node.level() == HlodLevel::Cell256 {
             let Some(slab) = tiers.slabs.get(&node) else {
-                self.nodes.insert(node, Footprint::Unknown);
-                return Ok(Footprint::Unknown);
+                return Ok(self.footprint(node));
             };
             let packet = slab.packet();
             if packet.parent() != node
                 || slab.receipt().cell != node.xz()
                 || !packet.matches_request(tiers.request)
+                || packet.members().len() != slab.receipt().rows as usize
             {
                 return Err(WorldError::Invalid(
                     "forest frontier slab is foreign or stale".into(),
@@ -821,35 +824,40 @@ mod tests {
     #[test]
     fn directional_siblings_join_a_live_cut_without_a_whole_root_plan() {
         use ForestFrontierKind::{Proxy, Source};
+        let first = node(HlodLevel::Cell512, 0, 0);
+        let second = node(HlodLevel::Cell512, 1, 0);
+        let incoming_slab = node(HlodLevel::Cell256, 2, 0);
+        let partial = snapshot(Some(incoming_slab));
         let map = snapshot(None);
         let eye = Entity::PLACEHOLDER;
         let position = [0., 4500., 0.];
-        let first = node(HlodLevel::Cell512, 0, 0);
-        let second = node(HlodLevel::Cell512, 1, 0);
-        let choose =
-            |previous, current: fn(&ForestFrontierReady<()>) -> bool, allowed: &[HlodNode]| {
-                map.select_directional(
-                    eye,
-                    position,
-                    bands(),
-                    previous,
-                    current,
-                    |scope, member| {
-                        (member.kind == Source || allowed.contains(&member.node))
-                            .then(|| ready(scope, member))
-                            .flatten()
-                    },
-                    HlodLevel::Cell512,
-                    |_| true,
-                )
-                .unwrap()
-            };
-        let cut = apply(choose(None, |_| true, &[first]));
+        let choose = |map: &ForestFrontierFootprints,
+                      previous,
+                      current: fn(&ForestFrontierReady<()>) -> bool,
+                      allowed: &[HlodNode]| {
+            map.select_directional(
+                eye,
+                position,
+                bands(),
+                previous,
+                current,
+                |scope, member| {
+                    (member.kind == Source || allowed.contains(&member.node))
+                        .then(|| ready(scope, member))
+                        .flatten()
+                },
+                HlodLevel::Cell512,
+                |_| true,
+            )
+            .unwrap()
+        };
+        assert!(partial.bounds(second).is_none());
+        let cut = apply(choose(&partial, None, |_| true, &[first]));
         assert!(drawn(&cut).contains(&ForestFrontierMember {
             node: first,
             kind: Proxy
         }));
-        let both = apply(choose(Some(&cut), |_| true, &[second]));
+        let both = apply(choose(&map, Some(&cut), |_| true, &[second]));
         let proxies = |cut: &ForestFrontier<()>| {
             drawn(cut)
                 .into_iter()
@@ -858,7 +866,19 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(proxies(&both), [first, second]);
-        let stale = apply(choose(Some(&both), |_| false, &[second]));
+        let token = |cut: &ForestFrontier<()>| {
+            cut.entries()
+                .iter()
+                .find_map(|entry| match entry {
+                    ForestFrontierEntry::Drawable(draw) if draw.member.node == first => {
+                        Some(draw.token.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(Arc::ptr_eq(&token(&cut), &token(&both)));
+        let stale = apply(choose(&map, Some(&both), |_| false, &[second]));
         assert_eq!(proxies(&stale), [second]);
     }
 

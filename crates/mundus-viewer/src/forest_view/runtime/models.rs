@@ -32,8 +32,23 @@ struct Node {
     layout: Layout,
     basis: Arc<CanonicalSlabs>,
     buffers: BTreeMap<NodeTierBinding, Arc<ModelAllocation>>,
-    by_eye: BTreeMap<Entity, Box<[Arc<Model>]>>,
+    by_eye: BTreeMap<Entity, ColorModels>,
     ready: Arc<AtomicBool>,
+}
+
+struct ColorModels {
+    basis: Arc<CanonicalSlabs>,
+    aliases: Box<[Arc<Model>]>,
+}
+
+impl ColorModels {
+    fn despawn(self, commands: &mut Commands) {
+        for alias in &self.aliases {
+            if let Ok(mut entity) = commands.get_entity(alias.representative) {
+                entity.despawn();
+            }
+        }
+    }
 }
 
 pub(super) struct ModelProbe {
@@ -68,7 +83,12 @@ impl Node {
         allow_grazing: bool,
     ) -> GeometryGate {
         use GeometryGate::*;
-        if !self.basis.same_basis(basis) {
+        if !self.basis.same_basis(basis)
+            && !self
+                .layout
+                .slab_receipts()
+                .all(|receipt| basis.includes(receipt))
+        {
             return ForeignBasis;
         }
         let Some(bounds) = self.layout.bounds else {
@@ -278,7 +298,7 @@ impl Models {
         &mut self,
         node: HlodNode,
         eye: Entity,
-        basis: &CanonicalSlabs,
+        basis: &Arc<CanonicalSlabs>,
         layers: &RenderLayers,
         frustum: &bevy::camera::primitives::Frustum,
         allow_grazing: bool,
@@ -291,19 +311,32 @@ impl Models {
         ) {
             return None;
         }
-        Some(
-            staged
-                .by_eye
-                .entry(eye)
-                .or_insert_with(|| {
-                    staged
-                        .buffers
-                        .values()
-                        .map(|owner| Arc::new(owner.for_eye(eye, layers, commands)))
-                        .collect()
-                })
-                .clone(),
-        )
+        if let Some(color) = staged.by_eye.get(&eye)
+            && color.basis.same_basis(basis)
+        {
+            return Some(color.aliases.clone());
+        }
+        let ranges = staged
+            .buffers
+            .values()
+            .map(|owner| owner.color_range(eye, |rows| basis.readdress(&staged.basis, rows)))
+            .collect::<Option<Vec<_>>>()?;
+        let aliases: Box<[_]> = staged
+            .buffers
+            .values()
+            .zip(ranges)
+            .map(|(owner, range)| Arc::new(owner.spawn_for_eye(eye, layers, range, commands)))
+            .collect();
+        if let Some(prior) = staged.by_eye.insert(
+            eye,
+            ColorModels {
+                basis: basis.clone(),
+                aliases: aliases.clone(),
+            },
+        ) {
+            prior.despawn(commands);
+        }
+        Some(aliases)
     }
 
     pub(super) fn probes(
@@ -339,32 +372,28 @@ impl Models {
     pub(super) fn directional_ready(
         &self,
         node: HlodNode,
-        basis: &CanonicalSlabs,
-    ) -> Option<Box<[Arc<ModelAllocation>]>> {
+    ) -> Option<(&CanonicalSlabs, Box<[Arc<ModelAllocation>]>)> {
         let staged = self.nodes.get(&node)?;
-        if !staged.basis.same_basis(basis)
-            || staged.buffers.len() != staged.layout.draws.len()
+        if staged.buffers.len() != staged.layout.draws.len()
             || !staged.ready.load(Ordering::Acquire)
         {
             return None;
         }
-        let models: Box<[_]> = staged.buffers.values()
+        let models: Box<[_]> = staged
+            .buffers
+            .values()
             .filter(|model| model.directional_material().is_some())
-            .cloned().collect();
-        (!models.is_empty()).then_some(models)
+            .cloned()
+            .collect();
+        (!models.is_empty()).then_some((staged.basis.as_ref(), models))
     }
 
     /// Removing one eye's representatives leaves the buffer owner and other
     /// eyes intact.
     pub(super) fn release_eye(&mut self, eye: Entity, commands: &mut Commands) {
         for node in self.nodes.values_mut() {
-            let Some(aliases) = node.by_eye.remove(&eye) else {
-                continue;
-            };
-            for alias in aliases.iter() {
-                if let Ok(mut entity) = commands.get_entity(alias.representative) {
-                    entity.despawn();
-                }
+            if let Some(aliases) = node.by_eye.remove(&eye) {
+                aliases.despawn(commands);
             }
         }
     }
@@ -418,10 +447,8 @@ impl Models {
                 return true;
             }
             model.ready.store(false, Ordering::Release);
-            for alias in model.by_eye.values().flat_map(|set| set.iter()) {
-                if let Ok(mut entity) = commands.get_entity(alias.representative) {
-                    entity.despawn();
-                }
+            for aliases in std::mem::take(&mut model.by_eye).into_values() {
+                aliases.despawn(commands);
             }
             retired.extend(
                 std::mem::take(&mut model.buffers)

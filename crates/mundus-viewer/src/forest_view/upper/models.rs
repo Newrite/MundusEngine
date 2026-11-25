@@ -204,6 +204,25 @@ impl ModelAllocation {
         layers: &RenderLayers,
         commands: &mut Commands,
     ) -> Model {
+        self.spawn_for_eye(eye, layers, self.range.for_eye(eye), commands)
+    }
+
+    pub(in crate::forest_view) fn color_range(
+        &self,
+        eye: Entity,
+        readdress: impl FnOnce(&StaticMeshCanonicalRows) -> Option<StaticMeshCanonicalRows>,
+    ) -> Option<StaticMeshInstanceRange> {
+        let rows = readdress(self.range.canonical_rows()?)?;
+        self.range.for_eye(eye).with_canonical_rows(rows)
+    }
+
+    pub(in crate::forest_view) fn spawn_for_eye(
+        self: &Arc<Self>,
+        eye: Entity,
+        layers: &RenderLayers,
+        range: StaticMeshInstanceRange,
+        commands: &mut Commands,
+    ) -> Model {
         let representative = commands
             .spawn((
                 ChildOf(self.room),
@@ -217,7 +236,7 @@ impl ModelAllocation {
                 Mesh3d(self.mesh.clone()),
                 MeshMaterial3d(self.material.clone()),
                 ListedVisibilityCandidate,
-                self.range.for_eye(eye),
+                range,
             ))
             .id();
         Model {

@@ -20,6 +20,14 @@ shared source proof and model schedules. Geometry work for unrelated color
 tiers does not keep a directional wave open. All consumers reuse the same slab
 proofs, mesh and material residency, model allocations, and installation budgets.
 
+A root accumulates authenticated slab bounds and row receipts across cook
+windows. Each directional group proves its own complete stock roster against
+its existing model basis. A wider selection can therefore carry proved
+incumbent groups and add newly ready siblings. The incumbent remains available
+until the wider selection qualifies physically. Shared groups count once in
+the extraction grant. A conflicting slab receipt or source authority revokes
+affected stale proofs. Active color promotion keeps its exact row basis.
+
 The direct pass qualifies all required material groups in a spatial cut. It compares
 canonical placement row coverage, tests the current prepared stock items,
 and requires lower indexed work and fewer physical commands. Masked groups
