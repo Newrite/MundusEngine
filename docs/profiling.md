@@ -68,7 +68,7 @@ python -B tools/verify_frame_timeline.py artifacts/terrain-flight
 Use the one-based `flight_row` and actual submission identity for native joins. Align external captures by verified timestamps, frame markers or matched route windows; do not assume a Tracy frame number or a PresentMon row equals the engine route row. CPU and GPU clocks have different timebases. Treat unobserved stages, unsupported timestamps, writer drops and incomplete submissions explicitly. [Timing source map](../crates/mundus-viewer/src/render/gpu_frame_timing/README.md) · [Diagnostic tools](../tools/README.md)
 
 Set `RUST_LOG=warn,bevy_core_pipeline::render_submission=debug` in a separate native attribution run to record command buffer count and wall times for encoder finish and queue submit. Encoder finish includes wgpu command replay, pass validation, resource tracking and backend command recording. Compare these spans with the render preparation interval and GPU execution before attributing a frame stall to any one stage.
-Add `bevy_render::renderer::encoder_finish=debug` to identify individual encoders that take at least 5 ms. These encoders can finish concurrently. Use the graph's finish span for elapsed CPU latency.
+Add `bevy_render::renderer::encoder_finish=debug` to identify individual encoders that take at least 5 ms. These encoders can finish concurrently. Use the graph's finish span for elapsed CPU latency. Join submission timing to camera cut and hold markers, then sample the slow encoder threads during the affected frames. Within bindless passes, descriptor array width, number of distinct resources, and frequency of rebinds are separate sources of CPU work.
 
 ## Asset streaming and readiness
 

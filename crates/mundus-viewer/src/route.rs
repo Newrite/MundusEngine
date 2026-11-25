@@ -678,7 +678,7 @@ pub fn drive(
                 }
                 Step::TextureHide => {
                     // The route needs a genuinely cold read to exercise cancellation.
-                    textures.discard_standby(slot);
+                    textures.discard_unused(slot);
                     if r.frames >= 2 && textures.released(slot) {
                         r.next(Step::TextureRequest);
                     }

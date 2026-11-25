@@ -354,15 +354,6 @@ impl MeshStream {
         self.start_forest_candidate(tier, range, budget)
     }
 
-    pub(super) fn has_forest_lead(&self) -> bool {
-        self.forest.as_ref().is_some_and(|forest| {
-            forest
-                .upper_lead
-                .iter()
-                .any(|tier| !forest.loaded.contains_key(tier) && !forest.failed.contains(tier))
-        })
-    }
-
     pub(super) fn forest_lead_for_apply(&self) -> Option<Tier> {
         self.forest
             .as_ref()?

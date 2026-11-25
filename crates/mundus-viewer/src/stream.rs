@@ -17,7 +17,7 @@ use crate::{
         DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US, DEFAULT_STATIC_MESH_BATCH_CELL_METERS, ExteriorView,
     },
     editor::Editor,
-    geometry::{MainDetailLod, MainVisualLods, MeshStream},
+    geometry::{MainDetailLod, MainVisualLods, MeshStream, MeshTraceReservations},
     portal,
     render::Surface,
     transform,
@@ -1475,6 +1475,17 @@ impl Stream {
             })
     }
 
+    pub(crate) fn has_forest_texture_binding(&self, slot: usize) -> bool {
+        self.placement_assets
+            .forest_materials
+            .get(&slot)
+            .is_some_and(|materials| {
+                materials
+                    .values()
+                    .any(|(_, handle)| handle.strong_count() != 0)
+            })
+    }
+
     /// Current installed source and binding revision for the main room's texture owners.
     pub(crate) fn texture_retention_owner(&self, space: &str) -> Option<(Entity, u64, u64)> {
         let room = self.resident.get(space)?;
@@ -1629,6 +1640,7 @@ impl Stream {
         let footprint_trace = projected.trace_footprint_enabled();
         let trace_counts = trace_visits || footprint_trace;
         let mut visits = projected.visits;
+        let mut trace_reservations = None;
         for (name, room) in &mut self.resident {
             bind_draw_geometry(
                 name,
@@ -1638,6 +1650,7 @@ impl Stream {
                 projected,
                 commands,
                 &mut self.draw_lod_trace,
+                &mut trace_reservations,
                 None,
                 trace_counts,
                 &mut visits,
@@ -1657,6 +1670,7 @@ impl Stream {
                         projected,
                         commands,
                         &mut self.draw_lod_trace,
+                        &mut trace_reservations,
                         residual,
                         trace_counts,
                         &mut visits,
@@ -2139,6 +2153,7 @@ fn bind_draw_geometry(
     projected: &PlacementDemand,
     commands: &mut Commands,
     trace: &mut Option<DrawLodTrace>,
+    trace_reservations: &mut Option<MeshTraceReservations>,
     residual: Option<&ForestPageResidual>,
     trace_visits: bool,
     visits: &mut ForestProjectionVisits,
@@ -2353,6 +2368,7 @@ fn bind_draw_geometry(
                     geometry.attachments(
                         chosen,
                         name,
+                        trace_reservations,
                         lod.members.iter().map(|&member| {
                             (room.mesh_placements[member].record.as_ref(), *material)
                         }),
@@ -2415,6 +2431,7 @@ fn bind_draw_geometry(
         geometry.attachments(
             tier,
             name,
+            trace_reservations,
             group.members.iter().map(|&member| {
                 let p = &room.mesh_placements[member];
                 (p.record.as_ref(), room.assets[p.draw].2)

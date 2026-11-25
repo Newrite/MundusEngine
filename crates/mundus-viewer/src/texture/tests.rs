@@ -227,7 +227,7 @@ fn typed_tails_bind_their_own_roles_and_revert_under_release() {
 
     textures.demands.remove(&1);
     textures.demands.remove(&2);
-    textures.evict_unrequested(None, None);
+    textures.evict_unrequested(None, None, None);
     textures.bind(&mut stream, "room", &mut materials);
     let m = materials.get(&material).unwrap();
     assert_eq!(m.base_color_texture.as_ref().unwrap().id(), color);
@@ -315,7 +315,7 @@ fn authored_shadow_mask_recognizes_only_its_streamed_base_color_binding() {
         Err(ShadowMaskBindingError::Tainted)
     );
     textures.demands.clear();
-    textures.evict_unrequested(None, None);
+    textures.evict_unrequested(None, None, None);
     textures.bind_forest_material(recipe, material.id(), &mut materials);
     let rebound = materials
         .get(&material)
@@ -398,7 +398,7 @@ fn forest_tail_demand_survives_stock_overlap_and_releases_on_handoff() {
             projected.textures.entry(0).or_default().main = Some(pixels);
         }
         textures.update_demand(&projected, preferred);
-        textures.evict_unrequested(None, None);
+        textures.evict_unrequested(None, None, None);
         textures.schedule();
         assert_eq!(textures.demands[&0].requested(), Some(1));
         assert_eq!(textures.confirmed_tail(0), current);
@@ -480,7 +480,7 @@ fn restored_mask_hold_preserves_only_a_granted_current_tail_and_yields_to_the_ca
     let cap = |bytes| NonZeroU64::new(bytes).unwrap();
 
     textures.demands.clear();
-    textures.evict_unrequested(Some((&slots, cap(20))), None);
+    textures.evict_unrequested(Some((&slots, cap(20))), None, None);
     textures.schedule();
     assert_eq!(textures.confirmed_tail(0), Some(current));
     assert_eq!(textures.reserved(), 20);
@@ -528,6 +528,7 @@ fn restored_mask_hold_rejects_a_missing_role_small_grant_revoked_source_or_taint
             roles
                 .as_ref()
                 .map(|slots| (slots, NonZeroU64::new(grant).unwrap())),
+            None,
             None,
         );
         assert!(textures.confirmed_tail(0).is_none());
@@ -641,7 +642,7 @@ fn managed_standby_rebinds_exact_typed_tails_without_new_io_or_memory() {
     projected.textures.remove(&1);
     projected.textures.remove(&2);
     textures.apply_placement_demand(&projected, None);
-    textures.evict_unrequested(None, None);
+    textures.evict_unrequested(None, None, None);
     textures.bind(&mut stream, "room", &mut materials);
     assert_eq!(textures.active_images(1), [None, None]);
     assert_eq!(textures.confirmed_tail(2), None);
@@ -699,7 +700,7 @@ fn standby_reclaim_preserves_the_lease_until_queue_completion() {
         confirm_next_texture(&mut textures, &mut images);
     }
     textures.demands.clear();
-    textures.evict_unrequested(None, None);
+    textures.evict_unrequested(None, None, None);
     assert_eq!(textures.standby.bytes, 104);
     assert_eq!(textures.reserved(), 104);
     mesh.set_staged_coverage_need(Some((220, 0)));
@@ -725,10 +726,85 @@ fn standby_reclaim_preserves_the_lease_until_queue_completion() {
     assert!(textures.released(0) && !textures.released(1));
     assert!(mesh.reserve_coverage_staged(220, 0, 0).is_some());
 
-    textures.discard_standby(1);
+    textures.discard_unused(1);
     assert!(!textures.released(1));
     textures.retired.clear();
     assert!(textures.released(1));
+}
+
+#[test]
+fn installed_materials_keep_offscreen_bindings_until_pressure_or_invalidation() {
+    let (_dir, textures) = scheduler(false, 300, &[0, 1]);
+    let (account, mesh) = crate::memory::install(
+        &mut App::new(),
+        crate::memory::Settings {
+            fallback_streaming_bytes: NonZeroU64::new(400).unwrap(),
+            streaming_limit_bytes: NonZeroU64::new(300),
+            ..Default::default()
+        },
+    );
+    let mut textures = textures.with_memory(account);
+    let mut images = Assets::default();
+    for _ in 0..2 {
+        confirm_next_texture(&mut textures, &mut images);
+    }
+    let first = textures.confirmed_tail(0).unwrap();
+    let second = textures.confirmed_tail(1).unwrap();
+    let mut stream = Stream::new(textures.vfs.clone(), Duration::ZERO);
+    let mut materials = Assets::<StandardMaterial>::default();
+    let recipe = MaterialTextures::new([Some(0), None, None]);
+    let forest_material = stream.forest_material(
+        [1.0; 3],
+        mundus_world::BaseAlpha::default(),
+        recipe,
+        &textures,
+        &mut materials,
+    );
+    let portal_material = materials.add(StandardMaterial::default());
+    textures.bindings.by_slot.insert(
+        1,
+        vec![MaterialBinding {
+            main: false,
+            role: TextureFormat::BaseColorSrgb,
+            material: portal_material.id(),
+        }],
+    );
+
+    textures.demands.clear();
+    textures.evict_unrequested(None, None, Some(&stream));
+    assert_eq!(textures.held_textures.bytes, 104);
+    assert_eq!(textures.standby.bytes, 0);
+    assert_eq!(textures.confirmed_tail(0), Some(first));
+    assert_eq!(textures.confirmed_tail(1), Some(second));
+    assert_eq!(
+        material_image(
+            materials.get(&forest_material).unwrap(),
+            TextureFormat::BaseColorSrgb
+        )
+        .unwrap()
+        .id(),
+        first.0
+    );
+
+    textures.demands.entry(1).or_default().add(true, 4, 1);
+    textures.evict_unrequested(None, None, Some(&stream));
+    textures.schedule();
+    assert!(textures.settled());
+    assert_eq!(textures.confirmed_tail(1), Some(second));
+
+    mesh.set_staged_coverage_need(Some((220, 0)));
+    textures.reclaim_memory();
+    assert_eq!(textures.confirmed_tail(0), None);
+    assert_eq!(textures.held_textures.bytes, 0);
+    assert_eq!(textures.retired[0].image, first.0);
+    assert!(textures.bindings.dirty.contains(&0));
+    assert_eq!(textures.reserved(), 104);
+
+    textures.taint_authored_image(second.0);
+    textures.demands.clear();
+    textures.evict_unrequested(None, None, Some(&stream));
+    assert_eq!(textures.confirmed_tail(1), None);
+    assert_eq!(textures.retired[1].image, second.0);
 }
 
 #[test]
@@ -740,7 +816,7 @@ fn an_admitted_fallback_reuses_only_its_exact_cached_mip() {
     confirm_next_texture(&mut textures, &mut images);
     let coarse = textures.confirmed_tail(0).unwrap();
     textures.demands.clear();
-    textures.evict_unrequested(None, None);
+    textures.evict_unrequested(None, None, None);
     let mut projected = PlacementDemand::default();
     projected.textures.entry(0).or_default().main = Some(4);
     textures.apply_placement_demand(&projected, None);
@@ -762,7 +838,7 @@ fn modifying_an_unbound_image_revokes_exact_reuse() {
     confirm_next_texture(&mut textures, &mut images);
     let old = textures.confirmed_tail(0).unwrap().0;
     textures.demands.clear();
-    textures.evict_unrequested(None, None);
+    textures.evict_unrequested(None, None, None);
     assert!(textures.standby.contains(0, 1));
 
     let mut app = App::new();
@@ -953,7 +1029,7 @@ fn ordinary_texture_cut_preserves_exact_ids_without_synthetic_demand_or_reads() 
     let original = textures.confirmed_tail(0).unwrap();
     textures.demands.clear();
 
-    textures.evict_unrequested(None, retain_at(8, &materials, 84));
+    textures.evict_unrequested(None, retain_at(8, &materials, 84), None);
     textures.schedule();
     assert!(textures.demands.is_empty());
     assert!(textures.reads.is_empty() && textures.uploads.is_empty());
@@ -961,16 +1037,16 @@ fn ordinary_texture_cut_preserves_exact_ids_without_synthetic_demand_or_reads() 
     assert_eq!(textures.reserved(), 84);
 
     textures.demands.entry(0).or_default().add(true, 4, 0);
-    textures.evict_unrequested(None, retain_at(8, &materials, 84));
+    textures.evict_unrequested(None, retain_at(8, &materials, 84), None);
     textures.mark_current_textures(Duration::from_secs(8));
     textures.schedule();
     assert_eq!(textures.confirmed_tail(0), Some(original));
     assert!(textures.reads.is_empty() && textures.uploads.is_empty());
 
     textures.demands.clear();
-    textures.evict_unrequested(None, retain_at(17, &materials, 84));
+    textures.evict_unrequested(None, retain_at(17, &materials, 84), None);
     assert_eq!(textures.confirmed_tail(0), Some(original));
-    textures.evict_unrequested(None, retain_at(18, &materials, 84));
+    textures.evict_unrequested(None, retain_at(18, &materials, 84), None);
     assert!(textures.confirmed_tail(0).is_none());
     assert_eq!(textures.retired[0].image, original.0);
     textures.schedule();
@@ -996,7 +1072,7 @@ fn ordinary_texture_pressure_releases_coldest_and_waits_for_the_physical_grant()
     textures.mark_current_textures(Duration::from_secs(9));
     let recent = textures.confirmed_tail(1).unwrap();
     textures.demands.remove(&1);
-    textures.evict_unrequested(None, retain_at(10, &materials, 40));
+    textures.evict_unrequested(None, retain_at(10, &materials, 40), None);
 
     textures.schedule();
     assert!(textures.confirmed_tail(0).is_none());
@@ -1026,7 +1102,7 @@ fn ordinary_texture_pressure_advances_camera_reads_if_an_external_handle_keeps_t
     textures.mark_current_textures(Duration::ZERO);
     let external = textures.resident[&0].image.clone();
     textures.demands.remove(&0);
-    textures.evict_unrequested(None, retain_at(1, &materials, 20));
+    textures.evict_unrequested(None, retain_at(1, &materials, 20), None);
 
     textures.schedule();
     assert!(textures.reads.is_empty());
@@ -1084,7 +1160,7 @@ fn ordinary_texture_baseline_requires_current_opaque_role_and_source_bytes() {
         if changed_bytes {
             textures.taint_authored_image(original.0);
         }
-        textures.evict_unrequested(None, retain_at(10, &materials, 20));
+        textures.evict_unrequested(None, retain_at(10, &materials, 20), None);
         textures.schedule();
         let expected = !(changed_alpha || masked_alias || changed_room || changed_bytes);
         assert_eq!(textures.confirmed_tail(0), expected.then_some(original));

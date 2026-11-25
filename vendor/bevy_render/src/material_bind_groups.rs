@@ -933,16 +933,30 @@ where
         }
     }
 
-    /// Recreates the GPU backing buffer if needed.
-    fn prepare(&mut self, render_device: &RenderDevice) {
-        match self.dirty {
-            BufferDirtyState::Clean | BufferDirtyState::NeedsUpload => {}
-            BufferDirtyState::NeedsReserve => {
-                let capacity = self.buffer.len();
-                self.buffer.reserve(capacity, render_device);
-                self.dirty = BufferDirtyState::NeedsUpload;
-            }
+    /// Reserves storage and reports whether descriptors need the new buffer.
+    fn prepare(&mut self, render_device: &RenderDevice) -> bool {
+        if self.dirty != BufferDirtyState::NeedsReserve {
+            return false;
         }
+        self.dirty = BufferDirtyState::NeedsUpload;
+
+        let len = self.buffer.len();
+        if len <= self.buffer.capacity() {
+            return false;
+        }
+
+        // Pages often add materials over consecutive frames. Spare capacity
+        // avoids copying to a new buffer and rebuilding its descriptor arrays
+        // for every batch that only adds index or data rows.
+        let max_entries =
+            render_device.limits().max_storage_buffer_binding_size as usize / size_of::<T>();
+        let capacity = len
+            .checked_next_power_of_two()
+            .unwrap_or(len)
+            .min(max_entries)
+            .max(len);
+        self.buffer.reserve(capacity, render_device);
+        true
     }
 
     /// Writes the current contents of the buffer to the GPU if necessary.
@@ -1164,16 +1178,17 @@ impl MaterialBindlessSlab {
         self.live_allocation_count += 1;
 
         // Insert the resources into the binding arrays.
+        let resources_before = self.allocated_resource_count;
         let allocated_resource_slots =
             self.insert_resources(unprepared_bind_group, allocation_candidate);
+        if self.allocated_resource_count != resources_before {
+            self.bind_group = None;
+        }
 
         // Serialize the allocated resource slots.
         for bindless_index_table in &mut self.bindless_index_tables {
             bindless_index_table.set(slot, &allocated_resource_slots);
         }
-
-        // Invalidate the cached bind group.
-        self.bind_group = None;
 
         Ok(slot)
     }
@@ -1487,11 +1502,9 @@ impl MaterialBindlessSlab {
             // count.
             if decrement_allocated_resource_count {
                 self.allocated_resource_count -= 1;
+                self.bind_group = None;
             }
         }
-
-        // Invalidate the cached bind group.
-        self.bind_group = None;
 
         // Release the slot ID.
         self.free_slots.push(slot);
@@ -1660,14 +1673,16 @@ impl MaterialBindlessSlab {
     ) {
         self.invalidate_bind_group_for_changed_shader_buffers_if_needed(changed_shader_buffers);
 
-        // Create the bindless index table buffers if needed.
+        // Refresh the descriptors when the index or data buffer changes.
         for bindless_index_table in &mut self.bindless_index_tables {
-            bindless_index_table.buffer.prepare(render_device);
+            if bindless_index_table.buffer.prepare(render_device) {
+                self.bind_group = None;
+            }
         }
-
-        // Create any data buffers we were managing if necessary.
         for data_buffer in self.data_buffers.values_mut() {
-            data_buffer.buffer.prepare(render_device);
+            if data_buffer.buffer.prepare(render_device) {
+                self.bind_group = None;
+            }
         }
 
         // Create the bind group if needed.

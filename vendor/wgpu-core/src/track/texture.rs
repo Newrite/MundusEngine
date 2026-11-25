@@ -147,13 +147,21 @@ impl TextureViewBindGroupState {
         Self { views: Vec::new() }
     }
 
-    /// Optimize the texture bind group state by sorting it by ID.
+    /// Sort by parent tracker index and keep one entry for each view and use.
     ///
     /// When this list of states is merged into a tracker, the memory
     /// accesses will be in a constant ascending order.
     pub(crate) fn optimize(&mut self) {
+        self.views.sort_unstable_by_key(|(view, usage)| {
+            (
+                view.parent.tracker_index(),
+                Arc::as_ptr(&view.parent),
+                Arc::as_ptr(view),
+                usage.bits(),
+            )
+        });
         self.views
-            .sort_unstable_by_key(|(view, _)| view.parent.tracker_index());
+            .dedup_by(|(a, usage_a), (b, usage_b)| *usage_a == *usage_b && Arc::ptr_eq(a, b));
     }
 
     /// Adds the given resource with the given state.
@@ -161,10 +169,16 @@ impl TextureViewBindGroupState {
         self.views.push((view, usage));
     }
 
-    /// Returns an iterator over the parent textures of the tracked views. May contain
-    /// duplicates.
+    /// Returns each parent texture once from the optimized bind group state.
     pub fn used_textures(&self) -> impl Iterator<Item = &Arc<Texture>> {
-        self.views.iter().map(|(v, _)| &v.parent)
+        let mut previous = None;
+        self.views
+            .iter()
+            .map(|(view, _)| &view.parent)
+            .filter(move |texture| {
+                let texture = Arc::as_ptr(texture);
+                previous.replace(texture) != Some(texture)
+            })
     }
 }
 

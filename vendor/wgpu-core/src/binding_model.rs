@@ -1344,8 +1344,6 @@ pub struct BindGroup {
     pub(crate) used: BindGroupStates,
     pub(crate) buffer_init_actions: Vec<BufferInitTrackerAction>,
     pub(crate) texture_init_actions: Vec<TextureInitTrackerAction>,
-    /// Indices of actions whose texture can lose initialization through a discard.
-    pub(crate) discardable_texture_init_actions: Vec<usize>,
     /// INVARIANT: Sorted by binding index order.
     pub(crate) dynamic_binding_info: Vec<BindGroupDynamicBindingData>,
     /// Actual binding sizes for buffers that don't have `min_binding_size`

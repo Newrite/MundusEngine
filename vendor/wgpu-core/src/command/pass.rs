@@ -173,20 +173,15 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
                         .check_action(action)
                 }),
             );
-        }
-        let mut register = |action| {
-            state.pending_discard_init_fixups.extend(
-                state
-                    .base
-                    .texture_memory_actions
-                    .register_init_action(action),
-            );
-        };
-        if first_use {
-            bind_group.texture_init_actions.iter().for_each(register);
-        } else {
-            for index in &bind_group.discardable_texture_init_actions {
-                register(&bind_group.texture_init_actions[*index]);
+            // RenderPassInfo registers attachment discards before replay. Neither
+            // draw commands nor render bundles can add discards within the pass.
+            for action in &bind_group.texture_init_actions {
+                state.pending_discard_init_fixups.extend(
+                    state
+                        .base
+                        .texture_memory_actions
+                        .register_init_action(action),
+                );
             }
         }
 

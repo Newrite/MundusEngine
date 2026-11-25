@@ -75,6 +75,7 @@ pub(super) struct RetentionFrame<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Hold {
+    Bound,
     Baseline,
     Recent,
 }
@@ -82,6 +83,7 @@ pub(super) enum Hold {
 impl Hold {
     pub(super) fn event(self) -> &'static str {
         match self {
+            Self::Bound => "texture_bound_hold",
             Self::Recent => "texture_recent_hold",
             Self::Baseline => "texture_baseline_hold",
         }
@@ -94,6 +96,20 @@ pub(super) struct HeldTextures {
     pub(super) slots: Vec<(usize, Hold)>,
     pub(super) bytes: u64,
     pub(super) nonterminal: usize,
+}
+
+impl HeldTextures {
+    pub(super) fn push(&mut self, tail: &Allocation, hold: Hold) {
+        self.slots.push((tail.tier.slot, hold));
+        self.bytes += tail.tier.bytes;
+        self.nonterminal += usize::from(!tail.tier.terminal);
+    }
+
+    pub(super) fn append(&mut self, mut other: Self) {
+        self.slots.append(&mut other.slots);
+        self.bytes += other.bytes;
+        self.nonterminal += other.nonterminal;
+    }
 }
 
 type TextureTier = (usize, u32);

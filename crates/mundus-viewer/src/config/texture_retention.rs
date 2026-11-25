@@ -5,7 +5,7 @@ use std::{error::Error, path::Path};
 
 pub(crate) const KEY: &str = "settings/texture-retention.json";
 
-/// Optional reuse of already confirmed tails in the current resident room.
+/// Optional reclaim preference for confirmed tails in the current main room.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Resource, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TextureRetention {

@@ -7,7 +7,7 @@ The application memory pool admits GPU backing and host working memory separatel
 | Owner | Admission unit | Reuse and reclamation |
 | --- | --- | --- |
 | Mesh geometry | Exact asset and LOD in managed mesh slabs, plus staging and applicable CPU sidecars | Keep valid dormant tiers. Match request generation before binding. Reclaim lower-priority dormant tiers before replacing coverage. |
-| Textures | Exact asset, format and resident mip tail | Keep the exact rendered image while valid. Reuse the image on return. Release dormant tails subject to binding and queue lifetime. |
+| Textures | Exact asset, format and resident mip tail | Keep valid tails bound to installed materials across view changes. Unowned tails can enter unbound standby. Release dormant tails under shared pressure and retire their lease after queue completion. |
 | Terrain | Sample image backing for near and overview tiles | Publish a balanced near cut before revealing placements. Keep valid withdrawn tiles while headroom permits. Terrain edits and GPU recovery invalidate affected generations. |
 | Static model and HLOD | Exact shared instance page buffer and separately admitted forest projection data | Share page storage across views. Trim eligible pages outside the current and attempted cuts. Use stock instances when the exact batched backing cannot be admitted. |
 | Vegetation | Shared field, chunk and mask/height buffers plus per-view buffers | Reuse source descriptors across views. Preserve current source edits. Dormant backing enters shared pressure reclamation. |

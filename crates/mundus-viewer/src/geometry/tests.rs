@@ -467,6 +467,7 @@ fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_p
         s.attachments(
             tier,
             "outdoor",
+            &mut None,
             [&p, &q].into_iter().map(|p| {
                 visited.set(visited.get() + 1);
                 (p, material)
@@ -502,6 +503,8 @@ fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_p
                 (row[2], row[3], row[6], row[15], row[16]),
                 ("test", "1", "0", mesh.as_str(), "outdoor")
             );
+            assert_eq!(row[12], last[12]);
+            assert_eq!(row[30], last[30]);
         }
         match mode {
             MeshAttachments::Summary => {
@@ -1355,6 +1358,24 @@ fn unallocated_upload_releases_private_payload_without_retiring_the_incumbent() 
             reason == UploadDiscard::Rejected
         );
     }
+}
+
+#[test]
+fn projected_coarse_reads_precede_caster_only_reads() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    let (_, account) = crate::memory::install(&mut App::new(), Default::default());
+    let mut stream = stream().with_memory(account);
+    let asset = stream.index.meshes[0].clone();
+    Arc::make_mut(&mut stream.index).meshes.push(asset);
+    let mut projected = PlacementDemand::default();
+    projected.meshes.entry(0).or_default().main = Some(0);
+    projected.meshes.entry(1).or_default().main = Some(50);
+    stream.update_test_demand(&projected);
+    stream.schedule();
+    assert_eq!(
+        stream.ordered_jobs().collect::<Vec<_>>(),
+        [Tier { slot: 1, level: 2 }, Tier { slot: 0, level: 2 }]
+    );
 }
 
 #[test]

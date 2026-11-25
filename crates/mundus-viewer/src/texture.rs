@@ -283,9 +283,10 @@ struct TailRead {
 
 type ReadJob = Job<Task<io::Result<TailRead>>>;
 
-// Bound handoff bookkeeping even on machines with many I/O workers. The read
-// window allows lookahead while the separate upload window spans extraction
-// and render acknowledgement. Both windows remain subject to shared leases.
+// Bound bookkeeping if reads or renderer acknowledgements stop making
+// progress. The normal intake limits are the staging time and byte budgets
+// and the shared memory leases. Workers can complete many small reads between
+// updates, so worker count does not determine an update's handoff volume.
 const MAX_TEXTURE_STAGE_JOBS: usize = 64;
 const TEXTURE_STAGE_BUDGET: Duration = Duration::from_micros(1000);
 
@@ -582,19 +583,14 @@ impl TextureStream {
 
     fn read_window(&self) -> usize {
         if self.read_ahead {
-            let readers = IoTaskPool::try_get().map_or(1, |pool| pool.thread_num());
-            (2 * readers).clamp(2, MAX_TEXTURE_STAGE_JOBS)
+            MAX_TEXTURE_STAGE_JOBS
         } else {
             1
         }
     }
 
     fn upload_window(&self) -> usize {
-        if self.read_ahead {
-            (2 * self.read_window()).min(MAX_TEXTURE_STAGE_JOBS)
-        } else {
-            1
-        }
+        self.read_window()
     }
 
     pub(crate) fn has_memory_standby(&self) -> bool {
@@ -737,9 +733,20 @@ impl TextureStream {
             && !self.uploads.contains_key(&slot)
     }
 
-    /// Request retirement of already unbound representations of one authored texture.
+    /// Discard reusable tails of a slot without active consumer demand.
     /// `released` also waits for the queue to acknowledge the retirement.
-    pub(crate) fn discard_standby(&mut self, slot: usize) {
+    pub(crate) fn discard_unused(&mut self, slot: usize) {
+        if self.demands.contains_key(&slot) {
+            return;
+        }
+        if let Some(index) = self
+            .held_textures
+            .slots
+            .iter()
+            .position(|&(held, _)| held == slot)
+        {
+            self.release_held_texture(index, Retire::Evict);
+        }
         while let Some(mip) = self.standby.first_mip(slot) {
             let old = self
                 .standby
@@ -795,21 +802,31 @@ impl TextureStream {
         })
     }
 
-    fn reserved(&self) -> u64 {
+    fn reserved_without_fences(&self) -> u64 {
         self.resident
             .values()
             .map(|a| a.tier.bytes)
             .chain(self.retired.iter().map(|a| a.tier.bytes))
             .chain(self.reads.values().map(|j| j.tier.bytes))
             .chain(self.uploads.values().map(|j| j.tier.bytes))
-            .chain(
-                self.release_fences
-                    .iter()
-                    .filter(|fence| fence.pending())
-                    .map(|fence| fence.bytes),
-            )
             .sum::<u64>()
             + self.standby.bytes
+    }
+
+    fn pending_release_bytes(&self) -> u64 {
+        self.release_fences
+            .iter()
+            .filter(|fence| fence.pending())
+            .map(|fence| fence.bytes)
+            .sum()
+    }
+
+    fn reserved(&self) -> u64 {
+        self.reserved_without_fences() + self.pending_release_bytes()
+    }
+
+    fn trace_reservation(&self) -> Option<u64> {
+        self.trace.as_ref().map(|_| self.reserved_without_fences())
     }
 
     fn note(
@@ -820,10 +837,24 @@ impl TextureStream {
         payload: u64,
         gpu: Option<TextureId>,
     ) {
-        if self.trace.is_none() {
+        self.note_with_reservation(event, slot, mip, payload, gpu, self.trace_reservation());
+    }
+
+    /// A group can reuse its allocation subtotal while only demand, bindings,
+    /// or acknowledgements change. Queue callbacks may still complete fences.
+    fn note_with_reservation(
+        &mut self,
+        event: &str,
+        slot: usize,
+        mip: Option<u32>,
+        payload: u64,
+        gpu: Option<TextureId>,
+        reservation: Option<u64>,
+    ) {
+        let Some(reservation) = reservation else {
             return;
-        }
-        let reserved = self.reserved();
+        };
+        let reserved = reservation + self.pending_release_bytes();
         let meta = &self.metadata[slot];
         let demand = self.demands.get(&slot).copied().unwrap_or_default();
         let text = |n: Option<u32>| n.map(|x| x.to_string()).unwrap_or_default();
@@ -925,6 +956,9 @@ impl TextureStream {
         if !changes.is_empty() {
             self.pressure_scan.rescan();
         }
+        let reservation = (!changes.is_empty())
+            .then(|| self.trace_reservation())
+            .flatten();
         for (slot, mip) in changes {
             self.blocked.remove(&slot);
             self.pressure_deferred_reuse.remove(&slot);
@@ -934,7 +968,7 @@ impl TextureStream {
                 self.reuse.remove(&slot);
             }
             let gpu = self.resident.get(&slot).map(|a| a.gpu);
-            self.note("demand", slot, mip, 0, gpu);
+            self.note_with_reservation("demand", slot, mip, 0, gpu, reservation);
         }
     }
 
@@ -1033,10 +1067,17 @@ impl TextureStream {
         &mut self,
         mask_slots: Option<(&BTreeSet<usize>, NonZeroU64)>,
         ordinary: Option<RetentionFrame<'_>>,
+        stream: Option<&Stream>,
     ) {
         let mut idle = IdleShadowTails::default();
+        let mut bound = HeldTextures::default();
         let mut gone = Vec::new();
         let mut candidates = Vec::new();
+        let has_binding = |slot| {
+            self.memory.is_some()
+                && (self.bindings.by_slot.contains_key(&slot)
+                    || stream.is_some_and(|stream| stream.has_forest_texture_binding(slot)))
+        };
         for (&slot, tail) in &self.resident {
             if self.demands.contains_key(&slot) {
                 continue;
@@ -1070,49 +1111,68 @@ impl TextureStream {
                     None
                 };
                 if let Some(hold) = hold {
-                    candidates.push((slot, hold, last_use, bytes, tail.tier.terminal));
+                    candidates.push((slot, hold, last_use, bytes));
                     continue;
                 }
             }
-            gone.push(slot);
+            if tail.authored_bytes_current && has_binding(slot) {
+                bound.push(tail, Hold::Bound);
+            } else {
+                gone.push(slot);
+            }
         }
-        if self.trace.is_some() {
+        let mut held = HeldTextures::default();
+        if let Some(frame) = ordinary {
+            candidates.sort_unstable_by_key(|&(slot, hold, age, _)| {
+                (std::cmp::Reverse((hold, age)), slot)
+            });
+            for (slot, hold, _, bytes) in candidates {
+                let tail = &self.resident[&slot];
+                if bytes <= frame.settings.retained_bytes - held.bytes {
+                    held.push(tail, hold);
+                } else if has_binding(slot) {
+                    bound.push(tail, Hold::Bound);
+                } else {
+                    gone.push(slot);
+                }
+            }
+        }
+        // Preferred retention wins under pressure. Ordinary bound tails
+        // stay on the existing materials until a shared owner needs space.
+        held.append(bound);
+        let reservation = (!held.slots.is_empty() || !idle.slots.is_empty())
+            .then(|| self.trace_reservation())
+            .flatten();
+        if reservation.is_some() {
             for slot in idle.slots.iter().copied() {
                 // Resident slots are traversed in BTreeMap order.
                 if self.idle_shadow_tails.slots.binary_search(&slot).is_err() {
                     let tail = &self.resident[&slot];
-                    self.note(
+                    self.note_with_reservation(
                         "shadow_tail_hold",
                         slot,
                         Some(tail.tier.mip),
                         0,
                         Some(tail.gpu),
+                        reservation,
                     );
                 }
             }
         }
         self.idle_shadow_tails = idle;
-        let mut held = HeldTextures::default();
-        if let Some(frame) = ordinary {
-            candidates.sort_unstable_by_key(|&(slot, hold, age, _, _)| {
-                (std::cmp::Reverse((hold, age)), slot)
-            });
-            for (slot, hold, _, bytes, terminal) in candidates {
-                if bytes > frame.settings.retained_bytes - held.bytes {
-                    gone.push(slot);
-                    continue;
-                }
-                held.slots.push((slot, hold));
-                held.bytes += bytes;
-                held.nonterminal += usize::from(!terminal);
-            }
-        }
-        if self.trace.is_some() && !held.slots.is_empty() {
+        if reservation.is_some() && !held.slots.is_empty() {
             let old: BTreeMap<_, _> = self.held_textures.slots.iter().copied().collect();
             for &(slot, hold) in &held.slots {
                 if old.get(&slot) != Some(&hold) {
                     let tail = &self.resident[&slot];
-                    self.note(hold.event(), slot, Some(tail.tier.mip), 0, Some(tail.gpu));
+                    self.note_with_reservation(
+                        hold.event(),
+                        slot,
+                        Some(tail.tier.mip),
+                        0,
+                        Some(tail.gpu),
+                        reservation,
+                    );
                 }
             }
         }
@@ -1155,11 +1215,8 @@ impl TextureStream {
         }
         if let Some(old) = self.standby.reclaim() {
             self.retire(old, Retire::StandbyPressure);
-        } else if let Some((slot, _)) = self.held_textures.slots.pop() {
-            let old = self.resident.remove(&slot).expect("resident held texture");
-            self.held_textures.bytes -= old.tier.bytes;
-            self.held_textures.nonterminal -= usize::from(!old.tier.terminal);
-            self.retire(old, Retire::OrdinaryPressure);
+        } else if let Some(last) = self.held_textures.slots.len().checked_sub(1) {
+            self.release_held_texture(last, Retire::OrdinaryPressure);
         } else if let Some(slot) = self.idle_shadow_tails.slots.pop() {
             let old = self
                 .resident
@@ -1169,6 +1226,17 @@ impl TextureStream {
             self.idle_shadow_tails.nonterminal -= usize::from(!old.tier.terminal);
             self.retire(old, Retire::ShadowPressure);
         }
+    }
+
+    fn release_held_texture(&mut self, index: usize, reason: Retire) -> (u64, usize) {
+        let (slot, _) = self.held_textures.slots.remove(index);
+        let old = self.resident.remove(&slot).expect("resident held texture");
+        let bytes = old.tier.bytes;
+        let nonterminal = usize::from(!old.tier.terminal);
+        self.held_textures.bytes -= bytes;
+        self.held_textures.nonterminal -= nonterminal;
+        self.retire(old, reason);
+        (bytes, nonterminal)
     }
 
     fn release_idle_for_camera(
@@ -1183,7 +1251,11 @@ impl TextureStream {
         // performed per update when a large incoming tail needs headroom.
         const STANDBY_RETIREMENTS_PER_UPDATE: usize = 8;
         let mut retired_standby = 0;
+        let started = Instant::now();
         while !capacity.fits(payload, terminal) {
+            if started.elapsed() >= TEXTURE_STAGE_BUDGET {
+                break;
+            }
             if self.standby.bytes != 0 {
                 if retired_standby == STANDBY_RETIREMENTS_PER_UPDATE {
                     break;
@@ -1195,20 +1267,15 @@ impl TextureStream {
                 retired_standby += 1;
                 continue;
             }
-            let Some((slot, _)) = self.held_textures.slots.pop() else {
+            let Some(last) = self.held_textures.slots.len().checked_sub(1) else {
                 self.release_idle_shadow_tails();
                 break;
             };
-            let old = self.resident.remove(&slot).expect("resident held texture");
-            let bytes = old.tier.bytes;
-            let nonterminal = usize::from(!old.tier.terminal);
-            self.held_textures.bytes -= bytes;
-            self.held_textures.nonterminal -= nonterminal;
+            let (bytes, nonterminal) = self.release_held_texture(last, Retire::OrdinaryPressure);
             capacity.transient_free += bytes;
             capacity.steady_free += bytes;
             other_nonterminal -= nonterminal;
             capacity.other_can_downgrade = other_nonterminal > 0 || pending_can_downgrade;
-            self.retire(old, Retire::OrdinaryPressure);
         }
     }
 
@@ -1791,6 +1858,9 @@ impl TextureStream {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.bind").entered();
         self.bindings.refresh(stream, main_room);
+        let reservation = (!self.bindings.dirty.is_empty())
+            .then(|| self.trace_reservation())
+            .flatten();
         while let Some(slot) = self.bindings.dirty.pop_first() {
             let bindings = self.bindings.by_slot.get(&slot).map_or(0, Vec::len);
             for i in 0..bindings {
@@ -1803,12 +1873,13 @@ impl TextureStream {
                         (false, true) => "fallback_main",
                         (false, false) => "fallback_portal",
                     };
-                    self.note(
+                    self.note_with_reservation(
                         event,
                         slot,
                         allocation.map(|a| a.tier.mip),
                         0,
                         allocation.map(|a| a.gpu),
+                        reservation,
                     );
                 }
             }
@@ -1887,6 +1958,7 @@ pub fn update(
         &mut stream_state.resident,
     );
     textures.apply_placement_demand(&projected, forest.as_deref());
+    textures.bindings.refresh(&stream, &pilot.space);
     let mask_slots = textures.shadow_tail_retention.as_ref().and_then(|request| {
         let (room, placements) = stream.placement_page_source(&pilot.space)?;
         (room == request.room
@@ -1902,6 +1974,7 @@ pub fn update(
             .as_ref()
             .map(|(slots, cap)| (slots.as_ref(), *cap)),
         ordinary,
+        Some(&stream),
     );
     if let Err(error) = textures.poll_jobs(&mut images) {
         error!("texture streaming: {error}");
@@ -1978,6 +2051,9 @@ pub fn observe_gpu(
         .collect();
     let mut completed_uploads = Vec::new();
     let mut invalid_descriptor = false;
+    let reservation = (!confirmed.is_empty())
+        .then(|| textures.trace_reservation())
+        .flatten();
     for (slot, mip, id, valid) in confirmed {
         let upload = textures.uploads.get_mut(&slot).expect("observed upload");
         if !valid && upload.replacement.is_none() {
@@ -1994,7 +2070,7 @@ pub fn observe_gpu(
             completed_uploads.extend(lease.confirm_upload(0, 0));
         }
         let event = if valid { "gpu_ready" } else { "gpu_invalid" };
-        textures.note(event, slot, Some(mip), 0, Some(id));
+        textures.note_with_reservation(event, slot, Some(mip), 0, Some(id), reservation);
     }
     // Retired IDs have all been observed as live GpuImages before entering this list.
     textures.release_fences.retain(ReleaseFence::pending);
@@ -2016,13 +2092,15 @@ pub fn observe_gpu(
             bytes: released.iter().map(|tail| tail.tier.bytes).sum(),
             done: done.clone(),
         });
+        let reservation = textures.trace_reservation();
         for tail in &released {
-            textures.note(
+            textures.note_with_reservation(
                 "gpu_release",
                 tail.tier.slot,
                 Some(tail.tier.mip),
                 0,
                 Some(tail.gpu),
+                reservation,
             );
         }
         done

@@ -18,7 +18,7 @@ pub(crate) fn panel(
             ui.add(egui::DragValue::new(&mut draft.recent_ms).suffix(" ms"));
             ui.label("Grace after leaving the camera");
             ui.add(egui::DragValue::new(&mut draft.retained_bytes).suffix(" B"));
-            ui.label("Retained byte cap (0 disables retention)");
+            ui.label("Preferred retention byte cap (0 disables preference)");
             ui.add(egui::DragValue::new(&mut draft.color_baseline_max_edge).suffix(" px"));
             ui.label("Opaque baseline maximum edge (0 disables baseline)");
             save = ui.button("Save texture retention").clicked();

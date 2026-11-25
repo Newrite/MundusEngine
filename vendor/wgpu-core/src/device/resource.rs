@@ -49,7 +49,7 @@ use crate::{
     resource::{
         self, Buffer, ExternalTexture, Fallible, Labeled, ParentDevice, QuerySet,
         RawResourceAccess, ResourceState, Sampler, StagingBuffer, Texture, TextureView,
-        TextureViewNotRenderableReason, Tlas, TrackingData,
+        TextureViewNotRenderableReason, Tlas, Trackable, TrackingData,
     },
     resource_log,
     snatch::{SnatchGuard, SnatchLock, Snatchable},
@@ -3569,6 +3569,19 @@ impl Device {
         }
 
         used.optimize();
+        // Binding arrays can repeat the same texture, especially in fallback slots.
+        // Initialization tracks subresources, independent of their descriptor slots.
+        let init_subresources = |action: &TextureInitTrackerAction| {
+            (
+                action.texture.tracker_index(),
+                action.range.mip_range.start,
+                action.range.mip_range.end,
+                action.range.layer_range.start,
+                action.range.layer_range.end,
+            )
+        };
+        texture_init_actions.sort_unstable_by_key(init_subresources);
+        texture_init_actions.dedup_by_key(|action| init_subresources(action));
 
         hal_entries.sort_by_key(|entry| entry.binding);
         for (a, b) in hal_entries.iter().zip(hal_entries.iter().skip(1)) {
@@ -3613,13 +3626,6 @@ impl Device {
             tracking_data: TrackingData::new(self.tracker_indices.bind_groups.clone()),
             used,
             buffer_init_actions,
-            discardable_texture_init_actions: texture_init_actions
-                .iter()
-                .enumerate()
-                .filter_map(|(index, action)| {
-                    action.texture.can_discard_contents().then_some(index)
-                })
-                .collect(),
             texture_init_actions,
             dynamic_binding_info,
             late_buffer_binding_infos,

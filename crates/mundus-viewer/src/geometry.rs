@@ -167,6 +167,13 @@ struct MeshTrace {
     attachments: MeshAttachments,
 }
 
+/// Local reservation totals are stable for a geometry binding pass.
+#[derive(Clone, Copy)]
+pub(super) struct MeshTraceReservations {
+    gpu: u64,
+    shadow: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct StartupMeshSlot {
     pub id: String,
@@ -1067,15 +1074,17 @@ impl MeshStream {
                     .then_some(((current.is_some(), d.main.is_none(), slot), d, current))
             })
             .collect();
-        let forest_lead = self.has_forest_lead();
         order.sort_unstable_by_key(|&((covered, portal_only, slot), d, _)| {
             (
                 covered,
                 portal_only,
-                forest_lead && !covered && !portal_only && !d.main_projected,
+                !portal_only && !d.main_projected,
                 slot,
             )
         });
+        // Finishing existing handoffs and submitting new reads each get a
+        // time allowance. Busy publication can continue to feed idle workers.
+        let mut read_budget = FrameBudget::new(budget.limit, Instant::now);
         let managed_coverage = if let Some(account) = self.memory.clone() {
             let cold_count =
                 order.partition_point(|&((covered, portal_only, _), ..)| !covered && !portal_only);
@@ -1083,6 +1092,7 @@ impl MeshStream {
                 &account,
                 order[..cold_count].iter().map(|&((_, _, slot), ..)| slot),
                 budget,
+                &mut read_budget,
             );
             if !self.memory_coverage.is_empty() {
                 return;
@@ -1313,7 +1323,11 @@ impl MeshStream {
                     }
                     return;
                 }
-                let started = self.start(tier, wanted, shadow::Owner::Visible, range);
+                let Some(started) = read_budget
+                    .run(|| Some(self.start(tier, wanted, shadow::Owner::Visible, range)))
+                else {
+                    break;
+                };
                 free = self.free_gpu_bytes();
                 if started {
                     self.held.remove(&slot);
@@ -1387,6 +1401,7 @@ impl MeshStream {
         account: &crate::memory::Account,
         cold_slots: impl Iterator<Item = usize>,
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
+        read_budget: &mut FrameBudget<impl FnMut() -> Instant>,
     ) {
         let mut remaining = self.mesh_start_room(ManagedMeshPriority::Coverage);
         let mut missed = Vec::new();
@@ -1408,9 +1423,17 @@ impl MeshStream {
             if range.read_bound > self.budgets.read_bytes || !self.device_fits(tier) {
                 continue;
             }
-            if range.bytes <= free
-                && self.start(tier, tier.level, shadow::Owner::Visible, range.clone())
-            {
+            let started = if range.bytes <= free {
+                let Some(started) = read_budget.run(|| {
+                    Some(self.start(tier, tier.level, shadow::Owner::Visible, range.clone()))
+                }) else {
+                    break;
+                };
+                started
+            } else {
+                false
+            };
+            if started {
                 remaining -= 1;
                 self.held.remove(&slot);
                 // Prefer projected coverage, but give the active forest cut a
@@ -1515,22 +1538,29 @@ impl MeshStream {
         &mut self,
         tier: Tier,
         space: &str,
+        reservations: &mut Option<MeshTraceReservations>,
         members: impl ExactSizeIterator<Item = (&'a mundus_world::Placement, AssetId<StandardMaterial>)>,
     ) {
-        let Some(trace) = &self.trace else { return };
+        let Some(mode) = self.trace.as_ref().map(|trace| trace.attachments) else {
+            return;
+        };
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.attachment_log").entered();
+        let reservations = *reservations.get_or_insert_with(|| self.trace_reservations());
         let l = self.confirmed(tier).expect("attached confirmed mesh");
         let generation = Some(l.allocation);
         let id = l.mesh.id();
-        match trace.attachments {
+        match mode {
             MeshAttachments::Summary => self.note(
                 "attach_group",
                 tier,
                 generation,
                 Some(id),
                 0,
-                Some(format_args!("{space},,,,,,,,,,,{}", members.len())),
+                Some((
+                    format_args!("{space},,,,,,,,,,,{}", members.len()),
+                    reservations,
+                )),
             ),
             MeshAttachments::Placements => {
                 for (p, mat) in members {
@@ -1542,15 +1572,25 @@ impl MeshStream {
                         generation,
                         Some(id),
                         0,
-                        Some(format_args!(
-                            "{space},{},{},{},{x},{y},{z},{qx},{qy},{qz},{qw},1",
-                            p.id,
-                            p.base,
-                            handle_text(mat)
+                        Some((
+                            format_args!(
+                                "{space},{},{},{},{x},{y},{z},{qx},{qy},{qz},{qw},1",
+                                p.id,
+                                p.base,
+                                handle_text(mat)
+                            ),
+                            reservations,
                         )),
                     );
                 }
             }
+        }
+    }
+
+    fn trace_reservations(&self) -> MeshTraceReservations {
+        MeshTraceReservations {
+            gpu: self.reserved(),
+            shadow: self.shadow_reserved(),
         }
     }
 
@@ -1561,7 +1601,7 @@ impl MeshStream {
         allocation: Option<Reservation>,
         mesh: Option<AssetId<Mesh>>,
         read: u64,
-        attachment: Option<std::fmt::Arguments<'_>>,
+        attachment: Option<(std::fmt::Arguments<'_>, MeshTraceReservations)>,
     ) {
         if self.trace.is_none() {
             return;
@@ -1572,19 +1612,25 @@ impl MeshStream {
             ..
         } = self.mesh_range(tier);
         let bytes = range.end - range.start;
-        let reserved = self.reserved();
+        let MeshTraceReservations {
+            gpu: reserved,
+            shadow: shadow_reserved,
+        } = attachment.map_or_else(
+            || self.trace_reservations(),
+            |(_, reservations)| reservations,
+        );
         let generation = allocation.map_or(0, |r| r.generation);
         let origin = allocation.map_or("", |r| r.origin.name());
         let owner = allocation.map_or("", |r| r.owner.name());
-        let shadow_reserved = self.shadow_reserved();
         let demand = self.demand.get(&tier.slot).copied().unwrap_or_default();
         let number = |x: Option<usize>| x.map(|x| x.to_string()).unwrap_or_default();
-        let fields = attachment.unwrap_or(format_args!(",,,,,,,,,,,"));
+        let fields = attachment.map_or(format_args!(",,,,,,,,,,,"), |(fields, _)| fields);
         let asset = forest::registered_asset(
             &self.index,
             self.forest.as_ref().map(|forest| forest.catalog.as_ref()),
             tier.slot,
         );
+        // The shared allowance can change on another thread during this pass.
         let gpu_limit = self.gpu_limit();
         if let Err(e) = writeln!(
             self.trace.as_mut().expect("trace exists").out,

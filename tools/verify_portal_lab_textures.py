@@ -11,7 +11,7 @@ READ_COMPLETE = {"read", "discard_read", "discard_read_error"}
 PUBLICATION = {"bind", "upgrade", "downgrade", "downgrade_pressure"}
 BOUND_RETIRE = {"retire", "evict", "texture_release_pressure", "shadow_tail_release_pressure"}
 STANDBY_RETIRE = {"texture_standby_release_pressure", "texture_standby_discard", "texture_standby_invalid"}
-HOLD = {"texture_recent_hold", "texture_baseline_hold", "shadow_tail_hold"}
+HOLD = {"texture_bound_hold", "texture_recent_hold", "texture_baseline_hold", "shadow_tail_hold"}
 
 
 @dataclass

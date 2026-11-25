@@ -50,24 +50,15 @@ pub(super) struct Job {
     pub(super) stage: Stage,
 }
 
-// CPU sources and staged renderer work have separate windows. A renderer
-// acknowledgment cannot consume the slots needed to read the next group.
-// Shared leases still bound the byte cost of both windows together.
+// The CPU and renderer stages have independent safety bounds. The renderer
+// window holds more than one update's uploads while extraction confirms them.
+// Time allowances and shared memory leases control ordinary throughput.
 const MAX_STAGE_JOBS: usize = 64;
 
-fn stage_limit() -> usize {
-    let readers = IoTaskPool::try_get().map_or(1, |pool| pool.thread_num());
-    let decoders = AsyncComputeTaskPool::try_get().map_or(0, |pool| pool.thread_num());
-    // Reads release their workers while decode runs. Both pools can fill the
-    // next extraction together, so size the lookahead for both worker sets.
-    // The ceiling bounds handoff bookkeeping on machines with many cores.
-    (2 * (readers + decoders)).clamp(2, MAX_STAGE_JOBS)
-}
-
-fn stage_has_room(count: usize, priority: ManagedMeshPriority) -> bool {
+fn stage_room(count: usize, priority: ManagedMeshPriority) -> usize {
     // Leave space in each stage for newly uncovered main-view geometry.
     let reserved = usize::from(priority == ManagedMeshPriority::Ordinary);
-    count < stage_limit() - reserved
+    (MAX_STAGE_JOBS - reserved).saturating_sub(count)
 }
 
 impl Stage {
@@ -154,8 +145,7 @@ impl MeshStream {
             .values()
             .filter(|job| job.stage.asset_id().is_none())
             .count();
-        let reserved = usize::from(priority == ManagedMeshPriority::Ordinary);
-        (stage_limit() - reserved).saturating_sub(prepared)
+        stage_room(prepared, priority)
     }
 
     fn can_stage_mesh(&self, priority: ManagedMeshPriority) -> bool {
@@ -164,7 +154,7 @@ impl MeshStream {
             .values()
             .filter(|job| job.stage.asset_id().is_some())
             .count();
-        stage_has_room(staged, priority)
+        stage_room(staged, priority) > 0
     }
 
     pub(super) fn has_pending_slot(&self, slot: usize) -> bool {
@@ -1012,7 +1002,7 @@ mod tests {
         AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let mut stream = super::super::tests::stream();
         let mut meshes = Assets::default();
-        let limit = stage_limit();
+        let limit = MAX_STAGE_JOBS;
         for slot in 0..limit {
             let tier = Tier { slot, level: 2 };
             stream.jobs.insert(
