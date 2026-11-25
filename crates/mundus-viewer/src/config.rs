@@ -585,6 +585,8 @@ pub struct StaticShadowLod {
     #[serde(default)]
     pub mesh_ids: Vec<String>,
     pub max_error_texels: f32,
+    /// Alternate asset LOD tolerance for the outer directional cascade.
+    pub c3_max_error_texels: Option<f32>,
     /// Check cooked source geometry and allow an explicit near-receiver refinement.
     #[serde(default)]
     pub independent_resident_lods: bool,
@@ -662,6 +664,14 @@ pub struct ForestShadowPacketPolicy {
 }
 
 impl StaticShadowLod {
+    pub(crate) fn error_texels(&self, cascade: u32) -> f32 {
+        if cascade == 3 {
+            self.c3_max_error_texels.unwrap_or(self.max_error_texels)
+        } else {
+            self.max_error_texels
+        }
+    }
+
     pub(crate) fn check_cooked_source_geometry(&self) -> bool {
         self.independent_resident_lods && self.cooked_upload.is_some()
     }
@@ -1426,6 +1436,14 @@ impl Overrides {
                     "static_shadow_lod.max_error_texels must be finite and positive".into(),
                 );
             }
+            if lod
+                .c3_max_error_texels
+                .is_some_and(|limit| !limit.is_finite() || limit <= 0.0)
+            {
+                return Err(
+                    "static_shadow_lod.c3_max_error_texels must be finite and positive".into(),
+                );
+            }
             if lod.near_receiver_refinement.is_some_and(|policy| {
                 let [near, far] = policy.receiver_depth_m;
                 !near.is_finite() || !far.is_finite() || near < 0. || far <= near
@@ -2003,6 +2021,17 @@ mod tests {
             .unwrap().unwrap().independent_resident_lods);
         assert!(parse(r#"{"static_shadow_lod":{"category":"forest-tree","mesh_ids":["foliage"],"max_error_texels":0.5}}"#).is_err());
         assert_eq!(policy.max_error_texels, 0.5);
+        let coarse = parse(
+            r#"{"static_shadow_lod":{"category":"forest-tree","max_error_texels":0.5,"c3_max_error_texels":2.5}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(coarse.error_texels(2), policy.error_texels(2));
+        assert_eq!(coarse.error_texels(3), 2.5);
+        assert!(
+            parse(r#"{"static_shadow_lod":{"category":"forest-tree","max_error_texels":0.5,"c3_max_error_texels":0}}"#)
+                .is_err()
+        );
         assert!(!policy.primary_c3_lod_before_queue);
         assert!(!policy.far_cascade_lods);
         assert!(

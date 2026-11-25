@@ -181,7 +181,7 @@ pub(crate) fn install(
         app.sub_app_mut(RenderApp)
             .add_systems(Render, prepare_main_far.in_set(SelectPrimaryShadowLod).after(prepare));
     }
-    if policy.far_cascade_lods {
+    if policy.far_cascade_lods || policy.c3_max_error_texels.is_some() {
         app.sub_app_mut(RenderApp).add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
     }
     if policy.prepares_paired_masks() {
@@ -438,7 +438,7 @@ fn prepare_paired(
                 world.resource::<StaticMeshShadowLods>(),
             );
             let mirror_c3 = mirror.and_then(|mirror| scissored_mirror_c3(world, mirror, sun));
-            let direct = far_cascades(world, camera, sun, 2..=3).map(|(view, _)| (view, false));
+            let direct = far_cascades(world, camera, sun, 2..=3).map(|(view, _, _)| (view, false));
             for (entity, mirror) in direct.chain(mirror_c3.map(|(view, _)| (view.view, true))) {
                 let Some(view) = world.get::<ExtractedView>(entity) else {
                     continue;
@@ -645,7 +645,15 @@ fn prepare(
             continue;
         };
         choices.begin(frame.0, Some(entity));
-        select_view(&c, &mut choices, entity, texel, &meshes, &allocator);
+        select_view(
+            &c,
+            &mut choices,
+            entity,
+            texel,
+            c.policy.error_texels(3),
+            &meshes,
+            &allocator,
+        );
         break;
     }
 }
@@ -678,7 +686,7 @@ fn scissored_mirror_c3(
     sun: Entity,
 ) -> Option<(ShadowOverlayView, UVec4)> {
     let mut candidates = far_cascades(world, mirror, sun, 3..=3);
-    let (entity, _) = candidates.next()?;
+    let (entity, _, _) = candidates.next()?;
     if candidates.next().is_some() {
         return None;
     }
@@ -722,7 +730,8 @@ fn prepare_far(
             return;
         };
         if let Some(mirror) = linked_mirror_camera(world, main, main_view.0, mirrors) {
-            select_far_cascades(world, c, &mut choices, mirror, sun, 2..=3);
+            let first = if c.policy.far_cascade_lods { 2 } else { 3 };
+            select_far_cascades(world, c, &mut choices, mirror, sun, first..=3);
         }
     });
 }
@@ -731,11 +740,21 @@ fn select_far_cascades(world: &World, c: &Candidates, choices: &mut StaticMeshSh
     camera: ShadowCamera<'_>, sun: Entity, indices: std::ops::RangeInclusive<u32>) {
     let meshes = world.resource::<RenderAssets<RenderMesh>>();
     let allocator = world.resource::<MeshAllocator>();
-    for (view, texel) in far_cascades(world, camera, sun, indices) {
+    for (view, cascade, texel) in far_cascades(world, camera, sun, indices) {
         // An empty current map explicitly leaves this eye's C2 on its source
         // meshes when the spatial selector owns the cut but Asset LOD is off.
-        if choices.add_view(view) && c.policy.far_cascade_lods {
-            select_view(c, choices, view, texel, meshes, allocator);
+        let select_asset_lods = c.policy.far_cascade_lods
+            || (cascade == 3 && c.policy.c3_max_error_texels.is_some());
+        if choices.add_view(view) && select_asset_lods {
+            select_view(
+                c,
+                choices,
+                view,
+                texel,
+                c.policy.error_texels(cascade),
+                meshes,
+                allocator,
+            );
         }
     }
 }
@@ -745,7 +764,7 @@ fn far_cascades<'w>(
     (owner, camera, assigned, bindings): ShadowCamera<'w>,
     sun: Entity,
     indices: std::ops::RangeInclusive<u32>,
-) -> impl Iterator<Item = (Entity, f32)> + 'w {
+) -> impl Iterator<Item = (Entity, u32, f32)> + 'w {
     let camera_id = camera.retained_view_entity.main_entity.id();
     assigned.lights.iter().copied().filter_map(move |entity| {
         let LightEntity::Directional {
@@ -770,7 +789,7 @@ fn far_cascades<'w>(
             && view.clip_from_world == cascade.clip_from_world.to_cols_array().map(f32::to_bits)
             && cascade.texel_size.is_finite()
             && cascade.texel_size > 0.)
-            .then_some((entity, cascade.texel_size))
+            .then_some((entity, retained.subview_index, cascade.texel_size))
     })
 }
 
@@ -779,6 +798,7 @@ fn select_view(
     choices: &mut StaticMeshShadowLods,
     view: Entity,
     texel: f32,
+    error_texels: f32,
     meshes: &RenderAssets<RenderMesh>,
     allocator: &MeshAllocator,
 ) {
@@ -793,7 +813,7 @@ fn select_view(
         select(
             levels,
             texel,
-            c.policy.max_error_texels,
+            error_texels,
             |source, target| {
                 attempted += 1;
                 let accepted = choices.try_insert(view, source, target, meshes, allocator);

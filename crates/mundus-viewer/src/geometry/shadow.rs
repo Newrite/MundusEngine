@@ -176,7 +176,7 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
     if meshes.shadow.slots.is_empty() {
         return;
     }
-    meshes.shadow.error_texels = policy.max_error_texels;
+    meshes.shadow.error_texels = policy.error_texels(3);
     app.add_systems(
         Update,
         update_view
