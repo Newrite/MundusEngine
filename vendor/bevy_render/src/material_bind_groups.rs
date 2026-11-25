@@ -544,7 +544,9 @@ impl Plugin for MaterialBindGroupPlugin {
                     write_material_bind_group_buffers,
                 )
                     .chain()
-                    .in_set(RenderSystems::PrepareBindGroups),
+                    // Allocation and slot assignment finish during PrepareAssets.
+                    // Queue-time phase owners can now hold the current bindings.
+                    .in_set(RenderSystems::PrepareMeshes),
             );
     }
 }

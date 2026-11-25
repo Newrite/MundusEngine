@@ -396,6 +396,7 @@ impl Plugin for MaterialsPlugin {
                 .add_render_command::<Shadow, DrawDepthOnlyPrepass<DrawShadowMesh>>()
                 .add_render_command::<Shadow, DrawPrepass<DrawShadowMesh<true>>>()
                 .add_render_command::<Shadow, DrawDepthOnlyPrepass<DrawShadowMesh<true>>>()
+                .add_render_command::<Shadow, DrawQueuedDirectionalForest>()
                 .init_resource::<LocalShadowGroupCommands>()
                 .add_render_command::<Transparent3d, DrawMaterial>()
                 .add_render_command::<Opaque3d, DrawMaterial>()
@@ -427,6 +428,10 @@ impl Plugin for MaterialsPlugin {
                             .in_set(RenderSystems::Specialize)
                             .after(prepare_lights),
                         queue_shadows.in_set(RenderSystems::QueueMeshes),
+                        QueuedDirectionalForest::prepare
+                            .in_set(RenderSystems::QueueMeshes)
+                            .before(queue_shadows)
+                            .run_if(resource_exists::<ForestDirectionalCuts>),
                         ForestDirectionalCuts::mark_model_owned_rows
                             .in_set(RenderSystems::PrepareResources),
                     ),

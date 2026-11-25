@@ -214,7 +214,7 @@ impl PreparedMaskedShadowDraw {
     }
 }
 
-fn mask_vertex_offsets(
+pub(crate) fn mask_vertex_offsets(
     mesh: &RenderMesh,
     descriptor: &RenderPipelineDescriptor,
 ) -> Option<(u64, u64)> {

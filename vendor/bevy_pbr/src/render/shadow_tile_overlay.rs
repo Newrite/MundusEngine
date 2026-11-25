@@ -60,8 +60,9 @@ mod forest_directional;
 pub use forest_directional::{
     ForestDirectionalAlpha, ForestDirectionalCuts, ForestDirectionalGroup,
     ForestDirectionalModel, ForestDirectionalOffer, ForestDirectionalOrder, ForestDirectionalReceipt,
-    ForestDirectionalSelection,
+    ForestDirectionalSelection, LateDirectionalShadowRefinement, QueuedDirectionalForest,
 };
+pub(crate) use forest_directional::DrawQueuedDirectionalForest;
 
 /// The layer actually addressed by Bevy's directional shadow binding.
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
@@ -997,6 +998,10 @@ impl<'w> OpaqueDraws<'w> {
         // original stock item. Never issue an exact stock/atlas witness for this pass.
         if world.get_resource::<ForestShadowPacket>().is_some_and(|packet|
             world.get_resource::<FrameCount>().is_some_and(|frame| packet.replaces_stock(view, frame.0))) {
+            return None;
+        }
+        if world.get_resource::<QueuedDirectionalForest>().is_some_and(|plans|
+            world.get_resource::<FrameCount>().is_some_and(|frame| plans.committed(view, frame.0).is_some())) {
             return None;
         }
         let stock = StockCommands::get(world)?;

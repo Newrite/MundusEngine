@@ -18,6 +18,7 @@ pub use stock_planar_lods::{
     PrepareStockPlanarLods, StockPlanarLods, install_stock_planar_lods,
 };
 pub use masked_shadow::PreparedMaskedShadowDraw;
+pub(crate) use masked_shadow::mask_vertex_offsets;
 pub(crate) use masked_shadow::supported_raster as supported_shadow_raster;
 pub use paired_cards::{
     PairedIndexCertificate, PairedIndexSource, PairedShadowCards, PairedShadowView,
@@ -188,7 +189,14 @@ pub const MESH_PIPELINE_VIEW_LAYOUT_SAFE_MAX_TEXTURES: usize = 10;
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
 pub struct MeshPipelineSystems;
 
-/// Current render-world bindings and instance ranges for static model draws.
+/// Current model-only bind groups and rows for extracted static instances.
+/// These depend on prepared mesh allocations and material slots and are ready
+/// before any view queues a draw.
+#[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
+pub struct PrepareStaticMeshRows;
+
+/// Current static model rows and validated subranges for material draws.
+/// Subranges also require this frame's actual material bind groups.
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
 pub struct PrepareStaticMeshInstances;
 
@@ -265,12 +273,12 @@ impl Plugin for MeshRenderPlugin {
                         write_morph_buffers.in_set(RenderSystems::PrepareResourcesFlush),
                         prepare_mesh_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                         static_instances::prepare
-                            .in_set(RenderSystems::PrepareBindGroups)
-                            .in_set(PrepareStaticMeshInstances),
+                            .in_set(RenderSystems::PrepareMeshes)
+                            .in_set(PrepareStaticMeshRows),
                         static_instances::prepare_ranges
                             .in_set(RenderSystems::PrepareBindGroups)
                             .in_set(PrepareStaticMeshInstances)
-                            .after(static_instances::prepare)
+                            .after(PrepareStaticMeshRows)
                             .after(bevy_render::material_bind_groups::prepare_material_bind_groups),
                         prepare_mesh_view_bind_groups
                             .in_set(RenderSystems::PrepareBindGroups)

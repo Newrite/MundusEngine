@@ -2860,11 +2860,11 @@ pub fn queue_shadows(
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
     frame: Res<FrameCount>,
-    replacement: (Option<ResMut<StaticShadowPlans>>, Option<ResMut<crate::ForestShadowPacket>>),
+    replacement: (Option<ResMut<StaticShadowPlans>>, Option<ResMut<crate::ForestShadowPacket>>, Option<ResMut<crate::QueuedDirectionalForest>>),
     mut static_coverage: Local<ShadowQueueCoverage>,
-    mut restored: Local<MainEntityHashMap<Entity>>,
+    (mut restored, mut previous_carriers): (Local<MainEntityHashMap<Entity>>, Local<HashMap<RetainedViewEntity, Vec<MainEntity>>>),
 ) {
-    let (mut static_depth, mut forest) = replacement;
+    let (mut static_depth, mut forest, mut directional_forest) = replacement;
     let queue_inputs = StockShadowQueue {
         meshes: &render_mesh_instances,
         materials: &render_materials,
@@ -2883,6 +2883,11 @@ pub fn queue_shadows(
         };
 
         static_coverage.keep(extracted_view_light.retained_view_entity);
+        // A carrier can be a covered source in a different incoming selection.
+        // Remove its old custom item even if the source coverage itself is identical.
+        if let Some(carriers) = previous_carriers.remove(&extracted_view_light.retained_view_entity) {
+            for main in carriers { shadow_phase.remove(main); }
+        }
         let Some(view_specialized_material_pipeline_cache) =
             specialized_material_pipeline_cache.get(&extracted_view_light.retained_view_entity)
         else {
@@ -2911,7 +2916,9 @@ pub fn queue_shadows(
         let forest_coverage = forest.as_deref_mut().and_then(|packet|
             packet.commit(view_entity, frame.0, ready.is_none())
         );
-        let coverage = ready.map(|(seed, _)| &seed.covered).or(forest_coverage);
+        let spatial = directional_forest.as_deref_mut().and_then(|plans|
+            plans.commit(view_entity, frame.0, ready.is_none() && forest_coverage.is_none()));
+        let coverage = ready.map(|(seed, _)| &seed.covered).or(forest_coverage).or_else(|| spatial.map(|plan| &plan.covered));
         restored.clear();
         let mut removed_binned = 0_u32;
         static_coverage.update(
@@ -2998,15 +3005,22 @@ pub fn queue_shadows(
                 restored_visible += 1;
             }
         }
-        if ready.is_some() || forest_coverage.is_some() || restored_visible != 0 {
+        if let Some(plan) = spatial {
+            plan.queue(shadow_phase);
+            previous_carriers.insert(extracted_view_light.retained_view_entity, plan.carriers().collect());
+        }
+        if ready.is_some() || forest_coverage.is_some() || spatial.is_some() || restored_visible != 0 {
             let cascade = extracted_view_light.retained_view_entity.subview_index;
             tracing::debug!(frame = frame.0, view = ?view_entity,
                 retained = ?extracted_view_light.retained_view_entity,
                 generation = ?ready.map(|(_, generation)| generation.revision),
-                approximate_forest = forest_coverage.is_some(), removed_binned, skipped, restored_visible, "directional C{cascade} source queue");
+                approximate_forest = forest_coverage.is_some(), spatial_sources_excluded = spatial.map_or(0, |p| p.covered.len()),
+                spatial_phase_items = spatial.map_or(0, |p| p.carriers().count()),
+                removed_binned, skipped, restored_visible, "directional C{cascade} source queue");
         }
     }
     static_coverage.finish();
+    previous_carriers.retain(|view, _| shadow_render_phases.contains_key(view));
 }
 
 pub struct Shadow {
@@ -3437,7 +3451,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .as_ref()
         .map(|(view, _)| view)
         .or(stock_observation.as_ref().map(|(view, _)| view));
-    let forest = (!IS_LATE
+    let queued_forest = (!IS_LATE).then(|| {
+        world.get_resource::<crate::QueuedDirectionalForest>()?.committed(view_light_entity, world.resource::<FrameCount>().0)
+    }).flatten();
+    let forest = (queued_forest.is_none() && !IS_LATE
         && clear
         && !occlusion_culling
         && !matches!(footprint, Footprint::ClearOnly)
@@ -3577,6 +3594,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         render_pass.start_pipeline_deferral();
     }
     let mut observed_items = observe_items.then(Default::default);
+    if let Some(plan) = queued_forest { plan.begin_pass(); }
     let result = match observed_items.as_mut() {
         Some(_) if matches!(footprint, Footprint::ClearOnly) => Ok(()),
         Some(items) => {
@@ -3755,6 +3773,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     if result.is_ok() && let Some(forest) = &forest {
         ctx.command_encoder().on_submitted_work_done(forest.completion());
+    }
+    if result.is_ok() && let Some(done) = queued_forest.and_then(|forest| forest.completion(view_light_entity)) {
+        ctx.command_encoder().on_submitted_work_done(done);
     }
     if let (Some(candidate), Some(items), Some(commands)) = (retention, &observed_items, &counts) {
         candidate.capture(ctx, result.is_ok(), items, commands);

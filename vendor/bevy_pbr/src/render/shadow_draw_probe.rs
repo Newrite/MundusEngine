@@ -29,6 +29,10 @@ impl ShadowLayerDrawProbe {
         self.receipt.clone()
     }
 
+    pub(crate) fn observes(&self, target: &ShadowOverlayView) -> bool {
+        self.target == *target && !self.claimed.load(Ordering::Relaxed)
+    }
+
     pub(super) fn claim(&self, world: &World, view: Entity) -> Option<ShadowOverlayView> {
         if view != self.target.view || self.claimed.load(Ordering::Relaxed) {
             return None;

@@ -48,6 +48,8 @@ use std::{
 };
 
 pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
+    // This comparison requests the complete ordinary C3 phase after sorting.
+    render_app.insert_resource(bevy::pbr::LateDirectionalShadowRefinement);
     render_app.insert_resource(Optics {
         policy,
         dummy: None,

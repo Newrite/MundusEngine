@@ -645,6 +645,13 @@ impl StaticMeshInstanceBuffers {
         Self::prepared_depth_source(group)
     }
 
+    /// Ordinary shadow groups bind their own full page range. A view-specific
+    /// subrange on the same representative has different draw eligibility.
+    pub(crate) fn direct_shadow_source_with_poses(&self, entity: MainEntity, poses: &Weak<[Affine3A]>) -> Option<crate::OpaqueShadowSource> {
+        if self.ranges.contains_key(&entity) { return None; }
+        self.depth_source_with_poses(entity, poses)
+    }
+
     /// Borrow a prepared immutable static model binding for the same physical storage owner.
     /// Shaders using this binding must consume exactly this group's world-space rows.
     pub(crate) fn opaque_packet_rows(

@@ -1,0 +1,499 @@
+//! Frame-local ownership of spatial shadow draws. QueueMeshes commits a whole
+//! selection or leaves its current visible sources with the ordinary phase.
+use super::*;
+use bevy_ecs::{
+    entity::EntityHashMap,
+    system::{SystemParamItem, lifetimeless::SRes},
+};
+use bevy_render::{
+    camera::MipBias,
+    render_phase::{InputUniformIndex, RenderCommand, RenderCommandResult},
+};
+use std::sync::atomic::AtomicBool;
+
+/// A producer will refine primary C3 source groups after queueing.
+#[derive(Resource)]
+pub struct LateDirectionalShadowRefinement;
+
+struct Draw {
+    pipeline_id: CachedRenderPipelineId,
+    pipeline: RenderPipeline,
+    model: BindGroup,
+    material: BindGroup,
+    vertex: Buffer,
+    vertex_offset: u64,
+    index: Buffer,
+    format: IndexFormat,
+    indices: Range<u32>,
+    instances: Range<u32>,
+}
+
+struct Selection {
+    carrier: (Entity, MainEntity),
+    batch: crate::ShadowBatchSetKey,
+    bin: ShadowBinKey,
+    draws: Vec<Draw>,
+    receipt: Arc<ForestDirectionalReceipt>,
+    issued: AtomicBool,
+}
+
+pub(crate) struct View {
+    frame: u32,
+    committed: bool,
+    pub(crate) covered: Arc<CoveredShadowCasters>,
+    selections: MainEntityHashMap<Selection>,
+}
+
+impl View {
+    pub(crate) fn queue(&self, phase: &mut BinnedRenderPhase<Shadow>) {
+        for selection in self.selections.values() {
+            phase.add(
+                selection.batch.clone(),
+                selection.bin.clone(),
+                selection.carrier,
+                InputUniformIndex(0),
+                BinnedRenderPhaseType::NonMesh,
+            );
+        }
+    }
+    pub(crate) fn carriers(&self) -> impl Iterator<Item = MainEntity> + '_ {
+        self.selections.keys().copied()
+    }
+    pub(crate) fn begin_pass(&self) {
+        for selection in self.selections.values() {
+            selection.issued.store(false, Ordering::Release);
+        }
+    }
+    pub(crate) fn completion(&self, view: Entity) -> Option<impl FnOnce() + Send + 'static> {
+        let receipts: Vec<_> = self
+            .selections
+            .values()
+            .filter(|s| s.issued.load(Ordering::Acquire))
+            .map(|s| s.receipt.clone())
+            .collect();
+        let frame = self.frame;
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let (draws, indices) = self
+                .selections
+                .values()
+                .filter(|s| s.issued.load(Ordering::Acquire))
+                .flat_map(|s| &s.draws)
+                .fold((0usize, 0u64), |(n, total), draw| {
+                    (
+                        n + 1,
+                        total + draw.indices.len() as u64 * draw.instances.len() as u64,
+                    )
+                });
+            tracing::debug!(
+                frame,
+                ?view,
+                queued_sources_excluded = self.covered.len(),
+                phase_items_issued = receipts.len(),
+                physical_proxy_draws = draws,
+                proxy_indices = indices,
+                "queued directional forest physical cut"
+            );
+        }
+        (!receipts.is_empty()).then_some(move || {
+            for receipt in receipts {
+                receipt.record(frame);
+            }
+        })
+    }
+}
+
+/// The frame's sealed per-view HLOD draws and the stock entity pairs they own.
+#[derive(Resource, Default)]
+pub struct QueuedDirectionalForest(EntityHashMap<View>);
+
+impl QueuedDirectionalForest {
+    pub(crate) fn committed(&self, view: Entity, frame: u32) -> Option<&View> {
+        self.0
+            .get(&view)
+            .filter(|plan| plan.frame == frame && plan.committed)
+    }
+
+    pub(crate) fn commit(&mut self, view: Entity, frame: u32, available: bool) -> Option<&View> {
+        let plan = self.0.get_mut(&view).filter(|plan| plan.frame == frame)?;
+        plan.committed = available;
+        available.then_some(plan)
+    }
+
+    pub(crate) fn prepare(world: &mut World) {
+        let mut queued = world.remove_resource::<Self>().unwrap_or_default();
+        let mut previous = std::mem::take(&mut queued.0);
+        let mut views = world.query_filtered::<Entity, (
+            With<DirectionalShadowLayer>,
+            With<NoIndirectDrawing>,
+            Without<TemporalJitter>,
+            Without<MotionVectorPrepass>,
+            Without<OcclusionCulling>,
+        )>();
+        let mut retained_eyes =
+            world.query_filtered::<&MainEntity, With<crate::PlanarDepthRetention>>();
+        let retained_eyes: MainEntityHashSet = retained_eyes.iter(world).copied().collect();
+        let cuts = world.resource::<ForestDirectionalCuts>();
+        if !cuts.offers.is_empty()
+            && world
+                .get_resource::<ForestDirectionalOrder>()
+                .is_none_or(|order| *order == ForestDirectionalOrder::Suffix)
+        {
+            for entity in views.iter(world) {
+                let Some(stamp) = ShadowOverlayView::current(world, entity) else {
+                    continue;
+                };
+                if stamp
+                    .retained
+                    .auxiliary_entity
+                    .is_some_and(|eye| retained_eyes.contains(&eye))
+                    || world
+                        .get_resource::<crate::ShadowMaskBypass>()
+                        .is_some_and(|b| b.view == Some(stamp.retained))
+                    || world
+                        .get_resource::<crate::ShadowFragmentProbe>()
+                        .is_some_and(|p| p.matches(&stamp))
+                    || world
+                        .get_resource::<crate::ShadowLayerDrawProbe>()
+                        .is_some_and(|p| p.observes(&stamp))
+                    || world
+                        .get::<MipBias>(entity)
+                        .is_some_and(|bias| bias.0 != 0.)
+                {
+                    continue;
+                }
+                if let Some(mut view) = Self::prepare_view(world, cuts, &stamp) {
+                    if let Some(prior) = previous.remove(&entity)
+                        && prior.covered == view.covered
+                    {
+                        view.covered = prior.covered;
+                    }
+                    queued.0.insert(entity, view);
+                }
+            }
+        }
+        world.insert_resource(queued);
+    }
+
+    fn prepare_view(
+        world: &World,
+        cuts: &ForestDirectionalCuts,
+        stamp: &ShadowOverlayView,
+    ) -> Option<View> {
+        let mut offers = cuts
+            .offers_for(stamp.retained, stamp.clip_from_world)
+            .peekable();
+        offers.peek()?;
+        let lods = world.get_resource::<StaticMeshShadowLods>();
+        if lods.is_some_and(|lods| lods.primary_current(stamp.view, stamp.frame))
+            && world.contains_resource::<LateDirectionalShadowRefinement>()
+        {
+            return None;
+        }
+        let LightEntity::Directional { light_entity, .. } = world.get::<LightEntity>(stamp.view)?
+        else {
+            return None;
+        };
+        let (_, visibility) = world
+            .get::<RenderShadowMapVisibleEntities>(*light_entity)?
+            .subviews
+            .get(&stamp.retained)?;
+        let visible = visibility.get::<Mesh3d>()?;
+        let layers = world.get::<RenderLayers>(stamp.view)?;
+        let specialized = world
+            .get_resource::<SpecializedShadowMaterialPipelineCache>()?
+            .get(&stamp.retained)?;
+        let inputs = StockShadowQueue {
+            meshes: world.get_resource()?,
+            materials: world.get_resource()?,
+            material_instances: world.get_resource()?,
+            allocator: world.get_resource()?,
+            preprocessing: world.get_resource()?,
+        };
+        let commands = StockCommands::get(world)?;
+        let command = world
+            .get_resource::<DrawFunctions<Shadow>>()?
+            .read()
+            .get_id::<DrawQueuedDirectionalForest>()?;
+        let meshes: &RenderAssets<RenderMesh> = world.get_resource()?;
+        let models: &StaticMeshInstanceBuffers = world.get_resource()?;
+        let pipelines: &PipelineCache = world.get_resource()?;
+        let allocators: &MaterialBindGroupAllocators = world.get_resource()?;
+        let prepass = world
+            .get_resource::<PrepassPipeline>()?
+            .default_prepass_shader
+            .id();
+        let empty = &world
+            .get_resource::<PrepassViewBindGroup>()?
+            .empty_bind_group;
+        let mut covered = CoveredShadowCasters::default();
+        let mut selections = MainEntityHashMap::default();
+        let mut remaining = cuts.max_source_draws;
+        for offer in offers {
+            for choice in core::iter::once(&offer.primary).chain(offer.standby.iter()) {
+                let checks = choice.groups.iter().map(|g| g.sources.len()).sum::<usize>();
+                if checks > remaining {
+                    continue;
+                }
+                remaining -= checks;
+                let candidate = (|| {
+                    let mut sources = CoveredShadowCasters::default();
+                    let mut draws = Vec::new();
+                    let mut carrier = None;
+                    let mut stock_indices = 0u64;
+                    let mut proxy_indices = 0u64;
+                    for group in &choice.groups {
+                        let first = group.models.first()?;
+                        let material = inputs.materials.get(first.source.material.untyped())?;
+                        if !material.properties.shadows_enabled {
+                            return None;
+                        }
+                        match first.alpha {
+                            ForestDirectionalAlpha::Opaque
+                                if material.properties.alpha_mode == AlphaMode::Opaque => {}
+                            ForestDirectionalAlpha::Mask {
+                                image,
+                                texture,
+                                cutoff_bits,
+                            } => {
+                                let mask = material.standard_shadow_mask()?;
+                                let gpu =
+                                    world.get_resource::<RenderAssets<GpuImage>>()?.get(image)?;
+                                if mask.image != image
+                                    || mask.cutoff_bits != cutoff_bits
+                                    || gpu.texture.id() != texture
+                                    || material.standard_base_color_binding(allocators)?
+                                        != (gpu.texture_view.id(), gpu.sampler.id())
+                                {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
+                        }
+                        let mut bindings = Vec::new();
+                        for member in &group.sources {
+                            if covered.contains_key(&member.main)
+                                || sources.insert(member.main, member.render).is_some()
+                                || !visible.entity_pair_is_visible(member.render, member.main)
+                                || models.direct_shadow_source_with_poses(
+                                    member.main,
+                                    member.poses.as_ref()?,
+                                )? != member.source
+                                || inputs.material_instances.mesh_material(member.main)?
+                                    != member.source.material.untyped()
+                            {
+                                return None;
+                            }
+                            let StockShadowQueueResult::Ready(
+                                mut batch,
+                                bin,
+                                _,
+                                BinnedRenderPhaseType::UnbatchableMesh,
+                            ) = inputs.classify(member.main, specialized, layers)
+                            else {
+                                return None;
+                            };
+                            if bin.asset_id != member.source.mesh.untyped() {
+                                return None;
+                            }
+                            // Only compare against a current asset LOD map. A later per-view selector
+                            // retains the ordinary phase until it can publish its choices before Queue.
+                            let effective = match lods {
+                                Some(lods) => lods.queue_candidate(
+                                    stamp.view,
+                                    stamp.frame,
+                                    member.source.mesh,
+                                )?,
+                                None => member.source.mesh,
+                            };
+                            let mesh = meshes.get(effective)?;
+                            let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info
+                            else {
+                                return None;
+                            };
+                            stock_indices = stock_indices
+                                .checked_add(u64::from(count) * u64::from(member.source.members))?;
+                            let desc = pipelines.get_render_pipeline_descriptor(batch.pipeline);
+                            let binding = if batch.draw_function == commands.depth_only {
+                                empty
+                            } else if batch.draw_function == commands.material
+                                && models.bound_material_slot(member.main)
+                                    == Some(material.binding.slot)
+                            {
+                                inputs.material_instances.bind_group(
+                                    member.main,
+                                    inputs.materials,
+                                    allocators,
+                                )?
+                            } else {
+                                return None;
+                            };
+                            match first.alpha {
+                                ForestDirectionalAlpha::Opaque
+                                    if stock_rigid_depth_pipeline(desc, prepass)
+                                        && desc.primitive.cull_mode == Some(Face::Back) => {}
+                                ForestDirectionalAlpha::Mask { .. }
+                                    if batch.draw_function == commands.material
+                                        && batch.material_bind_group_index
+                                            == Some(material.binding.group.0)
+                                        && (matches!(
+                                            allocators.get(&TypeId::of::<StandardMaterial>())?,
+                                            MaterialBindGroupAllocator::Bindless(_)
+                                        ) == desc
+                                            .vertex
+                                            .shader_defs
+                                            .contains(&"BINDLESS".into()))
+                                        && PairedShadowCards::stock_mask_pipeline(desc)
+                                        && supported_shadow_raster(desc)
+                                        && desc.primitive.cull_mode == Some(Face::Back)
+                                        && crate::render::mesh::mask_vertex_offsets(mesh, desc)
+                                            .is_some() => {}
+                                _ => return None,
+                            }
+                            let pipeline = pipelines.get_render_pipeline(batch.pipeline)?;
+                            if !bindings
+                                .iter()
+                                .any(|(id, m, _, _)| *id == batch.pipeline && *m == effective)
+                            {
+                                bindings.push((batch.pipeline, effective, pipeline, binding));
+                            }
+                            if carrier.is_none() {
+                                batch.draw_function = command;
+                                carrier = Some(((member.render, member.main), batch, bin));
+                            }
+                        }
+                        for model in &group.models {
+                            let (group_binding, instances) = models.opaque_packet_rows(
+                                model.storage,
+                                &model.poses,
+                                model.source,
+                            )?;
+                            if instances.len() != model.canonical.row_count() as usize
+                                || models.bound_material_slot(model.storage)
+                                    != Some(material.binding.slot)
+                            {
+                                return None;
+                            }
+                            let geom = ShadowDrawGeometry::get(
+                                model.source.mesh,
+                                meshes,
+                                inputs.allocator,
+                            )?;
+                            let (mesh, vertex, index) = geom.stock_indexed()?;
+                            let RenderMeshBufferInfo::Indexed {
+                                count,
+                                index_format,
+                            } = mesh.buffer_info
+                            else {
+                                return None;
+                            };
+                            let end = index.range.start.checked_add(count)?;
+                            if count == 0
+                                || !count.is_multiple_of(3)
+                                || end > index.range.end
+                                || vertex.range.len() < mesh.vertex_count as usize
+                            {
+                                return None;
+                            }
+                            let &(pipeline_id, _, pipeline, binding) =
+                                bindings.iter().find(|(id, source, _, _)| {
+                                    let desc = pipelines.get_render_pipeline_descriptor(*id);
+                                    meshes.get(*source).is_some_and(|source| {
+                                        crate::render::mesh::compatible_static_layout(source, mesh)
+                                    }) && uses_cooked_positions(desc, &mesh.layout.0)
+                                        && (matches!(model.alpha, ForestDirectionalAlpha::Opaque)
+                                            || crate::render::mesh::mask_vertex_offsets(mesh, desc)
+                                                .is_some())
+                                })?;
+                            proxy_indices = proxy_indices
+                                .checked_add(u64::from(count) * u64::from(model.source.members))?;
+                            draws.push(Draw {
+                                pipeline_id,
+                                pipeline: pipeline.clone(),
+                                model: group_binding,
+                                material: binding.clone(),
+                                vertex: vertex.buffer.clone(),
+                                vertex_offset: u64::from(vertex.range.start)
+                                    .checked_mul(mesh.layout.0.layout().array_stride)?,
+                                index: index.buffer.clone(),
+                                format: index_format,
+                                indices: index.range.start..end,
+                                instances,
+                            });
+                        }
+                    }
+                    let (pair, batch, bin) = carrier?;
+                    (draws.len() < sources.len() && proxy_indices < stock_indices).then_some((
+                        sources,
+                        Selection {
+                            carrier: pair,
+                            batch,
+                            bin,
+                            draws,
+                            receipt: choice.receipt.clone(),
+                            issued: AtomicBool::new(false),
+                        },
+                    ))
+                })();
+                if let Some((sources, selection)) = candidate {
+                    covered.extend(sources);
+                    selections.insert(selection.carrier.1, selection);
+                    break;
+                }
+            }
+        }
+        (!selections.is_empty()).then(|| View {
+            frame: stamp.frame,
+            committed: false,
+            covered: Arc::new(covered),
+            selections,
+        })
+    }
+}
+
+/// A regular non-mesh phase item can own several indexed ranges. Only the
+/// stock view binding and its dynamic offset depend on post-queue preparation.
+pub(crate) struct DrawQueuedDirectionalForest;
+impl RenderCommand<Shadow> for DrawQueuedDirectionalForest {
+    type Param = (
+        SRes<QueuedDirectionalForest>,
+        SRes<PrepassViewBindGroup>,
+        SRes<FrameCount>,
+    );
+    type ViewQuery = (Entity, &'static ViewUniformOffset);
+    type ItemQuery = ();
+
+    fn render<'w>(
+        item: &Shadow,
+        (view, offset): (Entity, &'w ViewUniformOffset),
+        _: Option<()>,
+        (plans, prepass, frame): SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let Some(selection) = plans
+            .into_inner()
+            .committed(view, frame.0)
+            .and_then(|plan| plan.selections.get(&item.main_entity()))
+            .filter(|s| s.carrier.0 == item.entity())
+        else {
+            return RenderCommandResult::Skip;
+        };
+        let prepass = prepass.into_inner();
+        let Some(view_group) = prepass.no_motion_vectors.as_ref() else {
+            return RenderCommandResult::Skip;
+        };
+        pass.with_forest_proxy_draws(|pass| {
+            for draw in &selection.draws {
+                pass.set_item_pipeline(draw.pipeline_id, &draw.pipeline);
+                pass.set_bind_group(0, view_group, &[offset.offset]);
+                pass.set_bind_group(1, &prepass.empty_bind_group, &[]);
+                pass.set_bind_group(2, &draw.model, &[]);
+                pass.set_bind_group(3, &draw.material, &[]);
+                pass.set_vertex_buffer(0, draw.vertex.slice(draw.vertex_offset..));
+                pass.set_index_buffer(draw.index.slice(..), draw.format);
+                pass.draw_indexed(draw.indices.clone(), 0, draw.instances.clone());
+            }
+        });
+        selection.issued.store(true, Ordering::Release);
+        RenderCommandResult::Success
+    }
+}

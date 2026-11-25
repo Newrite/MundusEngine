@@ -141,11 +141,11 @@ pub(crate) fn install(
     terrain_omission: bool,
     cull_receivers: bool,
 ) {
-    configure_lod_schedule(
-        app.sub_app_mut(RenderApp),
-        policy.primary_c3_lod_before_queue,
-    );
+    let spatial_shadows = app.world().get_resource::<crate::config::ExteriorView>()
+        .and_then(|view| view.shadows).is_some_and(|shadows| shadows.forest_hlod.is_some());
+    configure_lod_schedule(app.sub_app_mut(RenderApp), policy.primary_c3_lod_before_queue || spatial_shadows);
     if terrain_omission {
+        app.sub_app_mut(RenderApp).insert_resource(bevy::pbr::LateDirectionalShadowRefinement);
         depth_probe::install_terrain_omission(app);
     }
     depth_probe::install(app);
@@ -164,6 +164,7 @@ pub(crate) fn install(
         .filter(|_| cull_receivers)
     {
         app.sub_app_mut(RenderApp)
+            .insert_resource(bevy::pbr::LateDirectionalShadowRefinement)
             .insert_resource(near_receiver::NearReceiverRefinement::new(refinement))
             .add_systems(
                 Render,
@@ -176,6 +177,7 @@ pub(crate) fn install(
         .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
     if policy.far_cascade_lods {
         app.sub_app_mut(RenderApp)
+            .add_systems(Render, prepare_main_far.in_set(SelectPrimaryShadowLod).after(prepare))
             .add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
     }
     if policy.has_paired_mask() {
@@ -210,6 +212,7 @@ pub(crate) fn install(
         })
         .init_resource::<StaticMeshShadowLods>()
         .add_systems(ExtractSchedule, extract.in_set(ExtractShadowCandidates));
+    app.sub_app_mut(RenderApp).world_mut().resource_mut::<StaticMeshShadowLods>().register_directional_selector();
 }
 
 fn extract(
@@ -610,6 +613,20 @@ fn scissored_mirror_c3(
     Some((view, rect))
 }
 
+fn prepare_main_far(
+    world: &mut World,
+    cameras: &mut QueryState<ShadowCamera<'static>, With<ExtractedCamera>>,
+) {
+    world.resource_scope(|world, mut choices: Mut<StaticMeshShadowLods>| {
+        let c = world.resource::<Candidates>();
+        let Some((main, sun)) = c.camera_sun else { return };
+        if c.assets.is_empty() { return; }
+        if let Some(camera) = cameras.iter(world).find(|(_, view, _, _)| owns_camera(view.retained_view_entity, main)) {
+            select_far_cascades(world, c, &mut choices, camera, sun, 2..=2);
+        }
+    });
+}
+
 fn prepare_far(
     world: &mut World,
     cameras: &mut QueryState<ShadowCamera<'static>, With<ExtractedCamera>>,
@@ -629,20 +646,19 @@ fn prepare_far(
         else {
             return;
         };
-        let mirror = linked_mirror_camera(world, main, main_view.0, mirrors);
-        let meshes = world.resource::<RenderAssets<RenderMesh>>();
-        let allocator = world.resource::<MeshAllocator>();
-        for (camera, indices) in [(Some(main_view), 2..=2), (mirror, 2..=3)] {
-            let Some(camera) = camera else {
-                continue;
-            };
-            for (view, texel) in far_cascades(world, camera, sun, indices) {
-                if choices.add_view(view) {
-                    select_view(c, &mut choices, view, texel, meshes, allocator);
-                }
-            }
+        if let Some(mirror) = linked_mirror_camera(world, main, main_view.0, mirrors) {
+            select_far_cascades(world, c, &mut choices, mirror, sun, 2..=3);
         }
     });
+}
+
+fn select_far_cascades(world: &World, c: &Candidates, choices: &mut StaticMeshShadowLods,
+    camera: ShadowCamera<'_>, sun: Entity, indices: std::ops::RangeInclusive<u32>) {
+    let meshes = world.resource::<RenderAssets<RenderMesh>>();
+    let allocator = world.resource::<MeshAllocator>();
+    for (view, texel) in far_cascades(world, camera, sun, indices) {
+        if choices.add_view(view) { select_view(c, choices, view, texel, meshes, allocator); }
+    }
 }
 
 fn far_cascades<'w>(

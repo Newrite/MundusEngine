@@ -209,6 +209,7 @@ pub(crate) fn compatible_static_layout(original: &RenderMesh, alternate: &Render
 /// before shadow diagnostics and draws read the same immutable resources.
 #[derive(Resource, Default)]
 pub struct StaticMeshShadowLods {
+    directional_selector: bool,
     frame: Option<u32>,
     primary: Option<Entity>,
     view_slots: EntityHashMap<usize>,
@@ -218,6 +219,16 @@ pub struct StaticMeshShadowLods {
 }
 
 impl StaticMeshShadowLods {
+    /// A directional selector will publish this frame's geometry, possibly
+    /// after queueing. A local-light-only installation uses stock directional meshes.
+    pub fn register_directional_selector(&mut self) {
+        self.directional_selector = true;
+    }
+
+    pub(crate) fn queue_candidate(&self, view: Entity, frame: u32, source: AssetId<Mesh>) -> Option<AssetId<Mesh>> {
+        if self.directional_selector { self.current_candidate(view, frame, source) } else { Some(source) }
+    }
+
     /// This frame's primary cascade, also used by the paired-card diagnostics.
     pub fn prepared_view(&self) -> Option<Entity> {
         self.primary
@@ -232,6 +243,7 @@ impl StaticMeshShadowLods {
 
     /// Discard last frame's eligibility, including when a camera or demand disappears.
     pub fn begin(&mut self, frame: u32, view: Option<Entity>) {
+        self.directional_selector |= view.is_some();
         for targets in &mut self.view_targets[..self.view_slots.len()] {
             targets.meshes.clear();
             targets.groups.clear();
@@ -530,6 +542,23 @@ fn refinement_references(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_requires_fresh_directional_choices_only_when_a_selector_owns_them() {
+        let mut world = World::new();
+        let eye = world.spawn_empty().id();
+        let mirror = world.spawn_empty().id();
+        let source = AssetId::default();
+        let mut lods = StaticMeshShadowLods::default();
+        lods.begin_if_needed(7);
+        assert_eq!(lods.queue_candidate(eye, 8, source), Some(source));
+        lods.register_directional_selector();
+        assert_eq!(lods.queue_candidate(eye, 8, source), None);
+        lods.begin(8, Some(eye));
+        assert_eq!(lods.queue_candidate(eye, 8, source), Some(source));
+        assert_eq!(lods.queue_candidate(mirror, 8, source), None);
+        assert_eq!(lods.queue_candidate(eye, 9, source), None);
+    }
 
     #[test]
     fn local_group_refinement_requires_the_same_current_source_and_material() {

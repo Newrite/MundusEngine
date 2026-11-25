@@ -22,6 +22,11 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+#[path = "forest_directional_queue.rs"]
+mod queue;
+pub use queue::{LateDirectionalShadowRefinement, QueuedDirectionalForest};
+pub(crate) use queue::DrawQueuedDirectionalForest;
+
 /// Shared model storage, equivalent to the current ordinary canonical rows.
 pub struct ForestDirectionalModel {
     /// Stable authored mesh variant and material content witness for sampled comparisons.
@@ -263,6 +268,10 @@ impl ForestDirectionalCuts {
                 let Some(stamp) = ShadowOverlayView::current(world, view) else {
                     continue;
                 };
+                if world.get_resource::<QueuedDirectionalForest>()
+                    .is_some_and(|plans| plans.committed(view, stamp.frame).is_some()) {
+                    continue;
+                }
                 if world
                     .get_resource::<crate::ShadowMaskBypass>()
                     .is_some_and(|bypass| bypass.view == Some(stamp.retained))
