@@ -156,9 +156,15 @@ impl LightPose {
     }
 
     fn interpolate(self, goal: Self, t: f32) -> (Transform, f32) {
-        let translation =
-            Vec3::from_array(self.translation).lerp(Vec3::from_array(goal.translation), t);
-        let rotation = Quat::from_array(self.rotation).slerp(Quat::from_array(goal.rotation), t);
+        let translation = Vec3::from_array(self.translation)
+            .lerp_monotonic(Vec3::from_array(goal.translation), t);
+        let rotation = if self.rotation == goal.rotation || t == 0. {
+            Quat::from_array(self.rotation)
+        } else if t == 1. {
+            Quat::from_array(goal.rotation)
+        } else {
+            Quat::from_array(self.rotation).slerp(Quat::from_array(goal.rotation), t)
+        };
         let range = self.range_meters + (goal.range_meters - self.range_meters) * t;
         (
             Transform::from_translation(translation).with_rotation(rotation),
@@ -541,7 +547,7 @@ fn drive(mut commands: Commands, mut route: ResMut<Route>, mut scene: Scene) {
     let from = &route.fixture.steps[route.index.saturating_sub(1)];
     let (point, point_range) = from.point.interpolate(step.point, t);
     let (spot, spot_range) = from.spot.interpolate(step.spot, t);
-    let caster = Vec3::from_array(from.caster).lerp(Vec3::from_array(step.caster), t);
+    let caster = Vec3::from_array(from.caster).lerp_monotonic(Vec3::from_array(step.caster), t);
     if let Ok((_, _, _, mut pose, mut light)) = scene.points.get_mut(owners.lights[0]) {
         pose.set_if_neq(point);
         if light.range != point_range {
@@ -565,6 +571,21 @@ fn drive(mut commands: Commands, mut route: ResMut<Route>, mut scene: Scene) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mover_only_motion_leaves_the_light_projection_bit_exact() {
+        let pose = LightPose {
+            translation: [-6., 4.6, 1.3],
+            rotation: Quat::from_rotation_y(0.37).to_array(),
+            range_meters: 18.,
+        };
+        for tick in 0..=60 {
+            let (transform, range) = pose.interpolate(pose, tick as f32 / 60.);
+            assert_eq!(transform.translation.to_array(), pose.translation);
+            assert_eq!(transform.rotation.to_array(), pose.rotation);
+            assert_eq!(range, pose.range_meters);
+        }
+    }
 
     #[test]
     fn local_shadow_motion_observers_have_disjoint_actor_queries() {

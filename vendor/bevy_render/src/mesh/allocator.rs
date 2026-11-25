@@ -395,6 +395,8 @@ pub struct MeshAllocator {
     general_vertex_slabs_supported: bool,
     // Includes uploads that reuse the same buffer and address.
     content_generation: u64,
+    // Last upload of each resident mesh, including in-place replacement at the same address.
+    mesh_uploads: HashMap<AssetId<Mesh>, u64>,
     // Changes when removals or growth may make more backed space available.
     allocation_generation: u64,
 }
@@ -643,6 +645,7 @@ impl FromWorld for MeshAllocator {
             slab_allocator,
             general_vertex_slabs_supported,
             content_generation: 1,
+            mesh_uploads: Default::default(),
             allocation_generation: 1,
         }
     }
@@ -861,6 +864,13 @@ impl MeshAllocator {
     pub fn content_generation(&self) -> Option<u64> {
         (self.content_generation < u64::MAX && self.slab_allocator.extra_buffer_usages.is_empty())
             .then_some(self.content_generation)
+    }
+
+    /// Generation in which this mesh's current contents were uploaded. External buffer writers
+    /// or an exhausted generation counter prevent certification.
+    pub fn mesh_content_generation(&self, mesh: AssetId<Mesh>) -> Option<u64> {
+        self.content_generation()?;
+        self.mesh_uploads.get(&mesh).copied()
     }
 
     /// Current nonempty buffers for which the mesh is the sole occupant.
@@ -1161,6 +1171,7 @@ impl MeshAllocator {
         self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
         #[cfg(feature = "morph")]
         self.copy_mesh_morph_target_data(mesh_id, mesh, render_device, render_queue);
+        self.mesh_uploads.insert(*mesh_id, self.content_generation);
     }
 
     /// Copies vertex array data from a mesh into the appropriate spot in the
@@ -1296,6 +1307,7 @@ impl MeshAllocator {
             .chain(extracted_meshes.added.iter());
 
         for mesh_id in meshes_to_free {
+            self.mesh_uploads.remove(mesh_id);
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Metadata));
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
@@ -1450,6 +1462,7 @@ mod tests {
             slab_allocator: SlabAllocator::new(),
             general_vertex_slabs_supported,
             content_generation: 1,
+            mesh_uploads: Default::default(),
             allocation_generation: 1,
         }
     }
@@ -1995,6 +2008,36 @@ mod tests {
         let mut extracted_meshes = extracted_mesh(id, mesh);
         extracted_meshes.modified.insert(id);
         extracted_meshes
+    }
+
+    #[test]
+    fn only_uploads_to_the_selected_mesh_change_its_content_certificate() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = mesh_allocator(true);
+        let mut layouts = MeshVertexBufferLayouts::default();
+        let mut upload = |allocator: &mut MeshAllocator,
+                          extracted: &ExtractedAssets<RenderMesh>| {
+            allocator.content_generation += 1;
+            allocator.allocate_meshes(
+                &MeshAllocatorSettings::default(),
+                extracted,
+                &mut layouts,
+                &device,
+                &queue,
+            );
+        };
+        let caster = mesh_id(1);
+        let source = extracted_mesh(caster, test_mesh());
+        upload(&mut allocator, &source);
+        let before = allocator.mesh_content_generation(caster).unwrap();
+        upload(&mut allocator, &extracted_mesh(mesh_id(2), test_mesh()));
+        assert_eq!(allocator.mesh_content_generation(caster), Some(before));
+        allocator.free_meshes(&source);
+        assert_eq!(allocator.mesh_content_generation(caster), None);
+        upload(&mut allocator, &source);
+        assert_ne!(allocator.mesh_content_generation(caster).unwrap(), before);
+        allocator.slab_allocator.extra_buffer_usages |= BufferUsages::STORAGE;
+        assert_eq!(allocator.mesh_content_generation(caster), None);
     }
 
     /// `free_meshes` must release meshes that are merely being re-extracted, not

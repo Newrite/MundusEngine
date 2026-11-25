@@ -351,6 +351,23 @@ struct Capture {
     group_draws: Arc<Mutex<DrawLog>>,
 }
 
+/// A request stays observable across extracts until its asynchronous receiver readback arrives.
+#[derive(Default)]
+struct ColdRequest {
+    id: Option<u64>,
+    views: bevy::ecs::entity::EntityHashSet,
+}
+
+impl ColdRequest {
+    fn first(&mut self, id: u64, view: Entity) -> bool {
+        if self.id != Some(id) {
+            self.id = Some(id);
+            self.views.clear();
+        }
+        self.views.insert(view)
+    }
+}
+
 pub(super) fn install(app: &mut App, inbox: Inbox) {
     let owns_recorder = !app.is_plugin_added::<RenderDiagnosticsPlugin>();
     if owns_recorder {
@@ -485,8 +502,9 @@ fn observe(
     mesh_instances: Res<RenderMeshInstances>,
     model_rows: Res<StaticMeshInstanceBuffers>,
     mixed: Option<Res<MixedLocalShadowSeeds>>,
+    mut cold: Local<ColdRequest>,
 ) {
-    let Some((_, _, owners)) = capture.tag else {
+    let Some((request, _, owners)) = capture.tag else {
         return;
     };
     capture.preprocessing = match preprocess.max_supported_mode {
@@ -549,7 +567,10 @@ fn observe(
             .mixed_build
             .is_some_and(|request| request.matches(kind, face))
             && mixed.is_some();
-        if requested_build && let Some(mixed) = mixed.as_deref() {
+        if requested_build
+            && cold.first(request, entity)
+            && let Some(mixed) = mixed.as_deref()
+        {
             mixed.request_build(entity);
         }
         capture.prepared.push(Phase {
@@ -722,6 +743,19 @@ fn local_intervals(spans: &RawGpuSpans, prepared: &[Phase], build: bool) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_extracts_force_each_prepared_view_once_per_receiver_request() {
+        let mut world = World::new();
+        let first = world.spawn_empty().id();
+        let second = world.spawn_empty().id();
+        let mut cold = ColdRequest::default();
+        assert!(cold.first(7, first));
+        assert!(cold.first(7, second));
+        assert!(!cold.first(7, first));
+        assert!(!cold.first(7, second));
+        assert!(cold.first(8, first));
+    }
 
     #[test]
     fn local_shadow_motion_requires_mapped_frame_and_one_valid_interval_per_view() {

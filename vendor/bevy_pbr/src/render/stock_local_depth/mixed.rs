@@ -539,7 +539,6 @@ mod tests {
             clip_from_view: [0; 16],
             viewport: [0, 0, 32, 32],
             layers: RenderLayers::default(),
-            mesh_generation: 5,
         };
         let mut stamp = Stamp {
             projection,

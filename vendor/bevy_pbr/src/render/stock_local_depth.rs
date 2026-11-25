@@ -110,7 +110,6 @@ struct Projection {
     clip_from_view: [u32; 16],
     viewport: [u32; 4],
     layers: RenderLayers,
-    mesh_generation: u64,
 }
 
 struct Cached {
@@ -223,15 +222,17 @@ impl StockLocalDepth {
         if !world_from_view.is_finite() || !view.clip_from_view.is_finite() {
             return None;
         }
+        // Each full caster carries its own upload and each compact caster its product certificate.
+        // The allocator's external-write opt-out still applies to this exact-depth proof.
+        world
+            .get_resource::<MeshAllocator>()?
+            .content_generation()?;
         let projection = Projection {
             retained: view.retained_view_entity,
             world_from_view: world_from_view.to_cols_array().map(f32::to_bits),
             clip_from_view: view.clip_from_view.to_cols_array().map(f32::to_bits),
             viewport: view.viewport.to_array(),
             layers: world.get::<RenderLayers>(entity)?.clone(),
-            mesh_generation: world
-                .get_resource::<MeshAllocator>()?
-                .content_generation()?,
         };
         Some(projection)
     }
@@ -387,7 +388,6 @@ mod tests {
             clip_from_view: [1; 16],
             viewport: [0, 0, 64, 64],
             layers: RenderLayers::default(),
-            mesh_generation: 4,
         };
         let stock = StockLocalDepth::new(TextureId::new(), 5);
         let mut inputs = LayerInputs::default();

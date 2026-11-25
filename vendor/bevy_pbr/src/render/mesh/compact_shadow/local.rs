@@ -23,6 +23,7 @@ pub struct ReadyCompactShadow {
 pub enum LocalShadowGeometry {
     Full {
         mesh: AssetId<Mesh>,
+        upload: Option<u64>,
         pipeline: RenderPipelineId,
         vertex_buffer: BufferId,
         vertices: Range<u32>,
@@ -35,10 +36,15 @@ pub enum LocalShadowGeometry {
 }
 
 impl LocalShadowGeometry {
-    fn full(geometry: &ShadowDrawGeometry, pipeline: RenderPipelineId) -> Option<Self> {
+    fn full(
+        geometry: &ShadowDrawGeometry,
+        pipeline: RenderPipelineId,
+        allocator: &MeshAllocator,
+    ) -> Option<Self> {
         let indexed = geometry.prepared_indexed()?;
         Some(Self::Full {
             mesh: geometry.id,
+            upload: allocator.mesh_content_generation(geometry.id),
             pipeline,
             vertex_buffer: indexed.vertex.buffer.id(),
             vertices: indexed.vertex.range.clone(),
@@ -189,7 +195,9 @@ impl CompactShadowGeometry {
             }
             LocalShadowGeometry::Full { .. } => {
                 let pipeline = pipelines.get_render_pipeline(choice.batch.pipeline)?;
-                if LocalShadowGeometry::full(&geometry, pipeline.id())? != choice.effective {
+                if LocalShadowGeometry::full(&geometry, pipeline.id(), allocator)?
+                    != choice.effective
+                {
                     return None;
                 }
             }
@@ -365,7 +373,7 @@ impl PrepareLocalShadowGeometry<'_, '_> {
         {
             return;
         }
-        let Some(full) = LocalShadowGeometry::full(&geometry, stock.id()) else {
+        let Some(full) = LocalShadowGeometry::full(&geometry, stock.id(), allocator) else {
             return;
         };
         let Some(generation) = groups.depth_generation(main) else {
@@ -406,6 +414,10 @@ impl PrepareLocalShadowGeometry<'_, '_> {
                 .pipelines
                 .get_render_pipeline_descriptor(batch.pipeline);
             if matches!(material.properties.alpha_mode, AlphaMode::Opaque)
+                && !matches!(
+                    choice.effective,
+                    LocalShadowGeometry::Full { upload: None, .. }
+                )
                 && groups.partition_draws(main).is_none()
                 && compatible_static_layout(geometry.mesh, geometry.mesh)
                 && crate::render::shadow_tile_overlay::stock_rigid_depth_pipeline(
@@ -446,6 +458,7 @@ mod tests {
             },
             effective: LocalShadowGeometry::Full {
                 mesh: source.mesh,
+                upload: Some(1),
                 pipeline: RenderPipelineId::new(),
                 vertex_buffer: BufferId::new(),
                 vertices: 0..5,
@@ -526,6 +539,14 @@ mod tests {
         current = old.clone();
         current.source.members += 1;
         assert!(!old.same_depth(&current));
+        current = old.clone();
+        if let LocalShadowGeometry::Full { upload, .. } = &mut current.effective {
+            *upload = Some(2);
+        }
+        assert!(
+            !old.same_depth(&current),
+            "same physical address, different mesh bytes"
+        );
     }
 
     #[test]
