@@ -427,6 +427,8 @@ impl Plugin for MaterialsPlugin {
                             .in_set(RenderSystems::Specialize)
                             .after(prepare_lights),
                         queue_shadows.in_set(RenderSystems::QueueMeshes),
+                        ForestDirectionalCuts::mark_model_owned_rows
+                            .in_set(RenderSystems::PrepareResources),
                     ),
                 );
         }

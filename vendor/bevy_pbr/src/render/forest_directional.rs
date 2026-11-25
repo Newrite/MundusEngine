@@ -4,8 +4,8 @@
 use super::*;
 use crate::render::light::{StockShadowQueue, StockShadowQueueResult};
 use crate::{
-    CoveredShadowCasters, PreparedMaskedShadowDraw, SpecializedShadowMaterialPipelineCache,
-    StaticMeshCanonicalRows, StaticMeshStockRoster,
+    CoveredShadowCasters, PreparedMaskedShadowDraw, ShadowBinKey,
+    SpecializedShadowMaterialPipelineCache, StaticMeshCanonicalRows, StaticMeshStockRoster,
 };
 use bevy_camera::visibility::RenderLayers;
 use bevy_image::Image;
@@ -226,6 +226,84 @@ impl ForestDirectionalCuts {
         self.offers = offers;
     }
 
+    fn offers_for(
+        &self,
+        view: RetainedViewEntity,
+        clip_from_world: [u32; 16],
+    ) -> impl Iterator<Item = &ForestDirectionalOffer> {
+        self.offers.iter().filter(move |offer| {
+            Some(offer.eye) == view.auxiliary_entity
+                && offer.sun == view.main_entity
+                && offer.cascade == view.subview_index
+                && offer.clip_from_world == clip_from_world
+        })
+    }
+
+    /// The original remains in its stock bin and can still issue its own model
+    /// range if the HLOD cut is refused. Neither draw reads a generated row.
+    pub(crate) fn mark_model_owned_rows(world: &mut World) {
+        if world
+            .get_resource::<Self>()
+            .is_none_or(|cuts| cuts.offers.is_empty())
+        {
+            return;
+        }
+        let mut views = world
+            .query_filtered::<Entity, (With<DirectionalShadowLayer>, Without<MotionVectorPrepass>)>(
+            );
+        world.resource_scope(|world, mut phases: Mut<ViewBinnedRenderPhases<Shadow>>| {
+            let Some(commands) = StockCommands::get(world) else {
+                return;
+            };
+            let Some(models) = world.get_resource::<StaticMeshInstanceBuffers>() else {
+                return;
+            };
+            let cuts = world.resource::<Self>();
+            for view in views.iter(world) {
+                let Some(stamp) = ShadowOverlayView::current(world, view) else {
+                    continue;
+                };
+                if world
+                    .get_resource::<crate::ShadowMaskBypass>()
+                    .is_some_and(|bypass| bypass.view == Some(stamp.retained))
+                {
+                    continue;
+                }
+                let Some(phase) = phases.get_mut(&stamp.retained) else {
+                    continue;
+                };
+                let sources = cuts
+                    .offers_for(stamp.retained, stamp.clip_from_world)
+                    .flat_map(|offer| core::iter::once(&offer.primary).chain(offer.standby.iter()))
+                    .flat_map(|selection| selection.groups.iter())
+                    .flat_map(|group| group.sources.iter())
+                    .take(cuts.max_source_draws);
+                for member in sources {
+                    let Some(poses) = &member.poses else {
+                        continue;
+                    };
+                    if !models.matches_cooked_poses(member.main, poses)
+                        || models.local_group_source(member.main)
+                            != Some((member.source.mesh, member.source.material))
+                    {
+                        continue;
+                    }
+                    let Some(batch) = phase.queued_batch(member.main).filter(|batch| {
+                        batch.draw_function == commands.depth_only
+                            || batch.draw_function == commands.material
+                    }) else {
+                        continue;
+                    };
+                    let batch = batch.clone();
+                    let bin = ShadowBinKey {
+                        asset_id: member.source.mesh.untyped(),
+                    };
+                    phase.mark_model_owned_direct(&batch, &bin, member.main, member.render);
+                }
+            }
+        });
+    }
+
     pub(in crate::render) fn prepare<'w>(
         &'w self,
         world: &'w World,
@@ -247,18 +325,7 @@ impl ForestDirectionalCuts {
             return None;
         }
         let retained = stamp.retained;
-        let camera = retained.auxiliary_entity?;
-        let clip = stamp.clip_from_world;
-        let mut offers = self
-            .offers
-            .iter()
-            .filter(move |offer| {
-                offer.eye == camera
-                    && offer.sun == retained.main_entity
-                    && offer.cascade == retained.subview_index
-                    && offer.clip_from_world == clip
-            })
-            .peekable();
+        let mut offers = self.offers_for(retained, stamp.clip_from_world).peekable();
         offers.peek()?;
         let started = Instant::now();
         let LightEntity::Directional { light_entity, .. } = world.get::<LightEntity>(view)? else {
@@ -441,6 +508,7 @@ impl ForestDirectionalCuts {
         tracing::debug!(frame = prepared.stamp.frame, ?prepared.stamp.retained,
             candidates, checked_stock_draws = prepared.checks,
             admitted = prepared.receipts.len(), prepare_us = prepared.prepare_us,
+            model_owned_rows = phase.model_owned_direct_count(),
             "directional forest preparation");
         (!prepared.draws.is_empty()).then_some(prepared)
     }
