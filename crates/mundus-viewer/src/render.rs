@@ -1,11 +1,11 @@
 pub(crate) mod alpha_mask_proof;
-pub(crate) mod shadow_fragment_proof;
 pub(crate) mod atmosphere_proof;
 pub(crate) mod gpu_frame_timing;
 pub(crate) mod lighting;
 pub(crate) mod local_spot_shadows;
-pub(crate) mod shadow_lod;
 pub(crate) mod scene_probe;
+pub(crate) mod shadow_fragment_proof;
+pub(crate) mod shadow_lod;
 #[cfg(feature = "tracy")]
 pub(crate) mod turn_probe;
 pub(crate) mod viewport_depth;
@@ -80,37 +80,17 @@ impl Plugin for PortalRenderer {
         let render_app = app.sub_app_mut(RenderApp);
         render_app.insert_resource(bevy::pbr::ReuseStandardMaterialSpecializations);
         render_app.insert_resource(SkipUnusedSkinnedMeshBindGroups);
-        if std::env::var("MUNDUS_AO_TILED_RECONSTRUCTION").as_deref() == Ok("1") {
-            render_app.insert_resource(bevy::pbr::TileDepthAoReconstructionGuides);
-        }
-        if std::env::var("MUNDUS_AO_INCLUSIVE_TIMING_PROBE").as_deref() == Ok("1") {
-            render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::AmbientOcclusionAndNormalConsumers);
-            info!("frozen ambient occlusion and normal consumer timing probe enabled");
-        } else if std::env::var("MUNDUS_AO_SHADING_TIMING_PROBE").as_deref() == Ok("1") {
-            render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::AmbientOcclusion);
-            info!("frozen ambient occlusion shading timing probe enabled");
-            if std::env::var("MUNDUS_AO_REPLAY_CONTROL").as_deref() == Ok("1") {
-                render_app.insert_resource(bevy::pbr::AoReplayControl);
-                info!("frozen ambient occlusion replay control enabled");
-            }
-        } else if std::env::var("MUNDUS_CONTACT_FORWARD_TIMING_PROBE").as_deref() == Ok("1") {
-            render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::ContactShadows);
-            info!("frozen forward and transparent contact timing probe enabled");
-        } else if std::env::var("MUNDUS_CONTACT_TIMING_PROBE").as_deref() == Ok("1") {
-            render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::DeferredContactTrace);
-            info!("frozen deferred contact timing probe enabled");
-        }
-        if std::env::var("MUNDUS_AO_NORMAL_PREPASS_TIMING_PROBE").as_deref() == Ok("1") {
-            bevy::pbr::install_normal_prepass_timing(render_app);
-            info!("frozen normal prepass timing probe enabled");
-        }
+        lighting::configure_screen_space_probes(render_app);
         render_app.add_systems(
             ExtractSchedule,
             (
                 stream::gpu_readiness.after(bevy::pbr::extract_skins),
-                crate::texture::observe_gpu.after(bevy::render::render_asset::AssetExtractionSystems),
-                crate::geometry::observe_gpu.after(bevy::render::render_asset::AssetExtractionSystems),
-                crate::terrain::observe_gpu.after(bevy::render::render_asset::AssetExtractionSystems),
+                crate::texture::observe_gpu
+                    .after(bevy::render::render_asset::AssetExtractionSystems),
+                crate::geometry::observe_gpu
+                    .after(bevy::render::render_asset::AssetExtractionSystems),
+                crate::terrain::observe_gpu
+                    .after(bevy::render::render_asset::AssetExtractionSystems),
             ),
         );
     }

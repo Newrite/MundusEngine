@@ -1,4 +1,5 @@
 use bevy::{
+    app::SubApp,
     core_pipeline::prepass::{DepthPrepass, NormalPrepass},
     light::ShadowFilteringMethod,
     pbr::{
@@ -28,6 +29,34 @@ pub(crate) enum LightingSupport {
 
 #[derive(Resource)]
 pub(crate) struct PreferDepthAoNormals;
+
+pub(super) fn configure_screen_space_probes(render_app: &mut SubApp) {
+    if std::env::var("MUNDUS_AO_TILED_RECONSTRUCTION").as_deref() == Ok("1") {
+        render_app.insert_resource(bevy::pbr::TileDepthAoReconstructionGuides);
+    }
+    if std::env::var("MUNDUS_AO_INCLUSIVE_TIMING_PROBE").as_deref() == Ok("1") {
+        render_app
+            .insert_resource(bevy::pbr::ScreenSpaceTimingProbe::AmbientOcclusionAndNormalConsumers);
+        info!("frozen ambient occlusion and normal consumer timing probe enabled");
+    } else if std::env::var("MUNDUS_AO_SHADING_TIMING_PROBE").as_deref() == Ok("1") {
+        render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::AmbientOcclusion);
+        info!("frozen ambient occlusion shading timing probe enabled");
+        if std::env::var("MUNDUS_AO_REPLAY_CONTROL").as_deref() == Ok("1") {
+            render_app.insert_resource(bevy::pbr::AoReplayControl);
+            info!("frozen ambient occlusion replay control enabled");
+        }
+    } else if std::env::var("MUNDUS_CONTACT_FORWARD_TIMING_PROBE").as_deref() == Ok("1") {
+        render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::ContactShadows);
+        info!("frozen forward and transparent contact timing probe enabled");
+    } else if std::env::var("MUNDUS_CONTACT_TIMING_PROBE").as_deref() == Ok("1") {
+        render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::DeferredContactTrace);
+        info!("frozen deferred contact timing probe enabled");
+    }
+    if std::env::var("MUNDUS_AO_NORMAL_PREPASS_TIMING_PROBE").as_deref() == Ok("1") {
+        bevy::pbr::install_normal_prepass_timing(render_app);
+        info!("frozen normal prepass timing probe enabled");
+    }
+}
 
 pub(super) fn initialize_support(app: &mut App) {
     let support =

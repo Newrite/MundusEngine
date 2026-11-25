@@ -54,7 +54,6 @@ use wgpu::util::DeviceExt;
 
 #[path = "tile_restore_c2.rs"]
 mod c2;
-#[allow(unused_imports, reason = "early C2 consumer integrates separately")]
 pub(super) use c2::{C2AtlasDemand, C2Eye, View as C2View};
 
 type Status<T> = Result<T, Box<dyn Error>>;
@@ -326,7 +325,6 @@ enum Phase {
 }
 
 /// The physical texture identifies the one successful restore generation.
-#[allow(dead_code, reason = "the early consumer integrates separately")]
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct RestoredAtlasKey {
     eye: Entity,
@@ -336,24 +334,19 @@ pub(super) struct RestoredAtlasKey {
     pub(super) revision: Option<NonZeroU64>,
 }
 
-#[allow(dead_code, reason = "the early consumer integrates separately")]
 pub(super) struct RestoredAtlas<'a> {
     pub(super) key: RestoredAtlasKey,
-    pub(super) source: &'a ShadowPageSource,
     pub(super) identity: &'a AtlasIdentity,
     pub(super) grid: &'a Arc<TileGrid>,
-    pub(super) layers: usize,
     pub(super) atlas_bytes: u64,
 }
 
-#[allow(dead_code, reason = "the early consumer integrates separately")]
 pub(super) struct RestoredCasterSource {
     pub(super) source: ShadowPageSource,
     pub(super) mesh_slots: BTreeSet<usize>,
     pub(super) alpha_slots: Arc<BTreeSet<usize>>,
 }
 
-#[allow(dead_code, reason = "the early consumer integrates separately")]
 pub(super) struct RestoredProof<'a> {
     pub(super) eye: Entity,
     pub(super) room: Entity,
@@ -363,7 +356,6 @@ pub(super) struct RestoredProof<'a> {
     pub(super) placements: &'a Arc<PlacementPages>,
 }
 
-#[allow(dead_code, reason = "the early consumer integrates separately")]
 impl Restore {
     pub(super) fn shadow_tail_retention_bytes(&self) -> Option<NonZeroU64> {
         self.config.shadow_tail_retention_bytes
@@ -378,7 +370,6 @@ impl Restore {
         self.proof(caster, atlas.texture_id())
     }
 
-    #[allow(dead_code, reason = "early C2 consumer integrates separately")]
     pub(super) fn c2_proof_source(&self) -> Option<RestoredProof<'_>> {
         let Phase::C2(working) = &self.phase else {
             return None;
@@ -430,6 +421,8 @@ impl Restore {
             return None;
         };
         let proof = self.proof_source()?;
+        // C3 publishes a whole atlas. Pending GPU work cannot seed stock views.
+        atlas.settled_resident_count()?;
         Some(RestoredAtlas {
             key: RestoredAtlasKey {
                 eye,
@@ -437,15 +430,12 @@ impl Restore {
                 texture: proof.texture,
                 revision: None,
             },
-            source: &proof.caster.source,
             identity,
             grid: coverage.grid()?,
-            layers: atlas.settled_resident_count()?,
             atlas_bytes: *atlas_bytes,
         })
     }
 
-    #[allow(dead_code, reason = "early C2 consumer integrates separately")]
     pub(super) fn ready_c2(
         &self,
         recipient: (C2Eye, &C2View),
@@ -471,10 +461,8 @@ impl Restore {
                 texture: proof.texture,
                 revision: Some(working.current_revision(role, view)?),
             },
-            source: &proof.caster.source,
             identity: &working.plan.identity,
             grid: &working.plan.grid,
-            layers: working.required_layers(),
             atlas_bytes: working.plan.layout.bytes(),
         })
     }
@@ -516,7 +504,6 @@ impl Restore {
         Some((depth.clone(), table))
     }
 
-    #[allow(dead_code, reason = "early C2 consumer integrates separately")]
     pub(super) fn receiver_c2(
         &mut self,
         key: RestoredAtlasKey,
