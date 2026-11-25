@@ -2,6 +2,8 @@
 
 #[path = "../src/dlaa.rs"]
 mod dlaa;
+#[path = "../src/spawn_capture/gpu_timing.rs"]
+mod gpu_timing;
 
 use bevy::{
     anti_alias::dlss::{DlssRayReconstructionFeature, DlssRayReconstructionSupported},
@@ -220,8 +222,8 @@ fn capture(
     }
     // A render request or allocated context alone does not prove either pass ran.
     let (Some(lighting_ms), Some(rr_ms)) = (
-        dlaa::gpu_pass_ms(&diagnostics, "/solari_lighting/lighting/elapsed_gpu"),
-        dlaa::gpu_pass_ms(&diagnostics, "/dlss_ray_reconstruction/elapsed_gpu"),
+        gpu_timing::gpu_pass_ms(&diagnostics, "/solari_lighting/lighting/elapsed_gpu"),
+        gpu_timing::gpu_pass_ms(&diagnostics, "/dlss_ray_reconstruction/elapsed_gpu"),
     ) else {
         return;
     };

@@ -4,6 +4,9 @@
 #[path = "../../src/dlaa.rs"]
 mod dlaa;
 mod field;
+#[cfg(feature = "dlaa")]
+#[path = "../../src/spawn_capture/gpu_timing.rs"]
+mod gpu_timing;
 #[path = "../../src/rtgi/raster_binding.rs"]
 mod raster_binding;
 #[path = "../../src/rtgi/retire.rs"]
@@ -634,7 +637,8 @@ fn capture(
     }
     #[cfg(feature = "dlaa")]
     if proof.dlaa {
-        let Some(ms) = dlaa::gpu_pass_ms(&diagnostics, "/dlss_super_resolution/elapsed_gpu") else {
+        let Some(ms) = gpu_timing::gpu_pass_ms(&diagnostics, "/dlss_super_resolution/elapsed_gpu")
+        else {
             return;
         };
         if proof.frames == 0 {

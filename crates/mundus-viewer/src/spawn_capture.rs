@@ -1,3 +1,5 @@
+mod gpu_timing;
+use gpu_timing::gpu_pass_ms;
 mod fixture;
 pub(crate) use fixture::Fixture;
 
@@ -320,14 +322,6 @@ fn request_capture(
             }
         },
     );
-}
-
-fn gpu_pass_ms(store: &DiagnosticsStore, suffix: &str) -> Option<f64> {
-    let sample = store
-        .iter()
-        .find(|diagnostic| diagnostic.path().as_str().ends_with(suffix))?
-        .value()?;
-    (sample.is_finite() && sample >= 0.0).then_some(sample)
 }
 
 impl SpawnCapture {
