@@ -2,7 +2,9 @@
 
 `exterior_shadows.forest_hlod` enables the ordinary forest runtime for direct
 C2 and C3 shadows of the selected room sun. `max_source_draws` bounds the
-number of original draws examined per physical cascade per frame. The main
+number of original draws examined per physical cascade per frame. The Coastal
+Continental viewer config enables this for packs with a current forest roster.
+The main
 and reciprocal planar cameras each use the current directional caster prism
 and their own distance-band history. The caster prism omits the near plane
 as stock directional culling does, including sunward casters outside the
@@ -28,16 +30,17 @@ until the wider selection qualifies physically. Shared groups count once in
 the extraction grant. A conflicting slab receipt or source authority revokes
 affected stale proofs. Active color promotion keeps its exact row basis.
 
-The direct pass qualifies all required material groups in a spatial cut. It compares
-canonical placement row coverage, tests the current prepared stock items,
-and requires lower indexed work and fewer physical commands. Masked groups
+The renderer qualifies all required material groups in a spatial cut before
+stock queueing when it can seal the current view binding, material, model rows,
+and chosen physical geometry. It compares canonical placement row coverage and
+requires lower indexed work and fewer physical commands. Masked groups
 require the stock StandardMaterial alpha program, matching cutoff, and
 the currently bound resident texture view and sampler. The proxy draws
-read the shared model allocations. The renderer retains the
-current prepared stock phase, so pending geometry, a mismatched caster
-identity, unsupported draw layouts, and revoked proofs use stock in the same
-frame. Queued exact atlas draws own their covered rows first. The forest path
-can only replace complete groups still present in the original phase. An
+read the shared model allocations. The queue excludes the covered stock entries
+before preparing them. Pending geometry, mismatched caster identities and
+unsupported layouts retain the ordinary path. A withdrawn cut restores current
+visible stock entries in the same frame. Queued exact atlas draws own covered
+rows first. The forest path can only replace complete remaining material groups. An
 exact atlas may own a complete material group within the cut. Every remaining
 material group must qualify for the cut to issue or advance its distance-band
 history. A pending successor keeps its still-current incumbent available.
