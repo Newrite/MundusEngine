@@ -3573,7 +3573,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
         && world.contains_resource::<RawGpuPassSpans>()
         && tracing::enabled!(tracing::Level::DEBUG);
     let lattice = lattice.filter(|_| clear && !occlusion_culling);
-    let measure_forest = forest.is_some() && tracing::enabled!(tracing::Level::DEBUG);
+    let measure_forest = (forest.is_some() || queued_forest.is_some())
+        && tracing::enabled!(tracing::Level::DEBUG);
     let measure_commands = census || observe_items || measure_static_residual
         || lattice.is_some() || measure_forest;
     if measure_commands {
@@ -3774,7 +3775,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if result.is_ok() && let Some(forest) = &forest {
         ctx.command_encoder().on_submitted_work_done(forest.completion());
     }
-    if result.is_ok() && let Some(done) = queued_forest.and_then(|forest| forest.completion(view_light_entity)) {
+    if result.is_ok() && let Some(done) = queued_forest.and_then(|forest| forest.completion(view_light_entity, counts.as_ref())) {
         ctx.command_encoder().on_submitted_work_done(done);
     }
     if let (Some(candidate), Some(items), Some(commands)) = (retention, &observed_items, &counts) {

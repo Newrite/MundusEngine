@@ -33,6 +33,7 @@ struct Selection {
     batch: crate::ShadowBatchSetKey,
     bin: ShadowBinKey,
     draws: Vec<Draw>,
+    stock_indices: u64,
     receipt: Arc<ForestDirectionalReceipt>,
     issued: AtomicBool,
 }
@@ -64,7 +65,11 @@ impl View {
             selection.issued.store(false, Ordering::Release);
         }
     }
-    pub(crate) fn completion(&self, view: Entity) -> Option<impl FnOnce() + Send + 'static> {
+    pub(crate) fn completion(
+        &self,
+        view: Entity,
+        counts: Option<&DrawCommandCensus>,
+    ) -> Option<impl FnOnce() + Send + 'static> {
         let receipts: Vec<_> = self
             .selections
             .values()
@@ -73,6 +78,10 @@ impl View {
             .collect();
         let frame = self.frame;
         if tracing::enabled!(tracing::Level::DEBUG) {
+            let omitted_indices = self.selections.values()
+                .filter(|s| s.issued.load(Ordering::Acquire))
+                .map(|s| s.stock_indices)
+                .sum::<u64>();
             let (draws, indices) = self
                 .selections
                 .values()
@@ -88,7 +97,11 @@ impl View {
                 frame,
                 ?view,
                 queued_sources_excluded = self.covered.len(),
+                phase_items_queued = self.selections.len(),
                 phase_items_issued = receipts.len(),
+                phase_draws = counts.map_or(0, |counts| counts.draws),
+                raw_pass_accesses = counts.map_or(0, |counts| counts.raw_accesses),
+                omitted_stock_indices = omitted_indices,
                 physical_proxy_draws = draws,
                 proxy_indices = indices,
                 "queued directional forest physical cut"
@@ -429,6 +442,7 @@ impl QueuedDirectionalForest {
                             batch,
                             bin,
                             draws,
+                            stock_indices,
                             receipt: choice.receipt.clone(),
                             issued: AtomicBool::new(false),
                         },
