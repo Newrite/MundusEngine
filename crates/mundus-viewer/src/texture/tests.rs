@@ -236,6 +236,68 @@ fn typed_tails_bind_their_own_roles_and_revert_under_release() {
     assert_eq!((m.metallic, m.perceptual_roughness), (0.0, 0.85));
 }
 
+#[test]
+fn authored_shadow_mask_recognizes_only_its_streamed_base_color_binding() {
+    let (_dir, mut textures) = scheduler(false, 112, &[1]);
+    let mut stream = Stream::new(textures.vfs.clone(), Duration::ZERO);
+    let mut materials = Assets::default();
+    let recipe = MaterialTextures::new([Some(0), None, None]);
+    let material = stream.forest_material(
+        [1.; 3],
+        mundus_world::BaseAlpha::Mask { cutoff: 0.45 },
+        recipe,
+        &textures,
+        &mut materials,
+    );
+    let fallback = materials
+        .get(&material)
+        .unwrap()
+        .base_color_texture
+        .as_ref()
+        .unwrap()
+        .id();
+    assert_eq!(fallback, AssetId::default());
+    assert_eq!(textures.shadow_mask_binding(0, fallback), Ok(None));
+    assert_eq!(
+        textures.shadow_mask_binding(1, fallback),
+        Err(ShadowMaskBindingError::Foreign)
+    );
+
+    let mut images = Assets::default();
+    let foreign = images.add(Image::default()).id();
+    assert_eq!(
+        textures.shadow_mask_binding(0, foreign),
+        Err(ShadowMaskBindingError::Foreign)
+    );
+    confirm_next_texture(&mut textures, &mut images);
+    let (image, texture, _) = textures.confirmed_tail(0).unwrap();
+    textures.bind_forest_material(recipe, material.id(), &mut materials);
+    assert_eq!(
+        materials
+            .get(&material)
+            .unwrap()
+            .base_color_texture
+            .as_ref()
+            .unwrap()
+            .id(),
+        image
+    );
+    assert_eq!(
+        textures.shadow_mask_binding(0, image),
+        Ok(Some((image, texture)))
+    );
+    assert_eq!(
+        textures.shadow_mask_binding(0, fallback),
+        Err(ShadowMaskBindingError::Foreign)
+    );
+
+    textures.taint_authored_image(image);
+    assert_eq!(
+        textures.shadow_mask_binding(0, image),
+        Err(ShadowMaskBindingError::Tainted)
+    );
+}
+
 fn await_read(stream: &TextureStream) {
     assert_eq!(stream.reads.len(), 1);
     await_read_slot(stream, *stream.reads.first_key_value().unwrap().0);

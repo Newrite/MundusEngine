@@ -258,18 +258,17 @@ impl Plan {
                     recipe.textures.base_color(),
                     actual.base_color_texture.as_ref(),
                 ) {
-                    (Some(slot), Some(image)) => {
-                        match live.textures.shadow_image_bytes_current(slot, image.id()) {
-                            Some(true) => {}
-                            Some(false) => return Err(Rejection::TaintedImage(slot)),
-                            None => return Err(Rejection::MaterialTextureChanged(material)),
-                        }
-                        live.textures
-                            .confirmed_tail(slot)
-                            .filter(|(current, _, _)| *current == image.id())
-                            .map(|(image, gpu, _)| (image, gpu))
-                    }
-                    (Some(slot), None) if live.textures.confirmed_tail(slot).is_none() => None,
+                    (Some(slot), Some(image)) => live
+                        .textures
+                        .shadow_mask_binding(slot, image.id())
+                        .map_err(|error| match error {
+                            crate::texture::ShadowMaskBindingError::Foreign => {
+                                Rejection::MaterialTextureChanged(material)
+                            }
+                            crate::texture::ShadowMaskBindingError::Tainted => {
+                                Rejection::TaintedImage(slot)
+                            }
+                        })?,
                     (None, None) => None,
                     _ => return Err(Rejection::MaterialTextureChanged(material)),
                 };

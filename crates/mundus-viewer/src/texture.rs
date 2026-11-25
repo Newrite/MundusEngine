@@ -429,6 +429,12 @@ impl MaterialBindings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShadowMaskBindingError {
+    Foreign,
+    Tainted,
+}
+
 #[derive(Resource)]
 pub struct TextureStream {
     vfs: Arc<Vfs>,
@@ -563,16 +569,40 @@ impl TextureStream {
         ]
     }
 
-    /// Authored-byte validity for either current binding of one texture slot.
-    pub(crate) fn shadow_image_bytes_current(&self, slot: usize, image: AssetId<Image>) -> Option<bool> {
-        self.resident
+    /// Recognize the base-color binding this slot currently owns. The default
+    /// handle is the stream's explicit fallback and never proves a physical mask.
+    pub(crate) fn shadow_mask_binding(
+        &self,
+        slot: usize,
+        image: AssetId<Image>,
+    ) -> Result<Option<(AssetId<Image>, TextureId)>, ShadowMaskBindingError> {
+        if !self
+            .metadata
+            .get(slot)
+            .is_some_and(|meta| meta.asset.format == TextureFormat::BaseColorSrgb)
+        {
+            return Err(ShadowMaskBindingError::Foreign);
+        }
+        let resident = self.resident.get(&slot);
+        if let Some(tail) = resident.filter(|tail| tail.image.id() == image) {
+            return tail
+                .authored_bytes_current
+                .then_some(Some((image, tail.gpu)))
+                .ok_or(ShadowMaskBindingError::Tainted);
+        }
+        if let Some(upload) = self
+            .uploads
             .get(&slot)
-            .filter(|tail| tail.image.id() == image)
-            .map(|tail| tail.authored_bytes_current)
-            .or_else(|| {
-                let stage = &self.uploads.get(&slot)?.stage;
-                (stage.image.id() == image).then_some(stage.authored_bytes_current)
-            })
+            .filter(|job| job.stage.image.id() == image)
+        {
+            return upload
+                .stage
+                .authored_bytes_current
+                .then_some(None)
+                .ok_or(ShadowMaskBindingError::Tainted);
+        }
+        let fallback = image == AssetId::default() && resident.is_none();
+        fallback.then_some(None).ok_or(ShadowMaskBindingError::Foreign)
     }
 
     pub(crate) fn confirmed_tail(&self, slot: usize) -> Option<(AssetId<Image>, TextureId, u32)> {
