@@ -289,23 +289,12 @@ pub(super) fn install(app: &mut App, trace: bool) {
             crate::memory::Consumer::Shadow,
             crate::memory::BackingKind::Dedicated,
         );
-        let render = app.sub_app_mut(RenderApp);
-        render
+        app.sub_app_mut(RenderApp)
             .insert_resource(bevy::pbr::ForestCanopyGeometry::new(
                 crate::memory::dedicated_render_budget(account),
             ))
-            .init_resource::<ForestDirectionalCuts>();
-        // The whole-world publisher is available for timed comparisons.
-        if std::env::var("MUNDUS_FOREST_PAGE_PROOF").as_deref() == Ok("1") {
-            render
-                .init_resource::<bevy::pbr::StaticShadowCasterPageRevisions>()
-                .add_systems(
-                    ExtractSchedule,
-                    directional::extract.after(bevy::pbr::ExtractStaticMeshInstances),
-                );
-        } else {
-            render.add_systems(ExtractSchedule, directional::extract);
-        }
+            .init_resource::<ForestDirectionalCuts>()
+            .add_systems(ExtractSchedule, directional::extract);
     }
     if directional_policy.is_some() {
         directional::visibility::install(app);

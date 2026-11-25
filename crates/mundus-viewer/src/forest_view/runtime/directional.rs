@@ -451,7 +451,6 @@ type Stock<'w, 's> = Query<
         &'static Mesh3d,
         &'static MeshMaterial3d<StandardMaterial>,
         Option<&'static RenderLayers>,
-        Option<&'static bevy::light::shadow_spatial::ShadowCasterPage>,
     ),
     (
         Without<NotShadowCaster>,
@@ -527,7 +526,6 @@ pub(super) fn extract(
     mut cuts: ResMut<ForestDirectionalCuts>,
     mut rejections: Local<ExtractionRejections>,
     mut canopy_loader: Local<canopy::Loader>,
-    source_pages: Option<Res<bevy::pbr::StaticShadowCasterPageRevisions>>,
 ) {
     let Some(policy) = driver.directional_policy() else {
         return;
@@ -541,8 +539,6 @@ pub(super) fn extract(
             request: scope.request,
             stock: &stock,
             storage: &storage,
-            source_pages: source_pages.as_deref(),
-            reused_source_rows: std::cell::Cell::new(0),
             geometry: &geometry,
             textures: &textures,
             white_placeholder_current: textures.white_base_color_placeholder_current(&images),
@@ -552,9 +548,7 @@ pub(super) fn extract(
         let mut demand = Vec::new();
         canopy_loader.begin(scope.request);
         let layers = stream.layers(&scope.source.space().id);
-        let trace = bevy::log::tracing::enabled!(bevy::log::Level::DEBUG);
         for view in views.current(&scope) {
-            let started = trace.then(Instant::now);
             let mut remaining = limit;
             let mut checked = BTreeSet::new();
             let mut certified = 0;
@@ -643,6 +637,7 @@ pub(super) fn extract(
             let mut canopy_payload_pending = 0;
             let mut canopy_sources_refused = 0;
             let mut canopy_rejections = Vec::new();
+            let trace_canopy = bevy::log::tracing::enabled!(bevy::log::Level::DEBUG);
             let mut canopy_payloads = 0;
             for canopy in driver.directional().canopy.current(view.pass) {
                 demand.push(canopy.product.clone());
@@ -657,16 +652,14 @@ pub(super) fn extract(
                     }
                     Err(reason) => {
                         canopy_sources_refused += 1;
-                        if trace {
+                        if trace_canopy {
                             canopy_rejections.push((canopy.product.node(), reason));
                         }
                     }
                 }
             }
             debug!(
-                frame = frame.0, ?view.pass, bounded_source_checks = limit - remaining, certified, reused,
-                page_certified_source_rows = live.reused_source_rows.take(),
-                source_check_us = started.map_or(0, |start| start.elapsed().as_micros() as u64),
+                ?view.pass, bounded_source_checks = limit - remaining, certified, reused,
                 canopy_payloads, canopy_payload_pending, canopy_sources_refused, ?canopy_rejections,
                 "directional forest extraction"
             );

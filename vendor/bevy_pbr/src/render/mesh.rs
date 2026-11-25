@@ -36,7 +36,7 @@ pub use static_instances::{
     StaticMeshStockRoster, StaticMeshStockCoverage, StaticMeshSubmittedCover, StaticMeshPromotionCoverage, StaticMeshPromotionCandidate, StaticMeshPromotionPreparation, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
     StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshSourceReceipt, StaticMeshSourceRecipes,
     StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch, StaticMeshStockWorkItem,
-    StaticMeshUploadStats, StaticShadowCasterScales, StaticShadowCasterPageRevisions, install_static_mesh_primary_steady,
+    StaticMeshUploadStats, StaticShadowCasterScales, install_static_mesh_primary_steady,
     leased_deferred_mask_material, leased_deferred_opaque_material,
 };
 
@@ -195,10 +195,6 @@ pub struct MeshPipelineSystems;
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
 pub struct PrepareStaticMeshRows;
 
-/// Extracts the current static model rows and optional shadow caster page revisions.
-#[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
-pub struct ExtractStaticMeshInstances;
-
 /// Current static model rows and validated subranges for material draws.
 /// Subranges also require this frame's actual material bind groups.
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
@@ -262,7 +258,7 @@ impl Plugin for MeshRenderPlugin {
                     (
                         extract_skins,
                         extract_morphs,
-                        static_instances::extract.in_set(ExtractStaticMeshInstances),
+                        static_instances::extract,
                         static_instances::extract_ranges.after(static_instances::extract),
                         static_instances::extract_primary,
                         gpu_preprocessing::clear_batched_gpu_instance_buffers::<MeshPipeline>

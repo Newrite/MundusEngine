@@ -11,10 +11,6 @@ use bevy_render::{
 };
 use std::sync::atomic::AtomicBool;
 
-#[path = "forest_directional_source_proof.rs"]
-mod source_proof;
-use source_proof::{GrantRefusals, SourceProofs, StockSourceView};
-
 /// A producer will refine primary C3 source groups after queueing.
 #[derive(Resource)]
 pub struct LateDirectionalShadowRefinement;
@@ -407,7 +403,8 @@ impl QueuedDirectionalForest {
         let mut covered = CoveredShadowCasters::default();
         let mut selections = MainEntityHashMap::default();
         let mut refused = Vec::new();
-        // Give ordinary choices the first use of this view's shared source grant.
+        let mut remaining = cuts.max_source_draws;
+        // Reserve the ordinary choices' usual check grant before trying canopies.
         let offers_canopy = canopies.peek().is_some();
         let projection = offers_canopy
             .then(|| canopy::CanopyProjection::current(world, stamp))
@@ -417,32 +414,13 @@ impl QueuedDirectionalForest {
         let fragment_probe = world
             .get_resource::<crate::ShadowFragmentProbe>()
             .is_some_and(|probe| probe.matches(stamp));
-        let measured =
-            tracing::enabled!(target: "mundus_directional_source_proof", tracing::Level::DEBUG)
-                .then(std::time::Instant::now);
-        let mut source_proofs = SourceProofs::new(
-            StockSourceView {
-                stamp,
-                visible,
-                stock: &inputs,
-                specialized,
-                layers,
-                models,
-                lods,
-            },
-            cuts.max_source_draws,
-            measured.is_some(),
-        );
-        let mut legacy_budget = GrantRefusals::default();
-        let mut canopy_budget = GrantRefusals::default();
         for offer in offers.filter(|_| !fragment_probe) {
             for choice in core::iter::once(&offer.primary).chain(offer.standby.iter()) {
-                if let Err(limit) = source_proofs.grant.begin_candidate(|| {
-                    choice.groups.iter().map(|g| g.sources.len()).sum()
-                }) {
-                    legacy_budget.record(limit);
+                let checks = choice.groups.iter().map(|g| g.sources.len()).sum::<usize>();
+                if checks > remaining {
                     continue;
                 }
+                remaining -= checks;
                 let candidate = (|| {
                     let mut sources = CoveredShadowCasters::default();
                     let mut draws = Vec::new();
@@ -479,16 +457,40 @@ impl QueuedDirectionalForest {
                         }
                         let mut bindings = Vec::new();
                         for member in &group.sources {
-                            if !source_proofs.grant.visit()
-                                || covered.contains_key(&member.main)
+                            if covered.contains_key(&member.main)
                                 || sources.insert(member.main, member.render).is_some()
-                                || !source_proofs.visible(member)?
+                                || !visible.entity_pair_is_visible(member.render, member.main)
+                                || models.direct_shadow_source_with_poses(
+                                    member.main,
+                                    member.poses.as_ref()?,
+                                )? != member.source
+                                || inputs.material_instances.mesh_material(member.main)?
+                                    != member.source.material.untyped()
                             {
                                 return None;
                             }
-                            let proof = source_proofs.prove(member)?;
-                            let batch = &proof.batch;
-                            let effective = proof.effective;
+                            let StockShadowQueueResult::Ready(
+                                mut batch,
+                                bin,
+                                _,
+                                BinnedRenderPhaseType::UnbatchableMesh,
+                            ) = inputs.classify(member.main, specialized, layers)
+                            else {
+                                return None;
+                            };
+                            if bin.asset_id != member.source.mesh.untyped() {
+                                return None;
+                            }
+                            // Only compare against a current asset LOD map. A later per-view selector
+                            // retains the ordinary phase until it can publish its choices before Queue.
+                            let effective = match lods {
+                                Some(lods) => lods.queue_candidate(
+                                    stamp.view,
+                                    stamp.frame,
+                                    member.source.mesh,
+                                )?,
+                                None => member.source.mesh,
+                            };
                             let mesh = meshes.get(effective)?;
                             let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info
                             else {
@@ -573,10 +575,8 @@ impl QueuedDirectionalForest {
                                 bindings.push((batch.pipeline, effective, pipeline, binding));
                             }
                             if carrier.is_none() {
-                                let mut batch = proof.batch.clone();
                                 batch.draw_function = command;
-                                carrier =
-                                    Some(((member.render, member.main), batch, proof.bin.clone()));
+                                carrier = Some(((member.render, member.main), batch, bin));
                             }
                         }
                         for model in &group.models {
@@ -668,11 +668,7 @@ impl QueuedDirectionalForest {
                     selections.insert(selection.carrier.1, selection);
                     break;
                 }
-                if let Some(limit) = source_proofs.grant.refusal() {
-                    legacy_budget.record(limit);
-                } else {
-                    refused.push(choice.receipt.clone());
-                }
+                refused.push(choice.receipt.clone());
             }
         }
         let mut canopy_admission = CanopyAdmission::default();
@@ -686,17 +682,20 @@ impl QueuedDirectionalForest {
             for offer in canopies {
                 canopy_admission.offered += 1;
                 let canopy = &offer.canopy;
+                let checks = canopy
+                    .sources
+                    .iter()
+                    .map(|s| s.members.len())
+                    .sum::<usize>();
                 if !canopy.eligible(projection) {
                     canopy_admission.outside_quality += 1;
                     continue;
                 }
-                if let Err(limit) = source_proofs.grant.begin_candidate(|| {
-                    canopy.sources.iter().map(|s| s.members.len()).sum()
-                }) {
+                if checks > remaining {
                     canopy_admission.over_budget += 1;
-                    canopy_budget.record(limit);
                     continue;
                 }
+                remaining -= checks;
                 let waiting_before =
                     canopy_admission.waiting_geometry + canopy_admission.waiting_mask_binding;
                 let prepared = (|| {
@@ -705,9 +704,14 @@ impl QueuedDirectionalForest {
                     let mut stock_indices = 0u64;
                     let mut uses_white_placeholder = false;
                     for source in &canopy.sources {
-                        let mut members = source.members.iter();
-                        let mut next_member = source_proofs.next_visible(&mut members)?;
-                        if next_member.is_none() {
+                        let mut surviving = source
+                            .members
+                            .iter()
+                            .filter(|member| {
+                                visible.entity_pair_is_visible(member.render, member.main)
+                            })
+                            .peekable();
+                        if surviving.peek().is_none() {
                             canopy_admission.clipped_cohorts += 1;
                             continue;
                         }
@@ -740,20 +744,42 @@ impl QueuedDirectionalForest {
                         {
                             return None;
                         }
-                        while let Some(member) = next_member {
-                            if sources.insert(member.main, member.render).is_some() {
+                        for member in surviving {
+                            if sources.insert(member.main, member.render).is_some()
+                                || models.direct_shadow_source_with_poses(
+                                    member.main,
+                                    member.poses.as_ref()?,
+                                )? != member.source
+                                || inputs.material_instances.mesh_material(member.main)?
+                                    != material_id.untyped()
+                            {
                                 return None;
                             }
-                            let proof = source_proofs.prove(member)?;
-                            let batch = &proof.batch;
-                            if batch.draw_function != commands.material
+                            let StockShadowQueueResult::Ready(
+                                mut batch,
+                                bin,
+                                _,
+                                BinnedRenderPhaseType::UnbatchableMesh,
+                            ) = inputs.classify(member.main, specialized, layers)
+                            else {
+                                return None;
+                            };
+                            if bin.asset_id != member.source.mesh.untyped()
+                                || batch.draw_function != commands.material
                                 || batch.material_bind_group_index != Some(material.binding.group.0)
                                 || models.bound_material_slot(member.main)
                                     != Some(material.binding.slot)
                             {
                                 return None;
                             }
-                            let effective = proof.effective;
+                            let effective = match lods {
+                                Some(lods) => lods.queue_candidate(
+                                    stamp.view,
+                                    stamp.frame,
+                                    member.source.mesh,
+                                )?,
+                                None => member.source.mesh,
+                            };
                             if paired.is_some_and(|cards| {
                                 cards.may_own_at_draw(stamp.retained, effective)
                             }) {
@@ -784,12 +810,9 @@ impl QueuedDirectionalForest {
                             stock_indices = stock_indices
                                 .checked_add(u64::from(count) * u64::from(member.source.members))?;
                             if carrier.is_none() {
-                                let mut batch = proof.batch.clone();
                                 batch.draw_function = command;
-                                carrier =
-                                    Some(((member.render, member.main), batch, proof.bin.clone()));
+                                carrier = Some(((member.render, member.main), batch, bin));
                             }
-                            next_member = source_proofs.next_visible(&mut members)?;
                         }
                     }
                     let (pair, mut batch, bin) = carrier?;
@@ -848,29 +871,12 @@ impl QueuedDirectionalForest {
                     }
                     covered.extend(sources);
                     selections.insert(selection.carrier.1, selection);
-                } else if let Some(limit) = source_proofs.grant.refusal() {
-                    canopy_admission.over_budget += 1;
-                    canopy_budget.record(limit);
                 } else if waiting_before
                     == canopy_admission.waiting_geometry + canopy_admission.waiting_mask_binding
                 {
                     canopy_admission.source_or_index_cost += 1;
                 }
             }
-        }
-        let proof_stats = source_proofs.stats.take();
-        let grant_mode = source_proofs.grant.mode();
-        let nominal_checks = source_proofs.grant.nominal_checks();
-        let fresh_checks = source_proofs.grant.fresh_checks();
-        let bounded_member_visits = source_proofs.grant.bounded_visits();
-        drop(source_proofs);
-        if let (Some(started), Some(stats)) = (measured, proof_stats) {
-            tracing::debug!(target: "mundus_directional_source_proof",
-                frame = stamp.frame, view = ?stamp.view, retained = ?stamp.retained,
-                grant_mode, nominal_checks, fresh_checks, bounded_member_visits,
-                ?legacy_budget, ?canopy_budget,
-                admission_us = started.elapsed().as_micros() as u64,
-                ?stats, "directional stock source proofs");
         }
         if offers_canopy {
             tracing::debug!(frame = stamp.frame, view = ?stamp.view, ?projection, ?canopy_admission,
