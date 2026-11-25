@@ -719,6 +719,18 @@ impl StaticMeshInstanceBuffers {
         Some(self.groups.get(&entity)?.prepared.as_ref().ok()?.key.rows.material_slot)
     }
 
+    /// Current direct shadow group in one lookup. Range aliases and partition
+    /// representatives keep their own draw command and per-source accounting.
+    pub(crate) fn stock_shadow_rows(
+        &self, entity: MainEntity, mesh: AssetId<Mesh>,
+    ) -> Option<(&BindGroup, core::ops::Range<u32>, AssetId<StandardMaterial>, MaterialBindGroupSlot)> {
+        if self.ranges.contains_key(&entity) { return None; }
+        let group = self.groups.get(&entity)?;
+        let prepared = group.prepared.as_ref().ok()?;
+        if group.source.mesh != Some(mesh) || group.range.is_empty() { return None; }
+        Some((&prepared.bind_group, group.range.clone(), group.source.material?, prepared.key.rows.material_slot))
+    }
+
     /// Bytes of physical model storage, including managed and range pages awaiting their last GPU readers.
     pub fn resident_bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)

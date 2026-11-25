@@ -600,6 +600,11 @@ pub(super) struct CompactDraw<'a> {
     observed: &'a Parallel<Observed>,
 }
 impl<'a> CompactDraw<'a> {
+    pub(super) fn same_draw(&self, other: &Self) -> bool {
+        self.mesh == other.mesh && self.tier == other.tier && self.layout == other.layout
+            && self.pipeline.id() == other.pipeline.id() && core::ptr::eq(self.allocation, other.allocation)
+    }
+
     pub(super) fn indices(&self) -> u32 {
         self.allocation.indices
     }

@@ -26,6 +26,28 @@ pub(crate) struct PreparedShadowGeometry<'a> {
 }
 
 impl<'a> ShadowDrawGeometry<'a> {
+    /// The pass borrows one immutable mesh allocator. A current mesh ID therefore
+    /// identifies the stock vertex/index slices, base vertex, format and count.
+    pub(crate) fn same_indexed_draw(&self, other: &Self) -> bool {
+        self.id == other.id && match (&self.compact, &other.compact, &self.paired, &other.paired) {
+            (Some(a), Some(b), None, None) => a.same_draw(b),
+            (None, None, Some(a), Some(b)) => a.cached == b.cached && a.indexed() == b.indexed(),
+            (None, None, None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn rigid_index_count(&self) -> Option<u32> {
+        if self.mesh.has_morph_targets() || self.mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+            || self.mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
+        {
+            return None;
+        }
+        if let Some(compact) = &self.compact { return Some(compact.indices()); }
+        let indexed = self.prepared_indexed()?;
+        Some(indexed.indices.end - indexed.indices.start)
+    }
+
     /// Issue the selected rigid indexed draw. Resolve the complete range before
     /// the caller's binding callback so an unsupported draw can use its tuple.
     pub(crate) fn draw_ready_indexed(

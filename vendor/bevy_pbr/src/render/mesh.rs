@@ -4977,29 +4977,11 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                     bound_prepared_local.set(true);
                     return Some(geometry);
                 }
-                let alternate = if static_group {
-                    DrawShadowMesh::geometry_override(
-                        item, view, source, lods.as_deref(), cards,
-                        &materials, &prepared, meshes, allocator, pipelines,
-                    )
-                } else {
-                    None
-                };
-                if LOCAL_GROUP { return alternate; }
-                let Some(compact) = compact else { return alternate; };
-                let effective = alternate.as_ref().map_or(source, |geometry| geometry.id);
-                if item.bin_key.asset_id != source.untyped()
-                    || (static_group && cards.is_some_and(|cards| cards.owns(view, effective)))
-                {
-                    return alternate;
-                }
-                let mut geometry = alternate
-                    .or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
-                geometry.compact = compact.select(
-                    view, geometry.id, geometry.mesh, item, (static_group && !exact_seed).then_some(groups),
-                    &materials, &prepared, pipelines,
-                );
-                Some(geometry)
+                DrawShadowMesh::select_geometry(
+                    item, view, source, static_group, lods.as_deref(), cards,
+                    compact.filter(|_| !LOCAL_GROUP), (!exact_seed).then_some(groups),
+                    &materials, &prepared, meshes, allocator, pipelines,
+                )
             },
             |mesh, elements, instances, compact_tier| {
                 if bound_prepared_local.get() && local.is_some_and(|choice| choice.source.members == instances)
@@ -5018,6 +5000,35 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
 }
 
 impl DrawShadowMesh {
+    // The stock tuple and ordinary direct runs select the same current geometry,
+    // including compact demand on a cold variant and the paired-card owner's precedence.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_geometry<'w>(
+        item: &Shadow, view: Entity, source: AssetId<Mesh>, static_group: bool,
+        lods: Option<&StaticMeshShadowLods>, cards: Option<&'w PairedShadowCards>,
+        compact: Option<&'w CompactShadowGeometry>, groups: Option<&StaticMeshInstanceBuffers>,
+        materials: &RenderMaterialInstances,
+        prepared: &bevy_render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>,
+        meshes: &'w RenderAssets<RenderMesh>, allocator: &'w MeshAllocator, pipelines: &'w PipelineCache,
+    ) -> Option<ShadowDrawGeometry<'w>> {
+        let alternate = static_group.then(|| Self::geometry_override(
+            item, view, source, lods, cards, materials, prepared, meshes, allocator, pipelines,
+        )).flatten();
+        let Some(compact) = compact else { return alternate; };
+        let effective = alternate.as_ref().map_or(source, |geometry| geometry.id);
+        if item.bin_key.asset_id != source.untyped()
+            || (static_group && cards.is_some_and(|cards| cards.owns(view, effective)))
+        {
+            return alternate;
+        }
+        let mut geometry = alternate.or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
+        geometry.compact = compact.select(
+            view, geometry.id, geometry.mesh, item, groups.filter(|_| static_group),
+            materials, prepared, pipelines,
+        );
+        Some(geometry)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn geometry_override<'w>(
         item: &Shadow,

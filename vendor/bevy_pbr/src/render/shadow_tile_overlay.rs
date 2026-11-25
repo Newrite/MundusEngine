@@ -63,6 +63,9 @@ pub use forest_directional::{
     ForestDirectionalSelection, LateDirectionalShadowRefinement, QueuedDirectionalForest,
 };
 pub(crate) use forest_directional::DrawQueuedDirectionalForest;
+#[path = "directional_stock_runs.rs"]
+mod directional_stock_runs;
+pub(crate) use directional_stock_runs::render_directional_stock_runs;
 
 /// The layer actually addressed by Bevy's directional shadow binding.
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
@@ -963,13 +966,21 @@ impl<'w> RigidShadowReplay<'w> {
         }
         geometry
             .draw_ready_indexed(pass, instances, |pass| {
-                pass.set_item_pipeline(key.pipeline, pipeline);
-                pass.set_bind_group(0, self.view_group, &self.view_offsets);
-                pass.set_bind_group(1, self.empty_group, &[]);
-                pass.set_bind_group(2, model, &[]);
-                pass.set_bind_group(3, material, &[]);
+                self.bind(pass, key.pipeline, pipeline, model, material);
             })
             .then_some(())
+    }
+
+    fn bind(
+        &self, pass: &mut TrackedRenderPass<'w>, cached: CachedRenderPipelineId,
+        pipeline: &'w bevy_render::render_resource::RenderPipeline,
+        model: &'w BindGroup, material: &'w BindGroup,
+    ) {
+        pass.set_item_pipeline(cached, pipeline);
+        pass.set_bind_group(0, self.view_group, &self.view_offsets);
+        pass.set_bind_group(1, self.empty_group, &[]);
+        pass.set_bind_group(2, model, &[]);
+        pass.set_bind_group(3, material, &[]);
     }
 }
 
@@ -996,12 +1007,16 @@ impl<'w> OpaqueDraws<'w> {
     fn new(world: &'w World, view: Entity) -> Option<Self> {
         // A packet carrier has different model rows and indexed geometry from its
         // original stock item. Never issue an exact stock/atlas witness for this pass.
-        if world.get_resource::<ForestShadowPacket>().is_some_and(|packet|
-            world.get_resource::<FrameCount>().is_some_and(|frame| packet.replaces_stock(view, frame.0))) {
-            return None;
-        }
         if world.get_resource::<QueuedDirectionalForest>().is_some_and(|plans|
             world.get_resource::<FrameCount>().is_some_and(|frame| plans.committed(view, frame.0).is_some())) {
+            return None;
+        }
+        Self::for_stock_phase(world, view)
+    }
+
+    fn for_stock_phase(world: &'w World, view: Entity) -> Option<Self> {
+        if world.get_resource::<ForestShadowPacket>().is_some_and(|packet|
+            world.get_resource::<FrameCount>().is_some_and(|frame| packet.replaces_stock(view, frame.0))) {
             return None;
         }
         let stock = StockCommands::get(world)?;
