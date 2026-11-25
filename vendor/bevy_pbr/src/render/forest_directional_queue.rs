@@ -43,6 +43,7 @@ pub(crate) struct View {
     committed: bool,
     pub(crate) covered: Arc<CoveredShadowCasters>,
     selections: MainEntityHashMap<Selection>,
+    refused: Vec<Arc<ForestDirectionalReceipt>>,
 }
 
 impl View {
@@ -129,6 +130,11 @@ impl QueuedDirectionalForest {
     pub(crate) fn commit(&mut self, view: Entity, frame: u32, available: bool) -> Option<&View> {
         let plan = self.0.get_mut(&view).filter(|plan| plan.frame == frame)?;
         plan.committed = available;
+        if available {
+            for receipt in &plan.refused {
+                receipt.refuse(frame);
+            }
+        }
         available.then_some(plan)
     }
 
@@ -240,6 +246,7 @@ impl QueuedDirectionalForest {
             .empty_bind_group;
         let mut covered = CoveredShadowCasters::default();
         let mut selections = MainEntityHashMap::default();
+        let mut refused = Vec::new();
         let mut remaining = cuts.max_source_draws;
         for offer in offers {
             for choice in core::iter::once(&offer.primary).chain(offer.standby.iter()) {
@@ -453,6 +460,7 @@ impl QueuedDirectionalForest {
                     selections.insert(selection.carrier.1, selection);
                     break;
                 }
+                refused.push(choice.receipt.clone());
             }
         }
         (!selections.is_empty()).then(|| View {
@@ -460,7 +468,35 @@ impl QueuedDirectionalForest {
             committed: false,
             covered: Arc::new(covered),
             selections,
+            refused,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_current_hlod_ownership_reports_a_rejected_selection() {
+        let entity = World::new().spawn_empty().id();
+        let receipt = Arc::new(ForestDirectionalReceipt::default());
+        let mut plans = QueuedDirectionalForest::default();
+        plans.0.insert(
+            entity,
+            View {
+                frame: 17,
+                committed: false,
+                covered: Arc::default(),
+                selections: Default::default(),
+                refused: vec![receipt.clone()],
+            },
+        );
+        assert!(plans.commit(entity, 16, true).is_none());
+        assert!(plans.commit(entity, 17, false).is_none());
+        assert_eq!(receipt.refusal_frame(), None);
+        assert!(plans.commit(entity, 17, true).is_some());
+        assert_eq!(receipt.refusal_frame(), Some(17));
     }
 }
 
