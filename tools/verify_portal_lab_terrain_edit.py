@@ -4,11 +4,14 @@ import argparse
 import csv
 from pathlib import Path
 
-from verify_portal_lab_environment import changed_pixel_mask, load_checkpoint, marked_count
+from PIL import Image
+
+from verify_portal_lab_environment import changed_pixel_mask, marked_count
 
 
 DIRTY_PAGES = {(1, 0), (1, 1)}
 PAGES = {(x, z) for z in range(2) for x in range(3)}
+REFERENCE_SIZE = (960, 600)
 GARDEN = (340, 285, 790, 475)
 
 
@@ -113,6 +116,21 @@ def verify_frames(rows, held):
     return len(rows)
 
 
+def verify_readbacks(before, after, held):
+    require(before.size == after.size, "window size changed during terrain edit")
+    before, after = before.convert("RGB"), after.convert("RGB")
+    require(all(any(low != high for low, high in image.getextrema()) for image in (before, after)),
+            "uniform terrain edit readback")
+    width, height = before.size
+    reference_width, reference_height = REFERENCE_SIZE
+    left, top, right, bottom = GARDEN
+    garden = (left * width // reference_width, top * height // reference_height,
+              right * width // reference_width, bottom * height // reference_height)
+    changed = marked_count(changed_pixel_mask(before.crop(garden), after.crop(garden)))
+    require(changed == 0 if held else changed >= 100, "garden readback disagrees with edit publication")
+    return changed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
@@ -121,10 +139,9 @@ def main():
     try:
         peak, epochs, discarded = verify_allocations(read_csv(args.folder / "terrain.csv"), args.held)
         frames = verify_frames(read_csv(args.folder / "terrain-edit-frames.csv"), args.held)
-        before, after = [load_checkpoint(args.folder / f"terrain-edit-{stage}.png")
-                         for stage in ("before", "after")]
-        changed = marked_count(changed_pixel_mask(before, after), GARDEN)
-        require(changed == 0 if args.held else changed >= 100, "garden readback disagrees with edit publication")
+        with (Image.open(args.folder / "terrain-edit-before.png") as before,
+              Image.open(args.folder / "terrain-edit-after.png") as after):
+            changed = verify_readbacks(before, after, args.held)
     except (KeyError, OSError, ValueError) as error:
         parser.exit(1, f"{args.folder}: {error}\n")
     print(f"{args.folder}: held={args.held} frames={frames} edit_epochs={epochs} discarded_epochs={discarded} "

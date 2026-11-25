@@ -9,7 +9,8 @@ verification. [Viewer launch flags](../launch.rs)
 - [geometry.rs](geometry.rs) observes mesh bindings and LOD coverage.
   [batch.rs](batch.rs) verifies prepared static instance membership and phases.
 - [terrain.rs](terrain.rs) observes visible terrain bindings.
-  [terrain_edit.rs](terrain_edit.rs) verifies live seam publication.
+  [terrain_edit.rs](terrain_edit.rs) verifies live seam publication and stable
+  resident placement bindings, including authored placement pages and static batches.
   [large_terrain_edit.rs](large_terrain_edit.rs) drives the large-world edit
   and capture modes.
 - [terrain_flight.rs](terrain_flight.rs) drives moving and standing exterior

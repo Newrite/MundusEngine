@@ -1440,6 +1440,17 @@ impl Stream {
         self.placement_revision
     }
 
+    pub(crate) fn placement_draws(
+        &self,
+        space: &str,
+    ) -> impl Iterator<Item = RenderDrawAsset> + '_ {
+        self.resident
+            .get(space)
+            .into_iter()
+            .flat_map(Resident::draw_sets)
+            .flat_map(PlacementDraws::draws)
+    }
+
     pub(crate) fn forest_texture_bindings(
         &mut self,
         slot: usize,

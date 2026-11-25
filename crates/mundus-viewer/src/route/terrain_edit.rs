@@ -4,6 +4,7 @@ use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -12,10 +13,12 @@ use bevy::{
     asset::UntypedAssetId,
     camera::visibility::VisibleEntities,
     ecs::system::SystemParam,
+    math::Affine3A,
+    pbr::StaticMeshInstances,
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
 };
-use mundus_world::{Pose, TerrainBrush, TerrainEdit, TerrainLod, WorldIndex};
+use mundus_world::{Placement, Pose, TerrainBrush, TerrainEdit, TerrainLod, WorldIndex};
 
 use super::{
     contains_pixel_variation,
@@ -72,29 +75,49 @@ struct Page {
     lod: TerrainLod,
 }
 
+#[derive(PartialEq)]
+enum PlacementMembers {
+    Singleton(Arc<Placement>),
+    Batch(Arc<[Affine3A]>),
+}
+
+#[derive(PartialEq)]
+struct PlacementDraw {
+    draw: Draw,
+    parent: Entity,
+    members: PlacementMembers,
+}
+
 struct Coverage {
     root: Entity,
     revision: u64,
     pages: [Page; PAGES.len()],
-    placements: BTreeMap<Entity, Draw>,
+    placements: BTreeMap<Entity, PlacementDraw>,
 }
 
-type DrawQuery = (
-    Entity,
+type TerrainDrawQuery = (
     &'static Mesh3d,
     AnyOf<(
         &'static MeshMaterial3d<StandardMaterial>,
         &'static MeshMaterial3d<bevy_wilderness::streamed::SurfaceMaterial>,
     )>,
     &'static ChildOf,
+);
+
+type PlacementDrawQuery = (
+    &'static Mesh3d,
+    &'static MeshMaterial3d<StandardMaterial>,
+    &'static ChildOf,
     Option<&'static PlacementIdentity>,
+    Option<&'static StaticMeshInstances>,
 );
 
 #[derive(SystemParam)]
 pub(crate) struct Observation<'w, 's> {
     surface: Res<'w, Surface>,
     visible: Query<'w, 's, &'static VisibleEntities>,
-    draws: Query<'w, 's, DrawQuery>,
+    terrain_draws: Query<'w, 's, TerrainDrawQuery>,
+    placement_draws: Query<'w, 's, PlacementDrawQuery>,
 }
 
 impl Observation<'_, '_> {
@@ -115,7 +138,7 @@ impl Observation<'_, '_> {
         let mut pages = Vec::with_capacity(PAGES.len());
         for coord in PAGES {
             let (entity, expected) = terrain.binding(SPACE, coord)?;
-            let (_, attached, materials, child, _) = self.draws.get(entity).ok()?;
+            let (attached, materials, child) = self.terrain_draws.get(entity).ok()?;
             let (None, Some(wilderness)) = materials else {
                 return None;
             };
@@ -138,24 +161,39 @@ impl Observation<'_, '_> {
                 lod: terrain.level(SPACE, coord)?,
             });
         }
-        let placements = self
-            .draws
-            .iter()
-            .filter_map(|(entity, mesh, (standard, grass), child, identity)| {
-                identity?;
-                let material = standard.filter(|_| grass.is_none())?.id().untyped();
-                (child.parent() == root).then_some({
-                    (
+        let mut placements = BTreeMap::new();
+        for (entity, mesh, material) in stream.placement_draws(SPACE) {
+            let Some(mesh) = mesh else { continue };
+            let (attached_mesh, attached_material, child, identity, instances) =
+                self.placement_draws.get(entity).ok()?;
+            if mesh != attached_mesh.id() || material != attached_material.id().untyped() {
+                return None;
+            }
+            let members = match (identity, instances) {
+                (Some(identity), None) if identity.space.as_ref() == SPACE => {
+                    PlacementMembers::Singleton(identity.record.clone())
+                }
+                (None, Some(instances)) => {
+                    PlacementMembers::Batch(instances.pose_lifetime().upgrade()?)
+                }
+                _ => return None,
+            };
+            placements.insert(
+                entity,
+                PlacementDraw {
+                    draw: Draw {
                         entity,
-                        Draw {
-                            entity,
-                            mesh: mesh.id(),
-                            material,
-                        },
-                    )
-                })
-            })
-            .collect();
+                        mesh,
+                        material,
+                    },
+                    parent: child.parent(),
+                    members,
+                },
+            );
+        }
+        if placements.is_empty() {
+            return None;
+        }
         Some(Coverage {
             root,
             revision,
@@ -293,7 +331,14 @@ impl TerrainEditRoute {
             self.step,
             coverage.root,
             coverage.revision,
-            coverage.placements.len(),
+            coverage
+                .placements
+                .values()
+                .map(|placement| match &placement.members {
+                    PlacementMembers::Singleton(_) => 1,
+                    PlacementMembers::Batch(poses) => poses.len(),
+                })
+                .sum::<usize>(),
         )?;
         for page in coverage.pages {
             write!(
