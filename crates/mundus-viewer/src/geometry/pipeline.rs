@@ -101,7 +101,8 @@ impl MeshStream {
             self.jobs
                 .values()
                 .filter(|job| {
-                    self.is_cold_source(job)
+                    job.admission_priority == ManagedMeshPriority::Coverage
+                        && !self.is_projected_coverage(job)
                         && matches!(job.stage, Stage::Reading(_) | Stage::Decoded(..))
                 })
                 .min_by_key(|job| job.allocation.generation)
@@ -118,7 +119,7 @@ impl MeshStream {
             let apply_order = match forest_lead {
                 // Retire acknowledged inputs before filling freed staging slots.
                 Some(_) if matches!(job.stage, Stage::Uploading { state, .. } if state != UploadState::Waiting) => 0,
-                Some(_) if self.is_cold_source(job) && self.demand.get(&tier.slot).is_some_and(|d| d.main_projected) => 1,
+                Some(_) if self.is_projected_coverage(job) => 1,
                 Some(_) if Some(*tier) == oldest_cold => 2,
                 Some(lead) if *tier == lead => 3,
                 Some(_) => 4,
@@ -129,8 +130,12 @@ impl MeshStream {
         tiers.into_iter().take(self.jobs.len())
     }
 
-    fn is_cold_source(&self, job: &Job) -> bool {
+    fn is_projected_coverage(&self, job: &Job) -> bool {
         job.admission_priority == ManagedMeshPriority::Coverage
+            && self
+                .demand
+                .get(&job.allocation.tier.slot)
+                .is_some_and(|demand| demand.main_projected)
     }
 
     pub(super) fn can_start_mesh(&self, priority: ManagedMeshPriority) -> bool {
