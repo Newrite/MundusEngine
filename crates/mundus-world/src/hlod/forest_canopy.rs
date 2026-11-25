@@ -308,3 +308,36 @@ fn tier_fingerprint(plan: &NodeTierPlan) -> Result<NodeTierPayload, WorldError> 
         digest: *blake3::hash(&bytes).as_bytes(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_only_body_requires_matching_bounds_and_valid_indices() {
+        let input = ForestCanopyMeshData {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0]],
+            indices: vec![0, 1, 2],
+        };
+        let (mut bytes, bounds) = input.encode(48).unwrap();
+        let mut mesh = ForestCanopyMesh {
+            key: "canopy.bin".into(),
+            body: NodeTierPayload {
+                len: 48,
+                digest: [0; 32],
+            },
+            vertices: 3,
+            indices: 3,
+            origin: [0.0; 3],
+            bounds,
+        };
+        let decoded = ForestCanopyMeshData::decode(&mesh, &bytes).unwrap();
+        assert_eq!(decoded.positions, input.positions);
+        assert_eq!(decoded.indices, input.indices);
+        mesh.bounds.max[1] = 2.0;
+        assert!(ForestCanopyMeshData::decode(&mesh, &bytes).is_err());
+        mesh.bounds = bounds;
+        bytes[44..].copy_from_slice(&3_u32.to_le_bytes());
+        assert!(ForestCanopyMeshData::decode(&mesh, &bytes).is_err());
+    }
+}

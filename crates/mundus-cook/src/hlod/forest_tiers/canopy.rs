@@ -208,6 +208,9 @@ pub fn cook_node(
     let store = open_store()?;
     let geometry = &report.geometry;
     if let Some(outcome) = store.reopen_canopy_outcome(source, plan, geometry, grant)? {
+        if !current() {
+            return Err(invalid("canopy tier request changed during cache lookup"));
+        }
         return Ok(ForestCanopyCooked {
             outcome,
             cold: None,
@@ -216,6 +219,7 @@ pub fn cook_node(
     if store.reopen_tier(source, plan, grant)?.is_none() {
         return Err(invalid("canopy tier no longer published"));
     }
+    drop(store);
     let canonical = checked_slabs(plan, slabs)?;
     let (vfs, _) = source.pages.source();
     let mut diagnostics = ForestCanopyDiagnostics::default();
@@ -228,6 +232,21 @@ pub fn cook_node(
         &mut diagnostics,
         &current,
     )?;
+    // Other packet jobs can publish during the fit. Open a fresh predecessor
+    // so the CAS need only cover the short, authenticated publication window.
+    if !current() {
+        return Err(invalid("canopy tier request changed during fitting"));
+    }
+    let store = open_store()?;
+    if let Some(outcome) = store.reopen_canopy_outcome(source, plan, geometry, grant)? {
+        if !current() {
+            return Err(invalid("canopy tier request changed during cache lookup"));
+        }
+        return Ok(ForestCanopyCooked {
+            outcome,
+            cold: Some(diagnostics),
+        });
+    }
     store.publish_canopy_if_current(
         source,
         plan,

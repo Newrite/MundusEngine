@@ -45,6 +45,40 @@ $env:MUNDUS_FOREST_ADMISSION_PACK = (Resolve-Path .worktrees/unified-residency-c
 cargo test -p mundus-viewer geometry::forest::tests -- --ignored
 ```
 
+## Opaque canopy caster
+
+The `forest-canopy` cook reads the current forest tier and its authenticated 256 m slabs. It derives one alpha-informed crown volume per effective masked donor and transforms it through the canonical poses. The cook merges occupied 3D cells into a region-local boundary and joins coplanar faces. Empty cells between disconnected crowns remain open. The output contains positions and indices with an explicit world origin. Each replaced draw ordinal owns all of that draw’s runs in the entire authenticated tier. Opaque trunks continue to use the tier’s ordinary geometry.
+
+The node-packet store writes the footprint, counted mesh and qualification outcome under the existing publication CAS. A change to the canonical plan, effective forest geometry or winning recipe invalidates the outcome. A fresh process can reopen the published outcome and validate the opaque body from the same private store. The bake is independent of the current camera and sun. The authored policy sets the supported minimum world units per shadow texel and the sampled sun elevation range.
+
+The trial uses the recipe at `data/coastal-forest-canopy/settings/forest-canopy.json`. It uses 4.5 m cells and a 3 m optical sample lattice. Ten holdout directions span 3°–68° of sun elevation at shifted azimuths and phases. The comparison rasterizes the effective canonical LOD2 donor positions, masks and cutoffs. It records point-sampled missing and added coverage and compares the amount of shadow over 12 m footprints. A filled gap has at most 12.5% reference coverage and at least 50% proxy coverage. The reported gap fraction uses footprints touched by either raster. These angular projections characterize caster coverage for native receiver tests.
+
+```powershell
+$proof = 'artifacts/forest-canopy'
+New-Item -ItemType Directory -Path $proof
+& target/release/mundus-pack.exe pack data/coastal-forest-canopy "$proof/settings-pack"
+$original = 'artifacts/unified-residency/original-coastal-v8/pack'
+$expanded = '.worktrees/unified-residency-corpus/local-data/goal-02/expanded-v8/pack'
+& target/release/mundus-cook.exe forest-canopy --node 1024 8 4 "$proof/original-cache" $original "$proof/settings-pack"
+foreach ($node in @(@(2,4), @(2,5), @(3,4), @(3,5))) {
+    & target/release/mundus-cook.exe forest-canopy --node 512 $node[0] $node[1] "$proof/expanded-cache" $expanded "$proof/settings-pack"
+}
+```
+
+Omitting `--node` cooks the authored startup tiers. The test packs already contain the ordinary forest tier and node-packet policies and the effective `forest-far` geometry. A game run mounts the recipe pack and opens the matching private node-packet cache at `<hlod-cache>/<base-pack namespace>/forest-node-packets`. Use a separate working copy of a measured cache if the game will publish new entries.
+
+| Packed region | Masked poses | LOD2 alpha triangles | Ordinary tier alpha triangles | Opaque proxy triangles | Ordinary total → proxy total | Body bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Original 1024 m `[8,4]` | 6,709 | 897,700 | 179,540 | 70,594 | 467,654 → 358,708 | 1,387,356 |
+| Expanded 512 m `[2,4]` | 3,272 | 438,640 | 166,256 | 32,956 | 398,552 → 265,252 | 642,552 |
+| Expanded 512 m `[2,5]` | 2,291 | 303,680 | 115,720 | 26,024 | 285,082 → 195,386 | 508,896 |
+| Expanded 512 m `[3,4]` | 3,083 | 414,800 | 156,952 | 32,468 | 377,026 → 252,542 | 634,260 |
+| Expanded 512 m `[3,5]` | 1,367 | 177,380 | 68,284 | 17,062 | 181,378 → 130,156 | 336,336 |
+
+The original tier used 23.30% fewer total triangles and the four expanded tiers together used 32.10% fewer. Worst original missing and added samples were 27.17% and 11.91% of reference coverage. The largest filled-gap fraction was 0.109% and the largest coverage RMSE was 0.198. Across the expanded tiers the respective maxima were 32.20%, 30.34%, 0.491% and 0.202. These costs and measures cover the listed nodes. Native C3 admission, coverage of the complete cascade, masked fragment counts and low-sun receiver quality require separate measurement.
+
+The original debug canopy cook took 4.27 s cold and 33.5 ms warm, including commit and body readback and excluding canonical slab preparation. Expanded per-node times were 892–2,235 ms cold and 10–16 ms warm. Full private stores occupied 2,289,754 B and 3,398,772 B including the canonical products and catalogs. The host logs and packed fixtures are under `.worktrees/coarse-canopy-cook/target/forest-canopy-host/final`.
+
 ## Historical packed input proof
 
 The version 1 producer ran against the original Coastal placeholder meshes and textures. Its decoder reopened each output level. An independent payload comparison verified exact nested oriented position, normal and UV triangles and matching conservative AABBs and material receipts. Two cooks emitted identical catalogs and payload bytes. [Packed validation](../../../artifacts/lighting/recovery/coastal-forest-far-lods-native-v1/final-validation.json)
