@@ -1741,7 +1741,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse_args;
+    use crate::launch::parse_args;
     use std::ffi::OsString;
 
     #[test]

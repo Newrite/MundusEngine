@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::{Source, open_inputs};
+use crate::launch::{Source, open_inputs};
 use std::{fs, path::Path, time::Instant};
 
 #[test]

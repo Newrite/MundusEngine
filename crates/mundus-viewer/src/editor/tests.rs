@@ -1,7 +1,7 @@
 use std::{path::Path, time::Duration};
 
 use super::*;
-use crate::{Source, open_inputs};
+use crate::launch::{Source, open_inputs};
 use egui::{Event, Pos2, RawInput};
 use mundus_world::USER_LAYER_FORMAT_VERSION;
 
