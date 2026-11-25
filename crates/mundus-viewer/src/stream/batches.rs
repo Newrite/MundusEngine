@@ -168,41 +168,50 @@ impl BatchPlan {
         }
         // The ordinal tie-break preserves authored order inside each draw.
         candidates.sort_unstable();
-        for run in candidates.chunk_by(|a, b| a.0 == b.0) {
-            for chunk in run.chunks(capacity) {
-                let count = chunk.len();
-                if count < 2 {
-                    continue;
-                }
-                let poses: Vec<_> = chunk
-                    .iter()
-                    .map(|(_, i)| transform(placements.records[*i].pose).compute_affine())
-                    .collect();
-                let geometry = chunk[0].0.geometry;
-                let Some((bounds, max_member_widths)) =
-                    union_bounds(&poses, geometry.local_bounds(world))
-                else {
-                    continue;
-                };
-                let Some(instances) = StaticMeshInstances::new(poses.into()) else {
-                    continue;
-                };
-                if plan.by_ordinal.is_empty() {
-                    plan.by_ordinal.resize(placements.records.len(), None);
-                }
-                for (_, ordinal) in chunk {
-                    plan.by_ordinal[*ordinal] = Some(plan.groups.len());
-                }
-                plan.groups.push(Batch {
-                    first: chunk[0].1,
-                    count: count as u32,
-                    geometry,
-                    bounds,
-                    max_member_widths,
-                    instances,
-                });
-                plan.reserved_bytes += stride * count as u64;
+        let chunks = candidates
+            .chunk_by(|a, b| a.0 == b.0)
+            .flat_map(|run| run.chunks(capacity));
+        let multi_row = chunks.clone().filter(|chunk| chunk.len() >= 2);
+        // Spend headroom on forest singletons after the existing admission prefix.
+        let forest_singletons = settings
+            .forest_leaves
+            .is_some()
+            .then_some(chunks)
+            .into_iter()
+            .flatten()
+            .filter(|chunk| {
+                chunk.len() == 1 && matches!(chunk[0].0.cell, BatchCell::ForestLeaf { .. })
+            });
+        for chunk in multi_row.chain(forest_singletons) {
+            let count = chunk.len();
+            let poses: Vec<_> = chunk
+                .iter()
+                .map(|(_, i)| transform(placements.records[*i].pose).compute_affine())
+                .collect();
+            let geometry = chunk[0].0.geometry;
+            let Some((bounds, max_member_widths)) =
+                union_bounds(&poses, geometry.local_bounds(world))
+            else {
+                continue;
+            };
+            let Some(instances) = StaticMeshInstances::new(poses.into()) else {
+                continue;
+            };
+            if plan.by_ordinal.is_empty() {
+                plan.by_ordinal.resize(placements.records.len(), None);
             }
+            for (_, ordinal) in chunk {
+                plan.by_ordinal[*ordinal] = Some(plan.groups.len());
+            }
+            plan.groups.push(Batch {
+                first: chunk[0].1,
+                count: count as u32,
+                geometry,
+                bounds,
+                max_member_widths,
+                instances,
+            });
+            plan.reserved_bytes += stride * count as u64;
         }
         let groups = plan.groups.iter_mut().map(|group| &mut group.instances);
         if let Some(budget) = &settings.model_page_budget {
@@ -382,6 +391,88 @@ mod tests {
         assert_eq!(other.free(), 0);
         drop(full);
         assert_eq!(other.free(), 6 * stride);
+    }
+
+    #[test]
+    fn packed_forest_singletons_use_only_headroom_after_multi_row_stock() {
+        let world = WorldIndex::from_bytes(include_bytes!(
+            "../../../../data/portal-lab/world/portal-lab/index.json"
+        ))
+        .unwrap();
+        let index = SceneIndex::new(Arc::new(world));
+        let records = [
+            ("sculpture", 1152., None),
+            ("sculpture", 1280., None),
+            ("sculpture", 1296., None),
+            ("sculpture", 1408., Some(PlacementMarker::Inspectable)),
+            ("obelisk", 1536., None),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, (base, x, marker))| Placement {
+            id: format!("stock-{ordinal}"),
+            base: base.into(),
+            marker,
+            origin: None,
+            pose: Pose {
+                translation: [x, 0., 0.],
+                ..Pose::IDENTITY
+            },
+        })
+        .collect();
+        let placements = PreparedPlacements::new(records, &index.0, &index.2, false).unwrap();
+        let bases = Arc::new(
+            GroupPlacementBases::try_from(BTreeSet::from(["sculpture".to_owned()])).unwrap(),
+        );
+        let build = |forest_leaves, model_page_budget| {
+            BatchPlan::build(
+                &placements,
+                &index.0,
+                &index.2,
+                BatchSettings {
+                    origin: [0.; 3],
+                    cell_meters: NonZeroU32::new(128).unwrap(),
+                    capacity: 256,
+                    forest_leaves,
+                    model_page_budget,
+                },
+            )
+        };
+        let usual_mapping = [None, Some(0), Some(0), None, None];
+        assert_eq!(build(None, None).by_ordinal, usual_mapping);
+
+        let stride = StaticMeshInstances::instance_stride();
+        let forest = build(Some(bases.clone()), None);
+        assert_eq!(forest.by_ordinal, [Some(1), Some(0), Some(0), None, None]);
+        assert_eq!(forest.reserved_bytes, 3 * stride);
+        let singleton = &forest.groups[1];
+        assert_eq!(singleton.count, 1);
+        assert_eq!(singleton.instances.page_instance_count(), 3);
+        assert_eq!(
+            singleton.instances.transforms(),
+            &[transform(placements.records[0].pose).compute_affine()]
+        );
+
+        let mut app = App::new();
+        let (other, _) = crate::memory::install(
+            &mut app,
+            crate::memory::Settings {
+                streaming_limit_bytes: std::num::NonZeroU64::new(2 * stride),
+                ..default()
+            },
+        );
+        let account = app.world().resource::<crate::memory::Memory>().account(
+            crate::memory::Consumer::StaticModel,
+            crate::memory::BackingKind::Dedicated,
+        );
+        let budget = Arc::new(crate::memory::dedicated_render_budget(account));
+        let limited = build(Some(bases), Some(budget));
+        assert_eq!(limited.by_ordinal, usual_mapping);
+        assert_eq!(limited.groups.len(), 1);
+        assert_eq!(limited.reserved_bytes, 2 * stride);
+        assert_eq!(other.free(), 0);
+        drop(limited);
+        assert_eq!(other.free(), 2 * stride);
     }
 
     #[test]
