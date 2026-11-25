@@ -1618,6 +1618,7 @@ pub fn prepare_lights(
             history,
             revision: caster_content.as_deref().and_then(DirectionalCasterContent::revision),
             texture: directional_light_depth_texture.texture.id(),
+            queue: render_queue.submission_snapshot().map(|queue| queue.queue_id),
             frame: frame.0,
         }
     });
@@ -4153,6 +4154,21 @@ fn view_shadow_pass<const IS_LATE: bool>(
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
     let phase_draws_complete = render_pass.phase_draws_complete();
     drop(render_pass);
+    if let Some(history) = world.get_resource::<DirectionalDepthHistory>()
+        && let Some(layer) = world.get::<DirectionalShadowLayer>(view_light_entity)
+        && matches!(extracted_light_view.retained_view_entity.subview_index, 2 | 3)
+    {
+        let encoded = history_write.as_ref().is_some_and(|(_, check)| {
+            result.is_ok() && (!check || phase_draws_complete)
+        });
+        if encoded && let Some((ticket, _)) = history_write.as_ref() {
+            history.encoded(layer.stock_texture, layer.layer, ticket);
+        }
+        tracing::debug!(target: "bevy_pbr::directional_cadence", frame = layer.frame,
+            view = ?view_light_entity, cascade = extracted_light_view.retained_view_entity.subview_index,
+            encoded, began = history_write.is_some(), checked = history_write.as_ref().is_some_and(|(_, check)| *check),
+            draws_complete = phase_draws_complete, "directional depth write");
+    }
     if result.is_ok() && let Some((complete, check_content)) = history_write
         && (!check_content || phase_draws_complete)
     {

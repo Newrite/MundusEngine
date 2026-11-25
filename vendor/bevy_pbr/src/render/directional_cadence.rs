@@ -40,9 +40,8 @@ impl DirectionalCascadeCadence {
         crate::opaque_snapshot::install_cadence_guard(app);
         DirectionalCasterContent::install(app);
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
-            render
-                .insert_resource(self)
-                .init_resource::<DirectionalDepthHistory>();
+            render.insert_resource(self);
+            DirectionalDepthHistory::install(render);
         }
     }
 
@@ -122,6 +121,7 @@ pub(super) struct Frame<'a> {
     pub history: &'a DirectionalDepthHistory,
     pub revision: Option<u64>,
     pub texture: TextureId,
+    pub queue: Option<u64>,
     pub frame: u32,
 }
 
@@ -142,7 +142,11 @@ impl Frame<'_> {
         let revision = self.revision.ok_or("content_unavailable")?;
         let write = self
             .history
-            .completed(self.texture, primary.layer)
+            .submitted(
+                self.texture,
+                primary.layer,
+                self.queue.ok_or("queue_unavailable")?,
+            )
             .ok_or("depth_unavailable")?;
         if !write.sampling.guarded {
             return Err("unguarded_depth");

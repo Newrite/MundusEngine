@@ -1,11 +1,20 @@
 //! Completion of physical stock directional layer writes. Content revisions and
 //! receiver coverage are separate prerequisites for sampling a previous frame.
 use alloc::sync::Arc;
+use bevy_app::SubApp;
 use bevy_camera::visibility::RenderLayers;
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::{Component, Resource};
+use bevy_ecs::prelude::{IntoScheduleConfigs, Res, ResMut};
 use bevy_math::Vec3;
 use bevy_platform::time::Instant;
-use bevy_render::{render_resource::TextureId, sync_world::MainEntity};
+use bevy_render::{
+    render_resource::TextureId,
+    renderer::{
+        PendingCommandBuffers, PendingSubmitBoundary, RenderGraph, RenderGraphSystems, RenderQueue,
+    },
+    sync_world::MainEntity,
+};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -35,6 +44,8 @@ pub struct DirectionalDepthWrite {
 struct Slot {
     write: DirectionalDepthWrite,
     complete: Arc<AtomicBool>,
+    encoded: bool,
+    queue: Option<u64>,
 }
 
 struct Allocation {
@@ -50,6 +61,24 @@ struct Allocation {
 pub struct DirectionalDepthHistory(Mutex<Option<Allocation>>);
 
 impl DirectionalDepthHistory {
+    pub(super) fn install(render: &mut SubApp) {
+        render
+            .init_resource::<Self>()
+            .init_resource::<SubmitProof>()
+            .add_systems(
+                RenderGraph,
+                (
+                    begin_graph.in_set(RenderGraphSystems::Begin),
+                    before_submit
+                        .after(RenderGraphSystems::Render)
+                        .before(RenderGraphSystems::Submit),
+                    after_submit
+                        .after(RenderGraphSystems::Submit)
+                        .before(RenderGraphSystems::Finish),
+                ),
+            );
+    }
+
     pub fn completed(&self, texture: TextureId, layer: u32) -> Option<DirectionalDepthWrite> {
         let bank = self.0.lock().unwrap();
         let allocation = bank.as_ref().filter(|a| a.texture == texture)?;
@@ -57,6 +86,43 @@ impl DirectionalDepthHistory {
         slot.complete
             .load(Ordering::Acquire)
             .then(|| slot.write.clone())
+    }
+
+    /// A validated writer on the same queue can be sampled by a later
+    /// submission while it is in flight. No GPU fence is needed for ordering.
+    pub(super) fn submitted(
+        &self,
+        texture: TextureId,
+        layer: u32,
+        queue: u64,
+    ) -> Option<DirectionalDepthWrite> {
+        let history = self.0.lock().unwrap();
+        let allocation = history.as_ref().filter(|a| a.texture == texture)?;
+        let slot = allocation.layers.get(layer as usize)?.as_ref()?;
+        (slot.queue == Some(queue)).then(|| slot.write.clone())
+    }
+
+    pub(super) fn encoded(&self, texture: TextureId, layer: u32, ticket: &Arc<AtomicBool>) {
+        let mut history = self.0.lock().unwrap();
+        if let Some(slot) = history
+            .as_mut()
+            .filter(|a| a.texture == texture)
+            .and_then(|a| a.layers.get_mut(layer as usize))
+            .and_then(Option::as_mut)
+            && Arc::ptr_eq(&slot.complete, ticket)
+        {
+            slot.encoded = true;
+        }
+    }
+
+    fn confirm_submitted(&self, frame: u32, queue: u64) {
+        if let Some(active) = self.0.lock().unwrap().as_mut() {
+            for slot in active.layers.iter_mut().flatten() {
+                if slot.encoded && slot.write.producer.frame == frame {
+                    slot.queue = Some(queue);
+                }
+            }
+        }
     }
 
     pub(super) fn select(&self, target: Option<(TextureId, u32, usize)>) {
@@ -101,9 +167,51 @@ impl DirectionalDepthHistory {
         *slot = Some(Slot {
             write,
             complete: complete.clone(),
+            encoded: false,
+            queue: None,
         });
         Some(complete)
     }
+}
+
+#[derive(Resource, Default)]
+struct SubmitProof {
+    start: Option<PendingSubmitBoundary>,
+    before: Option<PendingSubmitBoundary>,
+}
+
+fn begin_graph(
+    mut queue: ResMut<RenderQueue>,
+    mut pending: ResMut<PendingCommandBuffers>,
+    mut proof: ResMut<SubmitProof>,
+) {
+    proof.start = Some(PendingSubmitBoundary::observe(&mut queue, &mut pending));
+    proof.before = None;
+}
+
+fn before_submit(
+    queue: Res<RenderQueue>,
+    pending: Res<PendingCommandBuffers>,
+    mut proof: ResMut<SubmitProof>,
+) {
+    proof.before = PendingSubmitBoundary::snapshot(&queue, &pending);
+}
+
+fn after_submit(
+    queue: Res<RenderQueue>,
+    pending: Res<PendingCommandBuffers>,
+    proof: Res<SubmitProof>,
+    history: Res<DirectionalDepthHistory>,
+    frame: Res<FrameCount>,
+) {
+    let Ok(submission) = PendingSubmitBoundary::submitted_batch(
+        proof.start,
+        proof.before,
+        PendingSubmitBoundary::snapshot(&queue, &pending),
+    ) else {
+        return;
+    };
+    history.confirm_submitted(frame.0, submission.queue_id);
 }
 
 #[cfg(test)]
@@ -149,6 +257,16 @@ mod tests {
             .begin_write(texture, 3, Some(write.clone()))
             .unwrap();
         first.store(true, Ordering::Release);
+        assert!(history.completed(texture, 3).is_none());
+        history.encoded(texture, 3, &first);
+        history.confirm_submitted(5, 4);
+        assert!(history.submitted(texture, 3, 4).is_none());
+        history.encoded(texture, 3, &second);
+        history.confirm_submitted(6, 4);
+        assert!(history.submitted(texture, 3, 4).is_none());
+        history.confirm_submitted(5, 4);
+        assert!(history.submitted(texture, 3, 4).is_some());
+        assert!(history.submitted(texture, 3, 5).is_none());
         assert!(history.completed(texture, 3).is_none());
         second.store(true, Ordering::Release);
         assert_eq!(
