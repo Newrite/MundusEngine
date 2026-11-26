@@ -6,6 +6,11 @@ asset owners. A room or placement revision invalidates readiness tied to its
 old root or prepared bindings.
 [Mesh bindings](../geometry/README.md) · [Texture bindings](../texture/README.md)
 
+Main-view startup keeps the terrain preview and room light visible while
+coverage streams. Once published, room visibility persists as the camera
+moves between near-terrain windows. Regular terrain publication still requires
+confirmed near coverage and the current render bindings.
+
 - [authoring.rs](authoring.rs) refreshes current authored placements, terrain
   references, and local environment. [Editor runtime tests](authoring/README.md)
 - [placement_pages.rs](placement_pages.rs) schedules cooked or authored
@@ -24,12 +29,18 @@ old root or prepared bindings.
   [Spatial index tests](spatial/README.md)
   [demand.rs](demand.rs) projects main, portal, and reflection demand into
   shared mesh and texture requests, with the current forest coverage cut.
-  At a held view, page admissions add to the existing per-resource maxima.
-  Forest coverage changes combine the cached demand of unaffected pages with
-  the current residual or restored demand of the pages that can be covered.
-  A new view, removal, edit or the first cut through a new page rebuilds the
-  unaffected projection. Bindings track each page's residual identity and
-  each material group's readiness dependencies independently.
+  After initial coverage, [motion demand](demand/motion.rs) retains each
+  page's footprint estimate during continuous motion. A widened
+  crop anticipates viewport entry, with a small margin on projected size.
+  Page admission, removal, edits and changes to forest coverage replace the
+  affected contributions to each resource maximum. Main and reflected views
+  retain separate neighborhoods. Initial coverage, held views, camera cuts,
+  portals, and overlapping rooms use view-exact projection.
+- [binding.rs](binding.rs) wakes page binding work when the camera leaves its
+  neighborhood, an input mesh or material changes, or the source or forest
+  coverage changes. Resource selection uses conservative bounds with a tighter
+  neighborhood than streaming demand. Actual visibility uses the live render
+  views. A sleeping page continues contributing its current mesh LOD offers.
 - [forest_source.rs](forest_source.rs) identifies source draws and residual
   coverage from current placement pages. [Source tests](forest_source/README.md)
   [forest_projection.rs](forest_projection.rs) coordinates forest coverage,

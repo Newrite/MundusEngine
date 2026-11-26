@@ -21,6 +21,7 @@ pub(crate) struct PlacementIndex {
     pick_ordinals: Option<Vec<usize>>,
     nodes: Vec<Node>,
     pub(super) groups: Vec<PlacementGroup>,
+    pub(super) bounds: Option<[Vec3; 2]>,
 }
 
 pub(super) struct PlacementGroup {
@@ -85,6 +86,7 @@ impl PlacementIndex {
             subjects,
             nodes: source.map_or_else(Vec::new, |index| Vec::with_capacity(index.nodes.len())),
             groups: source.map_or_else(Vec::new, |index| Vec::with_capacity(index.groups.len())),
+            bounds: None,
         };
         let slots = |s: &PlacementSubject| (s.textures, s.mesh);
         ordinals.sort_unstable_by_key(|&i| slots(&index.subjects[i]));
@@ -121,6 +123,11 @@ impl PlacementIndex {
             });
             index.build(&mut ordinals[start..]);
         }
+        index.bounds = index
+            .groups
+            .iter()
+            .map(|group| index.nodes[group.root].bounds)
+            .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])]);
         index.subject_positions = order_subjects(&mut index.subjects, &mut ordinals);
         index.pick_ordinals = pickable.then_some(ordinals);
         index

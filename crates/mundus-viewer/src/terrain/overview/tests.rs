@@ -628,9 +628,10 @@ fn move_direct(f: &mut Fixture, x: f32) {
     tick(f);
 }
 
-fn moving_proposal() -> Fixture {
+fn moving_proposal(ready: bool) -> Fixture {
     let mut f = fixture_grid(24, 6);
     until(&mut f, true, |o| o.rooms["yard"].1.active.len() == 1);
+    f.terrain.rooms.get_mut("yard").unwrap().ready = ready;
     until(&mut f, false, |o| {
         o.jobs
             .iter()
@@ -641,7 +642,16 @@ fn moving_proposal() -> Fixture {
 
 #[test]
 fn admitted_overview_cut_can_publish_after_several_direct_center_changes() {
-    let mut f = moving_proposal();
+    assert_cut_finishes_during_motion(true, Detail::Refined);
+}
+
+#[test]
+fn startup_cover_can_publish_after_several_direct_center_changes() {
+    assert_cut_finishes_during_motion(false, Detail::Near);
+}
+
+fn assert_cut_finishes_during_motion(ready: bool, detail: Detail) {
+    let mut f = moving_proposal(ready);
     let first = &f.terrain.overview.rooms["yard"].1;
     let (generation, keys) = (
         first.generation,
@@ -651,7 +661,7 @@ fn admitted_overview_cut_can_publish_after_several_direct_center_changes() {
     for x in [8., 16., 24., 32., 40., 48.] {
         move_direct(&mut f, x);
         let cut = &f.terrain.overview.rooms["yard"].1;
-        assert_eq!(cut.driver, Some(([0, 0], Detail::Refined)));
+        assert_eq!(cut.driver, Some(([0, 0], detail)));
         assert_eq!(cut.generation, generation);
         assert_eq!(cut.active, active);
         assert_eq!(cut.proposal.as_ref().unwrap().keys, keys);
@@ -691,7 +701,7 @@ fn admitted_overview_cut_can_publish_after_several_direct_center_changes() {
     }
     let cut = &f.terrain.overview.rooms["yard"].1;
     assert_eq!(cut.published_generation, Some(generation));
-    assert_eq!(cut.driver, Some(([3, 0], Detail::Refined)));
+    assert_eq!(cut.driver, Some(([3, 0], detail)));
     assert!(cut.generation > generation);
     assert_eq!(
         cut.active
@@ -704,21 +714,29 @@ fn admitted_overview_cut_can_publish_after_several_direct_center_changes() {
 
 #[test]
 fn admitted_overview_retention_has_a_spatial_and_progress_bound() {
-    let mut f = moving_proposal();
+    let mut f = moving_proposal(true);
     let cut = &mut f.terrain.overview.rooms.get_mut("yard").unwrap().1;
     let now = Instant::now();
     let timeout = Duration::from_millis(200);
     cut.proposal.as_mut().unwrap().last_progress = Some(now);
-    assert!(cut.can_finish_near([MOTION_CENTER_RADIUS, 0], now, timeout));
-    assert!(!cut.can_finish_near([MOTION_CENTER_RADIUS + 1, 0], now, timeout));
-    assert!(cut.can_finish_near([1, 0], now + timeout, timeout));
-    assert!(!cut.can_finish_near([1, 0], now + timeout + Duration::from_nanos(1), timeout));
+    for detail in [Detail::Near, Detail::Refined] {
+        cut.driver = Some(([0, 0], detail));
+        assert!(cut.can_finish_near([MOTION_CENTER_RADIUS, 0], detail, now, timeout));
+        assert!(!cut.can_finish_near([MOTION_CENTER_RADIUS + 1, 0], detail, now, timeout));
+        assert!(cut.can_finish_near([1, 0], detail, now + timeout, timeout));
+        assert!(!cut.can_finish_near(
+            [1, 0],
+            detail,
+            now + timeout + Duration::from_nanos(1),
+            timeout
+        ));
+    }
 }
 
 #[test]
 fn reversal_and_uncommanded_center_change_replace_the_retained_cut() {
     for reverse in [false, true] {
-        let mut f = moving_proposal();
+        let mut f = moving_proposal(true);
         let generation = f.terrain.overview.rooms["yard"].1.generation;
         for x in [8., 16., 24., 32.] {
             move_direct(&mut f, x);

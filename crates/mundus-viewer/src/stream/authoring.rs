@@ -340,6 +340,7 @@ pub(super) fn apply_poses(
     room.ray_watch.invalidate();
     room.authored_ray = updates.ray;
     room.index = updates.index;
+    room.projection_revision += 1;
 }
 
 // Terrain stays owned by the editable scene. Terrain jobs snapshot only admitted samples.

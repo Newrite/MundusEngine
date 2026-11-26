@@ -108,6 +108,7 @@ struct RetainedDetail {
 
 /// Coarse-to-fine snapshot for all physical draws of one mesh slot. Construct
 /// it once per group; no residency lookup is needed for unchanged bindings.
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct SpatialLods {
     levels: [Option<(Tier, AssetId<Mesh>, f32)>; 3],
     retained_detail: Option<(Tier, AssetId<Mesh>, f32)>,
@@ -640,20 +641,27 @@ impl MeshStream {
     }
 
     pub(crate) fn representation_tiers(&self, slot: usize) -> Vec<(Tier, Handle<Mesh>)> {
-        (0..self.index.meshes[slot].lods.len())
-            .filter_map(|level| {
-                let tier = Tier { slot, level };
-                let loaded = self.confirmed(tier).or_else(|| {
-                    self.shadow
-                        .confirmed(slot)
-                        .filter(|loaded| loaded.allocation.tier == tier)
-                })?;
-                loaded
-                    .allocation
-                    .authored_bytes_current
-                    .then_some((tier, loaded.mesh.clone()))
-            })
+        self.representation_handles(slot)
+            .map(|(tier, mesh)| (tier, mesh.clone()))
             .collect()
+    }
+
+    pub(crate) fn representation_handles(
+        &self,
+        slot: usize,
+    ) -> impl Iterator<Item = (Tier, &Handle<Mesh>)> {
+        (0..self.index.meshes[slot].lods.len()).filter_map(move |level| {
+            let tier = Tier { slot, level };
+            let loaded = self.confirmed(tier).or_else(|| {
+                self.shadow
+                    .confirmed(slot)
+                    .filter(|loaded| loaded.allocation.tier == tier)
+            })?;
+            loaded
+                .allocation
+                .authored_bytes_current
+                .then_some((tier, &loaded.mesh))
+        })
     }
 
     pub(crate) fn confirmed_full_detail_mesh(&self, slot: usize) -> Option<AssetId<Mesh>> {

@@ -98,6 +98,44 @@ pub struct TextureView {
 }
 
 impl TextureView {
+    /// Sample neighboring coverage at the same focal length. Expanding the
+    /// crop gives objects near the viewport edge demand before they enter it.
+    pub(crate) fn with_crop_margin(&self, fraction: f32) -> Self {
+        let mut view = self.clone();
+        let margin = (self.size * 0.5 + Vec2::splat(self.focal)) * fraction;
+        view.crop.min -= margin;
+        view.crop.max += margin;
+        view
+    }
+
+    /// A perspective demand sample is reusable only while its lens is unchanged.
+    pub(crate) fn motion_from(&self, anchor: &Self) -> Option<(f64, f64)> {
+        if self.size != anchor.size
+            || self.focal != anchor.focal
+            || self.crop != anchor.crop
+            || self.near != anchor.near
+            || self.plane != anchor.plane
+            || self.prefetch
+            || anchor.prefetch
+        {
+            return None;
+        }
+        let distance = self
+            .eye
+            .translation
+            .as_dvec3()
+            .distance(anchor.eye.translation.as_dvec3());
+        let current = self.eye.rotation.xyz().as_dvec3();
+        let previous = anchor.eye.rotation.xyz().as_dvec3();
+        let w = f64::from(self.eye.rotation.w);
+        let anchor_w = f64::from(anchor.eye.rotation.w);
+        let chord = (current.distance_squared(previous) + (w - anchor_w).powi(2))
+            .min((current + previous).length_squared() + (w + anchor_w).powi(2))
+            .sqrt()
+            * 2.0;
+        Some((distance, chord))
+    }
+
     pub(crate) fn culling_volume(&self) -> Option<CullingVolume> {
         if self.prefetch
             || !self.eye.translation.is_finite()
@@ -326,11 +364,21 @@ impl CullingVolume {
         diameter: f64,
         visible: u32,
     ) -> u32 {
+        self.shadow_floor_with_motion(bounds, diameter, visible, 0.0)
+    }
+
+    pub(crate) fn shadow_floor_with_motion(
+        &self,
+        bounds: [Vec3; 2],
+        diameter: f64,
+        visible: u32,
+        translation: f64,
+    ) -> u32 {
         if visible == self.window {
             return visible;
         }
         let nearest = self.eye.clamp(bounds[0].as_dvec3(), bounds[1].as_dvec3());
-        let distance = self.eye.distance(nearest).max(self.near);
+        let distance = (self.eye.distance(nearest) - translation).max(self.near);
         visible.max(((self.focal * diameter / distance).ceil() as u32).min(self.window))
     }
 
@@ -346,11 +394,14 @@ impl CullingVolume {
         if !scale.is_finite() || scale > 1e30 {
             return false;
         }
+        self.outside_crop_padded(offset, half, 128.0 * f64::from(f32::EPSILON) * scale)
+    }
+
+    fn outside_crop_padded(&self, offset: DVec3, half: DVec3, pad: f64) -> bool {
         let outside = |axis: DVec3, edge: f32, sign: f64| {
             let slope = f64::from(edge) / self.focal;
             let inward = sign * (axis - slope * self.depth);
-            let pad = 128.0 * f64::from(f32::EPSILON) * scale * (1.0 + slope.abs());
-            inward.dot(offset) + inward.abs().dot(half) < -pad
+            inward.dot(offset) + inward.abs().dot(half) < -pad * (1.0 + slope.abs())
         };
         outside(self.right, self.crop.min.x, 1.0)
             || outside(self.right, self.crop.max.x, -1.0)
@@ -361,12 +412,26 @@ impl CullingVolume {
     /// Lower camera depth for traversal order and an inclusive upper bound on leaf pixels.
     pub(crate) fn pixel_bound(
         &self,
-        [min, max]: [Vec3; 2],
+        bounds: [Vec3; 2],
         max_diameter: f64,
         max_widths: Vec3,
     ) -> (f64, u32) {
+        let (depth, pixels, _) = self.swept_footprint(bounds, max_diameter, max_widths, 0.0, 0.0);
+        (depth, pixels)
+    }
+
+    /// Bound projections under a translation radius and a bound on the change
+    /// of each camera axis. The flag requires the whole box to stay in the crop.
+    pub(crate) fn swept_footprint(
+        &self,
+        [min, max]: [Vec3; 2],
+        max_diameter: f64,
+        max_widths: Vec3,
+        translation: f64,
+        angular_chord: f64,
+    ) -> (f64, u32, bool) {
         if !min.is_finite() || !max.is_finite() {
-            return (0.0, self.window);
+            return (0.0, self.window, false);
         }
         let min = min.as_dvec3();
         let max = max.as_dvec3();
@@ -380,7 +445,7 @@ impl CullingVolume {
         // At extreme magnitudes the oracle can overflow intermediate f32 products or
         // underflow its reciprocal depth. Let it decide those cases individually.
         if scale > 1e30 {
-            return (0.0, self.window);
+            return (0.0, self.window, false);
         }
         if let Some((origin, normal)) = self.entrance {
             let delta = center - origin;
@@ -388,28 +453,38 @@ impl CullingVolume {
             if (delta.abs() + half).max_element() < 1e30
                 && normal.dot(delta) + normal.abs().dot(half) < -ROUNDING * magnitude.max(1.0)
             {
-                return (0.0, 0);
+                return (0.0, 0, false);
             }
         }
         let depth = self.depth.dot(offset);
         let abs_depth = self.depth.abs();
         let radius = abs_depth.dot(half);
-        let pad = ROUNDING * scale;
+        let rounding = ROUNDING * scale;
+        let motion = if angular_chord == 0.0 {
+            self.max_axis_length * translation
+        } else {
+            self.max_axis_length * translation + angular_chord * (offset.abs() + half).length()
+        };
+        let pad = rounding + motion;
         let closest = depth - radius - pad;
         let farthest = depth + radius + pad;
         if farthest < self.near {
-            return (closest, 0);
+            return (closest, 0, false);
         }
         if closest <= self.near {
+            if motion > 0.0 && self.outside_crop_padded(offset, half, 2.0 * rounding + motion) {
+                return (closest, 0, false);
+            }
             // Intersecting edges are clipped by f32 lerp before perspective division.
             // Keep this node rather than approximating the rounded near-plane intersection.
-            return (closest, self.window);
+            return (closest, self.window, false);
         }
         // Every corner is in front of near, so pixels() projects corners without lerping.
         // Bound the numerator on each camera axis and divide by the positive depth interval.
-        let subject_span = self.max_axis_length * max_diameter + 2.0 * pad;
+        let span_pad = 2.0 * rounding + angular_chord * max_diameter;
+        let subject_span = (self.max_axis_length + angular_chord) * max_diameter + 2.0 * rounding;
         let widths = max_widths.as_dvec3();
-        let depth_span = (abs_depth.dot(widths) + 2.0 * pad).min(subject_span);
+        let depth_span = (abs_depth.dot(widths) + span_pad).min(subject_span);
         let extent = |axis: DVec3, crop_min: f32, crop_max: f32| {
             let center = axis.dot(offset);
             let abs_axis = axis.abs();
@@ -420,7 +495,7 @@ impl CullingVolume {
             let hi = self.focal * hi / if hi < 0.0 { farthest } else { closest };
             let max_screen = lo.abs().max(hi.abs());
             if max_screen >= f64::from(f32::MAX) * 0.5 {
-                return self.window as f32;
+                return (self.window as f32, false);
             }
             // Cover the oracle's f32 perspective division and multiplication. Narrowing
             // enclosing endpoints to f32 and clipping/subtracting as in pixels() is monotone.
@@ -431,29 +506,101 @@ impl CullingVolume {
             // Project the maximum individual world widths onto the two camera axes.
             // Include a pad for each independently rounded endpoint. The diameter also
             // bounds either difference regardless of orientation.
-            let axis_span = (abs_axis.dot(widths) + 2.0 * pad).min(subject_span);
+            let axis_span = (abs_axis.dot(widths) + span_pad).min(subject_span);
             let span = (self.focal * axis_span + max_screen * depth_span)
                 .min((self.focal + max_screen) * subject_span);
             let subject = span / closest + 2.0 * error;
-            clipped.min(subject as f32)
+            let inside = motion > 0.0
+                && lo - error >= f64::from(crop_min)
+                && hi + error <= f64::from(crop_max);
+            (clipped.min(subject as f32), inside)
         };
-        let width = extent(self.right, self.crop.min.x, self.crop.max.x);
+        let (width, x_inside) = extent(self.right, self.crop.min.x, self.crop.max.x);
         if width <= 0.0 {
-            return (closest, 0);
+            return (closest, 0, false);
         }
-        let height = extent(self.up, self.crop.min.y, self.crop.max.y);
+        let (height, y_inside) = extent(self.up, self.crop.min.y, self.crop.max.y);
         let upper = if height <= 0.0 {
             0
         } else {
             (width.max(height).ceil() as u32).min(self.window)
         };
-        (closest, upper)
+        (closest, upper, upper > 0 && x_inside && y_inside)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swept_pixels_enclose_main_and_reflected_samples() {
+        let size = UVec2::new(960, 600);
+        let translation = 3.0;
+        let angle = 0.016;
+        let focal = PerspectiveProjection::default().fov;
+        for reflected in [false, true] {
+            let view = |eye| {
+                if reflected {
+                    TextureView::reflected(eye, size, focal, 0.0)
+                } else {
+                    TextureView::main(eye, size)
+                }
+            };
+            let anchor = view(Transform::IDENTITY);
+            let volume = anchor.culling_volume().unwrap();
+            for x in [-201., -141., -30., 0., 30., 141., 201.] {
+                for y in [-4., 0., 8., 55.] {
+                    for z in [-880., -100., -20., -3., 0., 12.] {
+                        let subject = SubjectBounds::new(
+                            Transform::from_xyz(x, y, z).with_rotation(Quat::from_rotation_y(0.7)),
+                            Primitive::Box {
+                                size: [0.7, 3.0, 1.5],
+                            },
+                        );
+                        let bounds = subject.world_bounds();
+                        let widths = (bounds[1] - bounds[0]).as_dvec3();
+                        let (_, upper, in_crop) = volume.swept_footprint(
+                            bounds,
+                            widths.length(),
+                            Vec3::from_array(widths.as_vec3().to_array().map(f32::next_up)),
+                            translation,
+                            angle,
+                        );
+                        for (offset, axis) in [
+                            (Vec3::X, Vec3::Y),
+                            (-Vec3::X, -Vec3::Y),
+                            (Vec3::Y, Vec3::X),
+                            (Vec3::Z, -Vec3::X),
+                            (-Vec3::Z, Vec3::Y),
+                            (-Vec3::Y, Vec3::Z),
+                        ] {
+                            let sample = view(
+                                Transform::from_translation(offset * 2.99)
+                                    .with_rotation(Quat::from_axis_angle(axis, 0.0159)),
+                            );
+                            let (distance, chord) = sample.motion_from(&anchor).unwrap();
+                            assert!(distance <= translation && chord <= angle);
+                            assert!(
+                                upper >= sample.pixels(&subject).unwrap_or(0),
+                                "bound for {x}, {y}, {z}"
+                            );
+                            if in_crop {
+                                let sample_volume = sample.culling_volume().unwrap();
+                                assert!(
+                                    sample_volume.color_draw_pixels(
+                                        bounds,
+                                        widths.as_vec3(),
+                                        widths.length()
+                                    ) > 0
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn mirror_uses_full_perspective_error_at_the_crop_edge() {

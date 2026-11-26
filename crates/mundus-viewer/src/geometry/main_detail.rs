@@ -105,20 +105,25 @@ struct ForestDistancePolicy {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ForestDistanceBands {
-    lod1_squared: f64,
-    lod2_squared: f64,
+    lod1_distance: f64,
+    lod2_distance: f64,
 }
 
 impl ForestDistanceBands {
-    pub(crate) fn level(self, eye: DVec3, bounds: [Vec3; 2]) -> u8 {
+    #[cfg(test)]
+    fn level(self, eye: DVec3, bounds: [Vec3; 2]) -> u8 {
+        self.level_with_motion(eye, bounds, 0.0)
+    }
+
+    pub(crate) fn level_with_motion(self, eye: DVec3, bounds: [Vec3; 2], motion: f64) -> u8 {
         let [min, max] = bounds.map(|bound| bound.as_dvec3());
         if !eye.is_finite() || !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
             return 0;
         }
         let squared = eye.distance_squared(eye.clamp(min, max));
-        if squared >= self.lod2_squared {
+        if squared >= (self.lod2_distance + motion).powi(2) {
             2
-        } else if squared >= self.lod1_squared {
+        } else if squared >= (self.lod1_distance + motion).powi(2) {
             1
         } else {
             0
@@ -127,6 +132,10 @@ impl ForestDistanceBands {
 }
 
 impl MeshStream {
+    pub(crate) fn has_binding_materials(&self, slot: usize) -> bool {
+        self.main_detail.material_slots.contains(&slot)
+    }
+
     pub fn with_main_spatial_middle_lod(mut self, enabled: bool) -> Self {
         self.main_detail.enabled = enabled;
         self
@@ -192,8 +201,8 @@ impl MeshStream {
                 slots,
                 singleton_bases,
                 bands: ForestDistanceBands {
-                    lod1_squared: f64::from(policy.lod1_distance_m).powi(2),
-                    lod2_squared: f64::from(policy.lod2_distance_m).powi(2),
+                    lod1_distance: f64::from(policy.lod1_distance_m),
+                    lod2_distance: f64::from(policy.lod2_distance_m),
                 },
             });
         }
@@ -686,8 +695,8 @@ mod tests {
             .unwrap();
         let bounds = [Vec3::splat(-1.), Vec3::splat(1.)];
         let bands = ForestDistanceBands {
-            lod1_squared: 100_f64.powi(2),
-            lod2_squared: 250_f64.powi(2),
+            lod1_distance: 100.0,
+            lod2_distance: 250.0,
         };
         let level = bands.level(DVec3::ZERO, bounds);
         assert_eq!(level, 0);

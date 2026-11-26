@@ -11,6 +11,9 @@ use mundus_world::PlacementPageId;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+mod motion;
+use motion::MotionDemand;
+
 #[derive(Clone)]
 pub(super) enum ForestDemandCut {
     Legacy(ForestResidualProjection),
@@ -87,7 +90,7 @@ pub(crate) struct ViewPixels {
     reflected: Option<u32>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum DemandView {
     Main,
     Portal,
@@ -128,6 +131,9 @@ pub(crate) struct PlacementDemand {
     forest: [Option<ForestDemandCut>; 2],
     scoped_pages: BTreeSet<PlacementPageId>,
     uncut: Option<UncutDemand>,
+    motion: Option<MotionDemand>,
+    last_eye_change: Option<u32>,
+    continuous_motion: bool,
     pub(super) visits: ForestProjectionVisits,
     pub(super) application_frame: u32,
     trace_eyes: [Option<Entity>; 2],
@@ -262,6 +268,23 @@ impl PlacementDemand {
             .map(crate::texture::CullingVolume::eye_position)
     }
 
+    pub(super) fn binding_views(&self) -> Option<(&TextureView, Option<&TextureView>)> {
+        self.motion.as_ref()?;
+        Some((self.previous.main.as_ref()?, self.previous.mirror.as_ref()))
+    }
+
+    pub(super) fn outside_binding_views(&self, bounds: [Vec3; 2], motion: (f64, f64)) -> bool {
+        [&self.main_volume, &self.mirror_volume]
+            .into_iter()
+            .flatten()
+            .all(|volume| {
+                volume
+                    .swept_footprint(bounds, 1.0, Vec3::ONE, motion.0, motion.1)
+                    .1
+                    == 0
+            })
+    }
+
     pub(super) fn uses_secondary_geometry(&self, space: &str, shadows: bool) -> bool {
         shadows
             || (self.previous.main_space == space && self.previous.mirror.is_some())
@@ -278,7 +301,8 @@ impl PlacementDemand {
         &self,
         space: &str,
         shadows: bool,
-    ) -> impl Fn(&super::SpatialDraw, Option<u32>) -> (bool, u32) + '_ {
+        motion: (f64, f64),
+    ) -> impl Fn(&super::SpatialDraw, Option<(bool, u32)>) -> (bool, u32) + '_ {
         let main = (self.previous.main.is_some() && self.previous.main_space == space)
             .then_some(self.main_volume.as_ref());
         let mirror = (self.previous.main_space == space && self.previous.mirror.is_some())
@@ -293,16 +317,28 @@ impl PlacementDemand {
         .then_some(self.portal_volume.as_ref());
         move |draw, main_pixels| {
             let project = |volume: Option<&crate::texture::CullingVolume>| {
-                volume.map_or((u32::MAX, u32::MAX), |v| {
-                    v.draw_pixels(draw.bounds, draw.widths, draw.diameter, shadows)
+                volume.map_or((true, u32::MAX), |v| {
+                    if motion == (0.0, 0.0) {
+                        let (color, combined) =
+                            v.draw_pixels(draw.bounds, draw.widths, draw.diameter, shadows);
+                        return (color != 0, combined);
+                    }
+                    let (visible, color) =
+                        moving_footprint(v, draw.bounds, draw.widths, draw.diameter, motion);
+                    let combined = if shadows {
+                        v.shadow_floor_with_motion(draw.bounds, draw.diameter, color, motion.0)
+                    } else {
+                        color
+                    };
+                    (visible, combined)
                 })
             };
             let main = main.map(|volume| match (volume, main_pixels) {
-                (Some(volume), Some(color)) if shadows => (
-                    color,
-                    volume.with_shadow_draw_floor(draw.bounds, draw.diameter, color),
+                (Some(volume), Some((visible, color))) if shadows => (
+                    visible,
+                    volume.shadow_floor_with_motion(draw.bounds, draw.diameter, color, motion.0),
                 ),
-                (_, Some(color)) => (color, color),
+                (_, Some(footprint)) => footprint,
                 (_, None) => project(volume),
             });
             [portal, mirror]
@@ -310,20 +346,30 @@ impl PlacementDemand {
                 .flatten()
                 .map(project)
                 .chain(main)
-                .fold((false, 0), |(visible, pixels), (color, combined)| {
-                    (visible || color != 0, pixels.max(combined))
+                .fold((false, 0), |(visible, pixels), (in_crop, combined)| {
+                    (visible || in_crop, pixels.max(combined))
                 })
         }
     }
 
-    pub(super) fn main_draw_pixels(&self, draw: &super::SpatialDraw) -> u32 {
-        self.main_bounds_pixels(draw.bounds, draw.widths, draw.diameter)
+    #[cfg(test)]
+    fn main_draw_pixels(&self, draw: &super::SpatialDraw) -> u32 {
+        self.main_footprint(draw.bounds, draw.widths, draw.diameter, (0.0, 0.0))
+            .1
     }
 
-    pub(super) fn main_bounds_pixels(&self, bounds: [Vec3; 2], widths: Vec3, diameter: f64) -> u32 {
-        self.main_volume.as_ref().map_or(u32::MAX, |volume| {
-            volume.color_draw_pixels(bounds, widths, diameter)
-        })
+    pub(super) fn main_footprint(
+        &self,
+        bounds: [Vec3; 2],
+        widths: Vec3,
+        diameter: f64,
+        motion: (f64, f64),
+    ) -> (bool, u32) {
+        self.main_volume
+            .as_ref()
+            .map_or((true, u32::MAX), |volume| {
+                moving_footprint(volume, bounds, widths, diameter, motion)
+            })
     }
 
     pub(crate) fn evaluated_for(&self, stream: &Stream, space: &str) -> bool {
@@ -452,7 +498,47 @@ impl PlacementDemand {
                     .map(|view| (self.previous.portal_space.as_str(), view));
         let views_changed = main_changed || mirror_changed || portal_changed;
         let inputs_changed = views_changed || placement_updates != 0;
-        if !inputs_changed && !main_cut_changed && !reflected_cut_changed {
+        if main_changed || mirror_changed {
+            let recent = self
+                .last_eye_change
+                .replace(self.application_frame)
+                .is_some_and(|frame| (1..=2).contains(&self.application_frame.wrapping_sub(frame)));
+            let continuous = |view: &TextureView, previous: Option<&TextureView>| {
+                previous
+                    .and_then(|previous| view.motion_from(previous))
+                    .is_some_and(|(_, chord)| chord <= 0.13)
+            };
+            self.continuous_motion = recent
+                && (!main_changed || continuous(main, self.previous.main.as_ref()))
+                && (!mirror_changed
+                    || mirror.is_some_and(|view| continuous(view, self.previous.mirror.as_ref())));
+        }
+        let moving = self.continuous_motion
+            && self
+                .last_eye_change
+                .is_some_and(|frame| self.application_frame.wrapping_sub(frame) <= 2);
+        // Initial coverage uses exact streaming priorities until its normal
+        // publication gate completes. A cut and a settled camera also use
+        // exact priorities, so prefetch cannot keep fine draws bound at rest.
+        let motion_room = stream.resident.get(main_space).filter(|room| {
+            moving
+                && stream.static_mesh_batch_spatial_lod
+                && !self.trace_footprint_enabled()
+                && portal.is_none()
+                && stream.resident.len() == 1
+                && room
+                    .pages
+                    .as_ref()
+                    .is_some_and(|pages| pages.main_ready_once)
+        });
+        let motion_available = motion_room.is_some()
+            && self.main_volume.is_some()
+            && (mirror.is_none() || self.mirror_volume.is_some());
+        if !inputs_changed
+            && !main_cut_changed
+            && !reflected_cut_changed
+            && motion_available == self.motion.is_some()
+        {
             // Physical submission and standby receipts can refresh independently.
             self.forest = forest;
             return false;
@@ -467,7 +553,6 @@ impl PlacementDemand {
                 mirror,
             );
         }
-        self.aggregate_revision += 1;
         self.revision += u64::from(inputs_changed || main_cut_changed);
         self.main_revision += u64::from(main_changed);
         let additions = &stream.placement_demand_additions;
@@ -483,6 +568,57 @@ impl PlacementDemand {
             self.mirror_volume = mirror.and_then(TextureView::culling_volume);
             self.portal_volume = portal.and_then(|(_, view)| view.culling_volume());
         }
+        if let Some(room) = motion_room
+            && (mirror.is_none() || self.mirror_volume.is_some())
+            && let Some(volume) = self.main_volume.take()
+        {
+            let entered = self.motion.is_none();
+            let mut motion = self.motion.take().unwrap_or_else(|| {
+                self.reset_aggregate();
+                MotionDemand::default()
+            });
+            let mirror_volume = self.mirror_volume.take();
+            let reflected =
+                mirror
+                    .zip(mirror_volume.as_ref())
+                    .map(|(view, volume)| motion::Projection {
+                        view,
+                        volume,
+                        forest: forest[1].as_ref(),
+                        channel: DemandView::Reflected,
+                        owner: if stream.planar_lods {
+                            DemandView::Reflected
+                        } else {
+                            DemandView::Main
+                        },
+                    });
+            let changed = motion.collect(
+                self,
+                room,
+                [
+                    Some(motion::Projection {
+                        view: main,
+                        volume: &volume,
+                        forest: forest[0].as_ref(),
+                        channel: DemandView::Main,
+                        owner: DemandView::Main,
+                    }),
+                    reflected,
+                ],
+                entered || main_cut_changed,
+            );
+            self.motion = Some(motion);
+            self.main_volume = Some(volume);
+            self.mirror_volume = mirror_volume;
+            self.aggregate_revision += u64::from(entered || changed);
+            self.forest = forest;
+            return true;
+        }
+        let left_motion = self.motion.take().is_some();
+        self.aggregate_revision += 1;
+        if left_motion {
+            self.reset_aggregate();
+        }
         let mut scope_grew = false;
         for cut in forest.iter().flatten() {
             cut.projected_pages(|page| scope_grew |= self.scoped_pages.insert(page));
@@ -491,7 +627,7 @@ impl PlacementDemand {
             self.uncut = None;
         }
         let cached = self.uncut.is_some();
-        let append_only = !views_changed && !destructive_change && !scope_grew;
+        let append_only = !views_changed && !destructive_change && !scope_grew && !left_motion;
         let incremental = append_only && (cached || self.scoped_pages.is_empty());
         let views = DemandViews {
             main_space,
@@ -582,6 +718,14 @@ impl PlacementDemand {
             reflected_cut_changed, incremental, scoped_pages = self.scoped_pages.len(), draw_sets, groups, meshes = self.meshes.len(),
             textures = self.textures.len(), "placement demand updated");
         true
+    }
+
+    fn reset_aggregate(&mut self) {
+        self.textures.clear();
+        self.meshes.clear();
+        self.spatial_meshes.clear();
+        self.scoped_pages.clear();
+        self.uncut = None;
     }
 
     fn collect_draws(
@@ -775,6 +919,23 @@ impl PlacementDemand {
     }
 }
 
+fn moving_footprint(
+    volume: &crate::texture::CullingVolume,
+    bounds: [Vec3; 2],
+    widths: Vec3,
+    diameter: f64,
+    motion: (f64, f64),
+) -> (bool, u32) {
+    if motion == (0.0, 0.0) {
+        let pixels = volume.color_draw_pixels(bounds, widths, diameter);
+        (pixels != 0, pixels)
+    } else {
+        let (_, pixels, inside) =
+            volume.swept_footprint(bounds, diameter, widths, motion.0, motion.1);
+        (inside, pixels)
+    }
+}
+
 pub(super) fn trace_forest_visits() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() == Ok("1"))
@@ -901,6 +1062,7 @@ mod tests {
             pixels: 0,
             color_visible: false,
             main_pixels: 0,
+            main_in_crop: false,
             main_forest_lod: 0,
             members: Vec::new(),
             main_detail: None,
@@ -908,7 +1070,7 @@ mod tests {
         let pixels = demand.main_draw_pixels(&draw);
         assert!(pixels > 0);
         assert_eq!(
-            demand.draw_pixels("room", false)(&draw, None),
+            demand.draw_pixels("room", false, (0.0, 0.0))(&draw, None),
             (true, pixels)
         );
         let main_revision = demand.main_revision;
@@ -918,9 +1080,12 @@ mod tests {
         assert_eq!(demand.main_revision, main_revision);
         assert_ne!(demand.revision, combined_revision);
         assert_eq!(demand.main_draw_pixels(&draw), pixels);
-        let combined = demand.draw_pixels("room", true);
-        assert!(combined(&draw, Some(pixels)).1 > pixels);
-        assert_eq!(combined(&draw, Some(pixels)), combined(&draw, None));
+        let combined = demand.draw_pixels("room", true, (0.0, 0.0));
+        assert!(combined(&draw, Some((pixels != 0, pixels))).1 > pixels);
+        assert_eq!(
+            combined(&draw, Some((pixels != 0, pixels))),
+            combined(&draw, None)
+        );
     }
 
     #[test]

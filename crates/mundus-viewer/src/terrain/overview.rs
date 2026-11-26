@@ -126,12 +126,18 @@ impl Cut {
         Detail::Refined
     }
 
-    fn observe_motion(&mut self, room: &Room, frame: u64, read_only: bool) -> bool {
+    fn observe_motion(
+        &mut self,
+        room: &Room,
+        frame: u64,
+        read_only: bool,
+        revealing: bool,
+    ) -> bool {
         let eye = room.eye.filter(|eye| {
             read_only
                 && room.main
                 && room.allowed
-                && room.ready
+                && (room.ready || revealing)
                 && !room.failed
                 && !room.source.is_editor()
                 && eye.is_finite()
@@ -164,9 +170,15 @@ impl Cut {
         continuing
     }
 
-    fn can_finish_near(&self, center: Cell, now: Instant, stall_timeout: Duration) -> bool {
-        self.driver.is_some_and(|(anchor, refined)| {
-            refined == Detail::Refined && in_radius(center, anchor, MOTION_CENTER_RADIUS)
+    fn can_finish_near(
+        &self,
+        center: Cell,
+        detail: Detail,
+        now: Instant,
+        stall_timeout: Duration,
+    ) -> bool {
+        self.driver.is_some_and(|(anchor, proposed)| {
+            proposed == detail && in_radius(center, anchor, MOTION_CENTER_RADIUS)
         }) && self.proposal.as_ref().is_some_and(|p| {
             p.admitted
                 && (p.last_progress.is_some_and(|progress| {
@@ -815,7 +827,8 @@ impl Overview {
                             self.ledger.retire(old)?;
                             pressure = self.samples.pressured();
                         }
-                        let continuing = cut.observe_motion(room, frame, editor.is_none());
+                        let continuing =
+                            cut.observe_motion(room, frame, editor.is_none(), revealing);
                         let detail = cut.detail(root_key, pressure, room.main, revealing);
                         let driver = center.map(|c| (c, detail));
                         if cut.proposal.is_none()
@@ -835,18 +848,22 @@ impl Overview {
                     .remove(space)
                     .map(|(_, cut)| cut)
                     .unwrap_or_default();
-                let continuing =
-                    continuing.unwrap_or_else(|| cut.observe_motion(room, frame, editor.is_none()));
+                let continuing = continuing.unwrap_or_else(|| {
+                    cut.observe_motion(room, frame, editor.is_none(), revealing)
+                });
                 let mut next_after_publish = None;
                 if let Some(center) = center {
                     let detail = cut.detail(root_key, pressure, room.main, revealing);
                     let driver = (center, detail);
                     if cut.driver != Some(driver) {
-                        if detail == Detail::Refined
+                        if (detail == Detail::Refined || (detail == Detail::Near && revealing))
                             && continuing
-                            && cut.can_finish_near(center, now, self.stall_timeout)
+                            && cut.can_finish_near(center, detail, now, self.stall_timeout)
                         {
-                            next_after_publish = Some(center);
+                            // A progressing startup cover stays useful even
+                            // when the eye moves out of its guaranteed core.
+                            // Publish it atomically before targeting the next core.
+                            next_after_publish = Some((center, detail));
                         } else {
                             self.retarget(space, room, &mut cut, center, detail, device_limit)?;
                         }
@@ -922,15 +939,8 @@ impl Overview {
                     cut.published_generation = Some(cut.generation);
                     self.bind_draws(space, room, &mut cut, stream, commands)?;
                     self.ledger.cut_event("publish", space, room, &cut)?;
-                    if let Some(center) = next_after_publish {
-                        self.retarget(
-                            space,
-                            room,
-                            &mut cut,
-                            center,
-                            Detail::Refined,
-                            device_limit,
-                        )?;
+                    if let Some((center, detail)) = next_after_publish {
+                        self.retarget(space, room, &mut cut, center, detail, device_limit)?;
                         self.advance(space, room, &mut cut, vfs, delay, editor)?;
                     }
                 } else if room.near_changed && (!cut.active.is_empty() || center.is_none()) {

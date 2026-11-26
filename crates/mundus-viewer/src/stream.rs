@@ -75,6 +75,7 @@ mod authoring;
 #[cfg(test)]
 pub(crate) use authoring::tests::{test_app as test_editor_app, until as wait_for_editor_stream};
 mod batches;
+mod binding;
 mod deferred;
 pub(crate) use deferred::DeferredReadiness;
 mod draw_lod;
@@ -324,8 +325,18 @@ struct Resident {
 enum TerrainDisplay {
     #[default]
     Waiting,
+    Preview,
     Prepared,
     Visible,
+}
+
+impl TerrainDisplay {
+    fn publish_preview(&mut self, coverage: bool) -> bool {
+        if *self == Self::Waiting && coverage {
+            *self = Self::Preview;
+        }
+        *self == Self::Preview
+    }
 }
 
 struct PlacementDraws {
@@ -335,6 +346,10 @@ struct PlacementDraws {
     pose_bytes: u64,
     static_draws: StaticDraws,
     index: PlacementIndex,
+    projection_revision: u64,
+    motion_binding: Option<binding::PageBinding>,
+    binding_materials: HashSet<AssetId<StandardMaterial>>,
+    detail_offers: Vec<(Tier, u64)>,
     texture_bindings: Vec<TextureBinding>,
     texture_slots: Vec<usize>,
     mesh_groups: BTreeMap<usize, MeshGroup>,
@@ -399,6 +414,10 @@ impl PlacementDraws {
             pose_bytes: 0,
             static_draws: default(),
             index: PlacementIndex::new(Vec::new()),
+            projection_revision: 0,
+            motion_binding: None,
+            binding_materials: HashSet::new(),
+            detail_offers: Vec::new(),
             texture_bindings: Vec::new(),
             texture_slots: Vec::new(),
             mesh_groups: BTreeMap::new(),
@@ -605,6 +624,7 @@ pub struct Stream {
     forest_deferred_singletons: Option<ForestDeferredSingletons>,
     draw_lod_trace: Option<DrawLodTrace>,
     slot_bindings: HashMap<usize, Option<MeshSlotBinding>>,
+    binding_wakeups: binding::BindingWakeups,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
     skin_installs: crate::skin::InstallQueue,
@@ -881,6 +901,7 @@ impl Stream {
             forest_deferred_singletons: None,
             draw_lod_trace: None,
             slot_bindings: default(),
+            binding_wakeups: default(),
             skin_settings: default(),
             skin_seconds: 0.0,
             skin_installs: default(),
@@ -1676,11 +1697,14 @@ impl Stream {
         let mut draw_sets = 0;
         let mut changed_draw_sets = 0;
         let mut changed_bindings = 0;
+        let mut skipped_draw_sets = 0;
         let mut trace_reservations = None;
         // A recovered forest cut starts a new pass and takes fresh snapshots.
         // This pass only records LOD offers, leaving current mesh ownership intact.
         self.slot_bindings.clear();
         let materials = self.placement_assets.lod_material_readiness(textures);
+        self.binding_wakeups
+            .collect(projected, geometry, materials, &mut self.slot_bindings);
         for (name, room) in &mut self.resident {
             let before = room.placements.mesh_binding_revision;
             bind_draw_geometry(
@@ -1694,6 +1718,7 @@ impl Stream {
                 commands,
                 &mut self.draw_lod_trace,
                 &mut trace_reservations,
+                None,
                 None,
                 trace_counts,
                 &mut visits,
@@ -1713,7 +1738,7 @@ impl Stream {
                         .and_then(|cut| cut.page_binding(id, page.draws.root));
                     let before = footprint_trace.then(|| visits);
                     let before_bindings = page.draws.mesh_binding_revision;
-                    bind_draw_geometry(
+                    let visited = bind_draw_geometry(
                         name,
                         &mut page.draws,
                         &mut page.preparation,
@@ -1725,13 +1750,17 @@ impl Stream {
                         &mut self.draw_lod_trace,
                         &mut trace_reservations,
                         residual,
+                        Some(&self.binding_wakeups),
                         trace_counts,
                         &mut visits,
                     )?;
                     if report_work {
                         let changed = page.draws.mesh_binding_revision - before_bindings;
-                        draw_sets += 1;
-                        groups += page.draws.mesh_groups.len();
+                        draw_sets += usize::from(visited);
+                        skipped_draw_sets += usize::from(!visited);
+                        if visited {
+                            groups += page.draws.mesh_groups.len();
+                        }
                         changed_draw_sets += usize::from(changed != 0);
                         changed_bindings += changed;
                     }
@@ -1758,7 +1787,7 @@ impl Stream {
         self.slot_bindings.clear();
         if report_work {
             debug!(target: "mundus_viewer::stream::binding_work", frame = projected.application_frame,
-                geometry_frame = geometry.frame(), draw_sets, groups, changed_draw_sets, changed_bindings,
+                geometry_frame = geometry.frame(), draw_sets, skipped_draw_sets, groups, changed_draw_sets, changed_bindings,
                 shared = visits.shared_binding_draws - before_visits.shared_binding_draws,
                 main_original = visits.main_original_binding_draws - before_visits.main_original_binding_draws,
                 main_residual = visits.main_residual_binding_draws - before_visits.main_residual_binding_draws,
@@ -2027,17 +2056,27 @@ impl Stream {
                 commands.entity(entity).insert(preview.clone());
             }
         }
+        let preview = terrain_preview_layer(room.layer);
         match room.terrain_display {
             TerrainDisplay::Waiting => {
-                if terrain.initial_cover_available(space, room.root) {
-                    layers.with(terrain_preview_layer(room.layer))
+                if room
+                    .terrain_display
+                    .publish_preview(terrain.initial_cover_available(space, room.root))
+                {
+                    layers.with(preview)
                 } else {
-                    RenderLayers::none()
+                    // Keep the sun and any confirmed terrain on the preview
+                    // layer while the initial room cover is being published.
+                    RenderLayers::layer(preview)
                 }
             }
+            TerrainDisplay::Preview => layers.with(preview),
             TerrainDisplay::Prepared if !terrain.initial_near_visible(space, room.root) => {
-                room.terrain_display = TerrainDisplay::Waiting;
-                layers.with(terrain_preview_layer(room.layer))
+                // The camera can move into an unprepared near window while
+                // extraction is acknowledging the previous window. Keep the
+                // already published overview and room layers visible.
+                room.terrain_display = TerrainDisplay::Preview;
+                layers.with(preview)
             }
             TerrainDisplay::Prepared => {
                 for entity in room.terrain_draws.keys().copied().chain(room.sun) {
@@ -2252,21 +2291,45 @@ fn bind_draw_geometry(
     trace: &mut Option<DrawLodTrace>,
     trace_reservations: &mut Option<MeshTraceReservations>,
     residual: Option<(&ForestPageResidual, &Arc<()>)>,
+    wakeups: Option<&binding::BindingWakeups>,
     trace_visits: bool,
     visits: &mut ForestProjectionVisits,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let coverage_changed = match (&room.forest_projection, residual) {
         (Some(old), Some((_, generation))) => old.as_ptr() != Arc::as_ptr(generation),
         (None, None) => false,
         _ => true,
     };
+    let shadows = preparation.shadows();
+    if preparation.ready()
+        && !coverage_changed
+        && let Some(wakeups) = wakeups
+        && room
+            .motion_binding
+            .as_ref()
+            .is_some_and(|sample| sample.contains(room, projected, shadows))
+        && !wakeups.changed(room)
+    {
+        for &(tier, savings) in &room.detail_offers {
+            geometry.request_main_detail(tier, savings);
+        }
+        return Ok(false);
+    }
+    let sampled = preparation
+        .ready()
+        .then_some(wakeups)
+        .flatten()
+        .and_then(|_| binding::PageBinding::new(room, projected, shadows));
+    let page_view_changed = sampled.is_some() || room.motion_binding.is_some();
+    let motion = sampled.as_ref().map_or((0.0, 0.0), |sample| sample.radius);
+    room.motion_binding = sampled;
+    room.detail_offers.clear();
     if coverage_changed {
         room.forest_projection = residual.map(|(_, generation)| Arc::downgrade(generation));
     }
     let residual = residual.map(|(page, _)| page);
-    let shadows = preparation.shadows();
     let view = (projected.binding_view_revision, shadows);
-    let project = projected.draw_pixels(name, shadows);
+    let project = projected.draw_pixels(name, shadows, motion);
     let main_space = projected.is_main_space(name);
     let main_eye = projected.main_eye_position();
     let shared = projected.uses_secondary_geometry(name, shadows);
@@ -2315,7 +2378,11 @@ fn bind_draw_geometry(
                 .iter()
                 .copied()
                 .ne(tiers.iter().map(|(_, mesh)| mesh.id()));
-            if group.material_draw_revision != Some(revision) || tier_change || coverage_changed {
+            if group.material_draw_revision != Some(revision)
+                || tier_change
+                || coverage_changed
+                || page_view_changed
+            {
                 let mut priority = 0_u64;
                 let update_shared = tier_change
                     || group.material_draw_revision.is_none_or(
@@ -2362,21 +2429,29 @@ fn bind_draw_geometry(
                         }
                     }
                     let main_pixels = primary.then(|| {
-                        projected.main_bounds_pixels(bounds, widths, widths.as_dvec3().length())
+                        projected.main_footprint(bounds, widths, widths.as_dvec3().length(), motion)
                     });
+                    let stock_wanted = || {
+                        room.static_draws.lod(draw).map_or(tier.level, |lod| {
+                            let (visible, pixels) = project(lod, main_pixels);
+                            choices
+                                .for_draw(pixels, visible, shadows, room.assets[draw].1)
+                                .map_or(tier.level, |(tier, _)| tier.level)
+                        })
+                    };
                     let wanted = if let Some(bands) = binding
                         .forest
-                        .filter(|_| main_pixels.is_some_and(|p| p > 0))
+                        .filter(|_| main_pixels.is_some_and(|(_, pixels)| pixels > 0))
                         && let Some(eye) = main_eye
                     {
-                        usize::from(bands.level(eye, bounds))
-                    } else if let Some(lod) = room.static_draws.lod(draw) {
-                        let (visible, pixels) = project(lod, main_pixels);
-                        choices
-                            .for_draw(pixels, visible, shadows, room.assets[draw].1)
-                            .map_or(tier.level, |(tier, _)| tier.level)
+                        let level = usize::from(bands.level_with_motion(eye, bounds, motion.0));
+                        if shared && main_pixels.is_some_and(|(inside, _)| !inside) {
+                            level.min(stock_wanted())
+                        } else {
+                            level
+                        }
                     } else {
-                        tier.level
+                        stock_wanted()
                     };
                     if primary && wanted == 1 {
                         priority = priority.saturating_add(u64::from(count));
@@ -2388,9 +2463,22 @@ fn bind_draw_geometry(
                     let selected = authored
                         .select(wanted, tiers, materials.with_textures)
                         .or_else(|| {
-                            (!current_is_available && main_pixels.is_none_or(|pixels| pixels == 0))
-                                .then(|| authored.select(wanted, tiers, materials.prepared))
-                                .flatten()
+                            (!current_is_available
+                                && main_pixels.is_none_or(|(inside, pixels)| {
+                                    pixels == 0
+                                        || (!inside
+                                            && projected
+                                                .main_footprint(
+                                                    bounds,
+                                                    widths,
+                                                    widths.as_dvec3().length(),
+                                                    (0.0, 0.0),
+                                                )
+                                                .1
+                                                == 0)
+                                }))
+                            .then(|| authored.select(wanted, tiers, materials.prepared))
+                            .flatten()
                         });
                     let Some((tier, mesh, material)) = selected else {
                         continue;
@@ -2427,8 +2515,11 @@ fn bind_draw_geometry(
                     .extend(tiers.iter().map(|(_, mesh)| mesh.id()));
                 group.material_draw_priority = priority;
             }
-            if let Some(middle) = geometry.main_detail_lod(slot) {
-                geometry.request_main_detail(middle.tier, group.material_draw_priority);
+            if let Some(middle) = geometry.main_detail_lod(slot)
+                && group.material_draw_priority > 0
+            {
+                room.detail_offers
+                    .push((middle.tier, group.material_draw_priority));
             }
             if group.material_draws.len() == group.draws.len() {
                 continue;
@@ -2458,7 +2549,7 @@ fn bind_draw_geometry(
                     }));
             }
             if let Some(singletons) = &mut group.forest_singletons {
-                let visited = singletons.bind(
+                let (visited, offer) = singletons.bind(
                     binding.lods(geometry, slot),
                     tier,
                     id,
@@ -2470,7 +2561,11 @@ fn bind_draw_geometry(
                     geometry,
                     projected,
                     commands,
+                    page_view_changed,
+                    motion,
                 );
+                room.detail_offers
+                    .extend(offer.filter(|&(_, savings)| savings > 0));
                 if trace_visits {
                     if residual.is_some() {
                         visits.main_residual_color_draws += visited;
@@ -2487,13 +2582,13 @@ fn bind_draw_geometry(
             let available = choices.handles();
             let retained = choices.retained_handle();
             let detail = available[1].is_some() || retained.is_some();
-            let view_changed =
-                detail && (group.view_revision != Some(view) || shared_scope_changed);
+            let view_changed = detail
+                && (group.view_revision != Some(view) || shared_scope_changed || page_view_changed);
             let main_detail = main_spatial.then_some(selection.main_detail).flatten();
             let main_visual = main_spatial.then_some(selection.main_visual).flatten();
             let forest = main_visual.and(forest_bands);
-            let main_view_changed =
-                main_visual.is_some() && group.main_view_revision != Some(projected.main_revision);
+            let main_view_changed = main_visual.is_some()
+                && (group.main_view_revision != Some(projected.main_revision) || page_view_changed);
             if view_changed
                 || available != group.available_meshes
                 || retained != group.retained_mesh
@@ -2534,15 +2629,18 @@ fn bind_draw_geometry(
                         }
                     }
                     if primary && main_view_changed {
-                        lod.main_pixels = projected.main_draw_pixels(lod);
-                        lod.main_forest_lod = forest
-                            .zip(main_eye)
-                            .map_or(0, |(bands, eye)| bands.level(eye, lod.bounds));
+                        (lod.main_in_crop, lod.main_pixels) =
+                            projected.main_footprint(lod.bounds, lod.widths, lod.diameter, motion);
+                        lod.main_forest_lod = forest.zip(main_eye).map_or(0, |(bands, eye)| {
+                            bands.level_with_motion(eye, lod.bounds, motion.0)
+                        });
                     }
                     if view_changed || (coverage_changed && primary && detail) {
                         (lod.color_visible, lod.pixels) = project(
                             lod,
-                            main_visual.filter(|_| primary).map(|_| lod.main_pixels),
+                            main_visual
+                                .filter(|_| primary)
+                                .map(|_| (lod.main_in_crop, lod.main_pixels)),
                         );
                     }
                     let (entity, current, material) = &mut room.assets[draw];
@@ -2656,8 +2754,11 @@ fn bind_draw_geometry(
                 group.main_visual = main_visual;
                 group.main_view_revision = main_visual.map(|_| projected.main_revision);
             }
-            if let Some(middle) = main_detail {
-                geometry.request_main_detail(middle.tier, group.main_detail_savings);
+            if let Some(middle) = main_detail
+                && group.main_detail_savings > 0
+            {
+                room.detail_offers
+                    .push((middle.tier, group.main_detail_savings));
             }
         }
         if group.bound == Some(id) && !shared_scope_changed {
@@ -2716,7 +2817,10 @@ fn bind_draw_geometry(
             }),
         );
     }
-    Ok(())
+    for &(tier, savings) in &room.detail_offers {
+        geometry.request_main_detail(tier, savings);
+    }
+    Ok(true)
 }
 
 fn pipeline_ready(cache: &PipelineCache, id: CachedRenderPipelineId) -> Result<bool, String> {
@@ -3139,7 +3243,7 @@ pub fn gpu_readiness(
                 if let Some(view) = current_view
                     && view.camera == main
                     && room.terrain.is_some()
-                    && room.terrain_display == TerrainDisplay::Waiting
+                    && matches!(room.terrain_display, TerrainDisplay::Waiting | TerrainDisplay::Preview)
                     && world.resource::<crate::terrain::TerrainStream>()
                         .initial_near_visible(name, room.root)
                     && !room.terrain_draws.is_empty()
@@ -4282,6 +4386,10 @@ fn spawn_placements(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let binding_materials = mesh_groups
+        .values()
+        .flat_map(|group| group.material_dependencies.iter().copied())
+        .collect();
     PlacementDraws {
         authored_ray: prepared.ray,
         authoring_layout,
@@ -4293,6 +4401,10 @@ fn spawn_placements(
         forest_projection: None,
         skinned_root,
         index: prepared.index,
+        projection_revision: 0,
+        motion_binding: None,
+        binding_materials,
+        detail_offers: Vec::new(),
         texture_slots,
         texture_bindings,
         mesh_groups,
@@ -4474,6 +4586,7 @@ struct LodMaterialReadiness<'a> {
     prepared: &'a HashSet<AssetId<StandardMaterial>>,
     with_textures: &'a HashSet<AssetId<StandardMaterial>>,
     revisions: &'a HashMap<AssetId<StandardMaterial>, u64>,
+    epoch: u64,
 }
 
 // Non-owning indices let room/entity handles control asset lifetime. A new
@@ -4608,6 +4721,7 @@ impl PlacementAssets {
             prepared: &self.ready_lod_materials,
             with_textures: &self.ready_textured_lod_materials,
             revisions: &self.lod_material_revisions,
+            epoch: self.lod_readiness_epoch,
         }
     }
 
@@ -4710,6 +4824,15 @@ impl PlacementAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_preview_survives_a_temporarily_uncovered_eye() {
+        let mut display = TerrainDisplay::Waiting;
+        assert!(!display.publish_preview(false));
+        assert!(display.publish_preview(true));
+        assert!(display.publish_preview(false));
+        assert!(display.publish_preview(true));
+    }
 
     #[test]
     fn incoming_page_waits_for_its_own_current_shadow_work() {

@@ -12,6 +12,7 @@ use super::{DrawAsset, PlacementDemand, PlacementIndex};
 
 /// One mesh slot's confirmed choices, shared by every placement page in a
 /// binding pass. Its view-local policy is applied separately by each draw.
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct DrawLodSelection {
     pub spatial: SpatialLods,
     pub main_detail: Option<MainDetailLod>,
@@ -89,10 +90,12 @@ impl ForestSingletonLods {
         remaining: Option<&[usize]>,
         assets: &[DrawAsset],
         index: &PlacementIndex,
-        geometry: &mut MeshStream,
+        geometry: &MeshStream,
         projected: &PlacementDemand,
         commands: &mut Commands,
-    ) -> usize {
+        page_view_changed: bool,
+        motion: (f64, f64),
+    ) -> (usize, Option<(Tier, u64)>) {
         let choices = &selection.spatial;
         let middle = main.then_some(selection.main_detail).flatten();
         let visual = main.then_some(selection.main_visual).flatten();
@@ -104,7 +107,7 @@ impl ForestSingletonLods {
             main_revision: main.then_some(projected.main_revision),
         };
         let mut visits = 0;
-        if self.previous.as_ref() != Some(&binding) {
+        if self.previous.as_ref() != Some(&binding) || page_view_changed {
             let mut savings = 0u64;
             let eye = main.then(|| projected.main_eye_position()).flatten();
             let mut select = |singleton: &mut ForestSingleton| {
@@ -113,7 +116,10 @@ impl ForestSingletonLods {
                 let bounds = index.subject(singleton.ordinal).bounds.world_bounds();
                 let widths = bounds[1] - bounds[0];
                 let (replacement, work) = visual.zip(eye).map_or((None, 0), |(visual, eye)| {
-                    if projected.main_bounds_pixels(bounds, widths, widths.as_dvec3().length()) == 0
+                    if projected
+                        .main_footprint(bounds, widths, widths.as_dvec3().length(), motion)
+                        .1
+                        == 0
                     {
                         let held = singleton.alternative.and_then(|(source, target)| {
                             (source == mesh && visual.contains(choices, middle, target))
@@ -121,7 +127,7 @@ impl ForestSingletonLods {
                         });
                         return (held, 0);
                     }
-                    let level = bands.level(eye, bounds);
+                    let level = bands.level_with_motion(eye, bounds, motion.0);
                     geometry.main_forest_choice(visual, choices, middle, source, level, 1)
                 });
                 savings = savings.saturating_add(work);
@@ -153,10 +159,7 @@ impl ForestSingletonLods {
             self.previous = Some(binding);
             self.savings = savings;
         }
-        if let Some(middle) = middle {
-            geometry.request_main_detail(middle.tier, self.savings);
-        }
-        visits
+        (visits, middle.map(|middle| (middle.tier, self.savings)))
     }
 }
 
@@ -166,6 +169,7 @@ pub(super) struct SpatialDraw {
     pub diameter: f64,
     pub pixels: u32,
     pub color_visible: bool,
+    pub main_in_crop: bool,
     pub main_pixels: u32,
     pub main_forest_lod: u8,
     pub members: Vec<usize>,
@@ -180,6 +184,7 @@ impl SpatialDraw {
             diameter: 0.0,
             pixels: 0,
             color_visible: false,
+            main_in_crop: false,
             main_pixels: 0,
             main_forest_lod: 0,
             members: Vec::with_capacity(count as usize),
