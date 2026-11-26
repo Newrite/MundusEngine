@@ -353,7 +353,8 @@ pub struct DeltaPublication<'a> {
     /// Each (key, source key) names a second catalog entry for a payload
     /// written by this delta. The source key must be in `changed`.
     pub aliases: &'a [(&'a str, &'a str)],
-    /// Includes candidate shard bytes and the complete new catalog encoding.
+    /// Bounds candidate shard bytes and catalog encoding. Ordinary publication
+    /// charges the complete catalog, and offline growth publication charges its increase.
     pub max_written_bytes: u64,
 }
 
@@ -412,6 +413,7 @@ pub fn publish_delta(
         delta,
         Publication::Strict,
         Current::Unconditional,
+        CatalogCharge::Complete,
     )
 }
 
@@ -437,6 +439,26 @@ pub fn publish_delta_if_current(
         delta,
         Publication::Strict,
         Current::Request(&current),
+        CatalogCharge::Complete,
+    )
+}
+
+/// Publish a delta with a budget for new payloads and catalog growth.
+/// The complete replacement catalog is still written and counted in the stats.
+/// Its predecessor's bytes are funded under the same lock as the marker CAS.
+pub fn publish_delta_growth_if_current(
+    staged: &Vfs,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+    current: impl Fn() -> bool,
+) -> io::Result<DeltaPublishStats> {
+    write_delta(
+        staged,
+        output,
+        delta,
+        Publication::Strict,
+        Current::Request(&current),
+        CatalogCharge::Growth,
     )
 }
 
@@ -454,6 +476,7 @@ pub fn repair_private_delta(
         delta,
         Publication::PrivateRepair,
         Current::Unconditional,
+        CatalogCharge::Complete,
     )
 }
 
@@ -471,7 +494,13 @@ pub fn repair_private_delta_if_current(
         delta,
         Publication::PrivateRepair,
         Current::Request(&current),
+        CatalogCharge::Complete,
     )
+}
+
+enum CatalogCharge {
+    Complete,
+    Growth,
 }
 
 fn write_delta(
@@ -480,6 +509,7 @@ fn write_delta(
     delta: DeltaPublication<'_>,
     mode: Publication,
     current: Current<'_>,
+    catalog_charge: CatalogCharge,
 ) -> io::Result<DeltaPublishStats> {
     validate_key(delta.marker)?;
     let mut keys = BTreeMap::new();
@@ -513,6 +543,12 @@ fn write_delta(
     }
     let (output, _lock, previous) = open_for_publish(staged, output, current)?;
     current.check()?;
+    let prior_catalog_bytes =
+        if matches!(catalog_charge, CatalogCharge::Growth) && previous.is_some() {
+            fs::metadata(output.join(catalog::ACTIVE))?.len()
+        } else {
+            0
+        };
     let mut next = previous.unwrap_or_default();
     if next.get(delta.marker).map(entry_fingerprint) != delta.expected_marker {
         return Err(io::Error::new(
@@ -584,7 +620,9 @@ fn write_delta(
     {
         return Err(argument("delta manifest marker did not advance"));
     }
-    let budget = delta.max_written_bytes - stats.entries.written_bytes;
+    let budget = (delta.max_written_bytes - stats.entries.written_bytes)
+        .checked_add(prior_catalog_bytes)
+        .ok_or_else(delta_limit)?;
     let temp = NamedTempFile::new_in(&output)?;
     let mut writer = CatalogWriter {
         file: temp.as_file(),

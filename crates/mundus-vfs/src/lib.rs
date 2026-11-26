@@ -4,7 +4,8 @@ mod publish;
 
 pub use publish::{
     DeltaPublication, DeltaPublishStats, PublishStats, publish, publish_delta,
-    publish_delta_if_current, repair_private_delta, repair_private_delta_if_current,
+    publish_delta_growth_if_current, publish_delta_if_current, repair_private_delta,
+    repair_private_delta_if_current,
 };
 
 use catalog::{Catalog, Entry};

@@ -11,7 +11,7 @@ use std::{
 };
 
 use bevy::{
-    camera::visibility::{RenderLayers, VisibilityRange},
+    camera::visibility::{NoCpuCulling, RenderLayers, VisibilityRange},
     diagnostic::FrameCount,
     light::NotShadowCaster,
     math::Affine3A,
@@ -377,11 +377,13 @@ impl Directional {
     }
 
     pub(super) fn offered_groups(&self, tier: HlodNode) -> usize {
-        self.cuts
-            .values()
-            .flat_map(|cut| &cut.groups)
-            .filter(|group| is_in_tier(group.node, tier))
-            .count()
+        self.canopy.applied(tier)
+            + self
+                .cuts
+                .values()
+                .flat_map(|cut| &cut.groups)
+                .filter(|group| is_in_tier(group.node, tier))
+                .count()
     }
 
     pub(super) fn rosters<'a>(
@@ -454,6 +456,7 @@ type Stock<'w, 's> = Query<
     ),
     (
         Without<NotShadowCaster>,
+        Without<NoCpuCulling>,
         Without<VisibilityRange>,
         Without<SkinnedMesh>,
         Without<MeshMorphWeights>,
@@ -510,7 +513,11 @@ fn reserve_source_checks(
     true
 }
 
-pub(super) fn extract(
+pub(super) fn install_extraction(render: &mut bevy::app::SubApp) {
+    render.add_systems(bevy::render::ExtractSchedule, extract);
+}
+
+fn extract(
     driver: Extract<Res<Driver>>,
     startup: Extract<Res<ForestTierStartup>>,
     stream: Extract<Res<Stream>>,
@@ -525,7 +532,12 @@ pub(super) fn extract(
     storage: Extract<capture::Storage>,
     mut cuts: ResMut<ForestDirectionalCuts>,
     mut rejections: Local<ExtractionRejections>,
-    mut canopy_loader: Local<canopy::Loader>,
+    (mut canopy_loader, mut canopy_sources, mut source_changes): (
+        Local<canopy::Loader>,
+        Local<canopy::SourceBindings>,
+        canopy::SourceChanges,
+    ),
+    early_c3: Extract<Option<Res<crate::render::gpu_frame_timing::EarlyC3>>>,
 ) {
     let Some(policy) = driver.directional_policy() else {
         return;
@@ -533,6 +545,7 @@ pub(super) fn extract(
     let limit = policy.max_source_draws.get() as usize;
     let mut offers = Vec::new();
     let mut canopy_offers = Vec::new();
+    source_changes.apply(&mut canopy_sources, frame.0);
     if let Some(scope) = startup.request_scope(&stream) {
         let live = capture::Live {
             stream: &stream,
@@ -639,13 +652,27 @@ pub(super) fn extract(
             let mut canopy_rejections = Vec::new();
             let trace_canopy = bevy::log::tracing::enabled!(bevy::log::Level::DEBUG);
             let mut canopy_payloads = 0;
+            let receivers = early_c3
+                .as_ref()
+                .filter(|early| early.applied)
+                .and_then(|early| early.region.as_ref())
+                .filter(|(owner, _)| owner.camera == view.pass.eye && owner.light == view.pass.sun)
+                .map(|(_, region)| &**region);
             for canopy in driver.directional().canopy.current(view.pass) {
                 demand.push(canopy.product.clone());
                 let Some(payload) = canopy_loader.loaded(&canopy.product) else {
                     canopy_payload_pending += 1;
                     continue;
                 };
-                match canopy.offer(view, &live, &layers, payload, &memory) {
+                match canopy.offer(
+                    view,
+                    receivers,
+                    &live,
+                    &layers,
+                    payload,
+                    &memory,
+                    &mut canopy_sources,
+                ) {
                     Ok(offer) => {
                         canopy_payloads += 1;
                         canopy_offers.push(offer);

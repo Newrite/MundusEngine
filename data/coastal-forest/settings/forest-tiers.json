@@ -7,7 +7,7 @@
   "geometry_recipe": "settings/forest-far-lods.json",
   "startup_nodes": [],
   "limits": {
-    "max_nodes": 32,
+    "max_nodes": 96,
     "jobs_per_window": 4,
     "rows_per_window": 20000,
     "max_rows_per_node": 20000,

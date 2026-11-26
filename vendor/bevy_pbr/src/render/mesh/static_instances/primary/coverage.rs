@@ -210,6 +210,15 @@ impl StaticMeshStockRoster {
         Cover::collect(&self.0.cover.basis, draws)
             .is_some_and(|cover| self.0.cover.same(&cover))
     }
+    /// Canopy geometry owns complete canonical rows across material cohorts.
+    pub(crate) fn matches_row_coverage(&self, rows: &[StaticMeshCanonicalRows]) -> bool {
+        let material = AssetId::default();
+        let basis = &self.0.cover.basis;
+        let selected = Cover::collect(basis, rows.iter().map(|rows| (material, rows)));
+        let stock = Cover::collect(basis, self.0.draws.iter().map(|draw| (material, &draw.rows)));
+        selected.zip(stock).is_some_and(|(selected, stock)| selected.same(&stock))
+    }
+
     pub(crate) fn binding(
         &self,
         id: MainEntity,

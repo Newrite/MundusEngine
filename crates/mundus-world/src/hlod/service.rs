@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use mundus_vfs::{
     DeltaPublication, DeltaPublishStats, Mount, ResourceFingerprint, Vfs, publish_delta,
-    publish_delta_if_current,
+    publish_delta_growth_if_current, publish_delta_if_current,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{TempDir, tempdir};
@@ -590,7 +590,7 @@ impl HlodBuild {
             aliases: &[],
             max_written_bytes: service.grant.write_bytes,
         };
-        let stats = publish_staged_delta(stage.as_ref(), &service.output, delta, current)?;
+        let stats = publish_staged_delta(stage.as_ref(), &service.output, delta, current, false)?;
         Ok(HlodPublished {
             index,
             products: manifest.products,
@@ -606,6 +606,7 @@ fn publish_staged_delta(
     output: &Path,
     delta: DeltaPublication<'_>,
     current: Option<&dyn Fn() -> bool>,
+    catalog_growth_budget: bool,
 ) -> Result<DeltaPublishStats, WorldError> {
     let marker = delta.marker;
     let staged = match stage {
@@ -614,9 +615,11 @@ fn publish_staged_delta(
         ]),
         None => Vfs::new(vec![]),
     };
-    match current {
-        Some(current) => publish_delta_if_current(&staged, output, delta, current),
-        None => publish_delta(&staged, output, delta),
+    match (current, catalog_growth_budget) {
+        (Some(current), true) => publish_delta_growth_if_current(&staged, output, delta, current),
+        (None, true) => publish_delta_growth_if_current(&staged, output, delta, || true),
+        (Some(current), false) => publish_delta_if_current(&staged, output, delta, current),
+        (None, false) => publish_delta(&staged, output, delta),
     }
     .map_err(|error| resource_io(marker, error))
 }

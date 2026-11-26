@@ -92,7 +92,7 @@ impl NodePacketStore {
     pub(super) fn canopy_keys(&self, node: HlodNode) -> Result<(String, String), WorldError> {
         let [x, z] = node.xz();
         let meters = node.level().width_meters();
-        let prefix = format!("{}/node-tiers/{meters}/{x}/{z}", self.target.prefix()?);
+        let prefix = format!("{}/canopy-v2/{meters}/{x}/{z}", self.target.prefix()?);
         Ok((
             format!("{prefix}/canopy.json"),
             format!("{prefix}/canopy.bin"),

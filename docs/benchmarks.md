@@ -67,6 +67,8 @@ For a vegetation LOD comparison, keep the Original and Expanded authoring roots 
 
 When comparing changes confined to far forest geometry, cook a fresh overlay with `mundus-cook forest-lods <overlay> settings/forest-far-lods.json <base-pack>` and mount it after the base. This reuses the unchanged placement, terrain, and source asset payloads. Prewarm the current compact shadow products against the same ordered pack list in each arm. Record C3 texel pitch with the selected caster work and compare physical draw receipts separately from prepared phase membership. A separate held run with `bevy_pbr::compact_shadow=debug` confirms when each cascade first draws the generated tiers. Game startup can regenerate superseded far geometry into the private cache when the effective donors and policy are available.
 
+For regional canopy comparisons, prewarm the private forest store with `mundus-cook forest-canopy` using the viewer's ordered pack list. The generated Coastal authoring includes the canopy recipe. To test an older world pack, publish `data/coastal-forest-canopy` as an overlay and mount it last. Match moving sweeps, moving-sun snap-turn holds and a separate five-degree receiver capture in both worlds. Use the C3 physical census for draw calls and index references, the GPU view rows for pass time and the submitted encoder timings for CPU cost. [Canopy cook](../crates/mundus-cook/README.md) · [Directional receiver fixtures](lighting/validation/README.md)
+
 ## Terrain coverage control
 
 This control exercises travel under a deliberately small GPU budget. The validator checks coverage and duration against the original 1025×1025 corpus layout.

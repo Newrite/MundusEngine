@@ -27,3 +27,9 @@ mundus-cook sun-horizon-batch FRESH_PACK SPACE PAGES.json BIN_METERS TABLE_BYTES
 ```
 
 The [VFS packer](../mundus-vfs/README.md) publishes an already prepared namespace without transforming records.
+
+To prewarm a forest canopy cache, mount the same packed world and ordered overlays the viewer will use, including the effective canopy recipe. Pass the same `--hlod-cache` root to the cooker and viewer. A positional store path can also target a private node packet store directly. The cooker visits forest roots from packed placement metadata, publishes one dependency window at a time, and reuses current outcomes on restart. Oversized regional windows leave their parent on fallback and continue into the child tiers. Use `--node <width> <x> <z>` to limit the cook to one 256, 512, or 1024 m tier. [Canopy recipe and qualification](src/hlod/forest_tiers/canopy/README.md)
+
+```text
+mundus-cook forest-canopy [--node WIDTH X Z] --hlod-cache CACHE_ROOT SOURCE_PACK [OVERLAY_PACK ...]
+```

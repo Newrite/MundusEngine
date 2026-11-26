@@ -114,7 +114,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "       mundus-cook mesh <source.json> <new-output-directory>\n",
                 "       mundus-cook shadow-geometry <private-pack> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook forest-lods <new-pack> <recipe-key> <source-pack> [overlay-pack ...]\n",
-                "       mundus-cook forest-canopy [--node <width> <x> <z>] <private-pack> <source-pack> [overlay-pack ...]\n",
+                "       mundus-cook forest-canopy [--node <width> <x> <z>] [--hlod-cache] <output> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook hlod [--recipe-root <loose-dir>] <derived-pack> <recipe-key> <source-pack> [overlay-pack ...]",
             )
             .into());

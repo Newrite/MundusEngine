@@ -364,6 +364,37 @@ pub fn reconcile_with_retention(
     current: impl Fn() -> bool,
     before_publish: impl FnOnce() -> bool,
 ) -> Result<ForestPacketReport, WorldError> {
+    reconcile_in_store(
+        pages,
+        policy,
+        parents,
+        request,
+        retain,
+        &current,
+        before_publish,
+        || {
+            HlodProductService::open_node_packets_if_current(
+                output,
+                policy.target.clone(),
+                policy.publication_grant(),
+                &current,
+            )
+        },
+    )
+}
+
+/// Reconcile against a caller-funded store. Reopen the same target after a
+/// publication, using a fresh catalog snapshot and its current write allowance.
+pub fn reconcile_in_store(
+    pages: &PlacementPages,
+    policy: &ForestPacketPolicy,
+    parents: &[HlodNode],
+    request: HlodRequest,
+    retain: Option<HlodNode>,
+    current: impl Fn() -> bool,
+    before_publish: impl FnOnce() -> bool,
+    open: impl Fn() -> Result<NodePacketStore, WorldError>,
+) -> Result<ForestPacketReport, WorldError> {
     if !parents.windows(2).all(|pair| pair[0] < pair[1]) {
         return Err(invalid("forest requested parents must be strictly ordered"));
     }
@@ -385,14 +416,6 @@ pub fn reconcile_with_retention(
         pages,
         resolver: &resolver,
         recipe: policy.node_packet_recipe(),
-    };
-    let open = || {
-        HlodProductService::open_node_packets_if_current(
-            output,
-            policy.target.clone(),
-            policy.publication_grant(),
-            &current,
-        )
     };
     let select = |_: &str| Some(policy.mesh_lod as usize);
     let read = policy.node_packet_read_grant();

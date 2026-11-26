@@ -33,15 +33,11 @@ struct CanopyAdmission {
     offered: usize,
     admitted: usize,
     white_placeholder_admitted: usize,
-    over_budget: usize,
     outside_quality: usize,
-    source_or_index_cost: usize,
+    no_source_support: usize,
     waiting_geometry: usize,
     waiting_mask_binding: usize,
-    clipped_cohorts: usize,
     conflicting_canopies: usize,
-    retained_incumbent: usize,
-    displaced_incumbents: usize,
 }
 
 struct CanopyDraw {
@@ -65,89 +61,15 @@ struct Selection {
     issued: AtomicBool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct ShadowSavings {
-    indices: u64,
-    // One ordinary command per unbatchable source before optional stock-run merging.
-    stock_equivalent_draws: usize,
-}
-
-impl ShadowSavings {
-    fn improves(self, incumbent: Self) -> bool {
-        self.indices > incumbent.indices
-            && self.stock_equivalent_draws >= incumbent.stock_equivalent_draws
-    }
-
-    fn checked_add(self, other: Self) -> Option<Self> {
-        Some(Self {
-            indices: self.indices.checked_add(other.indices)?,
-            stock_equivalent_draws: self
-                .stock_equivalent_draws
-                .checked_add(other.stock_equivalent_draws)?,
-        })
-    }
-}
-
-#[derive(Default)]
-struct IncumbentCuts {
-    carriers: MainEntityHashMap<MainEntity>,
-    selections: MainEntityHashMap<(Vec<MainEntity>, ShadowSavings)>,
-}
-
-impl IncumbentCuts {
-    fn record(
-        &mut self,
-        carrier: MainEntity,
-        sources: CoveredShadowCasters,
-        savings: ShadowSavings,
-    ) {
-        let sources: Vec<_> = sources.into_keys().collect();
-        self.carriers
-            .extend(sources.iter().map(|&source| (source, carrier)));
-        self.selections.insert(carrier, (sources, savings));
-    }
-
-    /// Each legacy cut has one carrier and receipt. If any exact pair overlaps,
-    /// compare against that whole cut, including members that would return to stock.
-    fn conflicting(
-        &self,
-        covered: &CoveredShadowCasters,
-        sources: &CoveredShadowCasters,
-    ) -> Option<(MainEntityHashSet, ShadowSavings)> {
-        let mut carriers = MainEntityHashSet::default();
-        let mut savings = ShadowSavings::default();
-        for (&main, &render) in sources {
-            if let Some(&current) = covered.get(&main) {
-                if current != render {
-                    return None;
-                }
-                // A previously selected canopy owns this pair when there is no
-                // legacy carrier. It stays selected.
-                let &carrier = self.carriers.get(&main)?;
-                if carriers.insert(carrier) {
-                    savings = savings.checked_add(self.selections.get(&carrier)?.1)?;
-                }
-            }
-        }
-        Some((carriers, savings))
-    }
-
-    fn remove(&mut self, carrier: MainEntity, covered: &mut CoveredShadowCasters) {
-        if let Some((sources, _)) = self.selections.remove(&carrier) {
-            for main in sources {
-                self.carriers.remove(&main);
-                covered.remove(&main);
-            }
-        }
-    }
-}
-
 pub(crate) struct View {
     ownership: Ownership,
     view_group: BindGroup,
     view_offset: u32,
     empty_group: BindGroup,
     pub(crate) covered: Arc<CoveredShadowCasters>,
+    ordinary_covered: CoveredShadowCasters,
+    canopy_covered: Arc<CoveredShadowCasters>,
+    canopies: Vec<canopy::ForestCanopyBinding>,
     selections: MainEntityHashMap<Selection>,
 }
 
@@ -273,7 +195,7 @@ impl QueuedDirectionalForest {
 
     pub(crate) fn prepare(world: &mut World) {
         let mut queued = world.remove_resource::<Self>().unwrap_or_default();
-        let mut previous = std::mem::take(&mut queued.0);
+        let previous = std::mem::take(&mut queued.0);
         let mut canopy_geometry = world.remove_resource::<ForestCanopyGeometry>();
         let mut views = world.query_filtered::<Entity, (
             With<DirectionalShadowLayer>,
@@ -319,14 +241,13 @@ impl QueuedDirectionalForest {
                 {
                     continue;
                 }
-                if let Some(mut view) =
-                    Self::prepare_view(world, cuts, &stamp, canopy_geometry.as_mut())
-                {
-                    if let Some(prior) = previous.remove(&entity)
-                        && prior.covered == view.covered
-                    {
-                        view.covered = prior.covered;
-                    }
+                if let Some(view) = Self::prepare_view(
+                    world,
+                    cuts,
+                    &stamp,
+                    canopy_geometry.as_mut(),
+                    previous.get(&entity),
+                ) {
                     queued.0.insert(entity, view);
                 }
             }
@@ -343,6 +264,7 @@ impl QueuedDirectionalForest {
         cuts: &ForestDirectionalCuts,
         stamp: &ShadowOverlayView,
         canopy_geometry: Option<&mut ForestCanopyGeometry>,
+        previous: Option<&View>,
     ) -> Option<View> {
         let mut offers = cuts
             .offers_for(stamp.retained, stamp.clip_from_world)
@@ -395,20 +317,31 @@ impl QueuedDirectionalForest {
         let pipelines: &PipelineCache = world.get_resource()?;
         let paired = world.get_resource::<PairedShadowCards>();
         let compact = world.get_resource::<crate::CompactShadowGeometry>();
-        let ready_opaque_indices = |main: MainEntity,
-                                    source: OpaqueShadowSource,
-                                    batch: &crate::ShadowBatchSetKey,
-                                    material: &PreparedMaterial| {
-            if paired.is_some_and(|cards| cards.may_own_at_draw(stamp.retained, source.mesh)) {
-                return None;
-            }
-            let (target, local_error, scale) = lods?.resolved_opaque_caster(
-                stamp.view, main, source.mesh, source.material.untyped(), models,
-            )?;
-            compact?.ready_opaque_caster_indices(
-                stamp.view, target, meshes.get(target)?, batch, material, pipelines, (local_error, scale),
-            )
-        };
+        let ready_opaque_indices =
+            |main: MainEntity,
+             source: OpaqueShadowSource,
+             batch: &crate::ShadowBatchSetKey,
+             material: &PreparedMaterial| {
+                if paired.is_some_and(|cards| cards.may_own_at_draw(stamp.retained, source.mesh)) {
+                    return None;
+                }
+                let (target, local_error, scale) = lods?.resolved_opaque_caster(
+                    stamp.view,
+                    main,
+                    source.mesh,
+                    source.material.untyped(),
+                    models,
+                )?;
+                compact?.ready_opaque_caster_indices(
+                    stamp.view,
+                    target,
+                    meshes.get(target)?,
+                    batch,
+                    material,
+                    pipelines,
+                    (local_error, scale),
+                )
+            };
         let allocators: &MaterialBindGroupAllocators = world.get_resource()?;
         let prepass = world
             .get_resource::<PrepassPipeline>()?
@@ -419,18 +352,117 @@ impl QueuedDirectionalForest {
         let mut selections = MainEntityHashMap::default();
         let mut refused = Vec::new();
         let mut remaining = cuts.max_source_draws;
-        // Reserve the ordinary choices' usual check grant before trying canopies.
-        let offers_canopy = canopies.peek().is_some();
-        let projection = offers_canopy
-            .then(|| canopy::CanopyProjection::current(world, stamp))
-            .flatten();
-        let mut incumbents =
-            (canopy_geometry.is_some() && projection.is_some()).then(IncumbentCuts::default);
+        let mut accepted: Vec<&ForestDirectionalCanopyOffer> = Vec::new();
+        let mut canopy_admission = CanopyAdmission::default();
         let fragment_probe = world
             .get_resource::<crate::ShadowFragmentProbe>()
             .is_some_and(|probe| probe.matches(stamp));
+        if canopies.peek().is_some()
+            && !fragment_probe
+            && let Some(owner) = canopy_geometry
+            && let Some(projection) = canopy::CanopyProjection::current(world, stamp)
+            && let Some((pipeline_id, pipeline)) = owner.pipeline(world)
+            && let Some(device) = world.get_resource::<RenderDevice>()
+        {
+            let images = world.resource::<RenderAssets<GpuImage>>();
+            for offer in canopies {
+                canopy_admission.offered += 1;
+                let canopy = &offer.canopy;
+                if !canopy.eligible(projection) {
+                    canopy_admission.outside_quality += 1;
+                    continue;
+                }
+                if !canopy.visible_source_support(|render, main| {
+                    visible.entity_pair_is_visible(render, main)
+                }) {
+                    canopy_admission.no_source_support += 1;
+                    continue;
+                }
+                if accepted.iter().any(|prior| prior.overlaps(offer)) {
+                    canopy_admission.conflicting_canopies += 1;
+                    continue;
+                }
+                let Some(uses_white_placeholder) =
+                    canopy.materials_current(layers, inputs.materials, images, allocators)
+                else {
+                    canopy_admission.waiting_mask_binding += 1;
+                    continue;
+                };
+                let Some(resident) = owner.resident(device, canopy) else {
+                    canopy_admission.waiting_geometry += 1;
+                    continue;
+                };
+                // The prepared position stream and the complete page roster
+                // share one transaction. The phase carrier uses only the
+                // view binding and is independent of the source's mesh bin.
+                let member = &canopy.sources[0].members[0];
+                selections.insert(
+                    member.main,
+                    Selection {
+                        carrier: (member.render, member.main),
+                        batch: crate::ShadowBatchSetKey {
+                            pipeline: pipeline_id,
+                            draw_function: command,
+                            material_bind_group_index: None,
+                            slabs: Default::default(),
+                        },
+                        bin: ShadowBinKey {
+                            asset_id: member.source.mesh.untyped(),
+                        },
+                        draws: SelectionDraws::Canopy(CanopyDraw {
+                            pipeline_id,
+                            pipeline: pipeline.clone(),
+                            resident,
+                        }),
+                        stock_indices: 0,
+                        receipt: canopy.receipt.clone(),
+                        issued: AtomicBool::new(false),
+                    },
+                );
+                accepted.push(offer);
+                canopy_admission.admitted += 1;
+                canopy_admission.white_placeholder_admitted += usize::from(uses_white_placeholder);
+            }
+            tracing::debug!(frame = stamp.frame, view = ?stamp.view, ?projection, ?canopy_admission,
+                "directional canopy admission");
+        }
+        let canopies: Vec<_> = accepted
+            .into_iter()
+            .map(|offer| offer.canopy.clone())
+            .collect();
+        let same_canopies = previous.filter(|prior| {
+            prior.canopies.len() == canopies.len()
+                && prior
+                    .canopies
+                    .iter()
+                    .zip(&canopies)
+                    .all(|(old, new)| Arc::ptr_eq(old, new))
+        });
+        let canopy_covered = same_canopies.map_or_else(
+            || {
+                Arc::new(
+                    canopies
+                        .iter()
+                        .flat_map(|canopy| {
+                            canopy.covered.iter().map(|(&main, &render)| (main, render))
+                        })
+                        .collect(),
+                )
+            },
+            |prior| prior.canopy_covered.clone(),
+        );
         for offer in offers.filter(|_| !fragment_probe) {
             for choice in core::iter::once(&offer.primary).chain(offer.standby.iter()) {
+                if !canopy_covered.is_empty()
+                    && choice.groups.iter().any(|group| {
+                        group
+                            .sources
+                            .iter()
+                            .any(|member| canopy_covered.contains_key(&member.main))
+                    })
+                {
+                    continue;
+                }
                 let checks = choice.groups.iter().map(|g| g.sources.len()).sum::<usize>();
                 if checks > remaining {
                     continue;
@@ -501,16 +533,24 @@ impl QueuedDirectionalForest {
                             let effective = match lods {
                                 Some(lods) => {
                                     let ordinary = lods.queue_candidate(
-                                        stamp.view, stamp.frame, member.source.mesh,
+                                        stamp.view,
+                                        stamp.frame,
+                                        member.source.mesh,
                                     )?;
                                     let material = member.source.material.untyped();
                                     if inputs.materials.get(material)?.properties.alpha_mode
                                         == AlphaMode::Opaque
                                     {
                                         lods.opaque_replacement(
-                                            stamp.view, member.main, member.source.mesh, material,
-                                            models, meshes, inputs.allocator,
-                                        ).map_or(ordinary, |geometry| geometry.id)
+                                            stamp.view,
+                                            member.main,
+                                            member.source.mesh,
+                                            material,
+                                            models,
+                                            meshes,
+                                            inputs.allocator,
+                                        )
+                                        .map_or(ordinary, |geometry| geometry.id)
                                     } else {
                                         ordinary
                                     }
@@ -523,12 +563,21 @@ impl QueuedDirectionalForest {
                                 return None;
                             };
                             let count = match first.alpha {
-                                ForestDirectionalAlpha::Opaque => {
-                                    compact.and_then(|owner| owner.ready_generated_indices(
-                                        stamp.view, effective, mesh, member.main, &batch,
-                                        models, material, pipelines, lods,
-                                    )).map_or(count, |alternate| alternate.min(count))
-                                }
+                                ForestDirectionalAlpha::Opaque => compact
+                                    .and_then(|owner| {
+                                        owner.ready_generated_indices(
+                                            stamp.view,
+                                            effective,
+                                            mesh,
+                                            member.main,
+                                            &batch,
+                                            models,
+                                            material,
+                                            pipelines,
+                                            lods,
+                                        )
+                                    })
+                                    .map_or(count, |alternate| alternate.min(count)),
                                 ForestDirectionalAlpha::Mask { .. } => {
                                     if let Some(cards) = paired.filter(|cards| {
                                         cards.may_own_at_draw(stamp.retained, effective)
@@ -539,8 +588,13 @@ impl QueuedDirectionalForest {
                                             count,
                                         )?
                                     } else {
-                                        ready_opaque_indices(member.main, member.source, &batch, material)
-                                            .map_or(count, |indices| indices.min(count))
+                                        ready_opaque_indices(
+                                            member.main,
+                                            member.source,
+                                            &batch,
+                                            material,
+                                        )
+                                        .map_or(count, |indices| indices.min(count))
                                     }
                                 }
                             };
@@ -656,11 +710,7 @@ impl QueuedDirectionalForest {
                         }
                     }
                     let (pair, batch, bin) = carrier?;
-                    let savings = ShadowSavings {
-                        indices: stock_indices.checked_sub(proxy_indices)?,
-                        stock_equivalent_draws: sources.len().checked_sub(draws.len())?,
-                    };
-                    (savings.stock_equivalent_draws != 0 && savings.indices != 0).then_some((
+                    (sources.len() > draws.len() && stock_indices > proxy_indices).then_some((
                         sources,
                         Selection {
                             carrier: pair,
@@ -671,235 +721,26 @@ impl QueuedDirectionalForest {
                             receipt: choice.receipt.clone(),
                             issued: AtomicBool::new(false),
                         },
-                        savings,
                     ))
                 })();
-                if let Some((sources, selection, savings)) = candidate {
-                    if let Some(incumbents) = &mut incumbents {
-                        covered.extend(sources.iter().map(|(&main, &render)| (main, render)));
-                        incumbents.record(selection.carrier.1, sources, savings);
-                    } else {
-                        covered.extend(sources);
-                    }
+                if let Some((sources, selection)) = candidate {
+                    covered.extend(sources);
                     selections.insert(selection.carrier.1, selection);
                     break;
                 }
                 refused.push(choice.receipt.clone());
             }
         }
-        let mut canopy_admission = CanopyAdmission::default();
-        if let Some(owner) = canopy_geometry
-            && let Some(projection) = projection
-            && let Some(incumbents) = &mut incumbents
-            && let Some((pipeline_id, pipeline)) = owner.pipeline(world)
-            && let Some(device) = world.get_resource::<RenderDevice>()
+        let physical_coverage = if covered.is_empty() {
+            canopy_covered.clone()
+        } else if let Some(prior) = same_canopies.filter(|prior| prior.ordinary_covered == covered)
         {
-            let mut source_meshes = std::collections::BTreeMap::new();
-            for offer in canopies {
-                canopy_admission.offered += 1;
-                let canopy = &offer.canopy;
-                let checks = canopy
-                    .sources
-                    .iter()
-                    .map(|s| s.members.len())
-                    .sum::<usize>();
-                if !canopy.eligible(projection) {
-                    canopy_admission.outside_quality += 1;
-                    continue;
-                }
-                if checks > remaining {
-                    canopy_admission.over_budget += 1;
-                    continue;
-                }
-                remaining -= checks;
-                let waiting_before =
-                    canopy_admission.waiting_geometry + canopy_admission.waiting_mask_binding;
-                let prepared = (|| {
-                    let mut sources = CoveredShadowCasters::default();
-                    let mut carrier = None;
-                    let mut stock_indices = 0u64;
-                    let mut uses_white_placeholder = false;
-                    for source in &canopy.sources {
-                        let mut surviving = source
-                            .members
-                            .iter()
-                            .filter(|member| {
-                                visible.entity_pair_is_visible(member.render, member.main)
-                            })
-                            .peekable();
-                        if surviving.peek().is_none() {
-                            canopy_admission.clipped_cohorts += 1;
-                            continue;
-                        }
-                        if !layers.intersects(&source.layers) {
-                            return None;
-                        }
-                        let (image, texture) = match source.mask_binding {
-                            ForestCanopyMaskBinding::Authored { image, texture } => {
-                                (image, Some(texture))
-                            }
-                            ForestCanopyMaskBinding::WhitePlaceholder => {
-                                uses_white_placeholder = true;
-                                (AssetId::default(), None)
-                            }
-                            ForestCanopyMaskBinding::Pending => {
-                                canopy_admission.waiting_mask_binding += 1;
-                                return None;
-                            }
-                        };
-                        let material_id = source.members.first()?.source.material;
-                        let material = inputs.materials.get(material_id.untyped())?;
-                        let mask = material.standard_shadow_mask()?;
-                        let gpu = world.get_resource::<RenderAssets<GpuImage>>()?.get(image)?;
-                        if !material.properties.shadows_enabled
-                            || mask.image != image
-                            || mask.cutoff_bits != source.cutoff_bits
-                            || texture.is_some_and(|texture| gpu.texture.id() != texture)
-                            || material.standard_base_color_binding(allocators)?
-                                != (gpu.texture_view.id(), gpu.sampler.id())
-                        {
-                            return None;
-                        }
-                        for member in surviving {
-                            if sources.insert(member.main, member.render).is_some()
-                                || models.direct_shadow_source_with_poses(
-                                    member.main,
-                                    member.poses.as_ref()?,
-                                )? != member.source
-                                || inputs.material_instances.mesh_material(member.main)?
-                                    != material_id.untyped()
-                            {
-                                return None;
-                            }
-                            let StockShadowQueueResult::Ready(
-                                mut batch,
-                                bin,
-                                _,
-                                BinnedRenderPhaseType::UnbatchableMesh,
-                            ) = inputs.classify(member.main, specialized, layers)
-                            else {
-                                return None;
-                            };
-                            if bin.asset_id != member.source.mesh.untyped()
-                                || batch.draw_function != commands.material
-                                || batch.material_bind_group_index != Some(material.binding.group.0)
-                                || models.bound_material_slot(member.main)
-                                    != Some(material.binding.slot)
-                            {
-                                return None;
-                            }
-                            let effective = match lods {
-                                Some(lods) => lods.queue_candidate(
-                                    stamp.view,
-                                    stamp.frame,
-                                    member.source.mesh,
-                                )?,
-                                None => member.source.mesh,
-                            };
-                            if paired.is_some_and(|cards| {
-                                cards.may_own_at_draw(stamp.retained, effective)
-                            }) {
-                                return None;
-                            }
-                            let count = *source_meshes
-                                .entry((effective, batch.pipeline))
-                                .or_insert_with(|| {
-                                    let mesh = meshes.get(effective)?;
-                                    let RenderMeshBufferInfo::Indexed { count, .. } =
-                                        mesh.buffer_info
-                                    else {
-                                        return None;
-                                    };
-                                    let descriptor =
-                                        pipelines.get_render_pipeline_descriptor(batch.pipeline);
-                                    (PairedShadowCards::stock_mask_pipeline(descriptor)
-                                        && supported_shadow_raster(descriptor)
-                                        && descriptor.primitive.cull_mode == Some(Face::Back)
-                                        && crate::render::mesh::mask_vertex_offsets(
-                                            mesh, descriptor,
-                                        )
-                                        .is_some()
-                                        && pipelines.get_render_pipeline(batch.pipeline).is_some())
-                                    .then_some(count)
-                                });
-                            let count = count?;
-                            let count = ready_opaque_indices(member.main, member.source, &batch, material)
-                                .map_or(count, |alternate| alternate.min(count));
-                            stock_indices = stock_indices
-                                .checked_add(u64::from(count) * u64::from(member.source.members))?;
-                            if carrier.is_none() {
-                                batch.draw_function = command;
-                                carrier = Some(((member.render, member.main), batch, bin));
-                            }
-                        }
-                    }
-                    let (pair, mut batch, bin) = carrier?;
-                    let canopy_savings = ShadowSavings {
-                        indices: stock_indices.checked_sub(u64::from(canopy.index_count()))?,
-                        stock_equivalent_draws: sources.len().checked_sub(1)?,
-                    };
-                    let (displaced, incumbent_savings) =
-                        incumbents.conflicting(&covered, &sources)?;
-                    // The canopy records one proxy command. A displaced legacy
-                    // selection always has at least one proxy command of its own.
-                    let improves = canopy_savings.improves(incumbent_savings);
-                    if !displaced.is_empty() {
-                        canopy_admission.conflicting_canopies += 1;
-                        canopy_admission.retained_incumbent += usize::from(!improves);
-                        tracing::debug!(frame = stamp.frame, view = ?stamp.view,
-                            conflicting_selections = displaced.len(), ?canopy_savings, ?incumbent_savings,
-                            improves, "directional canopy conflict");
-                    }
-                    if !improves {
-                        return None;
-                    }
-                    let Some(resident) = owner.resident(device, canopy) else {
-                        canopy_admission.waiting_geometry += 1;
-                        return None;
-                    };
-                    batch.pipeline = pipeline_id;
-                    batch.material_bind_group_index = None;
-                    Some((
-                        sources,
-                        Selection {
-                            carrier: pair,
-                            batch,
-                            bin,
-                            draws: SelectionDraws::Canopy(CanopyDraw {
-                                pipeline_id,
-                                pipeline: pipeline.clone(),
-                                resident,
-                            }),
-                            stock_indices,
-                            receipt: canopy.receipt.clone(),
-                            issued: AtomicBool::new(false),
-                        },
-                        displaced,
-                        uses_white_placeholder,
-                    ))
-                })();
-                if let Some((sources, selection, displaced, uses_white_placeholder)) = prepared {
-                    canopy_admission.admitted += 1;
-                    canopy_admission.white_placeholder_admitted +=
-                        usize::from(uses_white_placeholder);
-                    canopy_admission.displaced_incumbents += displaced.len();
-                    for carrier in displaced {
-                        incumbents.remove(carrier, &mut covered);
-                        selections.remove(&carrier);
-                    }
-                    covered.extend(sources);
-                    selections.insert(selection.carrier.1, selection);
-                } else if waiting_before
-                    == canopy_admission.waiting_geometry + canopy_admission.waiting_mask_binding
-                {
-                    canopy_admission.source_or_index_cost += 1;
-                }
-            }
-        }
-        if offers_canopy {
-            tracing::debug!(frame = stamp.frame, view = ?stamp.view, ?projection, ?canopy_admission,
-                "directional canopy admission");
-        }
+            prior.covered.clone()
+        } else {
+            let mut merged = covered.clone();
+            merged.extend(canopy_covered.iter().map(|(&main, &render)| (main, render)));
+            Arc::new(merged)
+        };
         (!selections.is_empty()).then(|| View {
             ownership: Ownership {
                 frame: stamp.frame,
@@ -909,7 +750,10 @@ impl QueuedDirectionalForest {
             view_group: view_group.clone(),
             view_offset,
             empty_group: empty.clone(),
-            covered: Arc::new(covered),
+            covered: physical_coverage,
+            ordinary_covered: covered,
+            canopy_covered,
+            canopies,
             selections,
         })
     }
@@ -918,102 +762,6 @@ impl QueuedDirectionalForest {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn source(id: u64) -> (MainEntity, Entity) {
-        (Entity::from_bits(id).into(), Entity::from_bits(id + 20))
-    }
-
-    #[test]
-    fn canopy_conflict_keeps_the_incumbent_when_either_cost_regresses() {
-        let mut cuts = IncumbentCuts::default();
-        let baseline = ShadowSavings {
-            indices: 100,
-            stock_equivalent_draws: 1,
-        };
-        let covered: CoveredShadowCasters = [source(1), source(2)].into_iter().collect();
-        cuts.record(source(1).0, covered.clone(), baseline);
-
-        let candidate = [source(1), source(3), source(4)].into_iter().collect();
-        let (displaced, savings) = cuts.conflicting(&covered, &candidate).unwrap();
-        assert_eq!(displaced, [source(1).0].into_iter().collect());
-        assert_eq!(savings, baseline);
-        for canopy in [
-            ShadowSavings {
-                indices: 99,
-                stock_equivalent_draws: 2,
-            },
-            ShadowSavings {
-                indices: 100,
-                stock_equivalent_draws: 1,
-            },
-            ShadowSavings {
-                indices: 101,
-                stock_equivalent_draws: 0,
-            },
-        ] {
-            assert!(!canopy.improves(savings));
-        }
-        assert_eq!(cuts.selections.len(), 1);
-        assert_eq!(covered.len(), 2);
-    }
-
-    #[test]
-    fn profitable_canopy_displaces_only_the_union_of_exact_conflicts() {
-        let mut cuts = IncumbentCuts::default();
-        let mut covered = CoveredShadowCasters::default();
-        for (first, last, indices) in [(1, 2, 100), (3, 4, 80), (5, 6, 90)] {
-            let sources: CoveredShadowCasters = [source(first), source(last)].into_iter().collect();
-            covered.extend(sources.iter().map(|(&main, &render)| (main, render)));
-            cuts.record(
-                source(first).0,
-                sources,
-                ShadowSavings {
-                    indices,
-                    stock_equivalent_draws: 1,
-                },
-            );
-        }
-
-        let candidate: CoveredShadowCasters =
-            [source(1), source(2), source(3)].into_iter().collect();
-        let (displaced, savings) = cuts.conflicting(&covered, &candidate).unwrap();
-        assert_eq!(displaced, [source(1).0, source(3).0].into_iter().collect());
-        assert_eq!(
-            savings,
-            ShadowSavings {
-                indices: 180,
-                stock_equivalent_draws: 2
-            }
-        );
-        assert!(
-            !ShadowSavings {
-                indices: 160,
-                stock_equivalent_draws: 2
-            }
-            .improves(savings)
-        );
-        assert!(
-            ShadowSavings {
-                indices: 181,
-                stock_equivalent_draws: 2
-            }
-            .improves(savings)
-        );
-
-        let other_render = [(source(1).0, source(8).1)].into_iter().collect();
-        assert!(cuts.conflicting(&covered, &other_render).is_none());
-
-        for carrier in displaced {
-            cuts.remove(carrier, &mut covered);
-        }
-        covered.extend(candidate);
-        assert_eq!(cuts.selections.len(), 1);
-        assert!(!covered.contains_key(&source(4).0)); // The uncovered member draws stock.
-        assert_eq!(covered.get(&source(5).0), Some(&source(5).1)); // Disjoint legacy cut.
-        assert_eq!(covered.get(&source(3).0), Some(&source(3).1)); // Replaced by canopy.
-        let already_owned = [source(3)].into_iter().collect();
-        assert!(cuts.conflicting(&covered, &already_owned).is_none());
-    }
 
     #[test]
     fn only_current_hlod_ownership_reports_a_rejected_selection() {

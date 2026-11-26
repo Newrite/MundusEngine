@@ -21,9 +21,9 @@ use mundus_world::hlod::HlodNode;
 
 use crate::forest_discovery::dispatch::DispatchForestDiscovery;
 
-use super::{DirectionalForestViews, Driver, ForestTierStartup, Group, Stream, canopy};
+use super::{DirectionalForestViews, Driver, ForestTierStartup, Group, Stream};
 
-type Address = (HlodNode, Option<AssetId<StandardMaterial>>);
+type Address = (HlodNode, AssetId<StandardMaterial>);
 
 #[derive(Resource, Default)]
 struct VisibilityOwner {
@@ -43,29 +43,19 @@ struct Replay {
     scope: Option<DirectionalShadowScope>,
 }
 
-enum ScopeOwner {
-    Forest(Arc<Group>, usize),
-    Canopy(Arc<canopy::Plan>),
-}
+struct ScopeOwner(Arc<Group>, usize);
 
 impl ScopeOwner {
     fn same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Forest(a, left), Self::Forest(b, right)) => left == right && Arc::ptr_eq(a, b),
-            (Self::Canopy(a), Self::Canopy(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
+        self.1 == other.1 && Arc::ptr_eq(&self.0, &other.0)
     }
 
     fn source_ids(&self) -> Box<[Entity]> {
-        match self {
-            Self::Forest(group, part) => group.materials[*part]
-                .stock
-                .draws()
-                .map(|draw| draw.id())
-                .collect(),
-            Self::Canopy(plan) => plan.selected.iter().copied().collect(),
-        }
+        self.0.materials[self.1]
+            .stock
+            .draws()
+            .map(|draw| draw.id())
+            .collect()
     }
 }
 
@@ -96,38 +86,6 @@ fn desired(world: &World) -> Option<BTreeMap<Address, Desired>> {
         .request_scope(world.get_resource::<Stream>()?)?;
     let views = world.get_resource::<DirectionalForestViews>()?;
     let mut result = BTreeMap::new();
-    let mut canopy_sources = BTreeSet::new();
-    // The canopy has first ownership of its source scope. The ordinary forest
-    // scope can still serve draw groups outside that committed mask set.
-    for view in views.current(&scope) {
-        let mut remaining = policy.max_source_draws.get() as usize;
-        for plan in driver.directional().canopy.current(view.pass) {
-            if plan.selected.len() > remaining
-                || plan
-                    .receipt
-                    .frame()
-                    .is_none_or(|issued| frame.wrapping_sub(issued) > 1)
-                || plan.selected.iter().any(|id| canopy_sources.contains(id))
-            {
-                continue;
-            }
-            remaining -= plan.selected.len();
-            canopy_sources.extend(plan.selected.iter().copied());
-            result
-                .entry((plan.product.node(), None))
-                .or_insert_with(|| Desired {
-                    owner: ScopeOwner::Canopy(plan.clone()),
-                    views: BTreeMap::new(),
-                })
-                .views
-                .entry(DirectionalShadowView {
-                    camera: view.pass.eye,
-                    light: view.pass.sun,
-                })
-                .or_default()
-                .insert(view.pass.cascade as usize);
-        }
-    }
     if !policy.visibility_replay {
         return Some(result);
     }
@@ -161,17 +119,10 @@ fn desired(world: &World) -> Option<BTreeMap<Address, Desired>> {
                     continue;
                 }
                 for (index, part) in group.materials.iter().enumerate() {
-                    if part
-                        .stock
-                        .draws()
-                        .any(|id| canopy_sources.contains(&id.id()))
-                    {
-                        continue;
-                    }
                     result
-                        .entry((group.node, Some(part.material)))
+                        .entry((group.node, part.material))
                         .or_insert_with(|| Desired {
-                            owner: ScopeOwner::Forest(group.clone(), index),
+                            owner: ScopeOwner(group.clone(), index),
                             views: BTreeMap::new(),
                         })
                         .views

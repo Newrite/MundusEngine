@@ -291,12 +291,13 @@ pub(super) fn install(app: &mut App, trace: bool) {
             crate::memory::Consumer::Shadow,
             crate::memory::BackingKind::Dedicated,
         );
-        app.sub_app_mut(RenderApp)
+        let render = app.sub_app_mut(RenderApp);
+        render
             .insert_resource(bevy::pbr::ForestCanopyGeometry::new(
                 crate::memory::dedicated_render_budget(account),
             ))
-            .init_resource::<ForestDirectionalCuts>()
-            .add_systems(ExtractSchedule, directional::extract);
+            .init_resource::<ForestDirectionalCuts>();
+        directional::install_extraction(render);
     }
     if directional_policy.is_some() {
         directional::visibility::install(app);

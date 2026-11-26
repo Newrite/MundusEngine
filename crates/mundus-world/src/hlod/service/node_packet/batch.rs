@@ -469,6 +469,9 @@ impl PreparedNodePacketBatch {
                 max_written_bytes: self.write_bytes,
             },
             Some(&current),
+            // The current catalog can contain an entire offline regional cook.
+            // Per-window writes pay for new bodies and catalog growth.
+            true,
         )?;
         Ok(PublishedNodePacketBatch {
             request,

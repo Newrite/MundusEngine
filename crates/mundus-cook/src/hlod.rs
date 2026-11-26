@@ -485,6 +485,49 @@ pub fn dedicated_output<'a>(
     Ok(output)
 }
 
+/// Select the packed game's private cache namespace consistently from the
+/// canonical base pack path. Effective input fingerprints validate the products.
+pub fn packed_game_cache_namespace(
+    cache_root: &Path,
+    base_pack: &Path,
+    authored: &[&Path],
+) -> std::io::Result<PathBuf> {
+    let base = base_pack.canonicalize()?;
+    let namespace = blake3::derive_key(
+        "mundus.game-placement-cache/v1",
+        base.as_os_str().as_encoded_bytes(),
+    );
+    create_cache_directory(
+        &cache_root.join(blake3::Hash::from_bytes(namespace).to_hex().as_str()),
+        authored,
+    )
+}
+
+/// Resolve the canonical forest packet store for a validated game namespace.
+pub fn forest_products_in(namespace: &Path, authored: &[&Path]) -> std::io::Result<PathBuf> {
+    dedicated_output(
+        &namespace.join("forest-node-packets"),
+        authored.iter().copied(),
+    )
+}
+
+/// Resolve the forest store used by the packed game for an explicit cache root.
+pub fn forest_product_store(
+    cache_root: &Path,
+    base_pack: &Path,
+    authored: &[&Path],
+) -> std::io::Result<PathBuf> {
+    let root = create_cache_directory(cache_root, authored)?;
+    let namespace = packed_game_cache_namespace(&root, base_pack, authored)?;
+    forest_products_in(&namespace, authored)
+}
+
+fn create_cache_directory(path: &Path, authored: &[&Path]) -> std::io::Result<PathBuf> {
+    let output = dedicated_output(path, authored.iter().copied())?;
+    std::fs::create_dir_all(&output)?;
+    dedicated_output(&output, authored.iter().copied())
+}
+
 impl PreparedHlodCook {
     /// Call in the serialized source owner with the currently selected request.
     pub fn publish(

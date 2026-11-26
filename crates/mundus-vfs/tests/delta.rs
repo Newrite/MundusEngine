@@ -1,4 +1,7 @@
-use mundus_vfs::{DeltaPublication, Mount, ResourceFingerprint, Vfs, publish_delta};
+use mundus_vfs::{
+    DeltaPublication, Mount, ResourceFingerprint, Vfs, publish_delta,
+    publish_delta_growth_if_current,
+};
 use std::{fs, io, path::Path};
 
 const MARKER: &str = "manifest";
@@ -25,6 +28,46 @@ fn snapshot(path: &Path) -> io::Result<Vfs> {
 
 fn marker(vfs: &Vfs) -> io::Result<Option<ResourceFingerprint>> {
     Ok(Some(vfs.resource_fingerprint(MARKER, 0)?.fingerprint))
+}
+
+#[test]
+fn offline_delta_funds_retained_catalog_but_still_bounds_new_payloads() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let staged = root.path().join("source");
+    let output = root.path().join("derived");
+    fs::create_dir(&staged)?;
+    fs::write(staged.join(MARKER), b"g0")?;
+    for id in 0..16 {
+        fs::write(staged.join(format!("existing-{id}")), b"kept")?;
+    }
+    let source = Vfs::new(vec![Mount::loose(&staged)?]);
+    mundus_vfs::publish(&source, &output)?;
+    let prior = marker(&snapshot(&output)?)?;
+    fs::write(staged.join(MARKER), b"g1")?;
+    fs::write(staged.join("added"), b"new")?;
+    assert!(publish_delta(&source, &output, patch(prior, &[MARKER, "added"], &[], 512)).is_err());
+    let added = publish_delta_growth_if_current(
+        &source,
+        &output,
+        patch(prior, &[MARKER, "added"], &[], 512),
+        || true,
+    )?;
+    assert!(added.catalog_bytes > 512);
+    let current = snapshot(&output)?;
+    assert_eq!(current.read("existing-15")?, b"kept");
+    fs::write(staged.join(MARKER), b"g2")?;
+    fs::write(staged.join("too-big"), vec![0; 1024])?;
+    assert!(
+        publish_delta_growth_if_current(
+            &source,
+            &output,
+            patch(marker(&current)?, &[MARKER, "too-big"], &[], 512),
+            || true,
+        )
+        .is_err()
+    );
+    assert_eq!(marker(&snapshot(&output)?)?, marker(&current)?);
+    Ok(())
 }
 
 #[test]

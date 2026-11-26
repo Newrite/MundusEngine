@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 /// The current stock binding for a cooked authored-alpha canopy cohort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForestCanopyMaskBinding {
+    /// The authored mask has uniform alpha one and samples no texture.
+    Solid,
     /// The texture streamer owns the resident authored mask.
     Authored {
         image: AssetId<Image>,
@@ -29,12 +31,20 @@ pub enum ForestCanopyMaskBinding {
     Pending,
 }
 
-/// The authored masked cohort stays in the logical roster even while its
-/// physical image binding is unavailable. A visible member requires a proof.
+/// Raster inputs shared by a cohort of authenticated rigid forest sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForestCanopyAlpha {
+    Opaque,
+    Mask {
+        cutoff_bits: u32,
+        binding: ForestCanopyMaskBinding,
+    },
+}
+
+/// A complete cohort sharing a material and raster policy.
 pub struct ForestCanopySource {
     pub members: Box<[ForestShadowMember]>,
-    pub cutoff_bits: u32,
-    pub mask_binding: ForestCanopyMaskBinding,
+    pub alpha: ForestCanopyAlpha,
     pub layers: RenderLayers,
 }
 
@@ -42,19 +52,16 @@ pub struct ForestCanopySource {
 pub struct ForestCanopyRoster(StaticMeshStockRoster);
 
 impl ForestCanopyRoster {
-    pub fn new(
-        stock: StaticMeshStockRoster,
-        logical: &[(AssetId<StandardMaterial>, StaticMeshCanonicalRows)],
-    ) -> Option<Self> {
-        stock
-            .matches_rows(logical.iter().map(|(material, rows)| (*material, rows)))
-            .then_some(Self(stock))
+    pub fn new(stock: StaticMeshStockRoster, logical: &[StaticMeshCanonicalRows]) -> Option<Self> {
+        stock.matches_row_coverage(logical).then_some(Self(stock))
     }
 }
 
 /// Certified source coverage is independent of the proxy's single physical row.
 pub struct ForestDirectionalCanopy {
     pub(super) sources: Box<[ForestCanopySource]>,
+    pub(super) covered: CoveredShadowCasters,
+    probes: Box<[(MainEntity, Entity)]>,
     fingerprint: [u8; 32],
     bytes: Arc<[u8]>,
     index_offset: u64,
@@ -97,7 +104,8 @@ impl ForestDirectionalCanopy {
                 let Some(first) = source.members.first() else {
                     return true;
                 };
-                !(0. ..=1.).contains(&f32::from_bits(source.cutoff_bits))
+                matches!(source.alpha, ForestCanopyAlpha::Mask { cutoff_bits, .. }
+                    if !(0. ..=1.).contains(&f32::from_bits(cutoff_bits)))
                     || source.members.iter().any(|member| {
                         !ids.insert(member.main)
                             || member.poses.is_none()
@@ -114,8 +122,20 @@ impl ForestDirectionalCanopy {
         {
             return None;
         }
+        let covered: CoveredShadowCasters = sources
+            .iter()
+            .flat_map(|source| &source.members)
+            .map(|member| (member.main, member.render))
+            .collect();
+        let probes = covered
+            .iter()
+            .step_by(covered.len().div_ceil(16))
+            .map(|(&main, &render)| (main, render))
+            .collect();
         Some(Self {
             sources,
+            covered,
+            probes,
             fingerprint,
             bytes,
             index_offset,
@@ -131,13 +151,82 @@ impl ForestDirectionalCanopy {
         &self.sources
     }
 
-    pub(super) fn index_count(&self) -> u32 {
-        self.index_count
-    }
-
     pub(super) fn eligible(&self, projection: CanopyProjection) -> bool {
         projection.texel >= self.min_texel
             && (self.light_elevation[0]..=self.light_elevation[1]).contains(&projection.elevation)
+    }
+
+    pub(super) fn visible_source_support(
+        &self,
+        mut visible: impl FnMut(Entity, MainEntity) -> bool,
+    ) -> bool {
+        // Only apply a full region when the stock visibility cut includes
+        // some of its source groups. Edge regions can leave their children
+        // eligible without testing the entire roster against the projection.
+        let required = self.probes.len().div_ceil(4);
+        self.probes
+            .iter()
+            .filter(|&&(main, render)| visible(render, main))
+            .nth(required - 1)
+            .is_some()
+    }
+
+    pub(super) fn materials_current(
+        &self,
+        layers: &RenderLayers,
+        materials: &ErasedRenderAssets<PreparedMaterial>,
+        images: &RenderAssets<GpuImage>,
+        allocators: &MaterialBindGroupAllocators,
+    ) -> Option<bool> {
+        let mut uses_white_placeholder = false;
+        for source in &self.sources {
+            if !layers.intersects(&source.layers) {
+                return None;
+            }
+            let material = materials.get(source.members[0].source.material.untyped())?;
+            if !material.properties.shadows_enabled {
+                return None;
+            }
+            match source.alpha {
+                ForestCanopyAlpha::Opaque
+                    if material.properties.alpha_mode == AlphaMode::Opaque => {}
+                ForestCanopyAlpha::Mask {
+                    cutoff_bits,
+                    binding,
+                } => {
+                    let (image, texture) = match binding {
+                        ForestCanopyMaskBinding::Solid
+                            if material.properties.alpha_mode
+                                == AlphaMode::Mask(f32::from_bits(cutoff_bits))
+                                && material.standard_shadow_mask().is_none() =>
+                        {
+                            continue;
+                        }
+                        ForestCanopyMaskBinding::Solid => return None,
+                        ForestCanopyMaskBinding::Authored { image, texture } => {
+                            (image, Some(texture))
+                        }
+                        ForestCanopyMaskBinding::WhitePlaceholder => {
+                            uses_white_placeholder = true;
+                            (AssetId::default(), None)
+                        }
+                        ForestCanopyMaskBinding::Pending => return None,
+                    };
+                    let mask = material.standard_shadow_mask()?;
+                    let gpu = images.get(image)?;
+                    if mask.image != image
+                        || mask.cutoff_bits != cutoff_bits
+                        || texture.is_some_and(|texture| gpu.texture.id() != texture)
+                        || material.standard_base_color_binding(allocators)?
+                            != (gpu.texture_view.id(), gpu.sampler.id())
+                    {
+                        return None;
+                    }
+                }
+                ForestCanopyAlpha::Opaque => return None,
+            }
+        }
+        Some(uses_white_placeholder)
     }
 }
 
@@ -168,13 +257,26 @@ impl CanopyProjection {
     }
 }
 
-/// The canopy offer is tied to one exact physical C3 projection.
+pub(super) type ForestCanopyBinding =
+    Arc<dyn core::ops::Deref<Target = ForestDirectionalCanopy> + Send + Sync>;
+
+/// Raster-ready regional geometry and the directional view that requested it.
 pub struct ForestDirectionalCanopyOffer {
     pub eye: MainEntity,
     pub sun: MainEntity,
     pub clip_from_world: [u32; 16],
+    /// Half-open XZ bounds of the owning hierarchy node in integer metres.
+    pub cell: [[i128; 2]; 2],
     /// The producer owns the source roster and its reservations until the last offer drops.
-    pub canopy: Arc<dyn core::ops::Deref<Target = ForestDirectionalCanopy> + Send + Sync>,
+    pub canopy: ForestCanopyBinding,
+}
+
+impl ForestDirectionalCanopyOffer {
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        (0..2).all(|axis| {
+            self.cell[0][axis] < other.cell[1][axis] && other.cell[0][axis] < self.cell[1][axis]
+        })
+    }
 }
 
 /// Resident opaque region meshes use the shared shadow memory account.
@@ -350,8 +452,7 @@ mod tests {
         .unwrap();
         let poses: Arc<[Affine3A]> = Arc::from([Affine3A::IDENTITY; 8]);
         let offer = |cutoff: f32, selected_rows, count| {
-            let roster =
-                ForestCanopyRoster::new(stock.clone(), &[(material, rows(selected_rows))])?;
+            let roster = ForestCanopyRoster::new(stock.clone(), &[rows(selected_rows)])?;
             ForestDirectionalCanopy::new(
                 Box::new([ForestCanopySource {
                     members: Box::new([ForestShadowMember {
@@ -364,8 +465,10 @@ mod tests {
                         },
                         poses: Some(Arc::downgrade(&poses)),
                     }]),
-                    cutoff_bits: cutoff.to_bits(),
-                    mask_binding: ForestCanopyMaskBinding::Pending,
+                    alpha: ForestCanopyAlpha::Mask {
+                        cutoff_bits: cutoff.to_bits(),
+                        binding: ForestCanopyMaskBinding::Pending,
+                    },
                     layers: RenderLayers::default(),
                 }]),
                 &roster,

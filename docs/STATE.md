@@ -4,4 +4,4 @@ The cooker publishes indexed worlds from authored records. The viewer streams te
 
 - **World import and scale.** The full Tamriel exterior import, independent coverage reconciliation, and target-world startup and traversal acceptance are deferred. [World milestone and budgets](requirements.md)
 - **Editor and portals.** Direct picking inside a packed draw batch, full-scale terrain and placement editing, and per-view attribution of physical portal memory remain open. [Editor](../crates/mundus-viewer/src/editor/README.md) · [Residency](residency.md)
-- **Lighting and shadows.** The Continental profile uses directional forest LOD and HLOD coverage. Distant-canopy cost, continuous low-sun receiver quality, far-cascade updates after editor undo/redo, and recovery under memory pressure still require representative validation. [Lighting scope](lighting/README.md)
+- **Lighting and shadows.** The Continental profile can use cooked regional canopy geometry in C3. Further reductions in stock C3 submission and preparation, continuous low-sun receiver validation, and tests of editor undo/redo and memory-pressure recovery remain open. [Lighting scope](lighting/README.md)

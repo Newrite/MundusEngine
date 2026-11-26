@@ -108,6 +108,12 @@ impl CanopyJobs {
         self.recipe.is_some()
     }
 
+    pub(crate) fn fitting(&self, scope: &ForestTierRequestScope) -> Option<HlodNode> {
+        let worker = self.worker.as_ref()?;
+        (worker.key.matches_scope(scope) && worker.active.load(Ordering::Acquire))
+            .then_some(worker.key.plan.node())
+    }
+
     pub(crate) fn accepts(&self, product: &ForestCanopyProxy) -> bool {
         self.recipe
             .as_ref()

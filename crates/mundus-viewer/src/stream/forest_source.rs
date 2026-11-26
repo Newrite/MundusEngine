@@ -75,7 +75,7 @@ pub(crate) struct ForestSourceDraw {
     pub(crate) poses: Option<Weak<[bevy::math::Affine3A]>>,
     pub(crate) mesh_slot: Option<usize>,
     pub(super) bucket: usize,
-    pub(super) surface: Option<(usize, mundus_world::BaseAlpha, super::MaterialTextures)>,
+    pub(crate) surface: Option<(usize, mundus_world::BaseAlpha, super::MaterialTextures)>,
 }
 
 /// A complete physical stock draw and its exact selected rows in the canonical

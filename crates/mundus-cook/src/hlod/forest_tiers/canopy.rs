@@ -1,4 +1,4 @@
-//! Cook a sun-independent opaque canopy from the current canonical forest slabs.
+//! Cook a sun-independent regional shadow surface from canonical forest slabs.
 
 mod donors;
 mod memory;
@@ -24,8 +24,10 @@ use mundus_world::hlod::{HlodLevel, HlodNode};
 use serde::Deserialize;
 
 use super::{ForestTierPolicy, ForestTierReport, invalid, io, json};
+pub use occupancy::Representation;
 
 const NAME: &str = "forest canopy recipe";
+const RECIPE_VERSION: u32 = 2;
 
 pub struct ForestCanopyRecipe {
     fingerprint: ResourceFingerprint,
@@ -37,6 +39,7 @@ pub struct ForestCanopyRecipe {
 struct Recipe {
     version: u32,
     cell_meters: [f64; 3],
+    fine_cell_scale: f64,
     crown_radius_scale: f64,
     sample_spacing_meters: f64,
     min_world_units_per_texel: f64,
@@ -82,14 +85,20 @@ impl ForestCanopyRecipe {
         if bytes.len() as u64 > FOREST_CANOPY_RECIPE_BYTES {
             return Err(invalid("forest canopy recipe exceeds its byte grant"));
         }
-        let record: Recipe = serde_json::from_slice(bytes).map_err(|error| json(NAME, error))?;
-        if record.version != 1 {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
+        }
+        let Header { version } =
+            serde_json::from_slice(bytes).map_err(|error| json(NAME, error))?;
+        if version != RECIPE_VERSION {
             return Err(WorldError::Version {
                 record: NAME,
-                found: record.version,
-                expected: 1,
+                found: version,
+                expected: RECIPE_VERSION,
             });
         }
+        let record: Recipe = serde_json::from_slice(bytes).map_err(|error| json(NAME, error))?;
         record.validate()?;
         Ok(Self {
             fingerprint: ResourceFingerprint {
@@ -126,6 +135,10 @@ impl ForestCanopyRecipe {
 }
 
 impl Recipe {
+    fn sample_cell_meters(&self) -> f64 {
+        self.cell_meters.into_iter().fold(f64::INFINITY, f64::min) * self.fine_cell_scale * 0.5
+    }
+
     fn validate(&self) -> Result<(), WorldError> {
         let positive = |n: f64| n.is_finite() && n > 0.0;
         let limits = [
@@ -136,7 +149,11 @@ impl Recipe {
             self.min_triangle_reduction,
         ];
         let angles = &self.held_out_angles_degrees;
-        if !(self.cell_meters.into_iter().all(positive)
+        if !(self.version == RECIPE_VERSION
+            && self.cell_meters.into_iter().all(positive)
+            && positive(self.fine_cell_scale)
+            && self.fine_cell_scale < 1.0
+            && positive(self.sample_cell_meters())
             && positive(self.crown_radius_scale)
             && positive(self.sample_spacing_meters)
             && self.min_world_units_per_texel.is_finite()
@@ -175,10 +192,8 @@ impl Recipe {
             })
     }
 
-    fn mesh_triangle_limit(&self, ordinary_alpha_triangles: u64) -> u64 {
-        // Round upward so this bound cannot decline a candidate on the
-        // numerical boundary. Qualification still compares the exact counts.
-        (ordinary_alpha_triangles as f64 * (1.0 - self.min_triangle_reduction)).ceil() as u64
+    fn mesh_triangle_limit(&self, ordinary_triangles: u64) -> u64 {
+        (ordinary_triangles as f64 * (1.0 - self.min_triangle_reduction)) as u64
     }
 }
 
@@ -191,21 +206,37 @@ pub struct ForestCanopyCooked {
 #[derive(Default, Debug)]
 pub struct ForestCanopyDiagnostics {
     pub source_poses: u64,
+    pub source_triangles: u64,
     pub source_alpha_triangles: u64,
-    pub tier_alpha_triangles: u64,
+    pub covered_tier_triangles: u64,
     pub tier_total_triangles: u64,
+    pub candidates: Vec<ForestCanopyCandidate>,
+    pub selected: Option<Representation>,
+}
+
+#[derive(Debug)]
+pub struct ForestCanopyCandidate {
+    pub representation: Representation,
     pub occupied_cells: usize,
-    pub proxy_triangles: usize,
-    pub proxy_vertex_count: usize,
+    pub triangles: usize,
     pub held_out: Option<ForestCanopyHoldout>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct ForestCanopyHoldout {
     pub worst_missing_coverage: f64,
     pub worst_added_coverage: f64,
     pub worst_filled_gap_fraction: f64,
     pub worst_receiver_coverage_rmse: f64,
+}
+
+impl ForestCanopyHoldout {
+    fn passes(self, recipe: &Recipe) -> bool {
+        self.worst_missing_coverage <= recipe.max_missing_coverage
+            && self.worst_added_coverage <= recipe.max_added_coverage
+            && self.worst_filled_gap_fraction <= recipe.max_filled_gap_fraction
+            && self.worst_receiver_coverage_rmse <= recipe.max_receiver_coverage_rmse
+    }
 }
 
 /// One independently resumable node job on the existing optional forest tier lane.
@@ -404,15 +435,27 @@ fn fit(
     if donors.is_empty() || !current() {
         return Ok(None);
     }
-    let Some(mesh) = occupancy::build(&donors, anchor, recipe, diagnostics, current)? else {
+    let mut candidates = occupancy::build(&donors, anchor, recipe, diagnostics, current)?;
+    let results = projection::holdout(&donors, &candidates, anchor, bounds, recipe, current);
+    diagnostics.candidates = candidates
+        .iter()
+        .zip(&results)
+        .map(|(candidate, &held_out)| ForestCanopyCandidate {
+            representation: candidate.representation,
+            occupied_cells: candidate.occupied_cells,
+            triangles: candidate.mesh.indices.len() / 3,
+            held_out,
+        })
+        .collect();
+    let Some((selected, held_out)) = results.into_iter().enumerate().find_map(|(id, held_out)| {
+        held_out
+            .filter(|result| result.passes(recipe))
+            .map(|result| (id, result))
+    }) else {
         return Ok(None);
     };
-    let tier_triangles = diagnostics.tier_alpha_triangles as f64;
-    let triangle_reduction = 1.0 - diagnostics.proxy_triangles as f64 / tier_triangles;
-    let Some(held_out) = projection::holdout(&donors, &mesh, anchor, bounds, recipe, current)
-    else {
-        return Ok(None);
-    };
+    let candidate = candidates.swap_remove(selected);
+    diagnostics.selected = Some(candidate.representation);
     let quality = ForestCanopyQuality {
         sample_spacing_meters: recipe.sample_spacing_meters,
         directions: recipe.held_out_angles_degrees.len() as u32,
@@ -421,14 +464,8 @@ fn fit(
         min_world_units_per_texel: recipe.min_world_units_per_texel,
         light_elevation_degrees: recipe.elevation(),
     };
-    let admitted = triangle_reduction >= recipe.min_triangle_reduction
-        && held_out.worst_missing_coverage <= recipe.max_missing_coverage
-        && held_out.worst_added_coverage <= recipe.max_added_coverage
-        && held_out.worst_filled_gap_fraction <= recipe.max_filled_gap_fraction
-        && held_out.worst_receiver_coverage_rmse <= recipe.max_receiver_coverage_rmse;
-    diagnostics.held_out = Some(held_out);
-    Ok(admitted.then(|| ForestCanopyBuild {
-        mesh,
+    Ok(Some(ForestCanopyBuild {
+        mesh: candidate.mesh,
         origin,
         quality,
         source_draws: donors.iter().map(|donor| donor.draw).collect(),

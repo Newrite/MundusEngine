@@ -1,26 +1,44 @@
 use glam::{DVec2, DVec3};
 use mundus_world::Bounds;
-use mundus_world::hlod::forest_canopy::ForestCanopyMeshData;
 
 use super::donors::{Alpha, Donor, transform};
+use super::occupancy::Candidate;
 use super::{ForestCanopyHoldout, Recipe};
 
 pub(super) fn holdout(
     donors: &[Donor],
-    mesh: &ForestCanopyMeshData,
+    candidates: &[Candidate],
     anchor: DVec3,
     bounds: Bounds,
     recipe: &Recipe,
     current: &impl Fn() -> bool,
-) -> Option<ForestCanopyHoldout> {
+) -> Vec<Option<ForestCanopyHoldout>> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    project(donors, candidates, anchor, bounds, recipe, current)
+        .unwrap_or_else(|| vec![None; candidates.len()])
+}
+
+fn project(
+    donors: &[Donor],
+    candidates: &[Candidate],
+    anchor: DVec3,
+    bounds: Bounds,
+    recipe: &Recipe,
+    current: &impl Fn() -> bool,
+) -> Option<Vec<Option<ForestCanopyHoldout>>> {
     let mut min = DVec3::from_array(bounds.min.map(f64::from)) - anchor;
     let mut max = DVec3::from_array(bounds.max.map(f64::from)) - anchor;
-    for &vertex in &mesh.positions {
+    for &vertex in candidates
+        .iter()
+        .flat_map(|candidate| &candidate.mesh.positions)
+    {
         let vertex = DVec3::from_array(vertex.map(f64::from));
         min = min.min(vertex);
         max = max.max(vertex);
     }
-    let mut worst = ForestCanopyHoldout::default();
+    let mut worst = vec![Some(ForestCanopyHoldout::default()); candidates.len()];
     let mut work = recipe.max_projection_work.get();
     for (angle, &[azimuth, elevation]) in recipe.held_out_angles_degrees.iter().enumerate() {
         if !current() {
@@ -70,32 +88,50 @@ pub(super) fn holdout(
                 }
             }
         }
-        work = work.checked_sub(mesh.positions.len() as u64)?;
-        vertices.clear();
-        vertices.extend(
-            mesh.positions
-                .iter()
-                .map(|v| lattice.project(DVec3::from_array(v.map(f64::from)))),
-        );
-        for face in mesh.indices.chunks_exact(3) {
-            let points = [face[0], face[1], face[2]].map(|i| vertices[i as usize]);
-            lattice.triangle(points, None, &mut proxy, &mut work)?;
+        let mut source_sums = Vec::new();
+        let mut proxy_sums = Vec::new();
+        lattice.summed_area(&source, &mut source_sums, &mut work)?;
+        for (candidate, worst) in candidates.iter().zip(&mut worst) {
+            let mesh = &candidate.mesh;
+            work = work.checked_sub(mesh.positions.len() as u64)?;
+            vertices.clear();
+            vertices.extend(
+                mesh.positions
+                    .iter()
+                    .map(|v| lattice.project(DVec3::from_array(v.map(f64::from)))),
+            );
+            proxy.fill(false);
+            for face in mesh.indices.chunks_exact(3) {
+                let points = [face[0], face[1], face[2]].map(|i| vertices[i as usize]);
+                lattice.triangle(points, None, &mut proxy, &mut work)?;
+            }
+            lattice.summed_area(&proxy, &mut proxy_sums, &mut work)?;
+            *worst = worst
+                .zip(lattice.measure(
+                    &source_sums,
+                    &proxy_sums,
+                    recipe.min_world_units_per_texel,
+                    &mut work,
+                )?)
+                .map(|(worst, observed)| worst.merge(observed));
         }
-        let measurement = lattice.measure(&source, &proxy)?;
-        worst.worst_missing_coverage = worst
-            .worst_missing_coverage
-            .max(measurement.worst_missing_coverage);
-        worst.worst_added_coverage = worst
-            .worst_added_coverage
-            .max(measurement.worst_added_coverage);
-        worst.worst_filled_gap_fraction = worst
-            .worst_filled_gap_fraction
-            .max(measurement.worst_filled_gap_fraction);
-        worst.worst_receiver_coverage_rmse = worst
-            .worst_receiver_coverage_rmse
-            .max(measurement.worst_receiver_coverage_rmse);
     }
     Some(worst)
+}
+
+impl ForestCanopyHoldout {
+    fn merge(self, rhs: Self) -> Self {
+        Self {
+            worst_missing_coverage: self.worst_missing_coverage.max(rhs.worst_missing_coverage),
+            worst_added_coverage: self.worst_added_coverage.max(rhs.worst_added_coverage),
+            worst_filled_gap_fraction: self
+                .worst_filled_gap_fraction
+                .max(rhs.worst_filled_gap_fraction),
+            worst_receiver_coverage_rmse: self
+                .worst_receiver_coverage_rmse
+                .max(rhs.worst_receiver_coverage_rmse),
+        }
+    }
 }
 
 struct Lattice {
@@ -129,7 +165,7 @@ impl Lattice {
         }
         let [width, height] = axes.to_array().map(|axis| axis as usize);
         let pixels = width.checked_mul(height)?;
-        if pixels > recipe.max_raster_pixels.get() {
+        if pixels > recipe.max_raster_pixels.get() || pixels > u32::MAX as usize {
             return None;
         }
         *work = work.checked_sub(2 * pixels as u64)?;
@@ -198,49 +234,116 @@ impl Lattice {
         Some(())
     }
 
-    fn measure(&self, source: &[bool], proxy: &[bool]) -> Option<ForestCanopyHoldout> {
-        let mut source_covered = 0;
-        let mut missing = 0;
-        let mut added = 0;
+    fn summed_area(&self, mask: &[bool], sums: &mut Vec<u32>, work: &mut u64) -> Option<()> {
+        let stride = self.width + 1;
+        let len = stride.checked_mul(self.height + 1)?;
+        *work = work.checked_sub(len as u64)?;
+        sums.resize(len, 0);
+        for (row, mask) in mask.chunks_exact(self.width).enumerate() {
+            let (above, rows) = sums.split_at_mut((row + 1) * stride);
+            let above = &above[row * stride..];
+            let mut sum = 0;
+            for (x, &covered) in mask.iter().enumerate() {
+                sum += u32::from(covered);
+                rows[x + 1] = above[x + 1] + sum;
+            }
+        }
+        Some(())
+    }
+
+    fn measure(
+        &self,
+        source: &[u32],
+        proxy: &[u32],
+        texel_meters: f64,
+        work: &mut u64,
+    ) -> Option<Option<ForestCanopyHoldout>> {
+        let mut source_covered = 0.0;
+        let mut missing = 0.0;
+        let mut added = 0.0;
         let mut active = 0;
         let mut filled_gaps = 0;
         let mut density_squared_error = 0.0;
-        // Coarse receiver footprints measure density and persistent gaps rather
-        // than treating point-sampled edge shifts as equal to lost canopy.
-        for y_start in (0..self.height).step_by(4) {
-            for x_start in (0..self.width).step_by(4) {
-                let x_end = (x_start + 4).min(self.width);
-                let y_end = (y_start + 4).min(self.height);
+        // Test a three-texel filter footprint at each C3 texel. The finer,
+        // independently phased samples estimate this filtered receiver value.
+        let stride = (texel_meters / self.spacing).round() as usize;
+        let span = stride.saturating_mul(3);
+        let area_stride = self.width + 1;
+        let footprints = self.width.div_ceil(stride) * self.height.div_ceil(stride);
+        *work = work.checked_sub(footprints as u64)?;
+        for y_start in (0..self.height).step_by(stride) {
+            for x_start in (0..self.width).step_by(stride) {
+                let x_end = x_start.saturating_add(span).min(self.width);
+                let y_end = y_start.saturating_add(span).min(self.height);
                 let footprint_size = ((x_end - x_start) * (y_end - y_start)) as f64;
-                let mut totals = [0; 2];
-                for y in y_start..y_end {
-                    for x in x_start..x_end {
-                        let pixel = y * self.width + x;
-                        let present = source[pixel];
-                        let replacement = proxy[pixel];
-                        totals[0] += u32::from(present);
-                        totals[1] += u32::from(replacement);
-                        missing += u32::from(present && !replacement);
-                        added += u32::from(!present && replacement);
-                    }
-                }
-                source_covered += totals[0];
+                let totals = [source, proxy].map(|sums| {
+                    let top = y_start * area_stride;
+                    let bottom = y_end * area_stride;
+                    (sums[bottom + x_end] - sums[bottom + x_start])
+                        - (sums[top + x_end] - sums[top + x_start])
+                });
                 if totals != [0, 0] {
                     active += 1;
                     let [reference, replacement] = totals.map(|n| f64::from(n) / footprint_size);
+                    source_covered += reference;
+                    missing += (reference - replacement).max(0.0);
+                    added += (replacement - reference).max(0.0);
                     density_squared_error += (reference - replacement).powi(2);
                     filled_gaps += u32::from(reference <= 0.125 && replacement >= 0.5);
                 }
             }
         }
-        if source_covered == 0 || active == 0 {
-            return None;
+        if source_covered == 0.0 {
+            return Some(None);
         }
-        Some(ForestCanopyHoldout {
-            worst_missing_coverage: f64::from(missing) / f64::from(source_covered),
-            worst_added_coverage: f64::from(added) / f64::from(source_covered),
+        Some(Some(ForestCanopyHoldout {
+            worst_missing_coverage: missing / source_covered,
+            worst_added_coverage: added / source_covered,
             worst_filled_gap_fraction: f64::from(filled_gaps) / f64::from(active),
             worst_receiver_coverage_rmse: (density_squared_error / f64::from(active)).sqrt(),
-        })
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receiver_filter_distinguishes_an_edge_shift_from_a_filled_gap() {
+        let lattice = Lattice {
+            right: DVec3::X,
+            up: DVec3::Y,
+            spacing: 1.0,
+            offset: DVec2::ZERO,
+            width: 32,
+            height: 12,
+        };
+        let footprint = |left| {
+            let mask: Vec<_> = (0..lattice.pixels())
+                .map(|index| {
+                    let x = index % lattice.width;
+                    let y = index / lattice.width;
+                    (left..left + 8).contains(&x) && (2..10).contains(&y)
+                })
+                .collect();
+            let mut sums = Vec::new();
+            let mut work = u64::MAX;
+            lattice.summed_area(&mask, &mut sums, &mut work).unwrap();
+            sums
+        };
+        let source = footprint(4);
+        let measure = |left| {
+            let mut work = u64::MAX;
+            lattice
+                .measure(&source, &footprint(left), 2.0, &mut work)
+                .unwrap()
+                .unwrap()
+        };
+        let edge = measure(5);
+        let gap = measure(18);
+        assert_eq!(edge.worst_filled_gap_fraction, 0.0);
+        assert!(gap.worst_filled_gap_fraction > 0.0);
+        assert!(edge.worst_receiver_coverage_rmse < gap.worst_receiver_coverage_rmse);
     }
 }

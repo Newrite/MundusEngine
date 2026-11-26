@@ -608,7 +608,9 @@ impl SourceRoster {
     pub(super) fn canopy_stock(
         &self,
         logical: &[StaticMeshCanonicalRows],
-    ) -> Option<(StaticMeshStockRoster, Vec<AssetId<StandardMaterial>>)> {
+        stream: &Stream,
+        request: HlodRequest,
+    ) -> Option<(StaticMeshStockRoster, Vec<(ForestSourceDraw, usize)>)> {
         let basis = logical.first()?.basis();
         let mut selected = BTreeMap::<_, Vec<(Range<u32>, usize)>>::new();
         for (index, rows) in logical.iter().enumerate() {
@@ -628,13 +630,21 @@ impl SourceRoster {
                 return None;
             }
         }
-        let mut assigned = vec![None; logical.len()];
+        let mut current = bevy::ecs::entity::EntityHashMap::default();
+        for section in &self.sections {
+            for binding in section.proof.partition.replaced_draws(stream, request)? {
+                if current.insert(binding.entity, binding).is_some() {
+                    return None;
+                }
+            }
+        }
         let mut stock = Vec::new();
+        let mut bindings = Vec::new();
         for draw in &self.draws {
             if !basis.same_basis(draw.rows.basis()) {
                 return None;
             }
-            let mut included = false;
+            let mut ordinal = None;
             for run in draw.rows.runs() {
                 let Some(ranges) = selected.get(&run.slab) else {
                     continue;
@@ -644,42 +654,24 @@ impl SourceRoster {
                     if range.start >= run.rows.end {
                         break;
                     }
-                    let material = assigned[*index].get_or_insert(draw.material);
-                    if *material != draw.material {
-                        return None;
-                    }
-                    included = true;
+                    ordinal.get_or_insert(*index);
                 }
             }
-            if included {
-                stock.push(draw.witness());
+            if let Some(ordinal) = ordinal {
+                let active = current.remove(&draw.entity)?;
+                if active.instances != draw.rows.row_count() {
+                    return None;
+                }
+                let mut witness = draw.witness();
+                witness.material = active.material;
+                stock.push(witness);
+                bindings.push((active, ordinal));
             }
         }
         Some((
             StaticMeshStockRoster::new(stock.into_boxed_slice())?,
-            assigned.into_iter().collect::<Option<_>>()?,
+            bindings,
         ))
-    }
-
-    pub(super) fn source_inputs_for_stock(
-        &self,
-        stream: &Stream,
-        request: HlodRequest,
-        selected: &BTreeSet<Entity>,
-    ) -> Option<Vec<ForestSourceDraw>> {
-        let mut draws = Vec::with_capacity(selected.len());
-        for section in &self.sections {
-            // Validate the page-generation anchors once for this slab.
-            // The canopy roster already identifies complete stock draws.
-            draws.extend(
-                section
-                    .proof
-                    .partition
-                    .replaced_draws(stream, request)?
-                    .filter(|draw| selected.contains(&draw.entity)),
-            );
-        }
-        (draws.len() == selected.len()).then_some(draws)
     }
 
     pub(super) fn visit_binding_revisions(

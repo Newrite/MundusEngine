@@ -9,14 +9,117 @@ use super::{ForestCanopyDiagnostics, Recipe, invalid};
 
 type Cell = [i32; 3];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Representation {
+    CrownVolumes,
+    HeightIntervals,
+    SparseVoxels,
+    FineSparseVoxels,
+}
+
+pub(super) struct Candidate {
+    pub(super) representation: Representation,
+    pub(super) occupied_cells: usize,
+    pub(super) mesh: ForestCanopyMeshData,
+}
+
 pub(super) fn build(
     donors: &[Donor],
     anchor: DVec3,
     recipe: &Recipe,
     diagnostics: &mut ForestCanopyDiagnostics,
     current: &impl Fn() -> bool,
-) -> Result<Option<ForestCanopyMeshData>, WorldError> {
+) -> Result<Vec<Candidate>, WorldError> {
     let spacing = DVec3::from_array(recipe.cell_meters);
+    let max_triangles = recipe.mesh_triangle_limit(diagnostics.covered_tier_triangles);
+    let mut candidates = Vec::with_capacity(4);
+    let mut add = |representation, spacing, cells: &BTreeSet<Cell>| {
+        if let Some(mesh) = surface(
+            cells,
+            spacing,
+            recipe.max_mesh_bytes.get(),
+            max_triangles,
+            current,
+        ) {
+            candidates.push(Candidate {
+                representation,
+                occupied_cells: cells.len(),
+                mesh,
+            });
+        }
+    };
+    if let Some(cells) = crowns(donors, anchor, spacing, recipe, current)? {
+        add(Representation::CrownVolumes, spacing, &cells);
+    }
+    if let Some(mut cells) = sampled(donors, anchor, spacing, recipe, current)? {
+        add(Representation::SparseVoxels, spacing, &cells);
+        if close_vertical_gaps(&mut cells, recipe.max_cells.get()) {
+            add(Representation::HeightIntervals, spacing, &cells);
+        }
+    }
+    let fine = spacing * recipe.fine_cell_scale;
+    if let Some(cells) = sampled(donors, anchor, fine, recipe, current)? {
+        add(Representation::FineSparseVoxels, fine, &cells);
+    }
+    candidates.sort_by_key(|candidate| candidate.mesh.indices.len());
+    Ok(candidates)
+}
+
+fn sampled(
+    donors: &[Donor],
+    anchor: DVec3,
+    spacing: DVec3,
+    recipe: &Recipe,
+    current: &impl Fn() -> bool,
+) -> Result<Option<BTreeSet<Cell>>, WorldError> {
+    let mut cells = BTreeSet::new();
+    let mut tests = recipe.max_cell_tests.get();
+    for donor in donors {
+        for &pose in &donor.poses {
+            let Some(remaining) = tests.checked_sub(donor.samples.len() as u64) else {
+                return Ok(None);
+            };
+            tests = remaining;
+            if !current() {
+                return Ok(None);
+            }
+            let (rotation, translation) = transform(pose, anchor);
+            for &sample in &donor.samples {
+                let grid = cell((translation + rotation * sample) / spacing)?;
+                cells.insert(grid);
+                if cells.len() > recipe.max_cells.get() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(cells))
+}
+
+// A paired heightfield can remove two internal surfaces across a short vertical
+// discontinuity. Empty columns and larger separations stay disconnected.
+fn close_vertical_gaps(cells: &mut BTreeSet<Cell>, max_cells: usize) -> bool {
+    let mut gaps = Vec::new();
+    for &[x, y, z] in cells.iter() {
+        if cells.contains(&[x, y + 2, z]) && !cells.contains(&[x, y + 1, z]) {
+            if gaps.len() + cells.len() == max_cells {
+                return false;
+            }
+            gaps.push([x, y + 1, z]);
+        }
+    }
+    let changed = !gaps.is_empty();
+    cells.extend(gaps);
+    changed
+}
+
+fn crowns(
+    donors: &[Donor],
+    anchor: DVec3,
+    spacing: DVec3,
+    recipe: &Recipe,
+    current: &impl Fn() -> bool,
+) -> Result<Option<BTreeSet<Cell>>, WorldError> {
     let mut cells = BTreeSet::new();
     let max_cells = recipe.max_cells.get();
     let mut tests = recipe.max_cell_tests.get();
@@ -67,23 +170,11 @@ pub(super) fn build(
             }
         }
     }
-    diagnostics.occupied_cells = cells.len();
-    let mesh = surface(
-        &cells,
-        spacing,
-        recipe.max_mesh_bytes.get(),
-        recipe.mesh_triangle_limit(diagnostics.tier_alpha_triangles),
-        current,
-    );
-    if let Some(mesh) = &mesh {
-        diagnostics.proxy_vertex_count = mesh.positions.len();
-        diagnostics.proxy_triangles = mesh.indices.len() / 3;
-    }
-    Ok(mesh)
+    Ok(Some(cells))
 }
 
 fn cell(value: DVec3) -> Result<Cell, WorldError> {
-    if !value.is_finite() || value.abs().max_element() >= f64::from(i32::MAX - 1) {
+    if !value.is_finite() || value.abs().max_element() >= f64::from(i32::MAX - 2) {
         return Err(invalid(
             "canopy occupancy lies outside its local coordinate lattice",
         ));
@@ -222,5 +313,19 @@ mod tests {
             assert!(corners.iter().all(|p| p[0] <= 2.0) || corners.iter().all(|p| p[0] >= 4.0));
         }
         assert!(surface(&cells, DVec3::ONE, 1 << 20, 23, &|| true).is_none());
+    }
+
+    #[test]
+    fn height_intervals_join_small_vertical_gaps_only() {
+        let holes = BTreeSet::from([[0, 0, 0], [0, 2, 0], [0, 5, 0], [2, 1, 0]]);
+        let mut cells = holes.clone();
+        assert!(!close_vertical_gaps(&mut cells, holes.len()));
+        assert_eq!(cells, holes);
+        assert!(close_vertical_gaps(&mut cells, holes.len() + 1));
+        assert_eq!(
+            cells.difference(&holes).copied().collect::<Vec<_>>(),
+            [[0, 1, 0]]
+        );
+        assert!(!close_vertical_gaps(&mut cells, holes.len() + 1));
     }
 }

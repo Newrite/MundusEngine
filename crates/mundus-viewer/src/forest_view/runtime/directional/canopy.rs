@@ -1,10 +1,14 @@
-//! Join a current canopy product to whole masked stock draws before extraction.
+//! Bind prepared regional geometry to a complete, current stock roster.
 
 use super::*;
 use bevy::{
+    camera::primitives::Aabb,
+    ecs::{entity::EntityHashMap, system::SystemParam},
+    light::shadow_spatial::ShadowReceiverRegion,
     pbr::{
-        ForestCanopyMaskBinding, ForestCanopyRoster, ForestCanopySource, ForestDirectionalCanopy,
-        ForestDirectionalCanopyOffer, PreparedStandardMask,
+        ForestCanopyAlpha, ForestCanopyMaskBinding, ForestCanopyRoster, ForestCanopySource,
+        ForestDirectionalCanopy, ForestDirectionalCanopyOffer, PreparedStandardMask,
+        StaticMeshCanonicalRows,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
@@ -12,7 +16,13 @@ use mundus_world::{
     WorldError,
     hlod::{HlodRequest, forest_canopy::ForestCanopyProxy},
 };
-use std::{mem::size_of_val, sync::Weak};
+use std::{
+    mem::size_of_val,
+    sync::{
+        Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::memory::{BackingKind, Consumer, Lease, Memory};
 
@@ -54,10 +64,13 @@ impl Regions {
                 && plan.source.matches_window(input.tiers)
                 && plan.source.current(input.stream, input.tiers.request)
         });
-        let eligible = |node: HlodNode, bounds: Bounds, retained: bool| {
+        let eligible = |bounds: Bounds, retained: bool| {
             view.intersects(bounds)
-                && HlodDistance::to_bounds(view.position, bounds)
-                    .is_ok_and(|distance| bands.band(node.level()).wants_proxy(distance, retained))
+                && HlodDistance::to_bounds(view.position, bounds).is_ok_and(|distance| {
+                    bands
+                        .band(HlodLevel::Cell256)
+                        .wants_proxy(distance, retained)
+                })
         };
         for (&node, tier) in input.tiers.plans {
             if self.plans.contains_key(&node) {
@@ -66,7 +79,7 @@ impl Regions {
             let Some(bounds) = tier.bounds() else {
                 continue;
             };
-            if !eligible(node, bounds, false) {
+            if !eligible(bounds, false) {
                 continue;
             }
             let Some(product) = input.canopies.ready(input.tiers, node) else {
@@ -89,9 +102,9 @@ impl Regions {
             .sort_unstable_by_key(|node| (std::cmp::Reverse(node.level()), *node));
         demand.canopies.dedup();
         let offered = self.views.entry(view.pass).or_default();
-        offered.extend(self.plans.iter().filter_map(|(&node, plan)| {
+        offered.extend(self.plans.values().filter_map(|plan| {
             let retained = plan.receipt.frame().is_some();
-            eligible(node, plan.bounds, retained).then(|| plan.clone())
+            eligible(plan.bounds, retained).then(|| plan.clone())
         }));
         offered.sort_unstable_by_key(|plan| {
             let node = plan.product.node();
@@ -102,15 +115,22 @@ impl Regions {
     pub(super) fn current(&self, pass: DirectionalForestPass) -> impl Iterator<Item = &Arc<Plan>> {
         self.views.get(&pass).into_iter().flatten()
     }
+
+    pub(super) fn applied(&self, tier: HlodNode) -> usize {
+        self.views
+            .values()
+            .flatten()
+            .filter(|plan| is_in_tier(plan.product.node(), tier) && plan.receipt.frame().is_some())
+            .count()
+    }
 }
 
 pub(super) struct Plan {
     pub(super) product: Arc<ForestCanopyProxy>,
     bounds: Bounds,
     source: SourceRoster,
-    materials: BTreeMap<AssetId<StandardMaterial>, Material>,
-    stock: ForestCanopyRoster,
-    pub(super) selected: BTreeSet<Entity>,
+    recipes: Vec<Material>,
+    logical: Vec<StaticMeshCanonicalRows>,
     pub(super) receipt: Arc<ForestDirectionalReceipt>,
 }
 
@@ -157,26 +177,12 @@ impl Plan {
                 )?,
             );
         }
-        let (stock, materials) = source.canopy_stock(&logical)?;
-        let mut by_material = BTreeMap::new();
-        for (&asset, recipe) in materials.iter().zip(recipes) {
-            if by_material
-                .insert(asset, recipe)
-                .is_some_and(|old| old != recipe)
-            {
-                return None;
-            }
-        }
-        let selected = stock.draws().map(|draw| draw.id()).collect();
-        let logical: Vec<_> = materials.into_iter().zip(logical).collect();
-        let stock = ForestCanopyRoster::new(stock, &logical)?;
         Some(Self {
             product,
             bounds: tier.bounds()?,
             source,
-            materials: by_material,
-            selected,
-            stock,
+            recipes,
+            logical,
             receipt: Arc::default(),
         })
     }
@@ -184,10 +190,12 @@ impl Plan {
     pub(super) fn offer(
         &self,
         view: DirectionalForestView,
+        receivers: Option<&dyn ShadowReceiverRegion>,
         live: &capture::Live,
         layers: &RenderLayers,
         payload: &mut Loaded,
         memory: &Memory,
+        changes: &mut SourceBindings,
     ) -> Result<ForestDirectionalCanopyOffer, Rejection> {
         let proxy = &self.product;
         let mesh = &proxy.mesh;
@@ -198,23 +206,41 @@ impl Plan {
         if proxy.request() != live.request {
             return Err(Rejection::RequestChanged);
         }
-        if !view.intersects(bounds) {
+        if !view.intersects(bounds)
+            || receivers.is_some_and(|receivers| {
+                [self.bounds, bounds].into_iter().any(|bounds| {
+                    receivers.outside(&Aabb::from_min_max(bounds.min.into(), bounds.max.into()))
+                })
+            })
+        {
             return Err(Rejection::ProxyOutsideFrustum);
         }
-        // The prior render offer remains alive until this extraction publishes its cuts.
-        // Dropping the last offer releases all members, including their weak pose references.
-        let canopy = match payload.binding.upgrade() {
-            Some(binding) if binding.current(self, live, layers)? => binding,
+        let canopy = match &payload.binding {
+            Some(binding) if binding.current(self, live, layers)? => binding.clone(),
             _ => {
                 let binding = Arc::new(self.capture(live, layers, payload, memory)?);
-                payload.binding = Arc::downgrade(&binding);
+                for member in binding.sources().iter().flat_map(|cohort| &cohort.members) {
+                    changes.watch(member.main.id(), &binding.current);
+                }
+                payload.binding = Some(binding.clone());
                 binding
             }
+        };
+        let node = proxy.node();
+        let width = i128::from(node.level().width_meters());
+        let [x, z] = node.xz();
+        let min = [x.checked_mul(width), z.checked_mul(width)];
+        let [Some(x), Some(z)] = min else {
+            return Err(Rejection::Coverage);
+        };
+        let [Some(end_x), Some(end_z)] = [x.checked_add(width), z.checked_add(width)] else {
+            return Err(Rejection::Coverage);
         };
         Ok(ForestDirectionalCanopyOffer {
             eye: view.pass.eye.into(),
             sun: view.pass.sun.into(),
             clip_from_world: view.clip_from_world,
+            cell: [[x, z], [end_x, end_z]],
             canopy,
         })
     }
@@ -237,23 +263,43 @@ impl Plan {
             return Err(Rejection::StockRoster);
         }
         let pages = pages.into_boxed_slice();
-        let retained_bytes = |slots, cohorts| {
-            binding_bytes(pages.len(), slots, self.selected.len(), cohorts, layers)
-                .ok_or(Rejection::SourceMemory)
-        };
         // At most one mesh slot per member and one cohort per authored material.
-        let upper = retained_bytes(self.selected.len(), self.materials.len())?;
+        let source_count = self.source.covered.len();
+        let upper = binding_bytes(
+            pages.len(),
+            source_count,
+            source_count,
+            source_count,
+            layers,
+        )
+        .ok_or(Rejection::SourceMemory)?;
         let mut lease = memory
             .account(Consumer::Shadow, BackingKind::Dedicated)
             .reserve_staged(0, upper, 0)
             .ok_or(Rejection::SourceMemory)?;
         let mut mesh_slots = Vec::new();
         let mut by_material = BTreeMap::<_, Vec<_>>::new();
-        let draws = self
+        let (stock, draws) = self
             .source
-            .source_inputs_for_stock(live.stream, live.request, &self.selected)
+            .canopy_stock(&self.logical, live.stream, live.request)
             .ok_or(Rejection::StockRoster)?;
-        for draw in draws {
+        let stock = ForestCanopyRoster::new(stock, &self.logical).ok_or(Rejection::Coverage)?;
+        let stock_count = draws.len();
+        let mut recipes = BTreeMap::new();
+        for (draw, ordinal) in draws {
+            let mut recipe = self.recipes[ordinal];
+            if let Some((_, alpha, textures)) = draw.surface {
+                recipe.alpha = alpha;
+                recipe.textures = textures;
+            }
+            if recipes
+                .insert(draw.material, recipe)
+                .is_some_and(|old: Material| {
+                    old.alpha != recipe.alpha || old.textures != recipe.textures
+                })
+            {
+                return Err(Rejection::MaterialRasterChanged(draw.material));
+            }
             let slot = draw
                 .mesh_slot
                 .ok_or(Rejection::SourceMeshSlot(draw.entity))?;
@@ -263,8 +309,7 @@ impl Plan {
             mesh_slots.push(slot);
             let poses = draw.poses.ok_or(Rejection::SourcePoses(draw.entity))?;
             let source = OpaqueShadowSource {
-                // An unresolved source still owns its authenticated authored rows.
-                // A visible group must also resolve its actual render model and mesh.
+                // An unresolved mesh still owns the page's authenticated authored rows.
                 mesh: draw.mesh.unwrap_or_default(),
                 material: draw.material,
                 members: draw.instances,
@@ -290,11 +335,10 @@ impl Plan {
         let sources = by_material
             .into_iter()
             .map(|(material, members)| {
-                let (cutoff_bits, mask_binding) = self.mask_binding(material, live)?;
+                let alpha = alpha_binding(recipes[&material], material, live)?;
                 Ok(ForestCanopySource {
                     members: members.into_boxed_slice(),
-                    cutoff_bits,
-                    mask_binding,
+                    alpha,
                     layers: layers.clone(),
                 })
             })
@@ -304,7 +348,7 @@ impl Plan {
         let cohort_count = sources.len();
         let canopy = ForestDirectionalCanopy::new(
             sources,
-            &self.stock,
+            &stock,
             proxy.fingerprint().digest,
             payload.bytes.clone(),
             mesh.vertices,
@@ -317,11 +361,18 @@ impl Plan {
         mesh_slots.sort_unstable();
         mesh_slots.dedup();
         let mesh_slots = mesh_slots.into_boxed_slice();
-        let retained = retained_bytes(mesh_slots.len(), cohort_count)?;
+        let retained = binding_bytes(
+            pages.len(),
+            mesh_slots.len(),
+            stock_count,
+            cohort_count,
+            layers,
+        )
+        .ok_or(Rejection::SourceMemory)?;
         lease.confirm_upload(retained, 0);
         debug!(
             node = ?proxy.node(),
-            sources = self.selected.len(),
+            sources = stock_count,
             pages = pages.len(),
             mesh_slots = mesh_slots.len(),
             retained_bytes = retained,
@@ -329,55 +380,69 @@ impl Plan {
         );
         Ok(Binding {
             canopy,
+            current: Arc::new(AtomicBool::new(true)),
+            materials: recipes,
             pages,
             mesh_slots,
             _sources: lease,
             _body: payload.lease.clone(),
         })
     }
+}
 
-    fn mask_binding(
-        &self,
-        material: AssetId<StandardMaterial>,
-        live: &capture::Live,
-    ) -> Result<(u32, ForestCanopyMaskBinding), Rejection> {
-        let recipe = *self
-            .materials
-            .get(&material)
-            .ok_or(Rejection::SourceRecipe(material))?;
-        let mundus_world::BaseAlpha::Mask { cutoff } = recipe.alpha else {
-            return Err(Rejection::SourceRecipe(material));
-        };
-        let actual = live
-            .materials
-            .get(material)
-            .ok_or(Rejection::SourceMaterial(material))?;
-        if PreparedStandardMask::raster_cutoff(actual) != Some(cutoff.to_bits()) {
-            return Err(Rejection::MaterialRasterChanged(material));
+fn alpha_binding(
+    recipe: Material,
+    material: AssetId<StandardMaterial>,
+    live: &capture::Live,
+) -> Result<ForestCanopyAlpha, Rejection> {
+    let actual = live
+        .materials
+        .get(material)
+        .ok_or(Rejection::SourceMaterial(material))?;
+    let cutoff = match recipe.alpha {
+        mundus_world::BaseAlpha::Opaque {}
+            if actual.alpha_mode == AlphaMode::Opaque
+                && actual.cull_mode == Some(bevy::render::render_resource::Face::Back)
+                && !actual.double_sided
+                && actual.depth_map.is_none()
+                && actual.diffuse_transmission == 0.
+                && actual.specular_transmission == 0.
+                && actual.depth_bias == 0. =>
+        {
+            return Ok(ForestCanopyAlpha::Opaque);
         }
-        let binding = match (
-            recipe.textures.base_color(),
-            actual.base_color_texture.as_ref(),
-        ) {
-            (Some(slot), Some(image)) => live
-                .textures
-                .shadow_mask_binding(slot, image.id(), live.white_placeholder_current)
-                .map_err(|error| match error {
-                    crate::texture::ShadowMaskBindingError::Foreign => {
-                        Rejection::MaterialTextureChanged(material)
-                    }
-                    crate::texture::ShadowMaskBindingError::Tainted => {
-                        Rejection::TaintedImage(slot)
-                    }
-                    crate::texture::ShadowMaskBindingError::UntrustedPlaceholder => {
-                        Rejection::UntrustedPlaceholder
-                    }
-                })?,
-            (None, None) => ForestCanopyMaskBinding::Pending,
-            _ => return Err(Rejection::MaterialTextureChanged(material)),
-        };
-        Ok((cutoff.to_bits(), binding))
+        mundus_world::BaseAlpha::Mask { cutoff } => cutoff,
+        _ => return Err(Rejection::MaterialRasterChanged(material)),
+    };
+    if actual.depth_bias != 0. {
+        return Err(Rejection::MaterialRasterChanged(material));
     }
+    if PreparedStandardMask::raster_cutoff(actual) != Some(cutoff.to_bits()) {
+        return Err(Rejection::MaterialRasterChanged(material));
+    }
+    let binding = match (
+        recipe.textures.base_color(),
+        actual.base_color_texture.as_ref(),
+    ) {
+        (Some(slot), Some(image)) => live
+            .textures
+            .shadow_mask_binding(slot, image.id(), live.white_placeholder_current)
+            .map_err(|error| match error {
+                crate::texture::ShadowMaskBindingError::Foreign => {
+                    Rejection::MaterialTextureChanged(material)
+                }
+                crate::texture::ShadowMaskBindingError::Tainted => Rejection::TaintedImage(slot),
+                crate::texture::ShadowMaskBindingError::UntrustedPlaceholder => {
+                    Rejection::UntrustedPlaceholder
+                }
+            })?,
+        (None, None) => ForestCanopyMaskBinding::Solid,
+        _ => return Err(Rejection::MaterialTextureChanged(material)),
+    };
+    Ok(ForestCanopyAlpha::Mask {
+        cutoff_bits: cutoff.to_bits(),
+        binding,
+    })
 }
 
 // Count boxed slices at their final length. Layer words include any inline words
@@ -394,7 +459,7 @@ fn binding_bytes(
         size_of::<Binding>() + ARC_COUNTS,
         size_of::<(Entity, u64)>().checked_mul(pages)?,
         size_of::<usize>().checked_mul(slots)?,
-        size_of::<ForestShadowMember>().checked_mul(members)?,
+        source_binding_bytes().checked_mul(members)?,
         cohort_size.checked_mul(cohorts)?,
     ]
     .into_iter()
@@ -404,12 +469,98 @@ fn binding_bytes(
 
 const ARC_COUNTS: usize = 2 * size_of::<usize>();
 
+fn source_binding_bytes() -> usize {
+    // Allow hash-table capacity for the immutable region map, the cached
+    // view union and the extraction watcher keyed by source entity.
+    size_of::<ForestShadowMember>()
+        + 4 * size_of::<(Entity, Entity)>()
+        + 2 * size_of::<(Entity, Vec<Weak<AtomicBool>>)>()
+        + 4 * size_of::<Weak<AtomicBool>>()
+}
+
 struct Binding {
     canopy: ForestDirectionalCanopy,
+    current: Arc<AtomicBool>,
+    materials: BTreeMap<AssetId<StandardMaterial>, Material>,
     pages: Box<[(Entity, u64)]>,
     mesh_slots: Box<[usize]>,
     _sources: Lease,
     _body: Arc<Lease>,
+}
+
+#[derive(Default)]
+pub(super) struct SourceBindings(EntityHashMap<Vec<Weak<AtomicBool>>>);
+
+impl SourceBindings {
+    fn watch(&mut self, source: Entity, current: &Arc<AtomicBool>) {
+        let watchers = self.0.entry(source).or_default();
+        watchers.retain(|watcher| watcher.strong_count() != 0);
+        watchers.push(Arc::downgrade(current));
+    }
+
+    fn invalidate(&mut self, source: Entity) {
+        if let Some(bindings) = self.0.remove(&source) {
+            for binding in bindings.into_iter().filter_map(|binding| binding.upgrade()) {
+                binding.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+type StockChanges = (
+    With<StaticMeshInstances>,
+    Or<(
+        Changed<RenderEntity>,
+        Changed<StaticMeshInstances>,
+        Changed<GlobalTransform>,
+        Changed<InheritedVisibility>,
+        Changed<Mesh3d>,
+        Changed<MeshMaterial3d<StandardMaterial>>,
+        Changed<RenderLayers>,
+        Added<NotShadowCaster>,
+        Added<NoCpuCulling>,
+        Added<VisibilityRange>,
+        Added<SkinnedMesh>,
+        Added<MeshMorphWeights>,
+    )>,
+);
+
+#[derive(SystemParam)]
+pub(super) struct SourceChanges<'w, 's> {
+    changed: Extract<'w, 's, Query<'static, 'static, Entity, StockChanges>>,
+    render: Extract<'w, 's, RemovedComponents<'static, 'static, RenderEntity>>,
+    rows: Extract<'w, 's, RemovedComponents<'static, 'static, StaticMeshInstances>>,
+    transform: Extract<'w, 's, RemovedComponents<'static, 'static, GlobalTransform>>,
+    visibility: Extract<'w, 's, RemovedComponents<'static, 'static, InheritedVisibility>>,
+    mesh: Extract<'w, 's, RemovedComponents<'static, 'static, Mesh3d>>,
+    material:
+        Extract<'w, 's, RemovedComponents<'static, 'static, MeshMaterial3d<StandardMaterial>>>,
+    layers: Extract<'w, 's, RemovedComponents<'static, 'static, RenderLayers>>,
+}
+
+impl SourceChanges<'_, '_> {
+    pub(super) fn apply(&mut self, bindings: &mut SourceBindings, frame: u32) {
+        let removed = self
+            .render
+            .read()
+            .chain(self.rows.read())
+            .chain(self.transform.read())
+            .chain(self.visibility.read())
+            .chain(self.mesh.read())
+            .chain(self.material.read())
+            .chain(self.layers.read());
+        if !bindings.0.is_empty() {
+            for source in self.changed.iter().chain(removed) {
+                bindings.invalidate(source);
+            }
+            if frame.is_multiple_of(64) {
+                bindings.0.retain(|_, watchers| {
+                    watchers.retain(|binding| binding.strong_count() != 0);
+                    !watchers.is_empty()
+                });
+            }
+        }
+    }
 }
 
 impl std::ops::Deref for Binding {
@@ -428,7 +579,8 @@ impl Binding {
         layers: &RenderLayers,
     ) -> Result<bool, Rejection> {
         let mut pages = self.pages.iter();
-        if !Arc::ptr_eq(&plan.receipt, &self.canopy.receipt)
+        if !self.current.load(Ordering::Relaxed)
+            || !Arc::ptr_eq(&plan.receipt, &self.canopy.receipt)
             || !plan
                 .source
                 .visit_binding_revisions(live.stream, live.request, |root, revision| {
@@ -446,32 +598,13 @@ impl Binding {
         for cohort in self.canopy.sources() {
             let material = cohort.members[0].source.material;
             if &cohort.layers != layers
-                || (cohort.cutoff_bits, cohort.mask_binding) != plan.mask_binding(material, live)?
-                || !render_entities_current(&cohort.members, live.stock, layers)?
+                || cohort.alpha != alpha_binding(self.materials[&material], material, live)?
             {
                 return Ok(false);
             }
         }
         Ok(true)
     }
-}
-
-fn render_entities_current(
-    members: &[ForestShadowMember],
-    stock: &Stock,
-    layers: &RenderLayers,
-) -> Result<bool, Rejection> {
-    for member in members {
-        let main = member.main.id();
-        let poses = member.poses.as_ref().ok_or(Rejection::SourcePoses(main))?;
-        let render =
-            capture::stock_render_with_layers(stock, main, poses, member.source, Some(layers))
-                .map_err(Rejection::Stock)?;
-        if render != member.render {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,7 +617,6 @@ pub(super) enum Rejection {
     TaintedMesh(usize),
     SourcePoses(Entity),
     Stock(capture::Rejection),
-    SourceRecipe(AssetId<StandardMaterial>),
     SourceMaterial(AssetId<StandardMaterial>),
     MaterialRasterChanged(AssetId<StandardMaterial>),
     MaterialTextureChanged(AssetId<StandardMaterial>),
@@ -503,7 +635,7 @@ pub(in crate::forest_view::runtime) struct Loader {
 
 pub(super) struct Loaded {
     bytes: Arc<[u8]>,
-    binding: Weak<Binding>,
+    binding: Option<Arc<Binding>>,
     lease: Arc<Lease>,
 }
 
@@ -560,9 +692,8 @@ impl Loader {
                 continue;
             }
             let bytes = proxy.mesh.body.len;
-            // The weak cache can retain one Arc allocation after its members are dropped.
             // The body lease outlives eviction while the renderer still holds an offer.
-            let overhead = (size_of::<Binding>() + size_of::<Lease>() + 2 * ARC_COUNTS) as u64;
+            let overhead = (size_of::<Lease>() + ARC_COUNTS) as u64;
             let Some(host_peak) = bytes
                 .checked_mul(3)
                 .and_then(|peak| peak.checked_add(overhead))
@@ -595,7 +726,7 @@ impl Loader {
                     let bytes = Arc::<[u8]>::from(data);
                     lease.confirm_upload(bytes.len() as u64 + overhead, 0);
                     Ok(Loaded {
-                        binding: Weak::new(),
+                        binding: None,
                         bytes,
                         lease: Arc::new(lease),
                     })
@@ -619,7 +750,7 @@ mod tests {
         let actual = binding_bytes(2, 3, 7, 2, &multi).unwrap();
         let arrays = 2 * size_of::<(Entity, u64)>()
             + 3 * size_of::<usize>()
-            + 7 * size_of::<ForestShadowMember>()
+            + 7 * source_binding_bytes()
             + 2 * (size_of::<ForestCanopySource>() + size_of_val(multi.bits()));
         assert_eq!(actual - base, arrays as u64);
         assert!(actual <= binding_bytes(2, 7, 7, 4, &multi).unwrap());
@@ -627,64 +758,35 @@ mod tests {
     }
 
     #[test]
-    fn retained_canopy_observes_stock_remaps_and_raster_overrides() {
+    fn source_remap_and_shadow_exclusion_invalidate_only_the_affected_regions() {
         let mut world = World::new();
-        let mesh = Mesh3d::default();
-        let material = MeshMaterial3d::<StandardMaterial>::default();
-        let source = OpaqueShadowSource {
-            mesh: mesh.id(),
-            material: material.id(),
-            members: 1,
+        let mut spawn = || {
+            world
+                .spawn(StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY])).unwrap())
+                .id()
         };
-        let mut members = Vec::new();
-        for _ in 0..2 {
-            let rows = StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY])).unwrap();
-            let poses = rows.pose_lifetime();
-            let main = world
-                .spawn((
-                    mesh.clone(),
-                    material.clone(),
-                    rows,
-                    GlobalTransform::IDENTITY,
-                    InheritedVisibility::VISIBLE,
-                ))
-                .id();
-            members.push(ForestShadowMember {
-                main: main.into(),
-                render: Entity::PLACEHOLDER,
-                source,
-                poses: Some(poses),
-            });
-        }
-        let main = members[1].main.id();
+        let a = spawn();
+        let b = spawn();
+        let current_a = Arc::new(AtomicBool::new(true));
+        let current_b = Arc::new(AtomicBool::new(true));
+        let mut bindings = SourceBindings::default();
+        bindings.watch(a, &current_a);
+        bindings.watch(b, &current_b);
+
+        let mut state = SystemState::<Query<Entity, StockChanges>>::new(&mut world);
+        assert_eq!(state.get(&world).unwrap().iter().count(), 2);
         let render = world.spawn_empty().id();
-        let mut state = SystemState::<Stock>::new(&mut world);
-        let mut check = |world: &mut World, members: &[ForestShadowMember]| {
-            render_entities_current(
-                members,
-                &state.get(world).unwrap(),
-                &RenderLayers::default(),
-            )
-        };
-        assert_eq!(check(&mut world, &members), Ok(true));
-        world.entity_mut(main).insert(RenderEntity::from(render));
-        assert_eq!(check(&mut world, &members), Ok(false));
-        members[1].render = render;
-        assert_eq!(check(&mut world, &members), Ok(true));
-        world.entity_mut(main).insert(RenderLayers::layer(1));
-        assert_eq!(
-            check(&mut world, &members),
-            Err(Rejection::Stock(capture::Rejection::StockLayersChanged(
-                main
-            )))
-        );
-        world
-            .entity_mut(main)
-            .remove::<RenderLayers>()
-            .insert(NotShadowCaster);
-        assert_eq!(
-            check(&mut world, &members),
-            Err(Rejection::Stock(capture::Rejection::StockQuery(main)))
-        );
+        world.entity_mut(a).insert(RenderEntity::from(render));
+        for source in state.get(&world).unwrap().iter() {
+            bindings.invalidate(source);
+        }
+        assert!(!current_a.load(Ordering::Relaxed));
+        assert!(current_b.load(Ordering::Relaxed));
+
+        world.entity_mut(b).insert(NoCpuCulling);
+        for source in state.get(&world).unwrap().iter() {
+            bindings.invalidate(source);
+        }
+        assert!(!current_b.load(Ordering::Relaxed));
     }
 }

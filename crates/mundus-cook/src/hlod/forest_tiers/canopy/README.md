@@ -1,8 +1,8 @@
 # Canopy donor and occupancy processing
 
-- [donors.rs](donors.rs) reads checked donor geometry and material alpha, transforms instances, and fits crown inputs.
+- [donors.rs](donors.rs) reads checked donor geometry and material alpha. A local subcell grid retains distinct surface samples for each material cohort before any placements are expanded.
 - [memory.rs](memory.rs) estimates donor and working bytes for admission.
-- [occupancy.rs](occupancy.rs) builds the voxel occupancy and extracts a position-only surface.
-- [projection.rs](projection.rs) evaluates holdout views of the generated surface against its donors.
+- [occupancy.rs](occupancy.rs) unions fitted crown volumes or sampled source surfaces in a regional sparse grid. A paired-heightfield candidate closes only single-cell vertical gaps in occupied columns. Greedy faces eliminate interior and coplanar edges without bridging empty columns or flattening terrain relief.
+- [projection.rs](projection.rs) samples directional coverage through masked and opaque sources on independently phased lattices. The same source result serves every candidate in that direction. Filter footprints use the recipe's certified texel pitch, with separate limits on missing coverage, added coverage, filled gaps, and filtered density error. The lowest-triangle candidate within the quality and savings limits wins. Receiver depth and temporal stability are checked against native shadow captures.
 
 The compilation and publication boundary is in [canopy.rs](../canopy.rs).

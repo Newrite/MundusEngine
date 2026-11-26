@@ -521,6 +521,7 @@ fn dispatch(
     exterior: Option<Res<ExteriorView>>,
     mut directional: ResMut<DirectionalForestViews>,
     mut shadow_progress: ResMut<DirectionalForestProgress>,
+    canopy: Option<Res<crate::forest_tier_startup::CanopyJobs>>,
     cameras: Cameras,
     mut local: Local<Dispatch>,
 ) {
@@ -696,7 +697,12 @@ fn dispatch(
             wave.progress = shadow_progress.progress;
             wave.since = now;
         }
-        if shadow_progress.mesh_work {
+        if shadow_progress.mesh_work
+            || canopy
+                .as_ref()
+                .and_then(|canopy| canopy.fitting(&scope))
+                .is_some_and(|node| shadow_progress.wants(node))
+        {
             wave.since = now;
         }
         for branch in shadow_progress.tiers.values_mut() {
@@ -765,11 +771,20 @@ fn dispatch(
             if let Some(view) =
                 current.filter(|current| frozen.is_some_and(|frozen| frozen.eye == current.eye))
             {
+                let regional = matches!(
+                    view.eye,
+                    Eye::Directional {
+                        cascade: 3,
+                        link: None,
+                        ..
+                    }
+                ) && canopy.as_ref().is_some_and(|canopy| canopy.enabled());
                 for candidate in &scan.candidates {
                     index.directional_subtrees(
                         candidate.request.node,
                         view.position,
                         max_rows,
+                        regional,
                         |bounds| view.visible(bounds),
                         |page| {
                             *page_readiness
@@ -1494,6 +1509,7 @@ mod tests {
                     root,
                     [x, 0., 0.],
                     u64::from(policy.max_rows_per_node()),
+                    false,
                     |_| true,
                     |_| true,
                     |candidate, rows| nominations.push(Candidate::directional(candidate, rows)),

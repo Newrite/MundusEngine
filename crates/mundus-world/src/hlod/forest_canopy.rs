@@ -37,7 +37,7 @@ pub struct ForestCanopyQuality {
 pub struct ForestCanopyProxy {
     pub mesh: ForestCanopyMesh,
     pub quality: ForestCanopyQuality,
-    /// Each ordinal owns every canonical run in the identified masked draw.
+    /// Each ordinal owns every canonical run in the identified rigid draw.
     pub source_draws: Vec<u32>,
     node: HlodNode,
     request: HlodRequest,
@@ -164,9 +164,9 @@ pub(crate) fn mesh_bytes(vertices: u32, indices: u32) -> u64 {
     12 * u64::from(vertices) + 4 * u64::from(indices)
 }
 
-pub(crate) fn masked_draw(draw: &NodeTierDraw, geometry: &ForestGeometry) -> bool {
+fn canopy_draw(draw: &NodeTierDraw, geometry: &ForestGeometry) -> bool {
     geometry.assets().iter().any(|asset| {
-        matches!(asset.alpha, BaseAlpha::Mask { .. })
+        matches!(asset.alpha, BaseAlpha::Opaque {} | BaseAlpha::Mask { .. })
             && draw.binding.mesh == asset.mesh.id
             && draw.binding.mesh_body == asset.mesh_body.resource().into()
             && draw.binding.material == asset.source_material
@@ -192,7 +192,7 @@ pub(crate) struct CanopyProduct {
 }
 
 impl Record for CanopyRecord {
-    const CURRENT_VERSION: u32 = 1;
+    const CURRENT_VERSION: u32 = 2;
     const NAME: &'static str = "forest canopy proxy";
 
     fn version(&self) -> u32 {
@@ -285,8 +285,8 @@ impl CanopyProduct {
             let draw = plan
                 .draws()
                 .get(ordinal as usize)
-                .filter(|draw| masked_draw(draw, geometry))
-                .ok_or_else(|| invalid("canopy proxy does not own an effective masked draw"))?;
+                .filter(|draw| canopy_draw(draw, geometry))
+                .ok_or_else(|| invalid("canopy proxy does not own an effective rigid draw"))?;
             let rows = draw
                 .runs
                 .iter()
@@ -296,9 +296,7 @@ impl CanopyProduct {
                 source_indices.saturating_add(rows * u64::from(draw.binding.indices.get()));
         }
         if u64::from(mesh.indices) >= source_indices {
-            return Err(invalid(
-                "canopy proxy does not reduce masked source geometry",
-            ));
+            return Err(invalid("canopy proxy does not reduce source geometry"));
         }
         Ok(())
     }

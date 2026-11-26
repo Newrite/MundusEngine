@@ -4,7 +4,10 @@ use crate::{
     stream::{StartupPlacementCut, StartupPlacementRooms, Stream},
 };
 use bevy::prelude::*;
-use mundus_cook::hlod::forest_tiers::ForestTierPolicy;
+pub(crate) use mundus_cook::hlod::forest_product_store;
+use mundus_cook::hlod::{
+    forest_products_in, forest_tiers::ForestTierPolicy, packed_game_cache_namespace,
+};
 use mundus_cook::mesh::forest_lods::ForestGeometryRepair;
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 use mundus_world::{
@@ -134,7 +137,7 @@ impl Startup {
             Some(path) => cache_directory(path, authored)?,
             None => native_cache_root(authored)?,
         };
-        let namespace = cache_namespace(&root, base_pack, authored)?;
+        let namespace = packed_game_cache_namespace(&root, base_pack, authored)?;
         let placement_store = cache_directory(&namespace.join("placements"), authored)?;
         let products = donor_room
             .map(|_| {
@@ -292,35 +295,6 @@ fn prepare_forest_geometry(
         repair.vfs.clone(),
         ForestGeometryState::Private(repair, started.elapsed()),
     ))
-}
-
-pub(crate) fn forest_product_store(
-    cache_root: &Path,
-    base_pack: &Path,
-    authored: &[&Path],
-) -> io::Result<PathBuf> {
-    let root = cache_directory(cache_root, authored)?;
-    let namespace = cache_namespace(&root, base_pack, authored)?;
-    forest_products_in(&namespace, authored)
-}
-
-fn cache_namespace(root: &Path, base_pack: &Path, authored: &[&Path]) -> io::Result<PathBuf> {
-    let base = base_pack.canonicalize()?;
-    let namespace = blake3::derive_key(
-        "mundus.game-placement-cache/v1",
-        base.as_os_str().as_encoded_bytes(),
-    );
-    cache_directory(
-        &root.join(blake3::Hash::from_bytes(namespace).to_hex().as_str()),
-        authored,
-    )
-}
-
-fn forest_products_in(namespace: &Path, authored: &[&Path]) -> io::Result<PathBuf> {
-    mundus_cook::hlod::dedicated_output(
-        &namespace.join("forest-node-packets"),
-        authored.iter().copied(),
-    )
 }
 
 fn read_policy(vfs: &Vfs) -> Result<Option<PackedPlacementStartup>, Box<dyn Error>> {

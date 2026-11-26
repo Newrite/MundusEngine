@@ -25,7 +25,7 @@ const LOD_CATEGORIES: &[u8] =
     include_bytes!("../../../data/coastal-lod-categories/lod-categories/coastal-highlands.json");
 const PACKED_PLACEMENT_STARTUP: &[u8] =
     include_bytes!("../../../data/coastal-packed-placements/settings/packed-placements.json");
-const FOREST_SETTINGS: [(&str, &[u8]); 4] = [
+const FOREST_SETTINGS: [(&str, &[u8]); 5] = [
     (
         "settings/forest-node-packets.json",
         include_bytes!("../../../data/coastal-forest/settings/forest-node-packets.json"),
@@ -41,6 +41,10 @@ const FOREST_SETTINGS: [(&str, &[u8]); 4] = [
     (
         "settings/forest-far-lods.json",
         include_bytes!("../../../data/coastal-forest-lods/settings/forest-far-lods.json"),
+    ),
+    (
+        mundus_world::hlod::forest_canopy::FOREST_CANOPY_RECIPE_KEY,
+        include_bytes!("../../../data/coastal-forest-canopy/settings/forest-canopy.json"),
     ),
 ];
 const ASSET_PREFIX: &str = "assets/coastal-highlands";
