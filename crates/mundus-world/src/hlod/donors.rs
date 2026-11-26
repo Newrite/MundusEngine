@@ -11,8 +11,8 @@ use serde::Serialize;
 use super::HlodReadBudget;
 use crate::records::GeometryLookup;
 use crate::{
-    BaseAlpha, BaseGeometry, BaseObject, MeshAsset, MeshGeometry, MeshLod, MipTail, TextureAsset,
-    TextureLayout, WorldError, WorldIndex, invalid, resource_io, validate_id,
+    BaseAlpha, BaseGeometry, BaseMaterial, BaseObject, MeshAsset, MeshGeometry, MeshLod, MipTail,
+    TextureAsset, TextureLayout, WorldError, WorldIndex, invalid, resource_io, validate_id,
 };
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -143,9 +143,6 @@ impl<'a> DonorResolver<'a> {
             .geometry
             .base(self.world, selection.base)
             .ok_or_else(|| invalid(format!("unknown planar donor base {}", selection.base)))?;
-        if matches!(base.alpha, BaseAlpha::Blend { .. }) {
-            return Ok(Err(UncoveredReason::Blended));
-        }
         let BaseGeometry::Mesh { mesh } = &base.geometry else {
             return Ok(Err(UncoveredReason::Primitive));
         };
@@ -159,12 +156,17 @@ impl<'a> DonorResolver<'a> {
         let Some(lod) = mesh.lods.get(selection.mesh_lod).copied() else {
             return Ok(Err(UncoveredReason::MissingMeshLod));
         };
-        let Some(texture_id) = &base.base_color_texture else {
-            return if matches!(base.alpha, BaseAlpha::Mask { .. }) {
+        let surface = base.material_at(selection.mesh_lod);
+        if matches!(surface.alpha, BaseAlpha::Blend { .. }) {
+            return Ok(Err(UncoveredReason::Blended));
+        }
+        let Some(texture_id) = surface.base_color_texture else {
+            return if matches!(surface.alpha, BaseAlpha::Mask { .. }) {
                 Ok(Err(UncoveredReason::MaskWithoutTexture))
             } else {
                 Ok(Ok(Selected {
                     base,
+                    surface,
                     mesh,
                     lod,
                     texture: None,
@@ -173,7 +175,7 @@ impl<'a> DonorResolver<'a> {
         };
         let asset = *self
             .textures
-            .get(texture_id.as_str())
+            .get(texture_id)
             .ok_or_else(|| invalid(format!("unknown planar donor texture {texture_id}")))?;
         let layout = asset
             .layout()
@@ -183,6 +185,7 @@ impl<'a> DonorResolver<'a> {
         };
         Ok(Ok(Selected {
             base,
+            surface,
             mesh,
             lod,
             texture: Some((asset, layout, tail)),
@@ -199,6 +202,7 @@ impl<'a> DonorResolver<'a> {
     ) -> Result<ResolvedDonor<'a>, WorldError> {
         let Selected {
             base,
+            surface,
             mesh,
             lod,
             texture,
@@ -271,8 +275,8 @@ impl<'a> DonorResolver<'a> {
         let (normal, metallic_roughness) = match material {
             DonorMaterial::Albedo => (None, None),
             DonorMaterial::FullSurface => (
-                surface_texture(base.normal_texture.as_deref())?,
-                surface_texture(base.metallic_roughness_texture.as_deref())?,
+                surface_texture(surface.normal_texture)?,
+                surface_texture(surface.metallic_roughness_texture)?,
             ),
         };
         fn surface_key(
@@ -283,8 +287,8 @@ impl<'a> DonorResolver<'a> {
         let material_fingerprint = recipe_fingerprint(
             "mundus-world:planar-donor-material:v2",
             &(
-                base.color,
-                base.alpha,
+                surface.color,
+                surface.alpha,
                 texture_key,
                 surface_key(normal),
                 surface_key(metallic_roughness),
@@ -297,6 +301,7 @@ impl<'a> DonorResolver<'a> {
         Ok(ResolvedDonor {
             vfs: self.vfs,
             base,
+            surface,
             mesh,
             texture,
             geometry_fingerprint,
@@ -310,6 +315,7 @@ impl<'a> DonorResolver<'a> {
 
 struct Selected<'a> {
     base: &'a BaseObject,
+    surface: BaseMaterial<'a>,
     mesh: &'a MeshAsset,
     lod: MeshLod,
     texture: Option<(&'a TextureAsset, TextureLayout, MipTail)>,
@@ -413,6 +419,7 @@ pub struct DonorTexture<'a> {
 pub struct ResolvedDonor<'a> {
     vfs: &'a Vfs,
     base: &'a BaseObject,
+    surface: BaseMaterial<'a>,
     mesh: DonorMesh<'a>,
     texture: Option<DonorTexture<'a>>,
     pub normal: Option<(&'a TextureAsset, ResourceFingerprint)>,
@@ -444,6 +451,9 @@ pub struct DonorRead {
 impl<'a> ResolvedDonor<'a> {
     pub fn base(&self) -> &'a BaseObject {
         self.base
+    }
+    pub fn material(&self) -> &BaseMaterial<'a> {
+        &self.surface
     }
     pub fn mesh(&self) -> &DonorMesh<'a> {
         &self.mesh

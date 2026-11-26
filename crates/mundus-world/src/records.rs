@@ -145,9 +145,56 @@ pub struct BaseObject {
     pub normal_texture: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metallic_roughness_texture: Option<String>,
+    /// Complete surface replacements indexed by mesh LOD. LOD 0 uses the base surface.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lod_materials: BTreeMap<usize, LodMaterial>,
     /// Optional provenance for the shared definition.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LodMaterial {
+    pub color: [f32; 3],
+    #[serde(default, skip_serializing_if = "BaseAlpha::is_opaque")]
+    pub alpha: BaseAlpha,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_color_texture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal_texture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metallic_roughness_texture: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct BaseMaterial<'a> {
+    pub color: [f32; 3],
+    pub alpha: BaseAlpha,
+    pub base_color_texture: Option<&'a str>,
+    pub normal_texture: Option<&'a str>,
+    pub metallic_roughness_texture: Option<&'a str>,
+}
+
+impl BaseObject {
+    pub fn material_at(&self, level: usize) -> BaseMaterial<'_> {
+        self.lod_materials.get(&level).map_or_else(
+            || BaseMaterial {
+                color: self.color,
+                alpha: self.alpha,
+                base_color_texture: self.base_color_texture.as_deref(),
+                normal_texture: self.normal_texture.as_deref(),
+                metallic_roughness_texture: self.metallic_roughness_texture.as_deref(),
+            },
+            |material| BaseMaterial {
+                color: material.color,
+                alpha: material.alpha,
+                base_color_texture: material.base_color_texture.as_deref(),
+                normal_texture: material.normal_texture.as_deref(),
+                metallic_roughness_texture: material.metallic_roughness_texture.as_deref(),
+            },
+        )
+    }
 }
 
 /// How authored RGB and the base texture's straight alpha are rendered.
@@ -337,7 +384,7 @@ impl WorldIndex {
         let mut mesh_ids = BTreeMap::new();
         for mesh in &self.meshes {
             mesh.validate()?;
-            if mesh_ids.insert(mesh.id.as_str(), mesh.tangents).is_some()
+            if mesh_ids.insert(mesh.id.as_str(), mesh).is_some()
                 || !resource_keys.insert(mesh.key.as_str())
             {
                 return Err(invalid(format!(
@@ -352,63 +399,36 @@ impl WorldIndex {
             if !base_ids.insert(base.id.as_str()) {
                 return Err(invalid(format!("duplicate base object ID {}", base.id)));
             }
-            if !valid_color(base.color) {
-                return Err(invalid(format!(
-                    "invalid color for base object {}",
-                    base.id
-                )));
-            }
-            if !base.alpha.is_valid() {
-                return Err(invalid(format!(
-                    "invalid alpha for base object {}",
-                    base.id
-                )));
-            }
-            for (texture, format) in [
-                (&base.base_color_texture, TextureFormat::BaseColorSrgb),
-                (&base.normal_texture, TextureFormat::NormalXy),
-                (
-                    &base.metallic_roughness_texture,
-                    TextureFormat::MetallicRoughness,
-                ),
-            ] {
-                let Some(texture) = texture else { continue };
-                validate_id(texture)?;
-                match texture_ids.get(texture.as_str()) {
-                    None => {
+            let mesh = match &base.geometry {
+                BaseGeometry::Primitive { primitive } => {
+                    if !primitive.is_valid() {
                         return Err(invalid(format!(
-                            "base object {} references unknown texture {texture:?}",
+                            "invalid primitive for base object {}",
                             base.id
                         )));
                     }
-                    Some(actual) if *actual != format => {
-                        return Err(invalid(format!(
-                            "base object {} needs a {format:?} texture at {texture}",
-                            base.id
-                        )));
-                    }
-                    _ => {}
+                    None
                 }
-            }
-            match &base.geometry {
-                BaseGeometry::Primitive { primitive } if !primitive.is_valid() => {
+                BaseGeometry::Mesh { mesh } => Some(
+                    *mesh_ids
+                        .get(mesh.as_str())
+                        .ok_or_else(|| unknown_mesh(base, mesh))?,
+                ),
+            };
+            for &level in base.lod_materials.keys() {
+                if level == 0
+                    || mesh.is_none_or(|mesh| mesh.skin.is_some() || level >= mesh.lods.len())
+                    || matches!(base.alpha, BaseAlpha::Blend { .. })
+                    || matches!(base.lod_materials[&level].alpha, BaseAlpha::Blend { .. })
+                {
                     return Err(invalid(format!(
-                        "invalid primitive for base object {}",
+                        "invalid material LOD {level} for base object {}",
                         base.id
                     )));
                 }
-                BaseGeometry::Mesh { mesh }
-                    if base.normal_texture.is_some()
-                        && mesh_ids.get(mesh.as_str()) == Some(&false) =>
-                {
-                    return Err(invalid(format!(
-                        "normal-mapped mesh {mesh} requires tangents"
-                    )));
-                }
-                BaseGeometry::Mesh { mesh } if !mesh_ids.contains_key(mesh.as_str()) => {
-                    return Err(unknown_mesh(base, mesh));
-                }
-                _ => {}
+            }
+            for level in std::iter::once(0).chain(base.lod_materials.keys().copied()) {
+                validate_material(base, level, mesh, &texture_ids)?;
             }
         }
         for key in &resource_keys {
@@ -446,6 +466,55 @@ impl WorldIndex {
         }
         Ok(())
     }
+}
+
+fn validate_material(
+    base: &BaseObject,
+    level: usize,
+    mesh: Option<&MeshAsset>,
+    textures: &BTreeMap<&str, TextureFormat>,
+) -> Result<(), WorldError> {
+    let material = base.material_at(level);
+    let id = &base.id;
+    if !valid_color(material.color) || !material.alpha.is_valid() {
+        return Err(invalid(format!(
+            "invalid material for base object {id} LOD {level}"
+        )));
+    }
+    for (texture, format) in [
+        (material.base_color_texture, TextureFormat::BaseColorSrgb),
+        (material.normal_texture, TextureFormat::NormalXy),
+        (
+            material.metallic_roughness_texture,
+            TextureFormat::MetallicRoughness,
+        ),
+    ] {
+        let Some(texture) = texture else { continue };
+        validate_id(texture)?;
+        match textures.get(texture) {
+            None => {
+                return Err(invalid(format!(
+                    "base object {id} references unknown texture {texture:?}"
+                )));
+            }
+            Some(actual) if *actual != format => {
+                return Err(invalid(format!(
+                    "base object {id} needs a {format:?} texture at {texture}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    if material.normal_texture.is_some()
+        && let Some(mesh) = mesh
+        && !mesh.tangents
+    {
+        return Err(invalid(format!(
+            "normal-mapped mesh {} requires tangents",
+            mesh.id
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) struct GeometryLookup {

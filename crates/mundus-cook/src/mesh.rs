@@ -11,6 +11,9 @@ use serde::Deserialize;
 pub mod forest_lods;
 pub mod shadow;
 mod tangents;
+pub mod vegetation;
+mod vegetation_geometry;
+pub(crate) use vegetation_geometry::FoliageTexture;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -150,7 +153,16 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
         // Validate every authored vertex before compaction discards unreferenced ones.
         geometry.validate(&bounds)?;
         let geometry = compact(&geometry.vertices, geometry.indices, None, tangents)?;
-        asset.lods.push(lod(&geometry, error)?);
+        let level = lod(&geometry, error)?;
+        if level.indices >= asset.lods.last().expect("LOD 0 is always present").indices {
+            return Err(format!(
+                "invalid LOD order for mesh {} at {}",
+                asset.id,
+                asset.lods.len()
+            )
+            .into());
+        }
+        asset.lods.push(level);
         write_geometry(&mut payload, &geometry)?;
     }
     asset.validate()?;

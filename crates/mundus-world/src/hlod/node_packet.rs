@@ -454,8 +454,8 @@ fn resolve_bindings<'a>(
                 mesh: donor.mesh().asset.clone(),
                 mesh_lod: donor.mesh().level,
                 mesh_body: donor.mesh().payload.resource,
-                color: donor.base().color,
-                alpha: donor.base().alpha,
+                color: donor.material().color,
+                alpha: donor.material().alpha,
                 texture: donor
                     .texture()
                     .map(|texture| (texture.asset.clone(), texture.payload.resource)),

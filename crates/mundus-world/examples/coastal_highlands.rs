@@ -309,6 +309,7 @@ fn convert_assets(
             normal_texture: None,
             metallic_roughness_texture: None,
             base_color_texture: Some(asset.id.clone()),
+            lod_materials: Default::default(),
             origin: None,
         });
         catalog.meshes.push(mesh);

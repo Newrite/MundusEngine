@@ -394,6 +394,21 @@ impl QueuedDirectionalForest {
         let models: &StaticMeshInstanceBuffers = world.get_resource()?;
         let pipelines: &PipelineCache = world.get_resource()?;
         let paired = world.get_resource::<PairedShadowCards>();
+        let compact = world.get_resource::<crate::CompactShadowGeometry>();
+        let ready_opaque_indices = |main: MainEntity,
+                                    source: OpaqueShadowSource,
+                                    batch: &crate::ShadowBatchSetKey,
+                                    material: &PreparedMaterial| {
+            if paired.is_some_and(|cards| cards.may_own_at_draw(stamp.retained, source.mesh)) {
+                return None;
+            }
+            let target = lods?.opaque_caster(
+                stamp.view, main, source.mesh, source.material.untyped(), models,
+            )?;
+            compact?.ready_opaque_caster_indices(
+                target, meshes.get(target)?, batch, material, pipelines,
+            )
+        };
         let allocators: &MaterialBindGroupAllocators = world.get_resource()?;
         let prepass = world
             .get_resource::<PrepassPipeline>()?
@@ -535,7 +550,8 @@ impl QueuedDirectionalForest {
                                             count,
                                         )?
                                     } else {
-                                        count
+                                        ready_opaque_indices(member.main, member.source, &batch, material)
+                                            .map_or(count, |indices| indices.min(count))
                                     }
                                 }
                             };
@@ -818,6 +834,8 @@ impl QueuedDirectionalForest {
                                     .then_some(count)
                                 });
                             let count = count?;
+                            let count = ready_opaque_indices(member.main, member.source, &batch, material)
+                                .map_or(count, |alternate| alternate.min(count));
                             stock_indices = stock_indices
                                 .checked_add(u64::from(count) * u64::from(member.source.members))?;
                             if carrier.is_none() {

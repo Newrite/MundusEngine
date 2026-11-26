@@ -5064,6 +5064,22 @@ impl DrawShadowMesh {
         prepared: &bevy_render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>,
         meshes: &'w RenderAssets<RenderMesh>, allocator: &'w MeshAllocator, pipelines: &'w PipelineCache,
     ) -> Option<ShadowDrawGeometry<'w>> {
+        if static_group
+            && item.bin_key.asset_id == source.untyped()
+            && let (Some(lods), Some(compact), Some(groups)) = (lods, compact, groups)
+            && !cards.is_some_and(|cards| cards.owns(view, source))
+            && let Some(material) = materials.mesh_material(item.main_entity())
+            && material.type_id() == core::any::TypeId::of::<StandardMaterial>()
+            && let Some(target) = lods.opaque_caster(view, item.main_entity(), source, material, groups)
+            && let Some(mut geometry) = ShadowDrawGeometry::get(target, meshes, allocator)
+            && let Some(draw) = prepared.get(material).and_then(|material| {
+                compact.select_opaque_caster(view, target, geometry.mesh, &item.batch_set_key, material, pipelines)
+            })
+        {
+            geometry.compact = Some(draw);
+            geometry.independent_opaque = true;
+            return Some(geometry);
+        }
         let alternate = static_group.then(|| Self::geometry_override(
             item, view, source, lods, cards, groups, materials, prepared, meshes, allocator, pipelines,
         )).flatten();

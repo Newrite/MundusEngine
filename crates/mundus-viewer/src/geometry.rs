@@ -224,6 +224,7 @@ pub(crate) struct StartupMeshSlot {
     pub confirmed_draws_by_lod: BTreeMap<usize, usize>,
     pub held_lod: Option<usize>,
     pub failed_lod: Option<usize>,
+    pub(crate) material_lods: bool,
 }
 
 impl StartupMeshSlot {
@@ -232,7 +233,7 @@ impl StartupMeshSlot {
             .zip(self.selected)
             .is_some_and(|(required, selected)| selected <= required)
             && self.selected_handle.is_some()
-            && self.selected_handle == self.bound_handle
+            && (self.material_lods || self.selected_handle == self.bound_handle)
             && self.draws > 0
             && self.confirmed_draws == self.draws
     }
@@ -308,6 +309,7 @@ impl MeshStream {
             }
             slots.insert(mesh.id.clone(), slot);
         }
+        let main_detail = main_detail::MainDetail::new(&index, &slots);
         let trace = evidence.map(|(dir, attachments)| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("meshes.csv"))?);
@@ -327,7 +329,7 @@ impl MeshStream {
             retained_dirty: default(),
             retained_reclaim: default(),
             standby: default(),
-            main_detail: default(),
+            main_detail,
             compact_shadow_sources: None,
             shadow: default(),
             forest: None,
@@ -635,6 +637,23 @@ impl MeshStream {
         &self.confirmed(tier).expect("confirmed draw tier").mesh
     }
 
+    pub(crate) fn representation_tiers(&self, slot: usize) -> Vec<(Tier, Handle<Mesh>)> {
+        (0..self.index.meshes[slot].lods.len())
+            .filter_map(|level| {
+                let tier = Tier { slot, level };
+                let loaded = self.confirmed(tier).or_else(|| {
+                    self.shadow
+                        .confirmed(slot)
+                        .filter(|loaded| loaded.allocation.tier == tier)
+                })?;
+                loaded
+                    .allocation
+                    .authored_bytes_current
+                    .then_some((tier, loaded.mesh.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn confirmed_full_detail_mesh(&self, slot: usize) -> Option<AssetId<Mesh>> {
         self.confirmed(Tier { slot, level: 0 })
             .map(|loaded| loaded.mesh.id())
@@ -852,14 +871,27 @@ impl MeshStream {
         &self,
         slot: usize,
         bound: Option<AssetId<Mesh>>,
-        draws: impl ExactSizeIterator<Item = (Option<u32>, Option<AssetId<Mesh>>)>,
+        draws: impl ExactSizeIterator<Item = (Option<u32>, Option<AssetId<Mesh>>, Option<usize>)>,
     ) -> StartupMeshSlot {
         let selected = self.active(slot);
         let id = selected.map(|loaded| loaded.mesh.id());
         let draw_count = draws.len();
         let mut confirmed_draws_by_lod = BTreeMap::new();
         let choices = self.spatial_lods(slot);
-        for (pixels, physical) in draws {
+        let mut material_lods = false;
+        let mut representations = None;
+        for (pixels, physical, material_wanted) in draws {
+            if let Some(wanted) = material_wanted {
+                material_lods = true;
+                let tiers = representations.get_or_insert_with(|| self.representation_tiers(slot));
+                if let Some((tier, _)) = tiers
+                    .iter()
+                    .find(|(tier, mesh)| tier.level <= wanted && Some(mesh.id()) == physical)
+                {
+                    *confirmed_draws_by_lod.entry(tier.level).or_insert(0) += 1;
+                }
+                continue;
+            }
             let expected = match pixels {
                 Some(pixels) => choices.choose(pixels),
                 None => selected.map(|l| (l.allocation.tier, l.mesh.id())),
@@ -881,6 +913,7 @@ impl MeshStream {
             confirmed_draws_by_lod,
             held_lod: self.held.get(&slot).copied(),
             failed_lod: self.failed_detail.get(&slot).copied(),
+            material_lods,
         }
     }
 
@@ -1816,7 +1849,12 @@ pub fn update(
         exit.write(AppExit::error());
         return;
     }
-    if let Err(err) = stream.bind_geometry(&mut geometry, &projected, &mut commands) {
+    if let Err(err) = stream.bind_geometry(
+        &mut geometry,
+        &projected,
+        textures.as_deref(),
+        &mut commands,
+    ) {
         error!("mesh draw LOD trace: {err}");
         exit.write(AppExit::error());
         return;
@@ -1829,10 +1867,14 @@ pub fn update(
         &mut projected,
         forest.as_deref_mut(),
         textures.as_deref_mut(),
-    ) && let Err(err) = geometry
-        .collect(&projected)
-        .and_then(|()| stream.bind_geometry(&mut geometry, &projected, &mut commands))
-    {
+    ) && let Err(err) = geometry.collect(&projected).and_then(|()| {
+        stream.bind_geometry(
+            &mut geometry,
+            &projected,
+            textures.as_deref(),
+            &mut commands,
+        )
+    }) {
         error!("mesh streaming recovery: {err}");
         exit.write(AppExit::error());
         return;

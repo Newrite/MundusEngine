@@ -40,8 +40,8 @@ pub use placement_pages::{
 };
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{
-    BaseAlpha, BaseGeometry, BaseObject, Bounds, Placement, PlacementMarker, Primitive, Space,
-    SpaceScene, SpawnPoint, WorldIndex, WorldRepresentation,
+    BaseAlpha, BaseGeometry, BaseMaterial, BaseObject, Bounds, LodMaterial, Placement,
+    PlacementMarker, Primitive, Space, SpaceScene, SpawnPoint, WorldIndex, WorldRepresentation,
 };
 pub use skin::{
     MeshSkin, PreparedSkinRig, RotationKey, RotationTrack, SkinJoint, SkinLayout, SkinPlayback,

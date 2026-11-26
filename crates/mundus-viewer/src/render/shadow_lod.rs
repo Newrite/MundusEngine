@@ -59,7 +59,7 @@ use super::Surface;
 use crate::{
     Pilot,
     config::StaticShadowLod,
-    geometry::{MeshStream, RigidShadowLevels},
+    geometry::{MeshStream, RigidShadowLevels, shadow::TierShadowMaterial},
     stream::Stream,
 };
 use bevy::{
@@ -100,6 +100,7 @@ struct Candidates {
     assets: Vec<(usize, RigidShadowLevels)>,
     resident: Vec<ResidentAsset>,
     opaque_families: Vec<Vec<(usize, AssetId<Mesh>, f32)>>,
+    materials: HashMap<AssetId<Mesh>, TierShadowMaterial>,
     capture_frame: Option<u64>,
     paired: Option<AssetId<Mesh>>,
     paired_c2: HashSet<AssetId<Mesh>>,
@@ -109,6 +110,31 @@ struct Candidates {
     paired_mirror_c3: HashSet<AssetId<Mesh>>,
     paired_sources: HashMap<AssetId<Mesh>, PairedIndexSource>,
     paired_gpu_bytes: u64,
+}
+
+impl Candidates {
+    fn compatible_materials(&self, source: AssetId<Mesh>, target: AssetId<Mesh>) -> bool {
+        match (self.materials.get(&source), self.materials.get(&target)) {
+            (None, None) => true,
+            (Some(source), Some(target)) => source.compatible(*target),
+            _ => false,
+        }
+    }
+
+    fn fixed_main_geometry(&self, cascade: u32) -> bool {
+        match cascade {
+            2 => {
+                self.policy.cooked_c2_restore.is_some()
+                    || self
+                        .policy
+                        .cooked_restore
+                        .as_ref()
+                        .is_some_and(|restore| restore.c2_resident_layers.is_some())
+            }
+            3 => self.policy.cooked_upload.is_some() || self.refines_main_c3,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -176,6 +202,13 @@ pub(crate) fn install(
         .and_then(|view| view.shadows)
         .is_some_and(|shadows| shadows.forest_hlod.is_some());
     let selects_opaque = policy.far_opaque_error_texels.is_some();
+    let has_material_lods = app
+        .world()
+        .resource::<crate::SceneIndex>()
+        .0
+        .base_objects
+        .iter()
+        .any(|base| !base.lod_materials.is_empty());
     configure_lod_schedule(
         app.sub_app_mut(RenderApp),
         policy.primary_c3_lod_before_queue || spatial_shadows || selects_opaque,
@@ -212,7 +245,7 @@ pub(crate) fn install(
     }
     app.sub_app_mut(RenderApp)
         .add_systems(Render, prepare.in_set(SelectPrimaryShadowLod));
-    if policy.far_cascade_lods || spatial_shadows || selects_opaque {
+    if policy.far_cascade_lods || spatial_shadows || selects_opaque || has_material_lods {
         app.sub_app_mut(RenderApp).add_systems(
             Render,
             prepare_main_far
@@ -220,7 +253,11 @@ pub(crate) fn install(
                 .after(prepare),
         );
     }
-    if policy.far_cascade_lods || policy.c3_max_error_texels.is_some() || selects_opaque {
+    if policy.far_cascade_lods
+        || policy.c3_max_error_texels.is_some()
+        || selects_opaque
+        || has_material_lods
+    {
         app.sub_app_mut(RenderApp)
             .add_systems(Render, prepare_far.in_set(SelectFarShadowLods));
     }
@@ -246,6 +283,7 @@ pub(crate) fn install(
             assets: Vec::with_capacity(policy.mesh_ids.len()),
             resident: Vec::new(),
             opaque_families: Vec::new(),
+            materials: HashMap::default(),
             policy,
             camera_sun: None,
             capture_frame: None,
@@ -279,6 +317,7 @@ fn extract(
 ) {
     let c = &mut *candidates;
     c.assets.clear();
+    c.materials.clear();
     c.capture_frame = capture
         .as_ref()
         .and_then(|c| c.requested_frame())
@@ -288,6 +327,17 @@ fn extract(
         .and_then(|s| Some((s.main_camera, stream.exterior_sun(&pilot.space)?)));
     if c.policy.far_opaque_error_texels.is_some() && c.camera_sun.is_some() {
         meshes.resident_opaque_shadow_families(&mut c.opaque_families);
+        let mut count = 0;
+        for index in 0..c.opaque_families.len() {
+            if c.opaque_families[index]
+                .iter()
+                .all(|&(_, mesh, _)| meshes.shadow_material(mesh).is_none())
+            {
+                c.opaque_families.swap(count, index);
+                count += 1;
+            }
+        }
+        c.opaque_families.truncate(count);
     } else {
         c.opaque_families.clear();
     }
@@ -337,6 +387,22 @@ fn extract(
                 .iter()
                 .enumerate()
                 .filter_map(|(i, id)| Some((i, meshes.rigid_shadow_levels(id)?))),
+        );
+        c.materials.extend(
+            c.assets
+                .iter()
+                .flat_map(|(_, levels)| {
+                    levels
+                        .iter()
+                        .flatten()
+                        .filter_map(|&(mesh, _)| Some((mesh, meshes.shadow_material(mesh)?)))
+                })
+                .chain(c.resident.iter().flat_map(|asset| {
+                    asset
+                        .levels
+                        .iter()
+                        .filter_map(|&(_, mesh, _)| Some((mesh, meshes.shadow_material(mesh)?)))
+                })),
         );
     }
     c.paired_sources
@@ -702,8 +768,12 @@ fn prepare(
             &c,
             &mut choices,
             entity,
-            texel,
-            c.policy.error_texels(3),
+            CascadeLod {
+                texel,
+                error_texels: c.policy.error_texels(3),
+                source_material_lods: true,
+                opaque_casters: !c.fixed_main_geometry(3),
+            },
             &meshes,
             &allocator,
         );
@@ -733,21 +803,8 @@ fn set_opaque_error(
             .auxiliary_entity
             .is_some_and(|eye| eye.id() == main)
     });
-    if main_eye {
-        let fixed_geometry = match retained.subview_index {
-            2 => {
-                c.policy.cooked_c2_restore.is_some()
-                    || c.policy
-                        .cooked_restore
-                        .as_ref()
-                        .is_some_and(|restore| restore.c2_resident_layers.is_some())
-            }
-            3 => c.policy.cooked_upload.is_some() || c.refines_main_c3,
-            _ => true,
-        };
-        if fixed_geometry {
-            return;
-        }
+    if main_eye && c.fixed_main_geometry(retained.subview_index) {
+        return;
     }
     if let Some(pitch) = directional_texel_size(&view.clip_from_view, view.viewport) {
         let world_error = (pitch * f64::from(limit)) as f32;
@@ -834,7 +891,10 @@ fn prepare_far(
             return;
         };
         if let Some(mirror) = linked_mirror_camera(world, main, main_view.0, mirrors) {
-            let first = if c.policy.far_cascade_lods || c.policy.far_opaque_error_texels.is_some() {
+            let first = if c.policy.far_cascade_lods
+                || c.policy.far_opaque_error_texels.is_some()
+                || !c.materials.is_empty()
+            {
                 2
             } else {
                 3
@@ -854,6 +914,9 @@ fn select_far_cascades(
 ) {
     let meshes = world.resource::<RenderAssets<RenderMesh>>();
     let allocator = world.resource::<MeshAllocator>();
+    let main_eye = c
+        .camera_sun
+        .is_some_and(|(main, _)| owns_camera(camera.1.retained_view_entity, main));
     for (view, cascade, texel) in far_cascades(world, camera, sun, indices) {
         // An empty current map explicitly leaves this eye's C2 on its source
         // meshes when the spatial selector owns the cut but Asset LOD is off.
@@ -863,13 +926,17 @@ fn select_far_cascades(
         if let Some(extracted) = world.get::<ExtractedView>(view) {
             set_opaque_error(c, choices, view, extracted);
         }
-        if added && select_asset_lods {
+        if added && (select_asset_lods || !c.materials.is_empty()) {
             select_view(
                 c,
                 choices,
                 view,
-                texel,
-                c.policy.error_texels(cascade),
+                CascadeLod {
+                    texel,
+                    error_texels: c.policy.error_texels(cascade),
+                    source_material_lods: select_asset_lods,
+                    opaque_casters: !main_eye || !c.fixed_main_geometry(cascade),
+                },
                 meshes,
                 allocator,
             );
@@ -911,12 +978,18 @@ fn far_cascades<'w>(
     })
 }
 
+struct CascadeLod {
+    texel: f32,
+    error_texels: f32,
+    source_material_lods: bool,
+    opaque_casters: bool,
+}
+
 fn select_view(
     c: &Candidates,
     choices: &mut StaticMeshShadowLods,
     view: Entity,
-    texel: f32,
-    error_texels: f32,
+    policy: CascadeLod,
     meshes: &RenderAssets<RenderMesh>,
     allocator: &MeshAllocator,
 ) {
@@ -927,20 +1000,52 @@ fn select_view(
         .filter(|_| choices.prepared_view() == Some(view));
     let mut attempted = 0;
     let mut admitted = 0;
+    let CascadeLod {
+        texel,
+        error_texels,
+        source_material_lods,
+        opaque_casters,
+    } = policy;
+    let limit = f64::from(texel) * f64::from(error_texels);
     for (i, levels) in &c.assets {
+        if opaque_casters && !c.materials.is_empty() && limit.is_finite() && limit > 0. {
+            for (i, &(source, source_error)) in levels.iter().flatten().enumerate() {
+                if !matches!(c.materials.get(&source), Some(TierShadowMaterial::Mask(_))) {
+                    continue;
+                }
+                for &(target, target_error) in levels.iter().flatten().take(i) {
+                    if c.materials.get(&target) != Some(&TierShadowMaterial::Opaque) {
+                        continue;
+                    }
+                    let error = f64::from(source_error) + f64::from(target_error);
+                    let max_scale = (limit / error).min(f64::MAX);
+                    if choices.try_insert_opaque_caster(
+                        view, source, target, max_scale, meshes, allocator,
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+        if !source_material_lods {
+            continue;
+        }
+        let error = |id| {
+            levels
+                .iter()
+                .flatten()
+                .find(|(mesh, _)| *mesh == id)
+                .unwrap()
+                .1
+        };
         select(levels, texel, error_texels, |source, target| {
+            if !c.compatible_materials(source, target) {
+                return false;
+            }
             attempted += 1;
             let accepted = choices.try_insert(view, source, target, meshes, allocator);
             admitted += usize::from(accepted);
             if accepted && let Some(frame) = capture_frame {
-                let error = |id| {
-                    levels
-                        .iter()
-                        .flatten()
-                        .find(|(mesh, _)| *mesh == id)
-                        .unwrap()
-                        .1
-                };
                 info!(
                     "spawn capture shadow mesh_frame={frame} mesh={} cascade=3 source={} effective={} source_error_m={} target_error_m={} texel_m={texel}",
                     c.policy.mesh_ids[*i],

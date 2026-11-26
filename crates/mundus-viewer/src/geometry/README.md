@@ -18,6 +18,8 @@ draw returns, and a retired tier is removed from eligible bindings. A binding
 pass shares the current tier choices by mesh slot across placement pages. A
 recovered cut gathers fresh choices before it binds the original draws.
 
+Material-bearing tiers publish the confirmed geometry and prepared material together. Packed draw groups share the binding only when their full tier material profiles agree. The texture owner tracks the channels required by the chosen tier and shares resident mips with ordinary materials. [Tier material binding](../stream/lod_materials.rs)
+
 - [pipeline.rs](pipeline.rs) stages VFS reads, decode, and upload jobs.
 - [retention.rs](retention.rs) holds prepared dormant meshes and identifies
   safe candidates for pressure reclamation.

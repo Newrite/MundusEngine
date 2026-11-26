@@ -2,7 +2,9 @@ use std::num::NonZeroUsize;
 
 use bevy::prelude::*;
 use mundus_vfs::ResourceFingerprint;
-use mundus_world::{BaseObject, TextureAsset, TextureFormat, hlod::node_packet::NodePacketBucket};
+use mundus_world::{
+    BaseMaterial, BaseObject, TextureAsset, TextureFormat, hlod::node_packet::NodePacketBucket,
+};
 
 use crate::ModelSlots;
 
@@ -25,13 +27,17 @@ impl MaterialTextures {
     }
 
     pub(crate) fn for_base(base: &BaseObject, slots: &ModelSlots) -> Self {
+        Self::for_material(base.material_at(0), slots)
+    }
+
+    pub(crate) fn for_material(material: BaseMaterial<'_>, slots: &ModelSlots) -> Self {
         Self::new(
             [
-                &base.base_color_texture,
-                &base.normal_texture,
-                &base.metallic_roughness_texture,
+                material.base_color_texture,
+                material.normal_texture,
+                material.metallic_roughness_texture,
             ]
-            .map(|asset| asset.as_ref().map(|id| slots.textures[id])),
+            .map(|asset| asset.map(|id| slots.textures[id])),
         )
     }
 

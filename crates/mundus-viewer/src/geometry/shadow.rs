@@ -11,7 +11,7 @@ use bevy::{
     light::Cascades,
     render::{occlusion_culling::OcclusionCulling, view::NoIndirectDrawing},
 };
-use mundus_world::{Bounds, shadow_geometry::ShadowLayout};
+use mundus_world::{BaseAlpha, BaseGeometry, Bounds, shadow_geometry::ShadowLayout};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::atomic::{AtomicBool, Ordering},
@@ -95,6 +95,79 @@ pub(super) struct Prefetch {
     pub(super) loaded_bytes: u64,
     pub(super) failed: BTreeMap<usize, usize>,
     pub(super) admit: bool,
+    materials: HashMap<usize, Vec<TierShadowMaterial>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TierShadowMaterial {
+    Opaque,
+    Mask(usize),
+    Unsupported,
+}
+
+impl TierShadowMaterial {
+    pub(crate) fn compatible(self, target: Self) -> bool {
+        self != Self::Unsupported && self == target
+    }
+}
+
+impl MeshStream {
+    pub(crate) fn install_shadow_materials(&mut self) {
+        let slot_of = |base: &mundus_world::BaseObject| match &base.geometry {
+            BaseGeometry::Mesh { mesh } => self.slots.get(mesh).copied(),
+            BaseGeometry::Primitive { .. } => None,
+        };
+        let changed: BTreeSet<_> = self
+            .index
+            .base_objects
+            .iter()
+            .filter(|base| !base.lod_materials.is_empty())
+            .filter_map(slot_of)
+            .collect();
+        let mut masks = HashMap::new();
+        for base in &self.index.base_objects {
+            let Some(slot) = slot_of(base).filter(|slot| changed.contains(slot)) else {
+                continue;
+            };
+            let materials = (0..self.index.meshes[slot].lods.len()).map(|level| {
+                let material = base.material_at(level);
+                match (material.alpha, material.base_color_texture) {
+                    (BaseAlpha::Opaque {}, _) => TierShadowMaterial::Opaque,
+                    (BaseAlpha::Mask { cutoff }, Some(texture)) => {
+                        let next = masks.len();
+                        TierShadowMaterial::Mask(
+                            *masks.entry((cutoff.to_bits(), texture)).or_insert(next),
+                        )
+                    }
+                    _ => TierShadowMaterial::Unsupported,
+                }
+            });
+            match self.shadow.materials.entry(slot) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(materials.collect());
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    for (shared, alias) in entry.get_mut().iter_mut().zip(materials) {
+                        if *shared != alias {
+                            *shared = TierShadowMaterial::Unsupported;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn shadow_materials(&self, mesh: &str) -> &[TierShadowMaterial] {
+        self.slots
+            .get(mesh)
+            .and_then(|slot| self.shadow.materials.get(slot))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn shadow_material(&self, mesh: AssetId<Mesh>) -> Option<TierShadowMaterial> {
+        let (asset, level) = self.caster_asset(mesh)?;
+        self.shadow_materials(&asset.id).get(level).copied()
+    }
 }
 
 pub(crate) fn enable_cooked_bounds(app: &mut App) {

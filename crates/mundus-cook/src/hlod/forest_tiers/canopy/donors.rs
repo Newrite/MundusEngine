@@ -10,6 +10,8 @@ use mundus_world::hlod::node_packet::{
 };
 use mundus_world::{BaseAlpha, Pose, TextureFormat, WorldError};
 
+use crate::mesh::FoliageTexture;
+
 use super::{ForestCanopyDiagnostics, Recipe, invalid, io};
 
 const CROWN_SAMPLE_STEPS: u32 = 8;
@@ -39,25 +41,20 @@ pub(super) struct Crown {
 }
 
 pub(super) struct Alpha {
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     cutoff: f64,
     bytes: Vec<u8>,
 }
 
 impl Alpha {
     pub(super) fn contains(&self, uv: DVec2) -> bool {
-        let axis = |coord: f64, length: usize| {
-            let texel = (coord * length as f64 - 0.5).clamp(0.0, (length - 1) as f64);
-            let low = texel as usize;
-            (low, (low + 1).min(length - 1), texel - low as f64)
-        };
-        let (left, right, x) = axis(uv.x, self.width);
-        let (top, bottom, y) = axis(uv.y, self.height);
-        let alpha = |column, row| f64::from(self.bytes[(row * self.width + column) * 4 + 3]);
-        let top = alpha(left, top) * (1.0 - x) + alpha(right, top) * x;
-        let bottom = alpha(left, bottom) * (1.0 - x) + alpha(right, bottom) * x;
-        (top * (1.0 - y) + bottom * y) / 255.0 >= self.cutoff
+        FoliageTexture {
+            width: self.width,
+            height: self.height,
+            rgba: &self.bytes,
+        }
+        .visible(uv, self.cutoff)
     }
 }
 
@@ -238,9 +235,9 @@ fn read_alpha(
     let Some((texture, receipt)) = &bucket.texture else {
         return Ok(None);
     };
-    let [width, height] = [texture.width as usize, texture.height as usize];
-    let len = (width as u64)
-        .checked_mul(height as u64)
+    let [width, height] = [texture.width, texture.height];
+    let len = u64::from(width)
+        .checked_mul(u64::from(height))
         .and_then(|n| n.checked_mul(4));
     let len = len
         .filter(|_| width > 0 && height > 0 && texture.format == TextureFormat::BaseColorSrgb)

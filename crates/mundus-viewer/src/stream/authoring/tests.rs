@@ -297,6 +297,7 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
                     .bind_geometry_timed(
                         &mut geometry,
                         &PlacementDemand::default(),
+                        None,
                         &mut Commands::new(&mut queue, world),
                         || {
                             now += Duration::from_micros(1_500);
@@ -686,7 +687,12 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
         app.world_mut()
             .resource_scope(|world, mut stream: Mut<Stream>| {
                 stream
-                    .bind_geometry(geometry, demand, &mut Commands::new(&mut queue, world))
+                    .bind_geometry(
+                        geometry,
+                        demand,
+                        None,
+                        &mut Commands::new(&mut queue, world),
+                    )
                     .unwrap();
             });
         let changed = !queue.is_empty();
@@ -872,6 +878,7 @@ fn grouped_binding_skips_unchanged_handles_and_rebinds_reopened_entities() {
                 .bind_geometry(
                     geometry,
                     &PlacementDemand::default(),
+                    None,
                     &mut Commands::new(&mut queue, w),
                 )
                 .unwrap();

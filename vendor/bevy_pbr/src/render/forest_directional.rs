@@ -714,7 +714,7 @@ impl Original {
             .opaque
             .prepared_materials?
             .get(source.material.untyped())?;
-        let (effective_mesh, indices, mask) = match material.properties.alpha_mode {
+        let (effective_mesh, mut indices, mask) = match material.properties.alpha_mode {
             AlphaMode::Opaque => {
                 let draw = stock.opaque(&item, source)?;
                 (draw.effective_mesh, draw.indices.len(), None)
@@ -736,6 +736,27 @@ impl Original {
             }
             _ => return None,
         };
+        if mask.is_some()
+            && !stock.opaque.cards.is_some_and(|cards| {
+                cards.may_own_at_draw(view.retained, source.mesh)
+            })
+            && let Some(target) = stock.opaque.lods.and_then(|lods| {
+                lods.opaque_caster(
+                    view.view, item.main_entity(), source.mesh, source.material.untyped(), stock.models,
+                )
+            })
+            && let Some(alternate) = (|| {
+                stock.opaque.compact?.ready_opaque_caster_indices(
+                    target,
+                    stock.opaque.meshes?.get(target)?,
+                    &item.batch_set_key,
+                    material,
+                    stock.opaque.pipelines?,
+                )
+            })()
+        {
+            indices = indices.min(alternate as usize);
+        }
         if !indices.is_multiple_of(3) {
             return None;
         }

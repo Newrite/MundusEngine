@@ -91,8 +91,9 @@ fn layout_validation_enforces_lod_counts_and_errors_with_wide_addresses() {
     asset.lods[0].error = 0.1;
     assert!(asset.validate().is_err());
     asset.lods[0].error = 0.0;
-    asset.lods[1].indices = 6;
-    assert!(asset.validate().is_err());
+    // A representation can trade index work for cheaper material evaluation.
+    asset.lods[1].indices = 9;
+    asset.validate().unwrap();
     asset.lods[1].indices = 4;
     assert!(asset.validate().is_err());
     asset.lods[1].indices = 3;

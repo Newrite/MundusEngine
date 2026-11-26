@@ -1,6 +1,6 @@
 use crate::{config, editor, route, spawn_capture};
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{USER_LAYER_KEY, WorldEditor};
+use mundus_world::{LodCategories, USER_LAYER_KEY, WorldEditor, WorldIndex};
 use std::{
     error::Error,
     ffi::OsString,
@@ -95,6 +95,80 @@ pub(super) fn open_inputs(
         mounts.push(Mount::packed(Path::new(DEFAULT_PACK))?);
     }
     Ok((Arc::new(Vfs::new(mounts.clone())), None, mounts))
+}
+
+pub(super) struct EditorVegetation {
+    pub(super) vfs: Arc<Vfs>,
+    pub(super) index: Arc<WorldIndex>,
+    _products: tempfile::TempDir,
+}
+
+pub(super) struct RestoredVegetation {
+    pub(super) mount: Mount,
+    _products: tempfile::TempDir,
+}
+
+pub(super) fn restore_packed_vegetation(
+    sources: &[Source],
+    vfs: &Vfs,
+) -> Result<Option<RestoredVegetation>, Box<dyn Error>> {
+    if sources.len() < 2 {
+        return Ok(None);
+    }
+    let Some(index) = mundus_cook::mesh::vegetation::restore_stale(vfs)? else {
+        return Ok(None);
+    };
+    let authored: Vec<_> = sources.iter().map(Source::path).collect();
+    let cache = crate::placement_startup::native_cache_root(&authored)?;
+    let products = tempfile::Builder::new()
+        .prefix("vegetation-source-")
+        .tempdir_in(cache)?;
+    let loose = products.path().join("loose");
+    let key = mundus_world::WORLD_INDEX_KEY;
+    let path = loose.join(key);
+    fs::create_dir_all(path.parent().expect("world index has a parent"))?;
+    fs::write(path, index)?;
+    let pack = products.path().join("pack");
+    mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&loose)?]), &pack)?;
+    Ok(Some(RestoredVegetation {
+        mount: Mount::packed(&pack)?,
+        _products: products,
+    }))
+}
+
+pub(super) fn prepare_editor_vegetation(
+    source: &Path,
+    user: &Path,
+    seed_pack: Option<&Path>,
+    vfs: &Vfs,
+    index: &WorldIndex,
+) -> Result<Option<EditorVegetation>, Box<dyn Error>> {
+    match vfs.resource_len(&LodCategories::key(&index.id)) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let authored: Vec<_> = [source, user].into_iter().chain(seed_pack).collect();
+    let cache = crate::placement_startup::native_cache_root(&authored)?;
+    let products = tempfile::Builder::new()
+        .prefix("vegetation-")
+        .tempdir_in(&cache)?;
+    let mut cache = mundus_cook::cache::ProductCache::open(cache.join("vegetation-lods"))?;
+    if let Some(seed_pack) = seed_pack {
+        cache = cache.with_seed(seed_pack.join(".cook-cache"));
+    }
+    let mut index = index.clone();
+    let prepared =
+        mundus_cook::mesh::vegetation::prepare(vfs, &mut index, products.path(), Some(&mut cache))?;
+    if prepared.bases == 0 {
+        return Ok(None);
+    }
+    let vfs = Vfs::new(vec![Mount::loose(source)?, Mount::loose(products.path())?]);
+    Ok(Some(EditorVegetation {
+        vfs: Arc::new(vfs),
+        index: Arc::new(index),
+        _products: products,
+    }))
 }
 
 #[derive(Default)]

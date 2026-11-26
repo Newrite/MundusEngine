@@ -211,7 +211,7 @@ struct Demand {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ParentBinding {
-    key: ForestMeshKey,
+    key: Option<ForestMeshKey>,
     indices: u32,
 }
 
@@ -226,14 +226,18 @@ fn parent_bindings(packet: &NodePacket, geometry: &MeshStream) -> Option<Box<[Pa
             .lods
             .get(variant.level.variant_lod)?
             .indices;
+        let source_indices = bucket.mesh.lods.get(bucket.mesh_lod)?.indices;
         if !variant.asset.matches_bucket(bucket)
             || variant.level.authored_lod != 3
             || indices == 0
-            || indices >= bucket.mesh.lods.get(bucket.mesh_lod)?.indices
+            || indices > source_indices
         {
             return None;
         }
-        let selected = ParentBinding { key, indices };
+        let selected = ParentBinding {
+            key: (indices < source_indices).then_some(key),
+            indices,
+        };
         let slot = &mut bindings[base.bucket as usize];
         if slot.is_some_and(|binding| binding != selected) {
             return None;
@@ -369,7 +373,8 @@ impl Node {
             .as_deref()
             .filter(|_| wanted)
             .unwrap_or_default();
-        match geometry.set_forest_geometry_demand(bindings.iter().map(|binding| binding.key)) {
+        match geometry.set_forest_geometry_demand(bindings.iter().filter_map(|binding| binding.key))
+        {
             Ok(()) => self.parent_demanded = wanted,
             Err(error) => warn!(?error, "forest parent geometry demand unavailable"),
         }
@@ -919,12 +924,18 @@ fn install_aliases(
         }
         let material_textures = MaterialTextures::for_bucket(bucket, &index.2)?;
         let texture_slot = material_textures.base_color();
-        let (mesh, authority, indices) = if let Some(keys) = far {
-            let binding = keys.get(i)?;
+        let far = match far {
+            Some(bindings) => {
+                let binding = bindings.get(i)?;
+                binding.key.map(|key| (key, binding.indices))
+            }
+            None => None,
+        };
+        let (mesh, authority, indices) = if let Some((key, indices)) = far {
             (
-                geometry.confirmed_forest_geometry(binding.key)?,
-                AliasMesh::Far(binding.key),
-                binding.indices,
+                geometry.confirmed_forest_geometry(key)?,
+                AliasMesh::Far(key),
+                indices,
             )
         } else {
             (

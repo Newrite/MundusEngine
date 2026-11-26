@@ -30,9 +30,11 @@ use crate::{
 pub(super) struct PublishCompactShadow;
 
 pub(crate) fn install(app: &mut App, paths: Paths, directional_error_texels: f32) {
-    app.world_mut()
-        .resource_mut::<MeshStream>()
-        .enable_compact_shadow_sources();
+    {
+        let mut meshes = app.world_mut().resource_mut::<MeshStream>();
+        meshes.enable_compact_shadow_sources();
+        meshes.install_shadow_materials();
+    }
     crate::geometry::shadow::install_source_invalidation(app);
     let memory = app.world().resource::<Memory>();
     let account = memory.account(Consumer::Shadow, BackingKind::Dedicated);
@@ -140,6 +142,7 @@ fn request(
             debug!(
                 opaque_draws = opaque.draws,
                 opaque_indices = opaque.indices,
+                opaque_alternate_draws = opaque.opaque_alternate_draws,
                 generated_draws = opaque.generated_draws,
                 generated_indices = opaque.generated_indices,
                 masked_draws = masked.draws,

@@ -21,7 +21,7 @@ use bevy::{
 
 use mundus_world::MeshLod;
 
-use crate::geometry::MeshStream;
+use crate::geometry::{MeshStream, shadow::TierShadowMaterial};
 
 #[derive(Resource)]
 struct Casters {
@@ -35,16 +35,22 @@ struct CasterLods {
     source_level: usize,
     authored: Vec<MeshLod>,
     resident: Vec<(usize, AssetId<Mesh>, f32)>,
+    materials: Vec<TierShadowMaterial>,
 }
 
 impl CasterLods {
+    fn compatible(&self, level: usize) -> bool {
+        self.materials.is_empty()
+            || self.materials[self.source_level].compatible(self.materials[level])
+    }
+
     fn preferred_alternate(&self, error_limit: f64) -> Option<usize> {
         let (level, _) = self
             .authored
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, lod)| f64::from(lod.error) <= error_limit)?;
+            .find(|&(level, lod)| self.compatible(level) && f64::from(lod.error) <= error_limit)?;
         (level != self.source_level).then_some(level)
     }
 }
@@ -85,6 +91,10 @@ fn extract(meshes: Extract<Res<MeshStream>>, mut casters: ResMut<Casters>) {
                 levels.source_level = source_level;
                 levels.authored.clear();
                 levels.authored.extend_from_slice(&asset.lods);
+                levels.materials.clear();
+                levels
+                    .materials
+                    .extend_from_slice(meshes.shadow_materials(&asset.id));
             } else {
                 source.remove(&mesh);
             }
@@ -155,7 +165,7 @@ fn prepare(
                 )?;
                 let mut fallback_level = levels.source_level;
                 for &(level, target, error) in &levels.resident {
-                    if f64::from(error) > error_limit {
+                    if !levels.compatible(level) || f64::from(error) > error_limit {
                         continue;
                     }
                     if target == group.source.mesh {
@@ -258,7 +268,7 @@ mod tests {
 
     #[test]
     fn an_authored_preferred_tier_can_be_absent_from_color_residency() {
-        let levels = CasterLods {
+        let mut levels = CasterLods {
             source_level: 1,
             authored: [(12, 0.), (6, 0.25), (3, 0.5)]
                 .into_iter()
@@ -269,10 +279,21 @@ mod tests {
                 })
                 .collect(),
             resident: vec![(1, AssetId::default(), 0.25)],
+            materials: Vec::new(),
         };
         assert_eq!(levels.preferred_alternate(0.6), Some(2));
         assert_eq!(levels.preferred_alternate(0.25), None);
         assert_eq!(levels.preferred_alternate(0.1), Some(0));
+
+        levels.materials = vec![
+            TierShadowMaterial::Mask(0),
+            TierShadowMaterial::Mask(0),
+            TierShadowMaterial::Opaque,
+        ];
+        assert_eq!(levels.preferred_alternate(0.6), None);
+        assert_eq!(levels.preferred_alternate(0.1), Some(0));
+        levels.materials[0] = TierShadowMaterial::Mask(1);
+        assert_eq!(levels.preferred_alternate(0.1), None);
     }
 
     #[test]

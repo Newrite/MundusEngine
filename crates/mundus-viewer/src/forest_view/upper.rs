@@ -67,6 +67,13 @@ pub(super) enum BindingMesh {
 }
 
 impl BindingMesh {
+    fn lower(bucket: &NodePacketBucket) -> Self {
+        Self::Lower {
+            asset: Arc::from(bucket.mesh.id.as_str()),
+            level: bucket.mesh_lod,
+        }
+    }
+
     pub(super) fn far_key(&self) -> Option<ForestMeshKey> {
         match self {
             Self::Far(key) => Some(*key),
@@ -174,10 +181,7 @@ impl Layout {
                     &bucket.mesh,
                     bucket.mesh_lod,
                     bucket.mesh_body,
-                    BindingMesh::Lower {
-                        asset: Arc::from(bucket.mesh.id.as_str()),
-                        level: bucket.mesh_lod,
-                    },
+                    BindingMesh::lower(bucket),
                 )
             };
             let key = NodeTierBinding {
@@ -260,7 +264,7 @@ impl Layout {
                             geometry,
                             index,
                         )?;
-                        if bound.is_some_and(|previous| previous != value) {
+                        if bound.as_ref().is_some_and(|previous| previous != &value) {
                             return None;
                         }
                         bound = Some(value);
@@ -283,7 +287,7 @@ impl Layout {
                     (
                         draw.binding.clone(),
                         Draw {
-                            mesh: BindingMesh::Far(mesh),
+                            mesh,
                             material,
                             bounds: draw.bounds,
                             rows: binding_cursor,
@@ -383,6 +387,7 @@ fn opaque_leaf_variant<'a>(
         .filter(|base| base.bucket as usize == bucket_index);
     let (key, variant) = geometry.forest_geometry_variant(&bases.next()?.id, HlodLevel::Cell128)?;
     (variant.asset.matches_bucket(bucket)
+        && variant.level.triangles < (bucket.mesh.lods.get(bucket.mesh_lod)?.indices / 3) as usize
         && bases.all(|base| {
             geometry
                 .forest_geometry_variant(&base.id, HlodLevel::Cell128)
@@ -408,7 +413,7 @@ fn bind_run(
     expected: &NodeTierBinding,
     geometry: &MeshStream,
     index: &SceneIndex,
-) -> Option<((ForestMeshKey, Material), Range<usize>)> {
+) -> Option<((BindingMesh, Material), Range<usize>)> {
     let rows = run.rows.start as usize..run.rows.end as usize;
     let packet = slab.packet();
     if rows.is_empty() || packet.poses().get(rows.clone()).is_none() {
@@ -432,7 +437,13 @@ fn bind_run(
     {
         return None;
     }
-    Some(((key, material_from_bucket(bucket, index)?), rows))
+    let stock_indices = bucket.mesh.lods.get(bucket.mesh_lod)?.indices;
+    let binding = if expected.indices.get() == stock_indices {
+        BindingMesh::lower(bucket)
+    } else {
+        BindingMesh::Far(key)
+    };
+    Some(((binding, material_from_bucket(bucket, index)?), rows))
 }
 
 pub(super) fn material_from_bucket(

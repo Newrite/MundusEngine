@@ -14,6 +14,10 @@ old root or prepared bindings.
   accepted coverage, and stale ray acknowledgements.
 - [batches.rs](batches.rs) groups compatible static draws into spatial batches.
   [draw_lod.rs](draw_lod.rs) tracks bound mesh tiers and reports their receipts.
+  [lod_materials.rs](lod_materials.rs) prepares complete material replacements
+  in the shared texture stream and binds each selected mesh and material
+  together. Batches share the same LOD material profile. Forest distance
+  bands can select a replacement whose value comes from reduced fragment work.
 - [spatial.rs](spatial.rs) indexes placements for culling and picking.
   [Spatial index tests](spatial/README.md)
   [demand.rs](demand.rs) projects main, portal, and reflection demand into

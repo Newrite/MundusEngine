@@ -34,12 +34,17 @@ impl ShadowLayout {
     /// For an ordinary stock base. A caller with additional vertex deformation
     /// or a custom alpha shader must retain its own source raster.
     pub fn for_base(base: &BaseObject) -> Result<(&str, Self), SourceRaster> {
+        Self::for_lod(base, 0)
+    }
+
+    pub fn for_lod(base: &BaseObject, level: usize) -> Result<(&str, Self), SourceRaster> {
         let BaseGeometry::Mesh { mesh } = &base.geometry else {
             return Err(SourceRaster::Primitive);
         };
-        match base.alpha {
+        let material = base.material_at(level);
+        match material.alpha {
             BaseAlpha::Opaque {} => Ok((mesh, Self::Position)),
-            BaseAlpha::Mask { .. } if base.base_color_texture.is_some() => {
+            BaseAlpha::Mask { .. } if material.base_color_texture.is_some() => {
                 Ok((mesh, Self::PositionUv))
             }
             BaseAlpha::Mask { .. } => Err(SourceRaster::MissingMask),

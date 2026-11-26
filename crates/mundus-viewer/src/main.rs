@@ -264,7 +264,26 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .as_deref()
         .map(spawn_capture::Fixture::read)
         .transpose()?;
-    let (vfs, mut author, authored_mounts) = launch::open_inputs(&sources, user_dir.as_deref())?;
+    let (mut vfs, mut author, mut authored_mounts) =
+        launch::open_inputs(&sources, user_dir.as_deref())?;
+    let restored_vegetation = launch::restore_packed_vegetation(&sources, &vfs)?;
+    if let Some(products) = &restored_vegetation {
+        authored_mounts.push(products.mount.clone());
+        vfs = Arc::new(mundus_vfs::Vfs::new(authored_mounts.clone()));
+    }
+    let editor_vegetation = if let (Some(editor), Some(user), [Source::Loose(source)]) =
+        (&author, user_dir.as_deref(), sources.as_slice())
+    {
+        launch::prepare_editor_vegetation(
+            source,
+            user,
+            hlod_editor_base.as_deref(),
+            &vfs,
+            editor.world.index(),
+        )?
+    } else {
+        None
+    };
     let texture_retention = config::texture_retention::TextureRetention::open(
         &vfs,
         user_dir.as_deref(),
@@ -344,7 +363,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             editor.attach_hlod_base(pack, source, vfs.clone())?;
         }
         (
-            Arc::new(editor.world.index().clone()),
+            editor_vegetation.as_ref().map_or_else(
+                || Arc::new(editor.world.index().clone()),
+                |products| products.index.clone(),
+            ),
             None,
             None,
             None,
@@ -445,7 +467,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     };
     let vfs = placements
         .as_ref()
-        .map_or(vfs, |startup| startup.vfs.clone());
+        .map(|startup| startup.vfs.clone())
+        .or_else(|| {
+            editor_vegetation
+                .as_ref()
+                .map(|products| products.vfs.clone())
+        })
+        .unwrap_or(vfs);
     if let Some(lod) = &mut settings.static_shadow_lod
         && let Some(id) = &lod.category
     {
@@ -599,6 +627,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         enable_tracy: settings.tracy,
         ..default()
     });
+    let scene_index = SceneIndex::new(index.clone());
     let mut app = App::new();
     let (texture_memory, mesh_memory) = memory::install(&mut app, settings.memory);
     let terrain_memory = app
@@ -678,6 +707,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             settings.load_delay,
             output,
         )?
+        .with_lod_materials(&scene_index)
         .with_memory(texture_memory),
     )
     .insert_resource(texture_retention)
@@ -718,7 +748,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     .insert_resource(settings.exterior_view)
     .insert_resource(quality)
     .insert_resource(lighting)
-    .insert_resource(SceneIndex::new(index))
+    .insert_resource(scene_index)
     .insert_resource(stream)
     .add_plugins(plugins)
     .insert_resource(environment::EnvironmentControls {

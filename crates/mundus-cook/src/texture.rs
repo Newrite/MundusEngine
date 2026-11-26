@@ -23,7 +23,6 @@ pub fn convert_png(
     fs::create_dir_all(parent)?;
     let mut output = tempfile::NamedTempFile::new_in(parent)?;
 
-    let linear = std::array::from_fn(|byte| srgb_to_linear(byte as u8));
     if format == TextureFormat::NormalXy {
         // The shader reconstructs +Z from the two stored tangent-space components.
         for pixel in image.pixels_mut() {
@@ -35,12 +34,7 @@ pub fn convert_png(
             *pixel = normal_pixel(normal);
         }
     }
-    write_level(&mut output, &image, format)?;
-    for mip in 1..layout.mip_count() {
-        let tail = layout.tail(mip).expect("mip belongs to layout");
-        image = downsample(&image, tail.width, tail.height, &linear, format);
-        write_level(&mut output, &image, format)?;
-    }
+    write_mips(&mut output, image, layout, format)?;
 
     output.as_file().sync_all()?;
     output.persist(destination)?;
@@ -51,6 +45,22 @@ pub fn convert_png(
         layout.mip_count(),
         layout.byte_len(),
     );
+    Ok(())
+}
+
+pub(crate) fn write_mips(
+    output: &mut impl Write,
+    mut image: RgbaImage,
+    layout: TextureLayout,
+    format: TextureFormat,
+) -> std::io::Result<()> {
+    let linear = std::array::from_fn(|byte| srgb_to_linear(byte as u8));
+    write_level(output, &image, format)?;
+    for mip in 1..layout.mip_count() {
+        let tail = layout.tail(mip).expect("mip belongs to layout");
+        image = downsample(&image, tail.width, tail.height, &linear, format);
+        write_level(output, &image, format)?;
+    }
     Ok(())
 }
 

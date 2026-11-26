@@ -50,6 +50,7 @@ fn records() -> (Arc<WorldIndex>, SpaceScene) {
             normal_texture: None,
             metallic_roughness_texture: None,
             base_color_texture: None,
+            lod_materials: Default::default(),
             origin: None,
         }],
     };

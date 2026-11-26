@@ -136,8 +136,9 @@ pub(super) fn prepare(world: &mut World) {
         let limit = f64::from(refinement.texel)
             * f64::from(refinement.elevation)
             * f64::from(candidates.policy.max_error_texels);
-        let targets =
-            fitting_refinements(&asset.levels, fallback, group.scale, limit).collect::<Vec<_>>();
+        let targets = fitting_refinements(&asset.levels, fallback, group.scale, limit)
+            .filter(|&target| candidates.compatible_materials(group.mesh, target))
+            .collect::<Vec<_>>();
         if targets.is_empty() {
             continue;
         }

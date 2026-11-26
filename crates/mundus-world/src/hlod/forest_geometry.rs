@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// The derived manifest embeds the current mesh and texture descriptors.
-pub const FOREST_GEOMETRY_VERSION: u32 = 3;
+pub const FOREST_GEOMETRY_VERSION: u32 = 4;
 const FOREST_RECIPE_VERSION: u32 = 2;
 pub const FOREST_SOURCE_LOD: usize = 2;
 pub const FOREST_RECIPE_BYTES: u64 = 1 << 20;
@@ -194,8 +194,7 @@ impl ForestGeometryAsset {
     ) -> Result<(), WorldError> {
         if self.base != selection.base
             || self.source_triangles > recipe.limits.max_triangles_per_asset.get()
-            || (selection.opaque_128_components.is_some()
-                && !matches!(donor.base().alpha, BaseAlpha::Opaque {}))
+            || (selection.opaque_128_components.is_some() && !donor.material().alpha.is_opaque())
         {
             return Err(invalid(format!(
                 "forest geometry donor {} exceeds or differs from its selection",
@@ -237,6 +236,7 @@ pub struct ForestGeometryLevel {
     pub cell_meters: u32,
     pub authored_lod: usize,
     pub variant_lod: usize,
+    /// Authored component target. Connected meshes may use simplification instead.
     pub components: usize,
     pub triangles: usize,
     /// Offline diagnostic bound relative to original ordinary LOD 0.
@@ -244,7 +244,7 @@ pub struct ForestGeometryLevel {
     pub coverage: ForestGeometryCoverage,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForestGeometryCoverage {
     pub views: usize,
@@ -464,18 +464,25 @@ mod tests {
         assert_eq!(near_trunk.level.authored_lod, 2);
         assert_eq!(near_trunk.level.triangles, 114);
         assert_eq!(near_trunk.asset.alpha, BaseAlpha::Opaque {});
-        for (level, expected) in FAR_FOREST_LEVELS.into_iter().zip([252, 156, 84]) {
+        let crown_material = world
+            .base_objects
+            .iter()
+            .find(|base| base.id == "valley-oak-crown")
+            .unwrap()
+            .material_at(FOREST_SOURCE_LOD);
+        let mut previous_crown_triangles = usize::MAX;
+        for (ordinal, level) in FAR_FOREST_LEVELS.into_iter().enumerate() {
             let crown = geometry.variant("valley-oak-crown", level).unwrap();
-            assert!(matches!(crown.asset.alpha, BaseAlpha::Mask { .. }));
-            assert_eq!(
-                crown.asset.mesh.lods[crown.level.variant_lod].indices,
-                expected
-            );
+            assert_eq!(crown.asset.alpha, crown_material.alpha);
+            assert!(crown.level.triangles <= crown.asset.source_triangles);
+            assert!(crown.level.triangles <= previous_crown_triangles);
+            assert_eq!(crown.level.authored_lod, FOREST_SOURCE_LOD + 1 + ordinal);
             assert_eq!(crown.asset.mesh.bounds, crown.asset.source_bounds);
+            previous_crown_triangles = crown.level.triangles;
             let trunk = geometry.variant("valley-oak-trunk", level).unwrap();
             assert_eq!(trunk.asset.alpha, BaseAlpha::Opaque {});
             assert_eq!(trunk.level.authored_lod, crown.level.authored_lod);
-            assert_eq!(trunk.level.variant_lod, crown.level.variant_lod + 1);
+            assert_eq!(trunk.level.variant_lod, ordinal + 1);
         }
         assert!(
             open(Arc::new(Vfs::new(mounts[..2].to_vec())), grant)
@@ -530,6 +537,7 @@ fn validate_asset(
 ) -> Result<(), WorldError> {
     let source = donor.mesh();
     let base = donor.base();
+    let material = donor.material();
     let expected_texture = donor.texture().map(|tex| (tex.asset, tex.payload.resource));
     let recorded_texture = asset
         .texture
@@ -543,8 +551,8 @@ fn validate_asset(
         || asset.source_mesh_body.resource() != source.payload.resource
         || asset.source_triangles != (source.lod.indices / 3) as usize
         || asset.source_bounds != source.asset.bounds
-        || asset.color != base.color
-        || asset.alpha != base.alpha
+        || asset.color != material.color
+        || asset.alpha != material.alpha
         || recorded_texture != expected_texture
     {
         return Err(invalid(format!(
@@ -559,8 +567,8 @@ fn validate_asset(
         || mesh.skin.is_some()
         || mesh.tangents != source.asset.tangents
         || mesh.bounds != asset.source_bounds
-        || mesh.lods.len() != selection.levels().count()
-        || asset.levels.len() != mesh.lods.len()
+        || asset.levels.len() != selection.levels().count()
+        || mesh.lods.len() > asset.levels.len()
         || mesh.byte_len() != Some(asset.mesh_body.len)
     {
         return Err(invalid(format!(
@@ -568,18 +576,39 @@ fn validate_asset(
             mesh.key
         )));
     }
+    let mut previous_variant = None;
     let mut previous_indices = source.lod.indices;
     let mut previous_error = source.lod.error;
+    let mut previous_coverage = None;
     for (i, (level, (cell, authored_lod, components))) in
         asset.levels.iter().zip(selection.levels()).enumerate()
     {
-        let lod = mesh.lods[i];
+        let Some(lod) = mesh.lods.get(level.variant_lod) else {
+            return Err(invalid(format!(
+                "missing forest geometry range for tier {i} of {}",
+                asset.base
+            )));
+        };
+        let extends_ranges = previous_variant != Some(level.variant_lod);
         let coverage = &level.coverage;
+        let valid_range = if i == 0 {
+            level.variant_lod == 0
+                && (lod.indices < source.lod.indices
+                    || lod.indices == source.lod.indices
+                        && lod.vertices == source.lod.vertices
+                        && level.source_error_m == source.lod.error
+                        && coverage.worst_iou_with_source_lod2 == 1.0)
+        } else if extends_ranges {
+            previous_variant == level.variant_lod.checked_sub(1) && lod.indices < previous_indices
+        } else {
+            lod.indices == previous_indices
+                && level.source_error_m == previous_error
+                && Some(coverage) == previous_coverage
+        };
         if level.cell_meters != cell.width_meters()
             || level.authored_lod != authored_lod
-            || level.variant_lod != i
+            || !valid_range
             || level.components != components
-            || lod.indices >= previous_indices
             || level.triangles != (lod.indices / 3) as usize
             || !level.source_error_m.is_finite()
             || level.source_error_m < previous_error
@@ -594,8 +623,16 @@ fn validate_asset(
                 asset.base
             )));
         }
+        previous_variant = Some(level.variant_lod);
         previous_indices = lod.indices;
         previous_error = level.source_error_m;
+        previous_coverage = Some(coverage);
+    }
+    if previous_variant != mesh.lods.len().checked_sub(1) {
+        return Err(invalid(format!(
+            "unused forest geometry range for {}",
+            asset.base
+        )));
     }
     Ok(())
 }

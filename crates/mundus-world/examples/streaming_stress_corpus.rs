@@ -399,6 +399,7 @@ impl AlphaPanel {
             normal_texture: None,
             metallic_roughness_texture: None,
             base_color_texture: texture,
+            lod_materials: Default::default(),
             origin: None,
         }
     }
@@ -837,6 +838,7 @@ fn generate(
                 normal_texture: None,
                 metallic_roughness_texture: None,
                 base_color_texture: Some(texture.id.clone()),
+                lod_materials: Default::default(),
                 origin: None,
             })
         })
@@ -865,6 +867,7 @@ fn generate(
             normal_texture: None,
             metallic_roughness_texture: None,
             base_color_texture: None,
+            lod_materials: Default::default(),
             origin: None,
         });
         meshes.push(mesh.clone());

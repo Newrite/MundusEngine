@@ -253,6 +253,13 @@ pub(super) fn apply_poses(
     for update in batches {
         let draw = room.static_draws.start + update.batch;
         let entity = room.assets[draw].0;
+        if let Some(lod_draw) = room.material_lod_draws.get_mut(&draw) {
+            lod_draw.update_batch(
+                update.bounds,
+                update.widths,
+                room.static_draws.counts[update.batch],
+            );
+        }
         room.static_draws.poses[update.batch] = update.instances.pose_lifetime();
         if let Some(scale) = room.static_draws.planar_scales.get_mut(update.batch) {
             *scale = update.instances.max_scale();

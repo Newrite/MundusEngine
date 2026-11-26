@@ -69,6 +69,7 @@ struct Key {
     geometry: BatchGeometry,
     color: [u32; 3],
     textures: MaterialTextures,
+    lod_material_base: Option<usize>,
     cell: BatchCell,
 }
 
@@ -161,6 +162,7 @@ impl BatchPlan {
                     geometry,
                     color: base.color.map(f32::to_bits),
                     textures: subject.textures,
+                    lod_material_base: (!base.lod_materials.is_empty()).then_some(base_slot),
                     cell,
                 },
                 ordinal,

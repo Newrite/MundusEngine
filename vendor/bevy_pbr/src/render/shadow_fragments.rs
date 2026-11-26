@@ -80,6 +80,12 @@ pub(super) fn classes(world: &World, phase: &BinnedRenderPhase<Shadow>) -> Optio
     let compact = world.get_resource::<CompactShadowGeometry>();
     let mut classes = FragmentClasses::default();
     for (stock, mask) in keys {
+        if let Some(opaque) = compact
+            .and_then(|c| c.prepared_opaque_caster_variant(stock))
+            .and_then(|id| cache.get_render_pipeline(id))
+        {
+            classes.certify(opaque.id(), false);
+        }
         let candidates = [
             Some(stock),
             cards.and_then(|c| c.cached_variant(stock)),

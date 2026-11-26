@@ -4,7 +4,7 @@ use std::path::Path;
 use mundus_vfs::{Mount, publish};
 
 use crate::{
-    Bounds, Pose, Primitive, SkinLayout, Space, SpawnPoint, WORLD_FORMAT_VERSION,
+    Bounds, LodMaterial, Pose, Primitive, SkinLayout, Space, SpawnPoint, WORLD_FORMAT_VERSION,
     WorldRepresentation,
 };
 
@@ -64,6 +64,7 @@ pub(super) fn world() -> WorldIndex {
             normal_texture: None,
             metallic_roughness_texture: None,
             base_color_texture: Some("crown".into()),
+            lod_materials: Default::default(),
             origin: None,
         }],
         meshes: vec![MeshAsset {
@@ -165,6 +166,52 @@ fn packed_fingerprint_and_verified_selected_ranges_have_separate_costs() {
         read.texture_tail_rgba8.as_deref(),
         Some(&[1, 2, 3, 255][..])
     );
+}
+
+#[test]
+fn an_opaque_lod_surface_replaces_the_mask_and_keeps_base_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let loose = temp.path().join("source");
+    fs::create_dir(&loose).unwrap();
+    files(&loose);
+    let packed = temp.path().join("pack");
+    publish(&Vfs::new(vec![Mount::loose(&loose).unwrap()]), &packed).unwrap();
+    let vfs = Vfs::new(vec![Mount::packed(&packed).unwrap()]);
+    let mut world = world();
+    world.base_objects[0].lod_materials.insert(
+        1,
+        LodMaterial {
+            color: [0.3, 0.5, 0.1],
+            alpha: BaseAlpha::Opaque {},
+            base_color_texture: None,
+            normal_texture: None,
+            metallic_roughness_texture: None,
+        },
+    );
+    let mut budget = HlodReadBudget::new(0);
+    let far = one(&vfs, &world, RECIPE, TREE, &mut budget);
+    assert_eq!(far.base().id, TREE.base);
+    assert_eq!(far.material().color, [0.3, 0.5, 0.1]);
+    assert!(far.material().alpha.is_opaque());
+    assert!(far.texture().is_none());
+    let read = far.read(GRANT).unwrap();
+    assert_eq!(read.geometry.indices, [0, 1, 2]);
+    assert_eq!(read.texture_payload_bytes_read, 0);
+
+    let near = one(
+        &vfs,
+        &world,
+        RECIPE,
+        DonorSelection {
+            mesh_lod: 0,
+            ..TREE
+        },
+        &mut budget,
+    );
+    assert_eq!(near.base().id, far.base().id);
+    assert_eq!(near.material().alpha, BaseAlpha::Mask { cutoff: 0.4 });
+    assert_eq!(near.texture().unwrap().asset.id, "crown");
+    assert_ne!(far.material_fingerprint(), near.material_fingerprint());
 }
 
 #[test]

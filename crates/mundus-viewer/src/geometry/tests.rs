@@ -397,7 +397,7 @@ fn startup_requires_main_lod_and_every_physical_binding_to_its_gpu_handle() {
     publish(&mut stream, &mut assets, 2);
     let coarse = Some(stream.selected(0).unwrap().1.id());
     stream.hold(Tier { slot: 0, level: 0 });
-    let direct = |id| (None, id);
+    let direct = |id| (None, id, None);
     let held = stream.startup_slot(0, coarse, [direct(coarse)].into_iter());
     assert_eq!(
         (held.required, held.selected, held.held_lod),
@@ -415,12 +415,16 @@ fn startup_requires_main_lod_and_every_physical_binding_to_its_gpu_handle() {
     let mixed = stream.startup_slot(0, fine, [fine, coarse, None].map(direct).into_iter());
     assert_eq!((mixed.confirmed_draws, mixed.draws), (1, 3));
     assert!(!mixed.ready());
-    let split = stream.startup_slot(0, fine, [(Some(120), fine), (Some(2), coarse)].into_iter());
+    let split = stream.startup_slot(
+        0,
+        fine,
+        [(Some(120), fine, None), (Some(2), coarse, None)].into_iter(),
+    );
     assert!(split.ready());
     assert_eq!(split.confirmed_draws_by_lod, [(0, 1), (2, 1)].into());
     assert!(
         !stream
-            .startup_slot(0, fine, [(Some(2), fine)].into_iter())
+            .startup_slot(0, fine, [(Some(2), fine, None)].into_iter())
             .ready()
     );
     stream.demand.get_mut(&0).unwrap().main = Some(1);
@@ -702,7 +706,7 @@ fn culled_then_far_batch_keeps_finer_detail_warm_until_exact_demand_returns() {
     assert_eq!(s.handle("test", 0), Some(fine));
     assert_eq!(s.selected_for_draw(0, Some(500)).unwrap().1.id(), middle);
     assert!(
-        !s.startup_slot(0, Some(middle), [(Some(500), Some(fine))].into_iter())
+        !s.startup_slot(0, Some(middle), [(Some(500), Some(fine), None)].into_iter())
             .ready()
     );
     s.demand.get_mut(&0).unwrap().main = Some(0);

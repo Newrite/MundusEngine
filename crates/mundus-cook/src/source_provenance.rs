@@ -41,6 +41,10 @@ pub struct AuthoringProvenance {
     version: u32,
     records: BTreeMap<String, Stamp>,
     assets: BTreeMap<String, Stamp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    derived_assets: BTreeMap<String, Stamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cooked_index: Option<Stamp>,
 }
 
 impl AuthoringProvenance {
@@ -49,6 +53,8 @@ impl AuthoringProvenance {
             version: VERSION,
             records: BTreeMap::new(),
             assets: BTreeMap::new(),
+            derived_assets: BTreeMap::new(),
+            cooked_index: None,
         }
     }
 
@@ -64,12 +70,31 @@ impl AuthoringProvenance {
         self.assets.insert(key.to_owned(), fingerprint.into());
     }
 
+    pub fn observe_derived_asset(&mut self, key: &str, fingerprint: ResourceFingerprint) {
+        self.derived_assets
+            .insert(key.to_owned(), fingerprint.into());
+    }
+
+    pub fn observe_cooked_index(&mut self, fingerprint: ResourceFingerprint) {
+        self.cooked_index = Some(fingerprint.into());
+    }
+
+    pub fn cooked_index(&self) -> Option<ResourceFingerprint> {
+        self.cooked_index.map(Into::into)
+    }
+
     pub fn record(&self, key: &str) -> Option<ResourceFingerprint> {
         self.records.get(key).copied().map(Into::into)
     }
 
     pub fn assets(&self) -> impl Iterator<Item = (&str, ResourceFingerprint)> {
         self.assets
+            .iter()
+            .map(|(key, stamp)| (key.as_str(), (*stamp).into()))
+    }
+
+    pub fn derived_assets(&self) -> impl Iterator<Item = (&str, ResourceFingerprint)> {
+        self.derived_assets
             .iter()
             .map(|(key, stamp)| (key.as_str(), (*stamp).into()))
     }
@@ -120,8 +145,23 @@ impl AuthoringProvenance {
             });
         }
         let record: Self = serde_json::from_slice(&read.bytes).map_err(parse)?;
-        for key in record.records.keys().chain(record.assets.keys()) {
+        for key in record
+            .records
+            .keys()
+            .chain(record.assets.keys())
+            .chain(record.derived_assets.keys())
+        {
             mundus_vfs::validate_key(key).map_err(error)?;
+        }
+        if record.derived_assets.is_empty() != record.cooked_index.is_none()
+            || record
+                .derived_assets
+                .keys()
+                .any(|key| record.assets.contains_key(key))
+        {
+            return Err(WorldError::Invalid(
+                "inconsistent derived asset provenance".into(),
+            ));
         }
         Ok(record)
     }

@@ -214,6 +214,7 @@ struct ShadowLodTargets {
     meshes: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
     groups: HashMap<MainEntity, ShadowGroupLod>,
     opaque_world_error: Option<f32>,
+    opaque_casters: HashMap<AssetId<Mesh>, (AssetId<Mesh>, f64)>,
 }
 
 struct ShadowGroupLod {
@@ -295,6 +296,7 @@ impl StaticMeshShadowLods {
             targets.meshes.clear();
             targets.groups.clear();
             targets.opaque_world_error = None;
+            targets.opaque_casters.clear();
         }
         self.view_slots.clear();
         self.opaque_families.clear();
@@ -326,7 +328,7 @@ impl StaticMeshShadowLods {
     pub(crate) fn has_alternates(&self, view: Entity, frame: u32) -> bool {
         self.frame == Some(frame)
             && self.view(view).is_some_and(|targets| {
-                !targets.meshes.is_empty() || !targets.groups.is_empty()
+                !targets.meshes.is_empty() || !targets.groups.is_empty() || !targets.opaque_casters.is_empty()
             })
     }
 
@@ -364,6 +366,51 @@ impl StaticMeshShadowLods {
 
     pub(crate) fn opaque_family(&self, source: AssetId<Mesh>) -> Option<&AuthoredOpaqueShadowFamily> {
         self.opaque_families.get(&source)
+    }
+
+    /// A material-changing caster is drawable only through its position-only
+    /// depth pipeline. The stock selection remains available while that tuple warms.
+    pub fn try_insert_opaque_caster(
+        &mut self,
+        view: Entity,
+        source: AssetId<Mesh>,
+        target: AssetId<Mesh>,
+        max_scale: f64,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+    ) -> bool {
+        let Some(&slot) = self.view_slots.get(&view) else {
+            return false;
+        };
+        if source == target || !max_scale.is_finite() || max_scale <= 0.
+            || !Self::resident_geometry_ready(target, meshes, allocator)
+        {
+            return false;
+        }
+        match self.view_targets[slot].opaque_casters.entry(source) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(entry) => {
+                entry.insert((target, max_scale));
+                true
+            }
+        }
+    }
+
+    pub(crate) fn opaque_caster(
+        &self,
+        view: Entity,
+        entity: MainEntity,
+        source: AssetId<Mesh>,
+        material: UntypedAssetId,
+        groups: &StaticMeshInstanceBuffers,
+    ) -> Option<AssetId<Mesh>> {
+        let choices = self.view(view)?;
+        if choices.groups.contains_key(&entity) {
+            return None;
+        }
+        let &(target, max_scale) = choices.opaque_casters.get(&source)?;
+        let scale = groups.directional_opaque_scale(entity, source, material)?;
+        (scale <= max_scale).then_some(target)
     }
 
     pub(crate) fn opaque_replacement<'a>(

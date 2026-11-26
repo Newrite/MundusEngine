@@ -469,6 +469,9 @@ pub struct TextureStream {
     reuse: BTreeSet<usize>,
     pressure_deferred_reuse: BTreeSet<usize>,
     bindings: MaterialBindings,
+    lod_material_slots: BTreeMap<usize, BTreeSet<usize>>,
+    lod_texture_slots: BTreeSet<usize>,
+    lod_texture_revision: u64,
     pub(crate) shadow_tail_retention: Option<ShadowTailRetention>,
     idle_shadow_tails: IdleShadowTails,
     room_textures: RoomTextures,
@@ -528,6 +531,9 @@ impl TextureStream {
             reuse: default(),
             pressure_deferred_reuse: default(),
             bindings: default(),
+            lod_material_slots: default(),
+            lod_texture_slots: default(),
+            lod_texture_revision: 0,
             shadow_tail_retention: None,
             idle_shadow_tails: default(),
             room_textures: default(),
@@ -556,6 +562,59 @@ impl TextureStream {
             && self.uploads.is_empty()
             && self.retired.is_empty()
             && !self.pressure_scan.in_progress()
+    }
+
+    /// Resolve authored alternatives through the ordinary texture metadata and
+    /// account. A visible mesh requests its alternative textures before a draw
+    /// can switch to a material using them.
+    pub(crate) fn with_lod_materials(mut self, index: &crate::SceneIndex) -> Self {
+        use mundus_world::BaseGeometry;
+        for base in &index.0.base_objects {
+            let BaseGeometry::Mesh { mesh } = &base.geometry else {
+                continue;
+            };
+            if base.lod_materials.is_empty() {
+                continue;
+            }
+            let mesh_slots = self
+                .lod_material_slots
+                .entry(index.2.meshes[mesh])
+                .or_default();
+            mesh_slots.extend(
+                MaterialTextures::for_base(base, &index.2)
+                    .iter()
+                    .map(|(_, slot)| slot),
+            );
+            for &level in base.lod_materials.keys() {
+                let textures = MaterialTextures::for_material(base.material_at(level), &index.2);
+                mesh_slots.extend(textures.iter().map(|(_, slot)| slot));
+            }
+        }
+        self.lod_texture_slots
+            .extend(self.lod_material_slots.values().flatten().copied());
+        self
+    }
+
+    pub(crate) fn lod_texture_revision(&self) -> u64 {
+        self.lod_texture_revision
+    }
+
+    pub(crate) fn lod_texture_slots(&self, mesh: usize) -> impl Iterator<Item = usize> + '_ {
+        self.lod_material_slots
+            .get(&mesh)
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    pub(crate) fn asset_descriptor(&self, slot: usize) -> Option<&TextureAsset> {
+        self.metadata.get(slot).map(|metadata| &metadata.asset)
+    }
+
+    pub(crate) fn lod_material_textures_ready(&self, textures: MaterialTextures) -> bool {
+        textures
+            .iter()
+            .all(|(_, slot)| self.resident.contains_key(&slot))
     }
 
     pub(crate) fn with_memory(mut self, account: crate::memory::Account) -> Self {
@@ -906,6 +965,33 @@ impl TextureStream {
         let _zone = info_span!("streaming.update.texture.demand").entered();
         let mut changes = Vec::new();
         let [main_floor, reflected_floor] = forest_floors;
+        let mut lod_pixels = BTreeMap::<usize, (Option<u32>, Option<u32>)>::new();
+        let mut add_lod_pixels =
+            |slots: &BTreeSet<usize>, main: Option<u32>, portal: Option<u32>| {
+                let main = main.filter(|&size| size > 0);
+                let portal = portal.filter(|&size| size > 0);
+                if main.is_none() && portal.is_none() {
+                    return;
+                }
+                for &slot in slots {
+                    let previous = lod_pixels.entry(slot).or_default();
+                    previous.0 = previous.0.max(main);
+                    previous.1 = previous.1.max(portal);
+                }
+            };
+        if self.lod_material_slots.len() < projected.meshes.len() {
+            for (mesh, slots) in &self.lod_material_slots {
+                if let Some(pixels) = projected.meshes.get(mesh) {
+                    add_lod_pixels(slots, pixels.main_room(), pixels.portal);
+                }
+            }
+        } else {
+            for (mesh, pixels) in &projected.meshes {
+                if let Some(slots) = self.lod_material_slots.get(mesh) {
+                    add_lod_pixels(slots, pixels.main_room(), pixels.portal);
+                }
+            }
+        }
         let floor = |slot: usize| {
             main_floor
                 .and_then(|floors| floors.get(&slot))
@@ -925,15 +1011,20 @@ impl TextureStream {
                     .flat_map(|floors| floors.keys())
                     .filter(|&slot| main_floor.is_none_or(|floors| !floors.contains_key(slot))),
             )
+            .chain(lod_pixels.keys().filter(|&&slot| floor(slot).is_none()))
             .filter(|&slot| !projected.textures.contains_key(slot));
         for &slot in projected.textures.keys().chain(extra) {
             let (main_pixels, portal_pixels) = projected
                 .textures
                 .get(&slot)
                 .map_or((None, None), |pixels| (pixels.main_room(), pixels.portal));
+            let (lod_main, lod_portal) = lod_pixels.get(&slot).copied().unwrap_or_default();
             let meta = &self.metadata[slot];
             let mut next = Demand::default();
-            for (main, size) in [(true, main_pixels.max(floor(slot))), (false, portal_pixels)] {
+            for (main, size) in [
+                (true, main_pixels.max(floor(slot)).max(lod_main)),
+                (false, portal_pixels.max(lod_portal)),
+            ] {
                 if let Some(size) = size {
                     next.add(main, size, meta.mip(size));
                 }
@@ -946,7 +1037,9 @@ impl TextureStream {
         // Keep the previous deterministic trace order: changed slots, then removed slots.
         changes.sort_unstable_by_key(|&(slot, _)| slot);
         self.demands.retain(|slot, _| {
-            let keep = projected.textures.contains_key(slot) || floor(*slot).is_some();
+            let keep = projected.textures.contains_key(slot)
+                || floor(*slot).is_some()
+                || lod_pixels.contains_key(slot);
             if !keep {
                 changes.push((*slot, None));
             }
@@ -1056,6 +1149,8 @@ impl TextureStream {
         let gpu = image.gpu;
         if let Some(old) = self.resident.insert(slot, image) {
             self.park_or_retire(old, Retire::Superseded, true);
+        } else {
+            self.lod_texture_revision += u64::from(self.lod_texture_slots.contains(&slot));
         }
         self.bindings.dirty.insert(slot);
         self.pressure_scan.rescan();
@@ -1180,6 +1275,7 @@ impl TextureStream {
         self.held_textures = held;
         let can_keep = !gone.is_empty() && self.memory.as_ref().is_some_and(|a| a.pressure() == 0);
         for slot in gone {
+            self.lod_texture_revision += u64::from(self.lod_texture_slots.contains(&slot));
             let old = self.resident.remove(&slot).expect("resident slot");
             self.park_or_retire(old, Retire::Evict, can_keep);
         }
@@ -1231,6 +1327,7 @@ impl TextureStream {
 
     fn release_held_texture(&mut self, index: usize, reason: Retire) -> (u64, usize) {
         let (slot, _) = self.held_textures.slots.remove(index);
+        self.lod_texture_revision += u64::from(self.lod_texture_slots.contains(&slot));
         let old = self.resident.remove(&slot).expect("resident held texture");
         let bytes = old.tier.bytes;
         let nonterminal = usize::from(!old.tier.terminal);
@@ -1323,6 +1420,9 @@ impl TextureStream {
             } else {
                 self.pressure_scan.rescan();
                 let old = self.resident.insert(slot, next);
+                if old.is_none() {
+                    self.lod_texture_revision += u64::from(self.lod_texture_slots.contains(&slot));
+                }
                 self.bindings.dirty.insert(slot);
                 let event = match &old {
                     Some(_) if job.replacement.is_some() => "downgrade_pressure",

@@ -32,7 +32,8 @@ pub struct MeshAsset {
 pub struct MeshLod {
     pub vertices: u32,
     pub indices: u32,
-    /// Simplification error in local meters relative to LOD 0.
+    /// Approximation error in local meters relative to LOD 0. A representation
+    /// bake can estimate this from sampled visible coverage.
     pub error: f32,
 }
 
@@ -87,7 +88,7 @@ impl MeshAsset {
             lod.validate()?;
             if level > 0 {
                 let finer = self.lods[level - 1];
-                if lod.indices >= finer.indices || lod.error < finer.error {
+                if lod.error < finer.error {
                     return Err(invalid(format!(
                         "invalid LOD order for mesh {} at {level}",
                         self.id

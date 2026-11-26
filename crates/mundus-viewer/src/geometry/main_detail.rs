@@ -14,8 +14,27 @@ pub(super) struct MainDetail {
     enabled: bool,
     visual_projection: bool,
     forest: Option<ForestDistancePolicy>,
+    material_slots: HashSet<usize>,
     wanted: HashMap<usize, (Tier, u64)>,
     pub(super) failed: BTreeMap<usize, usize>,
+}
+
+impl MainDetail {
+    pub(super) fn new(index: &mundus_world::WorldIndex, slots: &HashMap<String, usize>) -> Self {
+        Self {
+            material_slots: index
+                .base_objects
+                .iter()
+                .filter_map(|base| {
+                    let BaseGeometry::Mesh { mesh } = &base.geometry else {
+                        return None;
+                    };
+                    (!base.lod_materials.is_empty()).then(|| slots[mesh])
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -323,14 +342,21 @@ impl MeshStream {
             return None;
         }
         let active = self.active(slot)?;
+        let material_replacement = self.main_detail.material_slots.contains(&slot)
+            && self.forest_distance_bands(slot).is_some();
         let tier = Tier {
             slot,
-            level: active.allocation.tier.level + 1,
+            level: if material_replacement {
+                1
+            } else {
+                active.allocation.tier.level + 1
+            },
         };
         let asset = &self.index.meshes[slot];
         if !active.allocation.authored_bytes_current
             || tier.level >= self.coarse(slot)
-            || asset.lods[tier.level].indices >= asset.lods[tier.level - 1].indices
+            || (!material_replacement
+                && asset.lods[tier.level].indices >= asset.lods[tier.level - 1].indices)
         {
             return None;
         }
@@ -393,9 +419,11 @@ impl MeshStream {
             && self.demand.get(&tier.slot).is_some_and(|d| {
                 d.main.is_some() && (d.spatial || self.forest_distance_bands(tier.slot).is_some())
             })
-            && self
-                .active(tier.slot)
-                .is_some_and(|active| active.allocation.tier.level < tier.level)
+            && self.active(tier.slot).is_some_and(|active| {
+                active.allocation.tier.level < tier.level
+                    || (self.main_detail.material_slots.contains(&tier.slot)
+                        && self.forest_distance_bands(tier.slot).is_some())
+            })
             && !self.retained.contains_key(&tier.slot)
     }
 

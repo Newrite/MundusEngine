@@ -9,6 +9,8 @@
 
 The [Continental profile](../../config/viewer-coastal-continental.json) used with Original and Expanded Coastal mounts enables conventional directional depth with data-driven forest Asset LOD. The profiles admit qualified C3 spatial cuts. The authored long-range sun extends to 5.8 km on Coastal. The ordinary C3 policy permits 2.5 texels of LOD error. Local rays, main color, planar and portal passes own independent quality choices. Keep terrain pages and overview at their current displacement until an alternative far visibility source covers the existing receivers.
 
+Direct rigid C2/C3 groups can select a compact opaque caster while their visible or queued source tier is masked. Selection uses the physical layer's texel pitch and the largest instance scale in the group. Both the position-only backing and its depth pipeline must be ready before replacing the stock draw. Geometry-only tier choices require matching shadow materials, including cutoff and texture identity for masks. [Caster selection](../../crates/mundus-viewer/src/render/shadow_lod.rs) · [Compact pipeline](../../vendor/bevy_pbr/src/render/mesh/compact_shadow.rs)
+
 ## Depth reuse
 
 | Path | Validity and cost |

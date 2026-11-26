@@ -663,6 +663,7 @@ mod tests {
             s.bind_geometry(
                 &mut geometry,
                 &PlacementDemand::default(),
+                None,
                 &mut Commands::new(&mut queue, w),
             )
             .unwrap();

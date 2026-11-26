@@ -2,6 +2,8 @@
 
 mod reconcile;
 mod silhouette;
+#[cfg(test)]
+mod tests;
 
 pub use reconcile::{ForestGeometryRepair, reconcile};
 
@@ -13,21 +15,22 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use mundus_vfs::{DeltaPublication, Mount, ResourceFingerprint, Vfs};
-use mundus_world::hlod::HlodReadBudget;
 use mundus_world::hlod::donors::{
     DonorCoverage, DonorMaterial, DonorResolver, DonorSelection, ResolvedDonor,
 };
 use mundus_world::hlod::forest_geometry::{
     FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, FOREST_SOURCE_LOD, ForestGeometryAsset,
-    ForestGeometryFingerprint, ForestGeometryLevel, ForestGeometryLimits, ForestGeometryManifest,
-    ForestGeometryRecipe, ForestGeometrySelection, ForestGeometryTexture, forest_donor_recipe,
+    ForestGeometryCoverage, ForestGeometryFingerprint, ForestGeometryLevel, ForestGeometryLimits,
+    ForestGeometryManifest, ForestGeometryRecipe, ForestGeometrySelection, ForestGeometryTexture,
+    forest_donor_recipe,
 };
+use mundus_world::hlod::{HlodLevel, HlodReadBudget};
 use mundus_world::{
     BaseAlpha, MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex,
     WorldRepresentation,
 };
 
-use super::{compact, lod, write_geometry};
+use super::{LodTarget, Simplifier, compact, lod, write_geometry};
 use silhouette::Alpha;
 
 struct RemainingBytes {
@@ -120,6 +123,7 @@ pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Bo
             &recipe.limits,
             &mut remaining,
         )?;
+        asset.validate_receipt(&recipe, selections[donor.base().id.as_str()], donor)?;
         write_staged(&loose, &asset.mesh.key, &payload)?;
         println!(
             "{}: LOD2 {} triangles, derived {:?}",
@@ -222,10 +226,9 @@ fn build_asset(
     remaining: &mut RemainingBytes,
 ) -> Result<(ForestGeometryAsset, Vec<u8>), Box<dyn Error>> {
     let source = donor.mesh();
+    let material = donor.material();
     let source_triangles = (source.lod.indices / 3) as usize;
-    if selection.opaque_128_components.is_some()
-        && !matches!(donor.base().alpha, BaseAlpha::Opaque {})
-    {
+    if selection.opaque_128_components.is_some() && !material.alpha.is_opaque() {
         return Err(format!(
             "{} needs an opaque material for Cell128 geometry",
             donor.base().id
@@ -244,12 +247,12 @@ fn build_asset(
         &mut remaining.source,
     )?;
     let detail = source.asset.decode_lod(FOREST_SOURCE_LOD, &bytes)?;
-    let mask = match (donor.base().alpha, donor.texture()) {
+    let mask = match (material.alpha, donor.texture()) {
         (BaseAlpha::Mask { cutoff }, Some(texture)) => {
-            let width = texture.asset.width as u64;
-            let height = texture.asset.height as u64;
-            let len = width
-                .checked_mul(height)
+            let width = texture.asset.width;
+            let height = texture.asset.height;
+            let len = u64::from(width)
+                .checked_mul(u64::from(height))
                 .and_then(|n| n.checked_mul(4))
                 .ok_or("forest LOD mask size overflow")?;
             if len > limits.analysis_bytes_per_asset.get() {
@@ -264,8 +267,8 @@ fn build_asset(
                 &mut remaining.source,
             )?;
             Some(Alpha {
-                width: width as usize,
-                height: height as usize,
+                width,
+                height,
                 cutoff,
                 bytes,
             })
@@ -273,32 +276,31 @@ fn build_asset(
         (BaseAlpha::Opaque {}, _) => None,
         _ => return Err("forest LOD mesh needs opaque or textured masked material".into()),
     };
-    let components = components(&detail, mask.is_some())?;
+    let components = components(&detail, mask.is_some());
     let max_retained = selection
         .opaque_128_components
         .unwrap_or(selection.components[0])
         .get();
-    if components.len() > limits.max_components_per_asset.get() || max_retained >= components.len()
-    {
-        return Err(format!(
-            "{} has invalid component coverage or exceeded its component grant",
-            donor.base().id
+    let working_bytes = limits.analysis_bytes_per_asset.get();
+    let analysis = (max_retained < components.len()
+        && components.len() <= limits.max_components_per_asset.get())
+    .then(|| {
+        let stem = selection
+            .opaque_128_components
+            .map(|_| tallest(&detail.vertices, &components));
+        silhouette::analyze(
+            &detail.vertices,
+            &components,
+            mask.as_ref(),
+            stem,
+            max_retained,
+            working_bytes,
         )
-        .into());
-    }
-    let stem = if mask.is_none() {
-        Some(tallest(&detail.vertices, &components))
-    } else {
-        None
-    };
-    let analysis = silhouette::analyze(
-        &detail.vertices,
-        &components,
-        mask.as_ref(),
-        stem,
-        max_retained,
-        limits.analysis_bytes_per_asset.get(),
-    )?;
+    })
+    .transpose()?;
+    let simplifier = (analysis.is_none() && source.asset.bounds.min != source.asset.bounds.max)
+        .then(|| Simplifier::new(&detail, &source.asset.bounds))
+        .transpose()?;
     let level_count = selection.levels().count();
     let mut mesh = MeshAsset {
         tangents: source.asset.tangents,
@@ -311,30 +313,65 @@ fn build_asset(
     let mut levels = Vec::with_capacity(level_count);
     let mut payload = Vec::new();
     let mut previous_bound: f32 = 0.0;
-    for (variant_lod, (cell, authored_lod, count)) in selection.levels().enumerate() {
-        let indices = analysis.order[..count]
-            .iter()
-            .flat_map(|&index| components[index].iter().copied())
-            .collect();
-        let geometry = compact(&detail.vertices, indices, None, mesh.tangents)?;
-        geometry.validate(&mesh.bounds)?;
-        let bound = surface_bound(&detail, &geometry)?.max(previous_bound);
-        previous_bound = bound;
-        mesh.lods
-            .push(lod(&geometry, if variant_lod == 0 { 0.0 } else { bound })?);
-        let level_bytes = mesh
-            .geometry_bytes(variant_lod)
-            .ok_or("invalid derived forest LOD geometry length")?;
-        charge(&mut remaining.staged, level_bytes, &mesh.key)?;
-        write_geometry(&mut payload, &geometry)?;
+    let mut previous_indices = detail.indices.len();
+    let mut coverage = silhouette::exact();
+    for (cell, authored_lod, count) in selection.levels() {
+        let candidate = if let Some(analysis) = &analysis {
+            let indices = analysis.order[..count]
+                .iter()
+                .flat_map(|&index| components[index].iter().copied())
+                .collect::<Vec<_>>();
+            let coverage = analysis.coverage(count);
+            (indices.len() < previous_indices && coverage.worst_iou_with_source_lod2 > 0.0)
+                .then_some((indices, coverage))
+        } else if let Some(simplifier) = &simplifier {
+            simplify_candidate(
+                simplifier,
+                &detail,
+                mask.as_ref(),
+                previous_indices,
+                cell,
+                working_bytes,
+            )?
+        } else {
+            None
+        };
+        let candidate = candidate.and_then(|(indices, coverage)| {
+            let geometry = compact(&detail.vertices, indices, None, mesh.tangents).ok()?;
+            geometry.validate(&mesh.bounds).ok()?;
+            Some((geometry, coverage))
+        });
+        if let Some((geometry, quality)) = &candidate {
+            previous_indices = geometry.indices.len();
+            previous_bound = surface_bound(&detail, geometry)?.max(previous_bound);
+            coverage = *quality;
+        }
+        if candidate.is_some() || mesh.lods.is_empty() {
+            let geometry = candidate.as_ref().map_or(&detail, |(geometry, _)| geometry);
+            let error = if mesh.lods.is_empty() {
+                0.0
+            } else {
+                previous_bound
+            };
+            mesh.lods.push(lod(geometry, error)?);
+            let level_bytes = mesh
+                .geometry_bytes(mesh.lods.len() - 1)
+                .ok_or("invalid derived forest LOD geometry length")?;
+            charge(&mut remaining.staged, level_bytes, &mesh.key)?;
+            write_geometry(&mut payload, geometry)?;
+        }
         levels.push(ForestGeometryLevel {
             cell_meters: cell.width_meters(),
             authored_lod,
-            variant_lod,
+            variant_lod: mesh.lods.len() - 1,
             components: count,
-            triangles: geometry.indices.len() / 3,
-            source_error_m: round_bound(f64::from(source.lod.error) + f64::from(bound))?,
-            coverage: analysis.coverage(count)?,
+            triangles: previous_indices / 3,
+            source_error_m: if previous_bound == 0.0 {
+                source.lod.error
+            } else {
+                round_bound(f64::from(source.lod.error) + f64::from(previous_bound))?
+            },
+            coverage,
         });
     }
     mesh.validate()?;
@@ -357,8 +394,8 @@ fn build_asset(
             source_mesh_body: body.resource.into(),
             source_triangles,
             source_bounds: mesh.bounds,
-            color: donor.base().color,
-            alpha: donor.base().alpha,
+            color: material.color,
+            alpha: material.alpha,
             texture: donor.texture().map(|texture| ForestGeometryTexture {
                 asset: texture.asset.clone(),
                 body: texture.payload.resource.into(),
@@ -371,9 +408,38 @@ fn build_asset(
     ))
 }
 
+fn simplify_candidate(
+    simplifier: &Simplifier,
+    detail: &MeshGeometry,
+    alpha: Option<&Alpha>,
+    previous_indices: usize,
+    cell: HlodLevel,
+    working_bytes: u64,
+) -> Result<Option<(Vec<u32>, ForestGeometryCoverage)>, Box<dyn Error>> {
+    let (target_percent, error_fraction, min_worst, min_mean) = match cell {
+        HlodLevel::Cell128 => (85, 0.01, 0.90, 0.97),
+        HlodLevel::Cell256 => (70, 0.02, 0.86, 0.94),
+        HlodLevel::Cell512 => (55, 0.04, 0.80, 0.90),
+        HlodLevel::Cell1024 => (40, 0.08, 0.70, 0.85),
+    };
+    let target = LodTarget {
+        triangles: u32::try_from((detail.indices.len() / 3 * target_percent / 100).max(1))?,
+        error: (simplifier.extent * error_fraction) as f32,
+    };
+    let (indices, _) = simplifier.simplify(detail, &target)?;
+    let minimum_saving = (previous_indices / 20).max(3);
+    if indices.is_empty() || indices.len() > previous_indices - minimum_saving {
+        return Ok(None);
+    }
+    let coverage = silhouette::compare(detail, &indices, alpha, working_bytes)?;
+    let accepted = coverage.worst_iou_with_source_lod2 >= min_worst
+        && coverage.mean_iou_with_source_lod2 >= min_mean;
+    Ok(accepted.then_some((indices, coverage)))
+}
+
 /// Meshopt deduplication here identifies adjacency only. Winding, UVs and
 /// normals are copied from the original indexed triangles when a part is kept.
-fn components(mesh: &MeshGeometry, masked: bool) -> Result<Vec<Vec<u32>>, Box<dyn Error>> {
+fn components(mesh: &MeshGeometry, masked: bool) -> Vec<Vec<u32>> {
     let bits = |value: f32| if value == 0.0 { 0 } else { value.to_bits() };
     let keys: Vec<_> = mesh
         .vertices
@@ -387,7 +453,6 @@ fn components(mesh: &MeshGeometry, masked: bool) -> Result<Vec<Vec<u32>>, Box<dy
     let (vertex_count, remap) = meshopt::generate_vertex_remap(&keys, None);
     let mut owners = vec![None; vertex_count];
     let mut parents: Vec<_> = (0..mesh.indices.len() / 3).collect();
-    let mut winding = BTreeMap::new();
     for (triangle, row) in mesh.indices.chunks_exact(3).enumerate() {
         let [a, b, c] = [row[0], row[1], row[2]].map(|index| remap[index as usize]);
         for vertex in [a, b, c] {
@@ -399,15 +464,6 @@ fn components(mesh: &MeshGeometry, masked: bool) -> Result<Vec<Vec<u32>>, Box<dy
                 *owner = Some(triangle);
             }
         }
-        if masked {
-            let mut key = [a, b, c];
-            key.sort_unstable();
-            let reverse = ((a > b) as usize + (a > c) as usize + (b > c) as usize) % 2;
-            winding.entry(key).or_insert([0u32; 2])[reverse] += 1;
-        }
-    }
-    if winding.values().any(|&pair| pair != [1, 1]) {
-        return Err("masked forest mesh is missing its exact reverse-wound card faces".into());
     }
     let mut groups = BTreeMap::<usize, Vec<u32>>::new();
     for (triangle, row) in mesh.indices.chunks_exact(3).enumerate() {
@@ -416,7 +472,7 @@ fn components(mesh: &MeshGeometry, masked: bool) -> Result<Vec<Vec<u32>>, Box<dy
             .or_default()
             .extend_from_slice(row);
     }
-    Ok(groups.into_values().collect())
+    groups.into_values().collect()
 }
 
 fn root(parents: &mut [usize], mut index: usize) -> usize {

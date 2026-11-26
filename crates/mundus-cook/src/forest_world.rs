@@ -18,7 +18,7 @@ use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::selection::HlodDistanceBands;
 use mundus_world::{PackedPlacementSource, PackedPlacementStartup, PlacementPages};
 
-const RECIPE_KEY: &str = "settings/forest-far-lods.json";
+pub(super) const RECIPE_KEY: &str = "settings/forest-far-lods.json";
 const BANDS_KEY: &str = "settings/forest-spatial-bands.json";
 const POLICY_BYTES: u64 = 1 << 20;
 const BANDS_BYTES: u64 = 64 << 10;

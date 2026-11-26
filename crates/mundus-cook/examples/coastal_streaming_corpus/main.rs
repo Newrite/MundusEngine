@@ -313,6 +313,7 @@ fn base(id: &str, product: &assets::Product, color: &assets::Product) -> BaseObj
             .metallic_roughness
             .as_ref()
             .map(|texture| texture.asset.id.clone()),
+        lod_materials: Default::default(),
         origin: None,
     }
 }

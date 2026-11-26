@@ -402,6 +402,7 @@ fn rebinding_an_admitted_cooked_draw_revokes_the_ray_set_before_queued_commands_
             s.bind_geometry(
                 &mut geometry,
                 &PlacementDemand::default(),
+                None,
                 &mut Commands::new(&mut commands, w),
             )
             .unwrap();

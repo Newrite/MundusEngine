@@ -149,7 +149,11 @@ impl ShadowCompiler {
         self.world
             .base_objects
             .iter()
-            .filter_map(|base| ShadowLayout::for_base(base).ok())
+            .flat_map(|base| {
+                std::iter::once(0)
+                    .chain(base.lod_materials.keys().copied())
+                    .filter_map(|level| ShadowLayout::for_lod(base, level).ok())
+            })
             .filter(|(id, _)| self.world.meshes[self.meshes[*id]].skin.is_none())
             .collect()
     }

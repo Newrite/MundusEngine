@@ -63,6 +63,8 @@ $config = 'config/viewer-coastal-continental.json'
 
 Use a separate launch for the `profiling.startup_coverage` control. It holds the initial pose, records prepared geometry coverage and first base-color binding coverage at any resident mip, then confirms requested mesh and texture detail and captures the result. `profiling.gpu_frame_timing` records submission-correlated GPU and CPU sidecars during any flight. Validate those sidecars with `python -B tools/verify_frame_timeline.py <route>`.
 
+For a vegetation LOD comparison, keep the Original and Expanded authoring roots fixed across both cooks and verify the packed placement population. Keep the Continental's 100 m and 250 m bands fixed. Capture representative distances and opposing headings, and use a separate moving-sun run to compare caster coverage and update cost. Record routine pacing separately from GPU timing and fragment probes. [Main-view alpha samples](lighting/validation/alpha-mask.md) · [Directional shadow samples](lighting/validation/directional/shadow-mask-fragments.md)
+
 ## Terrain coverage control
 
 This control exercises travel under a deliberately small GPU budget. The validator checks coverage and duration against the original 1025×1025 corpus layout.

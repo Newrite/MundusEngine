@@ -3,10 +3,11 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
+use mundus_cook::source_provenance::AuthoringProvenance;
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, PlacementPages, TextureFormat, WORLD_INDEX_KEY, WorldIndex,
-    WorldRepresentation,
+    BaseAlpha, BaseGeometry, LodCategories, MeshAsset, Placement, PlacementPages, SpaceScene,
+    TextureFormat, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
 };
 use serde::Serialize;
 
@@ -21,14 +22,22 @@ pub fn verify(authoring_path: &Path, packed_path: &Path) -> Result<(), Error> {
         || source_index.id != WORLD
         || source_index.representation != WorldRepresentation::Authoring
         || index.representation != WorldRepresentation::Cooked
-        || source_index.meshes != index.meshes
-        || source_index.textures != index.textures
-        || source_index.base_objects != index.base_objects
+        || !index.meshes.starts_with(&source_index.meshes)
+        || !index.textures.starts_with(&source_index.textures)
+        || source_index.base_objects.len() != index.base_objects.len()
     {
         return Err("packed resource descriptors differ from the Coastal authoring mount".into());
     }
     let source_keys = fingerprints(&authoring)?;
     let pack_keys = fingerprints(&packed)?;
+    let vegetation = verify_vegetation(
+        &authoring,
+        &packed,
+        &source_index,
+        &index,
+        &source_keys,
+        &pack_keys,
+    )?;
     let mut meshes = ResourceStats::default();
     let mut textures = ResourceStats::default();
     let mut vertex_counts = BTreeMap::new();
@@ -42,13 +51,7 @@ pub fn verify(authoring_path: &Path, packed_path: &Path) -> Result<(), Error> {
     {
         let bytes = packed.read(&mesh.key)?;
         meshes.observe(&mesh.key, &bytes, &source_keys, &pack_keys, mesh.lods.len())?;
-        for level in 0..mesh.lods.len() {
-            let range = mesh.range(level).ok_or("missing authored mesh range")?;
-            let geometry = bytes
-                .get(usize::try_from(range.start)?..usize::try_from(range.end)?)
-                .ok_or("mesh LOD range is outside of the packed body")?;
-            mesh.decode_lod(level, geometry)?;
-        }
+        validate_mesh_lods(mesh, &bytes)?;
         tangent_meshes += usize::from(mesh.tangents);
         *vertex_counts.entry(mesh.lods[0].vertices).or_insert(0u32) += 1;
     }
@@ -84,7 +87,12 @@ pub fn verify(authoring_path: &Path, packed_path: &Path) -> Result<(), Error> {
     }
 
     let placements = PlacementPages::read(&packed, Arc::clone(&index), WORLD)?;
-    let usage = usage(&index, &placements)?;
+    let scene_key = &source_index
+        .space(WORLD)
+        .ok_or("missing Coastal source space")?
+        .scene;
+    let source_scene = SpaceScene::from_bytes(&authoring.read(scene_key)?)?;
+    let usage = usage(&index, &placements, &source_scene.placements)?;
     if usage.meshes != meshes.payloads.len() || usage.textures != textures.payloads.len() {
         return Err("some generated resources have no packed placements".into());
     }
@@ -97,7 +105,9 @@ pub fn verify(authoring_path: &Path, packed_path: &Path) -> Result<(), Error> {
         "authoring_key_count": source_keys.len(),
         "pack_key_count": pack_keys.len(),
         "packed_total_placements": placements.placement_count(),
+        "placements_blake3": placement_digest(&source_scene.placements)?.to_hex().as_str(),
         "generated": usage,
+        "vegetation": vegetation,
         "mesh_payload_bytes": meshes.bytes,
         "mesh_detail_vertex_counts": vertex_counts,
         "mesh_lod_counts": meshes.level_counts,
@@ -112,6 +122,206 @@ pub fn verify(authoring_path: &Path, packed_path: &Path) -> Result<(), Error> {
 }
 
 type Fingerprints = BTreeMap<String, ResourceFingerprint>;
+
+#[derive(Default, Serialize)]
+struct VegetationUsage {
+    bases: usize,
+    meshes: usize,
+    textures: usize,
+}
+
+fn verify_vegetation(
+    authoring: &Vfs,
+    packed: &Vfs,
+    source: &WorldIndex,
+    cooked: &WorldIndex,
+    source_keys: &Fingerprints,
+    pack_keys: &Fingerprints,
+) -> Result<VegetationUsage, Error> {
+    let retained_keys = source
+        .meshes
+        .iter()
+        .map(|mesh| &mesh.key)
+        .chain(source.textures.iter().map(|texture| &texture.key));
+    for key in retained_keys {
+        if source_keys
+            .get(key)
+            .is_none_or(|source| pack_keys.get(key) != Some(source))
+        {
+            return Err(
+                format!("original packed asset {key} differs from the authoring input").into(),
+            );
+        }
+    }
+    let variant_meshes = &cooked.meshes[source.meshes.len()..];
+    let variant_textures = &cooked.textures[source.textures.len()..];
+    if variant_meshes.is_empty()
+        && variant_textures.is_empty()
+        && source.base_objects == cooked.base_objects
+    {
+        return Ok(VegetationUsage::default());
+    }
+
+    let provenance = AuthoringProvenance::read(packed, u64::MAX)?;
+    if provenance.record(WORLD_INDEX_KEY).as_ref() != source_keys.get(WORLD_INDEX_KEY) {
+        return Err("vegetation source index differs from the ordinary cook provenance".into());
+    }
+    let derived: BTreeMap<_, _> = provenance.derived_assets().collect();
+    let derived_keys = variant_meshes
+        .iter()
+        .map(|mesh| &mesh.key)
+        .chain(variant_textures.iter().map(|texture| &texture.key));
+    if derived.len() != variant_meshes.len() + variant_textures.len()
+        || !derived_keys.into_iter().all(|key| {
+            !source_keys.contains_key(key)
+                && derived
+                    .get(key.as_str())
+                    .is_some_and(|stamp| pack_keys.get(key) == Some(stamp))
+        })
+    {
+        return Err("vegetation payloads differ from the ordinary cook provenance".into());
+    }
+
+    let categories = LodCategories::read(source, |key| authoring.read(key))?
+        .ok_or("vegetation variants have no authored LOD categories")?;
+    let forest = categories
+        .category("forest-tree")
+        .ok_or("missing forest-tree LOD category")?;
+    let cooked_categories = LodCategories::read(cooked, |key| packed.read(key))?
+        .ok_or("packed vegetation variants have no LOD categories")?;
+    if cooked_categories
+        .category("forest-tree")
+        .map(|category| category.base_ids())
+        != Some(forest.base_ids())
+    {
+        return Err("packed forest-tree category differs from its authored base roster".into());
+    }
+    let source_meshes: HashMap<_, _> = source
+        .meshes
+        .iter()
+        .map(|mesh| (mesh.id.as_str(), mesh))
+        .collect();
+    let variants: HashMap<_, _> = variant_meshes
+        .iter()
+        .map(|mesh| (mesh.id.as_str(), mesh))
+        .collect();
+    let texture_ids: HashSet<_> = variant_textures
+        .iter()
+        .map(|texture| texture.id.as_str())
+        .collect();
+    let mut used_textures = HashSet::new();
+    let mut used_meshes = HashMap::new();
+    let mut bases = 0;
+    for (base, cooked_base) in source.base_objects.iter().zip(&cooked.base_objects) {
+        if base == cooked_base {
+            continue;
+        }
+        let (BaseGeometry::Mesh { mesh: original }, BaseGeometry::Mesh { mesh: variant }) =
+            (&base.geometry, &cooked_base.geometry)
+        else {
+            return Err(format!("unexpected packed change to base {}", base.id).into());
+        };
+        let mut retained = cooked_base.clone();
+        retained.geometry = base.geometry.clone();
+        retained.lod_materials = base.lod_materials.clone();
+        if retained != *base
+            || !matches!(base.alpha, BaseAlpha::Mask { .. })
+            || forest.base_ids().binary_search(&base.id).is_err()
+            || !base.lod_materials.is_empty()
+            || cooked_base.lod_materials.is_empty()
+            || !variants.contains_key(variant.as_str())
+        {
+            return Err(format!("unexpected packed change to base {}", base.id).into());
+        }
+        if used_meshes
+            .insert(variant.as_str(), original.as_str())
+            .is_some_and(|id| id != original.as_str())
+        {
+            return Err(format!("vegetation mesh {variant} has conflicting source meshes").into());
+        }
+        for &level in cooked_base.lod_materials.keys() {
+            let surface = cooked_base.material_at(level);
+            for id in [
+                surface.base_color_texture,
+                surface.normal_texture,
+                surface.metallic_roughness_texture,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if texture_ids.contains(id) {
+                    used_textures.insert(id);
+                }
+            }
+        }
+        bases += 1;
+    }
+    if used_meshes.len() != variants.len() || used_textures.len() != texture_ids.len() {
+        return Err("vegetation contains an unreferenced mesh or texture".into());
+    }
+    for mesh in variant_meshes {
+        let original = source_meshes[used_meshes[mesh.id.as_str()]];
+        if mesh.bounds != original.bounds
+            || mesh.tangents != original.tangents
+            || mesh.skin != original.skin
+            || mesh.lods[0] != original.lods[0]
+        {
+            return Err(format!(
+                "vegetation mesh {} changed its source LOD0 descriptor",
+                mesh.id
+            )
+            .into());
+        }
+        let bytes = read_derived(packed, &mesh.key, derived[mesh.key.as_str()])?;
+        validate_mesh_lods(mesh, &bytes)?;
+        let detail = authoring.read_range(
+            &original.key,
+            original.range(0).ok_or("missing source LOD0")?,
+        )?;
+        if !bytes.starts_with(&detail) {
+            return Err(
+                format!("vegetation mesh {} changed its source LOD0 bytes", mesh.id).into(),
+            );
+        }
+    }
+    for texture in variant_textures {
+        let stamp = derived[texture.key.as_str()];
+        let layout = texture
+            .layout()
+            .ok_or("invalid vegetation texture layout")?;
+        if stamp.len != layout.byte_len() {
+            return Err(format!("incorrect vegetation mip chain size for {}", texture.key).into());
+        }
+        read_derived(packed, &texture.key, stamp)?;
+    }
+    Ok(VegetationUsage {
+        bases,
+        meshes: variant_meshes.len(),
+        textures: variant_textures.len(),
+    })
+}
+
+fn read_derived(packed: &Vfs, key: &str, stamp: ResourceFingerprint) -> Result<Vec<u8>, Error> {
+    let bytes = packed.read(key)?;
+    if bytes.len() as u64 != stamp.len || blake3::hash(&bytes).as_bytes() != &stamp.digest {
+        return Err(format!("packed vegetation payload {key} differs from its provenance").into());
+    }
+    Ok(bytes)
+}
+
+fn validate_mesh_lods(mesh: &MeshAsset, bytes: &[u8]) -> Result<(), Error> {
+    if mesh.byte_len() != Some(bytes.len() as u64) {
+        return Err(format!("incorrect mesh payload size for {}", mesh.key).into());
+    }
+    for level in 0..mesh.lods.len() {
+        let range = mesh.range(level).ok_or("missing mesh LOD range")?;
+        let geometry = bytes
+            .get(usize::try_from(range.start)?..usize::try_from(range.end)?)
+            .ok_or("mesh LOD range is outside of the packed body")?;
+        mesh.decode_lod(level, geometry)?;
+    }
+    Ok(())
+}
 
 fn fingerprints(vfs: &Vfs) -> Result<Fingerprints, Error> {
     vfs.keys()?
@@ -132,6 +342,15 @@ fn manifest_digest(fingerprints: &Fingerprints) -> blake3::Hash {
         hash.update(&fingerprint.digest);
     }
     hash.finalize()
+}
+
+fn placement_digest(placements: &[Placement]) -> Result<blake3::Hash, Error> {
+    let mut digest = blake3::Hasher::new();
+    for placement in placements {
+        serde_json::to_writer(&mut digest, placement)?;
+        digest.update(b"\n");
+    }
+    Ok(digest.finalize())
 }
 
 #[derive(Default)]
@@ -189,7 +408,11 @@ struct PlacementUsage {
     corridor_placements_by_zone: [u32; ROUTE_ZONES as usize],
 }
 
-fn usage(index: &WorldIndex, pages: &PlacementPages) -> Result<PlacementUsage, Error> {
+fn usage(
+    index: &WorldIndex,
+    pages: &PlacementPages,
+    placements: &[Placement],
+) -> Result<PlacementUsage, Error> {
     let route = Route::new(
         *pages
             .terrain_layout()
@@ -209,18 +432,31 @@ fn usage(index: &WorldIndex, pages: &PlacementPages) -> Result<PlacementUsage, E
     let mut corridor_textures = BTreeSet::new();
     let mut corridor_material_slots = BTreeMap::new();
     let mut zones = [0u32; ROUTE_ZONES as usize];
-    let mut ids = HashSet::new();
+    let mut remaining: HashMap<_, _> = placements
+        .iter()
+        .map(|row| (row.id.as_str(), row))
+        .collect();
+    if remaining.len() != placements.len() {
+        return Err("authoring contains repeated placement IDs".into());
+    }
+    let mut generated_placements = 0;
     let mut occupied_pages = 0;
-    for page in pages.pages().iter().filter(|page| {
-        page.bases
-            .iter()
-            .any(|base| bases.contains_key(base.as_str()))
-    }) {
-        occupied_pages += 1;
+    for page in pages.pages() {
+        occupied_pages += usize::from(
+            page.bases
+                .iter()
+                .any(|base| bases.contains_key(base.as_str())),
+        );
         for placement in pages.read_page(page.id)? {
+            if remaining.remove(placement.id.as_str()) != Some(&placement) {
+                return Err(
+                    format!("missing, repeated or changed placement {}", placement.id).into(),
+                );
+            }
             let Some(base) = bases.get(placement.base.as_str()) else {
                 continue;
             };
+            generated_placements += 1;
             let BaseGeometry::Mesh { mesh } = &base.geometry else {
                 return Err(format!("generated base {} has no mesh", base.id).into());
             };
@@ -228,12 +464,8 @@ fn usage(index: &WorldIndex, pages: &PlacementPages) -> Result<PlacementUsage, E
                 .base_color_texture
                 .as_deref()
                 .ok_or("generated base has no base-color texture")?;
-            if !mesh.starts_with(PREFIX) || !ids.insert(placement.id) {
-                return Err(format!(
-                    "generated base {} has mismatched resources or repeated placements",
-                    base.id
-                )
-                .into());
+            if !mesh.starts_with(PREFIX) {
+                return Err(format!("generated base {} has mismatched resources", base.id).into());
             }
             *meshes.entry(mesh.as_str()).or_insert(0u32) += 1;
             let zone = route.zone(placement.pose.translation);
@@ -272,8 +504,15 @@ fn usage(index: &WorldIndex, pages: &PlacementPages) -> Result<PlacementUsage, E
             }
         }
     }
+    if !remaining.is_empty() {
+        return Err(format!(
+            "{} authored placements are missing from the packed pages",
+            remaining.len()
+        )
+        .into());
+    }
     Ok(PlacementUsage {
-        placements: ids.len(),
+        placements: generated_placements,
         placement_pages: occupied_pages,
         meshes: meshes.len(),
         textures: textures.len(),

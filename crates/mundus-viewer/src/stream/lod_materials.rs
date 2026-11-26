@@ -1,0 +1,282 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use bevy::{camera::primitives::Aabb, prelude::*};
+use mundus_world::{BaseAlpha, BaseObject};
+
+use super::{DrawAsset, MaterialTextures, PlacementAssets, PlacementIndex, TextureBinding};
+use crate::{ModelSlots, geometry::Tier, texture::TextureStream};
+
+pub(super) struct MaterialProfile {
+    base: MaterialBinding,
+    alternatives: Vec<(usize, MaterialBinding)>,
+}
+
+struct MaterialBinding {
+    material: Handle<StandardMaterial>,
+    alpha: BaseAlpha,
+    textures: MaterialTextures,
+}
+
+impl MaterialProfile {
+    pub(super) fn new(
+        base: &BaseObject,
+        deferred: bool,
+        slots: &ModelSlots,
+        shared: &mut PlacementAssets,
+        materials: &mut Assets<StandardMaterial>,
+    ) -> Self {
+        let mut binding = |level| {
+            let authored = base.material_at(level);
+            let textures = MaterialTextures::for_material(authored, slots);
+            let material = shared.material(
+                authored.color,
+                authored.alpha,
+                textures,
+                deferred,
+                materials,
+            );
+            let Handle::Strong(strong) = &material else {
+                unreachable!("placement material has a strong handle")
+            };
+            shared
+                .lod_materials
+                .insert(material.id(), Arc::downgrade(strong));
+            MaterialBinding {
+                material,
+                alpha: authored.alpha,
+                textures,
+            }
+        };
+        Self {
+            base: binding(0),
+            alternatives: base
+                .lod_materials
+                .keys()
+                .map(|&level| (level, binding(level)))
+                .collect(),
+        }
+    }
+
+    fn at(&self, level: usize) -> &MaterialBinding {
+        self.alternatives
+            .binary_search_by_key(&level, |(level, _)| *level)
+            .map_or(&self.base, |i| &self.alternatives[i].1)
+    }
+
+    pub(super) fn alternate_textures(
+        &self,
+        ordinal: usize,
+    ) -> impl Iterator<Item = TextureBinding> + '_ {
+        self.alternatives.iter().flat_map(move |(_, binding)| {
+            binding
+                .textures
+                .iter()
+                .map(move |(role, slot)| TextureBinding {
+                    role,
+                    slot,
+                    ordinal,
+                    material: binding.material.id(),
+                })
+        })
+    }
+}
+
+pub(super) struct MaterialLodDraw {
+    pub(super) profile: Arc<MaterialProfile>,
+    pub(super) ordinal: usize,
+    pub(super) batch: Option<([Vec3; 2], Vec3, u32)>,
+    pub(super) startup_wanted: usize,
+    pub(super) active_level: Option<usize>,
+}
+
+impl MaterialLodDraw {
+    pub(super) fn active_surface(
+        &self,
+        material: AssetId<StandardMaterial>,
+    ) -> Option<(usize, BaseAlpha, MaterialTextures)> {
+        let level = self.active_level?;
+        let binding = self.profile.at(level);
+        (binding.material.id() == material).then_some((level, binding.alpha, binding.textures))
+    }
+
+    pub(super) fn update_batch(&mut self, bounds: Aabb, widths: Vec3, count: u32) {
+        self.batch = Some((
+            [
+                (bounds.center - bounds.half_extents).into(),
+                (bounds.center + bounds.half_extents).into(),
+            ],
+            widths,
+            count,
+        ));
+    }
+
+    pub(super) fn footprint(&self, index: &PlacementIndex) -> ([Vec3; 2], Vec3, u32) {
+        self.batch.unwrap_or_else(|| {
+            let bounds = index.subject(self.ordinal).bounds.world_bounds();
+            (bounds, bounds[1] - bounds[0], 1)
+        })
+    }
+
+    pub(super) fn select<'a>(
+        &self,
+        wanted: usize,
+        tiers: &'a [(Tier, Handle<Mesh>)],
+        textures: Option<&TextureStream>,
+        prepared_materials: &HashSet<AssetId<StandardMaterial>>,
+        require_textures: bool,
+    ) -> Option<(Tier, &'a Handle<Mesh>, &Handle<StandardMaterial>)> {
+        let finer = tiers.partition_point(|(tier, _)| tier.level <= wanted);
+        tiers[..finer]
+            .iter()
+            .rev()
+            .chain(&tiers[finer..])
+            .find_map(|(tier, mesh)| {
+                let binding = self.profile.at(tier.level);
+                (prepared_materials.contains(&binding.material.id())
+                    && (!require_textures
+                        || binding.textures.is_empty()
+                        || textures
+                            .is_some_and(|s| s.lod_material_textures_ready(binding.textures))))
+                .then_some((*tier, mesh, &binding.material))
+            })
+    }
+}
+
+pub(super) fn install(
+    draw: &mut DrawAsset,
+    mesh: &Handle<Mesh>,
+    material: &Handle<StandardMaterial>,
+    commands: &mut Commands,
+) -> bool {
+    let (entity, current_mesh, current_material) = draw;
+    if *current_mesh == Some(mesh.id()) && *current_material == material.id() {
+        return false;
+    }
+    // Extraction sees the two components in the same command, and requeues
+    // prepasses and color phases using the new material's shader properties.
+    commands
+        .entity(*entity)
+        .insert((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone())));
+    *current_mesh = Some(mesh.id());
+    *current_material = material.id();
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::world::CommandQueue;
+    use mundus_vfs::Vfs;
+    use mundus_world::{BaseAlpha, LodMaterial, WorldIndex};
+
+    #[test]
+    fn distance_band_waits_for_prepared_material_and_switches_both_bindings() {
+        let index = Arc::new(
+            WorldIndex::from_bytes(include_bytes!(
+                "../../../../data/portal-lab/world/portal-lab/index.json"
+            ))
+            .unwrap(),
+        );
+        let mut meshes = crate::geometry::MeshStream::new(
+            Arc::new(Vfs::new(Vec::new())),
+            index.clone(),
+            default(),
+            default(),
+            None,
+        )
+        .unwrap();
+        let index = crate::SceneIndex::new(index);
+        let slot = index.2.meshes["sculpture"];
+        let mut base = index.0.base_objects[index.2.bases["sculpture"]].clone();
+        base.alpha = BaseAlpha::Mask { cutoff: 0.4 };
+        base.base_color_texture = None;
+        base.lod_materials.insert(
+            2,
+            LodMaterial {
+                color: [0.3, 0.6, 0.1],
+                alpha: BaseAlpha::Opaque {},
+                base_color_texture: None,
+                normal_texture: None,
+                metallic_roughness_texture: None,
+            },
+        );
+        let mut material_assets = Assets::<StandardMaterial>::default();
+        let profile = Arc::new(MaterialProfile::new(
+            &base,
+            false,
+            &index.2,
+            &mut PlacementAssets::default(),
+            &mut material_assets,
+        ));
+        let representation = MaterialLodDraw {
+            profile,
+            ordinal: 0,
+            batch: None,
+            startup_wanted: 0,
+            active_level: None,
+        };
+        let mut mesh_assets = Assets::default();
+        meshes.publish_test_lod(&mut mesh_assets, slot, 0);
+        meshes.publish_test_lod(&mut mesh_assets, slot, 2);
+        let tiers = meshes.representation_tiers(slot);
+        let detail = representation.profile.at(0).material.id();
+        let crown = representation.profile.at(2).material.id();
+        let mut prepared = HashSet::from([detail]);
+        let (tier, mesh, material) = representation
+            .select(2, &tiers, None, &prepared, true)
+            .unwrap();
+        assert_eq!(tier.level, 0);
+        assert_eq!(material.id(), detail);
+        assert!(matches!(
+            material_assets.get(detail).unwrap().alpha_mode,
+            AlphaMode::Mask(0.4)
+        ));
+
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        let mut draw = (entity, None, detail);
+        let mut queue = CommandQueue::default();
+        assert!(install(
+            &mut draw,
+            mesh,
+            material,
+            &mut Commands::new(&mut queue, &world)
+        ));
+        queue.apply(&mut world);
+        assert_eq!(world.get::<Mesh3d>(entity).unwrap().id(), mesh.id());
+        assert_eq!(
+            world
+                .get::<MeshMaterial3d<StandardMaterial>>(entity)
+                .unwrap()
+                .id(),
+            detail
+        );
+
+        prepared.insert(crown);
+        let (tier, mesh, material) = representation
+            .select(2, &tiers, None, &prepared, true)
+            .unwrap();
+        assert_eq!(tier.level, 2);
+        assert_eq!(material.id(), crown);
+        assert!(matches!(
+            material_assets.get(crown).unwrap().alpha_mode,
+            AlphaMode::Opaque
+        ));
+        assert!(install(
+            &mut draw,
+            mesh,
+            material,
+            &mut Commands::new(&mut queue, &world)
+        ));
+        queue.apply(&mut world);
+        assert_eq!(world.get::<Mesh3d>(entity).unwrap().id(), mesh.id());
+        assert_eq!(
+            world
+                .get::<MeshMaterial3d<StandardMaterial>>(entity)
+                .unwrap()
+                .id(),
+            crown
+        );
+    }
+}

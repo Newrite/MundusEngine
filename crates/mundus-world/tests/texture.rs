@@ -92,3 +92,36 @@ fn material_slots_require_the_declared_encoding_and_normal_frame() {
     mesh["tangents"] = json!(true);
     assert!(WorldIndex::from_bytes(&serde_json::to_vec(&world).unwrap()).is_ok());
 }
+
+#[test]
+fn mesh_lod_materials_replace_the_complete_surface_and_validate_the_tier() {
+    let mut world: Value = serde_json::from_slice(INDEX).unwrap();
+    let base = world["base_objects"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|base| base["id"] == "sculpture")
+        .unwrap();
+    base["alpha"] = json!({ "mode": "mask", "cutoff": 0.5 });
+    base["base_color_texture"] = json!("mosaic");
+    base["lod_materials"] = json!({ "2": { "color": [0.2, 0.3, 0.4] } });
+    let parsed = WorldIndex::from_bytes(&serde_json::to_vec(&world).unwrap()).unwrap();
+    let base = parsed
+        .base_objects
+        .iter()
+        .find(|base| base.id == "sculpture")
+        .unwrap();
+    assert_eq!(base.material_at(0), base.material_at(1));
+    assert_eq!(base.material_at(0).base_color_texture, Some("mosaic"));
+    assert!(base.material_at(2).alpha.is_opaque());
+    assert_eq!(base.material_at(2).base_color_texture, None);
+
+    let base = world["base_objects"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|base| base["id"] == "sculpture")
+        .unwrap();
+    base["lod_materials"] = json!({ "3": { "color": [0.2, 0.3, 0.4] } });
+    assert!(WorldIndex::from_bytes(&serde_json::to_vec(&world).unwrap()).is_err());
+}

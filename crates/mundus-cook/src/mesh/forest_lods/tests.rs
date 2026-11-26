@@ -1,0 +1,147 @@
+use std::sync::Arc;
+
+use mundus_world::hlod::forest_geometry::{FAR_FOREST_LEVELS, ForestGeometry};
+use mundus_world::{
+    BaseGeometry, BaseObject, Bounds, LodMaterial, Pose, Space, SpawnPoint, TextureAsset,
+    TextureFormat, WORLD_FORMAT_VERSION,
+};
+
+use super::*;
+
+#[test]
+fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangles() {
+    let directory = tempfile::tempdir().unwrap();
+    let staged = directory.path().join("source");
+    let source_pack = directory.path().join("source-pack");
+    let far_pack = directory.path().join("far-pack");
+    let recipe_key = "settings/test-far-lods.json";
+    let source_mesh_key = "crown.mesh";
+    let bounds = Bounds {
+        min: [-1.0; 3],
+        max: [1.0; 3],
+    };
+    let mut mesh = MeshAsset {
+        id: "crown".into(),
+        key: source_mesh_key.into(),
+        bounds,
+        lods: Vec::new(),
+        skin: None,
+        tangents: false,
+    };
+    let mut geometry = MeshGeometry {
+        vertices: [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]]
+            .into_iter()
+            .zip([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]])
+            .map(|(position, uv)| MeshVertex {
+                position,
+                uv,
+                normal: [0.0, 0.0, 1.0],
+            })
+            .collect(),
+        indices: Vec::new(),
+        tangents: Vec::new(),
+        skin: None,
+    };
+    let mut bytes = Vec::new();
+    let indices = [0, 1, 2, 2, 1, 0, 0, 1, 2];
+    for (level, count) in [9, 6, 3].into_iter().enumerate() {
+        geometry.indices = indices[..count].to_vec();
+        mesh.lods.push(lod(&geometry, level as f32 / 8.0).unwrap());
+        write_geometry(&mut bytes, &geometry).unwrap();
+    }
+    write_staged(&staged, source_mesh_key, &bytes).unwrap();
+    let color = [0.3, 0.5, 0.2];
+    let world = Arc::new(WorldIndex {
+        version: WORLD_FORMAT_VERSION,
+        representation: WorldRepresentation::Cooked,
+        id: "grove".into(),
+        spawn: SpawnPoint {
+            space: "grove".into(),
+            pose: Pose::IDENTITY,
+        },
+        spaces: vec![Space {
+            id: "grove".into(),
+            bounds,
+            scene: "scene.json".into(),
+        }],
+        portals: Vec::new(),
+        textures: vec![TextureAsset {
+            id: "mask".into(),
+            key: "mask.rgba8".into(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::BaseColorSrgb,
+        }],
+        meshes: vec![mesh],
+        base_objects: vec![BaseObject {
+            id: "tree".into(),
+            geometry: BaseGeometry::Mesh {
+                mesh: "crown".into(),
+            },
+            color: [1.0; 3],
+            alpha: BaseAlpha::Mask { cutoff: 0.45 },
+            base_color_texture: Some("mask".into()),
+            normal_texture: None,
+            metallic_roughness_texture: None,
+            lod_materials: BTreeMap::from([(
+                2,
+                LodMaterial {
+                    color,
+                    alpha: BaseAlpha::Opaque {},
+                    base_color_texture: None,
+                    normal_texture: None,
+                    metallic_roughness_texture: None,
+                },
+            )]),
+            origin: None,
+        }],
+    });
+    write_staged(
+        &staged,
+        WORLD_INDEX_KEY,
+        &serde_json::to_vec(world.as_ref()).unwrap(),
+    )
+    .unwrap();
+    write_staged(&staged, "mask.rgba8", &[20, 100, 15, 242]).unwrap();
+    write_staged(
+        &staged,
+        recipe_key,
+        br#"{
+            "version":2,
+            "world":"grove",
+            "profile":"far",
+            "assets":[{"base":"tree","components":[3,2,1]}],
+            "limits":{
+                "max_assets":16,"max_components_per_asset":16,"max_triangles_per_asset":32,
+                "source_bytes":1048576,"world_bytes":1048576,"analysis_bytes_per_asset":1048576,
+                "staged_bytes":1048576,"write_bytes":1048576
+            }
+        }"#,
+    )
+    .unwrap();
+    mundus_vfs::publish(
+        &Vfs::new(vec![Mount::loose(&staged).unwrap()]),
+        &source_pack,
+    )
+    .unwrap();
+    let source = Mount::packed(&source_pack).unwrap();
+    cook(&Vfs::new(vec![source.clone()]), recipe_key, &far_pack).unwrap();
+    let vfs = Arc::new(Vfs::new(vec![source, Mount::packed(&far_pack).unwrap()]));
+    let forest = ForestGeometry::open(vfs.clone(), world, "far", recipe_key, 1 << 20)
+        .unwrap()
+        .unwrap();
+
+    let mut expected_bytes = Vec::new();
+    write_geometry(&mut expected_bytes, &geometry).unwrap();
+    for level in FAR_FOREST_LEVELS {
+        let variant = forest.variant("tree", level).unwrap();
+        assert_eq!(variant.asset.mesh.lods.len(), 1);
+        assert_eq!(variant.asset.color, color);
+        assert!(variant.asset.alpha.is_opaque());
+        assert!(variant.asset.texture.is_none());
+        assert_eq!(variant.level.variant_lod, 0);
+        assert_eq!(variant.level.triangles, 1);
+        assert_eq!(variant.level.coverage.worst_iou_with_source_lod2, 1.0);
+        assert_eq!(vfs.read(&variant.asset.mesh.key).unwrap(), expected_bytes);
+    }
+}

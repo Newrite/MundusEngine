@@ -131,6 +131,7 @@ struct AssetStamp {
     mesh: [Option<AssetId<Mesh>>; 3],
     mesh_tainted: bool,
     texture: Option<(Option<TextureStamp>, bool)>,
+    source_lod_texture_tails: Vec<(Option<TextureStamp>, bool)>,
 }
 
 struct StandbyAttempt {
@@ -327,6 +328,15 @@ fn asset_stamps(
                 mesh: geometry.spatial_lods(mesh).handles(),
                 mesh_tainted: geometry.shadow_mesh_bytes_tainted(mesh),
                 texture,
+                source_lod_texture_tails: textures
+                    .lod_texture_slots(mesh)
+                    .map(|slot| {
+                        (
+                            textures.confirmed_tail(slot),
+                            textures.shadow_tail_bytes_tainted(slot),
+                        )
+                    })
+                    .collect(),
             })
         })
         .collect()
@@ -413,7 +423,19 @@ impl ForestSourceStandby {
                 });
             }
             let material = materials.get(draw.material)?;
-            let alpha = match bucket.alpha {
+            let (alpha, source_textures) =
+                if let Some((active_level, alpha, textures)) = draw.surface {
+                    if active_level != level {
+                        return None;
+                    }
+                    (alpha, textures)
+                } else {
+                    (
+                        bucket.alpha,
+                        super::MaterialTextures::for_bucket(bucket, slots)?,
+                    )
+                };
+            let alpha = match alpha {
                 BaseAlpha::Opaque {} => AlphaMode::Opaque,
                 BaseAlpha::Mask { cutoff } => AlphaMode::Mask(cutoff),
                 BaseAlpha::Blend { .. } => return None,
@@ -421,8 +443,8 @@ impl ForestSourceStandby {
             if material.alpha_mode != alpha {
                 return None;
             }
-            let texture_slot = if let Some((texture, _)) = &bucket.texture {
-                let slot = *slots.textures.get(&texture.id)?;
+            let texture_slot = if let Some(slot) = source_textures.base_color() {
+                let texture = textures.asset_descriptor(slot)?;
                 let (image, physical, mip) = textures.confirmed_tail(slot)?;
                 let handle = material
                     .base_color_texture
@@ -451,11 +473,11 @@ impl ForestSourceStandby {
                 None
             };
             let color_pixels = texture_slot.map_or(1, |slot| out.textures[&slot].pixels);
-            for (texture, _) in [&bucket.normal, &bucket.metallic_roughness]
-                .into_iter()
-                .flatten()
+            for (_, slot) in source_textures
+                .iter()
+                .filter(|(role, _)| *role != mundus_world::TextureFormat::BaseColorSrgb)
             {
-                let slot = *slots.textures.get(&texture.id)?;
+                let texture = textures.asset_descriptor(slot)?;
                 let pixels = textures
                     .confirmed_tail(slot)
                     .map_or(color_pixels, |(_, _, mip)| {

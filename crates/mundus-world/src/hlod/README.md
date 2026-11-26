@@ -5,8 +5,8 @@
 - [node.rs](node.rs) defines aligned spatial addresses.
 - [placement_contributions.rs](placement_contributions.rs) derives 128 m leaf membership from authored static placements. [cache.rs](cache.rs) serializes reconciled shard inputs.
 - [selection.rs](selection.rs) applies distance bands to the tree using current child or proxy readiness receipts.
-- [donors.rs](donors.rs) resolves effective geometry and material inputs against the packed stack. [Donor geometry](donors/README.md)
-- [forest_geometry.rs](forest_geometry.rs) checks shared per-asset forest geometry variants and their effective input fingerprints. [forest_canopy.rs](forest_canopy.rs) defines a position-only opaque canopy product authenticated by a forest tier.
+- [donors.rs](donors.rs) resolves the selected mesh tier and its complete surface against the effective packed stack. [Donor geometry](donors/README.md)
+- [forest_geometry.rs](forest_geometry.rs) checks current donor fingerprints and shared per-asset ranges. Several spatial tiers can reuse one range when further reduction would lose coverage. [forest_canopy.rs](forest_canopy.rs) defines the position-only shadow canopy authenticated by a forest tier.
 - [node_packet.rs](node_packet.rs) owns node membership, draw buckets and source proofs. [Packet format and tiers](node_packet/README.md)
 - [service.rs](service.rs) reconciles current inputs and publishes native derived products. [Publication](service/README.md)
 - [tests.rs](tests.rs) exercises spatial membership and reuse across override and source changes. [Packet integration tests](tests/README.md)

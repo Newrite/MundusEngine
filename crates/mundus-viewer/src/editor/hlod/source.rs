@@ -107,8 +107,21 @@ impl Source {
         let pack = Vfs::new(vec![pack]);
         let provenance = AuthoringProvenance::read(&pack, self.grant.provenance_bytes.get())
             .map_err(|error| error.to_string())?;
-        let baseline = PackedPlacementSource::load(&pack, self.grant.world_bytes.get())
-            .map_err(|error| error.to_string())?;
+        let mut world_grant = self.grant.world_bytes.get();
+        if let Some(derived) = provenance.cooked_index() {
+            if snapshot.world.len > world_grant
+                || pack
+                    .resource_fingerprint(WORLD_INDEX_KEY, 0)
+                    .map_err(|error| error.to_string())?
+                    .fingerprint
+                    != derived
+            {
+                return Err("derived editor catalog differs from its cooker provenance".into());
+            }
+            world_grant = world_grant.max(derived.len);
+        }
+        let baseline =
+            PackedPlacementSource::load(&pack, world_grant).map_err(|error| error.to_string())?;
         let world = baseline.world();
         let scene = &world
             .space(&target.space)
@@ -134,13 +147,26 @@ impl Source {
             .map(|mesh| mesh.key.as_str())
             .chain(world.textures.iter().map(|texture| texture.key.as_str()))
             .collect();
-        if assets.len() > self.grant.asset_resources.get()
-            || !assets
-                .iter()
-                .copied()
-                .eq(provenance.assets().map(|(key, _)| key))
-        {
+        let declared: BTreeSet<_> = provenance
+            .assets()
+            .chain(provenance.derived_assets())
+            .map(|(key, _)| key)
+            .collect();
+        if provenance.assets().count() > self.grant.asset_resources.get() || assets != declared {
             return Err("editor baseline asset coverage differs or exceeds its grant".into());
+        }
+        for (key, expected) in provenance.derived_assets() {
+            if !current()
+                || pack
+                    .resource_fingerprint(key, 0)
+                    .map_err(|error| error.to_string())?
+                    .fingerprint
+                    != expected
+            {
+                return Err(format!(
+                    "cooked editor derived asset differs from its provenance: {key}"
+                ));
+            }
         }
 
         let mut remaining = self.grant.raw_input_bytes.get();

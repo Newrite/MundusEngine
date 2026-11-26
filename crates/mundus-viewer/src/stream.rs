@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
     num::NonZeroU32,
     sync::{Arc, Weak},
@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::environment;
-use crate::texture::SubjectBounds;
+use crate::texture::{SubjectBounds, TextureStream};
 mod demand;
 pub(crate) mod local_lights;
 mod sun;
@@ -78,6 +78,8 @@ mod batches;
 mod deferred;
 pub(crate) use deferred::DeferredReadiness;
 mod draw_lod;
+mod lod_materials;
+use lod_materials::{MaterialLodDraw, MaterialProfile};
 pub(crate) mod material_textures;
 use material_textures::MaterialTextures;
 pub(crate) mod forest_projection;
@@ -335,6 +337,7 @@ struct PlacementDraws {
     texture_bindings: Vec<TextureBinding>,
     texture_slots: Vec<usize>,
     mesh_groups: BTreeMap<usize, MeshGroup>,
+    material_lod_draws: HashMap<usize, MaterialLodDraw>,
     root: Entity,
     mesh_binding_revision: u64,
     // Keep joint dirtiness out of the static placement and terrain tree.
@@ -396,6 +399,7 @@ impl PlacementDraws {
             texture_bindings: Vec::new(),
             texture_slots: Vec::new(),
             mesh_groups: BTreeMap::new(),
+            material_lod_draws: HashMap::new(),
             root,
             mesh_binding_revision: 0,
             skinned_root: None,
@@ -486,6 +490,10 @@ struct MeshGroup {
     draws: Vec<usize>,
     // Spatial rigid batches occupy the prefix. Remaining draws share the active handle.
     spatial_count: usize,
+    material_draws: Vec<usize>,
+    material_draw_revision: Option<(u64, u64, u64, bool, bool)>,
+    material_draw_tiers: Vec<AssetId<Mesh>>,
+    material_draw_priority: u64,
     view_revision: Option<(u64, bool)>,
     available_meshes: [Option<AssetId<Mesh>>; 3],
     retained_mesh: Option<AssetId<Mesh>>,
@@ -986,6 +994,9 @@ impl Stream {
                     continue;
                 }
                 for &draw in &group.draws[..group.spatial_count] {
+                    if draws.material_lod_draws.contains_key(&draw) {
+                        continue;
+                    }
                     let (entity, Some(source), material) = draws.assets[draw] else {
                         continue;
                     };
@@ -1165,7 +1176,11 @@ impl Stream {
                             let (entity, cached, _) = draws.assets[d];
                             let physical = physical_meshes.get(entity).ok().map(|mesh| mesh.id());
                             let pixels = draws.static_draws.lod(d).map(|lod| lod.pixels);
-                            (pixels, physical.filter(|id| cached == Some(*id)))
+                            let wanted = draws
+                                .material_lod_draws
+                                .get(&d)
+                                .map(|draw| draw.startup_wanted);
+                            (pixels, physical.filter(|id| cached == Some(*id)), wanted)
                         }),
                     );
                     if let Some(total) = slots.get_mut(&slot) {
@@ -1173,6 +1188,7 @@ impl Stream {
                             total.bound_handle = None;
                         }
                         total.draws += next.draws;
+                        total.material_lods |= next.material_lods;
                         total.confirmed_draws += next.confirmed_draws;
                         for (level, count) in next.confirmed_draws_by_lod {
                             *total.confirmed_draws_by_lod.entry(level).or_default() += count;
@@ -1574,15 +1590,17 @@ impl Stream {
         &mut self,
         geometry: &mut MeshStream,
         projected: &PlacementDemand,
+        textures: Option<&TextureStream>,
         commands: &mut Commands,
     ) -> io::Result<()> {
-        self.bind_geometry_timed(geometry, projected, commands, Instant::now)
+        self.bind_geometry_timed(geometry, projected, textures, commands, Instant::now)
     }
 
     fn bind_geometry_timed(
         &mut self,
         geometry: &mut MeshStream,
         projected: &PlacementDemand,
+        textures: Option<&TextureStream>,
         commands: &mut Commands,
         clock: impl FnMut() -> Instant,
     ) -> io::Result<()> {
@@ -1649,6 +1667,8 @@ impl Stream {
         // A recovered forest cut starts a new pass and takes fresh snapshots.
         // This pass only records LOD offers, leaving current mesh ownership intact.
         self.slot_bindings.clear();
+        let material_revision = self.placement_assets.lod_material_revision;
+        let prepared_materials = &self.placement_assets.ready_lod_materials;
         for (name, room) in &mut self.resident {
             bind_draw_geometry(
                 name,
@@ -1657,6 +1677,7 @@ impl Stream {
                 geometry,
                 &mut self.slot_bindings,
                 projected,
+                (textures, prepared_materials, material_revision),
                 commands,
                 &mut self.draw_lod_trace,
                 &mut trace_reservations,
@@ -1678,6 +1699,7 @@ impl Stream {
                         geometry,
                         &mut self.slot_bindings,
                         projected,
+                        (textures, prepared_materials, material_revision),
                         commands,
                         &mut self.draw_lod_trace,
                         &mut trace_reservations,
@@ -2157,6 +2179,7 @@ struct MeshSlotBinding {
     mesh: AssetId<Mesh>,
     forest: Option<ForestDistanceBands>,
     lods: Option<DrawLodSelection>,
+    representations: Option<Vec<(Tier, Handle<Mesh>)>>,
 }
 
 impl MeshSlotBinding {
@@ -2167,6 +2190,7 @@ impl MeshSlotBinding {
             mesh: mesh.id(),
             forest: geometry.forest_distance_bands(slot),
             lods: None,
+            representations: None,
         })
     }
 
@@ -2187,6 +2211,11 @@ fn bind_draw_geometry(
     geometry: &mut MeshStream,
     slot_bindings: &mut HashMap<usize, Option<MeshSlotBinding>>,
     projected: &PlacementDemand,
+    materials: (
+        Option<&TextureStream>,
+        &HashSet<AssetId<StandardMaterial>>,
+        u64,
+    ),
     commands: &mut Commands,
     trace: &mut Option<DrawLodTrace>,
     trace_reservations: &mut Option<MeshTraceReservations>,
@@ -2213,6 +2242,146 @@ fn bind_draw_geometry(
         let main_spatial = main_space
             && (residual.is_none() || remaining.is_some_and(|group| !group.spatial().is_empty()));
         let residual_only = residual.is_some() && !shared;
+        if !group.material_draws.is_empty() {
+            let choices = &binding
+                .lods
+                .get_or_insert_with(|| DrawLodSelection::new(geometry, slot))
+                .spatial;
+            let tiers = binding
+                .representations
+                .get_or_insert_with(|| geometry.representation_tiers(slot));
+            let (textures, prepared, material_revision) = materials;
+            let revision = (
+                projected.revision,
+                textures.map_or(0, TextureStream::lod_texture_revision),
+                material_revision,
+                shadows,
+                residual_only,
+            );
+            let tier_change = group
+                .material_draw_tiers
+                .iter()
+                .copied()
+                .ne(tiers.iter().map(|(_, mesh)| mesh.id()));
+            if group.material_draw_revision != Some(revision) || tier_change {
+                let mut priority = 0_u64;
+                let update_shared = tier_change
+                    || group.material_draw_revision.is_none_or(
+                        |(_, texture, material, casts, was_residual)| {
+                            (texture, material, casts, was_residual)
+                                != (revision.1, revision.2, shadows, residual_only)
+                        },
+                    );
+                // A prepared HLOD owns main color for covered rows. A camera
+                // turn alone updates its residual, leaving ready shared stock
+                // pairs available to the shadow and secondary consumers.
+                let visit_residual = residual_only || (residual.is_some() && !update_shared);
+                let group_draws = (!visit_residual).then_some(group.material_draws.as_slice());
+                let mut residual_draws = visit_residual
+                    .then_some(remaining)
+                    .flatten()
+                    .map(|remaining| remaining.spatial().iter().chain(remaining.nonspatial()))
+                    .into_iter()
+                    .flatten();
+                for &draw in group_draws.into_iter().flatten().chain(&mut residual_draws) {
+                    let Some(authored) = room.material_lod_draws.get_mut(&draw) else {
+                        continue;
+                    };
+                    let (bounds, widths, count) = authored.footprint(&room.index);
+                    let primary = main_space
+                        && (visit_residual
+                            || residual.is_none_or(|_| {
+                                remaining.is_some_and(|remaining| {
+                                    remaining.spatial().binary_search(&draw).is_ok()
+                                        || remaining.nonspatial().binary_search(&draw).is_ok()
+                                })
+                            }));
+                    if trace_visits && shared {
+                        visits.shared_binding_draws += 1;
+                        visits.shadow_shared_binding_draws += usize::from(shadows);
+                    }
+                    if trace_visits && primary {
+                        if residual.is_some() {
+                            visits.main_residual_binding_draws += 1;
+                            visits.main_residual_color_draws += 1;
+                        } else {
+                            visits.main_original_binding_draws += 1;
+                            visits.main_original_color_draws += 1;
+                        }
+                    }
+                    let main_pixels = primary.then(|| {
+                        projected.main_bounds_pixels(bounds, widths, widths.as_dvec3().length())
+                    });
+                    let wanted = if let Some(bands) = binding
+                        .forest
+                        .filter(|_| main_pixels.is_some_and(|p| p > 0))
+                        && let Some(eye) = main_eye
+                    {
+                        usize::from(bands.level(eye, bounds))
+                    } else if let Some(lod) = room.static_draws.lod(draw) {
+                        let (visible, pixels) = project(lod, main_pixels);
+                        choices
+                            .for_draw(pixels, visible, shadows, room.assets[draw].1)
+                            .map_or(tier.level, |(tier, _)| tier.level)
+                    } else {
+                        tier.level
+                    };
+                    if primary && wanted == 1 {
+                        priority = priority.saturating_add(u64::from(count));
+                    }
+                    authored.startup_wanted = wanted;
+                    let current_is_available = room.assets[draw]
+                        .1
+                        .is_some_and(|id| tiers.iter().any(|(_, mesh)| mesh.id() == id));
+                    let selected = authored
+                        .select(wanted, tiers, textures, prepared, true)
+                        .or_else(|| {
+                            (!current_is_available && main_pixels.is_none_or(|pixels| pixels == 0))
+                                .then(|| authored.select(wanted, tiers, textures, prepared, false))
+                                .flatten()
+                        });
+                    let Some((tier, mesh, material)) = selected else {
+                        continue;
+                    };
+                    let unbound = room.assets[draw].1.is_none();
+                    let changed =
+                        lod_materials::install(&mut room.assets[draw], mesh, material, commands);
+                    authored.active_level = Some(tier.level);
+                    if !changed {
+                        continue;
+                    }
+                    room.ray_watch.invalidate();
+                    room.mesh_binding_revision += 1;
+                    if unbound {
+                        *preparation = Preparation::Unassigned;
+                    }
+                    if let Some(trace) = &mut *trace {
+                        trace.bind(
+                            geometry,
+                            name,
+                            room.root,
+                            draw,
+                            slot,
+                            tier.level,
+                            mesh.id(),
+                            count as usize,
+                        )?;
+                    }
+                }
+                group.material_draw_revision = Some(revision);
+                group.material_draw_tiers.clear();
+                group
+                    .material_draw_tiers
+                    .extend(tiers.iter().map(|(_, mesh)| mesh.id()));
+                group.material_draw_priority = priority;
+            }
+            if let Some(middle) = geometry.main_detail_lod(slot) {
+                geometry.request_main_detail(middle.tier, group.material_draw_priority);
+            }
+            if group.material_draws.len() == group.draws.len() {
+                continue;
+            }
+        }
         let shared_scope_changed = group.forest_residual_only != residual_only;
         group.forest_residual_only = residual_only;
         if let Some(bands) = binding.forest {
@@ -2220,6 +2389,9 @@ fn bind_draw_geometry(
                 group.forest_singletons =
                     ForestSingletonLods::new(group.members.iter().filter_map(|&index| {
                         let member = &room.mesh_placements[index];
+                        if room.material_lod_draws.contains_key(&member.draw) {
+                            return None;
+                        }
                         let is_batch = member
                             .draw
                             .checked_sub(room.static_draws.start)
@@ -2290,6 +2462,9 @@ fn bind_draw_geometry(
                     // bindings. The primary consumer never searches a covered roster.
                     let primary =
                         residual.is_none() || main_draws.next_if(|&&next| next == draw).is_some();
+                    if room.material_lod_draws.contains_key(&draw) {
+                        continue;
+                    }
                     if trace_visits && shared {
                         visits.shared_binding_draws += 1;
                         visits.shadow_shared_binding_draws += usize::from(shadows);
@@ -2449,6 +2624,9 @@ fn bind_draw_geometry(
             };
             let mesh = geometry.confirmed_handle(tier);
             for &draw in draws {
+                if room.material_lod_draws.contains_key(&draw) {
+                    continue;
+                }
                 if trace_visits && shared {
                     visits.shared_binding_draws += 1;
                     visits.shadow_shared_binding_draws += usize::from(shadows);
@@ -2764,6 +2942,18 @@ pub fn gpu_readiness(
         main_world
             .resource_mut::<Stream>()
             .acknowledge_skin_release(|e| skins.skin_index(e.into()).is_some());
+    }
+    if !main_world
+        .resource::<Stream>()
+        .placement_assets
+        .lod_materials
+        .is_empty()
+    {
+        let shared = &mut main_world
+            .resource_mut::<Stream>()
+            .into_inner()
+            .placement_assets;
+        shared.observe_lod_materials(|id| materials.get(id.untyped()).is_some());
     }
     let stream = main_world.resource::<Stream>();
     let trace_placement_draws = stream.ray_environment.is_some();
@@ -3716,6 +3906,29 @@ fn spawn_placements(
     let mut texture_bindings = Vec::new();
     let mut material_pairs = std::collections::HashSet::new();
     let mut mesh_groups = BTreeMap::<usize, MeshGroup>::new();
+    let mut material_lod_draws = HashMap::new();
+    let mut material_profiles = BTreeMap::new();
+    let mut material_profile =
+        |base_slot: usize,
+         ordinal,
+         deferred,
+         shared: &mut PlacementAssets,
+         materials: &mut Assets<StandardMaterial>| {
+            let base = &index.0.base_objects[base_slot];
+            (!base.lod_materials.is_empty()).then(|| {
+                let (profile, _) = material_profiles
+                    .entry((base_slot, deferred))
+                    .or_insert_with(|| {
+                        (
+                            Arc::new(MaterialProfile::new(
+                                base, deferred, &index.2, shared, materials,
+                            )),
+                            ordinal,
+                        )
+                    });
+                Arc::clone(profile)
+            })
+        };
     let mut placements = Vec::new();
     let authoring_layout = (prepared.index.is_pickable() && !batches.groups.is_empty())
         .then(|| Arc::new(authoring::DrawLayout::new(&batches)));
@@ -3733,7 +3946,8 @@ fn spawn_placements(
     static_draws.start = assets.len();
     for batch in batches.groups {
         let p = &prepared.records[batch.first];
-        let base = &index.0.base_objects[index.2.bases[&p.base]];
+        let base_slot = index.2.bases[&p.base];
+        let base = &index.0.base_objects[base_slot];
         let subject = prepared.index.subject(batch.first);
         let mat = shared.material(
             base.color,
@@ -3782,6 +3996,21 @@ fn spawn_placements(
             batches::BatchGeometry::Mesh(slot) => {
                 let group = mesh_groups.entry(slot).or_default();
                 group.draws.push(assets.len());
+                if let Some(profile) =
+                    material_profile(base_slot, batch.first, deferred, shared, materials)
+                {
+                    let draw = assets.len();
+                    let mut representation = MaterialLodDraw {
+                        profile,
+                        ordinal: batch.first,
+                        batch: None,
+                        startup_wanted: 0,
+                        active_level: None,
+                    };
+                    representation.update_batch(batch.bounds, batch.max_member_widths, batch.count);
+                    material_lod_draws.insert(draw, representation);
+                    group.material_draws.push(draw);
+                }
                 if spatial_lod {
                     group.spatial_count += 1;
                 }
@@ -3912,6 +4141,21 @@ fn spawn_placements(
                 BaseGeometry::Mesh { .. } => {
                     let slot = subject.mesh.expect("prepared mesh placement");
                     let group = mesh_groups.entry(slot).or_default();
+                    if let Some(profile) =
+                        material_profile(base_slot, ordinal, forest_deferred, shared, materials)
+                    {
+                        material_lod_draws.insert(
+                            draw,
+                            MaterialLodDraw {
+                                profile,
+                                ordinal,
+                                batch: None,
+                                startup_wanted: 0,
+                                active_level: None,
+                            },
+                        );
+                        group.material_draws.push(draw);
+                    }
                     if let Some(bounds) = skin_bounds {
                         entity.insert((bounds, NoAutoAabb));
                         group.installed_skins = Some(0);
@@ -3964,6 +4208,13 @@ fn spawn_placements(
             deferred_singletons, "forest deferred source singletons published"
         );
     }
+    for (profile, ordinal) in material_profiles.into_values() {
+        for texture in profile.alternate_textures(ordinal) {
+            if material_pairs.insert((texture.slot, texture.material)) {
+                texture_bindings.push(texture);
+            }
+        }
+    }
     let texture_slots = texture_bindings
         .iter()
         .map(|b| b.slot)
@@ -3983,6 +4234,7 @@ fn spawn_placements(
         texture_slots,
         texture_bindings,
         mesh_groups,
+        material_lod_draws,
         assets,
         mesh_placements: placements,
         packed_shadow_proofs,
@@ -4151,6 +4403,9 @@ struct MaterialKey {
 pub struct PlacementAssets {
     primitives: HashMap<usize, Weak<StrongHandle>>,
     materials: HashMap<MaterialKey, Weak<StrongHandle>>,
+    lod_materials: HashMap<AssetId<StandardMaterial>, Weak<StrongHandle>>,
+    ready_lod_materials: HashSet<AssetId<StandardMaterial>>,
+    lod_material_revision: u64,
     forest_materials:
         HashMap<usize, BTreeMap<AssetId<StandardMaterial>, (TextureFormat, Weak<StrongHandle>)>>,
 }
@@ -4176,6 +4431,26 @@ pub(crate) fn shared_asset<K: Eq + std::hash::Hash, A: Asset>(
 }
 
 impl PlacementAssets {
+    fn observe_lod_materials(&mut self, prepared: impl Fn(AssetId<StandardMaterial>) -> bool) {
+        self.lod_materials
+            .retain(|_, handle| handle.strong_count() != 0);
+        let before = self.ready_lod_materials.len();
+        self.ready_lod_materials
+            .retain(|id| self.lod_materials.contains_key(id) && prepared(*id));
+        let mut changed = self.ready_lod_materials.len() != before;
+        for id in self
+            .lod_materials
+            .keys()
+            .copied()
+            .filter(|id| prepared(*id))
+        {
+            changed |= self.ready_lod_materials.insert(id);
+        }
+        if changed {
+            self.lod_material_revision += 1;
+        }
+    }
+
     fn primitive(
         &mut self,
         slot: usize,

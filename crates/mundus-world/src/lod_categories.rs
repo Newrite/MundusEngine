@@ -56,6 +56,27 @@ impl Record for CategoriesRecord {
 }
 
 impl LodCategories {
+    /// Retain authored categories while adding the derived meshes for the same sources.
+    pub fn with_mesh_variants(
+        world: &WorldIndex,
+        bytes: &[u8],
+        variants: &BTreeMap<String, Vec<String>>,
+    ) -> Result<Vec<u8>, WorldError> {
+        let mut record: CategoriesRecord = decode(bytes)?;
+        for category in &mut record.categories {
+            let derived: Vec<_> = category
+                .mesh_ids
+                .iter()
+                .filter_map(|id| variants.get(id))
+                .flatten()
+                .cloned()
+                .collect();
+            category.mesh_ids.extend(derived);
+        }
+        let bytes = crate::encode(&record)?;
+        Self::from_bytes(world, &bytes)?;
+        Ok(bytes)
+    }
     pub fn key(world: &str) -> String {
         format!("lod-categories/{world}.json")
     }

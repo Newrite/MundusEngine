@@ -12,6 +12,8 @@ cargo run --locked -p mundus-cook -- --placement-pages data/portal-lab local-dat
 
 Pass a separate user-layer directory as the optional final argument. `--authoring-provenance` requires an unedited cook to a pack with `--placement-pages` and records the source identity for the editor. See [main.rs](src/main.rs) for CLI dispatch and compiled product commands.
 
+Repeat `--overlay <directory-or-pack>` to add source overrides to an ordinary cook in precedence order. The winning mesh and texture payloads are the inputs to [vegetation LOD generation](src/mesh/vegetation_geometry/README.md).
+
 ```powershell
 cargo run --locked -p mundus-cook -- texture base_color_srgb data/portal-lab-texture-sources/mosaic.png data/portal-lab/world/portal-lab/textures/mosaic.rgba8
 cargo run --locked -p mundus-cook -- texture base_color_srgb data/portal-lab-texture-sources/solar.png data/portal-lab/world/portal-lab/textures/solar.rgba8

@@ -75,6 +75,7 @@ pub(crate) struct ForestSourceDraw {
     pub(crate) poses: Option<Weak<[bevy::math::Affine3A]>>,
     pub(crate) mesh_slot: Option<usize>,
     pub(super) bucket: usize,
+    pub(super) surface: Option<(usize, mundus_world::BaseAlpha, super::MaterialTextures)>,
 }
 
 /// A complete physical stock draw and its exact selected rows in the canonical
@@ -1071,6 +1072,10 @@ impl ForestSourcePartition {
             instances: draw_instances(draws, address.draw),
             poses: draws.static_draws.poses(address.draw).cloned(),
             mesh_slot: draws.static_draws.mesh_slot(address.draw),
+            surface: draws
+                .material_lod_draws
+                .get(&address.draw)
+                .and_then(|draw| draw.active_surface(material)),
         })
     }
 
@@ -1097,6 +1102,10 @@ impl ForestSourcePartition {
                         poses: draws.static_draws.poses(draw).cloned(),
                         mesh_slot: draws.static_draws.mesh_slot(draw),
                         bucket,
+                        surface: draws
+                            .material_lod_draws
+                            .get(&draw)
+                            .and_then(|draw| draw.active_surface(material)),
                     }
                 })
             })

@@ -4,8 +4,11 @@ use std::cmp::Reverse;
 use std::error::Error;
 use std::f64::consts::TAU;
 
-use mundus_world::MeshVertex;
+use glam::DVec2;
 use mundus_world::hlod::forest_geometry::ForestGeometryCoverage;
+use mundus_world::{MeshGeometry, MeshVertex};
+
+use crate::mesh::FoliageTexture;
 
 const SIDE: usize = 48;
 const WORDS: usize = (SIDE * SIDE).div_ceil(u64::BITS as usize);
@@ -14,17 +17,20 @@ const PITCHES: [f64; 2] = [0.0, 30.0];
 const VIEWS: usize = AZIMUTHS * PITCHES.len();
 
 pub(super) struct Alpha {
-    pub width: usize,
-    pub height: usize,
+    pub width: u32,
+    pub height: u32,
     pub cutoff: f32,
     pub bytes: Vec<u8>,
 }
 
 impl Alpha {
     fn contains(&self, uv: [f64; 2]) -> bool {
-        let x = ((uv[0] * self.width as f64) as usize).min(self.width - 1);
-        let y = ((uv[1] * self.height as f64) as usize).min(self.height - 1);
-        f32::from(self.bytes[(y * self.width + x) * 4 + 3]) / 255.0 >= self.cutoff
+        FoliageTexture {
+            width: self.width,
+            height: self.height,
+            rgba: &self.bytes,
+        }
+        .visible(DVec2::from_array(uv), f64::from(self.cutoff))
     }
 }
 
@@ -35,34 +41,80 @@ pub(super) struct Analysis {
 }
 
 impl Analysis {
-    pub fn coverage(&self, count: usize) -> Result<ForestGeometryCoverage, Box<dyn Error>> {
+    pub fn coverage(&self, count: usize) -> ForestGeometryCoverage {
         let mut selected = vec![0; self.source.len()];
         for &part in &self.order[..count] {
             union(&mut selected, &self.masks[part]);
         }
-        let mut minimum = 1.0_f64;
-        let mut sum = 0.0;
-        for (kept, total) in selected
-            .chunks_exact(WORDS)
-            .zip(self.source.chunks_exact(WORDS))
-        {
-            let kept = kept.iter().map(|word| word.count_ones()).sum::<u32>();
-            let total = total.iter().map(|word| word.count_ones()).sum::<u32>();
-            if kept == 0 || total == 0 {
-                return Err(
-                    "forest mesh is missing silhouette coverage in an authored probe view".into(),
-                );
-            }
-            let iou = f64::from(kept) / f64::from(total);
-            minimum = minimum.min(iou);
-            sum += iou;
+        coverage(&self.source, &selected)
+    }
+}
+
+pub(super) fn compare(
+    source: &MeshGeometry,
+    candidate: &[u32],
+    alpha: Option<&Alpha>,
+    max_working_bytes: u64,
+) -> Result<ForestGeometryCoverage, Box<dyn Error>> {
+    check_working_bytes(source.vertices.len(), 0, alpha, max_working_bytes)?;
+    let mut source_mask = vec![0; VIEWS * WORDS];
+    let mut candidate_mask = vec![0; VIEWS * WORDS];
+    for (address, yaw, pitch) in views() {
+        let projected = project(&source.vertices, yaw, pitch)?;
+        for (indices, mask) in [
+            (source.indices.as_slice(), &mut source_mask),
+            (candidate, &mut candidate_mask),
+        ] {
+            raster_triangles(
+                &source.vertices,
+                &projected,
+                indices,
+                alpha,
+                &mut mask[address..address + WORDS],
+            );
         }
-        Ok(ForestGeometryCoverage {
-            views: VIEWS,
-            pixels_per_axis: SIDE,
-            worst_iou_with_source_lod2: minimum,
-            mean_iou_with_source_lod2: sum / VIEWS as f64,
-        })
+    }
+    Ok(coverage(&source_mask, &candidate_mask))
+}
+
+pub(super) fn exact() -> ForestGeometryCoverage {
+    ForestGeometryCoverage {
+        views: VIEWS,
+        pixels_per_axis: SIDE,
+        worst_iou_with_source_lod2: 1.0,
+        mean_iou_with_source_lod2: 1.0,
+    }
+}
+
+fn coverage(source: &[u64], candidate: &[u64]) -> ForestGeometryCoverage {
+    let mut minimum = 1.0_f64;
+    let mut sum = 0.0;
+    for (reference, result) in source
+        .chunks_exact(WORDS)
+        .zip(candidate.chunks_exact(WORDS))
+    {
+        let (intersection, union) =
+            reference
+                .iter()
+                .zip(result)
+                .fold((0u32, 0u32), |(intersection, union), (&a, &b)| {
+                    (
+                        intersection + (a & b).count_ones(),
+                        union + (a | b).count_ones(),
+                    )
+                });
+        let iou = if union == 0 {
+            1.0
+        } else {
+            f64::from(intersection) / f64::from(union)
+        };
+        minimum = minimum.min(iou);
+        sum += iou;
+    }
+    ForestGeometryCoverage {
+        worst_iou_with_source_lod2: minimum,
+        mean_iou_with_source_lod2: sum / VIEWS as f64,
+        ..exact()
     }
 }
 
@@ -74,33 +126,18 @@ pub(super) fn analyze(
     max_retained_components: usize,
     max_working_bytes: u64,
 ) -> Result<Analysis, Box<dyn Error>> {
-    let mask_bytes = (VIEWS * WORDS * size_of::<u64>()) as u64;
-    let working_bytes = (components.len() as u64)
-        .saturating_mul(mask_bytes + size_of::<Vec<u64>>() as u64)
-        .saturating_add(2 * mask_bytes)
-        .saturating_add((vertices.len() as u64).saturating_mul(size_of::<[f64; 2]>() as u64))
-        .saturating_add(alpha.map_or(0, |alpha| alpha.bytes.len() as u64));
-    if working_bytes > max_working_bytes {
-        return Err("forest LOD silhouette probes exceed the asset analysis grant".into());
-    }
+    check_working_bytes(vertices.len(), components.len(), alpha, max_working_bytes)?;
     let mut masks = vec![vec![0; VIEWS * WORDS]; components.len()];
-    for (pitch_index, pitch) in PITCHES.into_iter().enumerate() {
-        for yaw in 0..AZIMUTHS {
-            let projected = project(
+    for (address, yaw, pitch) in views() {
+        let projected = project(vertices, yaw, pitch)?;
+        for (component, mask) in components.iter().zip(&mut masks) {
+            raster_triangles(
                 vertices,
-                yaw as f64 * TAU / AZIMUTHS as f64,
-                pitch.to_radians(),
-            )?;
-            let address = (pitch_index * AZIMUTHS + yaw) * WORDS;
-            for (component, mask) in components.iter().zip(&mut masks) {
-                let view_mask = &mut mask[address..address + WORDS];
-                for triangle in component.chunks_exact(3) {
-                    let corners = [triangle[0], triangle[1], triangle[2]].map(|id| id as usize);
-                    let points = corners.map(|index| projected[index]);
-                    let uvs = corners.map(|index| vertices[index].uv.map(f64::from));
-                    raster(points, uvs, alpha, view_mask);
-                }
-            }
+                &projected,
+                component,
+                alpha,
+                &mut mask[address..address + WORDS],
+            );
         }
     }
     let mut source = vec![0; VIEWS * WORDS];
@@ -113,6 +150,51 @@ pub(super) fn analyze(
         masks,
         source,
     })
+}
+
+fn check_working_bytes(
+    vertices: usize,
+    components: usize,
+    alpha: Option<&Alpha>,
+    max_working_bytes: u64,
+) -> Result<(), Box<dyn Error>> {
+    let mask_bytes = (VIEWS * WORDS * size_of::<u64>()) as u64;
+    let working_bytes = (components as u64)
+        .saturating_mul(mask_bytes + size_of::<Vec<u64>>() as u64)
+        .saturating_add(2 * mask_bytes)
+        .saturating_add((vertices as u64).saturating_mul(size_of::<[f64; 2]>() as u64))
+        .saturating_add(alpha.map_or(0, |alpha| alpha.bytes.len() as u64));
+    if working_bytes > max_working_bytes {
+        return Err("forest LOD silhouette probes exceed the asset analysis grant".into());
+    }
+    Ok(())
+}
+
+fn views() -> impl Iterator<Item = (usize, f64, f64)> {
+    PITCHES.into_iter().enumerate().flat_map(|(row, pitch)| {
+        (0..AZIMUTHS).map(move |yaw| {
+            (
+                (row * AZIMUTHS + yaw) * WORDS,
+                yaw as f64 * TAU / AZIMUTHS as f64,
+                pitch.to_radians(),
+            )
+        })
+    })
+}
+
+fn raster_triangles(
+    vertices: &[MeshVertex],
+    projected: &[[f64; 2]],
+    indices: &[u32],
+    alpha: Option<&Alpha>,
+    mask: &mut [u64],
+) {
+    for &[a, b, c] in indices.as_chunks::<3>().0 {
+        let corners = [a, b, c].map(|id| id as usize);
+        let points = corners.map(|index| projected[index]);
+        let uvs = corners.map(|index| vertices[index].uv.map(f64::from));
+        raster(points, uvs, alpha, mask);
+    }
 }
 
 fn rank(masks: &[Vec<u64>], source: &[u64], first: Option<usize>, count: usize) -> Vec<usize> {

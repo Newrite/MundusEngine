@@ -572,14 +572,12 @@ fn verify_rows(
             .iter()
             .find(|entry| entry.id == bucket.mesh.id)
             .unwrap();
-        assert_eq!(bucket.color, authored.color);
-        assert_eq!(bucket.alpha, authored.alpha);
-        assert_eq!(
-            Some(texture.id.as_str()),
-            authored.base_color_texture.as_deref()
-        );
+        let material = authored.material_at(bucket.mesh_lod);
+        assert_eq!(bucket.color, material.color);
+        assert_eq!(bucket.alpha, material.alpha);
+        assert_eq!(Some(texture.id.as_str()), material.base_color_texture);
         let class = if authored.id.ends_with("-crown") {
-            assert_eq!(bucket.alpha, BaseAlpha::Mask { cutoff: 0.45 });
+            assert_eq!(authored.alpha, BaseAlpha::Mask { cutoff: 0.45 });
             0
         } else {
             assert!(authored.id.ends_with("-trunk"));

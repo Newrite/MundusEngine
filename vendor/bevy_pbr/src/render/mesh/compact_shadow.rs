@@ -116,7 +116,13 @@ pub struct GeneratedCasterTier {
     pub surface_error: f32,
 }
 
-type VariantKey = (CachedRenderPipelineId, CompactShadowLayout);
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum CompactVariant {
+    SameMaterial(CompactShadowLayout),
+    OpaqueCaster,
+}
+
+type VariantKey = (CachedRenderPipelineId, CompactVariant);
 
 /// Physical submissions in the most recently finished render. Indices include
 /// all instances. Each allocation is counted once across lights and eyes.
@@ -127,6 +133,8 @@ pub struct CompactShadowStats {
     pub indices: u64,
     pub generated_draws: u64,
     pub generated_indices: u64,
+    /// Actual opaque alternates recorded through a stock masked command.
+    pub opaque_alternate_draws: u64,
 }
 #[derive(Default)]
 struct Observed {
@@ -181,7 +189,20 @@ impl CompactShadowGeometry {
         stock: CachedRenderPipelineId,
         layout: CompactShadowLayout,
     ) -> Option<CachedRenderPipelineId> {
-        self.variants.get(&(stock, layout)).copied().flatten()
+        self.variants
+            .get(&(stock, CompactVariant::SameMaterial(layout)))
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn prepared_opaque_caster_variant(
+        &self,
+        stock: CachedRenderPipelineId,
+    ) -> Option<CachedRenderPipelineId> {
+        self.variants
+            .get(&(stock, CompactVariant::OpaqueCaster))
+            .copied()
+            .flatten()
     }
 
     pub fn demanded(&self) -> impl Iterator<Item = CompactShadowKey> + '_ {
@@ -430,14 +451,7 @@ impl CompactShadowGeometry {
             _ => return None,
         };
         let stock = batch.pipeline;
-        let variant_key = (stock, layout);
-        let Some(variant) = self.variants.get(&variant_key) else {
-            self.observed.scope(|s| {
-                s.variants.insert(variant_key);
-            });
-            return None;
-        };
-        let cached = (*variant)?;
+        let cached = self.variant_or_request(stock, CompactVariant::SameMaterial(layout))?;
         let pipeline = pipelines.get_render_pipeline(cached)?;
         let exact = CompactShadowKey {
             mesh: effective,
@@ -471,6 +485,102 @@ impl CompactShadowGeometry {
             buffer: allocation.buffer.id(),
         };
         Some((ready, self.draw(view, stock, ready, pipeline, allocation)))
+    }
+
+    fn variant_or_request(
+        &self,
+        stock: CachedRenderPipelineId,
+        variant: CompactVariant,
+    ) -> Option<CachedRenderPipelineId> {
+        let key = (stock, variant);
+        if let Some(&cached) = self.variants.get(&key) {
+            cached
+        } else {
+            self.observed.scope(|s| {
+                s.variants.insert(key);
+            });
+            None
+        }
+    }
+
+    pub(super) fn select_opaque_caster<'w>(
+        &'w self,
+        view: Entity,
+        target: AssetId<Mesh>,
+        mesh: &RenderMesh,
+        batch: &ShadowBatchSetKey,
+        material: &PreparedMaterial,
+        pipelines: &'w PipelineCache,
+    ) -> Option<CompactDraw<'w>> {
+        let (ready, pipeline, allocation) = self.resolve_opaque_caster(
+            target, mesh, batch, material, pipelines, true,
+        )?;
+        let mut draw = self.draw(view, batch.pipeline, ready, pipeline, allocation);
+        draw.opaque_alternate = true;
+        Some(draw)
+    }
+
+    pub(crate) fn ready_opaque_caster_indices(
+        &self,
+        target: AssetId<Mesh>,
+        mesh: &RenderMesh,
+        batch: &ShadowBatchSetKey,
+        material: &PreparedMaterial,
+        pipelines: &PipelineCache,
+    ) -> Option<u32> {
+        let (ready, _, _) = self.resolve_opaque_caster(
+            target, mesh, batch, material, pipelines, false,
+        )?;
+        Some(ready.certificate.indices)
+    }
+
+    fn resolve_opaque_caster<'w>(
+        &'w self,
+        target: AssetId<Mesh>,
+        mesh: &RenderMesh,
+        batch: &ShadowBatchSetKey,
+        material: &PreparedMaterial,
+        pipelines: &'w PipelineCache,
+        observe: bool,
+    ) -> Option<(ReadyCompactShadow, &'w RenderPipeline, &'w Allocation)> {
+        if material.standard_shadow_mask().is_none()
+            || batch.material_bind_group_index != Some(material.binding.group.0)
+            || !compatible_static_layout(mesh, mesh)
+        {
+            return None;
+        }
+        let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info else {
+            return None;
+        };
+        let cached = if observe {
+            self.variant_or_request(batch.pipeline, CompactVariant::OpaqueCaster)?
+        } else {
+            self.prepared_opaque_caster_variant(batch.pipeline)?
+        };
+        let pipeline = pipelines.get_render_pipeline(cached)?;
+        let key = CompactShadowKey {
+            mesh: target,
+            tier: CompactShadowTier::Exact,
+            layout: CompactShadowLayout::Position,
+        };
+        if observe {
+            self.observed.scope(|s| {
+                s.demand.insert(key);
+            });
+        }
+        let &certificate = self.aliases.get(&key)?;
+        if certificate.indices != count {
+            return None;
+        }
+        let allocation = self.allocations.get(&key.backing(certificate)?)?;
+        let ready = ReadyCompactShadow {
+            key,
+            certificate,
+            cached,
+            pipeline: pipeline.id(),
+            buffer: allocation.buffer.id(),
+        };
+        Some((ready, pipeline, allocation))
     }
 
     pub(super) fn select<'w>(
@@ -550,6 +660,7 @@ impl CompactShadowGeometry {
             allocation,
             layout: ready.key.layout,
             observed: &self.observed,
+            opaque_alternate: false,
         }
     }
 }
@@ -598,6 +709,7 @@ pub(super) struct CompactDraw<'a> {
     allocation: &'a Allocation,
     layout: CompactShadowLayout,
     observed: &'a Parallel<Observed>,
+    opaque_alternate: bool,
 }
 impl<'a> CompactDraw<'a> {
     pub(super) fn same_draw(&self, other: &Self) -> bool {
@@ -622,6 +734,7 @@ impl<'a> CompactDraw<'a> {
             stats.draws += 1;
             stats.instances += instances.len() as u64;
             stats.indices += indices;
+            stats.opaque_alternate_draws += u64::from(self.opaque_alternate);
             if self.tier == CompactShadowProductTier::Generated {
                 stats.generated_draws += 1;
                 stats.generated_indices += indices;
@@ -648,13 +761,13 @@ pub(crate) fn cleanup(
     owner.draws.clear();
     for s in owner.observed.iter_mut() {
         owner.demanded.extend(s.demand.drain());
-        for key @ (stock, layout) in s.variants.drain() {
+        for key @ (stock, variant) in s.variants.drain() {
             if pipelines.get_render_pipeline(stock).is_none() {
                 continue;
             }
             owner.variants.entry(key).or_insert_with(|| {
                 let descriptor = pipelines.get_render_pipeline_descriptor(stock);
-                variant_descriptor(descriptor, layout)
+                variant_descriptor(descriptor, variant)
                     .map(|descriptor| pipelines.queue_render_pipeline(descriptor))
             });
         }
@@ -667,6 +780,7 @@ pub(crate) fn cleanup(
                     totals.indices += here.indices;
                     totals.generated_draws += here.generated_draws;
                     totals.generated_indices += here.generated_indices;
+                    totals.opaque_alternate_draws += here.opaque_alternate_draws;
                 }
             }
         }
@@ -714,8 +828,12 @@ fn opaque_material_binding(queued: Option<u32>, current: u32) -> bool {
 
 fn variant_descriptor(
     stock: &RenderPipelineDescriptor,
-    layout: CompactShadowLayout,
+    mode: CompactVariant,
 ) -> Option<RenderPipelineDescriptor> {
+    let layout = match mode {
+        CompactVariant::SameMaterial(layout) => layout,
+        CompactVariant::OpaqueCaster => CompactShadowLayout::Position,
+    };
     let vertex = &stock.vertex;
     let defs = &vertex.shader_defs;
     if !vertex
@@ -757,34 +875,44 @@ fn variant_descriptor(
     let mut variant = stock.clone();
     match layout {
         CompactShadowLayout::Position => {
-            if stock.fragment.is_some() || defs.contains(&"MAY_DISCARD".into()) {
-                return None;
+            match mode {
+                CompactVariant::SameMaterial(_)
+                    if stock.fragment.is_some() || defs.contains(&"MAY_DISCARD".into()) =>
+                {
+                    return None;
+                }
+                CompactVariant::OpaqueCaster => {
+                    checked_mask_fragment(stock)?;
+                    variant.fragment = None;
+                }
+                _ => {}
             }
             variant
                 .vertex
                 .shader_defs
-                .retain(|flag| flag != &"VERTEX_UVS".into() && flag != &"VERTEX_UVS_A".into());
+                .retain(|flag| {
+                    !["VERTEX_UVS", "VERTEX_UVS_A", "MAY_DISCARD"]
+                        .into_iter()
+                        .any(|discard| flag == &discard.into())
+                });
+            // Hardware without depth clip control still needs the stock prepass's
+            // fragment depth write. The depth-only shader has no material sample.
+            if mode == CompactVariant::OpaqueCaster
+                && defs.contains(&"UNCLIPPED_DEPTH_ORTHO_EMULATION".into())
+            {
+                variant.fragment = Some(FragmentState {
+                    shader: vertex.shader.clone(),
+                    shader_defs: variant.vertex.shader_defs.clone(),
+                    ..default()
+                });
+            }
             variant.vertex.buffers[0] = VertexBufferLayout::from_vertex_formats(
                 VertexStepMode::Vertex,
                 [VertexFormat::Float32x3],
             );
         }
         CompactShadowLayout::PositionUv => {
-            let fragment = stock.fragment.as_ref()?;
-            if !fragment
-                .shader
-                .path()?
-                .path()
-                .ends_with("bevy_pbr/render/pbr_prepass.wesl")
-                || !fragment.targets.is_empty()
-                || !fragment.shader_defs.contains(&"MAY_DISCARD".into())
-                || !fragment.shader_defs.contains(&"VERTEX_UVS_A".into())
-                || fragment
-                    .shader_defs
-                    .contains(&"STANDARD_MATERIAL_BASE_COLOR_UV_B".into())
-            {
-                return None;
-            }
+            checked_mask_fragment(stock)?;
             variant.vertex.buffers[0] = VertexBufferLayout::from_vertex_formats(
                 VertexStepMode::Vertex,
                 [VertexFormat::Float32x3, VertexFormat::Float32x2],
@@ -793,6 +921,20 @@ fn variant_descriptor(
     }
     variant.label = Some("compact stock shadow prepass".into());
     Some(variant)
+}
+
+fn checked_mask_fragment(stock: &RenderPipelineDescriptor) -> Option<()> {
+    let fragment = stock.fragment.as_ref()?;
+    (fragment
+        .shader
+        .path()?
+        .path()
+        .ends_with("bevy_pbr/render/pbr_prepass.wesl")
+        && fragment.targets.is_empty()
+        && fragment.shader_defs.contains(&"MAY_DISCARD".into())
+        && fragment.shader_defs.contains(&"VERTEX_UVS_A".into())
+        && !fragment.shader_defs.contains(&"STANDARD_MATERIAL_BASE_COLOR_UV_B".into()))
+        .then_some(())
 }
 
 fn valid_attributes(attrs: &[VertexAttribute], layout: CompactShadowLayout) -> bool {
