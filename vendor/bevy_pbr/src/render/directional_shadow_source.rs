@@ -366,6 +366,11 @@ pub struct RegionalShadowQueueCoverage {
     views: HashMap<RetainedViewEntity, RegionalQueueView>,
 }
 
+pub(super) enum RegionalWithdrawal<'a> {
+    Member(MainEntity),
+    All(&'a MainEntityHashMap<usize>),
+}
+
 #[derive(Default)]
 struct RegionalQueueView {
     epoch: bool,
@@ -380,6 +385,10 @@ struct RegionalRoster {
 }
 
 impl RegionalShadowQueueCoverage {
+    pub(super) fn has_coverage(&self, view: RetainedViewEntity) -> bool {
+        self.views.contains_key(&view)
+    }
+
     /// Borrow the existing stock exclusions only for the exact current rosters.
     /// Offer ordering can change without changing ownership.
     pub(super) fn matching_groups<'a>(
@@ -403,22 +412,31 @@ impl RegionalShadowQueueCoverage {
         &mut self,
         view: RetainedViewEntity,
         current: impl Iterator<Item = ([u8; 32], &'a Arc<[Entity]>)>,
+        initial_groups: Option<MainEntityHashMap<usize>>,
         mut remove: impl FnMut(MainEntity),
-        mut restore: impl FnMut(MainEntity),
+        mut restore: impl FnMut(RegionalWithdrawal<'_>),
     ) -> (Option<&MainEntityHashMap<usize>>, usize) {
         let mut current = current.filter(|(_, members)| !members.is_empty()).peekable();
         if current.peek().is_none() {
             let mut changed = 0;
             if let Some(old) = self.views.remove(&view) {
                 changed = old.rosters.len();
-                for &main in old.groups.keys() {
-                    restore(main);
-                }
+                restore(RegionalWithdrawal::All(&old.groups));
             }
             return (None, changed);
         }
 
         let state = self.views.entry(view).or_default();
+        if state.rosters.is_empty() && let Some(groups) = initial_groups {
+            // Queue accepted the very same plan whose rosters built this map.
+            let epoch = state.epoch;
+            state.rosters.extend(current.map(|(fingerprint, members)| {
+                (fingerprint, RegionalRoster { epoch, members: members.clone() })
+            }));
+            groups.keys().copied().for_each(&mut remove);
+            state.groups = groups;
+            return (Some(&state.groups), state.rosters.len());
+        }
         state.epoch = !state.epoch;
         let epoch = state.epoch;
         let mut changed = 0;
@@ -455,7 +473,7 @@ impl RegionalShadowQueueCoverage {
                 *count -= 1;
                 if *count == 0 {
                     state.groups.remove(&main);
-                    restore(main);
+                    restore(RegionalWithdrawal::Member(main));
                 }
             }
         };
@@ -619,7 +637,7 @@ mod tests {
         let west_claim = ([1; 32], &west);
         let east_claim = ([2; 32], &east);
         let mut coverage = RegionalShadowQueueCoverage::default();
-        coverage.update(view, [west_claim, east_claim].into_iter(), |_| {}, |_| {});
+        coverage.update(view, [west_claim, east_claim].into_iter(), None, |_| {}, |_| {});
 
         let groups = coverage.matching_groups(
             view,
@@ -649,14 +667,20 @@ mod tests {
         let parent_claim = ([3; 32], &parent);
         let mut state = RegionalShadowQueueCoverage::default();
         let mut check = |rosters: &[([u8; 32], &Arc<[Entity]>)],
-                         changed, current, covered: &[Entity], restored: &[Entity]| {
+                         initial_groups, changed, current, covered: &[Entity], restored: &[Entity]| {
             let mut newly_covered = Vec::new();
             let mut withdrawn = Vec::new();
             let (groups, delta) = state.update(
                 view,
                 rosters.iter().copied(),
+                initial_groups,
                 |main| newly_covered.push(main.id()),
-                |main| withdrawn.push(main.id()),
+                |change| match change {
+                    RegionalWithdrawal::Member(main) => withdrawn.push(main.id()),
+                    RegionalWithdrawal::All(groups) => {
+                        withdrawn.extend(groups.keys().map(|main| main.id()));
+                    }
+                },
             );
             assert_eq!(delta, changed);
             assert_eq!(groups.map_or(0, |groups| groups.len()), current);
@@ -670,11 +694,13 @@ mod tests {
             assert_eq!(withdrawn, expected_restored);
         };
 
-        check(&[west_claim, east_claim], 2, 3, &[a, b, c], &[]);
-        check(&[east_claim, west_claim], 0, 3, &[], &[]);
-        check(&[parent_claim], 3, 4, &[d], &[]);
-        check(&[([3; 32], &trimmed)], 1, 2, &[], &[a, c]);
-        check(&[], 1, 0, &[], &[b, d]);
-        check(&[], 0, 0, &[], &[]);
+        let initial = [(a, 1), (b, 2), (c, 1)].into_iter()
+            .map(|(owner, count)| (MainEntity::from(owner), count)).collect();
+        check(&[west_claim, east_claim], Some(initial), 2, 3, &[a, b, c], &[]);
+        check(&[east_claim, west_claim], None, 0, 3, &[], &[]);
+        check(&[parent_claim], None, 3, 4, &[d], &[]);
+        check(&[([3; 32], &trimmed)], None, 1, 2, &[], &[a, c]);
+        check(&[], None, 1, 0, &[], &[b, d]);
+        check(&[], None, 0, 0, &[], &[]);
     }
 }

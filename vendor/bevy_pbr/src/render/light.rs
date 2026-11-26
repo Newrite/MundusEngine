@@ -1,6 +1,6 @@
 use super::spot_shadow_fade::{SpotShadowTarget, VISIBILITY_SHIFT};
 use super::directional_cadence;
-use super::directional_shadow_source::{self, RegionalShadowQueueCoverage, ShadowQueueCoverage, StaticShadowPlans};
+use super::directional_shadow_source::{self, RegionalShadowQueueCoverage, RegionalWithdrawal, ShadowQueueCoverage, StaticShadowPlans};
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::UntypedAssetId;
@@ -3250,7 +3250,7 @@ pub fn queue_shadows(
         let forest_coverage = forest.as_deref_mut().and_then(|packet|
             packet.commit(view_entity, frame.0, ready.is_none())
         );
-        let (spatial, regional) = directional_forest.as_deref_mut().map_or((None, None), |plans|
+        let (spatial, mut regional) = directional_forest.as_deref_mut().map_or((None, None), |plans|
             plans.commit(view_entity, frame.0, ready.is_none() && forest_coverage.is_none())
         );
         let Some(view_specialized_material_pipeline_cache) =
@@ -3292,10 +3292,12 @@ pub fn queue_shadows(
         );
         let mut regional_removed_binned = 0_u32;
         let mut regional_newly_covered = 0_u32;
-        let mut regional_withdrawn = 0_u32;
+        let mut regional_withdrawn = 0;
+        let initial_groups = regional.as_deref_mut().and_then(|plan| plan.take_initial_groups());
         let (regional_groups, regional_rosters_changed) = regional_coverage.update(
             extracted_view_light.retained_view_entity,
-            regional.into_iter().flat_map(|plan| plan.rosters()),
+            regional.iter().flat_map(|plan| plan.rosters()),
+            initial_groups,
             |main| {
                 regional_newly_covered += 1;
                 if shadow_phase.queued_batch(main).is_some() {
@@ -3303,14 +3305,41 @@ pub fn queue_shadows(
                     regional_removed_binned += 1;
                 }
             },
-            |main| {
-                regional_withdrawn += 1;
-                let render = visible_entities.entities_cpu_culling
-                    .binary_search_by_key(&main, |&(_, id)| id).ok()
-                    .map(|index| visible_entities.entities_cpu_culling[index].0)
-                    .or_else(|| visible_entities.entities_gpu_culling.get(&main).copied());
-                if let Some(render) = render {
-                    restored.insert(main, render);
+            |withdrawal| {
+                let cpu = &visible_entities.entities_cpu_culling;
+                let gpu = &visible_entities.entities_gpu_culling;
+                let mut restore = |main| {
+                    let render = cpu.binary_search_by_key(&main, |&(_, id)| id).ok()
+                        .map(|index| cpu[index].0)
+                        .or_else(|| gpu.get(&main).copied());
+                    if let Some(render) = render {
+                        restored.insert(main, render);
+                    }
+                };
+                match withdrawal {
+                    RegionalWithdrawal::Member(main) => {
+                        regional_withdrawn += 1;
+                        restore(main);
+                    }
+                    RegionalWithdrawal::All(groups) => {
+                        regional_withdrawn += groups.len();
+                        // When the camera leaves an entire cut, intersect its
+                        // old membership with the smaller current stock roster.
+                        if cpu.len() + gpu.len() < groups.len() {
+                            for (&main, &render) in gpu {
+                                if groups.contains_key(&main) {
+                                    restored.insert(main, render);
+                                }
+                            }
+                            for &(render, main) in cpu {
+                                if groups.contains_key(&main) {
+                                    restored.insert(main, render);
+                                }
+                            }
+                        } else {
+                            groups.keys().copied().for_each(restore);
+                        }
+                    }
                 }
             },
         );
@@ -4303,7 +4332,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         if check_history && !receipts.is_empty() {
             Some(Arc::new(receipts.into_iter().filter_map(|draw| {
                 let family = lods.opaque_family(draw.source)?;
-                family.iter().any(|&(_, id, _)| id == draw.emitted)
+                family.iter().any(|tier| tier.mesh == Some(draw.emitted))
                     .then(|| (draw.entity, Arc::clone(family)))
             }).collect()))
         } else {

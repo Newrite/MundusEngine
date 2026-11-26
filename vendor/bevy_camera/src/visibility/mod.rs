@@ -319,6 +319,16 @@ impl<'a> SetViewVisibility for Mut<'a, ViewVisibility> {
 #[reflect(Component, Default, Debug)]
 pub struct NoFrustumCulling;
 
+/// Keep this candidate in the eligible roster of a view that culls it on the GPU.
+/// Layer, inherited visibility, and explicit visibility scopes still apply.
+#[derive(Component)]
+pub struct GpuFrustumCandidate;
+
+/// Use the GPU frustum for entities marked with [`GpuFrustumCandidate`].
+/// The renderer must also frustum-cull those entities in its direct fallback.
+#[derive(Component)]
+pub struct GpuFrustumView;
+
 /// Use this component to enable dynamic skinned mesh bounds. The [`Aabb`]
 /// component of the skinned mesh will be automatically updated each frame based
 /// on the current joint transforms.
@@ -749,6 +759,7 @@ type CpuVisibilityItem = (
     &'static GlobalTransform,
     Has<NoFrustumCulling>,
     Has<VisibilityRange>,
+    Has<GpuFrustumCandidate>,
 );
 
 
@@ -757,6 +768,7 @@ struct CpuCandidateView<'a> {
     frustum: &'a Frustum,
     mask: &'a RenderLayers,
     no_cpu_culling: bool,
+    gpu_frustum: bool,
     ranges: Option<&'a VisibleEntityRanges>,
 }
 
@@ -777,6 +789,7 @@ impl CpuCandidateView<'_> {
             transform,
             no_frustum_culling,
             has_visibility_range,
+            gpu_frustum_candidate,
         ) = query_item;
 
         // Skip computing visibility for entities that are configured to be hidden.
@@ -800,7 +813,10 @@ impl CpuCandidateView<'_> {
         }
 
         // If we have an aabb or a bounding sphere, do frustum culling
-        if !no_frustum_culling && !self.no_cpu_culling {
+        if !(no_frustum_culling
+            || self.no_cpu_culling
+            || (self.gpu_frustum && gpu_frustum_candidate))
+        {
             if let Some(model_aabb) = maybe_model_aabb {
                 let world_from_local = transform.affine();
                 let model_sphere = Sphere {
@@ -856,6 +872,7 @@ pub fn check_visibility_cpu_culling(
         Option<&RenderLayers>,
         &Camera,
         Has<NoCpuCulling>,
+        Has<GpuFrustumView>,
         Option<&CpuVisibilitySelection>,
         Option<&CpuVisibilityScopes>,
         Option<&mut CpuVisibilitySelectionStats>,
@@ -887,6 +904,7 @@ pub fn check_visibility_cpu_culling(
         maybe_view_mask,
         camera,
         no_cpu_culling_camera,
+        gpu_frustum,
         selection,
         scopes,
         mut stats,
@@ -905,7 +923,14 @@ pub fn check_visibility_cpu_culling(
             continue;
         }
 
-        let check = CpuCandidateView {eye: view, frustum, mask: maybe_view_mask.unwrap_or_default(), no_cpu_culling: no_cpu_culling_camera, ranges: visible_entity_ranges};
+        let check = CpuCandidateView {
+            eye: view,
+            frustum,
+            mask: maybe_view_mask.unwrap_or_default(),
+            no_cpu_culling: no_cpu_culling_camera,
+            gpu_frustum,
+            ranges: visible_entity_ranges,
+        };
 
         let scopes = scopes.filter(|s| s.has_footprints());
         if selection.is_some() || scopes.is_some() {

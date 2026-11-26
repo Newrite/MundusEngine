@@ -187,6 +187,38 @@ pub struct CompactShadowGeometry {
 }
 
 impl CompactShadowGeometry {
+    pub(super) fn select_authored_opaque<'w>(
+        &'w self,
+        view: Entity,
+        mesh: AssetId<Mesh>,
+        source: &RenderMesh,
+        batch: &ShadowBatchSetKey,
+        material: &PreparedMaterial,
+        pipelines: &'w PipelineCache,
+        tier: super::AuthoredOpaqueShadowTier,
+    ) -> Option<CompactDraw<'w>> {
+        let key = CompactShadowKey {
+            mesh,
+            tier: CompactShadowTier::Authored(tier.level),
+            layout: CompactShadowLayout::Position,
+        };
+        let (ready, draw) = self.resolve(
+            view,
+            mesh,
+            Some((mesh, key.tier)),
+            source,
+            batch,
+            material,
+            pipelines,
+            |candidate| {
+                if candidate == key {
+                    self.demand_directional([key]);
+                }
+            },
+        )?;
+        (ready.key == key && ready.certificate.indices == tier.indices).then_some(draw)
+    }
+
     pub fn new(budget: DedicatedGpuBudget) -> Self {
         Self {
             budget,

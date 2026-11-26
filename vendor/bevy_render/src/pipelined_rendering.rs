@@ -219,6 +219,9 @@ impl Plugin for PipelinedRenderingPlugin {
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
     app_world.resource_scope(|world, main_thread_executor: Mut<MainThreadExecutor>| {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
+            let started = bevy_log::tracing::enabled!(
+                target: "bevy_render::frame_preparation", bevy_log::Level::DEBUG
+            ).then(bevy_platform::time::Instant::now);
             // we use a scope here to run any main thread tasks that the render world still needs to run
             // while we wait for the render world to be received.
             let render_app = {
@@ -232,11 +235,19 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                     .unwrap()
             };
             if let Some(mut render_app) = render_app {
+                let received = started.map(|_| bevy_platform::time::Instant::now());
                 #[cfg(feature = "trace")]
                 let _span = bevy_log::info_span!("extract_render_world").entered();
                 render_app.extract(world);
 
                 render_channels.send_blocking(render_app);
+                if let Some((started, received)) = started.zip(received) {
+                    let frame = world.get_resource::<bevy_diagnostic::FrameCount>().map(|frame| frame.0);
+                    bevy_log::debug!(target: "bevy_render::frame_preparation", ?frame,
+                        wait_us = received.duration_since(started).as_micros() as u64,
+                        extract_handoff_us = received.elapsed().as_micros() as u64,
+                        "render world handoff");
+                }
             } else {
                 // Renderer thread panicked
                 world.write_message(AppExit::error());

@@ -27,7 +27,7 @@ pub use ranges::{StaticMeshInstanceRange, StaticMeshRangeFrontier, StaticMeshRan
 pub(super) use ranges::{extract_ranges, prepare_ranges};
 
 use super::*;
-use bevy_camera::visibility::NoAutoAabb;
+use bevy_camera::visibility::{GpuFrustumCandidate, NoAutoAabb, NoFrustumCulling};
 use bevy_math::Affine3A;
 use bevy_render::dedicated_memory::{DedicatedGpuBudget, DedicatedGpuReservation};
 use bevy_render::erased_render_asset::ErasedRenderAssets;
@@ -497,6 +497,7 @@ pub(super) struct StockModelRows<'a> {
 
 struct Group {
     aabb: Option<Aabb>,
+    gpu_frustum_candidate: bool,
     local_policy_scale: OnceLock<f64>,
     // Allocate a witness only for observers of these exact prepared rows.
     depth_generation: OnceLock<Arc<()>>,
@@ -876,6 +877,11 @@ impl StaticMeshInstanceBuffers {
         })
     }
 
+    pub(super) fn gpu_frustum_bounds(&self, entity: MainEntity) -> Option<(&Aabb, &Affine3A)> {
+        let group = self.groups.get(&entity)?;
+        group.gpu_frustum_candidate.then_some((group.aabb.as_ref()?, &group.source.model.transform))
+    }
+
     pub(super) fn bind_model_metadata(
         &mut self,
         pipeline: &MeshPipeline,
@@ -962,6 +968,8 @@ type StaticSourceQuery = (
     Has<NotShadowReceiver>,
     Has<TransmittedShadowReceiver>,
     Option<Read<MeshTag>>,
+    Has<GpuFrustumCandidate>,
+    Has<NoFrustumCulling>,
 );
 
 type ChangedStaticSource = Or<(
@@ -973,6 +981,8 @@ type ChangedStaticSource = Or<(
     Changed<NotShadowReceiver>,
     Changed<TransmittedShadowReceiver>,
     Changed<MeshTag>,
+    Changed<GpuFrustumCandidate>,
+    Changed<NoFrustumCulling>,
 )>;
 
 #[derive(bevy_ecs::system::SystemParam)]
@@ -986,6 +996,8 @@ pub(super) struct StaticSourceChanges<'w, 's> {
     removed_no_shadow: RemovedComponents<'w, 's, NotShadowReceiver>,
     removed_transmitted: RemovedComponents<'w, 's, TransmittedShadowReceiver>,
     removed_tag: RemovedComponents<'w, 's, MeshTag>,
+    removed_gpu_frustum_candidate: RemovedComponents<'w, 's, GpuFrustumCandidate>,
+    removed_no_frustum: RemovedComponents<'w, 's, NoFrustumCulling>,
     removed_sources: Local<'s, EntityHashSet>,
 }
 
@@ -1002,7 +1014,9 @@ impl StaticSourceChanges<'_, '_> {
                 .chain(self.removed_transform.read())
                 .chain(self.removed_no_shadow.read())
                 .chain(self.removed_transmitted.read())
-                .chain(self.removed_tag.read()),
+                .chain(self.removed_tag.read())
+                .chain(self.removed_gpu_frustum_candidate.read())
+                .chain(self.removed_no_frustum.read()),
         );
         for row in &self.changed {
             self.removed_sources.remove(row.0);
@@ -1052,7 +1066,7 @@ pub(super) fn extract(
             retired.enqueue(release_page(pages, page, entity, bytes), &queue);
         }
     }
-    sources.visit(|(entity, instances, aabb, mesh, material, transform, no_shadow, transmitted, tag)| {
+    sources.visit(|(entity, instances, aabb, mesh, material, transform, no_shadow, transmitted, tag, gpu_frustum_candidate, no_frustum)| {
         let entity = MainEntity::from(entity);
         stock_changes.insert(entity);
         let page = instances
@@ -1080,6 +1094,7 @@ pub(super) fn extract(
             Entry::Occupied(mut entry) => {
                 let group = entry.get_mut();
                 group.aabb = aabb.copied();
+                group.gpu_frustum_candidate = gpu_frustum_candidate && !no_frustum;
                 if group.source.mesh != source.mesh || group.source.material != source.material {
                     role_changed(entity);
                 }
@@ -1107,6 +1122,7 @@ pub(super) fn extract(
                 retain_page(pages, page, instances);
                 entry.insert(Group {
                     aabb: aabb.copied(),
+                    gpu_frustum_candidate: gpu_frustum_candidate && !no_frustum,
                     local_policy_scale: OnceLock::new(),
                     depth_generation: OnceLock::new(),
                     shadow_scale: scales.as_deref_mut().map_or(0., |s| {
@@ -1599,6 +1615,7 @@ mod tests {
             entity,
             Group {
                 aabb: None,
+                gpu_frustum_candidate: false,
                 local_policy_scale: OnceLock::new(),
                 depth_generation: OnceLock::new(),
                 shadow_scale: 0.,
@@ -1701,6 +1718,7 @@ mod tests {
         };
         let mut group = Group {
             aabb: None,
+            gpu_frustum_candidate: false,
             local_policy_scale: OnceLock::new(),
             depth_generation: OnceLock::new(),
             shadow_scale: 0.,

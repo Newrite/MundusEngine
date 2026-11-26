@@ -43,3 +43,12 @@ adapter. Keep generated captures and reports under the ignored `artifacts/`.
   packed raster across mixed tiers. [Mixed-tier fixture](tile_mixed/README.md)
 - [static_sun_overlay.rs](static_sun_overlay.rs) compares retained static
   command encoding with the stock C2 and C3 shadow path.
+
+## Static G-buffer validation
+
+- [static_color_lod.rs](static_color_lod.rs) verifies a resident mesh and
+  material swap across deferred phases without changing the static scene owner.
+  Run `static_color_lod opaque` and `static_color_lod mask`, then repeat with
+  `MUNDUS_STATIC_GPU_SCENE=direct`. The fixture requires a Vulkan adapter with
+  pipeline statistics. Camera pixels check geometry, color and alpha coverage.
+  A hardware query identifies the phase that issued the masked fragments.

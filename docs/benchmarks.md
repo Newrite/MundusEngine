@@ -71,6 +71,10 @@ Count mesh publication and texture acknowledgements in both samples. Record
 actual display intervals with PresentMon and match its QPC clock to the
 frame timeline. Compare emitted instance and index counts alongside elapsed
 time so a visibility or LOD difference remains visible in the result.
+Use `bevy_render::frame_preparation=debug` for the visibility extraction,
+render-world handoff and render schedule stage timings. An additional run with
+`MUNDUS_STATIC_GPU_SCENE=cpu-visibility` isolates CPU frustum admission while
+retaining counted indirect submission and the same placement and LOD policy.
 
 For a vegetation LOD comparison, keep the Original and Expanded authoring roots fixed across both cooks and verify the packed placement population. Keep the Continental's 100 m and 250 m bands fixed. Capture representative distances and opposing headings, and use a separate moving-sun run to compare caster coverage and update cost. Record routine pacing separately from GPU timing and fragment probes. [Main-view alpha samples](lighting/validation/alpha-mask.md) · [Directional shadow samples](lighting/validation/directional/shadow-mask-fragments.md)
 

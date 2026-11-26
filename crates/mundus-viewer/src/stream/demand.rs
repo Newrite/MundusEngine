@@ -290,10 +290,6 @@ impl PlacementDemand {
         self.samples.is_some()
     }
 
-    pub(super) fn binding_eye_changed(&self) -> bool {
-        self.last_eye_change == Some(self.application_frame)
-    }
-
     pub(super) fn outside_binding_views(&self, bounds: [Vec3; 2], motion: (f64, f64)) -> bool {
         [&self.main_volume, &self.mirror_volume]
             .into_iter()

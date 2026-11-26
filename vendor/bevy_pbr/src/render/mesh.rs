@@ -1,6 +1,8 @@
 mod static_instances;
 pub(crate) mod deferred_static;
-pub use deferred_static::{StaticColorLod, StaticColorLods, StaticGpuSceneBudget};
+pub use deferred_static::{
+    StaticColorLod, StaticColorLods, StaticGpuSceneBudget, resident_static_culling_supported,
+};
 pub(crate) use deferred_static::{StaticColorSceneEnabled, StaticGpuSceneEnabled};
 mod shadow_lods;
 mod paired_cards;
@@ -26,7 +28,7 @@ pub(crate) use masked_shadow::supported_raster as supported_shadow_raster;
 pub use paired_cards::{
     PairedIndexCertificate, PairedIndexSource, PairedShadowCards, PairedShadowView,
 };
-pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
+pub use shadow_lods::{AuthoredOpaqueShadowTier, ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use compact_shadow::CompactShadowDrawKind;
 pub(crate) use shadow_lods::{
     AuthoredOpaqueShadowFamily, DirectionalDraw, DirectionalGeometry, DirectionalIndexStream,
@@ -5025,6 +5027,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
         SRes<FrameCount>,
         Option<SRes<super::directional_shadow_source::StaticShadowPlans>>,
         Option<SRes<gpu_preprocessing::BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
+        Option<SRes<DirectionalCasterContent>>,
     );
     type ViewQuery = (Entity, Has<PreprocessBindGroups>, Has<NoIndirectDrawing>);
     type ItemQuery = ();
@@ -5033,7 +5036,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
         item: &Shadow,
         (view, preprocess, direct): ROQueryItem<Self::ViewQuery>,
         _: Option<()>,
-        (params, lods, materials, cards, prepared, packet, compact, probe, frame, static_depth, instance_buffers): SystemParamItem<'w, '_, Self::Param>,
+        (params, lods, materials, cards, prepared, packet, compact, probe, frame, static_depth, instance_buffers, caster_history): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         if let Some(packet) = packet
@@ -5097,11 +5100,15 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                     && !static_group
                     && item.bin_key.asset_id == source.untyped()
                     && let (Some(lods), Some(material)) = (lods.as_deref(), material)
-                    && material.prepared.is_some_and(|prepared| prepared.properties.alpha_mode == AlphaMode::Opaque)
+                    && let Some(prepared) = material.prepared
+                    && prepared.properties.alpha_mode == AlphaMode::Opaque
                     && let Some(geometry) = lods.opaque_singleton_replacement(
                         view, source, meshes, allocator,
                         || mesh_instances.owned_world_from_local(item.main_entity(), instance_buffers.as_deref())
                             .map(|pose| static_instances::scale_bound(&pose.into())),
+                        |mesh, tier| compact.filter(|_| caster_history.is_none()).and_then(|owner| owner.select_authored_opaque(
+                            view, source, mesh, &item.batch_set_key, prepared, pipelines, tier,
+                        )),
                     )
                 {
                     return Some(geometry);

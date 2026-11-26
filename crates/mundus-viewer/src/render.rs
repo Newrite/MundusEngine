@@ -15,7 +15,7 @@ use bevy::{
     asset::embedded_asset,
     camera::{
         Exposure, Hdr, RenderTarget,
-        visibility::{NoFrustumCulling, RenderLayers},
+        visibility::{GpuFrustumView, NoFrustumCulling, RenderLayers},
     },
     core_pipeline::prepass::{DeferredPrepass, DepthPrepass},
     light::{Atmosphere, AtmosphereEnvironmentMapLight, atmosphere::ScatteringMedium},
@@ -24,6 +24,7 @@ use bevy::{
     render::{
         ExtractSchedule, RenderApp,
         render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat, TextureUsages},
+        renderer::{RenderAdapter, RenderDevice},
         view::{DebandDither, NoIndirectDrawing, Tonemapping},
     },
     shader::ShaderRef,
@@ -195,6 +196,8 @@ fn setup(
     viewport_depth: Option<Res<viewport_depth::ViewportDepth>>,
     settings: Option<ResMut<EguiGlobalSettings>>,
     exterior: Res<ExteriorView>,
+    device: Option<Res<RenderDevice>>,
+    adapter: Option<Res<RenderAdapter>>,
     mut scattering: ResMut<Assets<ScatteringMedium>>,
 ) {
     let size = window.physical_size().max(UVec2::ONE);
@@ -248,6 +251,12 @@ fn setup(
         DebandDither::Disabled,
         NoIndirectDrawing,
     ));
+    if stream.static_mesh_batch_deferred
+        && let (Some(device), Some(adapter)) = (device, adapter)
+        && bevy::pbr::resident_static_culling_supported(&device, &adapter)
+    {
+        main_eye.insert(GpuFrustumView);
+    }
     if let Some(mut settings) = settings {
         settings.auto_create_primary_context = false;
     }

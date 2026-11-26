@@ -380,6 +380,7 @@ fn recheck_current(
         &super::Frustum,
         Option<&super::RenderLayers>,
         Has<super::NoCpuCulling>,
+        Has<super::GpuFrustumView>,
         Option<&CpuVisibilitySelection>,
         Option<&CpuVisibilityScopes>,
         &mut super::VisibleEntities,
@@ -394,7 +395,7 @@ fn recheck_current(
     >,
     ranges: Option<Res<super::VisibleEntityRanges>>,
 ) -> bool {
-    let Ok((camera, frustum, layers, no_cpu_culling, selection, scopes, mut visible)) =
+    let Ok((camera, frustum, layers, no_cpu_culling, gpu_frustum, selection, scopes, mut visible)) =
         views.get_mut(eye)
     else {
         return false;
@@ -407,6 +408,7 @@ fn recheck_current(
         frustum,
         mask: layers.unwrap_or_default(),
         no_cpu_culling,
+        gpu_frustum,
         ranges: ranges.as_deref(),
     };
     visible.clear_all();
@@ -452,6 +454,7 @@ fn recheck_members(
         &super::Frustum,
         Option<&super::RenderLayers>,
         Has<super::NoCpuCulling>,
+        Has<super::GpuFrustumView>,
         Option<&CpuVisibilitySelection>,
         Option<&CpuVisibilityScopes>,
         &mut super::VisibleEntities,
@@ -466,7 +469,7 @@ fn recheck_members(
     >,
     ranges: Option<Res<super::VisibleEntityRanges>>,
 ) -> Option<usize> {
-    let (camera, frustum, layers, no_cpu_culling, flat, scopes, mut visible) =
+    let (camera, frustum, layers, no_cpu_culling, gpu_frustum, flat, scopes, mut visible) =
         views.get_mut(eye).ok()?;
     if !camera.is_active {
         return None;
@@ -483,6 +486,7 @@ fn recheck_members(
         frustum,
         mask: layers.unwrap_or_default(),
         no_cpu_culling,
+        gpu_frustum,
         ranges: ranges.as_deref(),
     };
     let mut additions = super::TypeIdHashMap::default();
@@ -504,6 +508,7 @@ fn restore_cpu_candidates(
         &super::Frustum,
         Option<&super::RenderLayers>,
         Has<super::NoCpuCulling>,
+        Has<super::GpuFrustumView>,
         Option<&mut CpuVisibilitySelection>,
         Option<&mut CpuVisibilityScopes>,
         &mut super::VisibleEntities,
@@ -517,7 +522,7 @@ fn restore_cpu_candidates(
     >,
     ranges: Option<Res<super::VisibleEntityRanges>>,
 ) -> Option<CpuVisibilitySelectionStats> {
-    let (camera, frustum, layers, no_cpu_culling, mut flat, mut scopes, mut visible) =
+    let (camera, frustum, layers, no_cpu_culling, gpu_frustum, mut flat, mut scopes, mut visible) =
         views.get_mut(eye).ok()?;
     let selection = match key {
         Some(key) => scopes.as_deref_mut()?.selected.get_mut(&key)?,
@@ -532,6 +537,7 @@ fn restore_cpu_candidates(
         frustum,
         mask: layers.unwrap_or_default(),
         no_cpu_culling,
+        gpu_frustum,
         ranges: ranges.as_deref(),
     };
     let mut additions = super::TypeIdHashMap::default();
@@ -649,9 +655,9 @@ mod tests {
         Camera,
         primitives::{Aabb, Frustum, Sphere},
         visibility::{
-            InheritedVisibility, NoCpuCulling, NoFrustumCulling, RenderLayers, ViewVisibility,
-            VisibilityClass, VisibilityRange, VisibleEntities, VisibleEntityRanges,
-            check_visibility_cpu_culling, mark_newly_hidden_entities_invisible,
+            GpuFrustumCandidate, GpuFrustumView, InheritedVisibility, NoCpuCulling, NoFrustumCulling,
+            RenderLayers, ViewVisibility, VisibilityClass, VisibilityRange, VisibleEntities,
+            VisibleEntityRanges, check_visibility_cpu_culling, mark_newly_hidden_entities_invisible,
             reset_view_visibility,
         },
     };
@@ -727,6 +733,57 @@ mod tests {
                 .chain(),
         );
         schedule
+    }
+
+    #[test]
+    fn resident_gpu_candidates_keep_layers_and_scope_without_camera_frustum_transitions() {
+        let mut world = World::new();
+        let resident = camera(&mut world);
+        let stock = camera(&mut world);
+        let outside = Aabb::from_min_max(
+            Vec3::new(4.0, -0.1, 0.1),
+            Vec3::new(5.0, 0.1, 0.2),
+        );
+        let retained = candidate(
+            &mut world,
+            (GpuFrustumCandidate, ManagedVisibilityCandidate, outside),
+        );
+        let excluded = candidate(
+            &mut world,
+            (GpuFrustumCandidate, ManagedVisibilityCandidate, outside),
+        );
+        let other_layer = candidate(
+            &mut world,
+            (GpuFrustumCandidate, RenderLayers::layer(1), outside),
+        );
+        let hidden = candidate(&mut world, (GpuFrustumCandidate, outside));
+        world.entity_mut(hidden).insert(InheritedVisibility::HIDDEN);
+        world.entity_mut(resident).insert((
+            GpuFrustumView,
+            CpuVisibilitySelection::new([retained]),
+        ));
+
+        let mut schedule = schedule();
+        schedule.run(&mut world);
+        visible(&world, resident, vec![retained]);
+        visible(&world, stock, vec![]);
+
+        let moved = Frustum(ViewFrustum::from_clip_from_world(&Mat4::from_translation(
+            Vec3::new(-4.5, 0.0, 0.0),
+        )));
+        world.entity_mut(resident).insert(moved);
+        world.entity_mut(stock).insert(moved);
+        schedule.run(&mut world);
+        visible(&world, resident, vec![retained]);
+        visible(&world, stock, vec![retained, excluded]);
+
+        world
+            .entity_mut(resident)
+            .insert(CpuVisibilitySelection::new([excluded]));
+        assert!(CpuVisibilityRecovery::restore_current(&mut world, resident));
+        visible(&world, resident, vec![excluded]);
+        visible(&world, stock, vec![retained, excluded]);
+        assert!(world.get::<ViewVisibility>(other_layer).is_some_and(|vis| !vis.get()));
     }
 
     #[test]

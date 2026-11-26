@@ -489,8 +489,20 @@ impl ForestCanopyGeometry {
         }
     }
 
-    pub(super) fn has_resident(&self, fingerprint: &[u8; 32]) -> bool {
-        self.resident.contains_key(fingerprint)
+    pub(super) fn ready_regional(&self, offer: &RegionalCanopyOffer) -> Option<Arc<Resident>> {
+        let resident = self.resident.get(&offer.mesh.fingerprint)?;
+        let published = offer.receipt.backing.lock().unwrap().upgrade()?;
+        (Arc::ptr_eq(resident, &published) && offer.receipt.frame().is_some())
+            .then(|| resident.clone())
+    }
+
+    pub(super) fn ready_pipeline(
+        &self,
+        world: &World,
+    ) -> Option<(CachedRenderPipelineId, RenderPipeline)> {
+        let id = self.pipeline?;
+        let cache = world.get_resource::<PipelineCache>()?;
+        Some((id, cache.get_render_pipeline(id)?.clone()))
     }
 
     pub(super) fn pipeline(

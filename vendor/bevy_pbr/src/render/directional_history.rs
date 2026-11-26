@@ -61,8 +61,8 @@ impl DirectionalDepthWrite {
             .as_ref()
             .and_then(|casters| casters.get(&entity))
             .is_some_and(|family| {
-                family.iter().any(|&(_, mesh, _)| mesh == old)
-                    && family.iter().any(|&(_, mesh, _)| mesh == new)
+                family.iter().any(|tier| tier.mesh == Some(old))
+                    && family.iter().any(|tier| tier.mesh == Some(new))
             })
     }
 }

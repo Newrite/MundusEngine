@@ -22,7 +22,7 @@ use bevy_app::{App, Plugin, PostStartup, PostUpdate};
 use bevy_asset::{AssetEvent, AssetEventSystems, AssetId, Assets};
 use bevy_camera::{
     primitives::Frustum,
-    visibility::{self, RenderLayers, VisibleEntities},
+    visibility::{self, GpuFrustumView, RenderLayers, VisibleEntities},
     Camera, Camera2d, Camera3d, CameraMainTextureUsages, CameraOutputMode, CameraUpdateSystems,
     ClearColor, ClearColorConfig, CompositingSpace, Exposure, Hdr, ManualTextureViewHandle,
     MsaaWriteback, NormalizedRenderTarget, Projection, RenderTarget, RenderTargetInfo, Viewport,
@@ -471,6 +471,7 @@ pub struct ExtractedCamera {
 }
 
 pub fn extract_cameras(
+    frame: Extract<Option<Res<bevy_diagnostic::FrameCount>>>,
     mut commands: Commands,
     mut main_pass_formats: ResMut<CameraMainPassTextureFormats>,
     query: Extract<
@@ -493,6 +494,7 @@ pub fn extract_cameras(
                 Option<&RenderLayers>,
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
+                Has<GpuFrustumView>,
             ),
         )>,
     >,
@@ -507,6 +509,10 @@ pub fn extract_cameras(
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     extracted_swap_chains: Query<(MainEntity, &ExtractedWindow)>,
 ) {
+    let started = bevy_log::tracing::enabled!(
+        target: "bevy_render::frame_preparation", bevy_log::Level::DEBUG
+    ).then(bevy_platform::time::Instant::now);
+    let mut roster = 0;
     main_pass_formats.clear();
     let primary_window = primary_window.iter().next();
     type ExtractedCameraComponents = (
@@ -519,6 +525,7 @@ pub fn extract_cameras(
         Projection,
         NoIndirectDrawing,
         ViewUniformOffset,
+        GpuFrustumView,
     );
 
     for (
@@ -540,6 +547,7 @@ pub fn extract_cameras(
             render_layers,
             projection,
             no_indirect_drawing,
+            gpu_frustum,
         ),
     ) in query.iter()
     {
@@ -581,6 +589,7 @@ pub fn extract_cameras(
                 };
 
             for (visibility_class, visible_mesh_entities) in visible_entities.entities.iter() {
+                roster += visible_mesh_entities.len();
                 let render_view_visible_entities = render_visible_entities_cpu_culling
                     .classes
                     .entry(*visibility_class)
@@ -688,6 +697,11 @@ pub fn extract_cameras(
                 commands.remove::<Projection>();
             }
 
+            if gpu_frustum {
+                commands.insert(GpuFrustumView);
+            } else {
+                commands.remove::<GpuFrustumView>();
+            }
             if no_indirect_drawing
                 || !matches!(
                     gpu_preprocessing_support.max_supported_mode,
@@ -699,6 +713,11 @@ pub fn extract_cameras(
                 commands.remove::<NoIndirectDrawing>();
             }
         };
+    }
+    if let Some(started) = started {
+        let frame = frame.as_ref().map(|frame| frame.0);
+        bevy_log::debug!(target: "bevy_render::frame_preparation",
+            ?frame, roster, cpu_us = started.elapsed().as_micros() as u64, "extract camera visibility");
     }
 }
 

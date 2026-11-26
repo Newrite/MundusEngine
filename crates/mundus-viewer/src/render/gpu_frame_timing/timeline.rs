@@ -3,6 +3,7 @@ use super::writer::Job;
 use crate::route::TerrainFlightRoute;
 use bevy::pbr::StaticMeshUploadStats;
 use bevy::{app::MainScheduleOrder, ecs::schedule::ScheduleLabel, prelude::*};
+use bevy::render::{Render, RenderApp, RenderSystems};
 use std::{
     io::{self, Write},
     num::NonZeroU64,
@@ -137,6 +138,56 @@ pub(super) fn install(
     })
     .add_systems(First, game_first)
     .add_systems(FlightAfterLast, game_after_last);
+
+    if bevy::log::tracing::enabled!(target: "bevy_render::frame_preparation", bevy::log::Level::DEBUG) {
+        use RenderSystems::{
+            CreateViews, ExtractCommands, PhaseSort, Prepare, PrepareAssets, PrepareBindGroups,
+            PrepareViews, Queue, Specialize,
+        };
+        app.sub_app_mut(RenderApp)
+            .init_resource::<Preparation>()
+            .add_systems(Render, (
+                start_preparation.before(ExtractCommands),
+                preparation_mark::<0>.after(ExtractCommands).before(PrepareAssets),
+                preparation_mark::<1>.after(CreateViews).before(Specialize),
+                preparation_mark::<2>.after(Specialize).before(PrepareViews),
+                preparation_mark::<3>.after(PrepareViews).before(Queue),
+                preparation_mark::<4>.after(Queue).before(PhaseSort),
+                preparation_mark::<5>.after(PhaseSort).before(Prepare),
+                preparation_mark::<6>.after(PrepareBindGroups).before(RenderSystems::Render),
+                report_preparation.after(Prepare).after(bevy::pbr::PrepareDirectionalGpuScene)
+                    .after(preparation_mark::<6>).before(RenderSystems::Render),
+            ));
+    }
+}
+
+#[derive(Default, Resource)]
+struct Preparation {
+    previous: Option<Instant>,
+    elapsed: [u64; 7],
+}
+
+fn start_preparation(mut preparation: ResMut<Preparation>) {
+    preparation.previous = Some(Instant::now());
+}
+
+fn preparation_mark<const INDEX: usize>(mut preparation: ResMut<Preparation>) {
+    let now = Instant::now();
+    if let Some(previous) = preparation.previous.replace(now) {
+        preparation.elapsed[INDEX] = now.duration_since(previous).as_micros() as u64;
+    }
+}
+
+fn report_preparation(
+    frame: Res<bevy::diagnostic::FrameCount>,
+    preparation: Res<Preparation>,
+) {
+    let [apply_us, asset_mesh_and_create_views_us, specialize_us, prepare_views_us, queue_us, phase_sort_us, prepare_resources_us] =
+        preparation.elapsed;
+    let before_render_us = preparation.previous.map_or(0, |at| at.elapsed().as_micros() as u64);
+    debug!(target: "bevy_render::frame_preparation",
+        frame = frame.0, apply_us, asset_mesh_and_create_views_us, specialize_us, prepare_views_us,
+        queue_us, phase_sort_us, prepare_resources_us, before_render_us, "render preparation stages");
 }
 
 fn game_first(mut game: ResMut<GameTimeline>) {

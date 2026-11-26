@@ -32,7 +32,7 @@ use bevy::{
     app::AppExit,
     asset::{AssetEvent, RenderAssetUsages},
     mesh::{Indices, VertexAttributeValues, skinning::SkinnedMeshInverseBindposes},
-    pbr::{MAX_JOINTS, PairedIndexCertificate, PairedIndexSource},
+    pbr::{AuthoredOpaqueShadowTier, MAX_JOINTS, PairedIndexCertificate, PairedIndexSource},
     prelude::*,
     render::{
         MainWorld,
@@ -577,32 +577,63 @@ impl MeshStream {
         }
     }
 
-    /// Export each currently drawable stock family once. Forest packet allocations have
-    /// their own source authority and never participate in this authored-tier selection.
-    pub(crate) fn resident_opaque_shadow_families(
+    /// Export authored alternatives for each currently drawable opaque stock family.
+    /// Forest packet allocations have their own source authority.
+    pub(crate) fn opaque_shadow_families(
         &self,
-        families: &mut Vec<Vec<(usize, AssetId<Mesh>, f32)>>,
+        families: &mut Vec<Vec<AuthoredOpaqueShadowTier>>,
         compact_sources_only: bool,
     ) {
         let mut previous = None;
         let mut count = 0;
+        let mut resident = Vec::new();
         for tier in self.live.keys() {
             if previous == Some(tier.slot) || tier.slot >= self.index.meshes.len() {
                 continue;
             }
             previous = Some(tier.slot);
+            if self.has_binding_materials(tier.slot) {
+                continue;
+            }
+            let asset = &self.index.meshes[tier.slot];
+            if asset.lods.len() < 2 {
+                continue;
+            }
+            resident.clear();
+            self.collect_resident_shadow_levels(tier.slot, &mut resident);
+            if compact_sources_only {
+                resident
+                    .retain(|(_, mesh, _)| self.compact_shadow_source_generation(*mesh).is_some());
+            }
+            if resident.is_empty() || compact_sources_only && resident.len() < 2 {
+                continue;
+            }
             if families.len() == count {
                 families.push(Vec::new());
             }
             let levels = &mut families[count];
             levels.clear();
-            self.collect_resident_shadow_levels(tier.slot, levels);
-            if compact_sources_only {
-                levels.retain(|(_, mesh, _)| self.compact_shadow_source_generation(*mesh).is_some());
-            }
-            if levels.len() >= 2 {
-                count += 1;
-            }
+            levels.extend(
+                asset
+                    .lods
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter_map(|(level, lod)| {
+                        let mesh = resident
+                            .iter()
+                            .find_map(|&(current, mesh, _)| (current == level).then_some(mesh));
+                        (mesh.is_some() || !compact_sources_only).then_some(
+                            AuthoredOpaqueShadowTier {
+                                level,
+                                mesh,
+                                error: lod.error,
+                                indices: lod.indices,
+                            },
+                        )
+                    }),
+            );
+            count += 1;
         }
         families.truncate(count);
     }

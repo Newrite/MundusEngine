@@ -45,9 +45,11 @@ confirmed near coverage and the current render bindings.
   and authored detail.
 - [binding.rs](binding.rs) wakes page binding work when the camera leaves its
   neighborhood, an input mesh or material changes, or the source or forest
-  coverage changes. Resource selection uses conservative bounds with a tighter
-  neighborhood than streaming demand. Actual visibility uses the live render
-  views. A sleeping page continues contributing its current mesh LOD offers.
+  coverage changes. At an unchanged position and lens, a new heading replays
+  only mesh groups whose current selection depends on a projected footprint.
+  Each page keeps the detail offers from its other groups. Resource selection
+  uses conservative bounds with a tighter neighborhood than streaming demand.
+  Actual visibility uses the live render views.
 - [forest_source.rs](forest_source.rs) identifies source draws and residual
   coverage from current placement pages. [Source tests](forest_source/README.md)
   [forest_projection.rs](forest_projection.rs) coordinates forest coverage,

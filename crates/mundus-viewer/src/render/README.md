@@ -37,13 +37,13 @@ participate in a coverage transaction. The stock draw also binds a local
 vertex stream and a separate model group. Enabling Bevy's indirect mode on
 the camera would feed representative entities to preprocessing and bypass the
 direct row, LOD and coverage contracts. `NoIndirectDrawing` keeps those
-contracts active for stock passes. The main deferred queue sends ordinary
-static groups to a separate model-owned lane after coarse view visibility and
-pipeline specialization. That lane has no stock preprocessing rows. The queue
-feeds membership changes directly to the submission owner. A visibility
-change can deactivate and restore an external entry without reclassifying
-its cached bin. Material, geometry, coverage and view pipeline changes
-invalidate that entry through the same queue.
+contracts active for stock passes. The main deferred queue sends eligible
+static groups to a separate model-owned lane after layer, inherited visibility,
+forest coverage and pipeline checks. That lane has no stock preprocessing
+rows. On a supported main view its roster remains admitted across camera
+frustum changes. The queue feeds eligibility changes directly to the
+submission owner. Material, geometry, coverage and view pipeline changes
+refresh the affected entries through the same queue.
 [Stock preprocessing](../../../../vendor/bevy_pbr/src/render/mesh_preprocess.wesl) · [Stock arguments](../../../../vendor/bevy_pbr/src/render/build_indirect_params.wesl)
 
 Extending Bevy's preprocessing could reuse its visibility and depth pyramid
@@ -52,11 +52,12 @@ representations decoupled from extracted entities, and shared model and metadata
 bindings. Reusing Mundus's page storage avoids expanding each placement into
 an extracted Bevy entity and copying complete model rows per view. Its main
 G-buffer reads compact visible row indices through an instance vertex stream.
-Compute tests resident geometry bounds against the raster view and emits
-nonempty indexed commands into runs with compatible pipeline, material group,
-model and metadata binding, vertex slab, index slab and index format. Each
-group uses one counted multidraw call. Jobs keep their slots across view
-visibility changes while their model and geometry dependencies stay valid.
+Compute first rejects conservative batch bounds and then tests the selected
+representation's rows against the raster view. It emits nonempty indexed
+commands into runs that share the pipeline, material group, model and metadata
+binding, vertex slab, index slab and index format. Each run uses one counted
+multidraw call. Jobs keep their slots while their model and geometry
+dependencies stay valid.
 A per-view bitset enables jobs for culling independently of their geometry
 and instance ranges. Hidden slots can be released when a dependency changes
 or the shared memory budget needs space. Buffer growth preserves mesh slab
@@ -68,10 +69,12 @@ The view shares its visible-row output across groups that read the same
 model slab. Material descriptors are resolved by the group's current slab ID.
 
 Pending, unsupported or budget-refused groups use their registered draw
-commands with the same resident model rows. Forest coverage transactions
-retain their direct witnesses and physical receipts. Portals and reflections
-keep their own color queues. Set `MUNDUS_STATIC_GPU_SCENE=direct` before
-launch for the pooled-direct G-buffer and directional shadow control.
+commands with the same resident model rows. Direct fallbacks for the resident
+roster test the batch bounds on the CPU. Forest coverage transactions retain
+their direct witnesses and physical receipts. Portals and reflections keep
+their own color queues. Set `MUNDUS_STATIC_GPU_SCENE=cpu-visibility` to use
+the CPU frustum with counted indirect submission. Set it to `direct` for the
+pooled-direct G-buffer and directional shadow control.
 
 ### Directional submission
 

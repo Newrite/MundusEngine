@@ -244,12 +244,25 @@ fn far_opaque_family_requires_current_vfs_tiers_and_withdraws_on_a_mesh_edit() {
     let coarse = meshes.handle("test", 2).unwrap();
     let fine = meshes.handle("test", 0).unwrap();
     let mut families = Vec::new();
-    meshes.resident_opaque_shadow_families(&mut families);
-    assert_eq!(families, [vec![(2, coarse, 0.2), (0, fine, 0.)]]);
+    meshes.opaque_shadow_families(&mut families, true);
+    let certified = families[0]
+        .iter()
+        .map(|tier| (tier.level, tier.mesh, tier.error))
+        .collect::<Vec<_>>();
+    assert_eq!(certified, [(2, Some(coarse), 0.2), (0, Some(fine), 0.)]);
+
+    let evicted = meshes.live.remove(&Tier { slot: 0, level: 2 }).unwrap();
+    meshes.retire(evicted, "test");
+    meshes.opaque_shadow_families(&mut families, false);
+    assert_eq!(families[0].len(), 3);
+    assert_eq!(families[0][0].mesh, None);
+    assert_eq!(families[0].last().unwrap().mesh, Some(fine));
 
     meshes.taint_authored_mesh(fine);
-    meshes.resident_opaque_shadow_families(&mut families);
-    assert!(families.is_empty());
+    for compact_sources_only in [true, false] {
+        meshes.opaque_shadow_families(&mut families, compact_sources_only);
+        assert!(families.is_empty());
+    }
 }
 
 impl MeshStream {

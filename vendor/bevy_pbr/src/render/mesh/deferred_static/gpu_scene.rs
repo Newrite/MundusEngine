@@ -2,6 +2,7 @@
 use super::color_lods::{self, ColorLodPipeline, ExtractedColorLods};
 use super::*;
 use bevy_app::App;
+use bevy_camera::{primitives::Frustum, visibility::GpuFrustumView};
 use bevy_ecs::entity::EntityHashMap;
 use bevy_render::{
     Render, RenderStartup, RenderSystems,
@@ -38,6 +39,10 @@ struct CullJob {
     test_frustum: u32,
     bindings: [u32; 2],
     _pad: [u32; 2],
+    group_center: [f32; 3],
+    test_group: u32,
+    group_half_extents: [f32; 3],
+    _group_pad: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -172,6 +177,7 @@ impl<'w> Candidate<'w> {
         phase: usize,
         geometry: &IndexedGeometry,
         selected: Option<ColorLodPipeline>,
+        resident_frustum: bool,
     ) -> Option<Self> {
         let model = sources.models.stock_rigid_model(entity, source)?;
         let metadata = if selected.is_some() {
@@ -179,6 +185,22 @@ impl<'w> Candidate<'w> {
         } else {
             None
         };
+        let mut job = geometry.job;
+        if resident_frustum
+            && let Some((aabb, pose)) = sources.models.gpu_frustum_bounds(entity)
+        {
+            // The representative bounds cover all instance poses and authored tiers.
+            // Transform to a conservative world-space box for a cheap group reject.
+            let center = pose.transform_point3a(aabb.center);
+            let half = pose.matrix3.x_axis.abs() * aabb.half_extents.x
+                + pose.matrix3.y_axis.abs() * aabb.half_extents.y
+                + pose.matrix3.z_axis.abs() * aabb.half_extents.z;
+            if center.is_finite() && half.is_finite() && half.min_element() >= 0.0 {
+                job.group_center = center.to_array();
+                job.group_half_extents = half.to_array();
+                job.test_group = 1;
+            }
+        }
         Some(Self {
             key: RunKey {
                 page: model.buffer.id(),
@@ -203,7 +225,7 @@ impl<'w> Candidate<'w> {
                     selected.map_or(u32::MAX, |chosen| u32::from(chosen.material.slot.0)),
                     metadata.map_or(u32::MAX, |(_, index)| index),
                 ],
-                ..geometry.job
+                ..job
             },
             page: model.buffer,
             model: model.binding,
@@ -291,6 +313,35 @@ pub(crate) fn install(app: &mut App) {
         );
 }
 
+fn supports_indirect(device: &RenderDevice, adapter: &RenderAdapter) -> bool {
+    let limits = device.limits();
+    device.features().contains(
+        WgpuFeatures::INDIRECT_FIRST_INSTANCE
+            | WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT
+            | WgpuFeatures::IMMEDIATES,
+    )
+        && adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(DownlevelFlags::COMPUTE_SHADERS | DownlevelFlags::INDIRECT_EXECUTION)
+        && limits.max_storage_buffers_per_shader_stage >= 5
+        && limits.max_compute_workgroup_size_x >= WORKGROUP_SIZE
+        && limits.max_compute_invocations_per_workgroup >= WORKGROUP_SIZE
+        && limits.max_compute_workgroups_per_dimension != 0
+        && limits.max_immediate_size >= 4
+        && limits.max_vertex_attributes > ROW_LOCATION
+        && limits.max_vertex_buffers >= 2
+}
+
+/// A deferred camera may keep marked rigid candidates admitted for GPU culling.
+/// The direct and CPU-visibility controls retain the stock camera frustum.
+pub fn resident_static_culling_supported(device: &RenderDevice, adapter: &RenderAdapter) -> bool {
+    !matches!(
+        std::env::var("MUNDUS_STATIC_GPU_SCENE").as_deref().ok(),
+        Some("direct" | "cpu-visibility")
+    ) && supports_indirect(device, adapter)
+}
+
 fn initialize(
     mut commands: Commands,
     device: Res<RenderDevice>,
@@ -302,23 +353,7 @@ fn initialize(
     let limits = device.limits();
     let mode = std::env::var_os("MUNDUS_STATIC_GPU_SCENE");
     let force_direct = mode.as_deref() == Some(std::ffi::OsStr::new("direct"));
-    let indirect = !force_direct
-        && device.features().contains(
-            WgpuFeatures::INDIRECT_FIRST_INSTANCE
-                | WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT
-                | WgpuFeatures::IMMEDIATES,
-        )
-        && adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(DownlevelFlags::COMPUTE_SHADERS | DownlevelFlags::INDIRECT_EXECUTION)
-        && limits.max_storage_buffers_per_shader_stage >= 5
-        && limits.max_compute_workgroup_size_x >= WORKGROUP_SIZE
-        && limits.max_compute_invocations_per_workgroup >= WORKGROUP_SIZE
-        && limits.max_compute_workgroups_per_dimension != 0
-        && limits.max_immediate_size >= 4
-        && limits.max_vertex_attributes > ROW_LOCATION
-        && limits.max_vertex_buffers >= 2;
+    let indirect = !force_direct && supports_indirect(&device, &adapter);
     let direct = device.features().contains(WgpuFeatures::IMMEDIATES)
         && limits.max_immediate_size >= 8
         && !bevy_render::storage_buffers_are_unsupported(&limits);
@@ -570,6 +605,7 @@ fn update_phase<P: StaticDeferredPhase>(
         let Some(sources) = DrawSources::new(world) else {
             return stats;
         };
+        let resident_frustum = world.get::<GpuFrustumView>(eye).is_some();
         if scene.phase_id != Some(phase.identity()) {
             *scene = PhaseScene::default();
             scene.dirty.extend(phase.external_entities());
@@ -755,6 +791,7 @@ fn update_phase<P: StaticDeferredPhase>(
                                 color_pipeline.map_or(P::INDEX, |lod| lod.phase),
                                 geometry,
                                 color_pipeline,
+                                resident_frustum,
                             )
                         })
                 } else {
@@ -1385,12 +1422,25 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
     pass: &mut TrackedRenderPass<'w>,
     bindings: &ViewBindings<'w>,
 ) -> Result<(), DrawError> {
+    let bounds = world.get::<GpuFrustumView>(eye).and_then(|_| {
+        Some((
+            world.get::<Frustum>(eye)?,
+            world.get_resource::<StaticMeshInstanceBuffers>()?,
+        ))
+    });
+    let visible = |&entity: &MainEntity| {
+        bounds.is_none_or(|(frustum, models)| {
+            models.gpu_frustum_bounds(entity).is_none_or(|(aabb, pose)| {
+                frustum.intersects_obb(aabb, pose, true, false)
+            })
+        })
+    };
     let scene = world
         .get_resource::<StaticGpuScene>()
         .and_then(|scene| scene.views.get(&eye))
         .filter(|view| view.active);
     let Some(view) = scene else {
-        return phase.render_external(pass, world, eye, phase.external_entities());
+        return phase.render_external(pass, world, eye, phase.external_entities().filter(visible));
     };
     let cache = world.resource::<PipelineCache>();
     let allocators = world.resource::<MaterialBindGroupAllocators>();
@@ -1454,7 +1504,7 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
                     run.members.len() as u32,
                 );
             } else {
-                for entity in &run.members {
+                for entity in run.members.iter().filter(|entity| visible(entity)) {
                     let slot = scene.members[entity].slot.expect("member owns a run job");
                     let job = run.jobs[slot.index as usize];
                     pass.set_immediates(0, bytemuck::bytes_of(&job.bindings));
@@ -1485,6 +1535,6 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
                 .values()
                 .filter(|run| !run.active && !run.direct_ready)
                 .flat_map(|run| run.members.iter().copied()),
-        ),
+        ).filter(visible),
     )
 }

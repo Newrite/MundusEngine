@@ -66,9 +66,9 @@ use bevy::{
     app::SubApp,
     ecs::query::QueryState,
     pbr::{
-        ExtractedDirectionalLight, LightEntity, PlanarBinding, PlanarShadowFootprints,
-        PlanarWaterCapture, PlanarWaterReceiver, ShadowOverlayView, ShadowView,
-        StaticMeshShadowLods, ViewLightEntities, ViewShadowBindings,
+        AuthoredOpaqueShadowTier, ExtractedDirectionalLight, LightEntity, PlanarBinding,
+        PlanarShadowFootprints, PlanarWaterCapture, PlanarWaterReceiver, ShadowOverlayView,
+        ShadowView, StaticMeshShadowLods, ViewLightEntities, ViewShadowBindings,
     },
     prelude::*,
     render::{
@@ -99,7 +99,7 @@ struct Candidates {
     camera_sun: Option<(Entity, Entity)>,
     assets: Vec<(usize, RigidShadowLevels)>,
     resident: Vec<ResidentAsset>,
-    opaque_families: Vec<Vec<(usize, AssetId<Mesh>, f32)>>,
+    opaque_families: Vec<Vec<AuthoredOpaqueShadowTier>>,
     opaque_families_enabled: bool,
     opaque_families_changed: bool,
     singleton_c3_error_texels: Option<f32>,
@@ -335,7 +335,9 @@ fn extract(
     c.camera_sun = surface
         .as_ref()
         .and_then(|s| Some((s.main_camera, stream.exterior_sun(&pilot.space)?)));
-    let radial = demand.as_ref().is_some_and(|demand| demand.uses_radial_demand());
+    let radial = demand
+        .as_ref()
+        .is_some_and(|demand| demand.uses_radial_demand());
     c.singleton_c3_error_texels = (radial && !c.fixed_main_geometry(3))
         .then_some(c.policy.c3_max_error_texels)
         .flatten();
@@ -350,18 +352,7 @@ fn extract(
         || enabled && (compact_only || assets_changed || pending || was_pending);
     c.opaque_families_enabled = enabled;
     if enabled && c.opaque_families_changed {
-        meshes.resident_opaque_shadow_families(&mut c.opaque_families, compact_only);
-        let mut count = 0;
-        for index in 0..c.opaque_families.len() {
-            if c.opaque_families[index]
-                .iter()
-                .all(|&(_, mesh, _)| meshes.shadow_material(mesh).is_none())
-            {
-                c.opaque_families.swap(count, index);
-                count += 1;
-            }
-        }
-        c.opaque_families.truncate(count);
+        meshes.opaque_shadow_families(&mut c.opaque_families, compact_only);
     } else if !enabled {
         c.opaque_families.clear();
     }

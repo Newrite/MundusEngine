@@ -12,6 +12,10 @@ struct CullJob {
     test_frustum: u32,
     bindings: vec2<u32>,
     _pad: vec2<u32>,
+    group_center: vec3<f32>,
+    test_group: u32,
+    group_half_extents: vec3<f32>,
+    _group_pad: u32,
 }
 
 struct VisibleRow {
@@ -41,6 +45,24 @@ struct Dispatch {
 var<immediate> dispatch: Dispatch;
 
 var<workgroup> visible_count: atomic<u32>;
+var<workgroup> eligible: u32;
+
+fn intersects_group(job: CullJob) -> bool {
+    let world_to_clip = transpose(view.clip_from_world);
+    let w = world_to_clip[3];
+    let frustum = array(w + world_to_clip[0], w - world_to_clip[0],
+        w + world_to_clip[1], w - world_to_clip[1], w - world_to_clip[2]);
+    for (var i = 0u; i < 5u; i++) {
+        let plane = frustum[i];
+        let radius = dot(abs(plane.xyz), job.group_half_extents);
+        let distance = dot(plane.xyz, job.group_center) + plane.w;
+        let margin = 0.001 + 0.000004 * (abs(plane.w) + radius + dot(abs(plane.xyz), abs(job.group_center)));
+        if distance + radius < -margin {
+            return false;
+        }
+    }
+    return true;
+}
 
 fn intersects_frustum(job: CullJob, model: mat3x4<f32>) -> bool {
     let world_to_clip = transpose(view.clip_from_world);
@@ -87,14 +109,18 @@ fn observe_draw(index_count: u32, count: u32) {
 fn cull(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let job_index = dispatch.first_job + workgroup.x;
     let job = jobs[job_index];
-    let visible = atomicLoad(&counts[5u + job_index / 32u]) & (1u << (job_index % 32u));
-    if visible != 0u {
-        for (var offset = lane; offset < job.row_count; offset += 64u) {
-            let row = job.first_row + offset;
-            if job.test_frustum == 0u || intersects_frustum(job, models[row].world_from_local) {
-                let compact = atomicAdd(&visible_count, 1u);
-                visible_rows[job.first_row + compact] = VisibleRow(row, job.bindings.x, job.bindings.y);
-            }
+    if lane == 0u {
+        let visible = atomicLoad(&counts[5u + job_index / 32u]) & (1u << (job_index % 32u));
+        eligible = select(0u, 1u, visible != 0u && (job.test_group == 0u || intersects_group(job)));
+    }
+    if workgroupUniformLoad(&eligible) == 0u {
+        return;
+    }
+    for (var offset = lane; offset < job.row_count; offset += 64u) {
+        let row = job.first_row + offset;
+        if job.test_frustum == 0u || intersects_frustum(job, models[row].world_from_local) {
+            let compact = atomicAdd(&visible_count, 1u);
+            visible_rows[job.first_row + compact] = VisibleRow(row, job.bindings.x, job.bindings.y);
         }
     }
     workgroupBarrier();

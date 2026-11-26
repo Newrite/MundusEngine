@@ -420,7 +420,23 @@ pub struct StaticMeshShadowLods {
     opaque_families: HashMap<AssetId<Mesh>, AuthoredOpaqueShadowFamily>,
 }
 
-pub(crate) type AuthoredOpaqueShadowFamily = Arc<[(usize, AssetId<Mesh>, f32)]>;
+/// One authored rigid opaque tier and its optional ready stock allocation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AuthoredOpaqueShadowTier {
+    pub level: usize,
+    pub mesh: Option<AssetId<Mesh>>,
+    pub error: f32,
+    pub indices: u32,
+}
+
+impl AuthoredOpaqueShadowTier {
+    fn fits_singleton(self, source: Self, max_scale: f64, budget: f64) -> bool {
+        self.indices < source.indices
+            && (f64::from(source.error) + f64::from(self.error)) * max_scale <= budget
+    }
+}
+
+pub(crate) type AuthoredOpaqueShadowFamily = Arc<[AuthoredOpaqueShadowTier]>;
 
 impl StaticMeshShadowLods {
     /// A directional selector will publish this frame's geometry, possibly
@@ -485,24 +501,27 @@ impl StaticMeshShadowLods {
     pub(crate) fn has_alternates(&self, view: Entity, frame: u32) -> bool {
         self.frame == Some(frame)
             && self.view(view).is_some_and(|targets| {
-                !targets.meshes.is_empty() || !targets.groups.is_empty() || !targets.opaque_casters.is_empty()
+                !targets.meshes.is_empty() || !targets.groups.is_empty()
+                    || !targets.opaque_casters.is_empty()
+                    || targets.singleton_opaque_world_error.is_some()
             })
     }
 
     /// Register resident authored tiers from one validated mesh family. The caller
     /// provides the original error in metres and common authored bounds. Tiers
     /// are ordered from coarsest to finest, including possible camera sources.
-    pub fn add_opaque_family(&mut self, tiers: &[(usize, AssetId<Mesh>, f32)]) {
+    pub fn add_opaque_family(&mut self, tiers: &[AuthoredOpaqueShadowTier]) {
         if tiers.len() < 2
-            || tiers.iter().any(|&(_, mesh, error)| {
-                !error.is_finite() || error < 0. || self.opaque_families.contains_key(&mesh)
+            || tiers.iter().any(|tier| {
+                !tier.error.is_finite() || tier.error < 0. || tier.indices == 0
+                    || tier.mesh.is_some_and(|mesh| self.opaque_families.contains_key(&mesh))
             })
-            || !tiers.windows(2).all(|pair| pair[0].0 > pair[1].0)
+            || !tiers.windows(2).all(|pair| pair[0].level > pair[1].level)
         {
             return;
         }
         let family = Arc::from(tiers);
-        for &(_, mesh, _) in tiers {
+        for mesh in tiers.iter().filter_map(|tier| tier.mesh) {
             self.opaque_families.insert(mesh, Arc::clone(&family));
         }
     }
@@ -644,11 +663,12 @@ impl StaticMeshShadowLods {
         let family = self.opaque_family(source)?;
         let scale = groups.directional_opaque_scale(entity, source, material)?;
         let original = meshes.get(source)?;
-        for &(_, target, error) in family.iter() {
-            if f64::from(error) * scale > f64::from(limit) {
+        for tier in family.iter() {
+            if f64::from(tier.error) * scale > f64::from(limit) {
                 continue;
             }
-            if let Some(mut geometry) = ShadowDrawGeometry::get(target, meshes, allocator)
+            if let Some(target) = tier.mesh
+                && let Some(mut geometry) = ShadowDrawGeometry::get(target, meshes, allocator)
                 && compatible_static_layout(original, geometry.mesh)
                 && geometry.rigid_index_count().is_some()
             {
@@ -666,29 +686,42 @@ impl StaticMeshShadowLods {
         meshes: &'a RenderAssets<RenderMesh>,
         allocator: &'a MeshAllocator,
         scale: impl FnOnce() -> Option<f64>,
+        compact: impl FnOnce(&RenderMesh, AuthoredOpaqueShadowTier) -> Option<compact_shadow::CompactDraw<'a>>,
     ) -> Option<ShadowDrawGeometry<'a>> {
         let limit = f64::from(self.view(view)?.singleton_opaque_world_error?);
         let family = self.opaque_family(source)?;
-        let source_level = family.iter().position(|&(_, mesh, _)| mesh == source)?;
+        let source_level = family.iter().position(|tier| tier.mesh == Some(source))?;
         if source_level == 0 {
             return None;
         }
-        let source_error = f64::from(family[source_level].2);
+        let authored_source = family[source_level];
         let scale = scale().filter(|scale| scale.is_finite() && *scale > 0.0)?;
-        let source = meshes.get(source)?;
-        let RenderMeshBufferInfo::Indexed { count: source_count, .. } = source.buffer_info else {
+        let source_mesh = meshes.get(source)?;
+        let RenderMeshBufferInfo::Indexed { count: source_count, .. } = source_mesh.buffer_info else {
             return None;
         };
-        for &(_, target, target_error) in &family[..source_level] {
-            if (source_error + f64::from(target_error)) * scale > limit {
+        if source_count != authored_source.indices {
+            return None;
+        }
+        let mut compact = Some(compact);
+        for &tier in &family[..source_level] {
+            if !tier.fits_singleton(authored_source, scale, limit) {
                 continue;
             }
-            let Some(geometry) = ShadowDrawGeometry::get(target, meshes, allocator) else {
-                continue;
-            };
-            if geometry.rigid_index_count().is_some_and(|count| {
-                compatible_static_mesh(source, geometry.mesh, source_count, count)
-            }) {
+            if let Some(target) = tier.mesh
+                && let Some(geometry) = ShadowDrawGeometry::get(target, meshes, allocator)
+                && geometry.rigid_index_count() == Some(tier.indices)
+                && compatible_static_mesh(source_mesh, geometry.mesh, source_count, tier.indices)
+            {
+                return Some(geometry);
+            }
+            // Request one preferred authored tier. A ready finer choice
+            // can still cover this draw during preparation or reclamation.
+            if let Some(select) = compact.take()
+                && let Some(draw) = select(source_mesh, tier)
+            {
+                let mut geometry = ShadowDrawGeometry::get(source, meshes, allocator)?;
+                geometry.compact = Some(draw);
                 return Some(geometry);
             }
         }
@@ -982,6 +1015,27 @@ fn refinement_references(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpublished_compact_tier_must_fit_source_error_and_reduce_indices() {
+        let source = AuthoredOpaqueShadowTier {
+            level: 1,
+            mesh: Some(AssetId::default()),
+            error: 1.0,
+            indices: 90,
+        };
+        let middle = AuthoredOpaqueShadowTier { level: 2, mesh: None, error: 3.0, indices: 36 };
+        let coarse = AuthoredOpaqueShadowTier { level: 3, mesh: None, error: 5.0, indices: 12 };
+        assert!(middle.fits_singleton(source, 2.0, 8.0));
+        assert!(!coarse.fits_singleton(source, 2.0, 8.0));
+        assert!(!AuthoredOpaqueShadowTier { indices: source.indices, ..middle }
+            .fits_singleton(source, 2.0, 8.0));
+
+        let mut lods = StaticMeshShadowLods::default();
+        let family = [coarse, middle, source];
+        lods.add_opaque_family(&family);
+        assert_eq!(lods.opaque_family(source.mesh.unwrap()).map(|family| &**family), Some(family.as_slice()));
+    }
 
     #[test]
     fn queue_requires_fresh_directional_choices_only_when_a_selector_owns_them() {
