@@ -138,6 +138,7 @@ where
     ///
     /// Each entity here is rendered in a separate drawcall.
     pub unbatchable_meshes: IndexMap<(BPI::BatchSetKey, BPI::BinKey), UnbatchableBinnedEntities>,
+    unbatchable_revision: (u64, u64),
 
     /// Items in the bin that aren't meshes at all.
     ///
@@ -1246,6 +1247,7 @@ where
             }
 
             BinnedRenderPhaseType::UnbatchableMesh => {
+                self.unbatchable_revision.1 += 1;
                 match self
                     .unbatchable_meshes
                     .entry((batch_set_key.clone(), bin_key.clone()))
@@ -1726,6 +1728,12 @@ where
         self.visit_non_mesh(&mut visit)
     }
 
+    /// Revision of the queued unbatchable entity, bin and batch-set keys.
+    /// Per-frame preprocessing output indices do not affect this revision.
+    pub fn unbatchable_revision(&self) -> (u64, u64) {
+        self.unbatchable_revision
+    }
+
     /// Visits the exact prepared direct batch ranges in the same order as render.
     /// A false return stops traversal. Indirect sets have no direct instance range.
     pub fn visit_direct_batches_while(
@@ -2075,6 +2083,9 @@ where
         };
 
         if let Some(ref cached_bin_key) = cached_binned_entity.cached_bin_key {
+            if cached_bin_key.phase_type == BinnedRenderPhaseType::UnbatchableMesh {
+                self.unbatchable_revision.1 += 1;
+            }
             remove_entity_from_bin(
                 main_entity,
                 cached_bin_key,
@@ -2170,10 +2181,13 @@ where
     BPI: BinnedPhaseItem,
 {
     fn new(gpu_preprocessing: GpuPreprocessingMode) -> Self {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_PHASE: AtomicU64 = AtomicU64::new(0);
         Self {
             multidrawable_meshes: IndexMap::default(),
             batchable_meshes: IndexMap::default(),
             unbatchable_meshes: IndexMap::default(),
+            unbatchable_revision: (NEXT_PHASE.fetch_add(1, Ordering::Relaxed), 0),
             non_mesh_items: IndexMap::default(),
             batch_sets: match gpu_preprocessing {
                 GpuPreprocessingMode::Culling => {

@@ -1317,6 +1317,17 @@ impl StaticMeshInstanceBuffers {
                     .is_none_or(|aliases| aliases.binary_search(&id).is_err()))
     }
 
+    pub(in crate::render::mesh) fn primary_members(&self, eye: Entity) -> MainEntityHashSet {
+        let mut members = MainEntityHashSet::default();
+        members.extend(self.ranges.keys().copied());
+        if let Some(current) = self.primary.members.get(&eye) {
+            members.extend(current.keys().copied());
+        }
+        members.extend(self.primary.preview_stock.keys().chain(self.primary.preview_members.keys())
+            .filter_map(|&(owner, entity)| (owner == eye).then_some(entity)));
+        members
+    }
+
     pub(in crate::render::mesh) fn observe_primary<P: PhaseItem>(
         &self,
         eye: Option<Entity>,

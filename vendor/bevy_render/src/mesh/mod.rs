@@ -121,6 +121,7 @@ pub fn prepare_mesh_metadata_fallback_buffer(
 pub struct MeshMetadata {
     // AABB for decompressing positions.
     pub aabb_center: Vec3,
+
     pub pad1: u32,
     // AABB for decompressing positions.
     pub aabb_half_extents: Vec3,
@@ -137,6 +138,9 @@ pub struct RenderMesh {
 
     /// The 3D center of the mesh in model space.
     pub aabb_center: Vec3,
+
+    /// Local bounds carried by the prepared vertex representation.
+    pub aabb: Option<Aabb>,
 
     uploaded_bounds: Option<UploadedPositionBounds>,
 
@@ -192,21 +196,18 @@ fn prepare_position_bounds(
     mesh: &Mesh,
     vertex_count: usize,
     generation: Option<NonZeroU64>,
-) -> (Vec3, Option<UploadedPositionBounds>) {
+) -> (Option<Aabb>, Option<UploadedPositionBounds>) {
     // Preserve sorting's fast precomputed-box path. The transferred box does not witness the
     // index domain, and a retained CPU mesh may carry a user-supplied box.
     let Some(generation) = generation.filter(|_| {
         mesh.asset_usage.contains(RenderAssetUsages::MAIN_WORLD) && mesh.final_aabb.is_none()
     }) else {
-        return (
-            mesh.get_aabb().map_or(Vec3::ZERO, |b| b.center.into()),
-            None,
-        );
+        return (mesh.get_aabb(), None);
     };
     let Ok(VertexAttributeValues::Float32x3(positions)) =
         mesh.try_attribute(Mesh::ATTRIBUTE_POSITION)
     else {
-        return (Vec3::ZERO, None);
+        return (None, None);
     };
     let mut finite = true;
     let Some((min, max)) = Aabb::enclosing_extents(positions.iter().map(|p| {
@@ -214,9 +215,8 @@ fn prepare_position_bounds(
         finite &= point.is_finite();
         point
     })) else {
-        return (Vec3::ZERO, None);
+        return (None, None);
     };
-    let center = (min + max) * 0.5;
     // The draw binds its shared vertex slab. An out-of-range index can reach another mesh.
     let bounds = (finite
         && positions.len() == vertex_count
@@ -228,7 +228,7 @@ fn prepare_position_bounds(
         max,
         generation,
     });
-    (center, bounds)
+    (Some(Aabb::from_min_max(min, max)), bounds)
 }
 
 impl RenderMesh {
@@ -372,11 +372,12 @@ impl RenderAsset for RenderMesh {
         let generation = track_bounds
             .as_ref()
             .and_then(|_| NonZeroU64::new(mesh_allocator.mesh_content_generation(mesh_id)?));
-        let (aabb_center, uploaded_bounds) =
-            prepare_position_bounds(&mesh, vertex_count, generation);
+        let (aabb, uploaded_bounds) = prepare_position_bounds(&mesh, vertex_count, generation);
+        let aabb_center = aabb.map_or(Vec3::ZERO, |bounds| bounds.center.into());
         Ok(RenderMesh {
             vertex_count: vertex_count as u32,
             aabb_center,
+            aabb,
             uploaded_bounds,
             buffer_info,
             key_bits,
@@ -425,7 +426,7 @@ mod position_bounds_tests {
             }
             let (center, receipt) =
                 prepare_position_bounds(&mesh, mesh.count_vertices(), generation);
-            assert_eq!(center, Vec3::from(mesh.get_aabb().unwrap().center));
+            assert_eq!(center.unwrap().center, mesh.get_aabb().unwrap().center);
             let receipt = receipt.unwrap();
             assert_eq!(receipt.for_upload(7), Some((min, max)));
             assert!(receipt.for_upload(8).is_none());
@@ -461,14 +462,14 @@ mod position_bounds_tests {
         let mut mesh = source();
         mesh.final_aabb = Some(bevy_shape::Aabb3d::new(Vec3::splat(42.), Vec3::ONE));
         assert_eq!(
-            prepare_position_bounds(&mesh, 3, generation).0,
+            Vec3::from(prepare_position_bounds(&mesh, 3, generation).0.unwrap().center),
             Vec3::splat(42.)
         );
         assert!(prepare_position_bounds(&mesh, 3, generation).1.is_none());
         mesh.asset_usage = RenderAssetUsages::RENDER_WORLD;
         let transferred = mesh.take_gpu_data().unwrap();
         let (center, receipt) = prepare_position_bounds(&transferred, 3, generation);
-        assert_ne!(center, Vec3::splat(42.));
+        assert_ne!(Vec3::from(center.unwrap().center), Vec3::splat(42.));
         assert!(receipt.is_none());
 
         let mut mesh = source();

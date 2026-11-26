@@ -530,7 +530,8 @@ pub(in crate::render::mesh) fn prepare_ranges(
             material_instances.bind_group(entity, &materials, bindings.as_deref()?)?;
             let rows = absolute_range(&group.range, &candidate.rows)?;
             let page = pages.get_mut(&group.page)?;
-            if rows.end > page.count || page.buffer.is_none() {
+            let page_start = page.plan.as_ref().map_or(0, |plan| plan.start());
+            if rows.start < page_start || rows.end > page_start + page.count || page.buffer.is_none() {
                 return None;
             }
             page.used_by_ranges = true;

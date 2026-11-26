@@ -54,6 +54,7 @@ type DrawDeferredPhase<P> = for<'w> fn(
 #[doc(hidden)]
 #[derive(Resource)]
 pub struct EarlyDeferredDraw {
+    pub prepare: fn(&World, Entity, &mut RenderContext<'_, '_>),
     pub opaque: DrawDeferredPhase<Opaque3dDeferred>,
     pub alpha_mask: DrawDeferredPhase<AlphaMask3dDeferred>,
 }

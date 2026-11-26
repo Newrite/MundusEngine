@@ -21,7 +21,7 @@ type Release = Box<dyn FnOnce() + Send + Sync>;
 type Retired = Arc<Mutex<Vec<Retirement>>>;
 
 struct Retirement {
-    lease: Box<dyn DedicatedGpuLease>,
+    lease: Option<Box<dyn DedicatedGpuLease>>,
     destroy: Option<Release>,
 }
 
@@ -59,6 +59,17 @@ impl DedicatedGpuBudget {
     /// Bytes still needed after projected releases have been considered.
     pub fn pressure(&self) -> u64 {
         (self.pressure)()
+    }
+
+    /// Return a suballocation to its owner after all prior readers have finished.
+    pub fn recycle_after_use(&self, recycle: impl FnOnce() + Send + Sync + 'static) {
+        self.retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Retirement {
+                lease: None,
+                destroy: Some(Box::new(recycle)),
+            });
     }
 
     /// Release withdrawn backing after its last possible queue readers.
@@ -147,7 +158,7 @@ impl Drop for DedicatedGpuReservation {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Retirement {
-                    lease,
+                    lease: Some(lease),
                     destroy: self.destroy.take(),
                 });
         }

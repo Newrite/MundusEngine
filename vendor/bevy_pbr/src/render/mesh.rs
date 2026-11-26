@@ -1,5 +1,6 @@
 mod static_instances;
 pub(crate) mod deferred_static;
+pub use deferred_static::StaticGpuSceneBudget;
 mod shadow_lods;
 mod paired_cards;
 mod compact_shadow;
@@ -31,6 +32,7 @@ pub use static_instances::{
     LocalShadowGroup,
     StaticMeshPromotionStatus, RequestStaticMeshPrimary,
     StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
+    StaticMeshBacking, StaticMeshPagePool, StaticMeshPageRef,
     StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
     StaticMeshCutScope, StaticMeshPrimaryCut,
     StaticMeshCoverageSlab, StaticMeshCoverageBasis, StaticMeshCanonicalRun, StaticMeshCanonicalRows,

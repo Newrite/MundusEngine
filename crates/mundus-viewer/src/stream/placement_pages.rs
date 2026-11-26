@@ -1132,17 +1132,7 @@ impl PageRoom {
                 .or_else(|| self.resident.first_key_value())?;
             self.reclaim_cursor = Some(id);
             let bytes = page.draws.static_draws.reserved_bytes;
-            if bytes == 0 || !page.preparation.ready() || page.draws.ray_watch.pending() {
-                continue;
-            }
-            let Some(index) = self.source.index_of(id) else {
-                continue;
-            };
-            if demand.required.binary_search(&index).is_ok()
-                || demand.approaching.binary_search(&index).is_ok()
-                || demand.pending_sun.binary_search(&index).is_ok()
-                || demand.pending_lights.binary_search(&index).is_ok()
-            {
+            if bytes == 0 || !self.can_reclaim_models(id, page, demand) {
                 continue;
             }
             if best.is_none_or(|(_, old)| reclaim_fit(bytes, pressure) > reclaim_fit(old, pressure))
@@ -1151,6 +1141,16 @@ impl PageRoom {
             }
         }
         best
+    }
+
+    fn can_reclaim_models(&self, id: PlacementPageId, page: &PageDraws, demand: &PageDemand) -> bool {
+        !demand.settings.all && page.preparation.ready() && !page.draws.ray_watch.pending()
+            && self.source.index_of(id).is_some_and(|index| {
+                demand.required.binary_search(&index).is_err()
+                    && demand.approaching.binary_search(&index).is_err()
+                    && demand.pending_sun.binary_search(&index).is_err()
+                    && demand.pending_lights.binary_search(&index).is_err()
+            })
     }
 
     fn prepared(&self, index: usize) -> bool {
@@ -1484,6 +1484,10 @@ pub(super) fn reclaim_model_page(
     if pressure == 0 {
         return;
     }
+    if stream.model_page_pool.is_some() {
+        reclaim_model_slab(stream, spaces(), pressure, commands);
+        return;
+    }
     let mut best = None;
     for space in spaces() {
         let Some(pages) = stream
@@ -1503,6 +1507,57 @@ pub(super) fn reclaim_model_page(
     let Some((space, id, bytes)) = best else {
         return;
     };
+    detach_model_page(stream, space, id, pressure, bytes, commands);
+}
+
+struct ReclaimableModelSlab<'a> {
+    backing: bevy::pbr::StaticMeshBacking,
+    pages: Vec<(&'a str, PlacementPageId)>,
+}
+
+fn reclaim_model_slab<'a>(
+    stream: &mut Stream,
+    spaces: impl Iterator<Item = &'a str>,
+    pressure: u64,
+    commands: &mut Commands,
+) {
+    // This scan runs under physical pressure. A dormant page sharing any backing
+    // with required, staged or unevaluated pages cannot return that allocation.
+    let mut slabs = std::collections::BTreeMap::<_, ReclaimableModelSlab<'a>>::new();
+    for space in spaces {
+        let Some(pages) = stream.resident.get(space).and_then(|room| room.pages.as_ref()) else { continue; };
+        let Some(demand) = &pages.demand else { continue; };
+        for (&id, page) in &pages.resident {
+            if !pages.can_reclaim_models(id, page, demand) { continue; }
+            for backing in page.draws.static_draws.model_pages.iter().filter_map(bevy::pbr::StaticMeshPageRef::backing) {
+                let slab = slabs.entry(backing.identity).or_insert_with(|| ReclaimableModelSlab {
+                    backing,
+                    pages: Vec::new(),
+                });
+                slab.pages.push((space, id));
+            }
+        }
+    }
+    let Some(mut slab) = slabs.into_values()
+        .filter(|slab| slab.pages.len() == slab.backing.live_pages)
+        .max_by_key(|slab| reclaim_fit(slab.backing.bytes, pressure))
+    else { return; };
+    slab.pages.sort_unstable();
+    slab.pages.dedup();
+    for (index, (space, id)) in slab.pages.into_iter().enumerate() {
+        let bytes = if index == 0 { slab.backing.bytes } else { 0 };
+        detach_model_page(stream, space, id, pressure, bytes, commands);
+    }
+}
+
+fn detach_model_page(
+    stream: &mut Stream,
+    space: &str,
+    id: PlacementPageId,
+    pressure: u64,
+    projected_bytes: u64,
+    commands: &mut Commands,
+) {
     let room = stream
         .resident
         .get_mut(space)
@@ -1521,7 +1576,8 @@ pub(super) fn reclaim_model_page(
     stream.placement_revision += 1;
     info!(
         %space, ?id, ?generation, root = ?page.draws.root,
-        current_pages, attempted_pages, model_bytes = bytes, pressure_bytes = pressure,
+        current_pages, attempted_pages, model_bytes = page.draws.static_draws.reserved_bytes,
+        projected_bytes, pressure_bytes = pressure,
         reason = "shared_model_pressure",
         "placement page detached"
     );
@@ -1656,6 +1712,7 @@ pub(super) fn schedule(
                 .packed_source()
                 .and_then(|source| stream.forest_leaf_bases(source)),
             model_page_budget: stream.model_page_budget.clone(),
+            model_page_pool: stream.model_page_pool.clone(),
         };
         let scene = editor.and_then(|editor| editor.world.scene(space));
         if space == main
@@ -2242,6 +2299,7 @@ pub(super) fn publish_test_page(
             },
             forest_leaves,
             model_page_budget: stream.model_page_budget.clone(),
+            model_page_pool: stream.model_page_pool.clone(),
         },
     );
     let input = PublishPage {

@@ -375,6 +375,7 @@ struct StaticDraws {
     lods: Vec<Option<SpatialDraw>>,
     planar_scales: Vec<f64>,
     reserved_bytes: u64,
+    model_pages: Vec<bevy::pbr::StaticMeshPageRef>,
 }
 
 impl StaticDraws {
@@ -614,6 +615,7 @@ pub struct Stream {
     placement_assets: PlacementAssets,
     resident: BTreeMap<String, Resident>,
     pub(crate) model_page_budget: Option<Arc<bevy::render::dedicated_memory::DedicatedGpuBudget>>,
+    pub(crate) model_page_pool: Option<Arc<bevy::pbr::StaticMeshPagePool>>,
     pub(crate) model_host_account: Option<crate::memory::Account>,
     pub(crate) static_mesh_batch: bool,
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
@@ -891,6 +893,7 @@ impl Stream {
             placement_assets: default(),
             resident: BTreeMap::new(),
             model_page_budget: None,
+            model_page_pool: None,
             model_host_account: None,
             static_mesh_batch: false,
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
@@ -3955,6 +3958,7 @@ pub fn stream_spaces(
     }
     let delay = stream.delay;
     let model_page_budget = stream.model_page_budget.clone();
+    let model_page_pool = stream.model_page_pool.clone();
     info!("request {name}");
     stream.requested += 1;
     let load = Load {
@@ -4004,6 +4008,7 @@ pub fn stream_spaces(
                             cell_meters,
                             capacity,
                             model_page_budget,
+                            model_page_pool,
                             forest_leaves: None,
                         },
                     );
@@ -4110,6 +4115,11 @@ fn spawn_placements(
         );
         let material = mat.id();
         let poses = batch.instances.pose_lifetime();
+        if let Some(page) = batch.instances.page_ref()
+            && static_draws.model_pages.last().is_none_or(|previous| !previous.same_page(&page))
+        {
+            static_draws.model_pages.push(page);
+        }
         if planar_lods && spatial_lod {
             static_draws.planar_scales.push(batch.instances.max_scale());
         }

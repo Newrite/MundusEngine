@@ -1,4 +1,9 @@
 //! Record ordinary static G-buffer draws from the current prepared phase.
+mod gpu_scene;
+
+pub use gpu_scene::StaticGpuSceneBudget;
+pub(crate) use gpu_scene::install;
+
 use super::*;
 use crate::{
     PreparedMaterial, RenderMaterialInstances,
@@ -21,6 +26,7 @@ use core::ops::ControlFlow;
 
 pub(crate) fn draw() -> EarlyDeferredDraw {
     EarlyDeferredDraw {
+        prepare: gpu_scene::encode,
         opaque: render::<Opaque3dDeferred>,
         alpha_mask: render::<AlphaMask3dDeferred>,
     }
@@ -33,23 +39,24 @@ struct ViewBindings<'w> {
     count: usize,
 }
 
-fn render<'w, P>(
-    world: &'w World,
-    view: Entity,
-    phase: &BinnedRenderPhase<P>,
-    pass: &mut TrackedRenderPass<'w>,
-) -> Option<Result<(), DrawError>>
-where
-    P: BinnedPhaseItem<
-            BatchSetKey = OpaqueNoLightmap3dBatchSetKey,
-            BinKey = OpaqueNoLightmap3dBinKey,
-        > + CachedRenderPipelinePhaseItem,
+trait StaticDeferredPhase:
+    BinnedPhaseItem<BatchSetKey = OpaqueNoLightmap3dBatchSetKey, BinKey = OpaqueNoLightmap3dBinKey>
+    + CachedRenderPipelinePhaseItem
 {
+    const INDEX: usize;
+}
+
+impl StaticDeferredPhase for Opaque3dDeferred {
+    const INDEX: usize = 0;
+}
+
+impl StaticDeferredPhase for AlphaMask3dDeferred {
+    const INDEX: usize = 1;
+}
+
+fn view_bindings(world: &World, view: Entity) -> Option<ViewBindings<'_>> {
     world.get::<NoIndirectDrawing>(view)?;
     world.get::<MainViewMeshLodCamera>(view)?;
-    if phase.unbatchable_meshes.is_empty() || pass.phase_draws_complete() {
-        return None;
-    }
     let cache = world.get_resource::<PipelineCache>()?;
     if let Some(preprocess) = world.get_resource::<PreprocessPipelines>() {
         world.get::<PreprocessBindGroups>(view)?;
@@ -63,7 +70,7 @@ where
     let previous = world
         .get::<MotionVectorPrepass>(view)
         .and_then(|_| world.get::<PreviousViewUniformOffset>(view));
-    let bindings = if let Some(previous) = previous {
+    Some(if let Some(previous) = previous {
         ViewBindings {
             group: prepass.motion_vectors.as_ref()?,
             empty: &prepass.empty_bind_group,
@@ -77,18 +84,97 @@ where
             offsets: [current, 0],
             count: 1,
         }
-    };
+    })
+}
+
+struct DrawSources<'w> {
+    models: &'w StaticMeshInstanceBuffers,
+    instances: &'w RenderMeshInstances,
+    material_instances: &'w RenderMaterialInstances,
+    materials: &'w ErasedRenderAssets<PreparedMaterial>,
+    allocators: &'w MaterialBindGroupAllocators,
+    meshes: &'w RenderAssets<RenderMesh>,
+    allocator: &'w MeshAllocator,
+}
+
+impl<'w> DrawSources<'w> {
+    fn new(world: &'w World) -> Option<Self> {
+        Some(Self {
+            models: world.get_resource()?,
+            instances: world.get_resource()?,
+            material_instances: world.get_resource()?,
+            materials: world.get_resource()?,
+            allocators: world.get_resource()?,
+            meshes: world.get_resource()?,
+            allocator: world.get_resource()?,
+        })
+    }
+
+    fn resolve<P: StaticDeferredPhase>(
+        &self,
+        world: &'w World,
+        item: &P,
+        kind: PreparedBinnedItemKind,
+        known_draw: bevy_render::render_phase::DrawFunctionId,
+    ) -> Option<StaticDraw<'w>> {
+        if kind != PreparedBinnedItemKind::Unbatchable
+            || item.draw_function() != known_draw
+            || !matches!(item.extra_index(), PhaseItemExtraIndex::None)
+        {
+            return None;
+        }
+        let entity = item.main_entity();
+        let source = self.instances.mesh_asset_id(entity)?;
+        let model = self.models.stock_rigid_model(entity, source)?;
+        if self.material_instances.mesh_material(entity)? != model.material.untyped() {
+            return None;
+        }
+        let main_lod = world
+            .get::<MainViewMeshLod>(item.entity())
+            .filter(|lod| lod.0.current(entity, lod.0.source, self.models));
+        Some(StaticDraw {
+            source,
+            main_lod,
+            model,
+        })
+    }
+
+    fn geometry(
+        &self,
+        source: AssetId<Mesh>,
+        main_lod: Option<&MainViewMeshLod>,
+    ) -> Option<ShadowDrawGeometry<'w>> {
+        DrawMesh::color_geometry_override(source, main_lod, None, self.meshes, self.allocator)
+            .or_else(|| ShadowDrawGeometry::get(source, self.meshes, self.allocator))
+    }
+
+    fn material(&self, id: AssetId<StandardMaterial>) -> Option<&'w BindGroup> {
+        RenderMaterialInstances::bind_group_for_asset(id.untyped(), self.materials, self.allocators)
+    }
+}
+
+struct StaticDraw<'w> {
+    source: AssetId<Mesh>,
+    main_lod: Option<&'w MainViewMeshLod>,
+    model: static_instances::StockModelRows<'w>,
+}
+
+fn render<'w, P: StaticDeferredPhase>(
+    world: &'w World,
+    view: Entity,
+    phase: &BinnedRenderPhase<P>,
+    pass: &mut TrackedRenderPass<'w>,
+) -> Option<Result<(), DrawError>> {
+    if phase.unbatchable_meshes.is_empty() || pass.phase_draws_complete() {
+        return None;
+    }
+    let bindings = view_bindings(world, view)?;
+    let cache = world.get_resource::<PipelineCache>()?;
     let known_draw = world
         .resource::<DrawFunctions<P>>()
         .read()
         .get_id::<DrawPrepass>()?;
-    let models = world.get_resource::<StaticMeshInstanceBuffers>()?;
-    let instances = world.get_resource::<RenderMeshInstances>()?;
-    let material_instances = world.get_resource::<RenderMaterialInstances>()?;
-    let materials = world.get_resource::<ErasedRenderAssets<PreparedMaterial>>()?;
-    let allocators = world.get_resource::<MaterialBindGroupAllocators>()?;
-    let meshes = world.get_resource::<RenderAssets<RenderMesh>>()?;
-    let allocator = world.get_resource::<MeshAllocator>()?;
+    let sources = DrawSources::new(world)?;
     let planar = world
         .get_resource::<StockPlanarLods>()
         .and_then(|stock| stock.phase::<P>(view));
@@ -99,48 +185,45 @@ where
 
     let mut pipeline = None;
     let mut resolved = 0_u64;
+    let indirect = gpu_scene::draw::<P>(world, view, pass, &bindings);
     let result = phase.render_with_replacements(pass, world, view, |pass, item, kind| {
+        if kind == PreparedBinnedItemKind::Unbatchable
+            && indirect.is_some_and(|members| members.contains(&item.main_entity()))
+        {
+            return ControlFlow::Continue(false);
+        }
         let recorded = (|| {
-            if kind != PreparedBinnedItemKind::Unbatchable
-                || item.draw_function() != known_draw
-                || !matches!(item.extra_index(), PhaseItemExtraIndex::None)
-            {
-                return None;
-            }
             let entity = item.main_entity();
-            if models.primary_blocks::<P>(Some(view), entity) {
+            if sources.models.primary_blocks::<P>(Some(view), entity) {
                 return None;
             }
-            let source = instances.mesh_asset_id(entity)?;
-            let (model, rows, authored_material, _) = models.stock_rigid_rows(entity, source)?;
-            if material_instances.mesh_material(entity)? != authored_material.untyped() {
-                return None;
-            }
+            let StaticDraw {
+                source,
+                main_lod,
+                model,
+            } = sources.resolve(world, item, kind, known_draw)?;
+            let material = sources.material(model.material)?;
+            let geometry = sources.geometry(source, main_lod)?;
             let cached = item.cached_pipeline();
             if pipeline.is_none_or(|(id, _)| id != cached) {
                 pipeline = Some((cached, cache.get_render_pipeline(cached)));
             }
             let pipeline = pipeline?.1?;
-            let material = material_instances.bind_group(entity, materials, allocators)?;
-            let main_lod = world
-                .get::<MainViewMeshLod>(item.entity())
-                .filter(|lod| lod.0.current(entity, lod.0.source, models));
-            let geometry =
-                DrawMesh::color_geometry_override(source, main_lod, None, meshes, allocator)
-                    .or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
-            let instances = rows.end - rows.start;
-            let issued = geometry.draw_ready_indexed(pass, rows, |pass| {
+            let instances = model.range.end - model.range.start;
+            let issued = geometry.draw_ready_indexed(pass, model.range, |pass| {
                 pass.set_item_pipeline(cached, pipeline);
                 pass.set_bind_group(0, bindings.group, &bindings.offsets[..bindings.count]);
                 pass.set_bind_group(1, bindings.empty, &[]);
-                pass.set_bind_group(2, model, &[]);
+                pass.set_bind_group(2, model.binding, &[]);
                 pass.set_bind_group(3, material, &[]);
             });
             if issued {
                 let (_, count, _) = geometry
                     .indexed_submission()
                     .expect("issued indexed geometry");
-                models.observe_primary::<P>(Some(view), entity, count, instances);
+                sources
+                    .models
+                    .observe_primary::<P>(Some(view), entity, count, instances);
             }
             Some(issued)
         })()

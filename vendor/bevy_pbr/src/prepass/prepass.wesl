@@ -70,21 +70,25 @@ fn morph_prev_vertex(vertex_in: UncompressedVertex, instance_index: u32) -> Unco
 @vertex
 fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     var out: VertexOutput;
-    let uncompressed_vertex_no_morph = decompress_vertex(vertex_no_morph, vertex_no_morph.instance_index);
+@if(STATIC_SCENE_ROWS)
+    let instance_index = vertex_no_morph.static_scene_row;
+@else
+    let instance_index = vertex_no_morph.instance_index;
+    let uncompressed_vertex_no_morph = decompress_vertex(vertex_no_morph, instance_index);
 @if(MORPH_TARGETS)
-    var vertex = morph_vertex(uncompressed_vertex_no_morph, vertex_no_morph.instance_index);
+    var vertex = morph_vertex(uncompressed_vertex_no_morph, instance_index);
 @else
     var vertex = uncompressed_vertex_no_morph;
 
-    let mesh_world_from_local = mesh_functions::get_world_from_local(vertex_no_morph.instance_index);
+    let mesh_world_from_local = mesh_functions::get_world_from_local(instance_index);
 
 @if(SKINNED)
-    // Use vertex_no_morph.instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
+    // Use instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
     // See https://github.com/gfx-rs/naga/issues/2416
     var world_from_local = skinning::skin_model(
         vertex.joint_indices,
         vertex.joint_weights,
-        vertex_no_morph.instance_index
+        instance_index
     );
 @else // SKINNED
     var world_from_local = mesh_world_from_local;
@@ -108,18 +112,18 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 @elif(VERTEX_NORMALS)
     out.world_normal = mesh_functions::mesh_normal_local_to_world(
         vertex.normal,
-        // Use vertex_no_morph.instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
+        // Use instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
         // See https://github.com/gfx-rs/naga/issues/2416
-        vertex_no_morph.instance_index
+        instance_index
     );
 
 @if(VERTEX_TANGENTS)
     out.world_tangent = mesh_functions::mesh_tangent_local_to_world(
         world_from_local,
         vertex.tangent,
-        // Use vertex_no_morph.instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
+        // Use instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
         // See https://github.com/gfx-rs/naga/issues/2416
-        vertex_no_morph.instance_index
+        instance_index
     );
 }
 
@@ -132,7 +136,7 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 
     // Take morph targets into account.
 @if(MORPH_TARGETS && HAS_PREVIOUS_MORPH)
-    let prev_vertex = morph_prev_vertex(uncompressed_vertex_no_morph, vertex_no_morph.instance_index);
+    let prev_vertex = morph_prev_vertex(uncompressed_vertex_no_morph, instance_index);
 @elif(MORPH_TARGETS)
     let prev_vertex = uncompressed_vertex_no_morph;
 @else   // MORPH_TARGETS
@@ -143,16 +147,16 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     let prev_model = skinning::skin_prev_model(
         prev_vertex.joint_indices,
         prev_vertex.joint_weights,
-        vertex_no_morph.instance_index
+        instance_index
     );
 @elif(SKINNED)
-    // Use vertex_no_morph.instance_index instead of prev_vertex.instance_index to work around a wgpu dx12 bug.
+    // Use instance_index instead of prev_vertex.instance_index to work around a wgpu dx12 bug.
     // See https://github.com/gfx-rs/naga/issues/2416
-    let prev_model = mesh_functions::get_previous_world_from_local(vertex_no_morph.instance_index);
+    let prev_model = mesh_functions::get_previous_world_from_local(instance_index);
 @else   // SKINNED
-    // Use vertex_no_morph.instance_index instead of prev_vertex.instance_index to work around a wgpu dx12 bug.
+    // Use instance_index instead of prev_vertex.instance_index to work around a wgpu dx12 bug.
     // See https://github.com/gfx-rs/naga/issues/2416
-    let prev_model = mesh_functions::get_previous_world_from_local(vertex_no_morph.instance_index);
+    let prev_model = mesh_functions::get_previous_world_from_local(instance_index);
 
     out.previous_world_position = mesh_functions::mesh_position_local_to_world(
         prev_model,
@@ -161,13 +165,13 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 }
 
 @if(VERTEX_OUTPUT_INSTANCE_INDEX)
-    // Use vertex_no_morph.instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
+    // Use instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
     // See https://github.com/gfx-rs/naga/issues/2416
-    out.instance_index = vertex_no_morph.instance_index;
+    out.instance_index = instance_index;
 
 @if(VISIBILITY_RANGE_DITHER)
     out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
-        vertex_no_morph.instance_index, mesh_world_from_local[3]);
+        instance_index, mesh_world_from_local[3]);
 
     return out;
 }

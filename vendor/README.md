@@ -14,6 +14,12 @@ The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e47
 | [PBR](bevy_pbr) | Exact shader/layout keys reuse stock material and prepass pipelines. Direct rigid instance groups retain their render sources across camera-only changes and refresh them on source component changes or removal. A masked directional caster can switch to a certified position-only alternative after its allocation and fragment-free depth pipeline are ready. Direct directional passes defer stock pipeline binding when compact variants can replace it. Prepared forest and compact shadow geometry and retained local or directional depth extend stock passes. Effects include contact shadows, full and half VBAO, atmosphere/probe reuse, opaque exports, SSR history and fog. | Check indexed and non-indexed instance draws, LOD replacement, shadows and reflection readbacks. Match optical and GPU checks to the pass affected. |
 | [Render](bevy_render) | Managed mesh preparation and dedicated GPU backing pass through physical memory admission. Prepared draw ranges, capture receipts and render timestamps preserve exact asset, view and submission identity. Bindless material slabs retain descriptors while their resource arrays and backing buffers remain valid. The trailing queue submit flushes writes and advances callbacks even on frames with no readback commands. | Confirm admission, reuse, rejection and fenced retirement under shared pressure. Validate screenshots, readbacks, ordinary and Tracy timestamp joins, and phase coverage. |
 
+The [static GPU scene](../crates/mundus-viewer/src/render/README.md#static-gpu-scene)
+shares one physical model binding across multiple logical placement pages. The
+PBR fork prepares counted indexed multidraw commands using the main eye's
+resident model and mesh slabs. The Core Pipeline fork runs culling on the same
+encoder before the early deferred attachments are drawn.
+
 Light visibility defers exact covered C3 page members. The render extraction handoff pins the matching physical pipeline and backing or restores their stock visibility before extraction. The PBR directional pass draws independently streamed regional geometry and preserves ordinary casters outside the cut. [Regional depth contract](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 
 The direct main G-buffer borrows the current prepared phase and resolves view

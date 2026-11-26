@@ -29,6 +29,8 @@ struct UncompressedVertex {
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
+    @if(STATIC_SCENE_ROWS)
+    @location(8) static_scene_row: u32,
     @if(VERTEX_POSITIONS_COMPRESSED)
     @location(0) compressed_position: vec4<f32>,
     @else

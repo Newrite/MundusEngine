@@ -683,7 +683,14 @@ impl RenderMaterialInstances {
         materials: &ErasedRenderAssets<PreparedMaterial>,
         allocators: &'w MaterialBindGroupAllocators,
     ) -> Option<&'w BindGroup> {
-        let asset = self.mesh_material(entity)?;
+        Self::bind_group_for_asset(self.mesh_material(entity)?, materials, allocators)
+    }
+
+    pub(crate) fn bind_group_for_asset<'w>(
+        asset: UntypedAssetId,
+        materials: &ErasedRenderAssets<PreparedMaterial>,
+        allocators: &'w MaterialBindGroupAllocators,
+    ) -> Option<&'w BindGroup> {
         let allocator = allocators.get(&asset.type_id())?;
         let material = materials.get(asset)?;
         allocator.get(material.binding.group)?.bind_group()

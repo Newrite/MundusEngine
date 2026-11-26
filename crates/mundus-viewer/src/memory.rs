@@ -222,12 +222,17 @@ pub(crate) fn install_mesh_budget(app: &mut App) {
         let account = pool.account(Consumer::StaticModel, BackingKind::Dedicated);
         let budget = Arc::new(dedicated_render_budget(account.clone()));
         stream.model_page_budget = Some(budget.clone());
+        stream.model_page_pool = Some(Arc::new(bevy::pbr::StaticMeshPagePool::new(budget.clone())));
         stream.model_host_account = Some(account);
-        app.sub_app_mut(RenderApp).add_systems(
-            bevy::render::Render,
-            (move |queue: Res<bevy::render::renderer::RenderQueue>| budget.fence_retired(&queue))
+        app.sub_app_mut(RenderApp)
+            .insert_resource(bevy::pbr::StaticGpuSceneBudget(budget.clone()))
+            .add_systems(
+                bevy::render::Render,
+                (move |queue: Res<bevy::render::renderer::RenderQueue>| {
+                    budget.fence_retired(&queue)
+                })
                 .in_set(bevy::render::RenderSystems::Cleanup),
-        );
+            );
     }
     app.sub_app_mut(RenderApp)
         .insert_resource(ManagedMeshUpload::new(Arc::new(pool)));

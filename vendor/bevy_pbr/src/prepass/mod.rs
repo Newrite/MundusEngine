@@ -154,10 +154,14 @@ impl Plugin for PrepassPlugin {
                 ));
         }
 
-        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+        if app.get_sub_app(RenderApp).is_none() {
             return;
-        };
+        }
 
+        if no_prepass_plugin_loaded {
+            crate::render::mesh::deferred_static::install(app);
+        }
+        let render_app = app.sub_app_mut(RenderApp);
         if no_prepass_plugin_loaded {
             render_app
                 .insert_resource(crate::render::mesh::deferred_static::draw())

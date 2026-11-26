@@ -6,7 +6,7 @@ use crate::{ModelSlots, texture::SubjectBounds, transform};
 use bevy::{
     camera::primitives::Aabb,
     math::{Affine3A, DVec3},
-    pbr::StaticMeshInstances,
+    pbr::{StaticMeshInstances, StaticMeshPagePool},
     prelude::*,
 };
 use mundus_world::hlod::{HlodLevel, HlodNode, donors::geometry::GroupPlacementBases};
@@ -18,6 +18,7 @@ pub(super) struct BatchSettings {
     pub cell_meters: NonZeroU32,
     pub capacity: u32,
     pub model_page_budget: Option<Arc<bevy::render::dedicated_memory::DedicatedGpuBudget>>,
+    pub model_page_pool: Option<Arc<StaticMeshPagePool>>,
     pub forest_leaves: Option<Arc<GroupPlacementBases>>,
 }
 
@@ -225,7 +226,11 @@ impl BatchPlan {
         }
         let groups = plan.groups.iter_mut().map(|group| &mut group.instances);
         if let Some(budget) = &settings.model_page_budget {
-            let admitted = StaticMeshInstances::admit_pages(groups, settings.capacity, budget);
+            let admitted = if let Some(pool) = &settings.model_page_pool {
+                StaticMeshInstances::admit_pooled_pages(groups, settings.capacity, pool)
+            } else {
+                StaticMeshInstances::admit_pages(groups, settings.capacity, budget)
+            };
             if admitted == 0 {
                 return Self::default();
             }
@@ -310,6 +315,52 @@ mod tests {
     };
 
     #[test]
+    fn pooled_placement_pages_share_storage_and_reuse_cancelled_ranges() {
+        let mut app = App::new();
+        let stride = StaticMeshInstances::instance_stride();
+        let (other, _) = crate::memory::install(
+            &mut app,
+            crate::memory::Settings {
+                streaming_limit_bytes: std::num::NonZeroU64::new(20 * stride),
+                ..default()
+            },
+        );
+        let account = app.world().resource::<crate::memory::Memory>().account(
+            crate::memory::Consumer::StaticModel,
+            crate::memory::BackingKind::Dedicated,
+        );
+        let pool =
+            StaticMeshPagePool::new(Arc::new(crate::memory::dedicated_render_budget(account)));
+        let admit = |count| {
+            let mut group =
+                StaticMeshInstances::new(vec![Affine3A::IDENTITY; count].into()).unwrap();
+            assert_eq!(
+                StaticMeshInstances::admit_pooled_pages([&mut group], 256, &pool),
+                1
+            );
+            group
+        };
+        let first = admit(5);
+        let second = admit(7);
+        assert_eq!(first.instance_range(), 0..5);
+        assert_eq!(second.instance_range(), 5..12);
+        let first_backing = first.page_ref().unwrap().backing().unwrap();
+        let second_backing = second.page_ref().unwrap().backing().unwrap();
+        assert_eq!(first_backing.identity, second_backing.identity);
+        assert_eq!(second_backing.live_pages, 2);
+        assert_eq!(second_backing.bytes, 20 * stride);
+        assert_eq!(other.free(), 0);
+        drop(first);
+        assert_eq!(admit(5).instance_range(), 0..5);
+        assert_eq!(other.free(), 0);
+        drop(second);
+        // The larger reservation is denied. The exact allocation must still fit.
+        let exact = admit(17);
+        assert_eq!(exact.instance_range(), 0..17);
+        assert_eq!(other.free(), 3 * stride);
+    }
+
+    #[test]
     fn aliases_share_ordinary_batches_only_when_every_lod_surface_matches() {
         let mut world = WorldIndex::from_bytes(include_bytes!(
             "../../../../data/portal-lab/world/portal-lab/index.json"
@@ -379,6 +430,7 @@ mod tests {
                 cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
                 capacity: 64,
                 model_page_budget: None,
+                model_page_pool: None,
                 forest_leaves: None,
             },
         );
@@ -419,6 +471,7 @@ mod tests {
                     capacity: 256,
                     forest_leaves,
                     model_page_budget,
+                    model_page_pool: None,
                 },
             )
         };
@@ -522,6 +575,7 @@ mod tests {
                     capacity: 256,
                     forest_leaves,
                     model_page_budget,
+                    model_page_pool: None,
                 },
             )
         };
@@ -749,6 +803,7 @@ mod tests {
                     capacity: cap,
                     forest_leaves: None,
                     model_page_budget,
+                    model_page_pool: None,
                 },
             )
         };

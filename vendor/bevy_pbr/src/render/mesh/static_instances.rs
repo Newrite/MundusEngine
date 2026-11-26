@@ -7,6 +7,8 @@
 //! material slot or metadata index rewrites the rows. Changing only the metadata
 //! buffer needs a new bind group.
 mod primary;
+mod page_pool;
+pub use page_pool::StaticMeshPagePool;
 pub use primary::{
     StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch, StaticMeshStockWorkItem,
     StaticMeshPromotionStatus, RequestStaticMeshPrimary, StaticMeshPacketPhases, StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
@@ -112,18 +114,33 @@ impl StaticShadowCasterScales {
 
 struct PagePlan {
     count: u32,
-    managed: Option<ManagedPage>,
+    backing: Option<PageBacking>,
+}
+
+enum PageBacking {
+    Dedicated(ManagedPage),
+    Pooled(page_pool::ModelPageAllocation),
 }
 
 // Main-world plans and render-world groups reference the same backing. A
 // temporarily withdrawn group can re-extract the plan without creating or
 // charging a second buffer.
 struct ManagedPage {
+    identity: u64,
     reservation: Mutex<DedicatedGpuReservation>,
     buffer: OnceLock<Buffer>,
 }
 
 impl ManagedPage {
+    fn new(reservation: DedicatedGpuReservation) -> Self {
+        static NEXT_BACKING: AtomicU64 = AtomicU64::new(0);
+        Self {
+            identity: NEXT_BACKING.fetch_add(1, Ordering::Relaxed),
+            reservation: Mutex::new(reservation),
+            buffer: OnceLock::new(),
+        }
+    }
+
     fn buffer(
         &self,
         device: &RenderDevice,
@@ -159,17 +176,54 @@ impl PagePlan {
     fn new(count: u32, reservation: Option<DedicatedGpuReservation>) -> Arc<Self> {
         Arc::new(Self {
             count,
-            managed: reservation.map(|reservation| ManagedPage {
-                reservation: Mutex::new(reservation),
-                buffer: OnceLock::new(),
-            }),
+            backing: reservation.map(|permit| PageBacking::Dedicated(ManagedPage::new(permit))),
         })
+    }
+
+    fn start(&self) -> u32 {
+        match &self.backing {
+            Some(PageBacking::Pooled(allocation)) => allocation.offset(),
+            _ => 0,
+        }
     }
 }
 
 struct PageAssignment {
     plan: Arc<PagePlan>,
     first: u32,
+}
+
+/// Non-owning reference to a logical page for physical memory reclamation.
+pub struct StaticMeshPageRef(Weak<PagePlan>);
+
+/// Physical ownership observed while a logical page is live.
+pub struct StaticMeshBacking {
+    /// Identifies the same backing across live pages during a reclaim scan.
+    pub identity: u64,
+    /// All live page plans, including prepared plans that are awaiting publication.
+    pub live_pages: usize,
+    /// Physical bytes released after every page and its GPU readers retire.
+    pub bytes: u64,
+}
+
+impl StaticMeshPageRef {
+    /// Whether two references see the same logical page reservation.
+    pub fn same_page(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+
+    /// Observe the physical allocation shared by the current plans.
+    pub fn backing(&self) -> Option<StaticMeshBacking> {
+        let plan = self.0.upgrade()?;
+        Some(match plan.backing.as_ref()? {
+            PageBacking::Pooled(allocation) => allocation.occupancy(),
+            PageBacking::Dedicated(backing) => StaticMeshBacking {
+                identity: backing.identity,
+                live_pages: 1,
+                bytes: u64::from(plan.count) * StaticMeshInstances::instance_stride(),
+            },
+        })
+    }
 }
 
 impl StaticMeshInstances {
@@ -241,26 +295,42 @@ impl StaticMeshInstances {
         capacity: u32,
         budget: &DedicatedGpuBudget,
     ) -> usize {
-        Self::plan_pages(groups, capacity, Some(budget))
+        Self::plan_pages(groups, capacity, Some(&|count| {
+            let bytes = u64::from(count) * Self::instance_stride();
+            Some(PagePlan::new(count, Some(budget.reserve(bytes)?)))
+        }))
+    }
+
+    /// Admit logical pages using shared physical storage and the same prefix policy.
+    pub fn admit_pooled_pages<'a>(
+        groups: impl IntoIterator<Item = &'a mut Self>,
+        capacity: u32,
+        pool: &StaticMeshPagePool,
+    ) -> usize {
+        Self::plan_pages(groups, capacity, Some(&|count| {
+            Some(Arc::new(PagePlan {
+                count,
+                backing: Some(PageBacking::Pooled(pool.allocate(count, capacity)?)),
+            }))
+        }))
     }
 
     fn plan_pages<'a>(
         groups: impl IntoIterator<Item = &'a mut Self>,
         capacity: u32,
-        budget: Option<&DedicatedGpuBudget>,
+        allocate: Option<&dyn Fn(u32) -> Option<Arc<PagePlan>>>,
     ) -> usize {
         fn finish(
             groups: &mut [&mut StaticMeshInstances],
             count: u32,
-            budget: Option<&DedicatedGpuBudget>,
+            allocate: Option<&dyn Fn(u32) -> Option<Arc<PagePlan>>>,
         ) -> usize {
             if groups.is_empty() {
                 return 0;
             }
-            let reservation = if let Some(budget) = budget {
-                let bytes = u64::from(count) * StaticMeshInstances::instance_stride();
-                if let Some(reservation) = budget.reserve(bytes) {
-                    Some(reservation)
+            let plan = if let Some(allocate) = allocate {
+                if let Some(plan) = allocate(count) {
+                    plan
                 } else if groups.len() == 1 {
                     return 0;
                 } else {
@@ -268,18 +338,17 @@ impl StaticMeshInstances {
                     // a separate headroom query racing other budget consumers.
                     let (left, right) = groups.split_at_mut(groups.len() / 2);
                     let left_count = left.iter().map(|group| group.poses.len() as u32).sum();
-                    let admitted = finish(left, left_count, Some(budget));
+                    let admitted = finish(left, left_count, Some(allocate));
                     return if admitted == left.len() {
-                        admitted + finish(right, count - left_count, Some(budget))
+                        admitted + finish(right, count - left_count, Some(allocate))
                     } else {
                         admitted
                     };
                 }
             } else {
-                None
+                PagePlan::new(count, None)
             };
-            let plan = PagePlan::new(count, reservation);
-            let mut first = 0;
+            let mut first = plan.start();
             for group in groups.iter_mut() {
                 group.page = Some(PageAssignment {
                     plan: plan.clone(),
@@ -295,12 +364,12 @@ impl StaticMeshInstances {
         let mut admitted = 0;
         for group in groups {
             let count = group.poses.len() as u32;
-            if count > capacity && budget.is_none() {
+            if count > capacity && allocate.is_none() {
                 group.page = None;
                 continue;
             }
             if used.checked_add(count).is_none_or(|end| end > capacity) {
-                let n = finish(&mut pending, used, budget);
+                let n = finish(&mut pending, used, allocate);
                 admitted += n;
                 if n < pending.len() {
                     return admitted;
@@ -315,7 +384,7 @@ impl StaticMeshInstances {
             pending.push(group);
             used += count;
         }
-        admitted + finish(&mut pending, used, budget)
+        admitted + finish(&mut pending, used, allocate)
     }
 
     /// Absolute instance indices within this draw's model storage binding.
@@ -329,6 +398,11 @@ impl StaticMeshInstances {
         self.page
             .as_ref()
             .map_or(self.poses.len() as u32, |page| page.plan.count)
+    }
+
+    /// Weak ownership witness for a published logical page.
+    pub fn page_ref(&self) -> Option<StaticMeshPageRef> {
+        Some(StaticMeshPageRef(Arc::downgrade(&self.page.as_ref()?.plan)))
     }
 
     /// Encoded bytes per element of the standard PBR mesh storage array.
@@ -409,6 +483,14 @@ pub struct LocalShadowGroup {
     pub generation: Arc<()>,
 }
 
+pub(super) struct StockModelRows<'a> {
+    pub(super) buffer: &'a Buffer,
+    pub(super) binding: &'a BindGroup,
+    pub(super) range: core::ops::Range<u32>,
+    pub(super) material: AssetId<StandardMaterial>,
+    pub(super) material_slot: MaterialBindGroupSlot,
+}
+
 struct Group {
     aabb: Option<Aabb>,
     local_policy_scale: OnceLock<f64>,
@@ -476,9 +558,6 @@ struct Page {
     groups: usize,
     used_by_ranges: bool,
     buffer: Option<Buffer>,
-    // Own these through prepare: even if every member changes LOD together,
-    // the same metadata slab can immediately reuse its existing bind group.
-    bindings: HashMap<BufferId, Arc<BindGroup>>,
 }
 
 fn retain_page(pages: &mut HashMap<PageKey, Page>, key: PageKey, instances: &StaticMeshInstances) {
@@ -488,7 +567,6 @@ fn retain_page(pages: &mut HashMap<PageKey, Page>, key: PageKey, instances: &Sta
         groups: 0,
         used_by_ranges: false,
         buffer: None,
-        bindings: HashMap::default(),
     });
     page.groups += 1;
 }
@@ -510,7 +588,7 @@ fn release_page(
             if page
                 .plan
                 .as_ref()
-                .is_some_and(|plan| plan.managed.is_some())
+                .is_some_and(|plan| plan.backing.is_some())
             {
                 return None;
             }
@@ -533,6 +611,9 @@ pub struct StaticMeshInstanceBuffers {
     groups: MainEntityHashMap<Group>,
     local_role_changes: MainEntityHashMap<Entity>,
     pages: HashMap<PageKey, Page>,
+    // Logical pages sharing backing also share their raster model binding.
+    model_bind_groups: HashMap<(BufferId, BufferId), Arc<BindGroup>>,
+    pub(super) stock_revision: u64,
     ranges: MainEntityHashMap<Option<ranges::Candidate>>,
     retired: ranges::RetiredPages,
     primary: primary::PrimaryFrame,
@@ -751,14 +832,34 @@ impl StaticMeshInstanceBuffers {
 
     /// Current rigid group in one lookup. Range aliases and partition
     /// representatives keep their own draw command and per-source accounting.
-    pub(crate) fn stock_rigid_rows(
+    fn stock_rigid_group(
         &self, entity: MainEntity, mesh: AssetId<Mesh>,
-    ) -> Option<(&BindGroup, core::ops::Range<u32>, AssetId<StandardMaterial>, MaterialBindGroupSlot)> {
+    ) -> Option<(&Group, &Prepared)> {
         if self.ranges.contains_key(&entity) { return None; }
         let group = self.groups.get(&entity)?;
         let prepared = group.prepared.as_ref().ok()?;
         if group.source.mesh != Some(mesh) || group.range.is_empty() { return None; }
+        Some((group, prepared))
+    }
+
+    pub(crate) fn stock_rigid_rows(
+        &self, entity: MainEntity, mesh: AssetId<Mesh>,
+    ) -> Option<(&BindGroup, core::ops::Range<u32>, AssetId<StandardMaterial>, MaterialBindGroupSlot)> {
+        let (group, prepared) = self.stock_rigid_group(entity, mesh)?;
         Some((&prepared.bind_group, group.range.clone(), group.source.material?, prepared.key.rows.material_slot))
+    }
+
+    pub(super) fn stock_rigid_model(
+        &self, entity: MainEntity, mesh: AssetId<Mesh>,
+    ) -> Option<StockModelRows<'_>> {
+        let (group, prepared) = self.stock_rigid_group(entity, mesh)?;
+        Some(StockModelRows {
+            buffer: self.pages.get(&group.page)?.buffer.as_ref()?,
+            binding: &prepared.bind_group,
+            range: group.range.clone(),
+            material: group.source.material?,
+            material_slot: prepared.key.rows.material_slot,
+        })
     }
 
     /// Bytes of physical model storage, including managed and range pages awaiting their last GPU readers.
@@ -898,6 +999,7 @@ pub(super) fn extract(
         bytes,
         retired,
         local_role_changes,
+        stock_revision,
         ..
     } = &mut *buffers;
     retired.collect(bytes);
@@ -910,6 +1012,7 @@ pub(super) fn extract(
     for entity in removed.read() {
         let entity = MainEntity::from(entity);
         if let Some(group) = groups.remove(&entity) {
+            *stock_revision += 1;
             role_changed(entity);
             if let Some(scales) = scales.as_deref_mut() {
                 scales.remove(group.source.mesh, group.shadow_scale);
@@ -920,6 +1023,7 @@ pub(super) fn extract(
         }
     }
     sources.visit(|(entity, instances, aabb, mesh, material, transform, no_shadow, transmitted, tag)| {
+        *stock_revision += 1;
         let entity = MainEntity::from(entity);
         let page = instances
             .page
@@ -1203,11 +1307,14 @@ pub(super) fn prepare(
     let StaticMeshInstanceBuffers {
         groups,
         pages,
+        model_bind_groups,
+        stock_revision,
         bytes,
         ..
     } = &mut *buffers;
     for (&entity, group) in groups.iter_mut() {
         let Some((mesh, material)) = group.source.mesh.zip(group.source.material) else {
+            *stock_revision += u64::from(group.prepared.is_ok());
             group.invalidate(UploadReason::Unavailable);
             continue;
         };
@@ -1248,6 +1355,7 @@ pub(super) fn prepare(
             })
         });
         let Some(ResolvedBinding { key, metadata }) = binding else {
+            *stock_revision += u64::from(group.prepared.is_ok());
             group.invalidate(UploadReason::Unavailable);
             continue;
         };
@@ -1255,6 +1363,7 @@ pub(super) fn prepare(
         if action == PrepareAction::Ready {
             continue;
         }
+        *stock_revision += 1;
         group.depth_generation.take();
         let page = pages
             .get_mut(&group.page)
@@ -1270,21 +1379,23 @@ pub(super) fn prepare(
                 usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             };
-            let buffer = match page.plan.as_ref().and_then(|plan| plan.managed.as_ref()) {
-                Some(managed) => managed.buffer(&device, &descriptor, bytes),
+            let buffer = match page.plan.as_ref().and_then(|plan| plan.backing.as_ref()) {
+                Some(PageBacking::Dedicated(managed)) => managed.buffer(&device, &descriptor, bytes),
+                Some(PageBacking::Pooled(allocation)) => allocation.buffer(&device, bytes),
                 None => {
                     let buffer = device.create_buffer(&descriptor);
                     bytes.fetch_add(buffer.size(), Ordering::Relaxed);
                     buffer
                 }
             };
-            tracing::debug!(target: "mundus_static_pages", event = "allocate", page = ?buffer.id(),
+            let pooled = page.plan.as_ref().is_some_and(|plan| matches!(plan.backing, Some(PageBacking::Pooled(_))));
+            tracing::debug!(target: "mundus_static_pages", event = if pooled { "attach" } else { "allocate" }, page = ?buffer.id(),
                 entity = ?entity, entity_bits = entity.id().to_bits(), count = page.count,
                 owned_bytes = buffer.size(), total_bytes = bytes.load(Ordering::Relaxed),
                 "static model page");
             buffer
         });
-        let bind_group = page.bindings.entry(key.metadata_buffer).or_insert_with(|| {
+        let bind_group = model_bind_groups.entry((storage.id(), key.metadata_buffer)).or_insert_with(|| {
             Arc::new(pipeline.mesh_layouts.model_only(
                 &device,
                 &cache,
@@ -1309,10 +1420,7 @@ pub(super) fn prepare(
     }
 
     scratch.flush(&mut buffers, &queue, stride, measurement.as_mut());
-    for page in buffers.pages.values_mut() {
-        page.bindings
-            .retain(|_, binding| Arc::strong_count(binding) > 1);
-    }
+    buffers.model_bind_groups.retain(|_, binding| Arc::strong_count(binding) > 1);
     bindings.clear();
 }
 

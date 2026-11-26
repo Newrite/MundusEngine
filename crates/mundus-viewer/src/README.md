@@ -42,7 +42,8 @@ validates JSON and resolves launch settings before the world opens.
   resident placement and terrain paths with runtime. [Editor](editor/README.md)
 - [environment.rs](environment.rs) turns authored sun, local light, and water
   records into room render state. [Environment tests](environment/README.md)
-- [render.rs](render.rs) wires cameras and render passes. [rtgi/mod.rs](rtgi/mod.rs)
+- [render.rs](render.rs) wires cameras and render passes. [Rendering](render/README.md)
+  describes static model residency and G-buffer submission. [rtgi/mod.rs](rtgi/mod.rs)
   coordinates irradiance and ray source readiness. [dlaa.rs](dlaa.rs) sets up
   NGX DLAA and records its applied resolution.
 

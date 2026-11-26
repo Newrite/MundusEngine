@@ -78,6 +78,12 @@ to the diagnostic run. These counters report demand invalidations, visited
 draw sets and groups, changed bindings, direct draws, and GPU state changes.
 Compare them with the corresponding game Update, G-buffer recording and
 encoder-finish zones. Keep these counters off in routine pacing comparisons.
+The static GPU scene reports candidate groups and instances, model slabs,
+multidraw calls, scratch bytes, and the jobs written to GPU storage. The
+G-buffer census counts each multidraw API call once. Its direct index
+references cover the direct fallback draws. Use the static scene compute span
+and the asynchronous `static GPU scene emitted` samples for indirect command,
+instance and index-reference counts.
 
 ## Asset streaming and readiness
 

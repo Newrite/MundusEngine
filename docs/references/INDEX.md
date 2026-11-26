@@ -4,6 +4,8 @@ The [materials library](../../materials/README.md) groups local publications, vi
 
 For distant world streaming, Roblox SLIM illustrates how lightweight visual stand-ins preserve coverage when full model instances stream out. The [local streaming collection](../../materials/world-streaming-hlod/README.md#roblox-slim) includes both the engineering article and the creator guide. [Roblox engineering](https://about.roblox.com/newsroom/2025/12/introducing-roblox-slim-scalable-lightweight-interactive-models) · [Creator documentation](https://github.com/Roblox/creator-docs/blob/main/content/en-us/workspace/streaming/slim.md)
 
+For resident static geometry, Sucker Punch describes shared instance records across LODs and materials, compute and indirect submission, and previous-depth occlusion. Haar and Aaltonen describe per-view filtering, counted batches and a current-depth recovery pass for temporal occlusion. [Zen of Streaming, rendering section](https://archive.thedatadungeon.com/ghost_of_tsushima_2020/documents/gdc_2021/ghost_streaming_gdc2021.pdf) · [Samurai Landscapes](https://gdcvault.com/play/1027352/Samurai-Landscapes-Building-and-Rendering) · [GPU-Driven Rendering Pipelines](../../materials/geometry-and-terrain/README.md)
+
 ## Local checkouts
 
 These optional checkouts are under `examples/` in the primary checkout. The entries are a reading guide, not an exhaustive list of relevant subsystems. Use the actual checkout revision and its license when citing or reusing code.

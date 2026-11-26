@@ -70,6 +70,9 @@ pub struct MainViewSingletonLod;
 #[extract_app(RenderApp)]
 pub struct MainViewMeshLodCamera;
 
+#[derive(Resource, Default)]
+pub(super) struct MainViewLodRevision(pub u64);
+
 pub fn install_main_view_mesh_lods(app: &mut bevy_app::App) {
     use bevy_render::{
         ExtractSchedule, extract_component::ExtractComponentPlugin,
@@ -80,11 +83,14 @@ pub fn install_main_view_mesh_lods(app: &mut bevy_app::App) {
         ExtractComponentPlugin::<MainViewMeshLodCamera>::default(),
     ));
     app.sub_app_mut(RenderApp)
+        .init_resource::<MainViewLodRevision>()
         .add_systems(ExtractSchedule, extract_changed_main_lods);
 }
 
 fn extract_changed_main_lods(
     mut commands: Commands,
+    mut revision: ResMut<MainViewLodRevision>,
+    mut removed: Extract<RemovedComponents<MainViewMeshLod>>,
     choices: Extract<
         Query<
             (bevy_render::sync_world::RenderEntity, &MainViewMeshLod),
@@ -95,6 +101,10 @@ fn extract_changed_main_lods(
         >,
     >,
 ) {
+    let removed_any = removed.read().count() != 0;
+    if removed_any || !choices.is_empty() {
+        revision.0 += 1;
+    }
     for (entity, choice) in &choices {
         commands.entity(entity).insert(choice.clone());
     }

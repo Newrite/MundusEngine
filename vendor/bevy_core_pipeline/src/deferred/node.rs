@@ -251,11 +251,18 @@ fn run_deferred_prepass_system(
             ctx,
         );
     }
+    let direct_draw = (!is_late)
+        .then(|| world.get_resource::<EarlyDeferredDraw>())
+        .flatten();
+    if let Some(draw) = direct_draw {
+        (draw.prepare)(world, view_entity, ctx);
+    }
     let mut render_pass = ctx.begin_tracked_render_pass(descriptor);
     let census = bevy_log::tracing::enabled!(target: "bevy_core_pipeline::gbuffer_work", bevy_log::tracing::Level::DEBUG);
     if census {
         render_pass.start_draw_census();
     }
+    let record_started = census.then(bevy_platform::time::Instant::now);
     // Statistics queries cannot nest. The proof run is separate from pass timing.
     let mut pass_span = probe
         .is_none()
@@ -268,9 +275,6 @@ fn run_deferred_prepass_system(
     }
 
     let mut opaque_succeeded = true;
-    let direct_draw = (!is_late)
-        .then(|| world.get_resource::<EarlyDeferredDraw>())
-        .flatten();
     if !opaque_deferred_phase.multidrawable_meshes.is_empty()
         || !opaque_deferred_phase.batchable_meshes.is_empty()
         || !opaque_deferred_phase.unbatchable_meshes.is_empty()
@@ -321,11 +325,12 @@ fn run_deferred_prepass_system(
     }
     drop(pass_span);
     if census && let Some(counts) = render_pass.end_draw_census() {
+        let record_us = record_started.expect("census record timer").elapsed().as_micros() as u64;
         let frame = world
             .get_resource::<bevy_diagnostic::FrameCount>()
             .map(|frame| frame.0);
         bevy_log::debug!(target: "bevy_core_pipeline::gbuffer_work", ?frame, ?view_entity, is_late,
-            draws = counts.draws, pipelines = counts.pipeline_sets, raw = counts.raw_accesses,
+            record_us, draws = counts.draws, pipelines = counts.pipeline_sets, raw = counts.raw_accesses,
             index_references = counts.direct_index_references,
             bind_groups = ?counts.bind_group_sets, vertices = counts.vertex_buffer_sets,
             indices = counts.index_buffer_sets,

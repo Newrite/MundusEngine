@@ -37,6 +37,7 @@ fn authored_pose_edit_rebuilds_only_the_affected_static_instance_group() {
             capacity: 256,
             forest_leaves: None,
             model_page_budget: None,
+            model_page_pool: None,
         },
     );
     assert_eq!(plan.groups.len(), 2);
@@ -637,6 +638,7 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
             capacity: 256,
             forest_leaves: None,
             model_page_budget: None,
+            model_page_pool: None,
         },
     );
     assert_eq!(prepared.static_batches.groups.len(), 3);
