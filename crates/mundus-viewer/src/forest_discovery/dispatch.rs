@@ -372,7 +372,7 @@ type CameraView<'a> = (
 );
 
 #[derive(SystemParam)]
-struct Cameras<'w, 's> {
+pub(crate) struct Cameras<'w, 's> {
     window: Query<'w, 's, Entity, With<PrimaryWindow>>,
     main: Query<
         'w,
@@ -404,7 +404,7 @@ impl Cameras<'_, '_> {
     fn current(
         &self,
         mirror: Option<&Mirror>,
-        scope: &ForestTierRequestScope,
+        room: Entity,
         directional: bool,
     ) -> Option<Views> {
         let window = self.window.single().ok()?;
@@ -435,7 +435,7 @@ impl Cameras<'_, '_> {
                 || link.eye != eye
                 || link.mirror == eye
                 || link.eye_target != WaterEyeTarget::Window(window)
-                || recipe.root != scope.room
+                || recipe.root != room
             {
                 return None;
             }
@@ -455,7 +455,7 @@ impl Cameras<'_, '_> {
         })();
         let mirror = capture.filter(|(_, color)| *color).map(|(view, _)| view);
         let directional = if directional {
-            self.directional(scope.room, [Some(main), capture.map(|(view, _)| view)])
+            self.directional(room, [Some(main), capture.map(|(view, _)| view)])
         } else {
             [None; VIEW_COUNT - COLOR_VIEWS]
         };
@@ -463,6 +463,24 @@ impl Cameras<'_, '_> {
             main,
             mirror,
             directional,
+        })
+    }
+
+    pub(crate) fn editor_c3(&self, room: Entity) -> Option<DirectionalForestView> {
+        let view = self.current(None, room, true)?.directional[1]?;
+        let Eye::Directional { camera, light, cascade, link: None } = view.eye else {
+            return None;
+        };
+        Some(DirectionalForestView {
+            pass: DirectionalForestPass {
+                eye: camera,
+                sun: light,
+                cascade: cascade.try_into().ok()?,
+                mirror_revision: None,
+            },
+            position: view.position,
+            frustum: view.frustum,
+            clip_from_world: view.clip_from_world?,
         })
     }
 
@@ -554,7 +572,7 @@ fn dispatch(
     }
     state.room_ready = room_ready;
     let views = (scope.source.space().id == pilot.space)
-        .then(|| cameras.current(mirror.as_deref(), &scope, directional_enabled))
+        .then(|| cameras.current(mirror.as_deref(), scope.room, directional_enabled))
         .flatten();
     let Some(views) = views else {
         *directional = DirectionalForestViews::default();

@@ -17,6 +17,7 @@ use mundus_world::{
 };
 
 mod hlod;
+pub(crate) use hlod::RegionalCanopySource;
 pub(crate) mod lighting;
 pub(crate) mod texture_retention;
 pub(crate) mod viewport_pick;
@@ -180,6 +181,10 @@ enum Save {
 }
 
 impl Editor {
+    pub(crate) fn current_canopy(&self) -> Option<RegionalCanopySource<'_>> {
+        self.hlod.as_ref()?.current_canopy(&self.world)
+    }
+
     pub fn new(world: WorldEditor, directory: PathBuf) -> Self {
         Self {
             world,

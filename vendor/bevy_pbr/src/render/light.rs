@@ -3209,7 +3209,7 @@ pub fn queue_shadows(
     (mut restored, mut previous_carriers, mut regional_coverage): (
         Local<MainEntityHashMap<Entity>>,
         Local<HashMap<RetainedViewEntity, Vec<MainEntity>>>,
-        Local<RegionalShadowQueueCoverage>,
+        ResMut<RegionalShadowQueueCoverage>,
     ),
 ) {
     let (mut static_depth, mut forest, mut directional_forest) = replacement;

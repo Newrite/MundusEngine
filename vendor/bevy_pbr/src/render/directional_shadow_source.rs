@@ -361,7 +361,7 @@ impl ShadowQueueCoverage {
 
 /// Regional coverage follows main-world entity generations. The current
 /// render pair is resolved only when a group returns to stock.
-#[derive(Default)]
+#[derive(Resource, Default)]
 pub struct RegionalShadowQueueCoverage {
     views: HashMap<RetainedViewEntity, RegionalQueueView>,
 }
@@ -380,6 +380,25 @@ struct RegionalRoster {
 }
 
 impl RegionalShadowQueueCoverage {
+    /// Borrow the existing stock exclusions only for the exact current rosters.
+    /// Offer ordering can change without changing ownership.
+    pub(super) fn matching_groups<'a>(
+        &self,
+        view: RetainedViewEntity,
+        current: impl Iterator<Item = ([u8; 32], &'a Arc<[Entity]>)>,
+    ) -> Option<&MainEntityHashMap<usize>> {
+        let previous = self.views.get(&view)?;
+        let mut matched = 0;
+        for (fingerprint, members) in current.filter(|(_, members)| !members.is_empty()) {
+            let old = previous.rosters.get(&fingerprint)?;
+            if !Arc::ptr_eq(&old.members, members) {
+                return None;
+            }
+            matched += 1;
+        }
+        (matched == previous.rosters.len()).then_some(&previous.groups)
+    }
+
     pub(super) fn update<'a>(
         &mut self,
         view: RetainedViewEntity,
@@ -584,6 +603,34 @@ mod tests {
         assert!(covered(Some(&first), main, render));
         assert!(!covered(Some(&next), main, render));
         assert!(!covered(None, main, render));
+    }
+
+    #[test]
+    fn regional_overlap_reuses_only_exact_rosters_in_any_offer_order() {
+        let mut world = World::new();
+        let owner = MainEntity::from(world.spawn_empty().id());
+        let eye = MainEntity::from(world.spawn_empty().id());
+        let view = RetainedViewEntity::new(owner, Some(eye), 3);
+        let [a, b, c] = core::array::from_fn(|_| world.spawn_empty().id());
+        let west: Arc<[_]> = [a].into();
+        let east: Arc<[_]> = [b].into();
+        let replaced: Arc<[_]> = [c].into();
+        let empty: Arc<[_]> = [].into();
+        let west_claim = ([1; 32], &west);
+        let east_claim = ([2; 32], &east);
+        let mut coverage = RegionalShadowQueueCoverage::default();
+        coverage.update(view, [west_claim, east_claim].into_iter(), |_| {}, |_| {});
+
+        let groups = coverage.matching_groups(
+            view,
+            [east_claim, ([3; 32], &empty), west_claim].into_iter(),
+        ).unwrap();
+        assert!(groups.contains_key(&MainEntity::from(a)));
+        assert!(groups.contains_key(&MainEntity::from(b)));
+        assert!(!groups.contains_key(&MainEntity::from(c)));
+        for rosters in [[west_claim, ([2; 32], &replaced)], [west_claim, ([2; 32], &empty)]] {
+            assert!(coverage.matching_groups(view, rosters.into_iter()).is_none());
+        }
     }
 
     #[test]

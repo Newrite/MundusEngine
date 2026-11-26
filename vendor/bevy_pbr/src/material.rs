@@ -391,6 +391,7 @@ impl Plugin for MaterialsPlugin {
                 .init_gpu_resource::<PendingMeshMaterialQueues>()
                 .allow_ambiguous_resource::<PendingMeshMaterialQueues>()
                 .init_gpu_resource::<PendingShadowQueues>()
+                .init_gpu_resource::<crate::render::RegionalShadowQueueCoverage>()
                 .allow_ambiguous_resource::<PendingShadowQueues>()
                 .add_render_command::<Shadow, DrawPrepass<DrawShadowMesh>>()
                 .add_render_command::<Shadow, DrawDepthOnlyPrepass<DrawShadowMesh>>()

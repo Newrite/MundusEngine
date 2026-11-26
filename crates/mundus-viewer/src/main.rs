@@ -831,7 +831,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         forest_tier_startup::install(&mut app, &vfs, policy, lower, output)?;
         forest_discovery::dispatch::install(&mut app);
         forest_view::runtime::install(&mut app);
-        forest_tier_startup::regional::install(&mut app);
+        forest_tier_startup::regional::install(&mut app)?;
+    } else if hlod_editor_base.is_some() {
+        forest_tier_startup::regional::install(&mut app)?;
     }
     stream::local_lights::install(&mut app);
     stream::shadow_visibility::install(&mut app);

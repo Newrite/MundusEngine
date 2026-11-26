@@ -287,12 +287,16 @@ impl ForestDirectionalCanopyOffer {
 /// fingerprint identifies those immutable bytes and their raster quality.
 pub struct RegionalCanopyMesh {
     pub(super) fingerprint: [u8; 32],
-    bytes: Arc<[u8]>,
+    upload: Mutex<Option<Arc<RegionalCanopyUpload>>>,
     index_offset: u64,
     index_count: u32,
     min_texel: f64,
     light_elevation: [f64; 2],
-    _owner: Option<Arc<dyn Send + Sync>>,
+}
+
+struct RegionalCanopyUpload {
+    bytes: Arc<[u8]>,
+    _owner: Arc<dyn Send + Sync>,
 }
 
 impl RegionalCanopyMesh {
@@ -303,6 +307,7 @@ impl RegionalCanopyMesh {
         index_count: u32,
         min_texel: f64,
         light_elevation: [f64; 2],
+        owner: Arc<dyn Send + Sync>,
     ) -> Option<Self> {
         let index_offset = u64::from(vertex_count) * 12;
         let [min, max] = light_elevation;
@@ -316,20 +321,25 @@ impl RegionalCanopyMesh {
             && (min..=90.).contains(&max))
         .then_some(Self {
             fingerprint,
-            bytes,
+            upload: Mutex::new(Some(Arc::new(RegionalCanopyUpload {
+                bytes,
+                _owner: owner,
+            }))),
             index_offset,
             index_count,
             min_texel,
             light_elevation,
-            _owner: None,
         })
     }
 
-    /// Hold the producer's host allocation charge for as long as the immutable
-    /// upload bytes can be read by the render world.
-    pub fn with_owner(mut self, owner: Arc<dyn Send + Sync>) -> Self {
-        self._owner = Some(owner);
-        self
+    /// Release the optional upload payload while preserving the mesh identity.
+    /// A concurrent upload holds its own reference and keeps the host charge.
+    pub fn reclaim_upload(&self) -> u64 {
+        self.upload
+            .lock()
+            .unwrap()
+            .take()
+            .map_or(0, |upload| upload.bytes.len() as u64)
     }
 
     pub(super) fn eligible(&self, projection: CanopyProjection) -> bool {
@@ -426,16 +436,61 @@ impl ForestCanopyGeometry {
         &mut self,
         world: &World,
         requested: impl Iterator<Item = [u8; 32]> + Clone,
+        reclaim_cold: bool,
     ) {
         self.legacy_uploaded = false;
         self.upload_elapsed = Duration::ZERO;
-        if self.budget.pressure() > 0 {
+        if reclaim_cold && self.budget.pressure() > 0 {
             self.resident
                 .retain(|key, _| requested.clone().any(|request| &request == key));
         }
         if let Some(queue) = world.get_resource::<RenderQueue>() {
             self.budget.fence_retired(queue);
         }
+    }
+
+    /// Withdraw cold geometry first, then low-priority regional requests.
+    /// The caller does this before pinning and restores stock for retired draws.
+    pub(super) fn reclaim(
+        &mut self,
+        requested: impl DoubleEndedIterator<Item = [u8; 32]> + Clone,
+    ) {
+        let mut shortage = self.budget.pressure();
+        if shortage == 0 {
+            return;
+        }
+
+        let mut reclaimed = 0;
+        self.resident.retain(|key, resident| {
+            if shortage == 0 || requested.clone().any(|request| &request == key) {
+                return true;
+            }
+            let bytes = resident._reservation.bytes();
+            reclaimed += bytes;
+            shortage = shortage.saturating_sub(bytes);
+            false
+        });
+        for key in requested.rev() {
+            if shortage == 0 {
+                break;
+            }
+            if let Some(resident) = self.resident.remove(&key) {
+                let bytes = resident._reservation.bytes();
+                reclaimed += bytes;
+                shortage = shortage.saturating_sub(bytes);
+            }
+        }
+        if reclaimed != 0 {
+            tracing::debug!(
+                bytes = reclaimed,
+                remaining_shortage = shortage,
+                "independent forest canopy GPU reclaimed"
+            );
+        }
+    }
+
+    pub(super) fn has_resident(&self, fingerprint: &[u8; 32]) -> bool {
+        self.resident.contains_key(fingerprint)
     }
 
     pub(super) fn pipeline(
@@ -502,7 +557,18 @@ impl ForestCanopyGeometry {
         device: &RenderDevice,
         mesh: &RegionalCanopyMesh,
     ) -> Option<Arc<Resident>> {
-        self.upload(device, mesh.fingerprint, &mesh.bytes, mesh.index_offset, mesh.index_count, true)
+        if let Some(resident) = self.resident.get(&mesh.fingerprint) {
+            return Some(resident.clone());
+        }
+        let upload = mesh.upload.lock().unwrap().clone()?;
+        self.upload(
+            device,
+            mesh.fingerprint,
+            &upload.bytes,
+            mesh.index_offset,
+            mesh.index_count,
+            true,
+        )
     }
 
     fn upload(
@@ -564,6 +630,31 @@ mod tests {
         StaticMeshCanonicalRun, StaticMeshCoverageBasis, StaticMeshCoverageSlab,
         StaticMeshStockCoverage,
     };
+
+    #[test]
+    fn reclaiming_a_regional_upload_keeps_an_active_reader_charged() {
+        let owner = Arc::new(());
+        let charge = Arc::downgrade(&owner);
+        let mesh = RegionalCanopyMesh::new(
+            [1; 32],
+            Arc::new([0; 48]),
+            3,
+            3,
+            1.,
+            [0., 90.],
+            owner,
+        )
+        .unwrap();
+        let reader = mesh.upload.lock().unwrap().clone().unwrap();
+
+        assert_eq!(mesh.reclaim_upload(), 48);
+        assert_eq!(mesh.reclaim_upload(), 0);
+        assert!(charge.upgrade().is_some());
+        assert_eq!(mesh.index_count, 3);
+
+        drop(reader);
+        assert!(charge.upgrade().is_none());
+    }
 
     #[test]
     fn canopy_requires_complete_masked_stock_rows_and_a_separate_physical_mesh() {

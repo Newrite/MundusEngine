@@ -1,7 +1,7 @@
 //! Forest products on the editor's verified placement owner.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,6 +11,7 @@ use mundus_cook::hlod::EditorSourceGrant;
 use mundus_cook::hlod::forest_packets::{self, ForestPacketPolicy, ForestPacketReport};
 use mundus_cook::hlod::forest_tiers::{ForestTierPolicy, ForestTierReport};
 use mundus_world::hlod::{HlodNode, HlodRequest};
+use mundus_world::hlod::service::HlodPublicationGrant;
 use mundus_world::{EditorPlacementSource, PlacementPage, PlacementPageId, PlacementPages};
 
 use super::source::Verified;
@@ -75,6 +76,14 @@ impl Rebuild {
 
     pub(super) fn source_grant(&self) -> Option<EditorSourceGrant> {
         self.policy.editor_source_grant()
+    }
+
+    pub(super) fn canopy_store(
+        &self,
+        tiers: &ForestTierPolicy,
+    ) -> (&Arc<ForestPacketPolicy>, &Path, HlodPublicationGrant) {
+        let grant = tiers.publication_grant(self.policy.publication_grant());
+        (&self.policy, &self.output, grant)
     }
 
     pub(super) fn invalidate(&mut self) {

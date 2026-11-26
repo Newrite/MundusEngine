@@ -578,7 +578,13 @@ impl<'a> RegionalStock<'a> {
     }
 
     pub(crate) fn page(&self, id: PlacementPageId) -> Option<Entity> {
-        self.0.resident.get(&id).map(|page| page.draws.root)
+        let page = self.0.resident.get(&id)?;
+        if let PageSource::Authoring(catalogue) = &self.0.source
+            && page.revision != catalogue.page(id)?.descriptor.revision
+        {
+            return None;
+        }
+        Some(page.draws.root)
     }
 
     /// An entity can batch unrelated placements. Omit it only when every row
@@ -609,6 +615,19 @@ impl<'a> RegionalStock<'a> {
 }
 
 impl Stream {
+    /// Authoring draw batches are page-scoped by the placement's original cell.
+    /// The caller authenticates the current packed projection of those authored
+    /// rows before using any of these rosters for regional replacement.
+    pub(crate) fn regional_editor_stock(
+        &self,
+        space: &str,
+    ) -> Option<(Entity, RegionalStock<'_>)> {
+        let live = self.resident.get(space)?;
+        let pages = live.pages.as_ref()?;
+        (live.revision == live.requested_revision && pages.is_authoring())
+            .then_some((live.root, RegionalStock(pages)))
+    }
+
     pub(crate) fn regional_stock(
         &self,
         room: Entity,

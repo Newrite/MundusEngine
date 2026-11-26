@@ -1,7 +1,7 @@
 //! Frame-local ownership of spatial shadow draws. QueueMeshes commits a whole
 //! selection or leaves its current visible sources with the ordinary phase.
 use super::*;
-use crate::render::directional_shadow_source::StaticShadowPlans;
+use crate::render::directional_shadow_source::{RegionalShadowQueueCoverage, StaticShadowPlans};
 use bevy_app::App;
 use bevy_camera::Camera;
 use bevy_ecs::{
@@ -68,6 +68,14 @@ fn reset_regional_backing(
 }
 
 fn pin_regional_canopies(main: &mut World, render: &mut World, ready: bool) {
+    #[cfg(feature = "trace")]
+    let _span = tracing::info_span!("regional_canopy.handoff").entered();
+    if let Some(requests) = main.get_resource::<RegionalCanopyHandoff>()
+        && !requests.0.is_empty()
+        && let Some(mut geometry) = render.get_resource_mut::<ForestCanopyGeometry>()
+    {
+        geometry.reclaim(requests.0.iter().map(|offer| offer.mesh.fingerprint));
+    }
     let mut pinned = PinnedRegionalCanopies::default();
     if ready
         && !render.contains_resource::<crate::DirectionalDepthHistory>()
@@ -82,6 +90,7 @@ fn pin_regional_canopies(main: &mut World, render: &mut World, ready: bool) {
         && let Some(requests) = main.get_resource::<RegionalCanopyHandoff>()
         && let Some(deferred) = main.get_resource::<DirectionalRegionalCasters>()
         && let Some(previous) = render.get_resource::<QueuedDirectionalForest>()
+        && let Some(geometry) = render.get_resource::<ForestCanopyGeometry>()
     {
         for (view, pages) in deferred.deferred() {
             let retained = RetainedViewEntity::new(view.light.into(), Some(view.camera.into()), 3);
@@ -97,6 +106,7 @@ fn pin_regional_canopies(main: &mut World, render: &mut World, ready: bool) {
             for offer in &requests.0 {
                 if offer.eye.id() != view.camera || offer.sun.id() != view.light
                     || offer.clip_from_world != clip || !regions.contains(&offer.mesh.fingerprint)
+                    || !geometry.has_resident(&offer.mesh.fingerprint)
                     || !offer.mesh.eligible(projection)
                     || draws.iter().any(|(prior, _)| prior.overlaps(offer))
                 {
@@ -215,6 +225,8 @@ impl RegionalView {
         geometry: &mut ForestCanopyGeometry,
         pinned: Option<&PinnedView>,
     ) -> Option<Self> {
+        #[cfg(feature = "trace")]
+        let _span = tracing::info_span!("regional_canopy.prepare").entered();
         let mut offers = cuts.regional_for(stamp.retained, stamp.clip_from_world).peekable();
         if pinned.is_none() {
             offers.peek()?;
@@ -519,6 +531,7 @@ impl QueuedDirectionalForest {
                     .iter()
                     .map(ForestDirectionalCanopyOffer::fingerprint)
                     .chain(cuts.regional.iter().map(|offer| offer.mesh.fingerprint)),
+                cuts.regional.is_empty(),
             );
         }
         if (!cuts.offers.is_empty() || !cuts.canopies.is_empty() || !cuts.regional.is_empty() || !pinned.0.is_empty())
@@ -676,14 +689,27 @@ impl QueuedDirectionalForest {
         let fragment_probe = world
             .get_resource::<crate::ShadowFragmentProbe>()
             .is_some_and(|probe| probe.matches(stamp));
-        let regional_covered: Option<MainEntityHashSet> = (!fragment_probe && offers.peek().is_some())
-            .then_some(regional)
-            .flatten()
+        let (retained_regional, changed_regional) = regional
+            .filter(|_| !fragment_probe && offers.peek().is_some())
             .map(|view| {
-                view.rosters()
-                    .flat_map(|(_, members)| members.iter().copied().map(MainEntity::from))
-                    .collect()
-            });
+                #[cfg(feature = "trace")]
+                let _span = tracing::info_span!("regional_canopy.legacy_overlap").entered();
+                let retained = world.resource::<RegionalShadowQueueCoverage>()
+                    .matching_groups(stamp.retained, view.rosters());
+                let changed = retained.is_none().then(|| {
+                    let groups: MainEntityHashSet = view.rosters()
+                        .flat_map(|(_, members)| members.iter().copied().map(MainEntity::from))
+                        .collect();
+                    tracing::debug!(
+                        frame = stamp.frame,
+                        sources = groups.len(),
+                        "independent regional legacy overlap rebuilt"
+                    );
+                    groups
+                });
+                (retained, changed)
+            })
+            .unwrap_or_default();
         if regional.is_none()
             && canopies.peek().is_some()
             && !fragment_probe
@@ -781,13 +807,14 @@ impl QueuedDirectionalForest {
         );
         for offer in offers.filter(|_| !fragment_probe) {
             for choice in core::iter::once(&offer.primary).chain(offer.standby.iter()) {
-                if (!canopy_covered.is_empty() || regional_covered.is_some())
+                if (!canopy_covered.is_empty() || retained_regional.is_some() || changed_regional.is_some())
                     && choice.groups.iter().any(|group| {
                         group
                             .sources
                             .iter()
                             .any(|member| canopy_covered.contains_key(&member.main)
-                                || regional_covered.as_ref().is_some_and(|groups| groups.contains(&member.main)))
+                                || retained_regional.is_some_and(|groups| groups.contains_key(&member.main))
+                                || changed_regional.as_ref().is_some_and(|groups| groups.contains(&member.main)))
                     })
                 {
                     continue;

@@ -1,6 +1,7 @@
 mod shadow_fragments;
 pub use shadow_fragments::ShadowFragmentProbe;
 mod directional_shadow_source;
+pub(crate) use directional_shadow_source::RegionalShadowQueueCoverage;
 mod directional_history;
 mod directional_cadence;
 mod directional_caster_content;

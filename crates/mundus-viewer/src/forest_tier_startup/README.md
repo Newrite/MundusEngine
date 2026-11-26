@@ -4,7 +4,7 @@
 
 - [requests.rs](requests.rs) admits scoped tier windows and schedules bounded work.
 - [cook.rs](cook.rs) assembles authenticated CPU tier plans and slabs using the cooker.
-- [regional.rs](regional.rs) streams standalone canopy catalogues and shadow meshes under the shared memory budget. Current C3 receivers drive selection. Packed page admission and retirement update the stock ownership roster by page.
+- [regional.rs](regional.rs) streams standalone canopy catalogues and shadow meshes under the shared memory budget. Current C3 receivers drive selection. Packed page admission and retirement update the stock ownership roster by page. Host pressure can release upload payloads while their GPU mesh stays resident. GPU pressure withdraws regional backing before extraction can pin it, allowing the same-frame stock repair to restore coverage.
 - [canopy.rs](canopy.rs) reuses prewarmed canopy products and fits missing regions from published tiers when the standalone catalogue is unavailable.
 
 [Forest discovery](../forest_discovery/README.md) supplies demand. [Forest views](../forest_view/README.md) decide whether to consume prepared products.

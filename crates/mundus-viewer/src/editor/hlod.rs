@@ -10,7 +10,7 @@ use mundus_cook::hlod::forest_packets::ForestPacketPolicy;
 use mundus_cook::hlod::{self, HlodCookReceipt, HlodCookRecipe, PreparedHlodCook};
 use mundus_vfs::Vfs;
 use mundus_world::hlod::HlodRequest;
-use mundus_world::hlod::service::HlodProductTarget;
+use mundus_world::hlod::service::{HlodProductTarget, HlodPublicationGrant};
 #[cfg(test)]
 use mundus_world::hlod::service::HlodPublished;
 use mundus_world::{PlacementPages, ResolvedPlacements, WorldEditor};
@@ -72,6 +72,15 @@ pub(super) struct Rebuild {
     status: String,
 }
 
+pub(crate) struct RegionalCanopySource<'a> {
+    pub(crate) pages: &'a Arc<PlacementPages>,
+    pub(crate) policy: &'a Arc<ForestPacketPolicy>,
+    pub(crate) output: &'a Path,
+    pub(crate) grant: HlodPublicationGrant,
+    pub(crate) request: HlodRequest,
+    pub(crate) sequence: &'a Arc<AtomicU64>,
+}
+
 impl Drop for Rebuild {
     fn drop(&mut self) {
         self.sequence.store(0, Ordering::Release);
@@ -112,6 +121,26 @@ impl Rebuild {
 
     pub(super) fn space(&self) -> &str {
         &self.target.space
+    }
+
+    pub(super) fn current_canopy(&self, world: &WorldEditor) -> Option<RegionalCanopySource<'_>> {
+        let request = self.request?;
+        if request.source_generation != world.scene_revision(self.space())
+            || world.scene(self.space()).is_none()
+        {
+            return None;
+        }
+        let pages = self.pages.as_ref()?;
+        let (policy, output, grant) = self.forest.as_ref()?
+            .canopy_store(self.verified.as_ref()?.forest_tiers.as_deref()?);
+        Some(RegionalCanopySource {
+            pages,
+            policy,
+            output,
+            grant,
+            request,
+            sequence: &self.sequence,
+        })
     }
 
     pub(super) fn status(&self) -> &str {
