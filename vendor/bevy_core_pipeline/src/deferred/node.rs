@@ -17,7 +17,7 @@ use bevy_render::{
 
 use crate::prepass::{EarlyPrepassKind, EarlyPrepassTimingHook, ViewPrepassTextures};
 
-use super::{AlphaMask3dDeferred, EarlyDeferredMaskProbe, Opaque3dDeferred};
+use super::{AlphaMask3dDeferred, EarlyDeferredDraw, EarlyDeferredMaskProbe, Opaque3dDeferred};
 
 /// Type alias for the deferred prepass view query.
 type DeferredPrepassViewQueryData = (
@@ -252,6 +252,10 @@ fn run_deferred_prepass_system(
         );
     }
     let mut render_pass = ctx.begin_tracked_render_pass(descriptor);
+    let census = bevy_log::tracing::enabled!(target: "bevy_core_pipeline::gbuffer_work", bevy_log::tracing::Level::DEBUG);
+    if census {
+        render_pass.start_draw_census();
+    }
     // Statistics queries cannot nest. The proof run is separate from pass timing.
     let mut pass_span = probe
         .is_none()
@@ -264,13 +268,21 @@ fn run_deferred_prepass_system(
     }
 
     let mut opaque_succeeded = true;
+    let direct_draw = (!is_late)
+        .then(|| world.get_resource::<EarlyDeferredDraw>())
+        .flatten();
     if !opaque_deferred_phase.multidrawable_meshes.is_empty()
         || !opaque_deferred_phase.batchable_meshes.is_empty()
         || !opaque_deferred_phase.unbatchable_meshes.is_empty()
     {
         #[cfg(feature = "trace")]
         let _opaque_prepass_span = info_span!("opaque_deferred_prepass").entered();
-        if let Err(err) = opaque_deferred_phase.render(&mut render_pass, world, view_entity) {
+        let result = direct_draw
+            .and_then(|draw| {
+                (draw.opaque)(world, view_entity, opaque_deferred_phase, &mut render_pass)
+            })
+            .unwrap_or_else(|| opaque_deferred_phase.render(&mut render_pass, world, view_entity));
+        if let Err(err) = result {
             opaque_succeeded = false;
             error!("Error encountered while rendering the opaque deferred phase {err:?}");
         }
@@ -283,7 +295,19 @@ fn run_deferred_prepass_system(
     if !alpha_mask_deferred_phase.is_empty() {
         #[cfg(feature = "trace")]
         let _alpha_mask_deferred_span = info_span!("alpha_mask_deferred_prepass").entered();
-        if let Err(err) = alpha_mask_deferred_phase.render(&mut render_pass, world, view_entity) {
+        let result = direct_draw
+            .and_then(|draw| {
+                (draw.alpha_mask)(
+                    world,
+                    view_entity,
+                    alpha_mask_deferred_phase,
+                    &mut render_pass,
+                )
+            })
+            .unwrap_or_else(|| {
+                alpha_mask_deferred_phase.render(&mut render_pass, world, view_entity)
+            });
+        if let Err(err) = result {
             mask_succeeded = false;
             error!("Error encountered while rendering the alpha mask deferred phase {err:?}");
         }
@@ -296,6 +320,18 @@ fn run_deferred_prepass_system(
         span.end(&mut render_pass);
     }
     drop(pass_span);
+    if census && let Some(counts) = render_pass.end_draw_census() {
+        let frame = world
+            .get_resource::<bevy_diagnostic::FrameCount>()
+            .map(|frame| frame.0);
+        bevy_log::debug!(target: "bevy_core_pipeline::gbuffer_work", ?frame, ?view_entity, is_late,
+            draws = counts.draws, pipelines = counts.pipeline_sets, raw = counts.raw_accesses,
+            index_references = counts.direct_index_references,
+            bind_groups = ?counts.bind_group_sets, vertices = counts.vertex_buffer_sets,
+            indices = counts.index_buffer_sets,
+            opaque_bins = opaque_deferred_phase.unbatchable_meshes.len(),
+            masked_bins = alpha_mask_deferred_phase.unbatchable_meshes.len(), "G-buffer commands");
+    }
     drop(render_pass);
 
     // After rendering to the view depth texture, copy it to the prepass depth texture

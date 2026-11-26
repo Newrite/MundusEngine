@@ -6,6 +6,7 @@ use std::{
 };
 
 use mundus_world::hlod::{HlodLevel, HlodNode};
+use mundus_world::PlacementPageId;
 
 use crate::forest_view::{frontier::ForestFrontierScope, runtime::PreparedCut};
 use crate::stream::forest_source::ForestProjectionRejection;
@@ -535,16 +536,28 @@ impl ScopedForestProjection {
         Some(Arc::new(out))
     }
 
-    pub(crate) fn page(&self, id: PlacementPageId, root: Entity) -> Option<&ForestPageResidual> {
+    pub(in crate::stream) fn page_partition(
+        &self,
+        id: PlacementPageId,
+    ) -> Option<&ForestSourcePartition> {
         let slab = HlodNode::new(HlodLevel::Cell256, id.cell).ok()?;
         let node = slab.parent()?.parent()?;
+        Some(
+            &self
+                .roots
+                .get(&node)?
+                .sections
+                .get(&slab)?
+                .attempt
+                .partition,
+        )
+    }
+
+    pub(in crate::stream) fn projected_pages(&self) -> impl Iterator<Item = PlacementPageId> + '_ {
         self.roots
-            .get(&node)?
-            .sections
-            .get(&slab)?
-            .attempt
-            .partition
-            .page_at(id, root)
+            .values()
+            .flat_map(|root| root.sections.values())
+            .flat_map(|section| section.attempt.partition.projected_pages())
     }
 
     pub(in crate::stream) fn cpu_receipt(&self, id: PlacementPageId) -> Option<receipts::Applied> {
@@ -593,16 +606,16 @@ impl ScopedForestProjection {
     }
 
     pub(in crate::stream) fn same_coverage(&self, other: &Self) -> bool {
+        // A renewed standby receipt can certify the same immutable page partition.
         self.roots.len() == other.roots.len()
             && self.roots.iter().all(|(node, root)| {
                 other.roots.get(node).is_some_and(|other| {
                     root.scope == other.scope
                         && root.sections.len() == other.sections.len()
                         && root.sections.iter().all(|(slab, section)| {
-                            other
-                                .sections
-                                .get(slab)
-                                .is_some_and(|old| Arc::ptr_eq(&old.attempt, &section.attempt))
+                            other.sections.get(slab).is_some_and(|old| {
+                                Arc::ptr_eq(&old.attempt.partition, &section.attempt.partition)
+                            })
                         })
                 })
             })

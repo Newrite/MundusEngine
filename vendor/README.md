@@ -16,6 +16,14 @@ The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e47
 
 Light visibility defers exact covered C3 page members. The render extraction handoff pins the matching physical pipeline and backing or restores their stock visibility before extraction. The PBR directional pass draws independently streamed regional geometry and preserves ordinary casters outside the cut. [Regional depth contract](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 
+The direct main G-buffer borrows the current prepared phase and resolves view
+and pipeline state outside the stock rigid per-item commands. It emits the
+same indexed draws in phase order and records their physical receipts. Custom
+draws, range aliases and unsupported inputs use their registered commands.
+The direct view supplies CPU-managed instance ranges and authored LOD
+overrides. Stock GPU indirect preprocessing uses a different instance stream
+and cannot substitute for those owners by changing the camera flag alone.
+
 ## Exterior renderers and allocator
 
 | Crate and source | Local contract | Verification when changing the fork |

@@ -125,7 +125,7 @@ impl<'w> RigidShadowReplay<'w> {
             return None;
         }
         let models = draws.models?;
-        let (model, rows, material_id, slot) = models.stock_shadow_rows(entity, mesh)?;
+        let (model, rows, material_id, slot) = models.stock_rigid_rows(entity, mesh)?;
         let materials = draws.materials?;
         let prepared = draws.prepared_materials?;
         if materials.mesh_material(entity)? != material_id.untyped() {

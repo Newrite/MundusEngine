@@ -139,6 +139,10 @@ impl DrawState {
 pub struct DrawCommandCensus {
     pub draws: u64,
     pub pipeline_sets: u64,
+    /// State transitions for the four stock PBR binding slots.
+    pub bind_group_sets: [u64; 4],
+    pub vertex_buffer_sets: u64,
+    pub index_buffer_sets: u64,
     pub raw_accesses: u64,
     pub direct_draws: u64,
     pub direct_index_references: u64,
@@ -159,6 +163,9 @@ impl Default for DrawCommandCensus {
         Self {
             draws: 0,
             pipeline_sets: 0,
+            bind_group_sets: [0; 4],
+            vertex_buffer_sets: 0,
+            index_buffer_sets: 0,
             raw_accesses: 0,
             direct_draws: 0,
             direct_index_references: 0,
@@ -528,6 +535,13 @@ impl<'a> TrackedRenderPass<'a> {
 
         self.pass
             .set_bind_group(index as u32, bind_group, dynamic_uniform_indices);
+        if let Some(count) = self
+            .draw_census
+            .as_mut()
+            .and_then(|census| census.bind_group_sets.get_mut(index))
+        {
+            *count += 1;
+        }
         self.state
             .set_bind_group(index, bind_group.id(), dynamic_uniform_indices);
     }
@@ -565,6 +579,9 @@ impl<'a> TrackedRenderPass<'a> {
 
         self.pass
             .set_vertex_buffer(slot_index as u32, *buffer_slice);
+        if let Some(census) = &mut self.draw_census {
+            census.vertex_buffer_sets += 1;
+        }
         self.state.set_vertex_buffer(slot_index, buffer_slice);
     }
 
@@ -586,6 +603,9 @@ impl<'a> TrackedRenderPass<'a> {
             return;
         }
         self.pass.set_index_buffer(*buffer_slice, index_format);
+        if let Some(census) = &mut self.draw_census {
+            census.index_buffer_sets += 1;
+        }
         self.state.set_index_buffer(&buffer_slice, index_format);
     }
 

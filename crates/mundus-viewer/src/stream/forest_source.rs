@@ -1127,6 +1127,12 @@ impl ForestSourcePartition {
         Some(&self.pages[slot].partition.as_ref()?.residual)
     }
 
+    pub(super) fn projected_pages(&self) -> impl Iterator<Item = PlacementPageId> + '_ {
+        self.pages
+            .iter()
+            .filter_map(|page| page.partition.as_ref().map(|_| page.id))
+    }
+
     pub(super) fn page_at(&self, id: PlacementPageId, root: Entity) -> Option<&ForestPageResidual> {
         let slot = self.pages.binary_search_by_key(&id, |page| page.id).ok()?;
         let page = &self.pages[slot];

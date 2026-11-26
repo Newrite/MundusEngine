@@ -104,6 +104,14 @@ impl MaterialProfile {
             .map_or(&self.base, |i| &self.alternatives[i].1)
     }
 
+    pub(super) fn material_ids(&self) -> impl Iterator<Item = AssetId<StandardMaterial>> + '_ {
+        std::iter::once(self.base.material.id()).chain(
+            self.alternatives
+                .iter()
+                .map(|(_, binding)| binding.material.id()),
+        )
+    }
+
     pub(super) fn alternate_textures(
         &self,
         ordinal: usize,

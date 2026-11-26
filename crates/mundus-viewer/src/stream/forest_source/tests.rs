@@ -602,6 +602,54 @@ fn checked_primary_source_uses_only_residual_rows_and_exact_current_roots() {
 }
 
 #[test]
+fn held_placement_demand_folds_in_an_admitted_page_and_rebuilds_on_removal() {
+    use crate::{stream::PlacementDemand, texture::TextureView};
+
+    let mut fixture = Fixture::new();
+    let space = fixture.source.space().id.clone();
+    let eye = TextureView::main(Transform::from_xyz(20., 1., 30.), UVec2::new(900, 600));
+    let mut demand = PlacementDemand::default();
+    demand.collect(fixture.stream(), &space, &eye, None, false, None);
+    let binding_view = demand.binding_view_revision;
+    let aggregate = demand.aggregate_revision;
+    assert!(demand.meshes.is_empty());
+
+    fixture.publish();
+    assert!(demand.collect(fixture.stream(), &space, &eye, None, false, None));
+    assert_eq!(demand.binding_view_revision, binding_view);
+    assert_eq!(demand.aggregate_revision, aggregate + 1);
+    assert!(!demand.meshes.is_empty());
+
+    let mut rebuilt = PlacementDemand::default();
+    rebuilt.collect(fixture.stream(), &space, &eye, None, false, None);
+    assert_eq!(demand.meshes, rebuilt.meshes);
+    assert_eq!(demand.textures, rebuilt.textures);
+    assert_eq!(demand.spatial_meshes, rebuilt.spatial_meshes);
+
+    fixture
+        .app
+        .world_mut()
+        .resource_scope(|_, mut stream: Mut<Stream>| {
+            stream.placement_demand_additions.clear();
+            stream
+                .resident
+                .get_mut(&space)
+                .unwrap()
+                .pages
+                .as_mut()
+                .unwrap()
+                .resident
+                .remove(&fixture.page)
+                .unwrap();
+            stream.placement_revision += 1;
+        });
+    assert!(demand.collect(fixture.stream(), &space, &eye, None, false, None));
+    assert!(demand.meshes.is_empty());
+    assert!(demand.textures.is_empty());
+    assert!(demand.spatial_meshes.is_empty());
+}
+
+#[test]
 fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
     use crate::stream::PlacementDemand;
     use crate::stream::forest_projection::{ForestProjectionPass, ForestResidualProjection};
@@ -625,7 +673,10 @@ fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
     let main = TextureView::main(Transform::from_xyz(20., 1., 30.), UVec2::new(900, 600));
     let mut demand = PlacementDemand::default();
     assert!(demand.collect(stream, space, &main, None, false, None));
-    let original = demand.main_revision;
+    let original_meshes = demand.meshes.clone();
+    let original_textures = demand.textures.clone();
+    let original = demand.aggregate_revision;
+    let main_view = demand.main_revision;
     assert!(demand.collect_scoped(
         stream,
         space,
@@ -635,7 +686,7 @@ fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
         None,
         [Some(&projection), None]
     ));
-    assert_eq!(demand.main_revision, original + 1);
+    assert_eq!(demand.aggregate_revision, original + 1);
     assert!(!demand.collect_scoped(
         stream,
         space,
@@ -645,10 +696,13 @@ fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
         None,
         [Some(&projection), None]
     ));
-    assert_eq!(demand.main_revision, original + 1);
+    assert_eq!(demand.aggregate_revision, original + 1);
     demand.restore_forest_sources(stream, [true, false]);
-    assert_eq!(demand.main_revision, original + 2);
+    assert_eq!(demand.aggregate_revision, original + 2);
     assert!(demand.forest(ForestProjectionPass::Main).is_none());
+    assert_eq!(demand.main_revision, main_view);
+    assert_eq!(demand.meshes, original_meshes);
+    assert_eq!(demand.textures, original_textures);
 
     let mirror = TextureView::reflected(
         Transform::from_xyz(20., -1., 30.),
@@ -671,7 +725,7 @@ fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
     demand.restore_forest_sources(stream, [false, true]);
     assert!(demand.forest(ForestProjectionPass::Main).is_some());
     assert!(demand.forest(ForestProjectionPass::Reflected).is_none());
-    assert_eq!(demand.main_revision, main_revision + 1);
+    assert_eq!(demand.main_revision, main_revision);
     assert_eq!(demand.revision, binding_revision + 1);
     assert_eq!(demand.visits.main_sparse_projection_rebuilds, 1);
     assert_eq!(demand.visits.reflected_sparse_projection_rebuilds, 0);

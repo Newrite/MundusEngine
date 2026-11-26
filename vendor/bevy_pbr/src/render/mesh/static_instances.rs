@@ -749,9 +749,9 @@ impl StaticMeshInstanceBuffers {
         Some(self.groups.get(&entity)?.prepared.as_ref().ok()?.key.rows.material_slot)
     }
 
-    /// Current direct shadow group in one lookup. Range aliases and partition
+    /// Current rigid group in one lookup. Range aliases and partition
     /// representatives keep their own draw command and per-source accounting.
-    pub(crate) fn stock_shadow_rows(
+    pub(crate) fn stock_rigid_rows(
         &self, entity: MainEntity, mesh: AssetId<Mesh>,
     ) -> Option<(&BindGroup, core::ops::Range<u32>, AssetId<StandardMaterial>, MaterialBindGroupSlot)> {
         if self.ranges.contains_key(&entity) { return None; }

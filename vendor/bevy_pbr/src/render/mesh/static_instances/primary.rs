@@ -1280,7 +1280,7 @@ impl StaticMeshInstanceBuffers {
         true
     }
 
-    pub(super) fn primary_blocks<P: PhaseItem>(&self, eye: Option<Entity>, id: MainEntity) -> bool {
+    pub(in crate::render::mesh) fn primary_blocks<P: PhaseItem>(&self, eye: Option<Entity>, id: MainEntity) -> bool {
         if eye
             .and_then(|e| self.primary.preview_stock.get(&(e, id)))
             .is_some_and(|key| self.primary.promoted.contains(key))

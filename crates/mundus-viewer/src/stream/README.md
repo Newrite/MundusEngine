@@ -24,6 +24,12 @@ old root or prepared bindings.
   [Spatial index tests](spatial/README.md)
   [demand.rs](demand.rs) projects main, portal, and reflection demand into
   shared mesh and texture requests, with the current forest coverage cut.
+  At a held view, page admissions add to the existing per-resource maxima.
+  Forest coverage changes combine the cached demand of unaffected pages with
+  the current residual or restored demand of the pages that can be covered.
+  A new view, removal, edit or the first cut through a new page rebuilds the
+  unaffected projection. Bindings track each page's residual identity and
+  each material group's readiness dependencies independently.
 - [forest_source.rs](forest_source.rs) identifies source draws and residual
   coverage from current placement pages. [Source tests](forest_source/README.md)
   [forest_projection.rs](forest_projection.rs) coordinates forest coverage,

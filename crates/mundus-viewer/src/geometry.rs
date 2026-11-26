@@ -245,6 +245,7 @@ pub struct MeshStream {
     index: Arc<WorldIndex>,
     slots: HashMap<String, usize>,
     demand: BTreeMap<usize, Demand>,
+    placement_demand_revision: Option<u64>,
     // One pinned coarse plus at most one selected detail per demanded asset.
     live: BTreeMap<Tier, Loaded>,
     // The view policy exposes at most one optional detail per slot. Other
@@ -323,6 +324,7 @@ impl MeshStream {
             index,
             slots,
             demand: default(),
+            placement_demand_revision: None,
             live: default(),
             retained: default(),
             retained_bytes: 0,
@@ -990,6 +992,14 @@ impl MeshStream {
         staging::mesh(self.asset(tier.slot), tier.level, read, certify_pair)
     }
 
+    fn collect_if_changed(&mut self, projected: &PlacementDemand) -> io::Result<()> {
+        if self.placement_demand_revision != Some(projected.aggregate_revision) {
+            self.collect(projected)?;
+            self.placement_demand_revision = Some(projected.aggregate_revision);
+        }
+        Ok(())
+    }
+
     fn collect(&mut self, projected: &PlacementDemand) -> io::Result<()> {
         let mut changes = Vec::new();
         for (&slot, pixels) in &projected.meshes {
@@ -1023,6 +1033,8 @@ impl MeshStream {
             }
             keep
         });
+        debug!(target: "mundus_viewer::stream::binding_work", frame = self.frame,
+            visited = projected.meshes.len(), changed = changes.len(), "mesh demand applied");
         if changes.is_empty() {
             return Ok(());
         }
@@ -1809,7 +1821,7 @@ pub fn update(
     let _zone = info_span!("streaming.update.geometry").entered();
     geometry.frame += 1;
     let mut budget = FrameBudget::new(geometry.schedule_budget, Instant::now);
-    if let Err(err) = geometry.collect(&projected).and_then(|()| {
+    if let Err(err) = geometry.collect_if_changed(&projected).and_then(|()| {
         geometry.reconcile_with_budget(&mut budget);
         geometry.poll_with_budget(&mut meshes, &mut inverse_bindposes, &mut budget, None)
     }) {
@@ -1843,7 +1855,7 @@ pub fn update(
         textures.as_deref_mut(),
     );
     if (revoked.contains(&true) || scoped_revoked)
-        && let Err(err) = geometry.collect(&projected)
+        && let Err(err) = geometry.collect_if_changed(&projected)
     {
         error!("mesh streaming: {err}");
         exit.write(AppExit::error());
@@ -1867,7 +1879,7 @@ pub fn update(
         &mut projected,
         forest.as_deref_mut(),
         textures.as_deref_mut(),
-    ) && let Err(err) = geometry.collect(&projected).and_then(|()| {
+    ) && let Err(err) = geometry.collect_if_changed(&projected).and_then(|()| {
         stream.bind_geometry(
             &mut geometry,
             &projected,

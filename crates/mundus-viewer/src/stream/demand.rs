@@ -2,13 +2,13 @@ use super::forest_projection::{
     ForestProjectionCache, ForestProjectionPass, ForestProjectionVisits, ForestResidualProjection,
     receipts, scoped::ScopedForestProjection,
 };
-use super::forest_source::ForestPageResidual;
-use super::{PlacementIndex, Stream};
+use super::forest_source::{ForestPageResidual, ForestSourcePartition};
+use super::{PlacementDraws, PlacementIndex, Stream};
 use crate::{Pilot, render::Surface, texture::TextureView, transform};
 use bevy::diagnostic::FrameCount;
 use bevy::{prelude::*, window::PrimaryWindow};
-use std::collections::HashMap;
-use std::collections::HashSet;
+use mundus_world::PlacementPageId;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
@@ -33,14 +33,30 @@ impl ForestDemandCut {
         }
     }
 
-    pub(super) fn page(
-        &self,
-        id: mundus_world::PlacementPageId,
-        root: Entity,
-    ) -> Option<&ForestPageResidual> {
+    fn page_partition(&self, id: PlacementPageId) -> Option<&ForestSourcePartition> {
         match self {
-            Self::Legacy(cut) => cut.page(id, root),
-            Self::Scoped(view) => view.page(id, root),
+            Self::Legacy(cut) => Some(cut.partition()),
+            Self::Scoped(view) => view.page_partition(id),
+        }
+    }
+
+    pub(super) fn page(&self, id: PlacementPageId, root: Entity) -> Option<&ForestPageResidual> {
+        self.page_partition(id)?.page_at(id, root)
+    }
+
+    pub(super) fn page_binding(
+        &self,
+        id: PlacementPageId,
+        root: Entity,
+    ) -> Option<(&ForestPageResidual, &Arc<()>)> {
+        let partition = self.page_partition(id)?;
+        Some((partition.page_at(id, root)?, partition.generation()))
+    }
+
+    fn projected_pages(&self, mut add: impl FnMut(PlacementPageId)) {
+        match self {
+            Self::Legacy(cut) => cut.partition().projected_pages().for_each(add),
+            Self::Scoped(view) => view.projected_pages().for_each(&mut add),
         }
     }
 
@@ -64,7 +80,7 @@ impl ForestDemandCut {
 }
 
 /// One high-water mark per view. Mesh presence at zero pixels pins the room's coarse tier.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ViewPixels {
     pub main: Option<u32>,
     pub portal: Option<u32>,
@@ -110,16 +126,28 @@ pub(crate) struct PlacementDemand {
     pub spatial_meshes: HashSet<usize>,
     previous: DemandInputs,
     forest: [Option<ForestDemandCut>; 2],
+    scoped_pages: BTreeSet<PlacementPageId>,
+    uncut: Option<UncutDemand>,
     pub(super) visits: ForestProjectionVisits,
     pub(super) application_frame: u32,
     trace_eyes: [Option<Entity>; 2],
     // Shared Mesh3d bindings and stock reflected nominations retain their
     // original projection during a mirror-color cut-only transition.
     pub(crate) revision: u64,
+    pub(crate) aggregate_revision: u64,
+    pub(super) binding_view_revision: u64,
     pub(super) main_revision: u64,
     main_volume: Option<crate::texture::CullingVolume>,
     mirror_volume: Option<crate::texture::CullingVolume>,
     portal_volume: Option<crate::texture::CullingVolume>,
+}
+
+// A stable view's demand outside pages whose coverage can change. Keep those
+// pages as a separate input to the maximum, including when a cut is withdrawn.
+struct UncutDemand {
+    textures: HashMap<usize, ViewPixels>,
+    meshes: HashMap<usize, ViewPixels>,
+    spatial_meshes: HashSet<usize>,
 }
 
 #[derive(Default)]
@@ -133,8 +161,17 @@ struct DemandInputs {
     active: bool,
 }
 
+struct DemandViews<'a> {
+    main_space: &'a str,
+    main: &'a TextureView,
+    portal: Option<(&'a str, &'a TextureView)>,
+    active: bool,
+    mirror: Option<&'a TextureView>,
+    forest: &'a [Option<ForestDemandCut>; 2],
+}
+
 impl DemandInputs {
-    fn update(
+    fn set(
         &mut self,
         placement_revision: u64,
         main_space: &str,
@@ -142,19 +179,9 @@ impl DemandInputs {
         portal: Option<(&str, &TextureView)>,
         active: bool,
         mirror: Option<&TextureView>,
-    ) -> bool {
+    ) {
         let (portal_space, portal_view) = portal.unzip();
         let portal_space = portal_space.unwrap_or_default();
-        if self.placement_revision == placement_revision
-            && self.active == active
-            && self.main_space == main_space
-            && self.portal_space == portal_space
-            && self.mirror.as_ref() == mirror
-            && self.main.as_ref() == Some(main)
-            && self.portal.as_ref() == portal_view
-        {
-            return false;
-        }
         self.placement_revision = placement_revision;
         self.active = active;
         main_space.clone_into(&mut self.main_space);
@@ -162,7 +189,6 @@ impl DemandInputs {
         self.main = Some(main.clone());
         self.mirror = mirror.cloned();
         self.portal = portal_view.cloned();
-        true
     }
 }
 
@@ -411,141 +437,260 @@ impl PlacementDemand {
                 _ => true,
             }
         });
-        let main_changed = main_cut_changed
-            || self.previous.main_space != main_space
-            || self.previous.main.as_ref() != Some(main);
-        let input_changed = self.previous.update(
-            stream.placement_revision,
+        let main_changed =
+            self.previous.main_space != main_space || self.previous.main.as_ref() != Some(main);
+        let placement_updates = stream
+            .placement_revision
+            .wrapping_sub(self.previous.placement_revision);
+        let mirror_changed = self.previous.mirror.as_ref() != mirror;
+        let portal_changed = self.previous.active != active
+            || portal
+                != self
+                    .previous
+                    .portal
+                    .as_ref()
+                    .map(|view| (self.previous.portal_space.as_str(), view));
+        let views_changed = main_changed || mirror_changed || portal_changed;
+        let inputs_changed = views_changed || placement_updates != 0;
+        if !inputs_changed && !main_cut_changed && !reflected_cut_changed {
+            // Physical submission and standby receipts can refresh independently.
+            self.forest = forest;
+            return false;
+        }
+        if inputs_changed {
+            self.previous.set(
+                stream.placement_revision,
+                main_space,
+                main,
+                portal,
+                active,
+                mirror,
+            );
+        }
+        self.aggregate_revision += 1;
+        self.revision += u64::from(inputs_changed || main_cut_changed);
+        self.main_revision += u64::from(main_changed);
+        let additions = &stream.placement_demand_additions;
+        let destructive_change =
+            placement_updates != 0 && placement_updates != additions.len() as u64;
+        if views_changed || destructive_change {
+            self.scoped_pages.clear();
+            self.uncut = None;
+            self.binding_view_revision += 1;
+        }
+        if views_changed && stream.static_mesh_batch_spatial_lod {
+            self.main_volume = main.culling_volume();
+            self.mirror_volume = mirror.and_then(TextureView::culling_volume);
+            self.portal_volume = portal.and_then(|(_, view)| view.culling_volume());
+        }
+        let mut scope_grew = false;
+        for cut in forest.iter().flatten() {
+            cut.projected_pages(|page| scope_grew |= self.scoped_pages.insert(page));
+        }
+        if scope_grew {
+            self.uncut = None;
+        }
+        let cached = self.uncut.is_some();
+        let append_only = !views_changed && !destructive_change && !scope_grew;
+        let incremental = append_only && (cached || self.scoped_pages.is_empty());
+        let views = DemandViews {
             main_space,
             main,
             portal,
             active,
             mirror,
-        );
-        if !input_changed && !main_cut_changed && !reflected_cut_changed {
-            // The renderer may refresh its receipt for the same coverage.
-            self.forest = forest;
-            return false;
-        }
-        let [main_forest, reflected_forest] = forest.each_ref().map(Option::as_ref);
-        #[cfg(feature = "tracy")]
-        let _zone = info_span!("streaming.update.placement_demand.rebuild").entered();
-        self.textures.clear();
-        self.meshes.clear();
-        self.spatial_meshes.clear();
-        self.revision += u64::from(input_changed || main_cut_changed);
-        self.main_revision += u64::from(main_changed);
-        if stream.static_mesh_batch_spatial_lod {
-            self.main_volume = main.culling_volume();
-            self.mirror_volume = mirror.and_then(TextureView::culling_volume);
-            self.portal_volume = portal.and_then(|(_, view)| view.culling_volume());
-        }
-        if let Some(forest) = main_forest {
-            self.visits.main_sparse_projection_rebuilds += 1;
-            forest.for_each_coarse_mesh(|slot| {
-                self.meshes
-                    .entry(slot)
-                    .or_default()
-                    .add(DemandView::Main, 0);
-            });
-        }
-        self.visits.reflected_sparse_projection_rebuilds = usize::from(reflected_forest.is_some());
-        let footprint_trace = self.trace_footprint_enabled();
-        for (space, room) in &stream.resident {
-            let is_main = space == main_space;
-            let owner = if is_main {
-                DemandView::Main
-            } else {
-                DemandView::Portal
-            };
-            let pages = room
-                .pages
-                .iter()
-                .flat_map(|p| p.resident.iter())
-                .map(|(&id, page)| (Some(id), &page.draws));
-            for (page, draws) in std::iter::once((None, &room.placements)).chain(pages) {
-                for (&slot, group) in &draws.mesh_groups {
-                    self.meshes.entry(slot).or_default().add(owner, 0);
-                    if group.spatial_count > 0 {
-                        self.spatial_meshes.insert(slot);
+            forest: &forest,
+        };
+        let mut scope = std::mem::take(&mut self.scoped_pages);
+        let mut draw_sets = 0;
+        let mut groups = 0;
+        let mut collect = |demand: &mut Self, space, page, draws: &PlacementDraws| {
+            draw_sets += 1;
+            groups += draws.index.groups.len();
+            demand.collect_draws(stream, &views, space, page, draws);
+        };
+        if incremental {
+            #[cfg(feature = "tracy")]
+            let _zone = info_span!("streaming.update.placement_demand.append").entered();
+            if let Some(base) = &self.uncut {
+                self.textures.clone_from(&base.textures);
+                self.meshes.clone_from(&base.meshes);
+                self.spatial_meshes.clone_from(&base.spatial_meshes);
+            }
+            if placement_updates != 0 {
+                for (space, id) in additions {
+                    if space == main_space && scope.contains(id) {
+                        continue;
                     }
+                    let draws = &stream.resident[space].pages.as_ref().unwrap().resident[id].draws;
+                    collect(self, space, Some(*id), draws);
                 }
-                if is_main {
-                    let residual = page.and_then(|id| main_forest?.page(id, draws.root));
-                    let projection = residual.map_or(&draws.index, |page| &page.index);
-                    let visits = self.project(projection, main, DemandView::Main, true);
-                    if footprint_trace
-                        && let Some(receipt) = page.and_then(|id| {
-                            self.trace_page(
-                                ForestProjectionPass::Main,
-                                id,
-                                draws.root,
-                                main_forest.filter(|_| residual.is_some()),
-                            )
-                        })
-                    {
-                        receipt.demand(draws.index.len(), projection.len(), visits);
-                    }
-                    if residual.is_some() {
-                        self.visits.main_residual_demand_subjects += visits;
-                    } else {
-                        self.visits.main_original_demand_subjects += visits;
-                    }
-                    if let Some(view) = mirror {
-                        let owner = if stream.planar_lods {
-                            DemandView::Reflected
-                        } else {
-                            DemandView::Main
-                        };
-                        let residual = page.and_then(|id| reflected_forest?.page(id, draws.root));
-                        let projection = residual.map_or(&draws.index, |page| &page.index);
-                        let visits = self.project(projection, view, owner, true);
-                        if footprint_trace
-                            && let Some(receipt) = page.and_then(|id| {
-                                self.trace_page(
-                                    ForestProjectionPass::Reflected,
-                                    id,
-                                    draws.root,
-                                    reflected_forest.filter(|_| residual.is_some()),
-                                )
-                            })
-                        {
-                            receipt.demand(draws.index.len(), projection.len(), visits);
+            }
+        } else {
+            #[cfg(feature = "tracy")]
+            let _zone = info_span!("streaming.update.placement_demand.rebuild").entered();
+            self.textures.clear();
+            self.meshes.clear();
+            self.spatial_meshes.clear();
+            for (space, room) in &stream.resident {
+                collect(self, space.as_str(), None, &room.placements);
+                if let Some(pages) = &room.pages {
+                    for (&id, page) in &pages.resident {
+                        if space != main_space || !scope.contains(&id) {
+                            collect(self, space, Some(id), &page.draws);
                         }
-                        self.visits.reflected_demand_subjects += visits;
-                        if let Some(residual) = residual {
-                            self.visits.reflected_residual_demand_subjects += visits;
-                            self.visits.reflected_covered_demand_rows +=
-                                draws.index.len() - residual.index.len();
-                        } else {
-                            self.visits.reflected_original_demand_subjects += visits;
-                        }
-                    }
-                }
-                if let Some((target, view)) = portal
-                    && target == space
-                {
-                    if view.prefetch {
-                        for &slot in &draws.texture_slots {
-                            self.textures
-                                .entry(slot)
-                                .or_default()
-                                .add(DemandView::Portal, 1);
-                        }
-                    } else {
-                        let visits = self.project(
-                            &draws.index,
-                            view,
-                            DemandView::Portal,
-                            active && !is_main,
-                        );
-                        self.visits.portal_demand_subjects += visits;
                     }
                 }
             }
         }
+        if !scope.is_empty() {
+            #[cfg(feature = "tracy")]
+            let _zone = info_span!("streaming.update.placement_demand.forest_pages").entered();
+            if !cached || placement_updates != 0 {
+                self.uncut = Some(UncutDemand {
+                    textures: self.textures.clone(),
+                    meshes: self.meshes.clone(),
+                    spatial_meshes: self.spatial_meshes.clone(),
+                });
+            }
+            let pages = stream
+                .resident
+                .get(main_space)
+                .and_then(|room| room.pages.as_ref());
+            scope.retain(|&id| {
+                let Some(page) = pages.and_then(|pages| pages.resident.get(&id)) else {
+                    return false;
+                };
+                collect(self, main_space, Some(id), &page.draws);
+                true
+            });
+            self.visits.main_sparse_projection_rebuilds = usize::from(forest[0].is_some());
+            self.visits.reflected_sparse_projection_rebuilds = usize::from(forest[1].is_some());
+        }
+        if let Some(forest) = &forest[0] {
+            forest.for_each_coarse_mesh(|slot| {
+                self.meshes
+                    .entry(slot)
+                    .or_default()
+                    .add(DemandView::Main, 0)
+            });
+        }
+        self.scoped_pages = scope;
         self.forest = forest;
+        debug!(target: "mundus_viewer::stream::demand_work", frame = self.application_frame,
+            placement_updates, main_changed, mirror_changed, portal_changed, main_cut_changed,
+            reflected_cut_changed, incremental, scoped_pages = self.scoped_pages.len(), draw_sets, groups, meshes = self.meshes.len(),
+            textures = self.textures.len(), "placement demand updated");
         true
+    }
+
+    fn collect_draws(
+        &mut self,
+        stream: &Stream,
+        views: &DemandViews<'_>,
+        space: &str,
+        page: Option<PlacementPageId>,
+        draws: &PlacementDraws,
+    ) {
+        let is_main = space == views.main_space;
+        let owner = if is_main {
+            DemandView::Main
+        } else {
+            DemandView::Portal
+        };
+        for (&slot, group) in &draws.mesh_groups {
+            self.meshes.entry(slot).or_default().add(owner, 0);
+            if group.spatial_count > 0 {
+                self.spatial_meshes.insert(slot);
+            }
+        }
+        if is_main {
+            self.project_main_room(
+                views.main,
+                DemandView::Main,
+                ForestProjectionPass::Main,
+                views,
+                page,
+                draws,
+            );
+            if let Some(view) = views.mirror {
+                let owner = if stream.planar_lods {
+                    DemandView::Reflected
+                } else {
+                    DemandView::Main
+                };
+                self.project_main_room(
+                    view,
+                    owner,
+                    ForestProjectionPass::Reflected,
+                    views,
+                    page,
+                    draws,
+                );
+            }
+        }
+        if let Some((target, view)) = views.portal
+            && target == space
+        {
+            if view.prefetch {
+                for &slot in &draws.texture_slots {
+                    self.textures
+                        .entry(slot)
+                        .or_default()
+                        .add(DemandView::Portal, 1);
+                }
+            } else {
+                let visits = self.project(
+                    &draws.index,
+                    view,
+                    DemandView::Portal,
+                    views.active && !is_main,
+                );
+                self.visits.portal_demand_subjects += visits;
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "projection and optional page receipt"
+    )]
+    fn project_main_room(
+        &mut self,
+        view: &TextureView,
+        owner: DemandView,
+        pass: ForestProjectionPass,
+        views: &DemandViews<'_>,
+        page: Option<PlacementPageId>,
+        draws: &PlacementDraws,
+    ) {
+        let forest = views.forest[pass.index()].as_ref();
+        let residual = page.and_then(|id| forest?.page(id, draws.root));
+        let projection = residual.map_or(&draws.index, |page| &page.index);
+        let visits = self.project(projection, view, owner, true);
+        if self.trace_footprint_enabled()
+            && let Some(receipt) = page.and_then(|id| {
+                self.trace_page(pass, id, draws.root, forest.filter(|_| residual.is_some()))
+            })
+        {
+            receipt.demand(draws.index.len(), projection.len(), visits);
+        }
+        match pass {
+            ForestProjectionPass::Main if residual.is_some() => {
+                self.visits.main_residual_demand_subjects += visits
+            }
+            ForestProjectionPass::Main => self.visits.main_original_demand_subjects += visits,
+            ForestProjectionPass::Reflected => {
+                self.visits.reflected_demand_subjects += visits;
+                if residual.is_some() {
+                    self.visits.reflected_residual_demand_subjects += visits;
+                    self.visits.reflected_covered_demand_rows +=
+                        draws.index.len() - projection.len();
+                } else {
+                    self.visits.reflected_original_demand_subjects += visits;
+                }
+            }
+        }
     }
 
     pub(crate) fn restore_forest_sources(&mut self, stream: &Stream, revoked: [bool; 2]) {
@@ -648,7 +793,7 @@ fn current_forest(cache: Option<&ForestProjectionCache>) -> [Option<ForestDemand
 }
 
 pub(crate) fn update_placement_demand(
-    stream: Res<Stream>,
+    mut stream: ResMut<Stream>,
     pilot: Res<Pilot>,
     surface: Res<Surface>,
     window: Single<&Window, With<PrimaryWindow>>,
@@ -689,6 +834,9 @@ pub(crate) fn update_placement_demand(
         receipts::update_frame(frame.0, surface.main_camera, demand.revision, rebuilt);
     }
     demand.record_retained_texture_slots(forest.as_deref());
+    if !stream.placement_demand_additions.is_empty() {
+        stream.placement_demand_additions.clear();
+    }
 }
 
 #[cfg(test)]

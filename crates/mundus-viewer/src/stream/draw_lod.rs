@@ -71,6 +71,10 @@ impl ForestSingletonLods {
         }))
     }
 
+    pub(super) fn invalidate(&mut self) {
+        self.previous = None;
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Shared page draw and view bindings"

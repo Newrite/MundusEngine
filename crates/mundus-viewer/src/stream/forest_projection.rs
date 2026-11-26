@@ -7,7 +7,7 @@ use bevy::pbr::{StaticMeshPrimaryPacket, StaticMeshRangeFrontier};
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureId;
 use mundus_world::hlod::node_packet::NodePacket;
-use mundus_world::{BaseAlpha, PlacementPageId};
+use mundus_world::BaseAlpha;
 
 use crate::ModelSlots;
 use crate::forest_view::SparseMirrorWitness;
@@ -15,9 +15,7 @@ use crate::geometry::MeshStream;
 use crate::texture::TextureStream;
 
 use super::Stream;
-use super::forest_source::{
-    CurrentForestSource, ForestPageResidual, ForestSourceCoverage, ForestSourcePartition,
-};
+use super::forest_source::{CurrentForestSource, ForestSourceCoverage, ForestSourcePartition};
 
 pub(crate) mod receipts;
 pub(crate) mod scoped;
@@ -605,9 +603,7 @@ impl ForestResidualProjection {
     }
 
     pub(super) fn same_coverage(&self, other: &Self) -> bool {
-        self.coverage == other.coverage
-            && Arc::ptr_eq(&self.partition, &other.partition)
-            && Arc::ptr_eq(&self.standby, &other.standby)
+        Arc::ptr_eq(&self.partition, &other.partition)
     }
 
     pub(crate) fn backing_is_current(
@@ -627,9 +623,8 @@ impl ForestResidualProjection {
         self.applies(stream) && self.standby.meshes_are_current(stream, geometry)
     }
 
-    /// The full page remains available independently for any other consumer.
-    pub(crate) fn page(&self, id: PlacementPageId, root: Entity) -> Option<&ForestPageResidual> {
-        self.partition.page_at(id, root)
+    pub(super) fn partition(&self) -> &ForestSourcePartition {
+        &self.partition
     }
 
     /// Merge these slots into the existing main coarse-presence floor.

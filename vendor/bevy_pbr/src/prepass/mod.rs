@@ -160,6 +160,7 @@ impl Plugin for PrepassPlugin {
 
         if no_prepass_plugin_loaded {
             render_app
+                .insert_resource(crate::render::mesh::deferred_static::draw())
                 .add_systems(ExtractSchedule, extract_camera_previous_view_data)
                 .add_systems(
                     Render,

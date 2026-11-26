@@ -1,4 +1,5 @@
 mod static_instances;
+pub(crate) mod deferred_static;
 mod shadow_lods;
 mod paired_cards;
 mod compact_shadow;

@@ -72,6 +72,13 @@ Add `bevy_render::renderer::encoder_finish=debug` to identify individual encoder
 
 For direct directional shadow passes, `bevy_pbr::render::shadow_tile_overlay::directional_stock_runs=debug` reports physical draws and pipeline sets on the ordinary grouped path. Pair the counts with the encoder finish intervals when comparing compact caster variants.
 
+For placement and early G-buffer attribution, add
+`mundus_viewer::stream::demand_work=debug,mundus_viewer::stream::binding_work=debug,bevy_core_pipeline::gbuffer_work=debug`
+to the diagnostic run. These counters report demand invalidations, visited
+draw sets and groups, changed bindings, direct draws, and GPU state changes.
+Compare them with the corresponding game Update, G-buffer recording and
+encoder-finish zones. Keep these counters off in routine pacing comparisons.
+
 ## Asset streaming and readiness
 
 For slow appearance of geometry or textures, measure both frame pacing and request-to-usable/target-ready latency. Use ordinary game/editor execution with representative movement, camera turns, stops and revisits. Separate cold startup from warm traversal and verify the requested and actually available LOD/mip coverage. When investigating startup, `profiling.startup_coverage` can measure readiness of the held initial view; it deliberately changes the initial motion and includes diagnostic work, so do not confuse that control with ordinary time to movement or physical display.

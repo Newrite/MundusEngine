@@ -3,13 +3,15 @@ pub mod node;
 
 use core::ops::Range;
 
-use crate::prepass::{OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey, ViewPrepassTextures};
+use crate::prepass::{
+    OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey, ViewPrepassTextures,
+};
 use bevy_ecs::prelude::*;
 use bevy_render::sync_world::MainEntity;
 use bevy_render::{
     render_phase::{
-        BinnedPhaseItem, CachedRenderPipelinePhaseItem, DrawFunctionId, PhaseItem,
-        PhaseItemExtraIndex,
+        BinnedPhaseItem, BinnedRenderPhase, CachedRenderPipelinePhaseItem, DrawError,
+        DrawFunctionId, PhaseItem, PhaseItemExtraIndex, TrackedRenderPass,
     },
     render_resource::{CachedRenderPipelineId, QuerySet, TextureFormat},
     renderer::RenderContext,
@@ -38,6 +40,22 @@ type FinishMaskProbe = fn(
 pub struct EarlyDeferredMaskProbe {
     pub begin: BeginMaskProbe,
     pub finish: FinishMaskProbe,
+}
+
+type DrawDeferredPhase<P> = for<'w> fn(
+    &'w World,
+    Entity,
+    &BinnedRenderPhase<P>,
+    &mut TrackedRenderPass<'w>,
+) -> Option<Result<(), DrawError>>;
+
+/// Optional renderer for compatible stock geometry in the early G-buffer.
+/// A declined phase uses its registered render commands.
+#[doc(hidden)]
+#[derive(Resource)]
+pub struct EarlyDeferredDraw {
+    pub opaque: DrawDeferredPhase<Opaque3dDeferred>,
+    pub alpha_mask: DrawDeferredPhase<AlphaMask3dDeferred>,
 }
 
 /// Opaque phase of the 3D Deferred pass.

@@ -2137,6 +2137,7 @@ fn publish_page(
     assert!(previous.is_none(), "one reader and publisher per page");
     stream.placement_revision += 1;
     debug!(space = %space, ?id, ?generation, "placement page published");
+    stream.placement_demand_additions.push((space, id));
     true
 }
 
