@@ -1259,6 +1259,7 @@ fn bounded_reads_overlap_a_slow_peer_and_staging_keeps_typed_images_exact() {
             payload_bytes_read: 42,
         };
         Ok(TailRead {
+            completed_at: None,
             digest: blake3::hash(&read.bytes),
             read,
         })
@@ -1405,6 +1406,7 @@ fn both_jobs_remain_stale_after_request_returns_until_real_release() {
             payload_bytes_read: 84,
         };
         Ok(TailRead {
+            completed_at: None,
             digest: blake3::hash(&read.bytes),
             read,
         })

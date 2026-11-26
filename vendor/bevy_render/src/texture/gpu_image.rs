@@ -4,7 +4,7 @@ use crate::{
     renderer::{RenderDevice, RenderQueue},
 };
 use bevy_asset::{AssetId, RenderAssetUsages};
-use bevy_ecs::system::{lifetimeless::SRes, SystemParamItem};
+use bevy_ecs::system::{SystemParamItem, lifetimeless::SRes};
 use bevy_image::{Image, ImageSampler};
 use bevy_log::warn;
 use bevy_math::{AspectRatio, UVec2};
@@ -62,7 +62,7 @@ impl RenderAsset for GpuImage {
     /// Converts the extracted image into a [`GpuImage`].
     fn prepare_asset(
         image: Self::SourceAsset,
-        _: AssetId<Self::SourceAsset>,
+        _image_id: AssetId<Self::SourceAsset>,
         (render_device, render_queue, default_sampler): &mut SystemParamItem<Self::Param>,
         previous_asset: Option<&Self>,
     ) -> Result<Self, PrepareAssetError<Self::SourceAsset>> {
@@ -169,6 +169,16 @@ impl RenderAsset for GpuImage {
             }
         };
 
+        #[cfg(feature = "trace")]
+        {
+            let _milestone = bevy_log::info_span!(
+                target: "mundus_texture_publication",
+                "texture.image.prepare",
+                image = ?_image_id,
+                gpu = ?texture.id()
+            )
+            .entered();
+        }
         Ok(GpuImage {
             texture,
             texture_view,

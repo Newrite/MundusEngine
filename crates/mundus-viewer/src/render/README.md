@@ -20,8 +20,10 @@ Ordinary rigid opaque and alpha-masked placement batches keep stable row
 addresses for the lifetime of their published page plan. The page pool
 suballocates the standard PBR model rows from budgeted storage slabs.
 The direct and indirect passes use the same transforms, model flags and
-material slots. Pose or asset binding changes rewrite the affected group
-ranges. The placement page owns the range, and the range returns to the slab
+material slots. Pose and range changes upload the affected model rows. On
+supported devices, changes confined to material slots or decode metadata
+update those fields in place before any camera or shadow pass reads the
+page. The placement page owns the range, and the range returns to the slab
 after the last GPU reader. Authored HLOD owners can reserve dedicated backing
 for independently reclaimable products. Under pressure, placement eviction
 chooses dormant page cohorts that release complete slabs. [Page storage](../../../../vendor/bevy_pbr/src/render/mesh/static_instances.rs) · [Page pool](../../../../vendor/bevy_pbr/src/render/mesh/static_instances/page_pool.rs)
@@ -52,8 +54,11 @@ nonempty indexed commands into runs with compatible pipeline, material group,
 model and metadata binding, vertex slab, index slab and index format. Each
 group uses one counted multidraw call. Jobs keep their slots across view
 visibility changes while their model and geometry dependencies stay valid.
-Hidden jobs are disabled for culling. Their slots can be released when a
-dependency changes or the shared memory budget needs space. Model-row
+A per-view bitset enables jobs for culling independently of their geometry
+and instance ranges. Hidden slots can be released when a dependency changes
+or the shared memory budget needs space. Buffer growth preserves mesh slab
+identity and element offsets. Draw groups resolve the current backing at
+recording time. Model-row
 changes, mesh publication and authored LOD changes update affected members.
 The view shares its visible-row output across groups that read the same
 model slab. Material descriptors are resolved by the group's current slab ID.

@@ -279,6 +279,12 @@ struct Upload {
 struct TailRead {
     read: RangeRead,
     digest: blake3::Hash,
+    completed_at: Option<Instant>,
+}
+
+struct TextureTrace {
+    writer: BufWriter<TraceFile>,
+    started: Instant,
 }
 
 type ReadJob = Job<Task<io::Result<TailRead>>>;
@@ -490,7 +496,7 @@ pub struct TextureStream {
     row_pitch: TextureRowPitch,
     delay: Duration,
     frame: u64,
-    trace: Option<BufWriter<TraceFile>>,
+    trace: Option<TextureTrace>,
     trace_error: Option<io::Error>,
     blocked: BTreeMap<usize, u32>,
 }
@@ -507,8 +513,8 @@ impl TextureStream {
         let trace = evidence.map(|dir| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut writer = BufWriter::new(TraceFile::create(dir.join("textures.csv"))?);
-            writeln!(writer, "frame,event,texture,main_mip,portal_mip,mip,width,height,mip_count,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_texture,gpu_reserved_bytes,gpu_budget,read_budget,read_window,upload_window")?;
-            Ok(writer)
+            writeln!(writer, "frame,event,texture,main_mip,portal_mip,mip,width,height,mip_count,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_texture,gpu_reserved_bytes,gpu_budget,read_budget,read_window,upload_window,elapsed_us,read_completed_us")?;
+            Ok(TextureTrace { writer, started: Instant::now() })
         }).transpose()?;
         let metadata = assets
             .iter()
@@ -824,8 +830,8 @@ impl TextureStream {
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
-        if let Some(writer) = &mut self.trace {
-            writer.flush()?;
+        if let Some(trace) = &mut self.trace {
+            trace.writer.flush()?;
         }
         Ok(())
     }
@@ -902,7 +908,15 @@ impl TextureStream {
         payload: u64,
         gpu: Option<TextureId>,
     ) {
-        self.note_with_reservation(event, slot, mip, payload, gpu, self.trace_reservation());
+        self.note_with_reservation(
+            event,
+            slot,
+            mip,
+            payload,
+            gpu,
+            self.trace_reservation(),
+            None,
+        );
     }
 
     /// A group can reuse its allocation subtotal while only demand, bindings,
@@ -915,6 +929,7 @@ impl TextureStream {
         payload: u64,
         gpu: Option<TextureId>,
         reservation: Option<u64>,
+        read_completed: Option<Instant>,
     ) {
         let Some(reservation) = reservation else {
             return;
@@ -934,10 +949,18 @@ impl TextureStream {
         let gpu_limit = self.gpu_limit();
         let read_window = self.read_window();
         let upload_window = self.upload_window();
-        let writer = self.trace.as_mut().expect("checked trace");
+        let trace = self.trace.as_mut().expect("checked trace");
+        let elapsed_us = trace.started.elapsed().as_micros();
+        let read_completed_us = read_completed
+            .map(|at| {
+                at.saturating_duration_since(trace.started)
+                    .as_micros()
+                    .to_string()
+            })
+            .unwrap_or_default();
         if let Err(e) = writeln!(
-            writer,
-            "{},{},{},{},{},{},{w},{h},{count},{start},{end},{},{read_bound},{payload},{gpu},{reserved},{},{},{read_window},{upload_window}",
+            trace.writer,
+            "{},{},{},{},{},{},{w},{h},{count},{start},{end},{},{read_bound},{payload},{gpu},{reserved},{},{},{read_window},{upload_window},{elapsed_us},{read_completed_us}",
             self.frame,
             event,
             meta.asset.id,
@@ -1070,7 +1093,7 @@ impl TextureStream {
                 self.reuse.remove(&slot);
             }
             let gpu = self.resident.get(&slot).map(|a| a.gpu);
-            self.note_with_reservation("demand", slot, mip, 0, gpu, reservation);
+            self.note_with_reservation("demand", slot, mip, 0, gpu, reservation, None);
         }
     }
 
@@ -1260,6 +1283,7 @@ impl TextureStream {
                         0,
                         Some(tail.gpu),
                         reservation,
+                        None,
                     );
                 }
             }
@@ -1277,6 +1301,7 @@ impl TextureStream {
                         0,
                         Some(tail.gpu),
                         reservation,
+                        None,
                     );
                 }
             }
@@ -1518,12 +1543,16 @@ impl TextureStream {
         let Tier { slot, mip, .. } = job.tier;
         if job.stale {
             match result {
-                Ok(TailRead { read, .. }) => self.note(
+                Ok(TailRead {
+                    read, completed_at, ..
+                }) => self.note_with_reservation(
                     "discard_read",
                     slot,
                     Some(mip),
                     read.payload_bytes_read,
                     None,
+                    self.trace_reservation(),
+                    completed_at,
                 ),
                 Err(error) => {
                     debug!(
@@ -1535,9 +1564,22 @@ impl TextureStream {
             }
             return Ok(());
         }
-        let TailRead { read, digest } = result?;
+        let TailRead {
+            read,
+            digest,
+            completed_at,
+        } = result?;
         let tail = self.metadata[slot].layout.tail(mip).expect("scheduled mip");
         let image = images.add(tail::image_from_tail(&tail, read.bytes));
+        #[cfg(feature = "tracy")]
+        {
+            let _milestone = info_span!(
+                target: "mundus_texture_publication",
+                "texture.image.stage",
+                image = ?image.id()
+            )
+            .entered();
+        }
         let previous = self.uploads.insert(
             slot,
             Job {
@@ -1555,7 +1597,15 @@ impl TextureStream {
             },
         );
         debug_assert!(previous.is_none());
-        self.note("read", slot, Some(mip), read.payload_bytes_read, None);
+        self.note_with_reservation(
+            "read",
+            slot,
+            Some(mip),
+            read.payload_bytes_read,
+            None,
+            self.trace_reservation(),
+            completed_at,
+        );
         Ok(())
     }
 
@@ -1930,6 +1980,7 @@ impl TextureStream {
         let len = meta.layout.byte_len();
         let vfs = self.vfs.clone();
         let delay = self.delay;
+        let trace = self.trace.is_some();
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
@@ -1938,7 +1989,11 @@ impl TextureStream {
             let _zone = info_span!("streaming.worker.texture.read").entered();
             let read = crate::residency::read_range(&vfs, &key, tail.range, len, read_bound)?;
             let digest = blake3::hash(&read.bytes);
-            Ok(TailRead { read, digest })
+            Ok(TailRead {
+                read,
+                digest,
+                completed_at: trace.then(Instant::now),
+            })
         });
         if replacement.is_none() {
             self.blocked.remove(&slot);
@@ -2001,6 +2056,7 @@ impl TextureStream {
                         0,
                         allocation.map(|a| a.gpu),
                         reservation,
+                        None,
                     );
                 }
             }
@@ -2041,6 +2097,16 @@ impl TextureStream {
             && let Some(mut mat) = materials.get_mut(material)
         {
             bind_material_image(&mut mat, role, image.cloned());
+            #[cfg(feature = "tracy")]
+            if let Some(image) = image {
+                let _milestone = info_span!(
+                    target: "mundus_texture_publication",
+                    "texture.material.bind",
+                    material = ?material,
+                    image = ?image.id()
+                )
+                .entered();
+            }
             return true;
         }
         false
@@ -2191,7 +2257,7 @@ pub fn observe_gpu(
             completed_uploads.extend(lease.confirm_upload(0, 0));
         }
         let event = if valid { "gpu_ready" } else { "gpu_invalid" };
-        textures.note_with_reservation(event, slot, Some(mip), 0, Some(id), reservation);
+        textures.note_with_reservation(event, slot, Some(mip), 0, Some(id), reservation, None);
     }
     // Retired IDs have all been observed as live GpuImages before entering this list.
     textures.release_fences.retain(ReleaseFence::pending);
@@ -2222,6 +2288,7 @@ pub fn observe_gpu(
                 0,
                 Some(tail.gpu),
                 reservation,
+                None,
             );
         }
         done

@@ -626,15 +626,10 @@ impl CompactShadowGeometry {
         mesh: &RenderMesh,
         item: &Shadow,
         groups: Option<&StaticMeshInstanceBuffers>,
-        materials: &RenderMaterialInstances,
-        prepared: &ErasedRenderAssets<PreparedMaterial>,
+        material: &PreparedMaterial,
         pipelines: &'w PipelineCache,
         lods: Option<&StaticMeshShadowLods>,
     ) -> Option<CompactDraw<'w>> {
-        let material = materials.mesh_material(item.main_entity())?;
-        if material.type_id() != TypeId::of::<StandardMaterial>() {
-            return None;
-        }
         let preferred = groups.and_then(|groups| {
             self.directional_preference(view, effective, groups, item.main_entity(), lods)
         });
@@ -644,7 +639,7 @@ impl CompactShadowGeometry {
             preferred,
             mesh,
             &item.batch_set_key,
-            prepared.get(material)?,
+            material,
             pipelines,
             |key| {
                 self.observed.scope(|s| {

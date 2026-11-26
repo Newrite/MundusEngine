@@ -27,6 +27,86 @@ pub(crate) struct PreparedShadowGeometry<'a> {
     pub paired_pipeline: Option<(CachedRenderPipelineId, RenderPipelineId)>,
 }
 
+struct StockShadowIndices<'a> {
+    buffer: &'a Buffer,
+    format: IndexFormat,
+    range: Range<u32>,
+}
+
+enum RigidShadowIndices<'a> {
+    Stock(StockShadowIndices<'a>),
+    Paired(paired_cards::CardDraw<'a>),
+    Compact(compact_shadow::CompactDraw<'a>),
+}
+
+pub(crate) struct RigidShadowDraw<'a> {
+    id: AssetId<Mesh>,
+    independent_opaque: bool,
+    vertex: MeshBufferSlice<'a>,
+    stride: u64,
+    indices: RigidShadowIndices<'a>,
+}
+
+impl<'a> RigidShadowDraw<'a> {
+    // Mesh IDs identify immutable geometry for the duration of this pass.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.id == other.id
+            && match (&self.indices, &other.indices) {
+                (RigidShadowIndices::Compact(a), RigidShadowIndices::Compact(b)) => a.same_draw(b),
+                (RigidShadowIndices::Paired(a), RigidShadowIndices::Paired(b)) => {
+                    a.cached == b.cached && a.indexed() == b.indexed()
+                }
+                (RigidShadowIndices::Stock(_), RigidShadowIndices::Stock(_)) => true,
+                _ => false,
+            }
+    }
+
+    pub(crate) fn index_count(&self) -> u32 {
+        match &self.indices {
+            RigidShadowIndices::Stock(indices) => indices.range.end - indices.range.start,
+            RigidShadowIndices::Paired(cards) => cards.indexed().1.len() as u32,
+            RigidShadowIndices::Compact(compact) => compact.indices(),
+        }
+    }
+
+    pub(crate) fn independent_caster(&self, entity: MainEntity, source: AssetId<Mesh>, instances: u32) -> Option<MeshDrawReceipt> {
+        self.independent_opaque.then(|| MeshDrawReceipt {
+            entity,
+            source,
+            emitted: self.id,
+            index_references: u64::from(self.index_count()) * u64::from(instances),
+        })
+    }
+
+    pub(crate) fn record(&self, pass: &mut TrackedRenderPass<'a>, instances: Range<u32>) {
+        match &self.indices {
+            RigidShadowIndices::Stock(indices) => {
+                let base = self.bind_vertex(pass);
+                indices.record(pass, base, instances);
+            }
+            RigidShadowIndices::Paired(cards) => {
+                let base = self.bind_vertex(pass);
+                cards.draw(pass, base, instances);
+            }
+            RigidShadowIndices::Compact(compact) => compact.draw(pass, instances),
+        }
+    }
+
+    fn bind_vertex(&self, pass: &mut TrackedRenderPass<'a>) -> i32 {
+        let (offset, vertices) =
+            static_instances::local_vertex_stream(self.vertex.range.clone(), self.stride);
+        pass.set_vertex_buffer(0, self.vertex.buffer.slice(offset..));
+        vertices.start as i32
+    }
+}
+
+impl<'a> StockShadowIndices<'a> {
+    fn record(&self, pass: &mut TrackedRenderPass<'a>, base_vertex: i32, instances: Range<u32>) {
+        pass.set_index_buffer(self.buffer.slice(..), self.format);
+        pass.draw_indexed(self.range.clone(), base_vertex, instances);
+    }
+}
+
 impl<'a> ShadowDrawGeometry<'a> {
     pub(crate) fn record_independent_caster(
         &self,
@@ -46,26 +126,39 @@ impl<'a> ShadowDrawGeometry<'a> {
         }
     }
 
-    /// The pass borrows one immutable mesh allocator. A current mesh ID therefore
-    /// identifies the stock vertex/index slices, base vertex, format and count.
-    pub(crate) fn same_indexed_draw(&self, other: &Self) -> bool {
-        self.id == other.id && match (&self.compact, &other.compact, &self.paired, &other.paired) {
-            (Some(a), Some(b), None, None) => a.same_draw(b),
-            (None, None, Some(a), Some(b)) => a.cached == b.cached && a.indexed() == b.indexed(),
-            (None, None, None, None) => true,
-            _ => false,
-        }
+    fn is_rigid(&self) -> bool {
+        !self.mesh.has_morph_targets()
+            && !self.mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+            && !self.mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
     }
 
     pub(crate) fn rigid_index_count(&self) -> Option<u32> {
-        if self.mesh.has_morph_targets() || self.mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
-            || self.mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
-        {
+        if !self.is_rigid() {
             return None;
         }
         if let Some(compact) = &self.compact { return Some(compact.indices()); }
         let indexed = self.prepared_indexed()?;
         Some(indexed.indices.end - indexed.indices.start)
+    }
+
+    pub(crate) fn into_rigid_draw(self) -> Option<RigidShadowDraw<'a>> {
+        if !self.is_rigid() {
+            return None;
+        }
+        let indices = if let Some(compact) = self.compact {
+            RigidShadowIndices::Compact(compact)
+        } else if let Some(cards) = self.paired {
+            RigidShadowIndices::Paired(cards)
+        } else {
+            RigidShadowIndices::Stock(self.stock_indices()?)
+        };
+        Some(RigidShadowDraw {
+            id: self.id,
+            independent_opaque: self.independent_opaque,
+            vertex: self.vertex,
+            stride: self.mesh.layout.0.layout().array_stride,
+            indices,
+        })
     }
 
     /// Issue the selected rigid indexed draw. Resolve the complete range before
@@ -91,27 +184,26 @@ impl<'a> ShadowDrawGeometry<'a> {
             cards.draw(pass, vertices.start as i32, instances);
             return true;
         }
-        let (
-            Some(index),
-            RenderMeshBufferInfo::Indexed {
-                count,
-                index_format,
-            },
-        ) = (&self.index, &self.mesh.buffer_info)
-        else {
+        let Some(indices) = self.stock_indices() else {
             return false;
         };
-        let Some(end) = index.range.start.checked_add(*count) else {
-            return false;
-        };
-        if *count == 0 || end > index.range.end {
-            return false;
-        }
         bind(pass);
         pass.set_vertex_buffer(0, self.vertex.buffer.slice(offset..));
-        pass.set_index_buffer(index.buffer.slice(..), *index_format);
-        pass.draw_indexed(index.range.start..end, vertices.start as i32, instances);
+        indices.record(pass, vertices.start as i32, instances);
         true
+    }
+
+    fn stock_indices(&self) -> Option<StockShadowIndices<'a>> {
+        let index = self.index.as_ref()?;
+        let RenderMeshBufferInfo::Indexed { count, index_format } = self.mesh.buffer_info else {
+            return None;
+        };
+        let end = index.range.start.checked_add(count)?;
+        (count > 0 && end <= index.range.end).then_some(StockShadowIndices {
+            buffer: index.buffer,
+            format: index_format,
+            range: index.range.start..end,
+        })
     }
 
     pub(crate) fn get(
@@ -150,24 +242,8 @@ impl<'a> ShadowDrawGeometry<'a> {
                     Some((cards.cached, pipeline)),
                 )
             } else {
-                let index = self.index.as_ref()?;
-                let RenderMeshBufferInfo::Indexed {
-                    count,
-                    index_format,
-                } = self.mesh.buffer_info
-                else {
-                    return None;
-                };
-                let end = index.range.start.checked_add(count)?;
-                if count == 0 || end > index.range.end {
-                    return None;
-                }
-                (
-                    index.buffer.id(),
-                    index_format,
-                    index.range.start..end,
-                    None,
-                )
+                let index = self.stock_indices()?;
+                (index.buffer.id(), index.format, index.range, None)
             };
         Some(PreparedShadowGeometry {
             mesh: self.mesh,
@@ -714,11 +790,23 @@ impl StaticMeshShadowLods {
         meshes: &'a RenderAssets<RenderMesh>,
         allocator: &'a MeshAllocator,
     ) -> Option<ShadowDrawGeometry<'a>> {
-        let choices = self.view(view)?;
         let material = materials.mesh_material(entity)?;
         if material.type_id() != TypeId::of::<StandardMaterial>() {
             return None;
         }
+        self.replacement_for_material(view, source, material, entity, meshes, allocator)
+    }
+
+    pub(super) fn replacement_for_material<'a>(
+        &self,
+        view: Entity,
+        source: AssetId<Mesh>,
+        material: UntypedAssetId,
+        entity: MainEntity,
+        meshes: &'a RenderAssets<RenderMesh>,
+        allocator: &'a MeshAllocator,
+    ) -> Option<ShadowDrawGeometry<'a>> {
+        let choices = self.view(view)?;
         if let Some(group) = choices.groups.get(&entity)
             && group.matches(source, material)
             && let Some(geometry) = ShadowDrawGeometry::get(group.target, meshes, allocator)

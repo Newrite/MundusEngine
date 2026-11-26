@@ -1929,6 +1929,20 @@ where
             None
         };
 
+        #[cfg(feature = "trace")]
+        if tracing::enabled!(target: "mundus_texture_publication", tracing::Level::INFO)
+            && let Some(standard) = (&material as &dyn Any).downcast_ref::<StandardMaterial>()
+        {
+            let _milestone = tracing::info_span!(
+                target: "mundus_texture_publication",
+                "texture.material.prepare",
+                material = ?material_id,
+                color = ?standard.base_color_texture.as_ref().map(|handle| handle.id()),
+                normal = ?standard.normal_map_texture.as_ref().map(|handle| handle.id()),
+                metallic_roughness = ?standard.metallic_roughness_texture.as_ref().map(|handle| handle.id())
+            )
+            .entered();
+        }
         Ok(PreparedMaterial {
             binding,
             standard_shadow_mask,

@@ -27,7 +27,7 @@ pub use paired_cards::{
     PairedIndexCertificate, PairedIndexSource, PairedShadowCards, PairedShadowView,
 };
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
-pub(crate) use shadow_lods::{AuthoredOpaqueShadowFamily, compatible_static_layout};
+pub(crate) use shadow_lods::{AuthoredOpaqueShadowFamily, RigidShadowDraw, compatible_static_layout};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
     LocalShadowGroup,
@@ -50,7 +50,7 @@ use crate::DirectionalCasterContent;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world, ExtractedSsaoSettings};
 use alloc::sync::Arc;
 use bevy_asset::uuid::Uuid;
-use bevy_asset::{embedded_asset, load_embedded_asset, AssetId, AssetIndex, AssetServer};
+use bevy_asset::{embedded_asset, load_embedded_asset, AssetId, AssetIndex, AssetServer, UntypedAssetId};
 use bevy_camera::visibility::NoCpuCulling;
 use bevy_camera::{
     primitives::Aabb,
@@ -235,6 +235,8 @@ impl Plugin for MeshRenderPlugin {
         if app.get_sub_app(RenderApp).is_none() {
             return;
         }
+
+        static_instances::install_row_binding_updates(app);
 
         app.add_systems(
             PostUpdate,
@@ -4966,6 +4968,26 @@ pub struct DrawMesh;
 /// have already been bound by the prepass command tuple.
 pub struct DrawShadowMesh<const LOCAL_GROUP: bool = false>;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ShadowCasterMaterial<'a> {
+    pub(crate) id: UntypedAssetId,
+    pub(crate) prepared: Option<&'a PreparedMaterial>,
+}
+
+impl<'a> ShadowCasterMaterial<'a> {
+    fn resolve(
+        entity: MainEntity,
+        materials: &RenderMaterialInstances,
+        prepared: &'a bevy_render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>,
+    ) -> Option<Self> {
+        let id = materials.mesh_material(entity)?;
+        (id.type_id() == TypeId::of::<StandardMaterial>()).then(|| Self {
+            id,
+            prepared: prepared.get(id),
+        })
+    }
+}
+
 impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GROUP> {
     type Param = (
         MeshGeometryParams,
@@ -5034,10 +5056,14 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                     bound_prepared_local.set(true);
                     return Some(geometry);
                 }
+                let compact = compact.filter(|_| !LOCAL_GROUP);
+                let material = (compact.is_some() || (static_group && (lods.is_some() || cards.is_some())))
+                    .then(|| ShadowCasterMaterial::resolve(item.main_entity(), &materials, &prepared))
+                    .flatten();
                 DrawShadowMesh::select_geometry(
                     item, view, source, static_group, lods.as_deref(), cards,
-                    compact.filter(|_| !LOCAL_GROUP), (!exact_seed).then_some(groups),
-                    &materials, &prepared, meshes, allocator, pipelines,
+                    compact, (!exact_seed).then_some(groups), material,
+                    meshes, allocator, pipelines,
                 )
             },
             |mesh, elements, instances, compact_tier| {
@@ -5064,41 +5090,40 @@ impl DrawShadowMesh {
         item: &Shadow, view: Entity, source: AssetId<Mesh>, static_group: bool,
         lods: Option<&StaticMeshShadowLods>, cards: Option<&'w PairedShadowCards>,
         compact: Option<&'w CompactShadowGeometry>, groups: Option<&StaticMeshInstanceBuffers>,
-        materials: &RenderMaterialInstances,
-        prepared: &bevy_render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>,
+        material: Option<ShadowCasterMaterial<'_>>,
         meshes: &'w RenderAssets<RenderMesh>, allocator: &'w MeshAllocator, pipelines: &'w PipelineCache,
     ) -> Option<ShadowDrawGeometry<'w>> {
+        let matching_source = item.bin_key.asset_id == source.untyped();
         if static_group
-            && item.bin_key.asset_id == source.untyped()
+            && matching_source
             && let (Some(lods), Some(compact), Some(groups)) = (lods, compact, groups)
             && !cards.is_some_and(|cards| cards.owns(view, source))
-            && let Some(material) = materials.mesh_material(item.main_entity())
-            && material.type_id() == core::any::TypeId::of::<StandardMaterial>()
-            && let Some((target, local_error, scale)) = lods.resolved_opaque_caster(view, item.main_entity(), source, material, groups)
+            && let Some(ShadowCasterMaterial { id, prepared: Some(material) }) = material
+            && let Some((target, local_error, scale)) = lods.resolved_opaque_caster(view, item.main_entity(), source, id, groups)
             && let Some(mut geometry) = ShadowDrawGeometry::get(target, meshes, allocator)
-            && let Some(draw) = prepared.get(material).and_then(|material| {
-                compact.select_opaque_caster(view, target, geometry.mesh, &item.batch_set_key, material, pipelines, (local_error, scale))
-            })
+            && let Some(draw) = compact.select_opaque_caster(view, target, geometry.mesh, &item.batch_set_key, material, pipelines, (local_error, scale))
         {
             geometry.compact = Some(draw);
             geometry.independent_opaque = true;
             return Some(geometry);
         }
-        let alternate = static_group.then(|| Self::geometry_override(
-            item, view, source, lods, cards, groups, materials, prepared, meshes, allocator, pipelines,
+        let alternate = (static_group && matching_source).then(|| Self::geometry_override_for_material(
+            item, view, source, lods, cards, groups, material, meshes, allocator, pipelines,
         )).flatten();
         let Some(compact) = compact else { return alternate; };
         let effective = alternate.as_ref().map_or(source, |geometry| geometry.id);
-        if item.bin_key.asset_id != source.untyped()
+        if !matching_source
             || (static_group && cards.is_some_and(|cards| cards.owns(view, effective)))
         {
             return alternate;
         }
         let mut geometry = alternate.or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
-        geometry.compact = compact.select(
-            view, geometry.id, geometry.mesh, item, groups.filter(|_| static_group),
-            materials, prepared, pipelines, lods,
-        );
+        geometry.compact = material.and_then(|material| {
+            compact.select(
+                view, geometry.id, geometry.mesh, item, groups.filter(|_| static_group),
+                material.prepared?, pipelines, lods,
+            )
+        });
         Some(geometry)
     }
 
@@ -5119,22 +5144,40 @@ impl DrawShadowMesh {
         if item.bin_key.asset_id != source.untyped() {
             return None;
         }
+        let material = ShadowCasterMaterial::resolve(item.main_entity(), materials, prepared);
+        Self::geometry_override_for_material(
+            item, view, source, lods, cards, groups, material, meshes, allocator, pipelines,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn geometry_override_for_material<'w>(
+        item: &Shadow,
+        view: Entity,
+        source: AssetId<Mesh>,
+        lods: Option<&StaticMeshShadowLods>,
+        cards: Option<&'w PairedShadowCards>,
+        groups: Option<&StaticMeshInstanceBuffers>,
+        material: Option<ShadowCasterMaterial<'_>>,
+        meshes: &'w RenderAssets<RenderMesh>,
+        allocator: &'w MeshAllocator,
+        pipelines: &'w PipelineCache,
+    ) -> Option<ShadowDrawGeometry<'w>> {
+        let material = material?;
         if let (Some(lods), Some(groups)) = (lods, groups)
             && lods.has_opaque_policy(view)
-            && let Some(material) = materials.mesh_material(item.main_entity())
-            && material.type_id() == core::any::TypeId::of::<StandardMaterial>()
-            && prepared.get(material).is_some_and(|p| p.properties.alpha_mode == AlphaMode::Opaque)
+            && material.prepared.is_some_and(|p| p.properties.alpha_mode == AlphaMode::Opaque)
             && let Some(geometry) = lods.opaque_replacement(
-                view, item.main_entity(), source, material, groups, meshes, allocator,
+                view, item.main_entity(), source, material.id, groups, meshes, allocator,
             )
         {
             return Some(geometry);
         }
         let lod = lods.and_then(|lods| {
-            lods.replacement(
+            lods.replacement_for_material(
                 view,
                 source,
-                materials,
+                material.id,
                 item.main_entity(),
                 meshes,
                 allocator,
@@ -5142,7 +5185,7 @@ impl DrawShadowMesh {
         });
         let effective = lod.as_ref().map_or(source, |geometry| geometry.id);
         let paired = cards
-            .and_then(|cards| cards.draw(view, effective, item, materials, prepared, pipelines));
+            .and_then(|cards| cards.draw(view, effective, item, material.prepared?, pipelines));
         if let Some(paired) = paired {
             let mut geometry = lod.or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
             geometry.paired = Some(paired);

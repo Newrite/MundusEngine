@@ -4,10 +4,13 @@
 //! at the vertex stream origin, so switching resident geometry can reuse the
 //! same rows. Extraction refreshes those sources from component changes and
 //! removals. The selected assets must resolve on every frame. A change to the
-//! material slot or metadata index rewrites the rows. Changing only the metadata
-//! buffer needs a new bind group.
+//! material slot or metadata index updates those fields in the resident rows.
+//! Changing only the metadata buffer needs a new bind group.
 mod primary;
 mod page_pool;
+mod row_bindings;
+pub(super) use row_bindings::install_row_binding_updates;
+use row_bindings::RowBindingUpdates;
 pub use page_pool::StaticMeshPagePool;
 pub use primary::{
     StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch, StaticMeshStockWorkItem,
@@ -1126,9 +1129,15 @@ struct PendingUpload {
     prepared: Prepared,
 }
 
+struct PendingBindingUpdate {
+    upload: PendingUpload,
+    storage: BufferId,
+}
+
 #[derive(Default)]
 pub(super) struct UploadScratch {
     pending: Vec<PendingUpload>,
+    binding_updates: Vec<PendingBindingUpdate>,
     encoding: UniformEncoding,
 }
 
@@ -1208,7 +1217,7 @@ impl UploadScratch {
         mut measurement: Option<&mut PrepareMeasurement<'_>>,
     ) {
         let max_instances = (MAX_UPLOAD_BYTES / stride) as u32;
-        let Self { pending, encoding } = self;
+        let Self { pending, encoding, .. } = self;
         let StaticMeshInstanceBuffers {
             groups,
             pages,
@@ -1303,10 +1312,19 @@ pub(super) fn prepare(
     fallback: Res<MeshMetadataFallbackBuffer>,
     pipeline: Res<MeshPipeline>,
     cache: Res<PipelineCache>,
+    (mut row_updates, budget, frame): (
+        Option<ResMut<RowBindingUpdates>>,
+        Option<Res<StaticGpuSceneBudget>>,
+        Res<FrameCount>,
+    ),
     mut bindings: Local<BindingCache>,
     mut scratch: Local<UploadScratch>,
 ) {
     let mut measurement = stats.as_deref_mut().map(PrepareMeasurement::begin);
+    let budget = budget.as_deref().map(|budget| budget.0.as_ref());
+    let can_patch = row_updates
+        .as_deref_mut()
+        .is_some_and(|updates| updates.prepare_frame(budget));
     if buffers.groups.is_empty() {
         return;
     }
@@ -1317,6 +1335,7 @@ pub(super) fn prepare(
         pages,
         model_bind_groups,
         stock_changes,
+        partition_writes,
         bytes,
         ..
     } = &mut *buffers;
@@ -1376,12 +1395,20 @@ pub(super) fn prepare(
         if action == PrepareAction::Ready {
             continue;
         }
-        stock_changes.insert(entity);
+        // The indirect job reads its row fields on the GPU. Only availability
+        // or a change to the bound groups affects its submission identity.
+        if group.prepared.as_ref().ok().is_none_or(|previous| {
+            previous.key.material_group != key.material_group
+                || previous.key.metadata_buffer != key.metadata_buffer
+        }) {
+            stock_changes.insert(entity);
+        }
         group.depth_generation.take();
         let page = pages
             .get_mut(&group.page)
             .expect("extracted static group owns a page");
         if page.count > capacity {
+            stock_changes.insert(entity);
             group.invalidate(UploadReason::Unavailable);
             continue;
         }
@@ -1423,15 +1450,50 @@ pub(super) fn prepare(
         if action == PrepareAction::Rebind {
             group.prepared = Ok(prepared);
         } else {
-            scratch.pending.push(PendingUpload {
+            let upload = PendingUpload {
                 entity,
                 page: group.page,
                 range: group.range.clone(),
                 prepared,
-            });
+            };
+            if can_patch && group.resident_rows.is_some() {
+                scratch.binding_updates.push(PendingBindingUpdate {
+                    upload,
+                    storage: storage.id(),
+                });
+            } else {
+                scratch.pending.push(upload);
+            }
         }
     }
 
+    if !scratch.binding_updates.is_empty() {
+        let updates = row_updates.as_deref_mut().expect("available row binding updates");
+        let budget = budget.expect("shared row update budget");
+        if updates.stage(
+            &mut scratch.binding_updates,
+            pages,
+            budget,
+            &device,
+            &queue,
+            &cache,
+            frame.0,
+        ) {
+            for patch in scratch.binding_updates.drain(..) {
+                let upload = patch.upload;
+                let group = groups.get_mut(&upload.entity).expect("queued static group");
+                group.resident_rows = Some(upload.prepared.key.rows);
+                group.prepared = Ok(upload.prepared);
+                if let Some(owner) = partition_writes.get(&upload.entity) {
+                    owner.writes.fetch_add(1, Ordering::Relaxed);
+                    owner.written.fetch_add(row_bindings::UPDATE_BYTES, Ordering::Relaxed);
+                }
+            }
+        } else {
+            let UploadScratch { pending, binding_updates, .. } = &mut *scratch;
+            pending.extend(binding_updates.drain(..).map(|patch| patch.upload));
+        }
+    }
     scratch.flush(&mut buffers, &queue, stride, measurement.as_mut());
     buffers.model_bind_groups.retain(|_, binding| Arc::strong_count(binding) > 1);
     bindings.clear();

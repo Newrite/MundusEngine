@@ -61,7 +61,7 @@ fn intersects_frustum(job: CullJob, model: mat3x4<f32>) -> bool {
 
 @if(STATIC_SCENE_STATISTICS)
 fn observe_draw(index_count: u32, count: u32) {
-    let start = arrayLength(&counts) - 4u;
+    let start = 1u;
     atomicAdd(&counts[start], 1u);
     atomicAdd(&counts[start + 1u], count);
     // Accumulate a 64-bit product with 32-bit storage atomics.
@@ -77,12 +77,16 @@ fn observe_draw(index_count: u32, count: u32) {
 
 @compute @workgroup_size(64)
 fn cull(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let job = jobs[dispatch.first_job + workgroup.x];
-    for (var offset = lane; offset < job.row_count; offset += 64u) {
-        let row = job.first_row + offset;
-        if job.test_frustum == 0u || intersects_frustum(job, models[row].world_from_local) {
-            let compact = atomicAdd(&visible_count, 1u);
-            visible_rows[job.first_row + compact] = row;
+    let job_index = dispatch.first_job + workgroup.x;
+    let job = jobs[job_index];
+    let visible = atomicLoad(&counts[5u + job_index / 32u]) & (1u << (job_index % 32u));
+    if visible != 0u {
+        for (var offset = lane; offset < job.row_count; offset += 64u) {
+            let row = job.first_row + offset;
+            if job.test_frustum == 0u || intersects_frustum(job, models[row].world_from_local) {
+                let compact = atomicAdd(&visible_count, 1u);
+                visible_rows[job.first_row + compact] = row;
+            }
         }
     }
     workgroupBarrier();

@@ -32,5 +32,14 @@ validity changes end ordinary retention.
   standby textures. [pressure.rs](pressure.rs) selects bounded replacements
   during pressure relief.
 - [trace_file.rs](trace_file.rs) writes optional texture streaming evidence.
+  The trace records elapsed microseconds on one monotonic clock.
+  `read_completed_us` measures worker completion. The `read` event records
+  staging into image assets. `gpu_ready` observes the prepared image during
+  a later extraction, while `material_main` and `material_portal` record
+  CPU material changes ahead of render material preparation. Set
+  `mundus_texture_publication=info` in the log filter of a Tracy build to
+  join staging, prepared images, CPU bindings and prepared materials by
+  asset identity. The startup material witness checks the exact queued
+  main-view material and its bind group for a captured placement.
 - [tests.rs](tests.rs) covers exact mip-tail layouts, admission cost, priority,
   readiness, and release.

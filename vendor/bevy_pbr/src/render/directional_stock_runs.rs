@@ -1,6 +1,7 @@
 //! Record current rigid stock casters as contiguous indexed instance spans.
 //! The prepared bin defines membership. A missing source leaves a real hole.
 use super::*;
+use crate::render::mesh::{RigidShadowDraw, ShadowCasterMaterial};
 use bevy_platform::collections::HashMap;
 use bevy_render::render_resource::RenderPipeline;
 use core::hash::Hash;
@@ -95,8 +96,7 @@ struct Command<'w> {
     pipeline: &'w RenderPipeline,
     model: &'w BindGroup,
     material: &'w BindGroup,
-    geometry: ShadowDrawGeometry<'w>,
-    indices: u32,
+    geometry: RigidShadowDraw<'w>,
     source: AssetId<Mesh>,
 }
 
@@ -105,7 +105,7 @@ impl Command<'_> {
     // is the endpoint key. The actual material group can differ within a bin.
     fn same(&self, other: &Self) -> bool {
         self.material.id() == other.material.id()
-            && self.geometry.same_indexed_draw(&other.geometry)
+            && self.geometry.same(&other.geometry)
     }
 }
 
@@ -163,14 +163,16 @@ impl<'w> RigidShadowReplay<'w> {
             draws.cards,
             draws.compact,
             Some(models),
-            materials,
-            prepared,
+            Some(ShadowCasterMaterial {
+                id: material_id.untyped(),
+                prepared: Some(material),
+            }),
             meshes,
             allocator,
             draws.pipelines?,
         )
         .or_else(|| ShadowDrawGeometry::get(mesh, meshes, allocator))?;
-        let indices = geometry.rigid_index_count()?;
+        let geometry = geometry.into_rigid_draw()?;
         Some((
             Command {
                 cached: key.pipeline,
@@ -178,7 +180,6 @@ impl<'w> RigidShadowReplay<'w> {
                 model,
                 material: binding,
                 geometry,
-                indices,
                 source: mesh,
             },
             rows,
@@ -207,26 +208,19 @@ impl Issued {
             sources,
         } in runs.drain()
         {
-            let references = u64::from(command.indices) * (rows.end - rows.start) as u64;
-            // rigid_index_count verified this same immutable selected geometry.
-            let issued = command.geometry.draw_ready_indexed(pass, rows, |pass| {
-                bindings.bind(
-                    pass,
-                    command.cached,
-                    command.pipeline,
-                    command.model,
-                    command.material,
-                );
-            });
-            debug_assert!(issued);
-            if issued {
-                self.sources += u64::from(sources);
-                self.commands += 1;
-                self.merged += u64::from(sources > 1);
-                self.index_references += references;
-            } else {
-                pass.mark_phase_draw_missing();
-            }
+            let references = u64::from(command.geometry.index_count()) * (rows.end - rows.start) as u64;
+            bindings.bind(
+                pass,
+                command.cached,
+                command.pipeline,
+                command.model,
+                command.material,
+            );
+            command.geometry.record(pass, rows);
+            self.sources += u64::from(sources);
+            self.commands += 1;
+            self.merged += u64::from(sources > 1);
+            self.index_references += references;
         }
     }
 }
@@ -281,10 +275,11 @@ pub(crate) fn render_directional_stock_runs<'w>(
             && let Some((command, rows)) =
                 pipeline.and_then(|pipeline| bindings.stock_command(&draws, item, pipeline))
         {
-            // A failed grouped emission invalidates the whole checked writer.
-            command.geometry.record_independent_caster(
-                pass, item.main_entity(), command.source, command.indices, rows.end - rows.start,
-            );
+            if let Some(receipt) = command.geometry.independent_caster(
+                item.main_entity(), command.source, rows.end - rows.start,
+            ) {
+                pass.record_mesh_draw(receipt);
+            }
             runs.push(command.model.id(), rows, command, Command::same);
             ControlFlow::Continue(false)
         } else {

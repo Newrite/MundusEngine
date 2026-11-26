@@ -21,6 +21,7 @@ pub struct StaticGpuSceneBudget(pub Arc<DedicatedGpuBudget>);
 const ROW_LOCATION: u32 = 8;
 const WORKGROUP_SIZE: u32 = 64;
 const ARG_BYTES: u64 = size_of::<DrawIndexedIndirectArgs>() as u64;
+const COUNT_BYTES: u64 = 5 * size_of::<u32>() as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -41,8 +42,9 @@ struct RunKey {
     pipeline: CachedRenderPipelineId,
     material: u32,
     model: BindGroupId,
-    vertex: BufferId,
-    index: BufferId,
+    // Growing a slab replaces its buffer while preserving its ID and offsets.
+    vertex: MeshSlabId,
+    index: MeshSlabId,
     index_width: u8,
 }
 
@@ -51,16 +53,12 @@ struct Candidate<'w> {
     job: CullJob,
     page: &'w Buffer,
     model: &'w BindGroup,
-    vertex: &'w Buffer,
-    index: &'w Buffer,
-    format: IndexFormat,
 }
 
 #[derive(Clone, Copy)]
 struct JobSlot {
     run: RunKey,
     index: u32,
-    rows: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,14 +78,13 @@ struct Member {
 struct Run {
     model_page: Buffer,
     model: BindGroup,
-    vertex: Buffer,
-    index: Buffer,
-    format: IndexFormat,
     members: MainEntityHashSet,
     owners: usize,
     jobs: Vec<CullJob>,
     holes: Vec<u32>,
     changed: Vec<u32>,
+    visibility: Vec<u32>,
+    changed_visibility: Option<core::ops::Range<usize>>,
     gpu: Option<RunGpu>,
     active: bool,
 }
@@ -152,7 +149,7 @@ impl<'w> Candidate<'w> {
         entity: MainEntity,
         source: AssetId<Mesh>,
         pipeline: CachedRenderPipelineId,
-        geometry: &IndexedGeometry<'w>,
+        geometry: &IndexedGeometry,
     ) -> Option<Self> {
         let model = sources.models.stock_rigid_model(entity, source)?;
         Some(Self {
@@ -161,8 +158,8 @@ impl<'w> Candidate<'w> {
                 pipeline,
                 material: model.material_group.0,
                 model: model.binding.id(),
-                vertex: geometry.vertex.id(),
-                index: geometry.index.id(),
+                vertex: geometry.vertex,
+                index: geometry.index,
                 index_width: if geometry.format == IndexFormat::Uint16 {
                     2
                 } else {
@@ -176,22 +173,20 @@ impl<'w> Candidate<'w> {
             },
             page: model.buffer,
             model: model.binding,
-            vertex: geometry.vertex,
-            index: geometry.index,
-            format: geometry.format,
         })
     }
 }
-struct IndexedGeometry<'w> {
-    vertex: &'w Buffer,
-    index: &'w Buffer,
+struct IndexedGeometry {
+    vertex: MeshSlabId,
+    index: MeshSlabId,
     format: IndexFormat,
     job: CullJob,
 }
 
-impl<'w> IndexedGeometry<'w> {
-    fn new(geometry: &ShadowDrawGeometry<'w>) -> Option<Self> {
-        let (mesh, vertex, index) = geometry.stock_indexed()?;
+impl IndexedGeometry {
+    fn new(geometry: &ShadowDrawGeometry<'_>, allocator: &MeshAllocator) -> Option<Self> {
+        let (mesh, vertex, _) = geometry.stock_indexed()?;
+        let slabs = allocator.mesh_slabs(&geometry.id)?;
         if mesh.has_morph_targets()
             || mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
             || mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
@@ -215,8 +210,8 @@ impl<'w> IndexedGeometry<'w> {
             job.test_frustum = 1;
         }
         Some(Self {
-            vertex: vertex.buffer,
-            index: index.buffer,
+            vertex: slabs.vertex_slab_id,
+            index: slabs.index_slab_id?,
             format: indexed.index_format,
             job,
         })
@@ -358,6 +353,17 @@ fn variant(
     }
 }
 
+#[derive(Default)]
+struct PhaseChanges {
+    affected: usize,
+    queue: usize,
+    model: usize,
+    primary: usize,
+    lod: usize,
+    mesh: usize,
+    pipeline: usize,
+}
+
 type SceneCameras = QueryState<(Entity, &'static ExtractedView), With<MainViewMeshLodCamera>>;
 
 fn prepare(world: &mut World, mut cameras: Local<Option<SceneCameras>>) {
@@ -381,11 +387,13 @@ fn prepare(world: &mut World, mut cameras: Local<Option<SceneCameras>>) {
         for (eye, retained) in cameras {
             let start = scene.statistics.then(bevy_platform::time::Instant::now);
             let view = scene.views.entry(eye).or_default();
-            let affected = update_phase::<Opaque3dDeferred>(
+            let opaque = update_phase::<Opaque3dDeferred>(
                 world, eye, retained, &mut view.phases[0], &mut scene.variants, retain_hidden,
-            ) + update_phase::<AlphaMask3dDeferred>(
+            );
+            let mask = update_phase::<AlphaMask3dDeferred>(
                 world, eye, retained, &mut view.phases[1], &mut scene.variants, retain_hidden,
             );
+            let affected = opaque.affected + mask.affected;
             let updated = start.map(|start| start.elapsed().as_micros() as u64);
             let cache = world.resource::<PipelineCache>();
             view.prepare(
@@ -393,12 +401,20 @@ fn prepare(world: &mut World, mut cameras: Local<Option<SceneCameras>>) {
                 eye,
                 &cache.get_bind_group_layout(&scene.layout),
                 cache.get_compute_pipeline(scene.compute).is_some(),
+                scene.statistics,
             );
             if let Some(start) = start {
                 tracing::debug!(target: "bevy_core_pipeline::gbuffer_work",
                     frame = world.resource::<FrameCount>().0, view = ?eye,
                     prepare_us = start.elapsed().as_micros() as u64, update_us = updated.unwrap_or_default(),
-                    reused = affected == 0, affected, "static GPU scene preparation");
+                    reused = affected == 0, affected,
+                    queued = opaque.queue + mask.queue,
+                    model = opaque.model + mask.model,
+                    primary = opaque.primary + mask.primary,
+                    lod = opaque.lod + mask.lod,
+                    mesh = opaque.mesh + mask.mesh,
+                    pipeline = opaque.pipeline + mask.pipeline,
+                    "static GPU scene preparation");
             }
         }
     });
@@ -411,14 +427,15 @@ fn update_phase<P: StaticDeferredPhase>(
     scene: &mut PhaseScene,
     variants: &mut HashMap<CachedRenderPipelineId, Option<CachedRenderPipelineId>>,
     retain_hidden: bool,
-) -> usize {
+) -> PhaseChanges {
     world.resource_scope(|world, mut phases: Mut<ViewBinnedRenderPhases<P>>| {
+        let mut stats = PhaseChanges::default();
         let Some(phase) = phases.get_mut(&retained) else {
             *scene = PhaseScene::default();
-            return 0;
+            return stats;
         };
         let Some(sources) = DrawSources::new(world) else {
-            return 0;
+            return stats;
         };
         if scene.phase_id != Some(phase.identity()) {
             *scene = PhaseScene::default();
@@ -429,6 +446,7 @@ fn update_phase<P: StaticDeferredPhase>(
             scene.release_hidden();
         }
         scene.dirty.extend(phase.drain_external_changes());
+        stats.queue = scene.dirty.len();
         let mut dependencies = core::mem::take(&mut scene.dependency_changes);
         dependencies.extend(
             sources
@@ -436,21 +454,24 @@ fn update_phase<P: StaticDeferredPhase>(
                 .stock_changes
                 .iter()
                 .copied()
-                .filter(|id| scene.members.contains_key(id)),
+                .filter(|id| scene.members.contains_key(id))
+                .inspect(|_| stats.model += 1),
         );
         dependencies.extend(
             sources
                 .models
                 .primary_rebin(retained)
                 .copied()
-                .filter(|id| scene.members.contains_key(id)),
+                .filter(|id| scene.members.contains_key(id))
+                .inspect(|_| stats.primary += 1),
         );
         if let Some(lods) = world.get_resource::<planar_lods::MainViewLodChanges>() {
             dependencies.extend(
                 lods.0
                     .iter()
                     .copied()
-                    .filter(|id| scene.members.contains_key(id)),
+                    .filter(|id| scene.members.contains_key(id))
+                    .inspect(|_| stats.lod += 1),
             );
         }
         // The allocator also withdraws modified meshes that failed extraction.
@@ -460,9 +481,9 @@ fn update_phase<P: StaticDeferredPhase>(
             .meshes
             .changed_ids()
             .chain(extracted.modified.iter().copied())
-            .chain(sources.allocator.meshes_displaced_by_slab_growth())
         {
             if let Some(users) = scene.meshes.get(&mesh) {
+                stats.mesh += users.len();
                 dependencies.extend(users.iter().copied());
             }
         }
@@ -472,13 +493,14 @@ fn update_phase<P: StaticDeferredPhase>(
             if matches!(variant(cache, variants, shader, pipeline), Variant::Pending) {
                 true
             } else {
+                stats.pipeline += users.len();
                 dependencies.extend(users.iter().copied());
                 false
             }
         });
         scene.dirty.extend(dependencies.iter().copied());
         let mut changed = core::mem::take(&mut scene.dirty);
-        let count = changed.len();
+        stats.affected = changed.len();
         let mut geometry = HashMap::<_, _>::default();
         for entity in changed.drain() {
             let invalidated = dependencies.contains(&entity);
@@ -516,7 +538,10 @@ fn update_phase<P: StaticDeferredPhase>(
                     Variant::Ready(pipeline) => geometry
                         .entry((source, target))
                         .or_insert_with(|| {
-                            IndexedGeometry::new(&sources.geometry(source, main_lod)?)
+                            IndexedGeometry::new(
+                                &sources.geometry(source, main_lod)?,
+                                sources.allocator,
+                            )
                         })
                         .as_ref()
                         .and_then(|geometry| {
@@ -534,7 +559,7 @@ fn update_phase<P: StaticDeferredPhase>(
         scene.dirty = changed;
         dependencies.clear();
         scene.dependency_changes = dependencies;
-        count
+        stats
     })
 }
 
@@ -553,14 +578,14 @@ fn forget<K: Eq + core::hash::Hash>(
 
 impl PhaseScene {
     // Queue membership is visibility. Only an unchanged dependency set can
-    // keep a hidden slot. The zero row count makes it inert in GPU culling.
+    // keep a hidden slot. View visibility is independent of the job payload.
     fn hide(&mut self, entity: MainEntity) -> bool {
         let Some(slot) = self.members.get(&entity).and_then(|member| member.slot) else {
             return false;
         };
         let run = self.runs.get_mut(&slot.run).expect("member owns a run job");
         if run.members.remove(&entity) {
-            run.set_visible_rows(slot.index, 0);
+            run.set_visibility(slot.index, false);
         }
         true
     }
@@ -576,7 +601,7 @@ impl PhaseScene {
         };
         let run = self.runs.get_mut(&slot.run).expect("member owns a run job");
         if run.members.insert(entity) {
-            run.set_visible_rows(slot.index, slot.rows);
+            run.set_visibility(slot.index, true);
         }
         true
     }
@@ -626,7 +651,7 @@ impl PhaseScene {
         if run.owners == 0 {
             self.runs.remove(&slot.run);
         } else {
-            run.write(slot.index, CullJob::zeroed());
+            run.set_visibility(slot.index, false);
             run.holes.push(slot.index);
         }
     }
@@ -683,10 +708,10 @@ impl PhaseScene {
                 run.owners += 1;
                 run.insert(candidate.job)
             };
+            run.set_visibility(index, true);
             slot = Some(JobSlot {
                 run: candidate.key,
                 index,
-                rows: candidate.job.row_count,
             });
             self.fallback.remove(&entity);
         } else {
@@ -709,14 +734,13 @@ impl Run {
         Self {
             model_page: candidate.page.clone(),
             model: candidate.model.clone(),
-            vertex: candidate.vertex.clone(),
-            index: candidate.index.clone(),
-            format: candidate.format,
             members: default(),
             owners: 0,
             jobs: Vec::new(),
             holes: Vec::new(),
             changed: Vec::new(),
+            visibility: Vec::new(),
+            changed_visibility: None,
             gpu: None,
             active: false,
         }
@@ -730,10 +754,20 @@ impl Run {
         }
     }
 
-    fn set_visible_rows(&mut self, index: u32, rows: u32) {
-        let job = &mut self.jobs[index as usize];
-        job.row_count = rows;
-        self.changed.push(index);
+    fn set_visibility(&mut self, index: u32, visible: bool) {
+        let word = index as usize / u32::BITS as usize;
+        if self.visibility.len() <= word {
+            self.visibility.resize(word + 1, 0);
+        }
+        let mask = 1 << (index % u32::BITS);
+        let old = self.visibility[word];
+        let new = if visible { old | mask } else { old & !mask };
+        if old != new {
+            self.visibility[word] = new;
+            let changed = self.changed_visibility.get_or_insert(word..word + 1);
+            changed.start = changed.start.min(word);
+            changed.end = changed.end.max(word + 1);
+        }
     }
 
     fn insert(&mut self, job: CullJob) -> u32 {
@@ -770,7 +804,8 @@ impl RunGpu {
             return None;
         }
         let capacity = jobs.next_power_of_two().min(limit);
-        let bytes = u64::from(capacity) * (job_bytes + ARG_BYTES) + 20;
+        let count_bytes = COUNT_BYTES + u64::from(capacity.div_ceil(u32::BITS)) * 4;
+        let bytes = u64::from(capacity) * (job_bytes + ARG_BYTES) + count_bytes;
         let mut reservation = budget.reserve(bytes)?;
         reservation.begin_allocation();
         let jobs = buffer(
@@ -787,8 +822,8 @@ impl RunGpu {
         );
         let counts = buffer(
             device,
-            "static scene draw counts",
-            20,
+            "static scene draw counts and visibility",
+            count_bytes,
             BufferUsages::STORAGE
                 | BufferUsages::INDIRECT
                 | BufferUsages::COPY_DST
@@ -845,6 +880,7 @@ impl ViewScene {
         eye: Entity,
         layout: &BindGroupLayout,
         pipeline_ready: bool,
+        statistics: bool,
     ) {
         self.active = false;
         let Some(budget) = world.get_resource::<StaticGpuSceneBudget>() else {
@@ -885,7 +921,9 @@ impl ViewScene {
         let cache = world.resource::<PipelineCache>();
         let allocators = world.resource::<MaterialBindGroupAllocators>();
         let mut pages_in_use = HashSet::<BufferId>::default();
+        let allocator = world.resource::<MeshAllocator>();
         let (mut jobs, mut uploaded, mut runs, mut bytes) = (0, 0, 0, 0);
+        let (mut visibility_words, mut changed_jobs) = (0, 0);
         for phase in &mut self.phases {
             for (key, run) in &mut phase.runs {
                 pages_in_use.insert(key.page);
@@ -896,6 +934,8 @@ impl ViewScene {
                 if run.members.is_empty()
                     || material_group(allocators, key.material).is_none()
                     || cache.get_render_pipeline(key.pipeline).is_none()
+                    || allocator.buffer_for_slab(key.vertex).is_none()
+                    || allocator.buffer_for_slab(key.index).is_none()
                 {
                     continue;
                 }
@@ -934,12 +974,16 @@ impl ViewScene {
                         )),
                     )
                 });
-                if grow || run.changed.len() > run.jobs.len() / 2 {
+                let full_upload = grow || run.changed.len() > run.jobs.len() / 2;
+                if !full_upload || statistics {
+                    run.changed.sort_unstable();
+                    run.changed.dedup();
+                }
+                changed_jobs += run.changed.len();
+                if full_upload {
                     queue.write_buffer(&gpu.jobs, 0, bytemuck::cast_slice(&run.jobs));
                     uploaded += run.jobs.len();
                 } else if !run.changed.is_empty() {
-                    run.changed.sort_unstable();
-                    run.changed.dedup();
                     for span in run.changed.chunk_by(|left, right| *right - *left <= 4) {
                         let first = span[0] as usize;
                         let end = *span.last().expect("span has one or more jobs") as usize + 1;
@@ -952,6 +996,19 @@ impl ViewScene {
                     }
                 }
                 run.changed.clear();
+                let changed_visibility = run.changed_visibility.take();
+                if let Some(words) = if grow {
+                    Some(0..run.visibility.len())
+                } else {
+                    changed_visibility
+                } {
+                    queue.write_buffer(
+                        &gpu.counts,
+                        COUNT_BYTES + words.start as u64 * 4,
+                        bytemuck::cast_slice(&run.visibility[words.clone()]),
+                    );
+                    visibility_words += words.len();
+                }
                 run.active = true;
                 runs += 1;
                 jobs += run.members.len();
@@ -962,7 +1019,7 @@ impl ViewScene {
         if runs != 0 {
             bytes += self.rows.values().map(|row| row.buffer.size()).sum::<u64>();
             tracing::debug!(target: "bevy_core_pipeline::gbuffer_work",
-                jobs, uploaded_jobs = uploaded, runs, bytes, "static GPU scene commands");
+                jobs, changed_jobs, uploaded_jobs = uploaded, visibility_words, runs, bytes, "static GPU scene commands");
             self.active = true;
         }
     }
@@ -998,7 +1055,11 @@ pub(super) fn encode(world: &World, eye: Entity, context: &mut RenderContext) {
     let encoder = context.command_encoder();
     for run in view.active_runs() {
         let gpu = run.gpu.as_ref().expect("active run");
-        encoder.clear_buffer(&gpu.counts, 0, Some(if scene.statistics { 20 } else { 4 }));
+        encoder.clear_buffer(
+            &gpu.counts,
+            0,
+            Some(if scene.statistics { COUNT_BYTES } else { 4 }),
+        );
     }
     let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
         label: Some("static GPU scene culling"),
@@ -1072,6 +1133,7 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
     let scene = &view.phases[P::INDEX];
     let cache = world.resource::<PipelineCache>();
     let allocators = world.resource::<MaterialBindGroupAllocators>();
+    let allocator = world.resource::<MeshAllocator>();
     for (key, run) in &scene.runs {
         if !run.active {
             continue;
@@ -1087,9 +1149,20 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
         pass.set_bind_group(1, bindings.empty, &[]);
         pass.set_bind_group(2, &run.model, &[]);
         pass.set_bind_group(3, material, &[]);
-        pass.set_vertex_buffer(0, run.vertex.slice(..));
+        let vertex = allocator
+            .buffer_for_slab(key.vertex)
+            .expect("prepared vertex slab");
+        let index = allocator
+            .buffer_for_slab(key.index)
+            .expect("prepared index slab");
+        pass.set_vertex_buffer(0, vertex.slice(..));
         pass.set_vertex_buffer(1, view.rows[&key.page].buffer.slice(..));
-        pass.set_index_buffer(run.index.slice(..), run.format);
+        let format = if key.index_width == 2 {
+            IndexFormat::Uint16
+        } else {
+            IndexFormat::Uint32
+        };
+        pass.set_index_buffer(index.slice(..), format);
         pass.multi_draw_indexed_indirect_count(
             &gpu.args,
             0,

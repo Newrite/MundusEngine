@@ -1,10 +1,7 @@
 //! Optional index-only geometry for stock, two-sided, rigid alpha-mask shadow cards.
 use super::*;
 use bevy_material::RenderPhaseType;
-use bevy_render::{
-    erased_render_asset::ErasedRenderAssets,
-    render_resource::{Buffer, BufferInitDescriptor, BufferUsages, RenderPipeline},
-};
+use bevy_render::render_resource::{Buffer, BufferInitDescriptor, BufferUsages, RenderPipeline};
 use core::{
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
@@ -496,8 +493,7 @@ impl PairedShadowCards {
         view: Entity,
         effective: AssetId<Mesh>,
         item: &Shadow,
-        materials: &RenderMaterialInstances,
-        prepared: &ErasedRenderAssets<PreparedMaterial>,
+        prepared: &PreparedMaterial,
         cache: &'w PipelineCache,
     ) -> Option<CardDraw<'w>> {
         let (counts, strict) = self.scope(view, effective)?;
@@ -507,11 +503,6 @@ impl PairedShadowCards {
         ) {
             return None;
         }
-        let material = materials.mesh_material(item.main_entity())?;
-        if material.type_id() != TypeId::of::<StandardMaterial>() {
-            return None;
-        }
-        let prepared = prepared.get(material)?;
         let variant = self.variants.get(&item.batch_set_key.pipeline)?;
         if !matches!(
             prepared.properties.render_phase_type,
