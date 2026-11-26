@@ -232,6 +232,12 @@ impl PairedShadowCards {
         }
     }
 
+    pub(crate) fn observes(&self, view: Entity) -> bool {
+        (self.measure.is_some() && self.primary.is_some_and(|(owner, _)| owner == view))
+            || ((self.measure.is_some() || self.measure_main_c2.is_some())
+                && self.direct.iter().any(|cards| cards.view == Some(view)))
+    }
+
     pub(crate) fn defers_pipeline(&self, view: Entity) -> bool {
         // A rejected alternate in an admitted direct view leaves the stock
         // pipeline pending for that item's draw.
@@ -484,6 +490,21 @@ impl PairedShadowCards {
         }
     }
 
+    pub(crate) fn directional_selection(
+        &self, view: Entity, cache: &PipelineCache,
+    ) -> (
+        Vec<(AssetId<Mesh>, BufferId)>,
+        Vec<(CachedRenderPipelineId, RenderPipelineId)>,
+    ) {
+        let indices = self.indices.iter().filter_map(|(&id, allocation)| {
+            self.owns(view, id).then_some((id, allocation.buffer.id()))
+        }).collect();
+        let pipelines = self.variants.values().filter_map(|variant| {
+            Some((variant.cached, cache.get_render_pipeline(variant.cached)?.id()))
+        }).collect();
+        (indices, pipelines)
+    }
+
     pub(super) fn owns(&self, view: Entity, effective: AssetId<Mesh>) -> bool {
         self.scope(view, effective).is_some()
     }
@@ -543,6 +564,10 @@ impl<'a> CardDraw<'a> {
     pub(super) fn indexed(&self) -> (BufferId, Range<u32>, RenderPipelineId) {
         (self.indices.id(), 0..self.count, self.pipeline.id())
     }
+    pub(super) fn indirect_buffer(&self) -> &'a Buffer {
+        self.indices
+    }
+
     pub(super) fn draw(&self, pass: &mut TrackedRenderPass<'a>, base: i32, instances: Range<u32>) {
         let start = self.measure.and_then(|(_, timed)| timed.then(Instant::now));
         let count = instances.len() as u64;

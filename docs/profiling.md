@@ -72,6 +72,15 @@ Add `bevy_render::renderer::encoder_finish=debug` to identify individual encoder
 
 For direct directional shadow passes, `bevy_pbr::render::shadow_tile_overlay::directional_stock_runs=debug` reports physical draws and pipeline sets on the ordinary grouped path. Pair the counts with the encoder finish intervals when comparing compact caster variants.
 
+Add `bevy_pbr::directional_gpu_scene=debug` to measure directional
+argument preparation, cached ranges and argument backing per physical cascade.
+Join those ranges to the pass census and GPU timestamps. A counted multidraw
+call is one API command and can issue multiple indexed arguments. Use
+`MUNDUS_STATIC_GPU_SCENE=direct` for the pooled-direct control and compare the
+complete render interval, including preparation, encoder finish and queue
+submission. Use `MUNDUS_STATIC_GPU_SCENE=split-encoders` to compare separate native
+cascade encoders with the default ordered encoder.
+
 For placement and early G-buffer attribution, add
 `mundus_viewer::stream::demand_work=debug,mundus_viewer::stream::binding_work=debug,bevy_core_pipeline::gbuffer_work=debug`
 to the diagnostic run. These counters report demand invalidations, visited

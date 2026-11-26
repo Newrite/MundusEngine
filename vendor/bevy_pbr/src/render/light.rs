@@ -3193,11 +3193,14 @@ pub fn queue_shadows(
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     render_material_instances: Res<RenderMaterialInstances>,
     mut shadow_render_phases: ResMut<ViewBinnedRenderPhases<Shadow>>,
-    (gpu_preprocessing_support, groups, group_commands): (
+    (gpu_preprocessing_support, groups, group_commands, gpu_scene): (
         Res<GpuPreprocessingSupport>, Res<StaticMeshInstanceBuffers>, Res<LocalShadowGroupCommands>,
+        Option<Res<crate::render::mesh::StaticGpuSceneEnabled>>,
     ),
     mesh_allocator: Res<MeshAllocator>,
-    view_light_entities: Query<(Entity, &LightEntity, &ExtractedView, &RenderLayers)>,
+    view_light_entities: Query<(
+        Entity, &LightEntity, &ExtractedView, &RenderLayers, Has<NoIndirectDrawing>, Has<OcclusionCulling>,
+    )>,
     shadow_map_visible_entities_query: Query<&RenderShadowMapVisibleEntities>,
     specialized_material_pipeline_cache: Res<SpecializedShadowMaterialPipelineCache>,
     mut pending_shadow_queues: ResMut<PendingShadowQueues>,
@@ -3223,7 +3226,7 @@ pub fn queue_shadows(
     if let Some(plans) = static_depth.as_deref_mut() {
         directional_shadow_source::begin_queue(plans, frame.0);
     }
-    for (view_entity, light_entity, extracted_view_light, view_light_render_layers) in &view_light_entities {
+    for (view_entity, light_entity, extracted_view_light, view_light_render_layers, direct, occlusion) in &view_light_entities {
         let Some(shadow_phase) =
             shadow_render_phases.get_mut(&extracted_view_light.retained_view_entity)
         else {
@@ -3322,7 +3325,9 @@ pub fn queue_shadows(
         // A representative can gain or lose its own model rows while its mesh and
         // visibility stay unchanged. Remove its previous kind before adding the new bin.
         let local = matches!(light_entity, LightEntity::Point { .. } | LightEntity::Spot { .. });
-        if local && !shadow_phase.is_empty() {
+        let scene = gpu_scene.is_some() && !local && direct && !occlusion
+            && matches!(light_entity, LightEntity::Directional { .. });
+        if (local || scene) && !shadow_phase.is_empty() {
             for (&main, &render) in groups.local_role_changes() {
                 if shadow_phase.queued_batch(main).is_some() {
                     shadow_phase.remove(main);
@@ -3356,6 +3361,14 @@ pub fn queue_shadows(
                         // parameters would address only the representative's ordinary row.
                         batch.draw_function = draw;
                         kind = BinnedRenderPhaseType::NonMesh;
+                    }
+                    if scene
+                        && let Ok(mesh) = bin.asset_id.try_typed::<bevy_mesh::Mesh>()
+                        && let Some(material) = render_material_instances.mesh_material(main_entity)
+                        && groups.owns_rigid_rows(main_entity, mesh, material)
+                        && group_commands.direct(batch.draw_function).is_some()
+                    {
+                        kind = BinnedRenderPhaseType::ExternalMesh;
                     }
                     shadow_phase.add(batch, bin, (render_entity, main_entity), uniform, kind);
                     true
@@ -3530,6 +3543,11 @@ impl CachedRenderPipelinePhaseItem for Shadow {
     }
 }
 
+/// Prepare directional indirect arguments after the physical views and their
+/// geometry choices are final.
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PrepareDirectionalGpuScene;
+
 pub const EARLY_SHADOW_PASS: bool = false;
 pub const LATE_SHADOW_PASS: bool = true;
 
@@ -3633,6 +3651,12 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         .filter(|_| cfg!(feature = "trace") || world.contains_resource::<RawGpuPassSpans>());
 
     let families = world.get_resource::<crate::opaque_snapshot::shared_directional::SharedDirectionalPasses>();
+    // Each cascade writes a separate depth layer. Keep graph order for shared
+    // receivers, but let the submission owner finish the encoders in parallel.
+    let split = !cfg!(target_arch = "wasm32") && !IS_LATE
+        && world.get_resource::<crate::render::mesh::StaticGpuSceneEnabled>()
+            .is_some_and(|scene| scene.split_shadow_encoders);
+    let mut previous = false;
     for view_light_entity in view_lights.lights.iter().copied() {
         let shared = families.and_then(|state| state.owners.get(&view_light_entity));
         if let Some(pass) = shared {
@@ -3671,6 +3695,10 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         if IS_LATE && !occlusion_culling && indirect.is_none() {
             continue;
         }
+        if split && previous && shared.is_none() && indirect.is_none() {
+            ctx.split_command_encoder();
+        }
+        previous = true;
         if diagnostics.is_some() {
             time_span.get_or_insert_with(|| {
                 diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass")
@@ -4177,6 +4205,11 @@ fn view_shadow_pass<const IS_LATE: bool>(
                     && static_depth.is_none()
                     && lattice.is_none()
                     && !census
+                    && !check_history
+                    && opaque_policy.is_none()
+                    && fragment_receipt.is_none()
+                    && world.get_resource::<PairedShadowCards>()
+                        .is_none_or(|cards| !cards.observes(view_light_entity))
                     && plan.is_none()
                     && let Some(result) = super::shadow_tile_overlay::render_directional_stock_runs(
                         world,

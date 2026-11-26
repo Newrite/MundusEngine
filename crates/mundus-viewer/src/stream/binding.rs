@@ -113,21 +113,32 @@ impl PageBinding {
     ) -> Option<Self> {
         let (main, reflected) = demand.binding_views()?;
         let [min, max] = draws.index.bounds?;
-        let eye = demand.main_eye_position()?;
-        let distance = eye.distance(eye.clamp(min.as_dvec3(), max.as_dvec3()));
-        if distance <= 8.0 || !distance.is_finite() || draws.skinned_root.is_some() {
-            return None;
-        }
-        let translation = distance / 48.0;
-        let angular = if demand.outside_binding_views([min, max], (translation, 0.13)) {
-            0.13
+        let radius = if demand.uses_motion_binding() {
+            let eye = demand.main_eye_position()?;
+            let distance = eye.distance(eye.clamp(min.as_dvec3(), max.as_dvec3()));
+            if distance <= 8.0 || !distance.is_finite() || draws.skinned_root.is_some() {
+                return None;
+            }
+            let translation = distance / 48.0;
+            let angular = if demand.outside_binding_views([min, max], (translation, 0.13)) {
+                0.13
+            } else {
+                (0.013 + distance * 0.000024).min(0.032)
+            };
+            (translation, angular)
         } else {
-            (0.013 + distance * 0.000024).min(0.032)
+            if !demand.binding_eye_changed()
+                || draws.skinned_root.is_some()
+                || !demand.outside_binding_views([min, max], (0.0, 0.0))
+            {
+                return None;
+            }
+            (0.0, 0.0)
         };
         Some(Self {
             main: main.clone(),
             reflected: reflected.cloned(),
-            radius: (translation, angular),
+            radius,
             source: draws.projection_revision,
             shadows,
         })
@@ -142,19 +153,39 @@ impl PageBinding {
         let Some((main, reflected)) = demand.binding_views() else {
             return false;
         };
+        if self.source != draws.projection_revision || self.shadows != shadows {
+            return false;
+        }
+        let exact = self.radius == (0.0, 0.0);
+        if exact == demand.uses_motion_binding() {
+            return false;
+        }
         let within = |view: &TextureView, anchor: &TextureView| {
-            view == anchor
-                || view.motion_from(anchor).is_some_and(|(distance, chord)| {
-                    distance <= self.radius.0 && chord <= self.radius.1
-                })
+            if exact {
+                view.same_position_projection(anchor)
+            } else {
+                view == anchor
+                    || view.motion_from(anchor).is_some_and(|(distance, chord)| {
+                        distance <= self.radius.0 && chord <= self.radius.1
+                    })
+            }
         };
-        self.source == draws.projection_revision
-            && self.shadows == shadows
-            && within(main, &self.main)
-            && match (reflected, &self.reflected) {
+        if !within(main, &self.main)
+            || !match (reflected, self.reflected.as_ref()) {
                 (None, None) => true,
                 (Some(view), Some(anchor)) => within(view, anchor),
                 _ => false,
             }
+        {
+            return false;
+        }
+        // A page outside both old and current color crops still uses the same
+        // radial caster floor when the eye rotates in place.
+        !exact
+            || (main == &self.main && reflected == self.reflected.as_ref())
+            || draws
+                .index
+                .bounds
+                .is_some_and(|bounds| demand.outside_binding_views(bounds, self.radius))
     }
 }

@@ -956,24 +956,20 @@ impl DirtySpecializations {
             .removed_entities
             .iter()
             .map(|(_, main_entity)| main_entity)
-            .chain(if self.must_wipe_specializations_for_view(view) {
-                // All visible entities must be removed.
-                // Note that this includes potentially-invisible entities, but
-                // that's OK as they shouldn't be in the caller's bins in the
-                // first place.
-                Either::Left(
-                    render_visible_mesh_entities
-                        .iter_visible()
-                        .map(|(_, main_entity)| main_entity),
-                )
-            } else {
-                // Only entities that changed must be removed.
-                Either::Right(
-                    self.changed_renderables
-                        .iter()
-                        .chain(self.removed_renderables.iter()),
-                )
-            })
+            .chain(self.iter_to_invalidate_bins(view, render_visible_mesh_entities))
+    }
+
+    /// Bin invalidations independent of ordinary membership changes.
+    pub fn iter_to_invalidate_bins<'a>(
+        &'a self,
+        view: RetainedViewEntity,
+        visibility: &'a RenderVisibleEntitiesClass,
+    ) -> impl Iterator<Item = &'a MainEntity> {
+        if self.must_wipe_specializations_for_view(view) {
+            Either::Left(visibility.iter_visible().map(|(_, main)| main))
+        } else {
+            Either::Right(self.iter_to_despecialize())
+        }
     }
 
     /// Iterates over all renderables that potentially need to be re-queued.

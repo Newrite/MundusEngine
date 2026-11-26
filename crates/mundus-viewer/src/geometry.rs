@@ -1010,6 +1010,7 @@ impl MeshStream {
 
     fn collect(&mut self, projected: &PlacementDemand) -> io::Result<()> {
         let mut changes = Vec::new();
+        let mut coverage_changed = false;
         for (&slot, pixels) in &projected.meshes {
             let asset = &self.index.meshes[slot];
             let mut next = Demand {
@@ -1029,14 +1030,22 @@ impl MeshStream {
                     );
                 }
             }
-            if self.demand.insert(slot, next) != Some(next) {
-                changes.push((slot, next.level()));
+            let old = self.demand.insert(slot, next);
+            let main = next.main.is_some();
+            let main_changed = main != old.is_some_and(|demand| demand.main.is_some());
+            let level = next.level();
+            coverage_changed |= main_changed;
+            // Projection can change admission priority without withdrawing any
+            // representation or changing the requested tier.
+            if main_changed || old.is_none_or(|demand| demand.level() != level || demand.spatial != next.spatial) {
+                changes.push((slot, level));
             }
         }
         changes.sort_unstable_by_key(|&(slot, _)| slot);
-        self.demand.retain(|slot, _| {
+        self.demand.retain(|slot, demand| {
             let keep = projected.meshes.contains_key(slot);
             if !keep {
+                coverage_changed |= demand.main.is_some();
                 changes.push((*slot, self.index.meshes[*slot].lods.len() - 1));
             }
             keep
@@ -1060,7 +1069,10 @@ impl MeshStream {
             self.note("demand", Tier { slot, level }, None, None, 0, None);
         }
         self.refresh_coverage_wave();
-        self.check_main_budget()
+        if coverage_changed {
+            self.check_main_budget()?;
+        }
+        Ok(())
     }
 
     fn check_main_budget(&self) -> io::Result<()> {

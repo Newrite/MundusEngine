@@ -1436,10 +1436,38 @@ pub fn queue_prepass_material_meshes(
                  `specialize_prepass_material_meshes`",
             );
 
-        // First, remove meshes that need to be respecialized, and those that were removed, from the bins.
-        for &main_entity in dirty_specializations.iter_to_dequeue(
-            extracted_view.retained_view_entity,
-            render_visible_mesh_entities,
+        // Visibility only changes the active roster of the resident lanes.
+        for &(_, main) in &render_visible_mesh_entities.removed_entities {
+            if let Some(phase) = &mut opaque_phase {
+                phase.remove(main);
+            }
+            if let Some(phase) = &mut alpha_mask_phase {
+                phase.remove(main);
+            }
+            if let Some(phase) = &mut opaque_deferred_phase
+                && !(external && phase.hide_external(main))
+            {
+                phase.remove(main);
+            }
+            if let Some(phase) = &mut alpha_mask_deferred_phase
+                && !(external && phase.hide_external(main))
+            {
+                phase.remove(main);
+            }
+        }
+        let view = extracted_view.retained_view_entity;
+        if external && dirty_specializations.must_wipe_specializations_for_view(view) {
+            if let Some(phase) = &mut opaque_deferred_phase {
+                phase.clear_hidden_external();
+            }
+            if let Some(phase) = &mut alpha_mask_deferred_phase {
+                phase.clear_hidden_external();
+            }
+        }
+
+        // Binding or pipeline changes invalidate the cached descriptor as well.
+        for &main_entity in dirty_specializations.iter_to_invalidate_bins(
+            view, render_visible_mesh_entities,
         )
         .chain(packet_buffers.primary_rebin(extracted_view.retained_view_entity))
         .chain(role_changes.into_iter().flat_map(|roles| roles.keys()))
@@ -1482,6 +1510,28 @@ pub fn queue_prepass_material_meshes(
             else {
                 continue;
             };
+
+            if external
+                && !packet_buffers.primary_source(view, *visible_entity)
+                && !packet_buffers.primary_alias(view, *visible_entity)
+            {
+                if stock_opaque == Some(draw_function)
+                    && let Some(phase) = &mut opaque_deferred_phase
+                    && phase.reveal_external(*visible_entity, *render_entity, |batch| {
+                        batch.pipeline == pipeline_id && batch.draw_function == draw_function
+                    })
+                {
+                    continue;
+                }
+                if stock_mask == Some(draw_function)
+                    && let Some(phase) = &mut alpha_mask_deferred_phase
+                    && phase.reveal_external(*visible_entity, *render_entity, |batch| {
+                        batch.pipeline == pipeline_id && batch.draw_function == draw_function
+                    })
+                {
+                    continue;
+                }
+            }
 
             // Check for material instance, mesh, and material. If any of these
             // fail, it's probably because the relevant asset hasn't loaded yet.

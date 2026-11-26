@@ -314,6 +314,12 @@ impl<'w, 's> RenderContext<'w, 's> {
             .push(PendingCommandBuffer::Buffer(command_buffer));
     }
 
+    /// Seals the current encoder for deferred finalization. Subsequent commands
+    /// use a new encoder submitted after the sealed one.
+    pub fn split_command_encoder(&mut self) {
+        self.state.flush_encoder();
+    }
+
     /// Appends a separately recorded encoder at this point in the submit order.
     /// The pending queue finishes it with the other graph encoders.
     pub fn add_command_encoder(&mut self, encoder: CommandEncoder) {

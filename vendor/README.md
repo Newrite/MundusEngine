@@ -20,8 +20,11 @@ PBR fork consumes membership changes from the deferred queue and prepares
 counted indexed multidraw commands using the main eye's resident model and
 mesh slabs. The Render fork separates external model owners from stock
 preprocessing rows while retaining their exact queued witnesses. The Core
-Pipeline fork runs culling on the same encoder before the early deferred
-attachments are drawn.
+Pipeline fork runs culling on the same encoder before the early deferred attachments are drawn.
+The directional queue publishes rigid caster membership after coverage
+arbitration. The PBR fork reuses persistent model bindings and selected
+geometry for the cascade's indirect arguments. Separate native early
+cascade encoders preserve graph submission order.
 
 Light visibility defers exact covered C3 page members. The render extraction handoff pins the matching physical pipeline and backing or restores their stock visibility before extraction. The PBR directional pass draws independently streamed regional geometry and preserves ordinary casters outside the cut. [Regional depth contract](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 

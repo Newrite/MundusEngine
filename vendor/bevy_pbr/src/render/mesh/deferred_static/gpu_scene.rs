@@ -126,7 +126,9 @@ struct ViewScene {
 }
 
 #[derive(Resource)]
-pub(crate) struct StaticGpuSceneEnabled;
+pub(crate) struct StaticGpuSceneEnabled {
+    pub(crate) split_shadow_encoders: bool,
+}
 
 #[derive(Resource)]
 struct StaticGpuScene {
@@ -221,7 +223,19 @@ impl IndexedGeometry {
 pub(crate) fn install(app: &mut App) {
     embedded_asset!(app, "static_gpu_scene.wesl");
     app.sub_app_mut(RenderApp)
+        .init_resource::<crate::render::shadow_tile_overlay::DirectionalScene>()
         .add_systems(RenderStartup, initialize)
+        .add_systems(
+            Render,
+            crate::render::shadow_tile_overlay::prepare_directional_scene
+                .in_set(crate::PrepareDirectionalGpuScene),
+        )
+        .configure_sets(
+            Render,
+            crate::PrepareDirectionalGpuScene
+                .after(RenderSystems::Prepare)
+                .before(RenderSystems::Render),
+        )
         .add_systems(
             Render,
             prepare
@@ -239,8 +253,8 @@ fn initialize(
     mut meshes: ResMut<RenderAssets<RenderMesh>>,
 ) {
     let limits = device.limits();
-    if std::env::var_os("MUNDUS_STATIC_GPU_SCENE").as_deref()
-        == Some(std::ffi::OsStr::new("direct"))
+    let mode = std::env::var_os("MUNDUS_STATIC_GPU_SCENE");
+    if mode.as_deref() == Some(std::ffi::OsStr::new("direct"))
         || !device.features().contains(
             WgpuFeatures::INDIRECT_FIRST_INSTANCE
                 | WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT
@@ -299,7 +313,9 @@ fn initialize(
         ..default()
     });
     meshes.track_changes();
-    commands.insert_resource(StaticGpuSceneEnabled);
+    commands.insert_resource(StaticGpuSceneEnabled {
+        split_shadow_encoders: mode.as_deref() == Some(std::ffi::OsStr::new("split-encoders")),
+    });
     commands.insert_resource(StaticGpuScene {
         layout,
         compute,
@@ -787,7 +803,7 @@ fn storage_limit(device: &RenderDevice) -> u64 {
     u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size)
 }
 
-fn buffer(device: &RenderDevice, label: &str, size: u64, usage: BufferUsages) -> Buffer {
+pub(crate) fn buffer(device: &RenderDevice, label: &str, size: u64, usage: BufferUsages) -> Buffer {
     device.create_buffer(&BufferDescriptor {
         label: Some(label),
         size,

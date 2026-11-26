@@ -27,7 +27,11 @@ pub use paired_cards::{
     PairedIndexCertificate, PairedIndexSource, PairedShadowCards, PairedShadowView,
 };
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
-pub(crate) use shadow_lods::{AuthoredOpaqueShadowFamily, RigidShadowDraw, compatible_static_layout};
+pub(crate) use compact_shadow::CompactShadowDrawKind;
+pub(crate) use shadow_lods::{
+    AuthoredOpaqueShadowFamily, DirectionalDraw, DirectionalGeometry, DirectionalIndexStream,
+    RigidShadowDraw, ShadowLodTargets, compatible_static_layout,
+};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
     LocalShadowGroup,
@@ -5093,6 +5097,22 @@ impl DrawShadowMesh {
         material: Option<ShadowCasterMaterial<'_>>,
         meshes: &'w RenderAssets<RenderMesh>, allocator: &'w MeshAllocator, pipelines: &'w PipelineCache,
     ) -> Option<ShadowDrawGeometry<'w>> {
+        Self::select_geometry_with_demand(
+            item, view, source, static_group, lods, cards, compact, groups, material,
+            meshes, allocator, pipelines,
+            |key| { if let Some(compact) = compact { compact.demand_directional([key]); } },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_geometry_with_demand<'w>(
+        item: &Shadow, view: Entity, source: AssetId<Mesh>, static_group: bool,
+        lods: Option<&StaticMeshShadowLods>, cards: Option<&'w PairedShadowCards>,
+        compact: Option<&'w CompactShadowGeometry>, groups: Option<&StaticMeshInstanceBuffers>,
+        material: Option<ShadowCasterMaterial<'_>>,
+        meshes: &'w RenderAssets<RenderMesh>, allocator: &'w MeshAllocator, pipelines: &'w PipelineCache,
+        mut demand: impl FnMut(CompactShadowKey),
+    ) -> Option<ShadowDrawGeometry<'w>> {
         let matching_source = item.bin_key.asset_id == source.untyped();
         if static_group
             && matching_source
@@ -5101,7 +5121,7 @@ impl DrawShadowMesh {
             && let Some(ShadowCasterMaterial { id, prepared: Some(material) }) = material
             && let Some((target, local_error, scale)) = lods.resolved_opaque_caster(view, item.main_entity(), source, id, groups)
             && let Some(mut geometry) = ShadowDrawGeometry::get(target, meshes, allocator)
-            && let Some(draw) = compact.select_opaque_caster(view, target, geometry.mesh, &item.batch_set_key, material, pipelines, (local_error, scale))
+            && let Some(draw) = compact.select_opaque_caster(view, target, geometry.mesh, &item.batch_set_key, material, pipelines, (local_error, scale), &mut demand)
         {
             geometry.compact = Some(draw);
             geometry.independent_opaque = true;
@@ -5121,7 +5141,7 @@ impl DrawShadowMesh {
         geometry.compact = material.and_then(|material| {
             compact.select(
                 view, geometry.id, geometry.mesh, item, groups.filter(|_| static_group),
-                material.prepared?, pipelines, lods,
+                material.prepared?, pipelines, lods, demand,
             )
         });
         Some(geometry)

@@ -39,6 +39,35 @@ enum RigidShadowIndices<'a> {
     Compact(compact_shadow::CompactDraw<'a>),
 }
 
+/// Buffers resolved at submission time. Slab growth changes the backing but
+/// leaves indirect element offsets valid. Compact and paired products own
+/// their separate streams and are invalidated by their selection owners.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum DirectionalIndexStream {
+    Slab(MeshSlabId),
+    Product(BufferId),
+}
+
+pub(crate) enum DirectionalGeometry<'a> {
+    Mesh {
+        vertex: MeshSlabId,
+        index: DirectionalIndexStream,
+        product: Option<&'a Buffer>,
+    },
+    Compact {
+        buffer: &'a Buffer,
+        index_offset: u64,
+        kind: compact_shadow::CompactShadowDrawKind,
+    },
+}
+
+pub(crate) struct DirectionalDraw<'a> {
+    pub pipeline: CachedRenderPipelineId,
+    pub geometry: DirectionalGeometry<'a>,
+    pub format: IndexFormat,
+    pub args: DrawIndexedIndirectArgs,
+}
+
 pub(crate) struct RigidShadowDraw<'a> {
     id: AssetId<Mesh>,
     independent_opaque: bool,
@@ -90,6 +119,47 @@ impl<'a> RigidShadowDraw<'a> {
             }
             RigidShadowIndices::Compact(compact) => compact.draw(pass, instances),
         }
+    }
+
+    pub(crate) fn mesh_id(&self) -> AssetId<Mesh> { self.id }
+
+    pub(crate) fn directional_draw(
+        &self,
+        stock_pipeline: CachedRenderPipelineId,
+        allocator: &MeshAllocator,
+        rows: Range<u32>,
+    ) -> Option<DirectionalDraw<'a>> {
+        let mut args = DrawIndexedIndirectArgs {
+            index_count: self.index_count(),
+            instance_count: rows.end - rows.start,
+            first_index: 0,
+            base_vertex: 0,
+            first_instance: rows.start,
+        };
+        if let RigidShadowIndices::Compact(compact) = &self.indices {
+            let (pipeline, buffer, index_offset, kind) = compact.indirect();
+            return Some(DirectionalDraw {
+                pipeline, geometry: DirectionalGeometry::Compact { buffer, index_offset, kind },
+                format: IndexFormat::Uint32, args,
+            });
+        }
+        let slabs = allocator.mesh_slabs(&self.id)?;
+        args.base_vertex = i32::try_from(self.vertex.range.start).ok()?;
+        let (pipeline, index, product, format) = match &self.indices {
+            RigidShadowIndices::Stock(indices) => {
+                args.first_index = indices.range.start;
+                (stock_pipeline, DirectionalIndexStream::Slab(slabs.index_slab_id?), None, indices.format)
+            }
+            RigidShadowIndices::Paired(cards) => {
+                let buffer = cards.indirect_buffer();
+                (cards.cached, DirectionalIndexStream::Product(buffer.id()), Some(buffer), IndexFormat::Uint32)
+            }
+            RigidShadowIndices::Compact(_) => unreachable!(),
+        };
+        Some(DirectionalDraw {
+            pipeline, geometry: DirectionalGeometry::Mesh { vertex: slabs.vertex_slab_id, index, product },
+            format, args,
+        })
     }
 
     fn bind_vertex(&self, pass: &mut TrackedRenderPass<'a>) -> i32 {
@@ -285,22 +355,24 @@ impl<'a> ShadowDrawGeometry<'a> {
     }
 }
 
-#[derive(Default)]
-struct ShadowLodTargets {
-    meshes: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
-    groups: HashMap<MainEntity, ShadowGroupLod>,
-    opaque_world_error: Option<f32>,
-    opaque_casters: HashMap<AssetId<Mesh>, OpaqueCaster>,
-    generated_error: HashMap<AssetId<Mesh>, OpaqueCaster>,
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct ShadowLodTargets {
+    pub(crate) meshes: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
+    pub(crate) groups: HashMap<MainEntity, ShadowGroupLod>,
+    pub(crate) opaque_world_error: Option<f32>,
+    pub(crate) opaque_casters: HashMap<AssetId<Mesh>, OpaqueCaster>,
+    pub(crate) generated_error: HashMap<AssetId<Mesh>, OpaqueCaster>,
 }
 
-struct OpaqueCaster {
+#[derive(Clone, PartialEq)]
+pub(crate) struct OpaqueCaster {
     target: AssetId<Mesh>,
     world_error: f64,
     source_error: f64,
 }
 
-struct ShadowGroupLod {
+#[derive(Clone, PartialEq)]
+pub(crate) struct ShadowGroupLod {
     source: AssetId<Mesh>,
     material: AssetId<StandardMaterial>,
     target: AssetId<Mesh>,
@@ -446,6 +518,14 @@ impl StaticMeshShadowLods {
     pub(crate) fn has_opaque_policy(&self, view: Entity) -> bool {
         !self.opaque_families.is_empty()
             && self.view(view).is_some_and(|targets| targets.opaque_world_error.is_some())
+    }
+
+    pub(crate) fn directional_selection(
+        &self, view: Entity,
+    ) -> (&ShadowLodTargets, &HashMap<AssetId<Mesh>, AuthoredOpaqueShadowFamily>) {
+        static STOCK: std::sync::LazyLock<ShadowLodTargets> =
+            std::sync::LazyLock::new(ShadowLodTargets::default);
+        (self.view(view).unwrap_or(&STOCK), &self.opaque_families)
     }
 
     pub(crate) fn opaque_family(&self, source: AssetId<Mesh>) -> Option<&AuthoredOpaqueShadowFamily> {

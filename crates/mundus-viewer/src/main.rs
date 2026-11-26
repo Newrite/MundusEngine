@@ -792,6 +792,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             route::record,
         )
             .chain(),
+    )
+    .add_systems(
+        PostUpdate,
+        texture::stage_completed_reads.before(bevy::asset::AssetEventSystems),
     );
     if settings.main_spatial_middle_lod {
         bevy::pbr::install_main_view_mesh_lods(&mut app);

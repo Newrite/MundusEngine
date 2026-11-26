@@ -108,16 +108,25 @@ impl TextureView {
         view
     }
 
+    fn same_lens(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.focal == other.focal
+            && self.crop == other.crop
+            && self.near == other.near
+            && self.plane == other.plane
+            && !self.prefetch
+            && !other.prefetch
+    }
+
+    pub(crate) fn same_position_projection(&self, other: &Self) -> bool {
+        self.eye.translation == other.eye.translation
+            && self.eye.scale == other.eye.scale
+            && self.same_lens(other)
+    }
+
     /// A perspective demand sample is reusable only while its lens is unchanged.
     pub(crate) fn motion_from(&self, anchor: &Self) -> Option<(f64, f64)> {
-        if self.size != anchor.size
-            || self.focal != anchor.focal
-            || self.crop != anchor.crop
-            || self.near != anchor.near
-            || self.plane != anchor.plane
-            || self.prefetch
-            || anchor.prefetch
-        {
+        if !self.same_lens(anchor) {
             return None;
         }
         let distance = self

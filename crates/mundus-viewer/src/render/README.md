@@ -40,7 +40,10 @@ direct row, LOD and coverage contracts. `NoIndirectDrawing` keeps those
 contracts active for stock passes. The main deferred queue sends ordinary
 static groups to a separate model-owned lane after coarse view visibility and
 pipeline specialization. That lane has no stock preprocessing rows. The queue
-feeds membership changes directly to the submission owner.
+feeds membership changes directly to the submission owner. A visibility
+change can deactivate and restore an external entry without reclassifying
+its cached bin. Material, geometry, coverage and view pipeline changes
+invalidate that entry through the same queue.
 [Stock preprocessing](../../../../vendor/bevy_pbr/src/render/mesh_preprocess.wesl) · [Stock arguments](../../../../vendor/bevy_pbr/src/render/build_indirect_params.wesl)
 
 Extending Bevy's preprocessing could reuse its visibility and depth pyramid
@@ -65,10 +68,31 @@ model slab. Material descriptors are resolved by the group's current slab ID.
 
 Pending, unsupported or budget-refused groups use their registered draw
 commands with the same resident model rows. Forest coverage transactions
-retain their direct witnesses and physical receipts. Shadows, portals and
-reflections keep their own view queues. Set `MUNDUS_STATIC_GPU_SCENE=direct`
-before launch to compare pooled direct G-buffer delivery with indirect
-submission on the same content.
+retain their direct witnesses and physical receipts. Portals and reflections
+keep their own color queues. Set `MUNDUS_STATIC_GPU_SCENE=direct` before
+launch for the pooled-direct G-buffer and directional shadow control.
+
+### Directional submission
+
+Each physical cascade queues eligible rigid casters using its own fitted
+visibility and the current forest coverage transaction. The queue sends
+ordinary model owners directly to the external lane. That lane uses the
+existing model rows and bypasses stock phase preprocessing. Directional
+arguments address the selected mesh allocation and original model range.
+The stream identity includes the pipeline, material and model bindings,
+and vertex and index backing. Mesh slab growth preserves element offsets.
+Authored LODs, compact products and paired-card indices use the same
+geometry selector as the direct command. The argument cache updates from
+queue, model, mesh and representation changes. Compatible contiguous
+ranges can share an argument. The renderer issues groups through counted
+multidraw and uses a direct indexed command for a single range.
+
+Regional canopy, prepared forest carriers and terrain retain their existing
+ownership. Shared eyes address the same physical cascade. The direct fallback
+uses the queue's original draw functions, including for probes that require
+per-item receipts, pending resources and memory pressure. The native encoder control can submit separate
+cascade encoders for parallel finalization in graph order.
+[Directional arguments](../../../../vendor/bevy_pbr/src/render/directional_scene.rs)
 [Preparation and submission](../../../../vendor/bevy_pbr/src/render/mesh/deferred_static/gpu_scene.rs)
 
 Ghost of Tsushima publishes compact placement data sparsely and lets the

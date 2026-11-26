@@ -296,6 +296,12 @@ type ReadJob = Job<Task<io::Result<TailRead>>>;
 const MAX_TEXTURE_STAGE_JOBS: usize = 64;
 const TEXTURE_STAGE_BUDGET: Duration = Duration::from_micros(1000);
 
+#[derive(Default)]
+struct TextureStaging {
+    bytes: u64,
+    elapsed: Duration,
+}
+
 struct Job<T> {
     memory: Option<crate::memory::Lease>,
     tier: Tier,
@@ -486,6 +492,7 @@ pub struct TextureStream {
     retired: Vec<Retired>,
     release_fences: Vec<ReleaseFence>,
     reads: BTreeMap<usize, ReadJob>,
+    staging: TextureStaging,
     uploads: BTreeMap<usize, Job<Upload>>,
     white_placeholder_tainted: bool,
     pressure_scan: PressureScan,
@@ -549,6 +556,7 @@ impl TextureStream {
             retired: default(),
             release_fences: default(),
             reads: default(),
+            staging: TextureStaging::default(),
             uploads: default(),
             white_placeholder_tainted: false,
             pressure_scan: default(),
@@ -1490,6 +1498,7 @@ impl TextureStream {
             }
         }
 
+        self.staging = TextureStaging::default();
         self.poll_reads(images)
     }
 
@@ -1509,27 +1518,27 @@ impl TextureStream {
         });
         let upload_window = self.upload_window();
         let started = Instant::now();
-        let mut staged_bytes = 0_u64;
         for &slot in slots.iter() {
             let read = self.reads.get_mut(&slot).expect("pending read");
             let first_main = !self.resident.contains_key(&slot)
                 && self.demands.get(&slot).is_some_and(|d| d.main.is_some());
             let reserve = usize::from(self.read_ahead && !first_main);
             let may_stage = self.uploads.len() < upload_window - reserve
-                && (staged_bytes == 0
-                    || (read.tier.bytes <= self.budgets.read_bytes.saturating_sub(staged_bytes)
-                        && started.elapsed() < TEXTURE_STAGE_BUDGET));
+                && (self.staging.bytes == 0
+                    || (read.tier.bytes <= self.budgets.read_bytes.saturating_sub(self.staging.bytes)
+                        && self.staging.elapsed + started.elapsed() < TEXTURE_STAGE_BUDGET));
             // A completed task keeps its lease while waiting for staging. Stale
             // work can drain independently and never consumes an upload slot.
             if (read.stale || may_stage)
                 && let Some(result) = block_on(poll_once(&mut read.stage))
             {
                 if !read.stale {
-                    staged_bytes += read.tier.bytes;
+                    self.staging.bytes += read.tier.bytes;
                 }
                 self.finish_read(slot, result, images)?;
             }
         }
+        self.staging.elapsed += started.elapsed();
         Ok(())
     }
 
@@ -2184,6 +2193,28 @@ pub fn update(
     }
     if let Some(error) = textures.trace_error.take() {
         error!("texture trace: {error}");
+        exit.write(AppExit::error());
+    }
+}
+
+/// Let reads that finished during the rest of Update use its unspent
+/// handoff allowance before image asset events are released for extraction.
+pub(crate) fn stage_completed_reads(
+    mut textures: ResMut<TextureStream>,
+    mut images: ResMut<Assets<Image>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if !textures.read_ahead
+        || textures.reads.is_empty()
+        || textures.staging.bytes >= textures.budgets.read_bytes
+        || textures.staging.elapsed >= TEXTURE_STAGE_BUDGET
+    {
+        return;
+    }
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.update.texture.late_stage").entered();
+    if let Err(error) = textures.poll_reads(&mut images) {
+        error!("texture streaming: {error}");
         exit.write(AppExit::error());
     }
 }

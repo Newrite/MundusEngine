@@ -7,7 +7,11 @@ overlap the current prepared tail until its binding is ready.
 
 Read-ahead batches independent tail reads and renderer handoffs. Time and byte
 allowances bound batches, and the shared memory ledger charges every staged tail.
-The worker pool services multiple reads between updates. Main-view materials
+The worker pool services multiple reads between updates. With read-ahead
+enabled, completed reads can use any remaining staging allowance before
+PostUpdate asset events release the frame's extraction inputs. Upload
+acknowledgement still confirms the prepared image identity before sampling
+and fences the upload staging charge. Main-view materials
 without base color get first use of available slots, followed by missing
 material channels and mip refinements. Completed first tails can still bind
 after a requested mip change while the slot remains demanded.

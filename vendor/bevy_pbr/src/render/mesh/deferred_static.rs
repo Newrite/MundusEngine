@@ -1,5 +1,5 @@
 //! Record ordinary static G-buffer draws from the current prepared phase.
-mod gpu_scene;
+pub(crate) mod gpu_scene;
 
 pub use gpu_scene::StaticGpuSceneBudget;
 pub(crate) use gpu_scene::{StaticGpuSceneEnabled, install};

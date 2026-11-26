@@ -269,8 +269,21 @@ impl PlacementDemand {
     }
 
     pub(super) fn binding_views(&self) -> Option<(&TextureView, Option<&TextureView>)> {
-        self.motion.as_ref()?;
+        if self.previous.portal.is_some()
+            || self.main_volume.is_none()
+            || (self.previous.mirror.is_some() && self.mirror_volume.is_none())
+        {
+            return None;
+        }
         Some((self.previous.main.as_ref()?, self.previous.mirror.as_ref()))
+    }
+
+    pub(super) fn uses_motion_binding(&self) -> bool {
+        self.motion.is_some()
+    }
+
+    pub(super) fn binding_eye_changed(&self) -> bool {
+        self.last_eye_change == Some(self.application_frame)
     }
 
     pub(super) fn outside_binding_views(&self, bounds: [Vec3; 2], motion: (f64, f64)) -> bool {

@@ -2304,7 +2304,9 @@ fn bind_draw_geometry(
         _ => true,
     };
     let shadows = preparation.shadows();
+    let main_space = projected.is_main_space(name);
     if preparation.ready()
+        && main_space
         && !coverage_changed
         && let Some(wakeups) = wakeups
         && room
@@ -2318,8 +2320,7 @@ fn bind_draw_geometry(
         }
         return Ok(false);
     }
-    let sampled = preparation
-        .ready()
+    let sampled = (preparation.ready() && main_space)
         .then_some(wakeups)
         .flatten()
         .and_then(|_| binding::PageBinding::new(room, projected, shadows));
@@ -2333,7 +2334,6 @@ fn bind_draw_geometry(
     let residual = residual.map(|(page, _)| page);
     let view = (projected.binding_view_revision, shadows);
     let project = projected.draw_pixels(name, shadows, motion);
-    let main_space = projected.is_main_space(name);
     let main_eye = projected.main_eye_position();
     let shared = projected.uses_secondary_geometry(name, shadows);
     for (&slot, group) in &mut room.mesh_groups {

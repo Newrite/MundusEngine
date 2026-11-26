@@ -852,6 +852,10 @@ impl StaticMeshInstanceBuffers {
         Some((group, prepared))
     }
 
+    pub(crate) fn rigid_row_changes(&self) -> &MainEntityHashSet {
+        &self.stock_changes
+    }
+
     pub(crate) fn stock_rigid_rows(
         &self, entity: MainEntity, mesh: AssetId<Mesh>,
     ) -> Option<(&BindGroup, core::ops::Range<u32>, AssetId<StandardMaterial>, MaterialBindGroupSlot)> {

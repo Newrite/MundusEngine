@@ -6,6 +6,10 @@ use bevy_platform::collections::HashMap;
 use bevy_render::render_resource::RenderPipeline;
 use core::hash::Hash;
 
+#[path = "directional_scene.rs"]
+mod directional_scene;
+pub(crate) use directional_scene::{DirectionalScene, prepare as prepare_directional_scene};
+
 struct Run<C> {
     command: C,
     rows: Range<u32>,
@@ -116,6 +120,20 @@ impl<'w> RigidShadowReplay<'w> {
         item: &Shadow,
         pipeline: &'w RenderPipeline,
     ) -> Option<(Command<'w>, Range<u32>)> {
+        self.stock_command_with_demand(draws, item, pipeline, |key| {
+            if let Some(compact) = draws.compact {
+                compact.demand_directional([key]);
+            }
+        })
+    }
+
+    fn stock_command_with_demand(
+        &self,
+        draws: &OpaqueDraws<'w>,
+        item: &Shadow,
+        pipeline: &'w RenderPipeline,
+        demand: impl FnMut(crate::CompactShadowKey),
+    ) -> Option<(Command<'w>, Range<u32>)> {
         let entity = item.main_entity();
         let mesh = draws.instances?.mesh_asset_id(entity)?;
         if item.bin_key.asset_id != mesh.untyped()
@@ -154,7 +172,7 @@ impl<'w> RigidShadowReplay<'w> {
         };
         let meshes = draws.meshes?;
         let allocator = draws.allocator?;
-        let geometry = DrawShadowMesh::select_geometry(
+        let geometry = DrawShadowMesh::select_geometry_with_demand(
             item,
             draws.view,
             mesh,
@@ -170,6 +188,7 @@ impl<'w> RigidShadowReplay<'w> {
             meshes,
             allocator,
             draws.pipelines?,
+            demand,
         )
         .or_else(|| ShadowDrawGeometry::get(mesh, meshes, allocator))?;
         let geometry = geometry.into_rigid_draw()?;
@@ -258,7 +277,8 @@ pub(crate) fn render_directional_stock_runs<'w>(
     let mut pipeline = None;
     let mut issued = Issued::default();
     let mut fallbacks = 0_u64;
-    let result = phase.render_with_replacements(pass, world, view, |pass, item, kind| {
+    let indirect = directional_scene::record(world, view, phase, pass, &bindings);
+    let mut replace = |pass: &mut TrackedRenderPass<'w>, item: &Shadow, kind| {
         if bin
             .as_ref()
             .is_none_or(|(batch, bin)| (batch, bin) != (&item.batch_set_key, &item.bin_key))
@@ -287,7 +307,12 @@ pub(crate) fn render_directional_stock_runs<'w>(
             fallbacks += 1;
             ControlFlow::Continue(true)
         }
-    });
+    };
+    let result = match indirect {
+        Some(Ok(())) => phase.render_stock_with_replacements(pass, world, view, &mut replace),
+        Some(Err(err)) => Err(err),
+        None => phase.render_with_replacements(pass, world, view, &mut replace),
+    };
     // An error can occur only in an original tuple, after the preceding run flushed.
     if result.is_ok() {
         issued.flush(&mut runs, &bindings, pass);

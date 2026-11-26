@@ -844,6 +844,7 @@ where
 {
     /// Information that we use to identify a cached entity in a bin.
     pub cached_bin_key: Option<CachedBinKey<BPI>>,
+    active: bool,
 }
 
 /// Information that we use to identify a cached entity in a bin.
@@ -867,6 +868,7 @@ where
     fn clone(&self) -> Self {
         CachedBinnedEntity {
             cached_bin_key: self.cached_bin_key.clone(),
+            active: self.active,
         }
     }
 }
@@ -1312,7 +1314,10 @@ where
         cached_bin_key: Option<CachedBinKey<BPI>>,
     ) {
         self.clear_model_owned_direct_member(main_entity);
-        let new_cached_binned_entity = CachedBinnedEntity { cached_bin_key };
+        let new_cached_binned_entity = CachedBinnedEntity {
+            cached_bin_key,
+            active: true,
+        };
         self.cached_entity_bin_keys
             .insert(main_entity, new_cached_binned_entity);
     }
@@ -2157,14 +2162,15 @@ where
     pub fn queued_member_bins(&self, limit: usize) -> Option<impl Iterator<Item = (MainEntity, &CachedBinKey<BPI>)>> {
         (self.cached_entity_bin_keys.len() <= limit).then(|| {
             self.cached_entity_bin_keys.iter().filter_map(|(&entity, cached)| {
-                cached.cached_bin_key.as_ref().map(|key| (entity, key))
+                cached.active.then_some(cached.cached_bin_key.as_ref()).flatten().map(|key| (entity, key))
             })
         })
     }
 
     fn queued_bin(&self, entity: MainEntity) -> Option<&CachedBinKey<BPI>> {
         self.cached_entity_bin_keys
-            .get(&entity)?
+            .get(&entity)
+            .filter(|entry| entry.active)?
             .cached_bin_key
             .as_ref()
     }
@@ -2188,6 +2194,51 @@ where
         {
             data.forget(main);
         }
+    }
+
+    /// Withdraws this entity from the visible external lane. An unchanged
+    /// bin key can be reused when the view admits the entity again.
+    pub fn hide_external(&mut self, main: MainEntity) -> bool {
+        let Some(cached) = self.cached_entity_bin_keys.get_mut(&main) else {
+            return false;
+        };
+        if cached.cached_bin_key.as_ref().is_none_or(|key| {
+            key.phase_type != BinnedRenderPhaseType::ExternalMesh
+        }) {
+            return false;
+        }
+        cached.active = false;
+        self.invalidate_direct_capture();
+        if self.external_meshes.remove(&main).is_some() {
+            self.external_changes.insert(main);
+        }
+        true
+    }
+
+    /// Restores a still-current external bin. The caller invalidates cached
+    /// keys when their scene inputs change.
+    pub fn reveal_external(
+        &mut self, main: MainEntity, render: Entity,
+        valid: impl FnOnce(&BPI::BatchSetKey) -> bool,
+    ) -> bool {
+        let Some(cached) = self.cached_entity_bin_keys.get_mut(&main) else {
+            return false;
+        };
+        if cached.active || cached.cached_bin_key.as_ref().is_none_or(|key| {
+            key.phase_type != BinnedRenderPhaseType::ExternalMesh || !valid(&key.batch_set_key)
+        }) {
+            return false;
+        }
+        cached.active = true;
+        self.invalidate_direct_capture();
+        self.external_meshes.insert(main, render);
+        self.external_changes.insert(main);
+        true
+    }
+
+    /// Clears inactive external keys when a view changes its pipeline policy.
+    pub fn clear_hidden_external(&mut self) {
+        self.cached_entity_bin_keys.retain(|_, entry| entry.active);
     }
 
     /// Removes a single entity from its bin.

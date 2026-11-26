@@ -13,7 +13,7 @@ pub use local::{
 };
 
 /// Attribute contract of a certified rigid caster product.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum CompactShadowLayout {
     Position,
     PositionUv,
@@ -107,7 +107,7 @@ struct Allocation {
 }
 
 /// Counts and certified source-space error are available before GPU residency.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GeneratedCasterTier {
     pub generation: u64,
     pub product: [u8; 32],
@@ -138,6 +138,24 @@ pub struct CompactShadowStats {
     /// Actual opaque alternates recorded through a stock masked command.
     pub opaque_alternate_draws: u64,
 }
+impl CompactShadowStats {
+    fn accumulate(&mut self, other: Self) {
+        self.draws += other.draws;
+        self.instances += other.instances;
+        self.indices += other.indices;
+        self.generated_draws += other.generated_draws;
+        self.generated_indices += other.generated_indices;
+        self.opaque_alternate_draws += other.opaque_alternate_draws;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CompactShadowDrawKind {
+    pub layout: CompactShadowLayout,
+    pub generated: bool,
+    pub opaque_alternate: bool,
+}
+
 #[derive(Default)]
 struct Observed {
     demand: HashSet<CompactShadowKey>,
@@ -165,6 +183,7 @@ pub struct CompactShadowGeometry {
     stats: [CompactShadowStats; 2],
     draws: EntityHashMap<[CompactShadowStats; 2]>,
     backing_bytes: u64,
+    selection_changes: HashSet<AssetId<Mesh>>,
 }
 
 impl CompactShadowGeometry {
@@ -184,6 +203,7 @@ impl CompactShadowGeometry {
             stats: default(),
             draws: default(),
             backing_bytes: 0,
+            selection_changes: default(),
         }
     }
     pub(crate) fn prepared_variant(
@@ -213,6 +233,45 @@ impl CompactShadowGeometry {
             .chain(self.local.demand.difference(&self.demanded))
             .copied()
     }
+    pub(crate) fn demand_directional(&self, keys: impl IntoIterator<Item = CompactShadowKey>) {
+        self.observed.scope(|state| state.demand.extend(keys));
+    }
+
+    pub(crate) fn record_directional_draws(&self, view: Entity, counts: [CompactShadowStats; 2]) {
+        if counts.iter().all(|stats| stats.draws == 0) {
+            return;
+        }
+        self.observed.scope(|state| {
+            for (total, current) in state.draws.entry(view).or_default().iter_mut().zip(counts) {
+                total.accumulate(current);
+            }
+        });
+    }
+
+    pub(crate) fn drain_directional_selection_changes(
+        &mut self, changed: &mut HashSet<AssetId<Mesh>>,
+    ) {
+        changed.clear();
+        core::mem::swap(&mut self.selection_changes, changed);
+    }
+
+    pub(crate) fn generated_directional_meshes(&self) -> impl Iterator<Item = AssetId<Mesh>> + '_ {
+        self.generated.keys().copied()
+    }
+
+    pub(crate) fn directional_error(&self, view: Entity) -> Option<(f64, bool)> {
+        self.directional_errors.get(&view).copied()
+    }
+
+    pub(crate) fn ready_directional_pipelines<'a>(
+        &'a self, pipelines: &'a PipelineCache,
+    ) -> impl Iterator<Item = (CachedRenderPipelineId, RenderPipelineId)> + 'a {
+        self.variants.values().filter_map(move |&cached| {
+            let cached = cached?;
+            Some((cached, pipelines.get_render_pipeline(cached)?.id()))
+        })
+    }
+
     pub fn stats(&self, layout: CompactShadowLayout) -> CompactShadowStats {
         self.stats[layout as usize]
     }
@@ -232,15 +291,23 @@ impl CompactShadowGeometry {
     /// Release authority for this source handle. The immutable content can be
     /// reused under a separately attested alias until shared pressure retires it.
     pub fn remove(&mut self, key: CompactShadowKey) {
-        self.aliases.remove(&key);
+        if self.aliases.remove(&key).is_some() {
+            self.selection_changes.insert(key.mesh);
+        }
     }
 
     /// Revoke changed source generations before draw encoding.
     pub fn retain_current(&mut self, mut current: impl FnMut(AssetId<Mesh>, u64) -> bool) {
-        self.aliases
-            .retain(|key, cert| current(key.mesh, cert.generation));
-        self.generated
-            .retain(|&mesh, tier| current(mesh, tier.generation));
+        self.aliases.retain(|key, cert| {
+            let keep = current(key.mesh, cert.generation);
+            if !keep { self.selection_changes.insert(key.mesh); }
+            keep
+        });
+        self.generated.retain(|&mesh, tier| {
+            let keep = current(mesh, tier.generation);
+            if !keep { self.selection_changes.insert(mesh); }
+            keep
+        });
     }
 
     pub fn record_generated_tier(&mut self, mesh: AssetId<Mesh>, tier: GeneratedCasterTier) {
@@ -250,7 +317,9 @@ impl CompactShadowGeometry {
             && tier.surface_error.is_finite()
             && tier.surface_error >= 0.
         {
-            self.generated.insert(mesh, tier);
+            if self.generated.insert(mesh, tier) != Some(tier) {
+                self.selection_changes.insert(mesh);
+            }
         }
     }
 
@@ -360,7 +429,9 @@ impl CompactShadowGeometry {
                 entry.vertices == certificate.vertices && entry.indices == certificate.indices
             })
         {
-            self.aliases.insert(key, certificate);
+            if self.aliases.insert(key, certificate) != Some(certificate) {
+                self.selection_changes.insert(key.mesh);
+            }
             return true;
         }
         self.remove(key);
@@ -408,6 +479,7 @@ impl CompactShadowGeometry {
         charge.destroy_after_use(move || retired.destroy());
         charge.confirm();
         self.backing_bytes += size;
+        self.selection_changes.insert(key.mesh);
         self.aliases.insert(key, certificate);
         self.allocations.insert(
             backing,
@@ -518,10 +590,11 @@ impl CompactShadowGeometry {
         material: &PreparedMaterial,
         pipelines: &'w PipelineCache,
         allowance: (f64, f64),
+        demand: impl FnMut(CompactShadowKey),
     ) -> Option<CompactDraw<'w>> {
         let preferred = self.opaque_caster_preference(view, target, allowance);
         let (ready, pipeline, allocation) = self.resolve_opaque_caster(
-            target, mesh, batch, material, pipelines, true, preferred,
+            target, mesh, batch, material, pipelines, true, preferred, demand,
         )?;
         let mut draw = self.draw(view, batch.pipeline, ready, pipeline, allocation);
         draw.opaque_alternate = true;
@@ -540,7 +613,7 @@ impl CompactShadowGeometry {
     ) -> Option<u32> {
         let preferred = self.opaque_caster_preference(view, target, allowance);
         let (ready, _, _) = self.resolve_opaque_caster(
-            target, mesh, batch, material, pipelines, false, preferred,
+            target, mesh, batch, material, pipelines, false, preferred, |_| {},
         )?;
         Some(ready.certificate.indices)
     }
@@ -566,6 +639,7 @@ impl CompactShadowGeometry {
         pipelines: &'w PipelineCache,
         observe: bool,
         preferred: Option<CompactShadowTier>,
+        demand: impl FnMut(CompactShadowKey),
     ) -> Option<(ReadyCompactShadow, &'w RenderPipeline, &'w Allocation)> {
         if material.standard_shadow_mask().is_none()
             || batch.material_bind_group_index != Some(material.binding.group.0)
@@ -587,13 +661,7 @@ impl CompactShadowGeometry {
             tier: CompactShadowTier::Exact,
             layout: CompactShadowLayout::Position,
         };
-        let (key, certificate, allocation) = choose_tier(exact, preferred.map(|tier| (target, tier)), |key| {
-            if observe {
-                self.observed.scope(|s| {
-                    s.demand.insert(key);
-                });
-            }
-        }, |key| {
+        let (key, certificate, allocation) = choose_tier(exact, preferred.map(|tier| (target, tier)), demand, |key| {
             let &certificate = self.aliases.get(&key)?;
             if key.tier == CompactShadowTier::Exact && certificate.indices != count {
                 return None;
@@ -629,6 +697,7 @@ impl CompactShadowGeometry {
         material: &PreparedMaterial,
         pipelines: &'w PipelineCache,
         lods: Option<&StaticMeshShadowLods>,
+        demand: impl FnMut(CompactShadowKey),
     ) -> Option<CompactDraw<'w>> {
         let preferred = groups.and_then(|groups| {
             self.directional_preference(view, effective, groups, item.main_entity(), lods)
@@ -641,11 +710,7 @@ impl CompactShadowGeometry {
             &item.batch_set_key,
             material,
             pipelines,
-            |key| {
-                self.observed.scope(|s| {
-                    s.demand.insert(key);
-                })
-            },
+            demand,
         )?;
         Some(draw)
     }
@@ -688,6 +753,7 @@ impl CompactShadowGeometry {
             tier: ready.certificate.tier,
             view,
             stock,
+            cached: ready.cached,
             pipeline,
             allocation,
             layout: ready.key.layout,
@@ -737,6 +803,7 @@ pub(super) struct CompactDraw<'a> {
     pub(super) tier: CompactShadowProductTier,
     view: Entity,
     stock: CachedRenderPipelineId,
+    cached: CachedRenderPipelineId,
     pipeline: &'a RenderPipeline,
     allocation: &'a Allocation,
     layout: CompactShadowLayout,
@@ -751,6 +818,16 @@ impl<'a> CompactDraw<'a> {
 
     pub(super) fn indices(&self) -> u32 {
         self.allocation.indices
+    }
+
+    pub(super) fn indirect(&self) -> (CachedRenderPipelineId, &'a Buffer, u64, CompactShadowDrawKind) {
+        let offset = u64::from(self.allocation.vertices) * self.layout.stride();
+        let kind = CompactShadowDrawKind {
+            layout: self.layout,
+            generated: self.tier == CompactShadowProductTier::Generated,
+            opaque_alternate: self.opaque_alternate,
+        };
+        (self.cached, &self.allocation.buffer, offset, kind)
     }
 
     pub(super) fn draw(&self, pass: &mut TrackedRenderPass<'a>, instances: core::ops::Range<u32>) {
@@ -809,12 +886,7 @@ pub(crate) fn cleanup(
             let per_view = owner.draws.entry(view).or_default();
             for (i, here) in counts.into_iter().enumerate() {
                 for totals in [&mut owner.stats[i], &mut per_view[i]] {
-                    totals.draws += here.draws;
-                    totals.instances += here.instances;
-                    totals.indices += here.indices;
-                    totals.generated_draws += here.generated_draws;
-                    totals.generated_indices += here.generated_indices;
-                    totals.opaque_alternate_draws += here.opaque_alternate_draws;
+                    totals.accumulate(here);
                 }
             }
         }
@@ -863,8 +935,9 @@ pub(crate) fn cleanup(
         // Remove every logical alias for the retired buffers in one pass.
         let allocations = &owner.allocations;
         owner.aliases.retain(|&key, cert| {
-            key.backing(*cert)
-                .is_some_and(|id| allocations.contains_key(&id))
+            let keep = key.backing(*cert).is_some_and(|id| allocations.contains_key(&id));
+            if !keep { owner.selection_changes.insert(key.mesh); }
+            keep
         });
     }
     owner.budget.fence_retired(&queue);

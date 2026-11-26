@@ -169,7 +169,7 @@ fn configure_lod_schedule(render: &mut SubApp, before_queue: bool) {
         (
             PrepareShadowLods
                 .after(RenderSystems::Prepare)
-                .before(RenderSystems::Render),
+                .before(bevy::pbr::PrepareDirectionalGpuScene),
             SelectFarShadowLods
                 .in_set(PrepareShadowLods)
                 .after(SelectPrimaryShadowLod),
@@ -268,7 +268,7 @@ pub(crate) fn install(
                 Render,
                 prepare_paired
                     .after(PrepareShadowLods)
-                    .before(RenderSystems::Render),
+                    .before(bevy::pbr::PrepareDirectionalGpuScene),
             )
             .add_systems(
                 Render,
