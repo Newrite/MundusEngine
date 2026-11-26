@@ -5070,10 +5070,10 @@ impl DrawShadowMesh {
             && !cards.is_some_and(|cards| cards.owns(view, source))
             && let Some(material) = materials.mesh_material(item.main_entity())
             && material.type_id() == core::any::TypeId::of::<StandardMaterial>()
-            && let Some(target) = lods.opaque_caster(view, item.main_entity(), source, material, groups)
+            && let Some((target, local_error, scale)) = lods.resolved_opaque_caster(view, item.main_entity(), source, material, groups)
             && let Some(mut geometry) = ShadowDrawGeometry::get(target, meshes, allocator)
             && let Some(draw) = prepared.get(material).and_then(|material| {
-                compact.select_opaque_caster(view, target, geometry.mesh, &item.batch_set_key, material, pipelines)
+                compact.select_opaque_caster(view, target, geometry.mesh, &item.batch_set_key, material, pipelines, (local_error, scale))
             })
         {
             geometry.compact = Some(draw);
@@ -5093,7 +5093,7 @@ impl DrawShadowMesh {
         let mut geometry = alternate.or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
         geometry.compact = compact.select(
             view, geometry.id, geometry.mesh, item, groups.filter(|_| static_group),
-            materials, prepared, pipelines,
+            materials, prepared, pipelines, lods,
         );
         Some(geometry)
     }

@@ -42,6 +42,7 @@ pub(crate) struct ShadowMeshTicket {
     source: StockTier,
     pub(crate) asset: Arc<MeshAsset>,
     vfs: Arc<Vfs>,
+    pub(crate) far_vegetation: bool,
 }
 
 impl ShadowMeshTicket {
@@ -66,10 +67,13 @@ impl ShadowMeshTicket {
     }
 
     pub(crate) fn capture(&self) -> Result<Option<ShadowMeshSource>, WorldError> {
-        let source =
-            ShadowMeshSource::capture(&self.vfs, self.asset.clone(), self.capture_bytes(), || {
-                self.current()
-            })?;
+        let source = ShadowMeshSource::capture(
+            &self.vfs,
+            self.asset.clone(),
+            self.capture_bytes(),
+            self.far_vegetation,
+            || self.current(),
+        )?;
         Ok(source.filter(|source| {
             self.current()
                 && match self.source.stock {
@@ -99,11 +103,19 @@ impl MeshStream {
         Some((self.index.meshes.get(tier.slot)?, tier.level))
     }
 
+    pub(crate) fn is_far_vegetation_caster(&self, id: AssetId<Mesh>) -> bool {
+        self.compact_shadow_sources
+            .as_ref()
+            .and_then(|sources| sources.get(&id))
+            .is_some_and(|source| self.has_far_vegetation_caster(source.tier.slot))
+    }
+
     pub(crate) fn compact_shadow_ticket(&self, id: AssetId<Mesh>) -> Option<ShadowMeshTicket> {
         let source = self.compact_shadow_sources.as_ref()?.get(&id)?.clone();
         Some(ShadowMeshTicket {
             asset: Arc::new(self.index.meshes.get(source.tier.slot)?.clone()),
             vfs: self.vfs.clone(),
+            far_vegetation: self.has_far_vegetation_caster(source.tier.slot),
             source,
         })
     }

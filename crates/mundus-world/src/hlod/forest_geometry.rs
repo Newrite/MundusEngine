@@ -12,6 +12,7 @@ use super::donors::{
     DonorCoverage, DonorMaterial, DonorRecipe, DonorResolver, DonorSelection, ResolvedDonor,
 };
 use super::node_packet::NodePacketBucket;
+use super::selection::HlodDistanceBands;
 use super::{HlodLevel, HlodReadBudget};
 use crate::{
     BaseAlpha, Bounds, MeshAsset, TextureAsset, WorldError, WorldIndex, WorldRepresentation,
@@ -19,10 +20,12 @@ use crate::{
 };
 
 /// The derived manifest embeds the current mesh and texture descriptors.
-pub const FOREST_GEOMETRY_VERSION: u32 = 4;
+pub const FOREST_GEOMETRY_VERSION: u32 = 5;
 const FOREST_RECIPE_VERSION: u32 = 2;
 pub const FOREST_SOURCE_LOD: usize = 2;
 pub const FOREST_RECIPE_BYTES: u64 = 1 << 20;
+pub const FOREST_SPATIAL_BANDS_KEY: &str = "settings/forest-spatial-bands.json";
+const FOREST_SPATIAL_BANDS_BYTES: u64 = 64 << 10;
 pub const FAR_FOREST_LEVELS: [HlodLevel; 3] =
     [HlodLevel::Cell256, HlodLevel::Cell512, HlodLevel::Cell1024];
 
@@ -35,14 +38,63 @@ pub fn forest_donor_recipe(profile: &str) -> DonorRecipe<'_> {
     }
 }
 
+pub fn forest_distance_bands(
+    vfs: &Vfs,
+) -> Result<Option<(ForestGeometryFingerprint, HlodDistanceBands)>, WorldError> {
+    let Some(body) = forest_distance_bands_fingerprint(vfs)? else {
+        return Ok(None);
+    };
+    let bytes = read_record(vfs, FOREST_SPATIAL_BANDS_KEY, body.len)?;
+    let bands = HlodDistanceBands::from_bytes(&bytes)?;
+    Ok(Some((body, bands)))
+}
+
+fn forest_distance_bands_fingerprint(
+    vfs: &Vfs,
+) -> Result<Option<ForestGeometryFingerprint>, WorldError> {
+    let body = match vfs.resource_fingerprint(FOREST_SPATIAL_BANDS_KEY, 0) {
+        Ok(read) => read.fingerprint,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(resource_io(FOREST_SPATIAL_BANDS_KEY, error)),
+    };
+    if body.len > FOREST_SPATIAL_BANDS_BYTES {
+        return Err(grant_error(
+            FOREST_SPATIAL_BANDS_KEY,
+            body.len,
+            FOREST_SPATIAL_BANDS_BYTES,
+        ));
+    }
+    Ok(Some(body.into()))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForestGeometryRecipe {
     pub version: u32,
     pub world: String,
     pub profile: String,
+    #[serde(default)]
+    pub visual_quality: ForestVisualQuality,
     pub assets: Vec<ForestGeometrySelection>,
     pub limits: ForestGeometryLimits,
+}
+
+/// Camera projection and allowed silhouette displacement at the tier's exit distance.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForestVisualQuality {
+    pub focal_pixels: f64,
+    pub max_silhouette_pixels: f64,
+}
+
+impl Default for ForestVisualQuality {
+    fn default() -> Self {
+        Self {
+            // 1440p at 45 degrees vertical field of view, rounded up.
+            focal_pixels: 1740.0,
+            max_silhouette_pixels: 1.25,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -102,6 +154,16 @@ impl ForestGeometryRecipe {
         }
         validate_id(&recipe.world)?;
         validate_id(&recipe.profile)?;
+        let visual = recipe.visual_quality;
+        if !visual.focal_pixels.is_finite()
+            || visual.focal_pixels <= 0.0
+            || !visual.max_silhouette_pixels.is_finite()
+            || visual.max_silhouette_pixels <= 0.0
+        {
+            return Err(invalid(
+                "invalid forest visual projection or silhouette budget",
+            ));
+        }
         if recipe.assets.is_empty() || recipe.assets.len() > recipe.limits.max_assets.get() {
             return Err(invalid(
                 "forest geometry recipe exceeds its asset grant or is empty",
@@ -135,6 +197,8 @@ pub struct ForestGeometryManifest {
     pub world: String,
     pub profile: String,
     pub recipe: ForestGeometryFingerprint,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_bands: Option<ForestGeometryFingerprint>,
     pub assets: Vec<ForestGeometryAsset>,
     pub source_payload_bytes: u64,
 }
@@ -253,7 +317,7 @@ pub struct ForestGeometryCoverage {
     pub mean_iou_with_source_lod2: f64,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForestGeometryFingerprint {
     pub len: u64,
@@ -332,6 +396,7 @@ impl ForestGeometry {
             || recipe.profile != profile
             || manifest.profile != profile
             || manifest.recipe.resource() != recipe_body
+            || manifest.distance_bands != forest_distance_bands_fingerprint(&vfs)?
             || manifest.assets.len() != recipe.assets.len()
             || manifest.source_payload_bytes > recipe.limits.source_bytes.get()
         {

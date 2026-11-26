@@ -8,7 +8,7 @@ Packed prewarming collects depth layouts from each base's effective LOD material
 - [offline.rs](offline.rs) prewarms the shared cache for packed inputs.
 - [tests.rs](tests.rs) covers exact coverage, alpha seams, source overrides, interruption, and retry behavior.
 
-Packed cooking publishes the source pack before prewarming `<source-pack>.shadow-geometry-v2`. To build or retry the cache independently, run the following command with the same ordered overlays as the viewer. Keep the cache path separate from the sources.
+Packed cooking publishes the source pack before prewarming `<source-pack>.shadow-geometry-v3`. Rebuild older caches. To build or retry the cache independently, run the following command with the same ordered overlays as the viewer. Keep the cache path separate from the sources.
 
 ```text
 mundus-cook shadow-geometry <private-pack> <source-pack> [overlay-pack ...]

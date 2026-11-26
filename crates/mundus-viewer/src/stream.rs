@@ -79,6 +79,7 @@ mod deferred;
 pub(crate) use deferred::DeferredReadiness;
 mod draw_lod;
 mod lod_materials;
+pub(crate) use lod_materials::lod_material_profile_ids;
 use lod_materials::{MaterialLodDraw, MaterialProfile};
 pub(crate) mod material_textures;
 use material_textures::MaterialTextures;
@@ -1667,8 +1668,7 @@ impl Stream {
         // A recovered forest cut starts a new pass and takes fresh snapshots.
         // This pass only records LOD offers, leaving current mesh ownership intact.
         self.slot_bindings.clear();
-        let material_revision = self.placement_assets.lod_material_revision;
-        let prepared_materials = &self.placement_assets.ready_lod_materials;
+        let materials = self.placement_assets.lod_material_readiness(textures);
         for (name, room) in &mut self.resident {
             bind_draw_geometry(
                 name,
@@ -1677,7 +1677,7 @@ impl Stream {
                 geometry,
                 &mut self.slot_bindings,
                 projected,
-                (textures, prepared_materials, material_revision),
+                materials,
                 commands,
                 &mut self.draw_lod_trace,
                 &mut trace_reservations,
@@ -1699,7 +1699,7 @@ impl Stream {
                         geometry,
                         &mut self.slot_bindings,
                         projected,
-                        (textures, prepared_materials, material_revision),
+                        materials,
                         commands,
                         &mut self.draw_lod_trace,
                         &mut trace_reservations,
@@ -2211,11 +2211,7 @@ fn bind_draw_geometry(
     geometry: &mut MeshStream,
     slot_bindings: &mut HashMap<usize, Option<MeshSlotBinding>>,
     projected: &PlacementDemand,
-    materials: (
-        Option<&TextureStream>,
-        &HashSet<AssetId<StandardMaterial>>,
-        u64,
-    ),
+    materials: LodMaterialReadiness<'_>,
     commands: &mut Commands,
     trace: &mut Option<DrawLodTrace>,
     trace_reservations: &mut Option<MeshTraceReservations>,
@@ -2250,11 +2246,10 @@ fn bind_draw_geometry(
             let tiers = binding
                 .representations
                 .get_or_insert_with(|| geometry.representation_tiers(slot));
-            let (textures, prepared, material_revision) = materials;
             let revision = (
                 projected.revision,
-                textures.map_or(0, TextureStream::lod_texture_revision),
-                material_revision,
+                materials.texture_revision,
+                materials.material_revision,
                 shadows,
                 residual_only,
             );
@@ -2334,10 +2329,10 @@ fn bind_draw_geometry(
                         .1
                         .is_some_and(|id| tiers.iter().any(|(_, mesh)| mesh.id() == id));
                     let selected = authored
-                        .select(wanted, tiers, textures, prepared, true)
+                        .select(wanted, tiers, materials.with_textures)
                         .or_else(|| {
                             (!current_is_available && main_pixels.is_none_or(|pixels| pixels == 0))
-                                .then(|| authored.select(wanted, tiers, textures, prepared, false))
+                                .then(|| authored.select(wanted, tiers, materials.prepared))
                                 .flatten()
                         });
                     let Some((tier, mesh, material)) = selected else {
@@ -2943,11 +2938,9 @@ pub fn gpu_readiness(
             .resource_mut::<Stream>()
             .acknowledge_skin_release(|e| skins.skin_index(e.into()).is_some());
     }
-    if !main_world
-        .resource::<Stream>()
-        .placement_assets
-        .lod_materials
-        .is_empty()
+    let shared = &main_world.resource::<Stream>().placement_assets;
+    if !shared.lod_materials.is_empty()
+        && (shared.lod_material_watch_changed || materials.is_changed())
     {
         let shared = &mut main_world
             .resource_mut::<Stream>()
@@ -3916,16 +3909,13 @@ fn spawn_placements(
          materials: &mut Assets<StandardMaterial>| {
             let base = &index.0.base_objects[base_slot];
             (!base.lod_materials.is_empty()).then(|| {
-                let (profile, _) = material_profiles
-                    .entry((base_slot, deferred))
-                    .or_insert_with(|| {
-                        (
-                            Arc::new(MaterialProfile::new(
-                                base, deferred, &index.2, shared, materials,
-                            )),
-                            ordinal,
-                        )
-                    });
+                let id = index.2.lod_material_profiles[&base_slot];
+                let (profile, _) = material_profiles.entry((id, deferred)).or_insert_with(|| {
+                    (
+                        shared.lod_material_profile(id, base, deferred, &index.2, materials),
+                        ordinal,
+                    )
+                });
                 Arc::clone(profile)
             })
         };
@@ -4389,6 +4379,16 @@ enum AlphaKey {
     Blend(u32),
 }
 
+impl From<BaseAlpha> for AlphaKey {
+    fn from(alpha: BaseAlpha) -> Self {
+        match alpha {
+            BaseAlpha::Opaque {} => Self::Opaque,
+            BaseAlpha::Mask { cutoff } => Self::Mask(cutoff.to_bits()),
+            BaseAlpha::Blend { opacity } => Self::Blend(opacity.to_bits()),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, Hash)]
 struct MaterialKey {
     color: [u32; 3],
@@ -4397,14 +4397,26 @@ struct MaterialKey {
     deferred: bool,
 }
 
+#[derive(Clone, Copy)]
+struct LodMaterialReadiness<'a> {
+    prepared: &'a HashSet<AssetId<StandardMaterial>>,
+    with_textures: &'a HashSet<AssetId<StandardMaterial>>,
+    texture_revision: u64,
+    material_revision: u64,
+}
+
 // Non-owning indices let room/entity handles control asset lifetime. A new
 // room can acquire a live shared asset or recreate one after the last unload.
 #[derive(Default)]
 pub struct PlacementAssets {
     primitives: HashMap<usize, Weak<StrongHandle>>,
     materials: HashMap<MaterialKey, Weak<StrongHandle>>,
-    lod_materials: HashMap<AssetId<StandardMaterial>, Weak<StrongHandle>>,
+    lod_material_profiles: HashMap<(usize, bool), Weak<MaterialProfile>>,
+    lod_materials: HashMap<AssetId<StandardMaterial>, (Weak<StrongHandle>, MaterialTextures)>,
+    lod_material_watch_changed: bool,
     ready_lod_materials: HashSet<AssetId<StandardMaterial>>,
+    ready_textured_lod_materials: HashSet<AssetId<StandardMaterial>>,
+    lod_material_readiness_revision: Option<(u64, u64)>,
     lod_material_revision: u64,
     forest_materials:
         HashMap<usize, BTreeMap<AssetId<StandardMaterial>, (TextureFormat, Weak<StrongHandle>)>>,
@@ -4431,23 +4443,76 @@ pub(crate) fn shared_asset<K: Eq + std::hash::Hash, A: Asset>(
 }
 
 impl PlacementAssets {
-    fn observe_lod_materials(&mut self, prepared: impl Fn(AssetId<StandardMaterial>) -> bool) {
-        self.lod_materials
-            .retain(|_, handle| handle.strong_count() != 0);
-        let before = self.ready_lod_materials.len();
-        self.ready_lod_materials
-            .retain(|id| self.lod_materials.contains_key(id) && prepared(*id));
-        let mut changed = self.ready_lod_materials.len() != before;
-        for id in self
-            .lod_materials
-            .keys()
-            .copied()
-            .filter(|id| prepared(*id))
-        {
-            changed |= self.ready_lod_materials.insert(id);
+    fn lod_material_profile(
+        &mut self,
+        id: usize,
+        base: &mundus_world::BaseObject,
+        deferred: bool,
+        slots: &ModelSlots,
+        materials: &mut Assets<StandardMaterial>,
+    ) -> Arc<MaterialProfile> {
+        let key = (id, deferred);
+        if let Some(profile) = self.lod_material_profiles.get(&key).and_then(Weak::upgrade) {
+            return profile;
         }
+        let profile = Arc::new(MaterialProfile::new(base, deferred, slots, self, materials));
+        self.lod_material_profiles
+            .insert(key, Arc::downgrade(&profile));
+        profile
+    }
+
+    fn watch_lod_material(
+        &mut self,
+        id: AssetId<StandardMaterial>,
+        handle: &Arc<StrongHandle>,
+        textures: MaterialTextures,
+    ) {
+        self.lod_materials.entry(id).or_insert_with(|| {
+            self.lod_material_watch_changed = true;
+            (Arc::downgrade(handle), textures)
+        });
+    }
+
+    fn observe_lod_materials(&mut self, prepared: impl Fn(AssetId<StandardMaterial>) -> bool) {
+        self.lod_material_watch_changed = false;
+        let ready = &mut self.ready_lod_materials;
+        let mut changed = false;
+        self.lod_materials.retain(|&id, (handle, _)| {
+            let live = handle.strong_count() != 0;
+            changed |= if live && prepared(id) {
+                ready.insert(id)
+            } else {
+                ready.remove(&id)
+            };
+            live
+        });
         if changed {
             self.lod_material_revision += 1;
+        }
+    }
+
+    fn lod_material_readiness(
+        &mut self,
+        textures: Option<&TextureStream>,
+    ) -> LodMaterialReadiness<'_> {
+        let texture_revision = textures.map_or(0, TextureStream::lod_texture_revision);
+        let revision = (texture_revision, self.lod_material_revision);
+        if self.lod_material_readiness_revision != Some(revision) {
+            self.ready_textured_lod_materials.clear();
+            self.ready_textured_lod_materials.extend(
+                self.ready_lod_materials.iter().copied().filter(|id| {
+                    let (_, inputs) = &self.lod_materials[id];
+                    inputs.is_empty()
+                        || textures.is_some_and(|s| s.lod_material_textures_ready(*inputs))
+                }),
+            );
+            self.lod_material_readiness_revision = Some(revision);
+        }
+        LodMaterialReadiness {
+            prepared: &self.ready_lod_materials,
+            with_textures: &self.ready_textured_lod_materials,
+            texture_revision,
+            material_revision: self.lod_material_revision,
         }
     }
 

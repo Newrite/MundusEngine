@@ -27,7 +27,8 @@ pub fn prewarm(
             publish_bytes: 0,
         };
         while let Some(&(id, layout)) = selections.peek() {
-            let mesh = &compiler.world.meshes[compiler.meshes[id]];
+            let slot = compiler.meshes[id];
+            let mesh = &compiler.world.meshes[slot];
             let source_len = mesh.byte_len().unwrap();
             // Limit transaction granularity while allowing an individually large asset.
             if !batch.is_empty()
@@ -35,7 +36,8 @@ pub fn prewarm(
             {
                 break;
             }
-            let asset = ShadowWork::for_asset(mesh, layout).ok_or("shadow asset grant overflow")?;
+            let asset = ShadowWork::for_asset(mesh, layout, compiler.forest.contains(&slot))
+                .ok_or("shadow asset grant overflow")?;
             work.source_bytes = work
                 .source_bytes
                 .checked_add(asset.source_bytes)

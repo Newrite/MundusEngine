@@ -1,14 +1,18 @@
 //! Light-independent exact and generated depth streams for rigid mesh assets.
-use std::{io, ops::Range};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    ops::Range,
+};
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
 
 use crate::{
-    BaseAlpha, BaseGeometry, BaseObject, Bounds, MeshAsset, MeshGeometry, MeshLod, WorldError,
-    invalid, resource_io,
+    BaseAlpha, BaseGeometry, BaseObject, Bounds, LodCategories, MeshAsset, MeshGeometry, MeshLod,
+    WorldError, WorldIndex, invalid, resource_io,
 };
 
-const MAGIC: &[u8; 8] = b"MCAST002";
+const MAGIC: &[u8; 8] = b"MCAST003";
 const PREFIX_BYTES: usize = 40;
 const GENERATED_BYTES: usize = 12;
 
@@ -28,6 +32,31 @@ pub enum SourceRaster {
     Deformed,
     Blended,
     MissingMask,
+}
+
+/// Shared cooker/live source policy for standalone opaque forest casters.
+pub fn far_vegetation_slots(world: &WorldIndex, categories: &LodCategories) -> BTreeSet<usize> {
+    let Some(category) = categories.category("forest-tree") else {
+        return BTreeSet::new();
+    };
+    let forest: HashMap<_, _> = category
+        .mesh_slots()
+        .iter()
+        .copied()
+        .map(|slot| (world.meshes[slot].id.as_str(), slot))
+        .collect();
+    world
+        .base_objects
+        .iter()
+        .filter_map(|base| {
+            let BaseGeometry::Mesh { mesh } = &base.geometry else {
+                return None;
+            };
+            let slot = *forest.get(mesh.as_str())?;
+            let tier = world.meshes[slot].lods.len() - 1;
+            base.material_at(tier).alpha.is_opaque().then_some(slot)
+        })
+        .collect()
 }
 
 impl ShadowLayout {
@@ -60,9 +89,17 @@ impl ShadowLayout {
     }
 
     pub fn can_generate(self, mesh: &MeshAsset) -> bool {
-        self == Self::Position
+        self.generated_source(mesh, false).is_some()
+    }
+
+    /// The alternate is derived from the coarsest position-only source.
+    pub fn generated_source(self, mesh: &MeshAsset, far_vegetation: bool) -> Option<usize> {
+        let level = mesh.lods.len().checked_sub(1)?;
+        (self == Self::Position
             && mesh.skin.is_none()
-            && matches!(mesh.lods.as_slice(), [base] if base.indices >= 6)
+            && (level == 0 || far_vegetation)
+            && mesh.lods[level].indices >= 6)
+            .then_some(level)
     }
 }
 
@@ -71,6 +108,7 @@ pub struct ShadowRecipe<'a> {
     source: TierSource<'a>,
     mesh: &'a MeshAsset,
     layout: ShadowLayout,
+    generated_source: Option<usize>,
     digest: blake3::Hash,
 }
 
@@ -79,6 +117,7 @@ impl<'a> ShadowRecipe<'a> {
         vfs: &'a Vfs,
         mesh: &'a MeshAsset,
         layout: ShadowLayout,
+        far_vegetation: bool,
     ) -> Result<Option<Self>, WorldError> {
         if mesh.skin.is_some() {
             return Ok(None);
@@ -95,6 +134,7 @@ impl<'a> ShadowRecipe<'a> {
             mesh,
             layout,
             body,
+            far_vegetation,
         )))
     }
 
@@ -103,10 +143,13 @@ impl<'a> ShadowRecipe<'a> {
         mesh: &'a MeshAsset,
         layout: ShadowLayout,
         body: ResourceFingerprint,
+        far_vegetation: bool,
     ) -> Self {
-        let mut hash = blake3::Hasher::new_derive_key("mundus.shadow-geometry/rigid-v2");
+        let mut hash = blake3::Hasher::new_derive_key("mundus.shadow-geometry/rigid-v3");
         hash.update(&body.digest);
         hash.update(&[layout.stride() as u8, u8::from(mesh.tangents)]);
+        let generated_source = layout.generated_source(mesh, far_vegetation);
+        hash.update(&[u8::from(generated_source.is_some_and(|level| level > 0))]);
         for value in mesh.bounds.min.into_iter().chain(mesh.bounds.max) {
             hash.update(&value.to_le_bytes());
         }
@@ -119,6 +162,7 @@ impl<'a> ShadowRecipe<'a> {
             source,
             mesh,
             layout,
+            generated_source,
             digest: hash.finalize(),
         }
     }
@@ -150,8 +194,11 @@ impl<'a> ShadowRecipe<'a> {
     pub fn layout(&self) -> ShadowLayout {
         self.layout
     }
+    pub fn generated_source(&self) -> Option<usize> {
+        self.generated_source
+    }
     pub fn key(&self) -> String {
-        format!("shadow-geometry/v2/{}.caster", self.digest.to_hex())
+        format!("shadow-geometry/v3/{}.caster", self.digest.to_hex())
     }
     pub fn header_len(&self) -> usize {
         Self::header_len_for(self.mesh)
@@ -189,12 +236,15 @@ impl<'a> ShadowRecipe<'a> {
     }
 
     fn check_generated(&self, tier: GeneratedShadowTier) -> Result<(), WorldError> {
-        if !self.layout.can_generate(self.mesh)
-            || tier.indices == 0
+        let source = self
+            .generated_source
+            .map(|level| self.mesh.lods[level])
+            .ok_or_else(|| invalid("invalid generated shadow source"))?;
+        if tier.indices == 0
             || !tier.indices.is_multiple_of(3)
-            || tier.indices >= self.mesh.lods[0].indices
+            || tier.indices >= source.indices
             || tier.vertices == 0
-            || tier.vertices > self.mesh.lods[0].vertices.min(tier.indices)
+            || tier.vertices > source.vertices.min(tier.indices)
             || !tier.surface_error.is_finite()
             || tier.surface_error < 0.
         {
@@ -331,7 +381,8 @@ pub struct ShadowTier {
 pub struct GeneratedShadowTier {
     pub vertices: u32,
     pub indices: u32,
-    /// Certified two-way surface displacement bound in local metres.
+    /// Local metres. A single-tier source uses a surface-distance bound.
+    /// A multilevel source uses a sampled directional silhouette error.
     pub surface_error: f32,
 }
 

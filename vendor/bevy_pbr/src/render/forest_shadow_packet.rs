@@ -280,6 +280,7 @@ impl ForestShadowPacket {
                     member.source,
                     true,
                     Some(stock.prepass),
+                    true,
                 ) {
                     use OpaqueShadowMismatch::*;
                     let label = match reason {

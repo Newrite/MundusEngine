@@ -56,6 +56,7 @@ struct ModelSlots {
     textures: HashMap<String, usize>,
     bases: HashMap<String, usize>,
     meshes: HashMap<String, usize>,
+    lod_material_profiles: HashMap<usize, usize>,
 }
 
 struct IndexedSpace {
@@ -85,7 +86,7 @@ impl SceneIndex {
                     .push(position);
             }
         }
-        let slots = ModelSlots {
+        let mut slots = ModelSlots {
             textures: index
                 .textures
                 .iter()
@@ -104,7 +105,9 @@ impl SceneIndex {
                 .enumerate()
                 .map(|(i, m)| (m.id.clone(), i))
                 .collect(),
+            lod_material_profiles: HashMap::new(),
         };
+        slots.lod_material_profiles = stream::lod_material_profile_ids(&index.base_objects, &slots);
         Self(index, spaces, Arc::new(slots))
     }
 

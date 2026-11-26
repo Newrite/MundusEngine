@@ -96,6 +96,7 @@ pub(super) struct Prefetch {
     pub(super) failed: BTreeMap<usize, usize>,
     pub(super) admit: bool,
     materials: HashMap<usize, Vec<TierShadowMaterial>>,
+    far_vegetation: BTreeSet<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,6 +114,14 @@ impl TierShadowMaterial {
 
 impl MeshStream {
     pub(crate) fn install_shadow_materials(&mut self) {
+        match mundus_world::LodCategories::read(&self.index, |key| self.vfs.read(key)) {
+            Ok(Some(categories)) => {
+                self.shadow.far_vegetation =
+                    mundus_world::shadow_geometry::far_vegetation_slots(&self.index, &categories);
+            }
+            Ok(None) => {}
+            Err(error) => warn!(%error, "forests were unavailable for compact C3 casters"),
+        }
         let slot_of = |base: &mundus_world::BaseObject| match &base.geometry {
             BaseGeometry::Mesh { mesh } => self.slots.get(mesh).copied(),
             BaseGeometry::Primitive { .. } => None,
@@ -167,6 +176,10 @@ impl MeshStream {
     pub(crate) fn shadow_material(&self, mesh: AssetId<Mesh>) -> Option<TierShadowMaterial> {
         let (asset, level) = self.caster_asset(mesh)?;
         self.shadow_materials(&asset.id).get(level).copied()
+    }
+
+    pub(super) fn has_far_vegetation_caster(&self, slot: usize) -> bool {
+        self.shadow.far_vegetation.contains(&slot)
     }
 }
 

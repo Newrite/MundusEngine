@@ -69,7 +69,7 @@ struct Key {
     geometry: BatchGeometry,
     color: [u32; 3],
     textures: MaterialTextures,
-    lod_material_base: Option<usize>,
+    lod_material_profile: Option<usize>,
     cell: BatchCell,
 }
 
@@ -162,7 +162,15 @@ impl BatchPlan {
                     geometry,
                     color: base.color.map(f32::to_bits),
                     textures: subject.textures,
-                    lod_material_base: (!base.lod_materials.is_empty()).then_some(base_slot),
+                    // A forest base may choose a distinct spatial recipe even
+                    // when its ordinary mesh and material profile are shared.
+                    lod_material_profile: (!base.lod_materials.is_empty()).then(|| {
+                        if forest {
+                            base_slot
+                        } else {
+                            slots.lod_material_profiles[&base_slot]
+                        }
+                    }),
                     cell,
                 },
                 ordinal,
@@ -295,11 +303,88 @@ pub(super) fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<(Aabb, V
 mod tests {
     use super::*;
     use crate::{SceneIndex, config::DEFAULT_STATIC_MESH_BATCH_CELL_METERS};
-    use mundus_world::{Placement, PlacementMarker, Pose, Primitive};
+    use mundus_world::{LodMaterial, Placement, PlacementMarker, Pose, Primitive};
     use std::{
         collections::{BTreeMap, BTreeSet},
         sync::Arc,
     };
+
+    #[test]
+    fn aliases_share_ordinary_batches_only_when_every_lod_surface_matches() {
+        let mut world = WorldIndex::from_bytes(include_bytes!(
+            "../../../../data/portal-lab/world/portal-lab/index.json"
+        ))
+        .unwrap();
+        let mut a = world
+            .base_objects
+            .iter()
+            .find(|base| base.id == "sculpture")
+            .unwrap()
+            .clone();
+        let material = LodMaterial {
+            color: [0.2, 0.5, 0.1],
+            alpha: BaseAlpha::Opaque {},
+            base_color_texture: None,
+            normal_texture: None,
+            metallic_roughness_texture: None,
+        };
+        a.id = "lod-a".into();
+        a.lod_materials.insert(2, material.clone());
+        let mut b = a.clone();
+        b.id = "lod-b".into();
+        b.lod_materials.insert(
+            1,
+            LodMaterial {
+                color: b.color,
+                ..material.clone()
+            },
+        );
+        let mut c = a.clone();
+        c.id = "lod-c".into();
+        c.lod_materials.insert(
+            2,
+            LodMaterial {
+                alpha: BaseAlpha::Mask { cutoff: 0.4 },
+                ..material
+            },
+        );
+        world.base_objects.extend([a, b, c]);
+        let index = SceneIndex::new(Arc::new(world));
+        let placements = PreparedPlacements::new(
+            ["lod-a", "lod-b", "lod-c", "lod-c"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, base)| Placement {
+                    id: format!("lod-{i}"),
+                    base: base.into(),
+                    marker: None,
+                    origin: None,
+                    pose: Pose {
+                        translation: [i as f32, 0., 0.],
+                        ..Pose::IDENTITY
+                    },
+                })
+                .collect(),
+            &index.0,
+            &index.2,
+            false,
+        )
+        .unwrap();
+        let plan = BatchPlan::build(
+            &placements,
+            &index.0,
+            &index.2,
+            BatchSettings {
+                origin: [0.; 3],
+                cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
+                capacity: 64,
+                model_page_budget: None,
+                forest_leaves: None,
+            },
+        );
+        assert_eq!(plan.by_ordinal, [Some(0), Some(0), Some(1), Some(1)]);
+        assert!(plan.groups.iter().all(|batch| batch.count == 2));
+    }
 
     #[test]
     fn packed_forest_batches_split_the_reproduced_shifted_cell_and_keep_marked_stock() {

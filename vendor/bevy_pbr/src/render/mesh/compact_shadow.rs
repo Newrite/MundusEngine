@@ -114,6 +114,8 @@ pub struct GeneratedCasterTier {
     pub vertices: u32,
     pub indices: u32,
     pub surface_error: f32,
+    /// Sampled silhouette error applies only to the last directional cascade.
+    pub far_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -153,7 +155,7 @@ pub struct CompactShadowGeometry {
     // and is reusable for a newly attested alias under the same physical key.
     aliases: HashMap<CompactShadowKey, CompactShadowCertificate>,
     generated: HashMap<AssetId<Mesh>, GeneratedCasterTier>,
-    directional_errors: EntityHashMap<f64>,
+    directional_errors: EntityHashMap<(f64, bool)>,
     allocations: HashMap<BackingKey, Allocation>,
     variants: HashMap<VariantKey, Option<CachedRenderPipelineId>>,
     observed: Parallel<Observed>,
@@ -256,9 +258,9 @@ impl CompactShadowGeometry {
         self.generated.get(&mesh).copied()
     }
 
-    pub fn directional_errors(&mut self, errors: impl IntoIterator<Item = (Entity, f64)>) {
+    pub fn directional_errors(&mut self, errors: impl IntoIterator<Item = (Entity, f64, bool)>) {
         self.directional_errors.clear();
-        self.directional_errors.extend(errors);
+        self.directional_errors.extend(errors.into_iter().map(|(view, error, far)| (view, (error, far))));
     }
 
     fn generated_preference(
@@ -267,7 +269,7 @@ impl CompactShadowGeometry {
         error_limit: f64,
     ) -> Option<CompactShadowTier> {
         let tier = self.generated_tier(mesh)?;
-        (f64::from(tier.surface_error) <= error_limit).then_some(CompactShadowTier::Generated)
+        (!tier.far_only && f64::from(tier.surface_error) <= error_limit).then_some(CompactShadowTier::Generated)
     }
 
     fn directional_preference(
@@ -276,33 +278,21 @@ impl CompactShadowGeometry {
         mesh: AssetId<Mesh>,
         groups: &StaticMeshInstanceBuffers,
         main: MainEntity,
+        lods: Option<&StaticMeshShadowLods>,
     ) -> Option<(AssetId<Mesh>, CompactShadowTier)> {
-        let world_error = self.directional_errors.get(&view)?;
+        let &(world_error, far) = self.directional_errors.get(&view)?;
         let tier = self.generated_tier(mesh)?;
-        let group = groups.local_shadow_group(main)?;
-        (group.source.mesh == mesh
-            && f64::from(tier.surface_error) * group.max_scale <= *world_error)
-            .then_some((mesh, CompactShadowTier::Generated))
-    }
-
-    /// The generated stream may win at recording, including when its already
-    /// requested pipeline finishes compiling between queueing and rendering.
-    pub(crate) fn reserves_generated_directional(
-        &self,
-        view: Entity,
-        mesh: AssetId<Mesh>,
-        main: MainEntity,
-        pipeline: CachedRenderPipelineId,
-        groups: &StaticMeshInstanceBuffers,
-    ) -> bool {
-        let key = CompactShadowKey {
-            mesh,
-            layout: CompactShadowLayout::Position,
-            tier: CompactShadowTier::Generated,
+        let (source, max_scale) = groups.directional_shadow_group(main)?;
+        let budget = world_error / max_scale;
+        let local_error = if source.mesh == mesh {
+            budget
+        } else if tier.far_only {
+            budget.min(lods?.remaining_generated_error(view, main, source.mesh, mesh, max_scale)?)
+        } else {
+            return None;
         };
-        self.aliases.contains_key(&key)
-            && self.prepared_variant(pipeline, key.layout).is_some()
-            && self.directional_preference(view, mesh, groups, main).is_some()
+        ((!tier.far_only || far) && f64::from(tier.surface_error) <= local_error)
+            .then_some((mesh, CompactShadowTier::Generated))
     }
 
     /// Exact-geometry consumers keep the live draw when it uses a distinct
@@ -315,34 +305,50 @@ impl CompactShadowGeometry {
         groups: &StaticMeshInstanceBuffers,
         material: &PreparedMaterial,
         pipelines: &PipelineCache,
+        lods: Option<&StaticMeshShadowLods>,
     ) -> bool {
-        let Some(preferred) = self.directional_preference(view, geometry.id, groups, item.main_entity()) else {
-            return false;
-        };
+        self.ready_generated_indices(view, geometry.id, geometry.mesh, item.main_entity(),
+            &item.batch_set_key, groups, material, pipelines, lods).is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ready_generated_indices(
+        &self,
+        view: Entity,
+        effective: AssetId<Mesh>,
+        mesh: &RenderMesh,
+        main: MainEntity,
+        batch: &ShadowBatchSetKey,
+        groups: &StaticMeshInstanceBuffers,
+        material: &PreparedMaterial,
+        pipelines: &PipelineCache,
+        lods: Option<&StaticMeshShadowLods>,
+    ) -> Option<u32> {
+        let preferred = self.directional_preference(view, effective, groups, main, lods)?;
         let layout = CompactShadowLayout::Position;
         let key = CompactShadowKey {
-            mesh: geometry.id,
+            mesh: effective,
             tier: preferred.1,
             layout,
         };
         if !self.aliases.contains_key(&key)
             || self
-                .prepared_variant(item.batch_set_key.pipeline, layout)
+                .prepared_variant(batch.pipeline, layout)
                 .is_none()
         {
-            return false;
+            return None;
         }
         self.resolve(
             view,
-            geometry.id,
+            effective,
             Some(preferred),
-            geometry.mesh,
-            &item.batch_set_key,
+            mesh,
+            batch,
             material,
             pipelines,
             |_| {},
         )
-        .is_some_and(|(ready, _)| ready.key == key)
+        .and_then(|(ready, _)| (ready.key == key).then_some(ready.certificate.indices))
     }
 
     /// Attest another handle to an already admitted identical recipe, tier and layout.
@@ -511,9 +517,11 @@ impl CompactShadowGeometry {
         batch: &ShadowBatchSetKey,
         material: &PreparedMaterial,
         pipelines: &'w PipelineCache,
+        allowance: (f64, f64),
     ) -> Option<CompactDraw<'w>> {
+        let preferred = self.opaque_caster_preference(view, target, allowance);
         let (ready, pipeline, allocation) = self.resolve_opaque_caster(
-            target, mesh, batch, material, pipelines, true,
+            target, mesh, batch, material, pipelines, true, preferred,
         )?;
         let mut draw = self.draw(view, batch.pipeline, ready, pipeline, allocation);
         draw.opaque_alternate = true;
@@ -522,16 +530,31 @@ impl CompactShadowGeometry {
 
     pub(crate) fn ready_opaque_caster_indices(
         &self,
+        view: Entity,
         target: AssetId<Mesh>,
         mesh: &RenderMesh,
         batch: &ShadowBatchSetKey,
         material: &PreparedMaterial,
         pipelines: &PipelineCache,
+        allowance: (f64, f64),
     ) -> Option<u32> {
+        let preferred = self.opaque_caster_preference(view, target, allowance);
         let (ready, _, _) = self.resolve_opaque_caster(
-            target, mesh, batch, material, pipelines, false,
+            target, mesh, batch, material, pipelines, false, preferred,
         )?;
         Some(ready.certificate.indices)
+    }
+
+    fn opaque_caster_preference(
+        &self,
+        view: Entity,
+        target: AssetId<Mesh>,
+        (local_error, scale): (f64, f64),
+    ) -> Option<CompactShadowTier> {
+        let &(world_error, far) = self.directional_errors.get(&view)?;
+        let tier = self.generated_tier(target)?;
+        (far && f64::from(tier.surface_error) <= local_error.min(world_error / scale))
+            .then_some(CompactShadowTier::Generated)
     }
 
     fn resolve_opaque_caster<'w>(
@@ -542,6 +565,7 @@ impl CompactShadowGeometry {
         material: &PreparedMaterial,
         pipelines: &'w PipelineCache,
         observe: bool,
+        preferred: Option<CompactShadowTier>,
     ) -> Option<(ReadyCompactShadow, &'w RenderPipeline, &'w Allocation)> {
         if material.standard_shadow_mask().is_none()
             || batch.material_bind_group_index != Some(material.binding.group.0)
@@ -558,21 +582,33 @@ impl CompactShadowGeometry {
             self.prepared_opaque_caster_variant(batch.pipeline)?
         };
         let pipeline = pipelines.get_render_pipeline(cached)?;
-        let key = CompactShadowKey {
+        let exact = CompactShadowKey {
             mesh: target,
             tier: CompactShadowTier::Exact,
             layout: CompactShadowLayout::Position,
         };
-        if observe {
-            self.observed.scope(|s| {
-                s.demand.insert(key);
-            });
-        }
-        let &certificate = self.aliases.get(&key)?;
-        if certificate.indices != count {
-            return None;
-        }
-        let allocation = self.allocations.get(&key.backing(certificate)?)?;
+        let (key, certificate, allocation) = choose_tier(exact, preferred.map(|tier| (target, tier)), |key| {
+            if observe {
+                self.observed.scope(|s| {
+                    s.demand.insert(key);
+                });
+            }
+        }, |key| {
+            let &certificate = self.aliases.get(&key)?;
+            if key.tier == CompactShadowTier::Exact && certificate.indices != count {
+                return None;
+            }
+            if key.tier == CompactShadowTier::Generated {
+                let tier = self.generated_tier(target)?;
+                if (certificate.generation, certificate.product, certificate.vertices, certificate.indices)
+                    != (tier.generation, tier.product, tier.vertices, tier.indices)
+                {
+                    return None;
+                }
+            }
+            let allocation = self.allocations.get(&key.backing(certificate)?)?;
+            Some((key, certificate, allocation))
+        })?;
         let ready = ReadyCompactShadow {
             key,
             certificate,
@@ -593,13 +629,14 @@ impl CompactShadowGeometry {
         materials: &RenderMaterialInstances,
         prepared: &ErasedRenderAssets<PreparedMaterial>,
         pipelines: &'w PipelineCache,
+        lods: Option<&StaticMeshShadowLods>,
     ) -> Option<CompactDraw<'w>> {
         let material = materials.mesh_material(item.main_entity())?;
         if material.type_id() != TypeId::of::<StandardMaterial>() {
             return None;
         }
         let preferred = groups.and_then(|groups| {
-            self.directional_preference(view, effective, groups, item.main_entity())
+            self.directional_preference(view, effective, groups, item.main_entity(), lods)
         });
         let (_, draw) = self.resolve(
             view,
@@ -748,6 +785,8 @@ pub(crate) fn cleanup(
     mut geometry: Option<ResMut<CompactShadowGeometry>>,
     pipelines: Res<PipelineCache>,
     queue: Res<RenderQueue>,
+    frame: Res<bevy_diagnostic::FrameCount>,
+    directional: Query<(&crate::LightEntity, &ExtractedView)>,
 ) {
     let Some(owner) = geometry.as_deref_mut() else {
         return;
@@ -782,6 +821,23 @@ pub(crate) fn cleanup(
                     totals.generated_indices += here.generated_indices;
                     totals.opaque_alternate_draws += here.opaque_alternate_draws;
                 }
+            }
+        }
+    }
+    if frame.0.is_multiple_of(8)
+        && tracing::enabled!(target: "bevy_pbr::compact_shadow", tracing::Level::DEBUG)
+    {
+        for (&view, [opaque, masked]) in &owner.draws {
+            if let Ok((crate::LightEntity::Directional { cascade_index, .. }, extracted)) = directional.get(view)
+                && *cascade_index >= 2
+            {
+                tracing::debug!(target: "bevy_pbr::compact_shadow",
+                    frame = frame.0, shadow_view = ?view, eye = ?extracted.retained_view_entity.auxiliary_entity,
+                    cascade = *cascade_index, opaque_draws = opaque.draws, opaque_indices = opaque.indices,
+                    masked_draws = masked.draws, masked_indices = masked.indices,
+                    opaque_alternate_draws = opaque.opaque_alternate_draws,
+                    generated_draws = opaque.generated_draws, generated_indices = opaque.generated_indices,
+                    "submitted directional compact casters");
             }
         }
     }
@@ -1089,6 +1145,7 @@ mod tests {
                 vertices: cert.vertices,
                 indices: cert.indices,
                 surface_error: 0.125,
+                far_only: false,
             },
         );
         assert_eq!(owner.generated_preference(mesh, 0.124), None);

@@ -402,11 +402,11 @@ impl QueuedDirectionalForest {
             if paired.is_some_and(|cards| cards.may_own_at_draw(stamp.retained, source.mesh)) {
                 return None;
             }
-            let target = lods?.opaque_caster(
+            let (target, local_error, scale) = lods?.resolved_opaque_caster(
                 stamp.view, main, source.mesh, source.material.untyped(), models,
             )?;
             compact?.ready_opaque_caster_indices(
-                target, meshes.get(target)?, batch, material, pipelines,
+                stamp.view, target, meshes.get(target)?, batch, material, pipelines, (local_error, scale),
             )
         };
         let allocators: &MaterialBindGroupAllocators = world.get_resource()?;
@@ -524,21 +524,10 @@ impl QueuedDirectionalForest {
                             };
                             let count = match first.alpha {
                                 ForestDirectionalAlpha::Opaque => {
-                                    if world
-                                        .get_resource::<crate::CompactShadowGeometry>()
-                                        .is_some_and(|owner| {
-                                            owner.reserves_generated_directional(
-                                                stamp.view,
-                                                effective,
-                                                member.main,
-                                                batch.pipeline,
-                                                models,
-                                            )
-                                        })
-                                    {
-                                        return None;
-                                    }
-                                    count
+                                    compact.and_then(|owner| owner.ready_generated_indices(
+                                        stamp.view, effective, mesh, member.main, &batch,
+                                        models, material, pipelines, lods,
+                                    )).map_or(count, |alternate| alternate.min(count))
                                 }
                                 ForestDirectionalAlpha::Mask { .. } => {
                                     if let Some(cards) = paired.filter(|cards| {

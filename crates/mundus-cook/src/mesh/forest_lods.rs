@@ -20,16 +20,18 @@ use mundus_world::hlod::donors::{
 };
 use mundus_world::hlod::forest_geometry::{
     FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, FOREST_SOURCE_LOD, ForestGeometryAsset,
-    ForestGeometryCoverage, ForestGeometryFingerprint, ForestGeometryLevel, ForestGeometryLimits,
-    ForestGeometryManifest, ForestGeometryRecipe, ForestGeometrySelection, ForestGeometryTexture,
+    ForestGeometryCoverage, ForestGeometryFingerprint, ForestGeometryLevel, ForestGeometryManifest,
+    ForestGeometryRecipe, ForestGeometrySelection, ForestGeometryTexture, forest_distance_bands,
     forest_donor_recipe,
 };
+use mundus_world::hlod::selection::HlodDistanceBands;
 use mundus_world::hlod::{HlodLevel, HlodReadBudget};
 use mundus_world::{
     BaseAlpha, MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex,
     WorldRepresentation,
 };
 
+use super::vegetation_geometry::OpaqueFarLods;
 use super::{LodTarget, Simplifier, compact, lod, write_geometry};
 use silhouette::Alpha;
 
@@ -75,6 +77,7 @@ pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Bo
     }
     let recipe_bytes = bounded_record(source, recipe_key, FOREST_RECIPE_BYTES)?;
     let recipe = ForestGeometryRecipe::decode(&recipe_bytes)?;
+    let (bands_body, bands) = forest_distance_bands(source)?.unzip();
     let selections: BTreeMap<_, _> = recipe
         .assets
         .iter()
@@ -119,8 +122,8 @@ pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Bo
             donor,
             selections[donor.base().id.as_str()],
             &namespace,
-            &recipe.profile,
-            &recipe.limits,
+            &recipe,
+            bands.as_ref(),
             &mut remaining,
         )?;
         asset.validate_receipt(&recipe, selections[donor.base().id.as_str()], donor)?;
@@ -142,6 +145,7 @@ pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Bo
         world: recipe.world.clone(),
         profile: recipe.profile.clone(),
         recipe: fingerprint(&recipe_bytes),
+        distance_bands: bands_body,
         assets,
         source_payload_bytes: recipe.limits.source_bytes.get() - remaining.source,
     };
@@ -221,12 +225,14 @@ fn build_asset(
     donor: &ResolvedDonor<'_>,
     selection: &ForestGeometrySelection,
     namespace: &str,
-    profile: &str,
-    limits: &ForestGeometryLimits,
+    recipe: &ForestGeometryRecipe,
+    bands: Option<&HlodDistanceBands>,
     remaining: &mut RemainingBytes,
 ) -> Result<(ForestGeometryAsset, Vec<u8>), Box<dyn Error>> {
     let source = donor.mesh();
     let material = donor.material();
+    let profile = &recipe.profile;
+    let limits = &recipe.limits;
     let source_triangles = (source.lod.indices / 3) as usize;
     if selection.opaque_128_components.is_some() && !material.alpha.is_opaque() {
         return Err(format!(
@@ -276,13 +282,29 @@ fn build_asset(
         (BaseAlpha::Opaque {}, _) => None,
         _ => return Err("forest LOD mesh needs opaque or textured masked material".into()),
     };
+    let far = bands.and_then(|bands| {
+        let texture = donor.texture()?.asset;
+        if !material.alpha.is_opaque()
+            || donor.normal.is_some()
+            || donor.metallic_roughness.is_some()
+        {
+            return None;
+        }
+        let far = OpaqueFarLods::new(
+            &detail,
+            source.asset.bounds,
+            [texture.width, texture.height],
+        )?;
+        Some((far, bands))
+    });
     let components = components(&detail, mask.is_some());
     let max_retained = selection
         .opaque_128_components
         .unwrap_or(selection.components[0])
         .get();
     let working_bytes = limits.analysis_bytes_per_asset.get();
-    let analysis = (max_retained < components.len()
+    let analysis = (far.is_none()
+        && selection.components[2].get() < components.len()
         && components.len() <= limits.max_components_per_asset.get())
     .then(|| {
         let stem = selection
@@ -293,14 +315,15 @@ fn build_asset(
             &components,
             mask.as_ref(),
             stem,
-            max_retained,
+            max_retained.min(components.len()),
             working_bytes,
         )
     })
     .transpose()?;
-    let simplifier = (analysis.is_none() && source.asset.bounds.min != source.asset.bounds.max)
-        .then(|| Simplifier::new(&detail, &source.asset.bounds))
-        .transpose()?;
+    let simplifier =
+        (far.is_none() && analysis.is_none() && source.asset.bounds.min != source.asset.bounds.max)
+            .then(|| Simplifier::new(&detail, &source.asset.bounds))
+            .transpose()?;
     let level_count = selection.levels().count();
     let mut mesh = MeshAsset {
         tangents: source.asset.tangents,
@@ -316,31 +339,41 @@ fn build_asset(
     let mut previous_indices = detail.indices.len();
     let mut coverage = silhouette::exact();
     for (cell, authored_lod, count) in selection.levels() {
-        let candidate = if let Some(analysis) = &analysis {
-            let indices = analysis.order[..count]
-                .iter()
-                .flat_map(|&index| components[index].iter().copied())
-                .collect::<Vec<_>>();
-            let coverage = analysis.coverage(count);
-            (indices.len() < previous_indices && coverage.worst_iou_with_source_lod2 > 0.0)
-                .then_some((indices, coverage))
-        } else if let Some(simplifier) = &simplifier {
-            simplify_candidate(
-                simplifier,
-                &detail,
-                mask.as_ref(),
+        let candidate = if let Some((far, bands)) = &far {
+            far.candidate(
+                bands.band(cell).exit_meters(),
+                recipe.visual_quality,
                 previous_indices,
-                cell,
-                working_bytes,
-            )?
+                mesh.tangents,
+            )
         } else {
-            None
+            let candidate = if let Some(analysis) = &analysis {
+                let count = count.min(components.len());
+                let indices = analysis.order[..count]
+                    .iter()
+                    .flat_map(|&index| components[index].iter().copied())
+                    .collect::<Vec<_>>();
+                let coverage = analysis.coverage(count);
+                (indices.len() < previous_indices && coverage.worst_iou_with_source_lod2 > 0.0)
+                    .then_some((indices, coverage))
+            } else if let Some(simplifier) = &simplifier {
+                simplify_candidate(
+                    simplifier,
+                    &detail,
+                    mask.as_ref(),
+                    previous_indices,
+                    cell,
+                    working_bytes,
+                )?
+            } else {
+                None
+            };
+            candidate.and_then(|(indices, coverage)| {
+                let geometry = compact(&detail.vertices, indices, None, mesh.tangents).ok()?;
+                Some((geometry, coverage))
+            })
         };
-        let candidate = candidate.and_then(|(indices, coverage)| {
-            let geometry = compact(&detail.vertices, indices, None, mesh.tangents).ok()?;
-            geometry.validate(&mesh.bounds).ok()?;
-            Some((geometry, coverage))
-        });
+        let candidate = candidate.filter(|(geometry, _)| geometry.validate(&mesh.bounds).is_ok());
         if let Some((geometry, quality)) = &candidate {
             previous_indices = geometry.indices.len();
             previous_bound = surface_bound(&detail, geometry)?.max(previous_bound);

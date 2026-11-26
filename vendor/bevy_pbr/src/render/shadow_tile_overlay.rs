@@ -278,7 +278,13 @@ impl<'w> ShadowDepthSeedDraws<'w> {
     /// Resolve an unbatchable item with the exact rigid depth-only program.
     pub fn opaque(&self, item: &Shadow, source: OpaqueShadowSource) -> Option<OpaqueShadowDraw> {
         self.opaque
-            .resolve_with_depth_pipeline(item, source, true, Some(self.prepass))
+            .resolve_with_depth_pipeline(item, source, true, Some(self.prepass), true)
+            .ok()
+    }
+
+    fn opaque_for_cost(&self, item: &Shadow, source: OpaqueShadowSource) -> Option<OpaqueShadowDraw> {
+        self.opaque
+            .resolve_with_depth_pipeline(item, source, true, Some(self.prepass), false)
             .ok()
     }
 
@@ -963,7 +969,7 @@ impl<'w> RigidShadowReplay<'w> {
         .or_else(|| ShadowDrawGeometry::get(mesh, meshes, allocator))?;
         if let Some(owner) = draws.compact
             && let Some(material) = materials.mesh_material(entity).and_then(|id| prepared.get(id))
-            && owner.draws_generated_directional(draws.view, &geometry, item, models, material, pipelines)
+            && owner.draws_generated_directional(draws.view, &geometry, item, models, material, pipelines, draws.lods)
         {
             return None;
         }
@@ -1068,7 +1074,7 @@ impl<'w> OpaqueDraws<'w> {
         source: OpaqueShadowSource,
         allow_shadow_lod: bool,
     ) -> Result<OpaqueShadowDraw, OpaqueShadowMismatch> {
-        self.resolve_with_depth_pipeline(item, source, allow_shadow_lod, None)
+        self.resolve_with_depth_pipeline(item, source, allow_shadow_lod, None, true)
     }
 
     fn resolve_with_depth_pipeline(
@@ -1077,6 +1083,7 @@ impl<'w> OpaqueDraws<'w> {
         source: OpaqueShadowSource,
         allow_shadow_lod: bool,
         rigid_depth_prepass: Option<AssetId<Shader>>,
+        require_exact_indices: bool,
     ) -> Result<OpaqueShadowDraw, OpaqueShadowMismatch> {
         use OpaqueShadowMismatch::*;
         let entity = item.main_entity();
@@ -1175,8 +1182,8 @@ impl<'w> OpaqueDraws<'w> {
         if !allow_shadow_lod && geometry.id != mesh {
             return Err(ShadowLod);
         }
-        if self.compact.is_some_and(|owner| owner.draws_generated_directional(
-            self.view, &geometry, item, models, material, pipelines,
+        if require_exact_indices && self.compact.is_some_and(|owner| owner.draws_generated_directional(
+            self.view, &geometry, item, models, material, pipelines, lods,
         )) {
             return Err(ShadowLod);
         }

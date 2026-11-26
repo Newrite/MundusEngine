@@ -3,8 +3,9 @@ use mundus_world::MeshGeometry;
 
 use super::{FoliageTexture, interpolate_uv, positions, triangles, uvs};
 
-const PIXELS: usize = 48;
-const VIEWS: usize = 12;
+pub(super) const PIXELS: usize = 48;
+pub(super) const VIEWS: usize = 12;
+pub(super) const SHADOW_VIEWS: usize = 32;
 
 #[derive(Clone, Copy)]
 pub(super) struct Mask<'a> {
@@ -34,7 +35,7 @@ pub(super) fn compare(
         .compare(&projection.measure(candidate, candidate_masked.then_some(mask)))
 }
 
-pub(super) struct Projection([View; VIEWS]);
+pub(super) struct Projection<const N: usize = VIEWS>([View; N]);
 
 struct View {
     right: DVec3,
@@ -43,9 +44,9 @@ struct View {
     scale: f64,
 }
 
-impl Projection {
+impl Projection<VIEWS> {
     pub(super) fn new(reference: &MeshGeometry) -> Self {
-        Self(std::array::from_fn(|i| {
+        Self::from_angles(reference, |i| {
             // Horizontally distributed yaw plus high and low oblique views.
             let yaw = (i % 6) as f64 * std::f64::consts::TAU / 6.0;
             let pitch: f64 = if i < 6 {
@@ -55,6 +56,30 @@ impl Projection {
             } else {
                 -0.42
             };
+            (yaw, pitch)
+        })
+    }
+}
+
+impl Projection<SHADOW_VIEWS> {
+    pub(super) fn directional(reference: &MeshGeometry) -> Self {
+        // Include grazing light and steep sun. Stagger adjacent elevation rings.
+        Self::from_angles(reference, |view| {
+            let ring = view / 8;
+            let yaw = (view % 8) as f64 + (ring % 2) as f64 * 0.5;
+            let elevation: [f64; 4] = [5., 20., 45., 75.];
+            (
+                yaw * std::f64::consts::TAU / 8.,
+                elevation[ring].to_radians(),
+            )
+        })
+    }
+}
+
+impl<const N: usize> Projection<N> {
+    fn from_angles(reference: &MeshGeometry, angles: impl Fn(usize) -> (f64, f64)) -> Self {
+        Self(std::array::from_fn(|i| {
+            let (yaw, pitch) = angles(i);
             let right = DVec3::new(yaw.cos(), 0.0, yaw.sin());
             let up = DVec3::new(
                 yaw.sin() * pitch.sin(),
@@ -84,7 +109,7 @@ impl Projection {
         }))
     }
 
-    pub(super) fn measure(&self, mesh: &MeshGeometry, mask: Option<Mask<'_>>) -> Footprints {
+    pub(super) fn measure(&self, mesh: &MeshGeometry, mask: Option<Mask<'_>>) -> Footprints<N> {
         Footprints(std::array::from_fn(|view| {
             let view = &self.0[view];
             let mut map = Footprint {
@@ -102,7 +127,11 @@ impl Projection {
         }))
     }
 
-    pub(super) fn silhouette_error_m(&self, reference: &Footprints, candidate: &Footprints) -> f32 {
+    pub(super) fn silhouette_error_m(
+        &self,
+        reference: &Footprints<N>,
+        candidate: &Footprints<N>,
+    ) -> f32 {
         let error = self
             .0
             .iter()
@@ -120,9 +149,9 @@ impl Projection {
     }
 }
 
-pub(super) struct Footprints([Footprint; VIEWS]);
+pub(super) struct Footprints<const N: usize = VIEWS>([Footprint; N]);
 
-impl Footprints {
+impl<const N: usize> Footprints<N> {
     pub(super) fn compare(&self, candidate: &Self) -> Metrics {
         let mut metrics = Metrics {
             worst_iou: 1.0,
@@ -142,7 +171,7 @@ impl Footprints {
             } else {
                 f64::from(intersection) / f64::from(union)
             };
-            metrics.mean_iou += iou / VIEWS as f64;
+            metrics.mean_iou += iou / N as f64;
             metrics.worst_iou = metrics.worst_iou.min(iou);
             metrics.reference_area += reference.area;
             metrics.candidate_area += candidate.area;

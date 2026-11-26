@@ -1018,9 +1018,8 @@ fn select_view(
                         continue;
                     }
                     let error = f64::from(source_error) + f64::from(target_error);
-                    let max_scale = (limit / error).min(f64::MAX);
                     if choices.try_insert_opaque_caster(
-                        view, source, target, max_scale, meshes, allocator,
+                        view, source, target, limit, error, meshes, allocator,
                     ) {
                         break;
                     }
@@ -1044,6 +1043,15 @@ fn select_view(
             }
             attempted += 1;
             let accepted = choices.try_insert(view, source, target, meshes, allocator);
+            if accepted && opaque_casters {
+                choices.set_generated_error(
+                    view,
+                    source,
+                    target,
+                    limit,
+                    f64::from(error(source)) + f64::from(error(target)),
+                );
+            }
             admitted += usize::from(accepted);
             if accepted && let Some(frame) = capture_frame {
                 info!(

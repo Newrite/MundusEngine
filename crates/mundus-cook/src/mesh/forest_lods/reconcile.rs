@@ -12,8 +12,8 @@ use mundus_vfs::{
 };
 use mundus_world::hlod::forest_geometry::{
     FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, FOREST_SOURCE_LOD, ForestGeometry,
-    ForestGeometryAsset, ForestGeometryManifest, ForestGeometryRecipe, ForestGeometrySelection,
-    forest_donor_recipe,
+    ForestGeometryAsset, ForestGeometryFingerprint, ForestGeometryManifest, ForestGeometryRecipe,
+    ForestGeometrySelection, forest_distance_bands, forest_donor_recipe,
 };
 use mundus_world::hlod::{
     HlodReadBudget,
@@ -59,6 +59,7 @@ pub fn reconcile(
         max_record_bytes.min(FOREST_RECIPE_BYTES),
     )?;
     let recipe = ForestGeometryRecipe::decode(&recipe_bytes)?;
+    let (bands_body, bands) = forest_distance_bands(&source)?.unzip();
     let manifest_grant = max_record_bytes - recipe_body.len;
     let (_, world_bytes) =
         required_record(&source, WORLD_INDEX_KEY, recipe.limits.world_bytes.get())?;
@@ -113,11 +114,14 @@ pub fn reconcile(
     let mut effective = source.clone();
     if let Some(mount) = private_mount {
         let private = Vfs::new(vec![mount.clone()]);
-        let (body, assets) = read_manifest(&private, &recipe, &marker, manifest_grant)?
+        let recorded = read_manifest(&private, &recipe, &marker, manifest_grant)?
             .ok_or_else(|| invalid("private forest geometry pack lacks its manifest"))?;
-        private_bodies = private_mesh_keys(&private, assets.values(), &namespace, &marker)?;
-        previous_marker = Some(body);
-        private_assets = assets;
+        private_bodies =
+            private_mesh_keys(&private, recorded.assets.values(), &namespace, &marker)?;
+        previous_marker = Some(recorded.body);
+        if recorded.distance_bands == bands_body {
+            private_assets = recorded.assets;
+        }
         effective = with_private(&source, mount, &recipe.world, &recipe.profile, &marker)?;
         if let Some(geometry) = current_geometry(open(&effective))? {
             require_current(&current)?;
@@ -125,8 +129,16 @@ pub fn reconcile(
         }
     }
 
-    let mut authored_assets = read_manifest(&source, &recipe, &marker, manifest_grant)?
-        .map_or_else(BTreeMap::new, |(_, assets)| assets);
+    let recorded = match read_manifest(&source, &recipe, &marker, manifest_grant) {
+        Ok(recorded) => recorded,
+        // Current manifests are the only readable predecessors. Authored
+        // outputs from an earlier cooker are rebuilt into the private store.
+        Err(WorldError::Version { .. }) => None,
+        Err(error) => return Err(error),
+    };
+    let mut authored_assets = recorded
+        .filter(|recorded| recorded.distance_bands == bands_body)
+        .map_or_else(BTreeMap::new, |recorded| recorded.assets);
     let selections: BTreeMap<_, _> = recipe
         .assets
         .iter()
@@ -191,8 +203,8 @@ pub fn reconcile(
                 donor,
                 selection,
                 &namespace,
-                &recipe.profile,
-                &recipe.limits,
+                &recipe,
+                bands.as_ref(),
                 &mut remaining,
             )
             .map_err(|error| invalid(format!("forest geometry donor {base}: {error}")))?;
@@ -212,6 +224,7 @@ pub fn reconcile(
         world: recipe.world,
         profile: recipe.profile.clone(),
         recipe: recipe_body.into(),
+        distance_bands: bands_body,
         assets,
         source_payload_bytes,
     };
@@ -293,7 +306,7 @@ fn current_geometry(
     result: Result<Option<ForestGeometry>, WorldError>,
 ) -> Result<Option<ForestGeometry>, WorldError> {
     match result {
-        Err(error) if stale(&error) => Ok(None),
+        Err(error) if stale(&error) || matches!(error, WorldError::Version { .. }) => Ok(None),
         other => other,
     }
 }
@@ -318,14 +331,18 @@ fn stale(error: &WorldError) -> bool {
         || matches!(error, WorldError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
 }
 
-type RecordedAssets = BTreeMap<String, ForestGeometryAsset>;
+struct Recorded {
+    body: ResourceFingerprint,
+    distance_bands: Option<ForestGeometryFingerprint>,
+    assets: BTreeMap<String, ForestGeometryAsset>,
+}
 
 fn read_manifest(
     vfs: &Vfs,
     recipe: &ForestGeometryRecipe,
     key: &str,
     grant: u64,
-) -> Result<Option<(ResourceFingerprint, RecordedAssets)>, WorldError> {
+) -> Result<Option<Recorded>, WorldError> {
     let Some((body, bytes)) = optional_record(vfs, key, grant)? else {
         return Ok(None);
     };
@@ -336,7 +353,7 @@ fn read_manifest(
         ));
     }
     let expected = manifest.assets.len();
-    let assets: RecordedAssets = manifest
+    let assets: BTreeMap<_, _> = manifest
         .assets
         .into_iter()
         .map(|asset| (asset.base.clone(), asset))
@@ -344,7 +361,11 @@ fn read_manifest(
     if assets.len() != expected {
         return Err(invalid("forest geometry predecessor has duplicate assets"));
     }
-    Ok(Some((body, assets)))
+    Ok(Some(Recorded {
+        body,
+        distance_bands: manifest.distance_bands,
+        assets,
+    }))
 }
 
 fn private_mesh_keys<'a>(

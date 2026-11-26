@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use image::RgbaImage;
+use mundus_world::{Bounds, MeshGeometry};
 
 use super::{Grid, Sample};
 
@@ -13,6 +14,11 @@ const ROWS: u32 = 2;
 
 pub(super) struct Atlas {
     pub image: RgbaImage,
+    pub projection: Projection,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Projection {
     min: DVec3,
     extent: DVec3,
 }
@@ -75,9 +81,43 @@ impl Atlas {
         }
         Self {
             image,
-            min: grid.min,
-            extent: grid.extent,
+            projection: Projection {
+                min: grid.min,
+                extent: grid.extent,
+            },
         }
+    }
+}
+
+impl Projection {
+    pub(super) fn recognize(
+        mesh: &MeshGeometry,
+        bounds: Bounds,
+        dimensions: [u32; 2],
+    ) -> Option<Self> {
+        let min = Vec3::from_array(bounds.min).as_dvec3();
+        let extent = Vec3::from_array(bounds.max).as_dvec3() - min;
+        if dimensions != [COLUMNS * TILE, ROWS * TILE] || extent.min_element() <= 0.0 {
+            return None;
+        }
+        let projection = Self { min, extent };
+        mesh.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .all(|&triangle| {
+                let corners = triangle.map(|index| mesh.vertices[index as usize]);
+                let [a, b, c] = corners.map(|corner| Vec3::from_array(corner.position).as_dvec3());
+                let normal = (b - a).cross(c - a);
+                normal.length_squared() > 0.0
+                    && corners.iter().zip([a, b, c]).all(|(corner, position)| {
+                        let uv = projection.uv(chart(normal), position);
+                        uv.into_iter().zip(corner.uv).all(|(expected, actual)| {
+                            (expected - actual).abs() <= 2.0 * f32::EPSILON
+                        })
+                    })
+            })
+            .then_some(projection)
     }
 
     pub(super) fn uv(&self, chart: usize, p: DVec3) -> [f32; 2] {
@@ -89,8 +129,8 @@ impl Atlas {
         let py =
             f64::from(tile_y + GUTTER) + 0.5 + fraction[(axis + 2) % 3] * f64::from(INTERIOR - 1);
         [
-            (px / f64::from(self.image.width())) as f32,
-            (py / f64::from(self.image.height())) as f32,
+            (px / f64::from(COLUMNS * TILE)) as f32,
+            (py / f64::from(ROWS * TILE)) as f32,
         ]
     }
 }

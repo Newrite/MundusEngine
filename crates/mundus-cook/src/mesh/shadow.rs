@@ -10,8 +10,11 @@ use std::{
 
 use mundus_vfs::{DeltaPublication, Mount, Vfs, publish_delta_if_current};
 use mundus_world::{
-    MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
-    shadow_geometry::{ShadowLayout, ShadowProduct, ShadowRecipe, SourceRaster},
+    LodCategories, MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex,
+    WorldRepresentation,
+    shadow_geometry::{
+        ShadowLayout, ShadowProduct, ShadowRecipe, SourceRaster, far_vegetation_slots,
+    },
 };
 
 pub type CompileError = Box<dyn Error + Send + Sync>;
@@ -21,9 +24,9 @@ mod offline;
 pub use offline::prewarm;
 #[cfg(test)]
 mod tests;
-const STORE_MARKER: &str = "shadow-geometry/store-v2";
-const STORE_BYTES: &[u8] = b"mundus private rigid shadow geometry v2\n";
-pub const SHADOW_CACHE_DIRECTORY: &str = "shadow-geometry-v2";
+const STORE_MARKER: &str = "shadow-geometry/store-v3";
+const STORE_BYTES: &[u8] = b"mundus private rigid shadow geometry v3\n";
+pub const SHADOW_CACHE_DIRECTORY: &str = "shadow-geometry-v3";
 
 /// Aggregate work limits per reconciliation. Packed integrity block reads count in full.
 #[derive(Clone, Copy, Debug)]
@@ -41,7 +44,7 @@ impl ShadowWork {
     /// Bounds one recipe before opening source payloads or invoking the compiler.
     /// The staged bound includes a potential private store marker. Publication
     /// depends on the caller's predecessor catalog and is granted separately.
-    pub fn for_asset(mesh: &MeshAsset, layout: ShadowLayout) -> Option<Self> {
+    pub fn for_asset(mesh: &MeshAsset, layout: ShadowLayout, far_vegetation: bool) -> Option<Self> {
         let source_len = mesh.byte_len()?;
         let header = u64::try_from(ShadowRecipe::header_len_for(mesh)).ok()?;
         let mut source_bytes = 0u64;
@@ -72,7 +75,7 @@ impl ShadowWork {
                 .checked_add(read_buffer.verification_scratch_bytes)?
                 .checked_add(decoded)?;
             let mut tier_peak = remap.max(read_and_decode);
-            if layout.can_generate(mesh) {
+            if layout.generated_source(mesh, far_vegetation) == Some(level) {
                 // A generated candidate must save both index work and backing bytes.
                 staged = staged.checked_add(exact)?;
                 let generated = exact
@@ -112,6 +115,7 @@ pub struct ShadowCompiler {
     source: Vfs,
     world: WorldIndex,
     meshes: BTreeMap<String, usize>,
+    forest: BTreeSet<usize>,
 }
 
 impl ShadowCompiler {
@@ -137,10 +141,17 @@ impl ShadowCompiler {
             .enumerate()
             .map(|(i, m)| (m.id.clone(), i))
             .collect();
+        let categories = LodCategories::read(&world, |key| source.read(key))?;
+        let forest = categories
+            .as_ref()
+            .map_or_else(BTreeSet::new, |categories| {
+                far_vegetation_slots(&world, categories)
+            });
         Ok(Self {
             source,
             world,
             meshes,
+            forest,
         })
     }
 
@@ -167,10 +178,13 @@ impl ShadowCompiler {
             .meshes
             .get(mesh_id)
             .ok_or_else(|| format!("unknown shadow source mesh {mesh_id}"))?;
-        Ok(
-            ShadowRecipe::resolve(&self.source, &self.world.meshes[*index], layout)?
-                .ok_or(SourceRaster::Deformed),
-        )
+        Ok(ShadowRecipe::resolve(
+            &self.source,
+            &self.world.meshes[*index],
+            layout,
+            self.forest.contains(index),
+        )?
+        .ok_or(SourceRaster::Deformed))
     }
 
     /// Resolve an explicitly supplied compatible stream before the private cache.
@@ -349,7 +363,7 @@ impl ShadowCache {
             || store.read(STORE_MARKER)? != STORE_BYTES
         {
             return Err(
-                "unrecognized shadow geometry store, expected the current v2 format".into(),
+                "unrecognized shadow geometry store, expected the current v3 format".into(),
             );
         }
         self.snapshot = Some(store);
@@ -383,7 +397,12 @@ fn compile(
 ) -> Result<u64, CompileError> {
     let mesh = recipe.mesh();
     let layout = recipe.layout();
-    let work = ShadowWork::for_asset(mesh, layout).ok_or("shadow compile size overflow")?;
+    let work = ShadowWork::for_asset(
+        mesh,
+        layout,
+        recipe.generated_source().is_some_and(|level| level > 0),
+    )
+    .ok_or("shadow compile size overflow")?;
     if work.working_bytes > grant.working_bytes {
         return Err("shadow compile scratch exceeds working grant".into());
     }
@@ -418,8 +437,9 @@ fn compile(
         }
         counts.push(count);
         size += bytes;
-        if layout.can_generate(mesh)
-            && let Some(candidate) = generated::generate(&vertices, &indices, mesh.bounds, current)?
+        if recipe.generated_source() == Some(level)
+            && let Some(candidate) =
+                generated::generate(&vertices, &indices, mesh.bounds, level != 0, current)?
         {
             let tier = candidate.tier;
             let bytes =

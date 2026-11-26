@@ -9,6 +9,7 @@ use mundus_world::{MeshGeometry, MeshVertex};
 
 mod coverage;
 mod crown;
+pub(super) use crown::far::OpaqueFarLods;
 #[cfg(test)]
 mod tests;
 mod trim;
@@ -46,6 +47,29 @@ pub(super) fn opaque(
 ) -> Result<Option<OpaqueCrown>, Box<dyn Error>> {
     texture.validate(cutoff)?;
     crown::generate(detail, reference, texture, f64::from(cutoff), tangents)
+}
+
+/// Qualify an opaque caster against the current opaque source in sampled views.
+/// The local-space error is a raster estimate for projected-error consumers.
+pub(super) struct OpaqueShadowFootprint {
+    projection: coverage::Projection<{ coverage::SHADOW_VIEWS }>,
+    source: coverage::Footprints<{ coverage::SHADOW_VIEWS }>,
+}
+
+impl OpaqueShadowFootprint {
+    pub(super) fn new(reference: &MeshGeometry) -> Self {
+        let projection = coverage::Projection::directional(reference);
+        let source = projection.measure(reference, None);
+        Self { projection, source }
+    }
+
+    pub(super) fn error(&self, caster: &MeshGeometry) -> Option<f32> {
+        let candidate = self.projection.measure(caster, None);
+        let coverage = self.source.compare(&candidate);
+        let area = coverage.candidate_pixels as f64 / coverage.reference_pixels.max(1) as f64;
+        (coverage.mean_iou >= 0.76 && coverage.worst_iou >= 0.56 && (0.82..=1.18).contains(&area))
+            .then(|| self.projection.silhouette_error_m(&self.source, &candidate))
+    }
 }
 
 impl FoliageTexture<'_> {

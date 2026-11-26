@@ -214,7 +214,14 @@ struct ShadowLodTargets {
     meshes: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
     groups: HashMap<MainEntity, ShadowGroupLod>,
     opaque_world_error: Option<f32>,
-    opaque_casters: HashMap<AssetId<Mesh>, (AssetId<Mesh>, f64)>,
+    opaque_casters: HashMap<AssetId<Mesh>, OpaqueCaster>,
+    generated_error: HashMap<AssetId<Mesh>, OpaqueCaster>,
+}
+
+struct OpaqueCaster {
+    target: AssetId<Mesh>,
+    world_error: f64,
+    source_error: f64,
 }
 
 struct ShadowGroupLod {
@@ -297,6 +304,7 @@ impl StaticMeshShadowLods {
             targets.groups.clear();
             targets.opaque_world_error = None;
             targets.opaque_casters.clear();
+            targets.generated_error.clear();
         }
         self.view_slots.clear();
         self.opaque_families.clear();
@@ -370,19 +378,22 @@ impl StaticMeshShadowLods {
 
     /// A material-changing caster is drawable only through its position-only
     /// depth pipeline. The stock selection remains available while that tuple warms.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_insert_opaque_caster(
         &mut self,
         view: Entity,
         source: AssetId<Mesh>,
         target: AssetId<Mesh>,
-        max_scale: f64,
+        world_error: f64,
+        source_error: f64,
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
     ) -> bool {
         let Some(&slot) = self.view_slots.get(&view) else {
             return false;
         };
-        if source == target || !max_scale.is_finite() || max_scale <= 0.
+        if source == target || !world_error.is_finite() || world_error <= 0.
+            || !source_error.is_finite() || source_error < 0.
             || !Self::resident_geometry_ready(target, meshes, allocator)
         {
             return false;
@@ -390,27 +401,44 @@ impl StaticMeshShadowLods {
         match self.view_targets[slot].opaque_casters.entry(source) {
             Entry::Occupied(_) => false,
             Entry::Vacant(entry) => {
-                entry.insert((target, max_scale));
+                entry.insert(OpaqueCaster { target, world_error, source_error });
                 true
             }
         }
     }
 
-    pub(crate) fn opaque_caster(
+    pub(crate) fn resolved_opaque_caster(
         &self,
         view: Entity,
         entity: MainEntity,
         source: AssetId<Mesh>,
         material: UntypedAssetId,
         groups: &StaticMeshInstanceBuffers,
-    ) -> Option<AssetId<Mesh>> {
+    ) -> Option<(AssetId<Mesh>, f64, f64)> {
         let choices = self.view(view)?;
         if choices.groups.contains_key(&entity) {
             return None;
         }
-        let &(target, max_scale) = choices.opaque_casters.get(&source)?;
+        let caster = choices.opaque_casters.get(&source)?;
         let scale = groups.directional_opaque_scale(entity, source, material)?;
-        (scale <= max_scale).then_some(target)
+        Some((caster.target, caster.remaining_error(scale)?, scale))
+    }
+
+    /// Retain the projected budget already spent reaching the prepared authored tier.
+    pub fn set_generated_error(&mut self, view: Entity, source: AssetId<Mesh>, target: AssetId<Mesh>, world_error: f64, source_error: f64) {
+        if let Some(&slot) = self.view_slots.get(&view)
+            && self.view_targets[slot].meshes.get(&source) == Some(&target)
+            && world_error.is_finite() && source_error.is_finite()
+        {
+            self.view_targets[slot].generated_error.insert(source, OpaqueCaster { target, world_error, source_error });
+        }
+    }
+
+    pub(crate) fn remaining_generated_error(&self, view: Entity, main: MainEntity, source: AssetId<Mesh>, effective: AssetId<Mesh>, max_scale: f64) -> Option<f64> {
+        let choices = self.view(view)?;
+        let caster = choices.generated_error.get(&source)?;
+        (caster.target == effective && !choices.groups.contains_key(&main))
+            .then(|| caster.remaining_error(max_scale)).flatten()
     }
 
     pub(crate) fn opaque_replacement<'a>(
@@ -698,6 +726,13 @@ impl StaticMeshShadowLods {
             return Some(geometry);
         }
         ShadowDrawGeometry::get(*choices.meshes.get(&source)?, meshes, allocator)
+    }
+}
+
+impl OpaqueCaster {
+    fn remaining_error(&self, scale: f64) -> Option<f64> {
+        let remaining = self.world_error / scale - self.source_error;
+        (remaining >= 0.).then_some(remaining)
     }
 }
 

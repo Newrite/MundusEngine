@@ -687,6 +687,14 @@ impl StaticMeshInstanceBuffers {
         })
     }
 
+    /// Directional qualification uses the current indexed source and cached
+    /// scale without acquiring a local depth-generation witness.
+    pub(crate) fn directional_shadow_group(&self, main: MainEntity) -> Option<(crate::OpaqueShadowSource, f64)> {
+        let group = self.groups.get(&main)?;
+        group.aabb?;
+        Some((Self::prepared_depth_source(group)?, Self::shadow_policy_scale(group)?))
+    }
+
     pub(crate) fn directional_opaque_scale(
         &self,
         main: MainEntity,

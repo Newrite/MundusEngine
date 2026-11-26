@@ -245,12 +245,12 @@ fn prepare_forest_geometry(
                 ForestGeometryState::Authored(geometry.fingerprint()),
             ));
         }
-        Ok(None) | Err(WorldError::Invalid(_)) => {}
+        Ok(None) | Err(WorldError::Invalid(_) | WorldError::Version { .. }) => {}
         Err(WorldError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
 
-    // A missing or stale manifest can be repaired under the authored grant.
+    // A missing, stale, or superseded manifest can be rebuilt under the authored grant.
     // An incompatible recipe or a denied grant cannot be repaired by retrying.
     let recipe_len = source.resource_len(recipe_key)?;
     let grant = record_bytes.min(FOREST_RECIPE_BYTES);

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use mundus_world::hlod::forest_geometry::{FAR_FOREST_LEVELS, ForestGeometry};
+use mundus_world::hlod::forest_geometry::{
+    FAR_FOREST_LEVELS, FOREST_SPATIAL_BANDS_KEY, ForestGeometry,
+};
 use mundus_world::{
     BaseGeometry, BaseObject, Bounds, LodMaterial, Pose, Space, SpawnPoint, TextureAsset,
     TextureFormat, WORLD_FORMAT_VERSION,
@@ -126,8 +128,9 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
     .unwrap();
     let source = Mount::packed(&source_pack).unwrap();
     cook(&Vfs::new(vec![source.clone()]), recipe_key, &far_pack).unwrap();
-    let vfs = Arc::new(Vfs::new(vec![source, Mount::packed(&far_pack).unwrap()]));
-    let forest = ForestGeometry::open(vfs.clone(), world, "far", recipe_key, 1 << 20)
+    let far = Mount::packed(&far_pack).unwrap();
+    let vfs = Arc::new(Vfs::new(vec![source.clone(), far.clone()]));
+    let forest = ForestGeometry::open(vfs.clone(), world.clone(), "far", recipe_key, 1 << 20)
         .unwrap()
         .unwrap();
 
@@ -144,4 +147,53 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
         assert_eq!(variant.level.coverage.worst_iou_with_source_lod2, 1.0);
         assert_eq!(vfs.read(&variant.asset.mesh.key).unwrap(), expected_bytes);
     }
+
+    let overlay_root = directory.path().join("new-policy");
+    let overlay_pack = directory.path().join("new-policy-pack");
+    let manifest_key = "forest-geometry/grove/far/index.json";
+    let mut obsolete = ForestGeometryManifest::decode(&vfs.read(manifest_key).unwrap()).unwrap();
+    obsolete.version = FOREST_GEOMETRY_VERSION - 1;
+    write_staged(
+        &overlay_root,
+        manifest_key,
+        &serde_json::to_vec(&obsolete).unwrap(),
+    )
+    .unwrap();
+    write_staged(
+        &overlay_root,
+        FOREST_SPATIAL_BANDS_KEY,
+        include_bytes!(
+            "../../../../../data/coastal-forest-tiers/settings/forest-spatial-bands.json"
+        ),
+    )
+    .unwrap();
+    mundus_vfs::publish(
+        &Vfs::new(vec![Mount::loose(&overlay_root).unwrap()]),
+        &overlay_pack,
+    )
+    .unwrap();
+    let mounts = [source, far, Mount::packed(&overlay_pack).unwrap()];
+    let changed = Arc::new(Vfs::new(mounts.to_vec()));
+    assert!(matches!(
+        ForestGeometry::open(changed, world, "far", recipe_key, 1 << 20),
+        Err(mundus_world::WorldError::Version { .. }),
+    ));
+    let private_pack = directory.path().join("private-far");
+    let repaired = reconcile(&mounts, recipe_key, &private_pack, 1 << 20, || true).unwrap();
+    assert_eq!(repaired.rebuilt_assets, ["tree"]);
+    let manifest =
+        ForestGeometryManifest::decode(&repaired.vfs.read(manifest_key).unwrap()).unwrap();
+    assert_eq!(manifest.version, FOREST_GEOMETRY_VERSION);
+    assert_eq!(
+        manifest.distance_bands,
+        forest_distance_bands(&repaired.vfs)
+            .unwrap()
+            .map(|(body, _)| body)
+    );
+    assert_eq!(
+        reconcile(&mounts, recipe_key, &private_pack, 1 << 20, || true)
+            .unwrap()
+            .reused_assets,
+        1
+    );
 }

@@ -106,6 +106,80 @@ fn grid(side: u32) -> (Value, Vec<u8>) {
 }
 
 #[test]
+fn multilevel_casting_alternate_requires_the_effective_forest_category() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut record, mut body) = grid(13);
+    let world = record["id"].as_str().unwrap().to_owned();
+    let mesh = record["meshes"][0]["id"].as_str().unwrap().to_owned();
+    let (fine, _) = grid(13);
+    let (coarse, tail) = grid(9);
+    record["meshes"][0]["lods"] =
+        json!([fine["meshes"][0]["lods"][0], coarse["meshes"][0]["lods"][0]]);
+    body.extend(tail);
+    let catalog = serde_json::to_vec(&record).unwrap();
+    let source = pack(
+        temp.path(),
+        "source",
+        &[(WORLD_INDEX_KEY, &catalog), (MESH_KEY, &body)],
+    );
+    let category = serde_json::to_vec(&json!({
+        "version": 1, "world": world, "categories": [{"id":"forest-tree", "mesh_ids":[mesh]}]
+    }))
+    .unwrap();
+    let overlay = pack(
+        temp.path(),
+        "category",
+        &[(&LodCategories::key(&world), &category)],
+    );
+    let plain = open(&[&source]);
+    let forest = open(&[&source, &overlay]);
+    let position = ShadowLayout::Position;
+    let masked = ShadowLayout::PositionUv;
+    let plain_recipe = plain.recipe(&mesh, position).unwrap().unwrap();
+    let recipe = forest.recipe(&mesh, position).unwrap().unwrap();
+    assert_eq!(plain_recipe.generated_source(), None);
+    assert_eq!(recipe.generated_source(), Some(1));
+    assert_ne!(plain_recipe.key(), recipe.key());
+    assert_eq!(
+        forest
+            .recipe(&mesh, masked)
+            .unwrap()
+            .unwrap()
+            .generated_source(),
+        None
+    );
+    let output = temp.path().join("store");
+    let mut store =
+        ShadowCache::open(&output, [source.as_path(), overlay.as_path()], || true).unwrap();
+    let work = ShadowWork::for_asset(recipe.mesh(), position, true).unwrap();
+    let built = forest
+        .reconcile(
+            &mut store,
+            [(mesh.as_str(), position)],
+            ShadowWork {
+                publish_bytes: 1 << 20,
+                ..work
+            },
+            || true,
+        )
+        .unwrap();
+    assert_eq!(built.generated_source_triangles, 128);
+    let product = forest
+        .lookup(&recipe, &store, work.product_header_bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(product.tiers()[0].indices, 864);
+    assert_eq!(product.tiers()[1].indices, 384);
+    assert!(product.generated_tier().unwrap().indices < 384);
+    assert!(
+        plain
+            .lookup(&plain_recipe, &store, work.product_header_bytes)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn generates_and_warm_reuses_a_certified_opaque_tier_with_an_authored_override() {
     let temp = tempfile::tempdir().unwrap();
     let (record, body) = grid(13);
@@ -128,7 +202,7 @@ fn generates_and_warm_reuses_a_certified_opaque_tier_with_an_authored_override()
     let mut cache = ShadowCache::open(&output, [base.as_path()], || true).unwrap();
     let layout = ShadowLayout::Position;
     let recipe = compiler.recipe("receiver-panel", layout).unwrap().unwrap();
-    let work = ShadowWork::for_asset(recipe.mesh(), layout).unwrap();
+    let work = ShadowWork::for_asset(recipe.mesh(), layout, false).unwrap();
     let standard = compiler
         .lookup(&recipe, &cache, work.product_header_bytes)
         .unwrap()
@@ -569,11 +643,11 @@ fn capture_pins_exact_loose_winner_and_attests_stock_tiers_after_replacement() {
     let mesh = Arc::new(world.meshes[0].clone());
     let len = original.len() as u64;
     let capture = |vfs, grant| {
-        ShadowMeshSource::capture(vfs, mesh.clone(), grant, || true)
+        ShadowMeshSource::capture(vfs, mesh.clone(), grant, false, || true)
             .unwrap()
             .unwrap()
     };
-    assert!(ShadowMeshSource::capture(&mixed, mesh.clone(), len - 1, || true).is_err());
+    assert!(ShadowMeshSource::capture(&mixed, mesh.clone(), len - 1, false, || true).is_err());
     let layout = ShadowLayout::PositionUv;
     let old = capture(&mixed, len);
     let packed_source = capture(&packed, 0);
@@ -587,7 +661,7 @@ fn capture_pins_exact_loose_winner_and_attests_stock_tiers_after_replacement() {
     );
     assert_eq!(
         packed_source.recipe(layout).key(),
-        ShadowRecipe::resolve(&packed, &mesh, layout)
+        ShadowRecipe::resolve(&packed, &mesh, layout, false)
             .unwrap()
             .unwrap()
             .key()
@@ -684,11 +758,12 @@ fn revoked_capture_and_transaction_do_not_install_an_asset() {
     let asset = Arc::new(record.meshes[0].clone());
     let first_check = Cell::new(true);
     assert!(
-        ShadowMeshSource::capture(&vfs, asset.clone(), bytes.len() as u64, || first_check
-            .replace(false))
+        ShadowMeshSource::capture(&vfs, asset.clone(), bytes.len() as u64, false, || {
+            first_check.replace(false)
+        })
         .is_err()
     );
-    let source = ShadowMeshSource::capture(&vfs, asset, bytes.len() as u64, || true)
+    let source = ShadowMeshSource::capture(&vfs, asset, bytes.len() as u64, false, || true)
         .unwrap()
         .unwrap();
     let temp = tempfile::tempdir().unwrap();

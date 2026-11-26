@@ -1,11 +1,48 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy::{camera::primitives::Aabb, prelude::*};
-use mundus_world::{BaseAlpha, BaseObject};
+use mundus_world::{BaseAlpha, BaseMaterial, BaseObject};
 
-use super::{DrawAsset, MaterialTextures, PlacementAssets, PlacementIndex, TextureBinding};
-use crate::{ModelSlots, geometry::Tier, texture::TextureStream};
+use super::{
+    DrawAsset, MaterialKey, MaterialTextures, PlacementAssets, PlacementIndex, TextureBinding,
+};
+use crate::{ModelSlots, geometry::Tier};
+
+/// Assign equivalent authored surfaces the same profile identity. Mesh,
+/// renderer method and spatial ownership are still checked by their owners.
+pub(crate) fn lod_material_profile_ids(
+    bases: &[BaseObject],
+    slots: &ModelSlots,
+) -> HashMap<usize, usize> {
+    let key = |surface: BaseMaterial<'_>| MaterialKey {
+        color: surface.color.map(f32::to_bits),
+        textures: MaterialTextures::for_material(surface, slots),
+        alpha: surface.alpha.into(),
+        deferred: false,
+    };
+    let mut canonical = HashMap::new();
+    bases
+        .iter()
+        .enumerate()
+        .filter_map(|(base_slot, base)| {
+            if base.lod_materials.is_empty() {
+                return None;
+            }
+            let stock = key(base.material_at(0));
+            let alternates: Vec<_> = base
+                .lod_materials
+                .keys()
+                .filter_map(|&level| {
+                    let material = key(base.material_at(level));
+                    (material != stock).then_some((level, material))
+                })
+                .collect();
+            let id = *canonical.entry((stock, alternates)).or_insert(base_slot);
+            Some((base_slot, id))
+        })
+        .collect()
+}
 
 pub(super) struct MaterialProfile {
     base: MaterialBinding,
@@ -39,22 +76,25 @@ impl MaterialProfile {
             let Handle::Strong(strong) = &material else {
                 unreachable!("placement material has a strong handle")
             };
-            shared
-                .lod_materials
-                .insert(material.id(), Arc::downgrade(strong));
+            shared.watch_lod_material(material.id(), strong, textures);
             MaterialBinding {
                 material,
                 alpha: authored.alpha,
                 textures,
             }
         };
+        let stock = binding(0);
+        let alternatives = base
+            .lod_materials
+            .keys()
+            .filter_map(|&level| {
+                let alternate = binding(level);
+                (alternate.material.id() != stock.material.id()).then_some((level, alternate))
+            })
+            .collect();
         Self {
-            base: binding(0),
-            alternatives: base
-                .lod_materials
-                .keys()
-                .map(|&level| (level, binding(level)))
-                .collect(),
+            base: stock,
+            alternatives,
         }
     }
 
@@ -122,9 +162,7 @@ impl MaterialLodDraw {
         &self,
         wanted: usize,
         tiers: &'a [(Tier, Handle<Mesh>)],
-        textures: Option<&TextureStream>,
         prepared_materials: &HashSet<AssetId<StandardMaterial>>,
-        require_textures: bool,
     ) -> Option<(Tier, &'a Handle<Mesh>, &Handle<StandardMaterial>)> {
         let finer = tiers.partition_point(|(tier, _)| tier.level <= wanted);
         tiers[..finer]
@@ -133,12 +171,9 @@ impl MaterialLodDraw {
             .chain(&tiers[finer..])
             .find_map(|(tier, mesh)| {
                 let binding = self.profile.at(tier.level);
-                (prepared_materials.contains(&binding.material.id())
-                    && (!require_textures
-                        || binding.textures.is_empty()
-                        || textures
-                            .is_some_and(|s| s.lod_material_textures_ready(binding.textures))))
-                .then_some((*tier, mesh, &binding.material))
+                prepared_materials
+                    .contains(&binding.material.id())
+                    .then_some((*tier, mesh, &binding.material))
             })
     }
 }
@@ -150,14 +185,19 @@ pub(super) fn install(
     commands: &mut Commands,
 ) -> bool {
     let (entity, current_mesh, current_material) = draw;
-    if *current_mesh == Some(mesh.id()) && *current_material == material.id() {
+    let mesh_changed = *current_mesh != Some(mesh.id());
+    let material_changed = *current_material != material.id();
+    if !mesh_changed && !material_changed {
         return false;
     }
-    // Extraction sees the two components in the same command, and requeues
-    // prepasses and color phases using the new material's shader properties.
-    commands
-        .entity(*entity)
-        .insert((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone())));
+    let mut draw = commands.entity(*entity);
+    if material_changed {
+        // Extraction sees both bindings together and can requeue into the new phase.
+        draw.insert((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone())));
+    } else {
+        // A geometry-only transition must not dirty material or shadow bindings.
+        draw.insert(Mesh3d(mesh.clone()));
+    }
     *current_mesh = Some(mesh.id());
     *current_material = material.id();
     true
@@ -223,9 +263,7 @@ mod tests {
         let detail = representation.profile.at(0).material.id();
         let crown = representation.profile.at(2).material.id();
         let mut prepared = HashSet::from([detail]);
-        let (tier, mesh, material) = representation
-            .select(2, &tiers, None, &prepared, true)
-            .unwrap();
+        let (tier, mesh, material) = representation.select(2, &tiers, &prepared).unwrap();
         assert_eq!(tier.level, 0);
         assert_eq!(material.id(), detail);
         assert!(matches!(
@@ -234,9 +272,10 @@ mod tests {
         ));
 
         let mut world = World::new();
-        let entity = world.spawn_empty().id();
+        let entity = world.spawn(MeshMaterial3d(material.clone())).id();
         let mut draw = (entity, None, detail);
         let mut queue = CommandQueue::default();
+        world.clear_trackers();
         assert!(install(
             &mut draw,
             mesh,
@@ -247,6 +286,14 @@ mod tests {
         assert_eq!(world.get::<Mesh3d>(entity).unwrap().id(), mesh.id());
         assert_eq!(
             world
+                .query_filtered::<Entity, Changed<MeshMaterial3d<StandardMaterial>>>()
+                .iter(&world)
+                .count(),
+            0,
+            "publishing geometry with the same material leaves its change tick alone"
+        );
+        assert_eq!(
+            world
                 .get::<MeshMaterial3d<StandardMaterial>>(entity)
                 .unwrap()
                 .id(),
@@ -254,9 +301,7 @@ mod tests {
         );
 
         prepared.insert(crown);
-        let (tier, mesh, material) = representation
-            .select(2, &tiers, None, &prepared, true)
-            .unwrap();
+        let (tier, mesh, material) = representation.select(2, &tiers, &prepared).unwrap();
         assert_eq!(tier.level, 2);
         assert_eq!(material.id(), crown);
         assert!(matches!(

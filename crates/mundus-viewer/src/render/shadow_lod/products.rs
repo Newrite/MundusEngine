@@ -220,6 +220,13 @@ fn request(
         .filter_map(|key| {
             let (asset, source_level) = meshes.caster_asset(key.mesh)?;
             let source = asset.lods.get(source_level)?;
+            let layout = layout(key);
+            let alternate = key.tier != CompactShadowTier::Exact;
+            let discovers_far_caster = !alternate
+                && asset.lods.len() > 1
+                && layout.generated_source(asset, true) == Some(source_level)
+                && compact.generated_tier(key.mesh).is_none()
+                && meshes.is_far_vegetation_caster(key.mesh);
             let (vertices, indices) = match requested_tier(key.tier, source_level) {
                 CompactShadowProductTier::Authored(level) => {
                     let tier = asset.lods.get(level)?;
@@ -230,26 +237,27 @@ fn request(
                     (tier.vertices, tier.indices)
                 }
             };
-            let max_bytes = u64::from(vertices.min(indices)) * layout(key).stride() as u64
-                + u64::from(indices) * 4;
+            let max_bytes =
+                u64::from(vertices.min(indices)) * layout.stride() as u64 + u64::from(indices) * 4;
             (max_bytes <= max_buffer_size).then_some((
                 key,
-                key.tier != CompactShadowTier::Exact,
+                alternate,
+                discovers_far_caster,
                 source.indices.saturating_sub(indices),
                 indices,
             ))
         })
         .collect();
-    // A ready alternate changes raster work. Exact layout savings come after
-    // alternate tiers, ordered by their current source and replacement size.
-    candidates.sort_unstable_by_key(|&(_, alternate, saved, indices)| {
-        std::cmp::Reverse((alternate, saved, indices))
+    // The first exact read discovers its generated tier. Protect that read for
+    // demanded forest sources or unrelated large exact meshes can delay it.
+    candidates.sort_unstable_by_key(|&(_, alternate, discovers_far_caster, saved, indices)| {
+        std::cmp::Reverse((alternate, discovers_far_caster, saved, indices))
     });
     let Some((key, ticket, layout, work, staging)) =
-        candidates.into_iter().find_map(|(key, _, _, _)| {
+        candidates.into_iter().find_map(|(key, _, _, _, _)| {
             let ticket = meshes.compact_shadow_ticket(key.mesh)?;
             let layout = layout(key);
-            let work = ShadowWork::for_asset(&ticket.asset, layout)?;
+            let work = ShadowWork::for_asset(&ticket.asset, layout, ticket.far_vegetation)?;
             let peak = ticket.capture_bytes().checked_add(work.working_bytes)?;
             let staging = products.account.reserve_staged(0, peak, 0)?;
             Some((key, ticket, layout, work, staging))
@@ -313,12 +321,12 @@ fn publish(
     mut compact: ResMut<CompactShadowGeometry>,
 ) {
     compact.directional_errors(directional.iter().filter_map(|(entity, view, light)| {
-        if !matches!(light, LightEntity::Directional { .. }) {
+        let LightEntity::Directional { cascade_index, .. } = light else {
             return None;
-        }
+        };
         let pitch = super::directional_texel_size(&view.clip_from_view, view.viewport)?;
         let error = pitch * products.directional_error_texels;
-        (error.is_finite() && error > 0.).then_some((entity, error))
+        (error.is_finite() && error > 0.).then_some((entity, error, *cascade_index >= 3))
     }));
     let Some((key, product)) = &products.pending else {
         return;
@@ -386,13 +394,19 @@ fn prepare(
     };
     let generation = ticket.generation();
     let fingerprint = product.fingerprint().digest;
-    let generated = product.generated_tier().map(|tier| GeneratedCasterTier {
-        generation,
-        product: fingerprint,
-        vertices: tier.vertices,
-        indices: tier.indices,
-        surface_error: tier.surface_error,
-    });
+    let generated = product
+        .generated_tier()
+        .filter(|_| {
+            layout.generated_source(&ticket.asset, ticket.far_vegetation) == Some(ticket.level())
+        })
+        .map(|tier| GeneratedCasterTier {
+            generation,
+            product: fingerprint,
+            vertices: tier.vertices,
+            indices: tier.indices,
+            surface_error: tier.surface_error,
+            far_only: ticket.asset.lods.len() > 1,
+        });
     let (vertices, indices, bytes) = match tier {
         CompactShadowProductTier::Authored(level) => {
             let Some(exact) = product.tiers().get(level) else {

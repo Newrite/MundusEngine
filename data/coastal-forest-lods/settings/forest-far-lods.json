@@ -2,6 +2,7 @@
   "version": 2,
   "world": "coastal-highlands",
   "profile": "forest-far",
+  "visual_quality": {"focal_pixels": 1740.0, "max_silhouette_pixels": 1.25},
   "assets": [
     {"base": "alpine-snag-crown", "components": [6, 4, 3]},
     {"base": "alpine-snag-trunk", "opaque_128_components": 12, "components": [8, 5, 2]},

@@ -65,6 +65,8 @@ Use a separate launch for the `profiling.startup_coverage` control. It holds the
 
 For a vegetation LOD comparison, keep the Original and Expanded authoring roots fixed across both cooks and verify the packed placement population. Keep the Continental's 100 m and 250 m bands fixed. Capture representative distances and opposing headings, and use a separate moving-sun run to compare caster coverage and update cost. Record routine pacing separately from GPU timing and fragment probes. [Main-view alpha samples](lighting/validation/alpha-mask.md) · [Directional shadow samples](lighting/validation/directional/shadow-mask-fragments.md)
 
+When comparing changes confined to far forest geometry, cook a fresh overlay with `mundus-cook forest-lods <overlay> settings/forest-far-lods.json <base-pack>` and mount it after the base. This reuses the unchanged placement, terrain, and source asset payloads. Prewarm the current compact shadow products against the same ordered pack list in each arm. Record C3 texel pitch with the selected caster work and compare physical draw receipts separately from prepared phase membership. A separate held run with `bevy_pbr::compact_shadow=debug` confirms when each cascade first draws the generated tiers. Game startup can regenerate superseded far geometry into the private cache when the effective donors and policy are available.
+
 ## Terrain coverage control
 
 This control exercises travel under a deliberately small GPU budget. The validator checks coverage and duration against the original 1025×1025 corpus layout.

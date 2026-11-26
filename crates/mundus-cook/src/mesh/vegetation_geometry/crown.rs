@@ -11,6 +11,7 @@ use super::{
 };
 
 mod atlas;
+pub(in crate::mesh) mod far;
 mod surface;
 
 pub(super) fn generate(
@@ -63,7 +64,7 @@ pub(super) fn generate(
     };
     let error_m = projection.silhouette_error_m(&authored, &footprint);
     let atlas = atlas::Atlas::bake(&grid);
-    let geometry = shade(mesh, &atlas, tangents)?;
+    let geometry = shade(mesh, atlas.projection, tangents)?;
     Ok(Some(OpaqueCrown {
         geometry,
         color: atlas.image,
@@ -135,7 +136,7 @@ impl CandidateSelection<'_> {
 
 fn shade(
     mesh: MeshGeometry,
-    atlas: &atlas::Atlas,
+    atlas: atlas::Projection,
     tangents: bool,
 ) -> Result<MeshGeometry, Box<dyn Error>> {
     let mut normals = vec![DVec3::ZERO; mesh.vertices.len()];

@@ -13,6 +13,7 @@ pub struct ShadowMeshSource {
     mesh: Arc<MeshAsset>,
     body: ResourceFingerprint,
     source: MeshBody,
+    far_vegetation: bool,
 }
 
 enum MeshBody {
@@ -34,6 +35,7 @@ impl ShadowMeshSource {
         vfs: &Vfs,
         mesh: Arc<MeshAsset>,
         max_capture_bytes: u64,
+        far_vegetation: bool,
         current: impl Fn() -> bool,
     ) -> Result<Option<Self>, WorldError> {
         let check = || {
@@ -76,7 +78,12 @@ impl ShadowMeshSource {
             )
         };
         check()?;
-        Ok(Some(Self { mesh, body, source }))
+        Ok(Some(Self {
+            mesh,
+            body,
+            source,
+            far_vegetation,
+        }))
     }
 
     pub fn recipe(&self, layout: ShadowLayout) -> ShadowRecipe<'_> {
@@ -84,7 +91,7 @@ impl ShadowMeshSource {
             MeshBody::Packed(vfs) => TierSource::Packed(vfs),
             MeshBody::Captured(bytes) => TierSource::Captured(bytes),
         };
-        ShadowRecipe::from_body(source, &self.mesh, layout, self.body)
+        ShadowRecipe::from_body(source, &self.mesh, layout, self.body, self.far_vegetation)
     }
 
     pub fn captured_bytes(&self) -> u64 {

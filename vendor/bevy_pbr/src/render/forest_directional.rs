@@ -716,8 +716,14 @@ impl Original {
             .get(source.material.untyped())?;
         let (effective_mesh, mut indices, mask) = match material.properties.alpha_mode {
             AlphaMode::Opaque => {
-                let draw = stock.opaque(&item, source)?;
-                (draw.effective_mesh, draw.indices.len(), None)
+                let draw = stock.opaque_for_cost(&item, source)?;
+                let generated = (|| stock.opaque.compact?.ready_generated_indices(
+                    view.view, draw.effective_mesh, stock.opaque.meshes?.get(draw.effective_mesh)?,
+                    item.main_entity(), &item.batch_set_key, stock.models, material,
+                    stock.opaque.pipelines?, stock.opaque.lods,
+                ))();
+                let indices = generated.map_or(draw.indices.len(), |count| draw.indices.len().min(count as usize));
+                (draw.effective_mesh, indices, None)
             }
             AlphaMode::Mask(_) => {
                 let draw = PreparedMaskedShadowDraw::resolved(
@@ -740,18 +746,20 @@ impl Original {
             && !stock.opaque.cards.is_some_and(|cards| {
                 cards.may_own_at_draw(view.retained, source.mesh)
             })
-            && let Some(target) = stock.opaque.lods.and_then(|lods| {
-                lods.opaque_caster(
+            && let Some((target, local_error, scale)) = stock.opaque.lods.and_then(|lods| {
+                lods.resolved_opaque_caster(
                     view.view, item.main_entity(), source.mesh, source.material.untyped(), stock.models,
                 )
             })
             && let Some(alternate) = (|| {
                 stock.opaque.compact?.ready_opaque_caster_indices(
+                    view.view,
                     target,
                     stock.opaque.meshes?.get(target)?,
                     &item.batch_set_key,
                     material,
                     stock.opaque.pipelines?,
+                    (local_error, scale),
                 )
             })()
         {
