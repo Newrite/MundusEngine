@@ -1370,7 +1370,13 @@ pub fn queue_prepass_material_meshes(
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     render_material_instances: Res<RenderMaterialInstances>,
     mesh_allocator: Res<MeshAllocator>,
-    (gpu_preprocessing_support, packet_buffers): (Res<GpuPreprocessingSupport>, Res<crate::StaticMeshInstanceBuffers>),
+    (gpu_preprocessing_support, packet_buffers, gpu_scene, opaque_draws, mask_draws): (
+        Res<GpuPreprocessingSupport>,
+        Res<crate::StaticMeshInstanceBuffers>,
+        Option<Res<crate::render::mesh::StaticGpuSceneEnabled>>,
+        Res<DrawFunctions<Opaque3dDeferred>>,
+        Res<DrawFunctions<AlphaMask3dDeferred>>,
+    ),
     mut opaque_prepass_render_phases: ResMut<ViewBinnedRenderPhases<Opaque3dPrepass>>,
     mut alpha_mask_prepass_render_phases: ResMut<ViewBinnedRenderPhases<AlphaMask3dPrepass>>,
     mut opaque_deferred_render_phases: ResMut<ViewBinnedRenderPhases<Opaque3dDeferred>>,
@@ -1386,7 +1392,11 @@ pub fn queue_prepass_material_meshes(
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
+    let stock_opaque = opaque_draws.read().get_id::<DrawPrepass>();
+    let stock_mask = mask_draws.read().get_id::<DrawPrepass>();
     for (extracted_view, visible_entities, main_lod, direct) in &views {
+        let external = main_lod && direct && gpu_scene.is_some();
+        let role_changes = external.then(|| packet_buffers.local_role_changes());
         let (
             mut opaque_phase,
             mut alpha_mask_phase,
@@ -1430,7 +1440,10 @@ pub fn queue_prepass_material_meshes(
         for &main_entity in dirty_specializations.iter_to_dequeue(
             extracted_view.retained_view_entity,
             render_visible_mesh_entities,
-        ).chain(packet_buffers.primary_rebin(extracted_view.retained_view_entity)) {
+        )
+        .chain(packet_buffers.primary_rebin(extracted_view.retained_view_entity))
+        .chain(role_changes.into_iter().flat_map(|roles| roles.keys()))
+        {
             if let Some(ref mut opaque_phase) = opaque_phase {
                 opaque_phase.remove(main_entity);
             }
@@ -1453,11 +1466,17 @@ pub fn queue_prepass_material_meshes(
             &mut mesh_instances_queued_this_iteration_scratch_space,
         )
         .filter(|(render, id)| {
-            !packet_buffers.primary_rebin_contains(extracted_view.retained_view_entity, id)
+            !role_changes.is_some_and(|roles| roles.contains_key(*id))
+                && !packet_buffers.primary_rebin_contains(extracted_view.retained_view_entity, id)
                 && (!packet_buffers.primary_source(extracted_view.retained_view_entity, **id)
                     || render_visible_mesh_entities.entity_pair_is_visible(**render, **id))
         })
-        .chain(packet_buffers.primary_requeue(extracted_view.retained_view_entity, render_visible_mesh_entities)) {
+        .chain(packet_buffers.primary_requeue(extracted_view.retained_view_entity, render_visible_mesh_entities))
+        .chain(role_changes.into_iter().flat_map(|roles| roles.iter()).filter_map(|(id, render)| {
+            (!packet_buffers.primary_rebin_contains(extracted_view.retained_view_entity, id)
+                && render_visible_mesh_entities.entity_pair_is_visible(*render, *id))
+                .then_some((render, id))
+        })) {
             let Some(&(_, pipeline_id, draw_function)) =
                 view_specialized_material_pipeline_cache.get(visible_entity)
             else {
@@ -1501,6 +1520,17 @@ pub fn queue_prepass_material_meshes(
             let view = extracted_view.retained_view_entity;
             let phase_type = if deferred && packet_buffers.primary_alias(view, *visible_entity) {
                 BinnedRenderPhaseType::NonMesh
+            } else if deferred
+                && external
+                && !packet_buffers.primary_source(view, *visible_entity)
+                && match material.properties.render_phase_type {
+                    RenderPhaseType::Opaque => stock_opaque,
+                    RenderPhaseType::AlphaMask => stock_mask,
+                    _ => None,
+                } == Some(draw_function)
+                && packet_buffers.owns_rigid_rows(*visible_entity, mesh_instance.mesh_asset_id(), material_instance.asset_id)
+            {
+                BinnedRenderPhaseType::ExternalMesh
             } else {
                 BinnedRenderPhaseType::mesh(
                     mesh_instance.should_batch()

@@ -275,10 +275,7 @@ fn run_deferred_prepass_system(
     }
 
     let mut opaque_succeeded = true;
-    if !opaque_deferred_phase.multidrawable_meshes.is_empty()
-        || !opaque_deferred_phase.batchable_meshes.is_empty()
-        || !opaque_deferred_phase.unbatchable_meshes.is_empty()
-    {
+    if !opaque_deferred_phase.is_empty() {
         #[cfg(feature = "trace")]
         let _opaque_prepass_span = info_span!("opaque_deferred_prepass").entered();
         let result = direct_draw

@@ -2,7 +2,7 @@
 mod gpu_scene;
 
 pub use gpu_scene::StaticGpuSceneBudget;
-pub(crate) use gpu_scene::install;
+pub(crate) use gpu_scene::{StaticGpuSceneEnabled, install};
 
 use super::*;
 use crate::{
@@ -44,27 +44,28 @@ trait StaticDeferredPhase:
     + CachedRenderPipelinePhaseItem
 {
     const INDEX: usize;
+    fn queued_mesh(&self) -> &OpaqueNoLightmap3dBinKey;
 }
 
 impl StaticDeferredPhase for Opaque3dDeferred {
     const INDEX: usize = 0;
+
+    fn queued_mesh(&self) -> &OpaqueNoLightmap3dBinKey {
+        &self.bin_key
+    }
 }
 
 impl StaticDeferredPhase for AlphaMask3dDeferred {
     const INDEX: usize = 1;
+
+    fn queued_mesh(&self) -> &OpaqueNoLightmap3dBinKey {
+        &self.bin_key
+    }
 }
 
 fn view_bindings(world: &World, view: Entity) -> Option<ViewBindings<'_>> {
     world.get::<NoIndirectDrawing>(view)?;
     world.get::<MainViewMeshLodCamera>(view)?;
-    let cache = world.get_resource::<PipelineCache>()?;
-    if let Some(preprocess) = world.get_resource::<PreprocessPipelines>() {
-        world.get::<PreprocessBindGroups>(view)?;
-        if !preprocess.pipelines_are_loaded(cache, world.get_resource::<GpuPreprocessingSupport>()?)
-        {
-            return None;
-        }
-    }
     let prepass = world.get_resource::<PrepassViewBindGroup>()?;
     let current = world.get::<ViewUniformOffset>(view)?.offset;
     let previous = world
@@ -165,33 +166,31 @@ fn render<'w, P: StaticDeferredPhase>(
     phase: &BinnedRenderPhase<P>,
     pass: &mut TrackedRenderPass<'w>,
 ) -> Option<Result<(), DrawError>> {
-    if phase.unbatchable_meshes.is_empty() || pass.phase_draws_complete() {
+    if pass.phase_draws_complete() {
         return None;
     }
     let bindings = view_bindings(world, view)?;
+    // The reflected LOD path has its own coverage and per-draw receipts.
+    if world
+        .get_resource::<StockPlanarLods>()
+        .and_then(|stock| stock.phase::<P>(view))
+        .is_some()
+    {
+        return None;
+    }
     let cache = world.get_resource::<PipelineCache>()?;
     let known_draw = world
         .resource::<DrawFunctions<P>>()
         .read()
         .get_id::<DrawPrepass>()?;
     let sources = DrawSources::new(world)?;
-    let planar = world
-        .get_resource::<StockPlanarLods>()
-        .and_then(|stock| stock.phase::<P>(view));
-    // The reflected LOD path has its own coverage and per-draw receipts.
-    if planar.is_some() {
-        return None;
+    if let Err(error) = gpu_scene::draw::<P>(world, view, phase, pass, &bindings) {
+        return Some(Err(error));
     }
 
     let mut pipeline = None;
     let mut resolved = 0_u64;
-    let indirect = gpu_scene::draw::<P>(world, view, pass, &bindings);
-    let result = phase.render_with_replacements(pass, world, view, |pass, item, kind| {
-        if kind == PreparedBinnedItemKind::Unbatchable
-            && indirect.is_some_and(|members| members.contains(&item.main_entity()))
-        {
-            return ControlFlow::Continue(false);
-        }
+    let result = phase.render_stock_with_replacements(pass, world, view, |pass, item, kind| {
         let recorded = (|| {
             let entity = item.main_entity();
             if sources.models.primary_blocks::<P>(Some(view), entity) {

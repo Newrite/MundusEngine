@@ -1,6 +1,7 @@
 mod static_instances;
 pub(crate) mod deferred_static;
 pub use deferred_static::StaticGpuSceneBudget;
+pub(crate) use deferred_static::StaticGpuSceneEnabled;
 mod shadow_lods;
 mod paired_cards;
 mod compact_shadow;

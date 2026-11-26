@@ -16,9 +16,12 @@ The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e47
 
 The [static GPU scene](../crates/mundus-viewer/src/render/README.md#static-gpu-scene)
 shares one physical model binding across multiple logical placement pages. The
-PBR fork prepares counted indexed multidraw commands using the main eye's
-resident model and mesh slabs. The Core Pipeline fork runs culling on the same
-encoder before the early deferred attachments are drawn.
+PBR fork consumes membership changes from the deferred queue and prepares
+counted indexed multidraw commands using the main eye's resident model and
+mesh slabs. The Render fork separates external model owners from stock
+preprocessing rows while retaining their exact queued witnesses. The Core
+Pipeline fork runs culling on the same encoder before the early deferred
+attachments are drawn.
 
 Light visibility defers exact covered C3 page members. The render extraction handoff pins the matching physical pipeline and backing or restores their stock visibility before extraction. The PBR directional pass draws independently streamed regional geometry and preserves ordinary casters outside the cut. [Regional depth contract](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 

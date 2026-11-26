@@ -138,7 +138,10 @@ where
     ///
     /// Each entity here is rendered in a separate drawcall.
     pub unbatchable_meshes: IndexMap<(BPI::BatchSetKey, BPI::BinKey), UnbatchableBinnedEntities>,
-    unbatchable_revision: (u64, u64),
+    // The recorder owns instance rows and submission. The phase still owns visibility.
+    external_meshes: MainEntityHashMap<Entity>,
+    identity: u64,
+    external_changes: crate::sync_world::MainEntityHashSet,
 
     /// Items in the bin that aren't meshes at all.
     ///
@@ -1128,6 +1131,9 @@ pub enum BinnedRenderPhaseType {
     /// batched with other meshes of the same type.
     UnbatchableMesh,
 
+    /// A direct mesh whose instance rows and submission are owned by an external recorder.
+    ExternalMesh,
+
     /// The item isn't a mesh at all.
     ///
     /// Bevy will simply invoke the drawing commands for such items one after
@@ -1247,7 +1253,6 @@ where
             }
 
             BinnedRenderPhaseType::UnbatchableMesh => {
-                self.unbatchable_revision.1 += 1;
                 match self
                     .unbatchable_meshes
                     .entry((batch_set_key.clone(), bin_key.clone()))
@@ -1267,6 +1272,10 @@ where
                 }
             }
 
+            BinnedRenderPhaseType::ExternalMesh => {
+                self.external_meshes.insert(main_entity, entity);
+                self.external_changes.insert(main_entity);
+            }
             BinnedRenderPhaseType::NonMesh => {
                 // We don't process these items further.
                 match self
@@ -1340,13 +1349,43 @@ where
         render_pass: &mut TrackedRenderPass<'w>,
         world: &'w World,
         view: Entity,
+        replace: impl FnMut(
+            &mut TrackedRenderPass<'w>,
+            &BPI,
+            PreparedBinnedItemKind,
+        ) -> ControlFlow<(), bool>,
+    ) -> Result<bool, DrawError> {
+        self.render_prepared_with_replacements(render_pass, world, view, true, replace)
+    }
+
+    /// Record the remainder of a phase after its external owners were submitted.
+    pub fn render_stock_with_replacements<'w>(
+        &self,
+        render_pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        replace: impl FnMut(
+            &mut TrackedRenderPass<'w>,
+            &BPI,
+            PreparedBinnedItemKind,
+        ) -> ControlFlow<(), bool>,
+    ) -> Result<bool, DrawError> {
+        self.render_prepared_with_replacements(render_pass, world, view, false, replace)
+    }
+
+    fn render_prepared_with_replacements<'w>(
+        &self,
+        render_pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        include_external: bool,
         mut replace: impl FnMut(
             &mut TrackedRenderPass<'w>,
             &BPI,
             PreparedBinnedItemKind,
         ) -> ControlFlow<(), bool>,
     ) -> Result<bool, DrawError> {
-        self.with_prepared_draws(world, |draw_functions, item, kind| {
+        self.with_prepared_draws(world, include_external, |draw_functions, item, kind| {
             let ControlFlow::Continue(include) = replace(render_pass, item, kind) else {
                 return Ok(false);
             };
@@ -1388,7 +1427,7 @@ where
     ) -> Result<(), DepthSeedReplayError> {
         let mut required = seed.iter().copied().peekable();
         let mut ordinal = 0;
-        self.with_prepared_draws(world, |functions, item, kind| {
+        self.with_prepared_draws(world, true, |functions, item, kind| {
             let Some(&next) = required.peek() else {
                 return Ok(false);
             };
@@ -1457,7 +1496,7 @@ where
         if local_census {
             pass.start_draw_census();
         }
-        let result = self.with_prepared_draws(world, |functions, item, kind| {
+        let result = self.with_prepared_draws(world, true, |functions, item, kind| {
             let current = ordinal;
             ordinal += 1;
             if kind != PreparedBinnedItemKind::Batchable && local_census {
@@ -1579,6 +1618,10 @@ where
         main: MainEntity,
         render: Option<Entity>,
     ) -> bool {
+        if let Some(&current) = self.external_meshes.get(&main) {
+            return render.is_none_or(|render| render == current)
+                && self.has_queued_mesh(main, &batch, &bin);
+        }
         let Some(group) = self.unbatchable_meshes.get(&(batch, bin)) else { return false; };
         if let Some(rows) = group.model_owned_rows() {
             return rows.complete
@@ -1607,6 +1650,11 @@ where
         main: MainEntity,
         render: Entity,
     ) -> Option<BPI> {
+        if self.external_meshes.get(&main) == Some(&render)
+            && self.has_queued_mesh(main, &batch, &bin)
+        {
+            return self.external_item(main);
+        }
         let group = self.unbatchable_meshes.get(&(batch.clone(), bin.clone()))?;
         if group.entities.get(&main) != Some(&render) {
             return None;
@@ -1642,6 +1690,7 @@ where
         if !self.multidrawable_meshes.is_empty()
             || !self.batchable_meshes.is_empty()
             || !self.non_mesh_items.is_empty()
+            || !self.external_meshes.is_empty()
             || self.unbatchable_meshes.len() != 1
             || self.unbatchable_meshes.first()?.1.entities.len() != 1
         {
@@ -1677,7 +1726,7 @@ where
         outcomes: &mut PreparedDrawOutcomes,
         mut include: impl FnMut(&BPI, PreparedBinnedItemKind) -> bool,
     ) -> Result<(), DrawError> {
-        self.with_prepared_draws(world, |functions, item, kind| {
+        self.with_prepared_draws(world, true, |functions, item, kind| {
             if !include(item, kind) {
                 return Ok(true);
             }
@@ -1700,6 +1749,7 @@ where
     fn with_prepared_draws<E>(
         &self,
         world: &World,
+        include_external: bool,
         mut visit: impl FnMut(
             &mut DrawFunctionsInternal<BPI>,
             &BPI,
@@ -1712,26 +1762,92 @@ where
             draw_functions.prepare(world);
         }
         let mut draw_functions = draw_functions.write();
-        self.visit_prepared(world, |item, kind| visit(&mut draw_functions, &item, kind))
+        self.visit_prepared_inner(world, include_external, |item, kind| {
+            visit(&mut draw_functions, &item, kind)
+        })
     }
 
-    /// Visits every stock phase item in the order used by the physical pass.
+    /// Visits every prepared item in the order used by the direct fallback.
     /// Returns false if the callback stops traversal.
     pub fn visit_prepared<E>(
         &self,
         world: &World,
+        visit: impl FnMut(BPI, PreparedBinnedItemKind) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        self.visit_prepared_inner(world, true, visit)
+    }
+
+    fn visit_prepared_inner<E>(
+        &self,
+        world: &World,
+        include_external: bool,
         mut visit: impl FnMut(BPI, PreparedBinnedItemKind) -> Result<bool, E>,
     ) -> Result<bool, E> {
+        if include_external {
+            for main in self.external_entities() {
+                if let Some(item) = self.external_item(main)
+                    && !visit(item, PreparedBinnedItemKind::Unbatchable)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
         if !self.visit_batchable(world, &mut visit)? || !self.visit_unbatchable(&mut visit)? {
             return Ok(false);
         }
         self.visit_non_mesh(&mut visit)
     }
 
-    /// Revision of the queued unbatchable entity, bin and batch-set keys.
-    /// Per-frame preprocessing output indices do not affect this revision.
-    pub fn unbatchable_revision(&self) -> (u64, u64) {
-        self.unbatchable_revision
+    /// Identifies this queue instance independently of membership changes.
+    pub fn identity(&self) -> u64 {
+        self.identity
+    }
+
+    /// Drains membership changes for the external phase recorder.
+    pub fn drain_external_changes(&mut self) -> impl Iterator<Item = MainEntity> + '_ {
+        self.external_changes.drain()
+    }
+
+    /// The queued item for this model owner. Its draw function supplies its own rows.
+    pub fn external_item(&self, main: MainEntity) -> Option<BPI> {
+        let render = *self.external_meshes.get(&main)?;
+        let key = self.queued_bin(main)?;
+        Some(BPI::new(
+            key.batch_set_key.clone(),
+            key.bin_key.clone(),
+            (render, main),
+            0..1,
+            PhaseItemExtraIndex::None,
+        ))
+    }
+
+    /// Current external owners for when the recorder needs to draw its full fallback.
+    pub fn external_entities(&self) -> impl Iterator<Item = MainEntity> + '_ {
+        self.external_meshes.keys().copied()
+    }
+
+    /// Replay explicit external items without visiting the stock phase.
+    pub fn render_external<'w>(
+        &self,
+        pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        entities: impl Iterator<Item = MainEntity>,
+    ) -> Result<(), DrawError> {
+        let mut entities = entities.peekable();
+        if entities.peek().is_none() {
+            return Ok(());
+        }
+        let mut functions = world.resource::<DrawFunctions<BPI>>().write();
+        functions.prepare(world);
+        for main in entities {
+            if let Some(item) = self.external_item(main)
+                && let Some(draw) = functions.get_mut(item.draw_function())
+            {
+                draw.draw(world, pass, view, &item)?;
+            }
+        }
+        Ok(())
     }
 
     /// Visits the exact prepared direct batch ranges in the same order as render.
@@ -1929,6 +2045,7 @@ where
         self.multidrawable_meshes.is_empty()
             && self.batchable_meshes.is_empty()
             && self.unbatchable_meshes.is_empty()
+            && self.external_meshes.is_empty()
             && self.non_mesh_items.is_empty()
     }
 
@@ -1979,6 +2096,7 @@ where
     ) -> Option<usize> {
         if self.gpu_preprocessing_mode != GpuPreprocessingMode::Culling
             || !self.unbatchable_meshes.is_empty()
+            || !self.external_meshes.is_empty()
             || (!self.multidrawable_meshes.is_empty() && !self.batchable_meshes.is_empty())
         {
             return None;
@@ -2083,8 +2201,10 @@ where
         };
 
         if let Some(ref cached_bin_key) = cached_binned_entity.cached_bin_key {
-            if cached_bin_key.phase_type == BinnedRenderPhaseType::UnbatchableMesh {
-                self.unbatchable_revision.1 += 1;
+            if cached_bin_key.phase_type == BinnedRenderPhaseType::ExternalMesh {
+                self.external_meshes.remove(&main_entity);
+                self.external_changes.insert(main_entity);
+                return;
             }
             remove_entity_from_bin(
                 main_entity,
@@ -2160,6 +2280,7 @@ fn remove_entity_from_bin<BPI>(
             }
         }
 
+        BinnedRenderPhaseType::ExternalMesh => unreachable!("external membership is stored separately"),
         BinnedRenderPhaseType::NonMesh => {
             if let indexmap::map::Entry::Occupied(mut bin_entry) = non_mesh_items.entry((
                 entity_bin_key.batch_set_key.clone(),
@@ -2184,10 +2305,12 @@ where
         use core::sync::atomic::{AtomicU64, Ordering};
         static NEXT_PHASE: AtomicU64 = AtomicU64::new(0);
         Self {
+            identity: NEXT_PHASE.fetch_add(1, Ordering::Relaxed),
             multidrawable_meshes: IndexMap::default(),
             batchable_meshes: IndexMap::default(),
             unbatchable_meshes: IndexMap::default(),
-            unbatchable_revision: (NEXT_PHASE.fetch_add(1, Ordering::Relaxed), 0),
+            external_meshes: default(),
+            external_changes: default(),
             non_mesh_items: IndexMap::default(),
             batch_sets: match gpu_preprocessing {
                 GpuPreprocessingMode::Culling => {

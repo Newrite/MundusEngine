@@ -5,6 +5,7 @@ use crate::{
 use bevy_app::{App, Plugin, SubApp};
 use bevy_asset::{Asset, AssetEvent, AssetId, Assets, RenderAssetUsages};
 use bevy_ecs::{
+    change_detection::DetectChangesMut,
     prelude::{Commands, IntoScheduleConfigs, Local, MessageReader, ResMut, Resource},
     schedule::{ScheduleConfigs, SystemSet},
     system::{ScheduleSystem, StaticSystemParam, SystemParam, SystemParamItem, SystemState},
@@ -217,37 +218,65 @@ impl<A: RenderAsset> Default for ExtractedAssets<A> {
 /// Stores all GPU representations ([`RenderAsset`])
 /// of [`RenderAsset::SourceAsset`] as long as they exist.
 #[derive(Resource)]
-pub struct RenderAssets<A: RenderAsset>(HashMap<AssetId<A::SourceAsset>, A>);
+pub struct RenderAssets<A: RenderAsset> {
+    assets: HashMap<AssetId<A::SourceAsset>, A>,
+    changed: Option<HashSet<AssetId<A::SourceAsset>>>,
+}
 
 impl<A: RenderAsset> Default for RenderAssets<A> {
     fn default() -> Self {
-        Self(Default::default())
+        Self { assets: HashMap::default(), changed: None }
     }
 }
 
 impl<A: RenderAsset> RenderAssets<A> {
     pub fn get(&self, id: impl Into<AssetId<A::SourceAsset>>) -> Option<&A> {
-        self.0.get(&id.into())
+        self.assets.get(&id.into())
     }
 
     pub fn get_mut(&mut self, id: impl Into<AssetId<A::SourceAsset>>) -> Option<&mut A> {
-        self.0.get_mut(&id.into())
+        let id = id.into();
+        if let Some(changes) = &mut self.changed {
+            changes.insert(id);
+        }
+        self.assets.get_mut(&id)
     }
 
     pub fn insert(&mut self, id: impl Into<AssetId<A::SourceAsset>>, value: A) -> Option<A> {
-        self.0.insert(id.into(), value)
+        let id = id.into();
+        if let Some(changes) = &mut self.changed {
+            changes.insert(id);
+        }
+        self.assets.insert(id, value)
     }
 
     pub fn remove(&mut self, id: impl Into<AssetId<A::SourceAsset>>) -> Option<A> {
-        self.0.remove(&id.into())
+        let id = id.into();
+        if let Some(changes) = &mut self.changed {
+            changes.insert(id);
+        }
+        self.assets.remove(&id)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (AssetId<A::SourceAsset>, &A)> {
-        self.0.iter().map(|(k, v)| (*k, v))
+        self.assets.iter().map(|(k, v)| (*k, v))
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (AssetId<A::SourceAsset>, &mut A)> {
-        self.0.iter_mut().map(|(k, v)| (*k, v))
+        if let Some(changes) = &mut self.changed {
+            changes.extend(self.assets.keys().copied());
+        }
+        self.assets.iter_mut().map(|(k, v)| (*k, v))
+    }
+
+    /// Track publication and withdrawal IDs for consumers after asset preparation.
+    pub fn track_changes(&mut self) {
+        self.changed.get_or_insert_with(Default::default);
+    }
+
+    /// IDs changed since the last asset preparation began.
+    pub fn changed_ids(&self) -> impl Iterator<Item = AssetId<A::SourceAsset>> + '_ {
+        self.changed.iter().flatten().copied()
     }
 }
 
@@ -281,7 +310,7 @@ pub(crate) fn collect_render_assets_to_reextract<A: RenderAsset>(
     mut render_assets: ResMut<RenderAssets<A>>,
     mut prepare_next_frame: ResMut<PrepareNextFrameAssets<A>>,
 ) {
-    let ids: Vec<_> = render_assets.0.drain().map(|(id, _)| id).collect();
+    let ids: Vec<_> = render_assets.assets.drain().map(|(id, _)| id).collect();
     prepare_next_frame.assets.clear();
     // The mesh allocator withholds sources that still need allocation on
     // this device. Those render-only payloads remain valid across recovery.
@@ -466,6 +495,9 @@ pub fn prepare_assets<A: RenderAsset>(
     param: StaticSystemParam<<A as RenderAsset>::Param>,
     bpf: Res<RenderAssetBytesPerFrameLimiter>,
 ) {
+    if let Some(changes) = &mut render_assets.bypass_change_detection().changed {
+        changes.clear();
+    }
     let mut wrote_asset_count = 0;
 
     let mut param = param.into_inner();

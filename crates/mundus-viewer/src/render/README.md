@@ -35,8 +35,10 @@ participate in a coverage transaction. The stock draw also binds a local
 vertex stream and a separate model group. Enabling Bevy's indirect mode on
 the camera would feed representative entities to preprocessing and bypass the
 direct row, LOD and coverage contracts. `NoIndirectDrawing` keeps those
-contracts active for stock passes. The G-buffer's static submission consumes
-queued view bins and uses its own indirect arguments inside that view.
+contracts active for stock passes. The main deferred queue sends ordinary
+static groups to a separate model-owned lane after coarse view visibility and
+pipeline specialization. That lane has no stock preprocessing rows. The queue
+feeds membership changes directly to the submission owner.
 [Stock preprocessing](../../../../vendor/bevy_pbr/src/render/mesh_preprocess.wesl) · [Stock arguments](../../../../vendor/bevy_pbr/src/render/build_indirect_params.wesl)
 
 Extending Bevy's preprocessing could reuse its visibility and depth pyramid
@@ -48,11 +50,27 @@ G-buffer reads compact visible row indices through an instance vertex stream.
 Compute tests resident geometry bounds against the raster view and emits
 nonempty indexed commands into runs with compatible pipeline, material group,
 model and metadata binding, vertex slab, index slab and index format. Each
-run uses one counted multidraw call. The view retains its submission plan
-while phase membership, model and mesh publication, authored LOD and bound
-materials agree. Stock phase draws cover pending or
-unsupported sources, forest coverage transactions and secondary views.
+group uses one counted multidraw call. Jobs keep their slots across view
+visibility changes while their model and geometry dependencies stay valid.
+Hidden jobs are disabled for culling. Their slots can be released when a
+dependency changes or the shared memory budget needs space. Model-row
+changes, mesh publication and authored LOD changes update affected members.
+The view shares its visible-row output across groups that read the same
+model slab. Material descriptors are resolved by the group's current slab ID.
+
+Pending, unsupported or budget-refused groups use their registered draw
+commands with the same resident model rows. Forest coverage transactions
+retain their direct witnesses and physical receipts. Shadows, portals and
+reflections keep their own view queues. Set `MUNDUS_STATIC_GPU_SCENE=direct`
+before launch to compare pooled direct G-buffer delivery with indirect
+submission on the same content.
 [Preparation and submission](../../../../vendor/bevy_pbr/src/render/mesh/deferred_static/gpu_scene.rs)
+
+Ghost of Tsushima publishes compact placement data sparsely and lets the
+renderer choose among shared representations. GPU-Driven Rendering Pipelines
+retains static inputs and compacts results after view-specific filtering.
+Mundus keeps the existing PBR page format and streams view-local row indices
+instead of rewriting model rows on camera motion.
 
 Flax uses a per-instance vertex stream of object indices into a shared object
 buffer. Mundus generates the indices in compute. Godot's MultiMesh owns

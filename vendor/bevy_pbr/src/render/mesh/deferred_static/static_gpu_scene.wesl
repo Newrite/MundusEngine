@@ -6,14 +6,10 @@ struct CullJob {
     first_row: u32,
     half_extents: vec3<f32>,
     row_count: u32,
-    first_visible: u32,
     index_count: u32,
     first_index: u32,
     base_vertex: i32,
-    run: u32,
-    first_arg: u32,
     test_frustum: u32,
-    pad: u32,
 }
 
 struct DrawIndexed {
@@ -86,15 +82,15 @@ fn cull(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_i
         let row = job.first_row + offset;
         if job.test_frustum == 0u || intersects_frustum(job, models[row].world_from_local) {
             let compact = atomicAdd(&visible_count, 1u);
-            visible_rows[job.first_visible + compact] = row;
+            visible_rows[job.first_row + compact] = row;
         }
     }
     workgroupBarrier();
     if lane == 0u {
         let count = atomicLoad(&visible_count);
         if count != 0u {
-            let arg = job.first_arg + atomicAdd(&counts[job.run], 1u);
-            args[arg] = DrawIndexed(job.index_count, count, job.first_index, job.base_vertex, job.first_visible);
+            let arg = atomicAdd(&counts[0], 1u);
+            args[arg] = DrawIndexed(job.index_count, count, job.first_index, job.base_vertex, job.first_row);
             @if(STATIC_SCENE_STATISTICS)
             observe_draw(job.index_count, count);
         }

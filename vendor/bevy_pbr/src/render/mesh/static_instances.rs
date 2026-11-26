@@ -28,7 +28,7 @@ use bevy_camera::visibility::NoAutoAabb;
 use bevy_math::Affine3A;
 use bevy_render::dedicated_memory::{DedicatedGpuBudget, DedicatedGpuReservation};
 use bevy_render::erased_render_asset::ErasedRenderAssets;
-use bevy_render::material_bind_groups::MaterialBindGroupSlot;
+use bevy_render::material_bind_groups::{MaterialBindGroupIndex, MaterialBindGroupSlot};
 use bevy_render::sync_world::RenderEntity;
 use std::sync::{Mutex, OnceLock, Weak, atomic::AtomicU64};
 
@@ -446,6 +446,7 @@ struct RowBinding {
 #[derive(Clone, Copy, PartialEq)]
 struct Binding {
     rows: RowBinding,
+    material_group: MaterialBindGroupIndex,
     metadata_buffer: BufferId,
 }
 
@@ -488,7 +489,7 @@ pub(super) struct StockModelRows<'a> {
     pub(super) binding: &'a BindGroup,
     pub(super) range: core::ops::Range<u32>,
     pub(super) material: AssetId<StandardMaterial>,
-    pub(super) material_slot: MaterialBindGroupSlot,
+    pub(super) material_group: MaterialBindGroupIndex,
 }
 
 struct Group {
@@ -613,7 +614,7 @@ pub struct StaticMeshInstanceBuffers {
     pages: HashMap<PageKey, Page>,
     // Logical pages sharing backing also share their raster model binding.
     model_bind_groups: HashMap<(BufferId, BufferId), Arc<BindGroup>>,
-    pub(super) stock_revision: u64,
+    pub(super) stock_changes: MainEntityHashSet,
     ranges: MainEntityHashMap<Option<ranges::Candidate>>,
     retired: ranges::RetiredPages,
     primary: primary::PrimaryFrame,
@@ -830,6 +831,12 @@ impl StaticMeshInstanceBuffers {
         Some(self.groups.get(&entity)?.prepared.as_ref().ok()?.key.rows.material_slot)
     }
 
+    pub(crate) fn owns_rigid_rows(&self, entity: MainEntity, mesh: AssetId<Mesh>, material: bevy_asset::UntypedAssetId) -> bool {
+        !self.ranges.contains_key(&entity)
+            && self.groups.get(&entity).is_some_and(|group| group.source.mesh == Some(mesh)
+                && group.source.material.is_some_and(|asset| asset.untyped() == material))
+    }
+
     /// Current rigid group in one lookup. Range aliases and partition
     /// representatives keep their own draw command and per-source accounting.
     fn stock_rigid_group(
@@ -858,7 +865,7 @@ impl StaticMeshInstanceBuffers {
             binding: &prepared.bind_group,
             range: group.range.clone(),
             material: group.source.material?,
-            material_slot: prepared.key.rows.material_slot,
+            material_group: prepared.key.material_group,
         })
     }
 
@@ -999,11 +1006,12 @@ pub(super) fn extract(
         bytes,
         retired,
         local_role_changes,
-        stock_revision,
+        stock_changes,
         ..
     } = &mut *buffers;
     retired.collect(bytes);
     local_role_changes.clear();
+    stock_changes.clear();
     let mut role_changed = |main: MainEntity| {
         if let Ok(render) = synced.get(main.id()) {
             local_role_changes.insert(main, render);
@@ -1012,7 +1020,7 @@ pub(super) fn extract(
     for entity in removed.read() {
         let entity = MainEntity::from(entity);
         if let Some(group) = groups.remove(&entity) {
-            *stock_revision += 1;
+            stock_changes.insert(entity);
             role_changed(entity);
             if let Some(scales) = scales.as_deref_mut() {
                 scales.remove(group.source.mesh, group.shadow_scale);
@@ -1023,8 +1031,8 @@ pub(super) fn extract(
         }
     }
     sources.visit(|(entity, instances, aabb, mesh, material, transform, no_shadow, transmitted, tag)| {
-        *stock_revision += 1;
         let entity = MainEntity::from(entity);
+        stock_changes.insert(entity);
         let page = instances
             .page
             .as_ref()
@@ -1308,13 +1316,15 @@ pub(super) fn prepare(
         groups,
         pages,
         model_bind_groups,
-        stock_revision,
+        stock_changes,
         bytes,
         ..
     } = &mut *buffers;
     for (&entity, group) in groups.iter_mut() {
         let Some((mesh, material)) = group.source.mesh.zip(group.source.material) else {
-            *stock_revision += u64::from(group.prepared.is_ok());
+            if group.prepared.is_ok() {
+                stock_changes.insert(entity);
+            }
             group.invalidate(UploadReason::Unavailable);
             continue;
         };
@@ -1349,13 +1359,16 @@ pub(super) fn prepare(
                         metadata_index: metadata.map_or(0, |s| s.range.start),
                         material_slot: material.binding.slot,
                     },
+                    material_group: material.binding.group,
                     metadata_buffer: metadata_buffer.id(),
                 },
                 metadata: metadata_buffer.clone(),
             })
         });
         let Some(ResolvedBinding { key, metadata }) = binding else {
-            *stock_revision += u64::from(group.prepared.is_ok());
+            if group.prepared.is_ok() {
+                stock_changes.insert(entity);
+            }
             group.invalidate(UploadReason::Unavailable);
             continue;
         };
@@ -1363,7 +1376,7 @@ pub(super) fn prepare(
         if action == PrepareAction::Ready {
             continue;
         }
-        *stock_revision += 1;
+        stock_changes.insert(entity);
         group.depth_generation.take();
         let page = pages
             .get_mut(&group.page)
@@ -1602,6 +1615,7 @@ mod tests {
                 material_slot: MaterialBindGroupSlot(2),
                 metadata_index: 3,
             },
+            material_group: MaterialBindGroupIndex(2),
             metadata_buffer: BufferId::new(),
         };
         let mut group = Group {
