@@ -4008,11 +4008,19 @@ fn view_shadow_pass<const IS_LATE: bool>(
         render_pass.start_fragment_segments(segments);
         (view, finish)
     });
+    // Compact commands can replace the pending stock pipeline with a compatible
+    // variant. Bind only the pipeline used by the next draw.
     let defer_pipeline = !IS_LATE
         && !occlusion_culling
-        && world
-            .get_resource::<PairedShadowCards>()
-            .is_some_and(|cards| cards.defers_pipeline(view_light_entity));
+        && ((world.contains_resource::<crate::CompactShadowGeometry>()
+            && world.get::<NoIndirectDrawing>(view_light_entity).is_some()
+            && matches!(
+                world.get::<LightEntity>(view_light_entity),
+                Some(LightEntity::Directional { .. })
+            ))
+            || world
+                .get_resource::<PairedShadowCards>()
+                .is_some_and(|cards| cards.defers_pipeline(view_light_entity)));
     if defer_pipeline {
         render_pass.start_pipeline_deferral();
     }

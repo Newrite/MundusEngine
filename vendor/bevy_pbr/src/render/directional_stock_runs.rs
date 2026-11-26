@@ -309,6 +309,7 @@ pub(crate) fn render_directional_stock_runs<'w>(
             index_references = issued.index_references,
             fallback_items = fallbacks,
             physical_draws = census.draws,
+            pipeline_sets = census.pipeline_sets,
             direct_draws = census.direct_draws,
             raw_pass_accesses = census.raw_accesses,
             direct_index_references = census.direct_index_references,
