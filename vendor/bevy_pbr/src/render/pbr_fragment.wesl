@@ -74,6 +74,8 @@ fn pbr_input_from_standard_material(
 ) -> pbr_types::PbrInput {
 @if(MESHLET_MESH_MATERIAL_PASS)
     let slot = in.material_bind_group_slot;
+@elif((STATIC_SCENE_ROWS || STATIC_COLOR_LOD) && BINDLESS)
+    let slot = in.static_color_material_slot;
 @else   // MESHLET_MESH_MATERIAL_PASS
     let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
 @if(BINDLESS)

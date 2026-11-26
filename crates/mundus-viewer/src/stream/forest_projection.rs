@@ -6,8 +6,8 @@ use std::sync::Arc;
 use bevy::pbr::{StaticMeshPrimaryPacket, StaticMeshRangeFrontier};
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureId;
-use mundus_world::hlod::node_packet::NodePacket;
 use mundus_world::BaseAlpha;
+use mundus_world::hlod::node_packet::NodePacket;
 
 use crate::ModelSlots;
 use crate::forest_view::SparseMirrorWitness;
@@ -119,7 +119,7 @@ struct ForestTextureScope {
     room: Entity,
     // Only already certified authored tails. This demand floor owns no image,
     // and persists across temporary stock overlap within the same wanted cut.
-    pixels: BTreeMap<usize, u32>,
+    pixels: Arc<BTreeMap<usize, u32>>,
 }
 
 type TextureStamp = (AssetId<Image>, TextureId, u32);
@@ -180,7 +180,7 @@ impl ForestProjectionCache {
                 partition: partition.clone(),
                 eye: cut.source_eye,
                 room: cut.room,
-                pixels: BTreeMap::new(),
+                pixels: Arc::default(),
             });
         }
         Some(())
@@ -189,7 +189,7 @@ impl ForestProjectionCache {
     pub(crate) fn retained_texture_pixels(
         &self,
         pass: ForestProjectionPass,
-    ) -> Option<&BTreeMap<usize, u32>> {
+    ) -> Option<&Arc<BTreeMap<usize, u32>>> {
         Some(&self.passes[pass.index()].texture_scope.as_ref()?.pixels)
     }
 
@@ -270,7 +270,11 @@ impl ForestProjectionCache {
             return None;
         }
         if let Some(scope) = &mut state.texture_scope {
-            standby.add_texture_floors(&mut scope.pixels);
+            for (slot, pixels) in standby.texture_floors() {
+                if scope.pixels.get(&slot).is_none_or(|&old| old < pixels) {
+                    Arc::make_mut(&mut scope.pixels).insert(slot, pixels);
+                }
+            }
         }
         state.current = Some(ForestResidualProjection {
             partition: partition.clone(),
@@ -504,8 +508,16 @@ impl ForestSourceStandby {
     }
 
     fn add_texture_floors(&self, floors: &mut BTreeMap<usize, u32>) {
-        for (slot, pixels) in self
-            .textures
+        for (slot, pixels) in self.texture_floors() {
+            floors
+                .entry(slot)
+                .and_modify(|floor| *floor = (*floor).max(pixels))
+                .or_insert(pixels);
+        }
+    }
+
+    fn texture_floors(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.textures
             .iter()
             .map(|(&slot, tail)| (slot, tail.pixels))
             .chain(
@@ -513,12 +525,6 @@ impl ForestSourceStandby {
                     .iter()
                     .map(|(&slot, &pixels)| (slot, pixels)),
             )
-        {
-            floors
-                .entry(slot)
-                .and_modify(|floor| *floor = (*floor).max(pixels))
-                .or_insert(pixels);
-        }
     }
 
     fn is_current(

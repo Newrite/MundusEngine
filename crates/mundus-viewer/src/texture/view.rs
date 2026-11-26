@@ -98,16 +98,6 @@ pub struct TextureView {
 }
 
 impl TextureView {
-    /// Sample neighboring coverage at the same focal length. Expanding the
-    /// crop gives objects near the viewport edge demand before they enter it.
-    pub(crate) fn with_crop_margin(&self, fraction: f32) -> Self {
-        let mut view = self.clone();
-        let margin = (self.size * 0.5 + Vec2::splat(self.focal)) * fraction;
-        view.crop.min -= margin;
-        view.crop.max += margin;
-        view
-    }
-
     fn same_lens(&self, other: &Self) -> bool {
         self.size == other.size
             && self.focal == other.focal
@@ -124,16 +114,18 @@ impl TextureView {
             && self.same_lens(other)
     }
 
-    /// A perspective demand sample is reusable only while its lens is unchanged.
+    pub(crate) fn translation_from(&self, anchor: &Self) -> Option<f64> {
+        (self.same_lens(anchor) && self.eye.scale == anchor.eye.scale).then(|| {
+            self.eye
+                .translation
+                .as_dvec3()
+                .distance(anchor.eye.translation.as_dvec3())
+        })
+    }
+
+    /// A perspective sample is reusable only while its projection is unchanged.
     pub(crate) fn motion_from(&self, anchor: &Self) -> Option<(f64, f64)> {
-        if !self.same_lens(anchor) {
-            return None;
-        }
-        let distance = self
-            .eye
-            .translation
-            .as_dvec3()
-            .distance(anchor.eye.translation.as_dvec3());
+        let distance = self.translation_from(anchor)?;
         let current = self.eye.rotation.xyz().as_dvec3();
         let previous = anchor.eye.rotation.xyz().as_dvec3();
         let w = f64::from(self.eye.rotation.w);
@@ -302,9 +294,50 @@ pub(crate) struct CullingVolume {
     entrance: Option<(DVec3, DVec3)>,
 }
 
+/// Screen size estimate for streaming around an eye, independent of heading.
+pub(crate) struct RadialDemand {
+    eye: DVec3,
+    near: f64,
+    focal: f64,
+    window: u32,
+    entrance: Option<(DVec3, DVec3)>,
+}
+
+impl RadialDemand {
+    pub(crate) fn distance(&self, [min, max]: [Vec3; 2]) -> f64 {
+        self.eye
+            .distance(self.eye.clamp(min.as_dvec3(), max.as_dvec3()))
+    }
+
+    pub(crate) fn pixels(&self, bounds: [Vec3; 2], diameter: f64, translation: f64) -> u32 {
+        if let Some((origin, normal)) = self.entrance {
+            let [min, max] = bounds.map(|point| point.as_dvec3());
+            let offset = min.midpoint(max) - origin;
+            let half = (max - min) * 0.5;
+            let farthest = normal.dot(offset) + normal.abs().dot(half);
+            let pad = 64.0 * f64::from(f32::EPSILON) * (offset.abs() + half).max_element();
+            if farthest < -pad {
+                return 0;
+            }
+        }
+        let distance = (self.distance(bounds) - translation).max(self.near);
+        ((self.focal * diameter / distance).ceil() as u32).clamp(1, self.window)
+    }
+}
+
 impl CullingVolume {
     pub(crate) fn eye_position(&self) -> DVec3 {
         self.eye
+    }
+
+    pub(crate) fn radial_demand(&self) -> RadialDemand {
+        RadialDemand {
+            eye: self.eye,
+            near: self.near,
+            focal: self.focal,
+            window: self.window,
+            entrance: self.entrance,
+        }
     }
 
     /// Upper bound on a projected displacement in the uncropped reflected image.

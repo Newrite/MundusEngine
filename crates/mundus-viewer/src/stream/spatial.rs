@@ -291,6 +291,11 @@ impl PlacementIndex {
         best
     }
 
+    pub(super) fn group_extent(&self, group: &PlacementGroup) -> ([Vec3; 2], f64) {
+        let root = &self.nodes[group.root];
+        (root.bounds, root.max_diameter)
+    }
+
     fn search(
         &self,
         i: usize,

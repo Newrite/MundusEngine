@@ -30,7 +30,7 @@ struct UncompressedVertex {
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
     @if(STATIC_SCENE_ROWS)
-    @location(8) static_scene_row: u32,
+    @location(8) static_scene_row: vec3<u32>,
     @if(VERTEX_POSITIONS_COMPRESSED)
     @location(0) compressed_position: vec4<f32>,
     @else
@@ -67,9 +67,9 @@ struct Vertex {
 
 // The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
 // See https://github.com/gfx-rs/naga/issues/2416
-fn decompress_vertex(vertex_in: Vertex, instance_index: u32) -> UncompressedVertex {
+fn decompress_vertex(vertex_in: Vertex, instance_index: u32, metadata_index: u32) -> UncompressedVertex {
 @if(VERTEX_POSITIONS_COMPRESSED || (VERTEX_UVS_A && VERTEX_UVS_A_COMPRESSED) || (VERTEX_UVS_B && VERTEX_UVS_B_COMPRESSED))
-    let mesh_metadata = package::render::mesh_functions::get_metadata(instance_index);
+    let mesh_metadata = package::render::mesh_functions::get_metadata_at(instance_index, metadata_index);
     var uncompressed_vertex: UncompressedVertex;
     uncompressed_vertex.instance_index = instance_index;
 @if(VERTEX_POSITIONS_COMPRESSED)
@@ -137,6 +137,9 @@ struct VertexOutput {
 
     @if(VISIBILITY_RANGE_DITHER)
     @location(9) @interpolate(flat) visibility_range_dither: i32,
+
+    @if((STATIC_SCENE_ROWS || STATIC_COLOR_LOD) && BINDLESS)
+    @location(10) @interpolate(flat) static_color_material_slot: u32,
 }
 
 @if(PREPASS_FRAGMENT)

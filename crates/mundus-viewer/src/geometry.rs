@@ -43,7 +43,7 @@ use bevy::{
             },
         },
         render_asset::RenderAssets,
-        render_resource::{IndexFormat, PrimitiveTopology},
+        render_resource::{IndexFormat, PrimitiveTopology, WgpuFeatures},
         renderer::RenderDevice,
     },
 };
@@ -582,6 +582,7 @@ impl MeshStream {
     pub(crate) fn resident_opaque_shadow_families(
         &self,
         families: &mut Vec<Vec<(usize, AssetId<Mesh>, f32)>>,
+        compact_sources_only: bool,
     ) {
         let mut previous = None;
         let mut count = 0;
@@ -596,12 +597,18 @@ impl MeshStream {
             let levels = &mut families[count];
             levels.clear();
             self.collect_resident_shadow_levels(tier.slot, levels);
-            levels.retain(|(_, mesh, _)| self.compact_shadow_source_generation(*mesh).is_some());
+            if compact_sources_only {
+                levels.retain(|(_, mesh, _)| self.compact_shadow_source_generation(*mesh).is_some());
+            }
             if levels.len() >= 2 {
                 count += 1;
             }
         }
         families.truncate(count);
+    }
+
+    pub(crate) fn stock_meshes_pending(&self) -> bool {
+        !self.jobs.is_empty()
     }
 
     pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {
@@ -1037,7 +1044,10 @@ impl MeshStream {
             coverage_changed |= main_changed;
             // Projection can change admission priority without withdrawing any
             // representation or changing the requested tier.
-            if main_changed || old.is_none_or(|demand| demand.level() != level || demand.spatial != next.spatial) {
+            if main_changed
+                || old
+                    .is_none_or(|demand| demand.level() != level || demand.spatial != next.spatial)
+            {
                 changes.push((slot, level));
             }
         }
@@ -1831,6 +1841,8 @@ pub fn update(
     mut projected: ResMut<PlacementDemand>,
     mut forest: Option<ResMut<crate::stream::forest_projection::ForestProjectionCache>>,
     mut textures: Option<ResMut<crate::texture::TextureStream>>,
+    mut color_lods: Option<ResMut<bevy::pbr::StaticColorLods>>,
+    device: Option<Res<RenderDevice>>,
     mut geometry: ResMut<MeshStream>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
@@ -1839,6 +1851,14 @@ pub fn update(
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.geometry").entered();
+    let color_lods = color_lods.as_deref_mut().filter(|_| {
+        device.as_ref().is_some_and(|device| {
+            device.features().contains(WgpuFeatures::IMMEDIATES)
+                && device.limits().max_immediate_size >= 8
+                && !bevy::render::storage_buffers_are_unsupported(&device.limits())
+        })
+    });
+    let mut color_lods = color_lods;
     geometry.frame += 1;
     let mut budget = FrameBudget::new(geometry.schedule_budget, Instant::now);
     if let Err(err) = geometry.collect_if_changed(&projected).and_then(|()| {
@@ -1881,11 +1901,13 @@ pub fn update(
         exit.write(AppExit::error());
         return;
     }
-    if let Err(err) = stream.bind_geometry(
+    if let Err(err) = stream.bind_geometry_with_color(
         &mut geometry,
         &projected,
         textures.as_deref(),
         &mut commands,
+        color_lods.as_deref_mut(),
+        Instant::now,
     ) {
         error!("mesh draw LOD trace: {err}");
         exit.write(AppExit::error());
@@ -1900,11 +1922,13 @@ pub fn update(
         forest.as_deref_mut(),
         textures.as_deref_mut(),
     ) && let Err(err) = geometry.collect_if_changed(&projected).and_then(|()| {
-        stream.bind_geometry(
+        stream.bind_geometry_with_color(
             &mut geometry,
             &projected,
             textures.as_deref(),
             &mut commands,
+            color_lods.as_deref_mut(),
+            Instant::now,
         )
     }) {
         error!("mesh streaming recovery: {err}");

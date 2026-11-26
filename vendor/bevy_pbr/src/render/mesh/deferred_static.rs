@@ -1,8 +1,15 @@
 //! Record ordinary static G-buffer draws from the current prepared phase.
 pub(crate) mod gpu_scene;
+mod color_lods;
 
+pub use color_lods::{StaticColorLod, StaticColorLods};
 pub use gpu_scene::StaticGpuSceneBudget;
-pub(crate) use gpu_scene::{StaticGpuSceneEnabled, install};
+pub(crate) use gpu_scene::{StaticColorSceneEnabled, StaticGpuSceneEnabled};
+
+pub(crate) fn install(app: &mut bevy_app::App) {
+    color_lods::install(app);
+    gpu_scene::install(app);
+}
 
 use super::*;
 use crate::{

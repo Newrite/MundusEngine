@@ -650,6 +650,55 @@ fn held_placement_demand_folds_in_an_admitted_page_and_rebuilds_on_removal() {
 }
 
 #[test]
+fn warm_placement_demand_keeps_resource_priorities_across_camera_reversals() {
+    use crate::{stream::PlacementDemand, texture::TextureView};
+
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let space = fixture.source.space().id.clone();
+    let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+    stream.static_mesh_batch_spatial_lod = true;
+    stream
+        .resident
+        .get_mut(&space)
+        .unwrap()
+        .pages
+        .as_mut()
+        .unwrap()
+        .main_ready_once = true;
+
+    let pose = Transform::from_xyz(20., 8., 28.);
+    let viewport = UVec2::new(900, 600);
+    let view = |pose| TextureView::main(pose, viewport);
+    let turn = pose.with_rotation(Quat::from_rotation_y(std::f32::consts::PI));
+    let mut demand = PlacementDemand::default();
+    assert!(demand.collect(&stream, &space, &view(pose), None, false, None));
+    let meshes = demand.meshes.clone();
+    let textures = demand.textures.clone();
+    let aggregate = demand.aggregate_revision;
+    let binding_view = demand.binding_view_revision;
+    assert!(
+        meshes
+            .values()
+            .any(|demand| demand.main_room().unwrap() > 0)
+    );
+
+    for (offset, pose) in [turn, pose, turn, pose].into_iter().enumerate() {
+        demand.application_frame = offset as u32 * 5 + 5;
+        assert!(demand.collect(&stream, &space, &view(pose), None, false, None));
+        assert_eq!(demand.aggregate_revision, aggregate);
+        assert_eq!(demand.meshes, meshes);
+        assert_eq!(demand.textures, textures);
+    }
+    assert_eq!(demand.binding_view_revision, binding_view + 4);
+
+    let moved = pose.with_translation(Vec3::new(500., 500., 500.));
+    assert!(demand.collect(&stream, &space, &view(moved), None, false, None));
+    assert_eq!(demand.aggregate_revision, aggregate + 1);
+    assert_ne!(demand.meshes, meshes);
+}
+
+#[test]
 fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
     use crate::stream::PlacementDemand;
     use crate::stream::forest_projection::{ForestProjectionPass, ForestResidualProjection};

@@ -1,4 +1,5 @@
 //! Main-view visibility and indirect commands over the existing static model pages.
+use super::color_lods::{self, ColorLodPipeline, ExtractedColorLods};
 use super::*;
 use bevy_app::App;
 use bevy_ecs::entity::EntityHashMap;
@@ -19,6 +20,7 @@ use bytemuck::{Pod, Zeroable};
 pub struct StaticGpuSceneBudget(pub Arc<DedicatedGpuBudget>);
 
 const ROW_LOCATION: u32 = 8;
+const VISIBLE_ROW_BYTES: u64 = 3 * size_of::<u32>() as u64;
 const WORKGROUP_SIZE: u32 = 64;
 const ARG_BYTES: u64 = size_of::<DrawIndexedIndirectArgs>() as u64;
 const COUNT_BYTES: u64 = 5 * size_of::<u32>() as u64;
@@ -34,14 +36,19 @@ struct CullJob {
     first_index: u32,
     base_vertex: i32,
     test_frustum: u32,
+    bindings: [u32; 2],
+    _pad: [u32; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct RunKey {
     page: BufferId,
-    pipeline: CachedRenderPipelineId,
+    pipeline: Option<CachedRenderPipelineId>,
+    direct: Option<CachedRenderPipelineId>,
     material: u32,
     model: BindGroupId,
+    metadata: Option<MeshSlabId>,
+    phase: usize,
     // Growing a slab replaces its buffer while preserving its ID and offsets.
     vertex: MeshSlabId,
     index: MeshSlabId,
@@ -71,6 +78,7 @@ struct QueuedPlacement {
 struct Member {
     queued: QueuedPlacement,
     target: Option<AssetId<Mesh>>,
+    target_material: Option<AssetId<StandardMaterial>>,
     slot: Option<JobSlot>,
     waiting: Option<CachedRenderPipelineId>,
 }
@@ -78,6 +86,7 @@ struct Member {
 struct Run {
     model_page: Buffer,
     model: BindGroup,
+    color_model: Option<(BufferId, Arc<BindGroup>)>,
     members: MainEntityHashSet,
     owners: usize,
     jobs: Vec<CullJob>,
@@ -87,6 +96,7 @@ struct Run {
     changed_visibility: Option<core::ops::Range<usize>>,
     gpu: Option<RunGpu>,
     active: bool,
+    direct_ready: bool,
 }
 
 struct RunGpu {
@@ -109,16 +119,19 @@ struct PhaseScene {
     phase_id: Option<u64>,
     members: MainEntityHashMap<Member>,
     meshes: HashMap<AssetId<Mesh>, MainEntityHashSet>,
+    materials: HashMap<AssetId<StandardMaterial>, MainEntityHashSet>,
     waiting: HashMap<CachedRenderPipelineId, MainEntityHashSet>,
     runs: alloc::collections::BTreeMap<RunKey, Run>,
     fallback: MainEntityHashSet,
     dirty: MainEntityHashSet,
     dependency_changes: MainEntityHashSet,
+    pending_lods: MainEntityHashSet,
 }
 
 #[derive(Default)]
 struct ViewScene {
     active: bool,
+    indirect_runs: usize,
     phases: [PhaseScene; 2],
     rows: HashMap<BufferId, VisibleRows>,
     view_buffer: Option<BufferId>,
@@ -131,10 +144,14 @@ pub(crate) struct StaticGpuSceneEnabled {
 }
 
 #[derive(Resource)]
+pub(crate) struct StaticColorSceneEnabled;
+
+#[derive(Resource)]
 struct StaticGpuScene {
-    layout: BindGroupLayoutDescriptor,
-    compute: CachedComputePipelineId,
+    compute: Option<(BindGroupLayoutDescriptor, CachedComputePipelineId)>,
+    direct: bool,
     variants: HashMap<CachedRenderPipelineId, Option<CachedRenderPipelineId>>,
+    direct_variants: HashMap<CachedRenderPipelineId, Option<CachedRenderPipelineId>>,
     views: EntityHashMap<ViewScene>,
     statistics: bool,
 }
@@ -150,16 +167,27 @@ impl<'w> Candidate<'w> {
         sources: &DrawSources<'w>,
         entity: MainEntity,
         source: AssetId<Mesh>,
-        pipeline: CachedRenderPipelineId,
+        pipeline: Option<CachedRenderPipelineId>,
+        direct: Option<CachedRenderPipelineId>,
+        phase: usize,
         geometry: &IndexedGeometry,
+        selected: Option<ColorLodPipeline>,
     ) -> Option<Self> {
         let model = sources.models.stock_rigid_model(entity, source)?;
+        let metadata = if selected.is_some() {
+            geometry.decode(sources.allocator)?
+        } else {
+            None
+        };
         Some(Self {
             key: RunKey {
                 page: model.buffer.id(),
                 pipeline,
-                material: model.material_group.0,
+                direct,
+                material: selected.map_or(model.material_group.0, |chosen| chosen.material.group.0),
                 model: model.binding.id(),
+                metadata: metadata.map(|(slab, _)| slab),
+                phase,
                 vertex: geometry.vertex,
                 index: geometry.index,
                 index_width: if geometry.format == IndexFormat::Uint16 {
@@ -171,6 +199,10 @@ impl<'w> Candidate<'w> {
             job: CullJob {
                 first_row: model.range.start,
                 row_count: model.range.end - model.range.start,
+                bindings: [
+                    selected.map_or(u32::MAX, |chosen| u32::from(chosen.material.slot.0)),
+                    metadata.map_or(u32::MAX, |(_, index)| index),
+                ],
                 ..geometry.job
             },
             page: model.buffer,
@@ -179,6 +211,8 @@ impl<'w> Candidate<'w> {
     }
 }
 struct IndexedGeometry {
+    mesh: AssetId<Mesh>,
+    decode: bool,
     vertex: MeshSlabId,
     index: MeshSlabId,
     format: IndexFormat,
@@ -212,11 +246,24 @@ impl IndexedGeometry {
             job.test_frustum = 1;
         }
         Some(Self {
+            mesh: geometry.id,
+            decode: static_instances::needs_vertex_decode_metadata(
+                mesh.layout.0.get_attribute_compression(),
+            ),
             vertex: slabs.vertex_slab_id,
             index: slabs.index_slab_id?,
             format: indexed.index_format,
             job,
         })
+    }
+
+    fn decode(&self, allocator: &MeshAllocator) -> Option<Option<(MeshSlabId, u32)>> {
+        if !self.decode {
+            return Some(None);
+        }
+        let slab = allocator.mesh_slabs(&self.mesh)?.metadata_slab_id?;
+        let slice = allocator.mesh_metadata_slice(&self.mesh)?;
+        Some(Some((slab, slice.range.start)))
     }
 }
 
@@ -254,25 +301,32 @@ fn initialize(
 ) {
     let limits = device.limits();
     let mode = std::env::var_os("MUNDUS_STATIC_GPU_SCENE");
-    if mode.as_deref() == Some(std::ffi::OsStr::new("direct"))
-        || !device.features().contains(
+    let force_direct = mode.as_deref() == Some(std::ffi::OsStr::new("direct"));
+    let indirect = !force_direct
+        && device.features().contains(
             WgpuFeatures::INDIRECT_FIRST_INSTANCE
                 | WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT
                 | WgpuFeatures::IMMEDIATES,
         )
-        || !adapter
+        && adapter
             .get_downlevel_capabilities()
             .flags
             .contains(DownlevelFlags::COMPUTE_SHADERS | DownlevelFlags::INDIRECT_EXECUTION)
-        || limits.max_storage_buffers_per_shader_stage < 5
-        || limits.max_compute_workgroup_size_x < WORKGROUP_SIZE
-        || limits.max_compute_invocations_per_workgroup < WORKGROUP_SIZE
-        || limits.max_compute_workgroups_per_dimension == 0
-        || limits.max_immediate_size < 4
-        || limits.max_vertex_attributes <= ROW_LOCATION
-        || limits.max_vertex_buffers < 2
-    {
+        && limits.max_storage_buffers_per_shader_stage >= 5
+        && limits.max_compute_workgroup_size_x >= WORKGROUP_SIZE
+        && limits.max_compute_invocations_per_workgroup >= WORKGROUP_SIZE
+        && limits.max_compute_workgroups_per_dimension != 0
+        && limits.max_immediate_size >= 4
+        && limits.max_vertex_attributes > ROW_LOCATION
+        && limits.max_vertex_buffers >= 2;
+    let direct = device.features().contains(WgpuFeatures::IMMEDIATES)
+        && limits.max_immediate_size >= 8
+        && !bevy_render::storage_buffers_are_unsupported(&limits);
+    if !indirect {
         commands.remove_resource::<StaticGpuSceneEnabled>();
+    }
+    if !indirect && !direct {
+        commands.remove_resource::<StaticColorSceneEnabled>();
         commands.remove_resource::<StaticGpuScene>();
         return;
     }
@@ -280,46 +334,53 @@ fn initialize(
         storage_buffer, storage_buffer_read_only, storage_buffer_read_only_sized,
         storage_buffer_sized, uniform_buffer,
     };
-    let layout = BindGroupLayoutDescriptor::new(
-        "static GPU scene culling",
-        &BindGroupLayoutEntries::sequential(
-            ShaderStages::COMPUTE,
-            (
-                storage_buffer_read_only::<MeshUniform>(false),
-                storage_buffer_read_only_sized(
-                    false,
-                    core::num::NonZeroU64::new(size_of::<CullJob>() as u64),
-                ),
-                storage_buffer_sized(false, core::num::NonZeroU64::new(ARG_BYTES)),
-                storage_buffer::<u32>(false),
-                storage_buffer::<u32>(false),
-                uniform_buffer::<ViewUniform>(true),
-            ),
-        ),
-    );
     let statistics =
         tracing::enabled!(target: "bevy_core_pipeline::gbuffer_work", tracing::Level::DEBUG);
-    let compute = cache.queue_compute_pipeline(ComputePipelineDescriptor {
-        label: Some("static GPU scene culling".into()),
-        layout: vec![layout.clone()],
-        immediate_size: 4,
-        shader: load_embedded_asset!(server.as_ref(), "static_gpu_scene.wesl"),
-        shader_defs: statistics
-            .then(|| "STATIC_SCENE_STATISTICS".into())
-            .into_iter()
-            .collect(),
-        entry_point: Some("cull".into()),
-        zero_initialize_workgroup_memory: true,
-        ..default()
+    let compute = indirect.then(|| {
+        let layout = BindGroupLayoutDescriptor::new(
+            "static GPU scene culling",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (
+                    storage_buffer_read_only::<MeshUniform>(false),
+                    storage_buffer_read_only_sized(
+                        false,
+                        core::num::NonZeroU64::new(size_of::<CullJob>() as u64),
+                    ),
+                    storage_buffer_sized(false, core::num::NonZeroU64::new(ARG_BYTES)),
+                    storage_buffer_sized(false, core::num::NonZeroU64::new(VISIBLE_ROW_BYTES)),
+                    storage_buffer::<u32>(false),
+                    uniform_buffer::<ViewUniform>(true),
+                ),
+            ),
+        );
+        let compute = cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("static GPU scene culling".into()),
+            layout: vec![layout.clone()],
+            immediate_size: 4,
+            shader: load_embedded_asset!(server.as_ref(), "static_gpu_scene.wesl"),
+            shader_defs: statistics
+                .then(|| "STATIC_SCENE_STATISTICS".into())
+                .into_iter()
+                .collect(),
+            entry_point: Some("cull".into()),
+            zero_initialize_workgroup_memory: true,
+            ..default()
+        });
+        (layout, compute)
     });
     meshes.track_changes();
-    commands.insert_resource(StaticGpuSceneEnabled {
-        split_shadow_encoders: mode.as_deref() == Some(std::ffi::OsStr::new("split-encoders")),
-    });
+    if indirect {
+        commands.insert_resource(StaticGpuSceneEnabled {
+            split_shadow_encoders: mode.as_deref() == Some(std::ffi::OsStr::new("split-encoders")),
+        });
+    }
+    commands.insert_resource(StaticColorSceneEnabled);
     commands.insert_resource(StaticGpuScene {
-        layout,
         compute,
+        direct,
         variants: HashMap::default(),
+        direct_variants: HashMap::default(),
         views: default(),
         statistics,
     });
@@ -330,6 +391,7 @@ fn variant(
     variants: &mut HashMap<CachedRenderPipelineId, Option<CachedRenderPipelineId>>,
     shader: &Handle<Shader>,
     stock: CachedRenderPipelineId,
+    direct: bool,
 ) -> Variant {
     // Wait for the stock descriptor to leave the pending queue before inspecting it.
     if cache.get_render_pipeline(stock).is_none() {
@@ -349,17 +411,36 @@ fn variant(
             return None;
         }
         let mut desc = desc.clone();
-        desc.label = Some("static scene G-buffer".into());
-        desc.vertex.shader_defs.push("STATIC_SCENE_ROWS".into());
-        desc.vertex.buffers.push(bevy_mesh::VertexBufferLayout {
-            array_stride: 4,
-            step_mode: VertexStepMode::Instance,
-            attributes: vec![VertexAttribute {
-                format: VertexFormat::Uint32,
-                offset: 0,
-                shader_location: ROW_LOCATION,
-            }],
-        });
+        let capability = if direct {
+            "STATIC_COLOR_LOD"
+        } else {
+            "STATIC_SCENE_ROWS"
+        };
+        desc.label = Some(
+            if direct {
+                "direct static LOD"
+            } else {
+                "static scene G-buffer"
+            }
+            .into(),
+        );
+        desc.vertex.shader_defs.push(capability.into());
+        if let Some(fragment) = &mut desc.fragment {
+            fragment.shader_defs.push(capability.into());
+        }
+        if direct {
+            desc.immediate_size = 8;
+        } else {
+            desc.vertex.buffers.push(bevy_mesh::VertexBufferLayout {
+                array_stride: VISIBLE_ROW_BYTES,
+                step_mode: VertexStepMode::Instance,
+                attributes: vec![VertexAttribute {
+                    format: VertexFormat::Uint32x3,
+                    offset: 0,
+                    shader_location: ROW_LOCATION,
+                }],
+            });
+        }
         Some(cache.queue_render_pipeline(desc))
     });
     match variant {
@@ -378,6 +459,8 @@ struct PhaseChanges {
     lod: usize,
     mesh: usize,
     pipeline: usize,
+    prepared_lods: usize,
+    material_lods: usize,
 }
 
 type SceneCameras = QueryState<(Entity, &'static ExtractedView), With<MainViewMeshLodCamera>>;
@@ -403,22 +486,34 @@ fn prepare(world: &mut World, mut cameras: Local<Option<SceneCameras>>) {
         for (eye, retained) in cameras {
             let start = scene.statistics.then(bevy_platform::time::Instant::now);
             let view = scene.views.entry(eye).or_default();
+            let mut color_pipelines = HashMap::default();
+            let mut pipelines = ScenePipelines {
+                indirect: scene.compute.is_some().then_some(&mut scene.variants),
+                direct: scene.direct.then_some(&mut scene.direct_variants),
+            };
             let opaque = update_phase::<Opaque3dDeferred>(
-                world, eye, retained, &mut view.phases[0], &mut scene.variants, retain_hidden,
+                world, eye, retained, &mut view.phases[0], &mut pipelines,
+                &mut color_pipelines, retain_hidden, scene.statistics,
             );
             let mask = update_phase::<AlphaMask3dDeferred>(
-                world, eye, retained, &mut view.phases[1], &mut scene.variants, retain_hidden,
+                world, eye, retained, &mut view.phases[1], &mut pipelines,
+                &mut color_pipelines, retain_hidden, scene.statistics,
             );
             let affected = opaque.affected + mask.affected;
             let updated = start.map(|start| start.elapsed().as_micros() as u64);
-            let cache = world.resource::<PipelineCache>();
-            view.prepare(
-                world,
-                eye,
-                &cache.get_bind_group_layout(&scene.layout),
-                cache.get_compute_pipeline(scene.compute).is_some(),
-                scene.statistics,
-            );
+            world.resource_scope(|world, mut models: Mut<StaticMeshInstanceBuffers>| {
+                let cache = world.resource::<PipelineCache>();
+                view.prepare(
+                    world,
+                    &mut models,
+                    eye,
+                    scene.compute.as_ref().and_then(|(layout, compute)| {
+                        cache.get_compute_pipeline(*compute)?;
+                        Some(cache.get_bind_group_layout(layout))
+                    }).as_ref(),
+                    scene.statistics,
+                );
+            });
             if let Some(start) = start {
                 tracing::debug!(target: "bevy_core_pipeline::gbuffer_work",
                     frame = world.resource::<FrameCount>().0, view = ?eye,
@@ -430,10 +525,30 @@ fn prepare(world: &mut World, mut cameras: Local<Option<SceneCameras>>) {
                     lod = opaque.lod + mask.lod,
                     mesh = opaque.mesh + mask.mesh,
                     pipeline = opaque.pipeline + mask.pipeline,
+                    prepared_lods = opaque.prepared_lods + mask.prepared_lods,
+                    material_lods = opaque.material_lods + mask.material_lods,
                     "static GPU scene preparation");
             }
         }
     });
+}
+
+type ColorPipelines = HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>), Option<ColorLodPipeline>>;
+
+type PipelineVariants = HashMap<CachedRenderPipelineId, Option<CachedRenderPipelineId>>;
+
+struct ScenePipelines<'a> {
+    indirect: Option<&'a mut PipelineVariants>,
+    direct: Option<&'a mut PipelineVariants>,
+}
+
+impl Variant {
+    fn id(&self) -> Option<CachedRenderPipelineId> {
+        match *self {
+            Variant::Ready(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 fn update_phase<P: StaticDeferredPhase>(
@@ -441,8 +556,10 @@ fn update_phase<P: StaticDeferredPhase>(
     eye: Entity,
     retained: RetainedViewEntity,
     scene: &mut PhaseScene,
-    variants: &mut HashMap<CachedRenderPipelineId, Option<CachedRenderPipelineId>>,
+    pipelines: &mut ScenePipelines<'_>,
+    color_pipelines: &mut ColorPipelines,
     retain_hidden: bool,
+    statistics: bool,
 ) -> PhaseChanges {
     world.resource_scope(|world, mut phases: Mut<ViewBinnedRenderPhases<P>>| {
         let mut stats = PhaseChanges::default();
@@ -490,6 +607,21 @@ fn update_phase<P: StaticDeferredPhase>(
                     .inspect(|_| stats.lod += 1),
             );
         }
+        let color_lods = world.resource::<ExtractedColorLods>();
+        dependencies.extend(
+            color_lods
+                .changed
+                .iter()
+                .copied()
+                .filter(|id| scene.members.contains_key(id))
+                .inspect(|_| stats.lod += 1),
+        );
+        for material in &color_lods.materials {
+            if let Some(users) = scene.materials.get(material) {
+                dependencies.extend(users.iter().copied());
+            }
+        }
+        dependencies.extend(scene.pending_lods.drain());
         // The allocator also withdraws modified meshes that failed extraction.
         // Such a withdrawal has no RenderAssets publication event.
         let extracted = world.resource::<ExtractedAssets<RenderMesh>>();
@@ -506,7 +638,12 @@ fn update_phase<P: StaticDeferredPhase>(
         let cache = world.resource::<PipelineCache>();
         let shader = &world.resource::<PrepassPipeline>().default_prepass_shader;
         scene.waiting.retain(|&pipeline, users| {
-            if matches!(variant(cache, variants, shader, pipeline), Variant::Pending) {
+            if pipelines.indirect.as_deref_mut().is_some_and(|variants| {
+                matches!(
+                    variant(cache, variants, shader, pipeline, false),
+                    Variant::Pending
+                )
+            }) {
                 true
             } else {
                 stats.pipeline += users.len();
@@ -539,38 +676,98 @@ fn update_phase<P: StaticDeferredPhase>(
             if !invalidated && scene.reveal(entity, queued) {
                 continue;
             }
+            let selected = world
+                .resource::<ExtractedColorLods>()
+                .selections
+                .get(&entity)
+                .copied()
+                .filter(|lod| lod.source == source);
+            let color_pipeline = selected.and_then(|lod| {
+                *color_pipelines
+                    .entry((lod.mesh, lod.material))
+                    .or_insert_with(|| color_lods::specialize(world, eye, retained, lod))
+            });
+            let sources = DrawSources::new(world).expect("readable static scene sources");
+            let cache = world.resource::<PipelineCache>();
+            let shader = &world.resource::<PrepassPipeline>().default_prepass_shader;
             let main_lod = world
                 .get::<MainViewMeshLod>(queued.render)
                 .filter(|lod| lod.0.current(entity, source, sources.models));
-            let target = main_lod
-                .map(|lod| lod.0.target)
+            let target = selected
+                .map(|lod| lod.mesh)
+                .or_else(|| main_lod.map(|lod| lod.0.target))
                 .filter(|&target| target != source);
+            let target_material = selected.map(|lod| lod.material);
+            if let Some(lod) = selected
+                && color_pipeline.is_none()
+                && (sources.materials.get(lod.material.untyped()).is_none()
+                    || sources.meshes.get(lod.mesh).is_none())
+            {
+                scene.pending_lods.insert(entity);
+            }
             let mut waiting = None;
             let candidate = if sources.models.primary_claims(eye, entity) {
                 None
             } else {
-                let stock = queued.pipeline;
-                match variant(cache, variants, shader, stock) {
-                    Variant::Ready(pipeline) => geometry
-                        .entry((source, target))
+                let stock = color_pipeline.map_or(queued.pipeline, |chosen| chosen.stock);
+                let indirect = pipelines
+                    .indirect
+                    .as_deref_mut()
+                    .map_or(Variant::Unsupported, |variants| {
+                        variant(cache, variants, shader, stock, false)
+                    });
+                let direct = color_pipeline
+                    .and_then(|_| pipelines.direct.as_deref_mut())
+                    .map_or(Variant::Unsupported, |variants| {
+                        variant(cache, variants, shader, stock, true)
+                    });
+                if matches!(direct, Variant::Pending)
+                    || color_pipeline.is_some() && matches!(indirect, Variant::Pending)
+                {
+                    scene.pending_lods.insert(entity);
+                } else if matches!(indirect, Variant::Pending) {
+                    waiting = Some(stock);
+                }
+                if indirect.id().is_some() || direct.id().is_some() {
+                    let color_mesh = color_pipeline.and(selected).map(|lod| lod.mesh);
+                    let geometry_key = color_mesh
+                        .map_or((source, main_lod.map(|lod| lod.0.target)), |mesh| {
+                            (mesh, None)
+                        });
+                    geometry
+                        .entry(geometry_key)
                         .or_insert_with(|| {
-                            IndexedGeometry::new(
-                                &sources.geometry(source, main_lod)?,
-                                sources.allocator,
-                            )
+                            let geometry = if let Some(mesh) = color_mesh {
+                                ShadowDrawGeometry::get(mesh, sources.meshes, sources.allocator)
+                            } else {
+                                sources.geometry(source, main_lod)
+                            }?;
+                            IndexedGeometry::new(&geometry, sources.allocator)
                         })
                         .as_ref()
                         .and_then(|geometry| {
-                            Candidate::resolve(&sources, entity, source, pipeline, geometry)
-                        }),
-                    Variant::Pending => {
-                        waiting = Some(stock);
-                        None
-                    }
-                    Variant::Unsupported => None,
+                            Candidate::resolve(
+                                &sources,
+                                entity,
+                                source,
+                                indirect.id(),
+                                direct.id(),
+                                color_pipeline.map_or(P::INDEX, |lod| lod.phase),
+                                geometry,
+                                color_pipeline,
+                            )
+                        })
+                } else {
+                    None
                 }
             };
-            scene.update(entity, queued, target, waiting, candidate);
+            if statistics && candidate.is_some() && color_pipeline.is_some() {
+                stats.prepared_lods += 1;
+                stats.material_lods += usize::from(target_material.is_some_and(|target| {
+                    sources.material_instances.mesh_material(entity) != Some(target.untyped())
+                }));
+            }
+            scene.update(entity, queued, target, target_material, waiting, candidate);
         }
         scene.dirty = changed;
         dependencies.clear();
@@ -651,6 +848,9 @@ impl PhaseScene {
         if let Some(target) = old.target {
             forget(&mut self.meshes, target, entity);
         }
+        if let Some(material) = old.target_material {
+            forget(&mut self.materials, material, entity);
+        }
         if let Some(waiting) = old.waiting {
             forget(&mut self.waiting, waiting, entity);
         }
@@ -677,6 +877,7 @@ impl PhaseScene {
         entity: MainEntity,
         queued: QueuedPlacement,
         target: Option<AssetId<Mesh>>,
+        target_material: Option<AssetId<StandardMaterial>>,
         waiting: Option<CachedRenderPipelineId>,
         candidate: Option<Candidate<'_>>,
     ) {
@@ -693,6 +894,15 @@ impl PhaseScene {
             self.meshes.entry(source).or_default().insert(entity);
             if let Some(target) = target {
                 self.meshes.entry(target).or_default().insert(entity);
+            }
+        }
+        let old_material = old.and_then(|old| old.target_material);
+        if old_material != target_material {
+            if let Some(material) = old_material {
+                forget(&mut self.materials, material, entity);
+            }
+            if let Some(material) = target_material {
+                self.materials.entry(material).or_default().insert(entity);
             }
         }
         let old_waiting = old.and_then(|old| old.waiting);
@@ -738,6 +948,7 @@ impl PhaseScene {
             Member {
                 queued,
                 target,
+                target_material,
                 slot,
                 waiting,
             },
@@ -750,6 +961,7 @@ impl Run {
         Self {
             model_page: candidate.page.clone(),
             model: candidate.model.clone(),
+            color_model: None,
             members: default(),
             owners: 0,
             jobs: Vec::new(),
@@ -759,6 +971,7 @@ impl Run {
             changed_visibility: None,
             gpu: None,
             active: false,
+            direct_ready: false,
         }
     }
 
@@ -862,7 +1075,7 @@ impl VisibleRows {
     fn allocate(device: &RenderDevice, budget: &DedicatedGpuBudget, page: &Buffer) -> Option<Self> {
         // The existing page allocator owns disjoint model intervals. Their
         // physical offsets are also disjoint destinations in the view output.
-        let size = page.size() / StaticMeshInstances::instance_stride() * 4;
+        let size = page.size() / StaticMeshInstances::instance_stride() * VISIBLE_ROW_BYTES;
         if size == 0 || size > storage_limit(device) {
             return None;
         }
@@ -893,48 +1106,45 @@ impl ViewScene {
     fn prepare(
         &mut self,
         world: &World,
+        models: &mut StaticMeshInstanceBuffers,
         eye: Entity,
-        layout: &BindGroupLayout,
-        pipeline_ready: bool,
+        layout: Option<&BindGroupLayout>,
         statistics: bool,
     ) {
         self.active = false;
-        let Some(budget) = world.get_resource::<StaticGpuSceneBudget>() else {
-            return;
-        };
-        if budget.0.pressure() > 0 {
+        self.indirect_runs = 0;
+        let budget = world.get_resource::<StaticGpuSceneBudget>();
+        let pressure = budget.is_some_and(|budget| budget.0.pressure() > 0);
+        if pressure {
             self.rows.clear();
             for phase in &mut self.phases {
                 for run in phase.runs.values_mut() {
                     run.gpu = None;
                 }
             }
-            return;
         }
-        if !pipeline_ready
-            || world.get_resource::<StockPlanarLods>().is_some_and(|lods| {
-                lods.phase::<Opaque3dDeferred>(eye).is_some()
-                    || lods.phase::<AlphaMask3dDeferred>(eye).is_some()
-            })
-        {
+        if world.get_resource::<StockPlanarLods>().is_some_and(|lods| {
+            lods.phase::<Opaque3dDeferred>(eye).is_some()
+                || lods.phase::<AlphaMask3dDeferred>(eye).is_some()
+        }) {
             return;
         }
         let Some(offset) = world.get::<ViewUniformOffset>(eye) else {
             return;
         };
         let uniforms = &world.resource::<view::ViewUniforms>().uniforms;
-        let Some(uniform) = uniforms.buffer() else {
-            return;
-        };
-        let Some(binding) = uniforms.binding() else {
-            return;
-        };
-        let changed_view_buffer = self.view_buffer != Some(uniform.id());
-        self.view_buffer = Some(uniform.id());
+        let view_buffer = uniforms.buffer().map(Buffer::id);
+        let changed_view_buffer = self.view_buffer != view_buffer;
+        self.view_buffer = view_buffer;
         self.view_offset = offset.offset;
+        let compute = layout
+            .zip(budget)
+            .zip(uniforms.binding())
+            .filter(|_| !pressure);
         let device = world.resource::<RenderDevice>();
         let queue = world.resource::<RenderQueue>();
         let cache = world.resource::<PipelineCache>();
+        let pipeline = world.resource::<MeshPipeline>();
         let allocators = world.resource::<MaterialBindGroupAllocators>();
         let mut pages_in_use = HashSet::<BufferId>::default();
         let allocator = world.resource::<MeshAllocator>();
@@ -944,14 +1154,46 @@ impl ViewScene {
             for (key, run) in &mut phase.runs {
                 pages_in_use.insert(key.page);
                 run.active = false;
+                run.direct_ready = false;
                 if changed_view_buffer && let Some(gpu) = &mut run.gpu {
                     gpu.bind_group = None;
                 }
                 if run.members.is_empty()
                     || material_group(allocators, key.material).is_none()
-                    || cache.get_render_pipeline(key.pipeline).is_none()
                     || allocator.buffer_for_slab(key.vertex).is_none()
                     || allocator.buffer_for_slab(key.index).is_none()
+                {
+                    continue;
+                }
+                if let Some(metadata_slab) = key.metadata {
+                    let Some(metadata) = allocator.buffer_for_slab(metadata_slab) else {
+                        continue;
+                    };
+                    if run
+                        .color_model
+                        .as_ref()
+                        .is_none_or(|(id, _)| *id != metadata.id())
+                    {
+                        let binding = models.bind_model_metadata(
+                            pipeline,
+                            device,
+                            cache,
+                            &run.model_page,
+                            metadata,
+                        );
+                        run.color_model = Some((metadata.id(), binding));
+                    }
+                }
+                run.direct_ready = key
+                    .direct
+                    .is_some_and(|id| cache.get_render_pipeline(id).is_some());
+                self.active |= run.direct_ready;
+                let Some(((layout, budget), binding)) = &compute else {
+                    continue;
+                };
+                if key
+                    .pipeline
+                    .is_none_or(|id| cache.get_render_pipeline(id).is_none())
                 {
                     continue;
                 }
@@ -1032,6 +1274,7 @@ impl ViewScene {
             }
         }
         self.rows.retain(|id, _| pages_in_use.contains(id));
+        self.indirect_runs = runs;
         if runs != 0 {
             bytes += self.rows.values().map(|row| row.buffer.size()).sum::<u64>();
             tracing::debug!(target: "bevy_core_pipeline::gbuffer_work",
@@ -1052,12 +1295,15 @@ pub(super) fn encode(world: &World, eye: Entity, context: &mut RenderContext) {
     let Some(scene) = world.get_resource::<StaticGpuScene>() else {
         return;
     };
-    let Some(view) = scene.views.get(&eye).filter(|view| view.active) else {
+    let Some(view) = scene.views.get(&eye).filter(|view| view.indirect_runs != 0) else {
+        return;
+    };
+    let Some((_, compute)) = &scene.compute else {
         return;
     };
     let Some(pipeline) = world
         .resource::<PipelineCache>()
-        .get_compute_pipeline(scene.compute)
+        .get_compute_pipeline(*compute)
     else {
         return;
     };
@@ -1101,7 +1347,7 @@ pub(super) fn encode(world: &World, eye: Entity, context: &mut RenderContext) {
         let readback = buffer(
             device,
             "static scene counts readback",
-            view.active_runs().count() as u64 * 16,
+            view.indirect_runs as u64 * 16,
             BufferUsages::COPY_DST | BufferUsages::MAP_READ,
         );
         for (index, run) in view.active_runs().enumerate() {
@@ -1146,47 +1392,89 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
     let Some(view) = scene else {
         return phase.render_external(pass, world, eye, phase.external_entities());
     };
-    let scene = &view.phases[P::INDEX];
     let cache = world.resource::<PipelineCache>();
     let allocators = world.resource::<MaterialBindGroupAllocators>();
     let allocator = world.resource::<MeshAllocator>();
-    for (key, run) in &scene.runs {
-        if !run.active {
-            continue;
+    let statistics =
+        tracing::enabled!(target: "bevy_core_pipeline::gbuffer_work", tracing::Level::DEBUG);
+    let mut cross_phase_members = 0;
+    for (owner_phase, scene) in view.phases.iter().enumerate() {
+        for (key, run) in &scene.runs {
+            if key.phase != P::INDEX {
+                continue;
+            }
+            let pipeline = if run.active {
+                key.pipeline
+            } else {
+                key.direct.filter(|_| run.direct_ready)
+            };
+            let Some(pipeline) = pipeline else {
+                continue;
+            };
+            if statistics && owner_phase != P::INDEX {
+                cross_phase_members += run.members.len();
+            }
+            let material =
+                material_group(allocators, key.material).expect("prepared static scene material");
+            pass.set_item_pipeline(
+                pipeline,
+                cache
+                    .get_render_pipeline(pipeline)
+                    .expect("prepared static scene pipeline"),
+            );
+            pass.set_bind_group(0, bindings.group, &bindings.offsets[..bindings.count]);
+            pass.set_bind_group(1, bindings.empty, &[]);
+            let model = run
+                .color_model
+                .as_ref()
+                .map_or(&run.model, |(_, binding)| binding);
+            pass.set_bind_group(2, model, &[]);
+            pass.set_bind_group(3, material, &[]);
+            let vertex = allocator
+                .buffer_for_slab(key.vertex)
+                .expect("prepared vertex slab");
+            let index = allocator
+                .buffer_for_slab(key.index)
+                .expect("prepared index slab");
+            pass.set_vertex_buffer(0, vertex.slice(..));
+            let format = if key.index_width == 2 {
+                IndexFormat::Uint16
+            } else {
+                IndexFormat::Uint32
+            };
+            pass.set_index_buffer(index.slice(..), format);
+            if run.active {
+                let gpu = run.gpu.as_ref().expect("active static scene run");
+                pass.set_vertex_buffer(1, view.rows[&key.page].buffer.slice(..));
+                pass.multi_draw_indexed_indirect_count(
+                    &gpu.args,
+                    0,
+                    &gpu.counts,
+                    0,
+                    run.members.len() as u32,
+                );
+            } else {
+                for entity in &run.members {
+                    let slot = scene.members[entity].slot.expect("member owns a run job");
+                    let job = run.jobs[slot.index as usize];
+                    pass.set_immediates(0, bytemuck::bytes_of(&job.bindings));
+                    pass.draw_indexed(
+                        job.first_index..job.first_index + job.index_count,
+                        job.base_vertex,
+                        job.first_row..job.first_row + job.row_count,
+                    );
+                }
+            }
         }
-        let gpu = run.gpu.as_ref().expect("active static scene run");
-        let pipeline = cache
-            .get_render_pipeline(key.pipeline)
-            .expect("prepared static scene pipeline");
-        let material =
-            material_group(allocators, key.material).expect("prepared static scene material");
-        pass.set_item_pipeline(key.pipeline, pipeline);
-        pass.set_bind_group(0, bindings.group, &bindings.offsets[..bindings.count]);
-        pass.set_bind_group(1, bindings.empty, &[]);
-        pass.set_bind_group(2, &run.model, &[]);
-        pass.set_bind_group(3, material, &[]);
-        let vertex = allocator
-            .buffer_for_slab(key.vertex)
-            .expect("prepared vertex slab");
-        let index = allocator
-            .buffer_for_slab(key.index)
-            .expect("prepared index slab");
-        pass.set_vertex_buffer(0, vertex.slice(..));
-        pass.set_vertex_buffer(1, view.rows[&key.page].buffer.slice(..));
-        let format = if key.index_width == 2 {
-            IndexFormat::Uint16
-        } else {
-            IndexFormat::Uint32
-        };
-        pass.set_index_buffer(index.slice(..), format);
-        pass.multi_draw_indexed_indirect_count(
-            &gpu.args,
-            0,
-            &gpu.counts,
-            0,
-            run.members.len() as u32,
+    }
+    if cross_phase_members > 0 {
+        tracing::debug!(target: "bevy_core_pipeline::gbuffer_work",
+            frame = world.resource::<FrameCount>().0, view = ?eye,
+            phase = core::any::type_name::<P>(), cross_phase_members,
+            "static color LOD submissions",
         );
     }
+    let scene = &view.phases[P::INDEX];
     phase.render_external(
         pass,
         world,
@@ -1195,7 +1483,7 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
             scene
                 .runs
                 .values()
-                .filter(|run| !run.active)
+                .filter(|run| !run.active && !run.direct_ready)
                 .flat_map(|run| run.members.iter().copied()),
         ),
     )

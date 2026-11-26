@@ -60,7 +60,7 @@ use crate::{
     Pilot,
     config::StaticShadowLod,
     geometry::{MeshStream, RigidShadowLevels, shadow::TierShadowMaterial},
-    stream::Stream,
+    stream::{PlacementDemand, Stream},
 };
 use bevy::{
     app::SubApp,
@@ -100,6 +100,10 @@ struct Candidates {
     assets: Vec<(usize, RigidShadowLevels)>,
     resident: Vec<ResidentAsset>,
     opaque_families: Vec<Vec<(usize, AssetId<Mesh>, f32)>>,
+    opaque_families_enabled: bool,
+    opaque_families_changed: bool,
+    singleton_c3_error_texels: Option<f32>,
+    stock_meshes_pending: bool,
     materials: HashMap<AssetId<Mesh>, TierShadowMaterial>,
     capture_frame: Option<u64>,
     paired: Option<AssetId<Mesh>>,
@@ -283,6 +287,10 @@ pub(crate) fn install(
             assets: Vec::with_capacity(policy.mesh_ids.len()),
             resident: Vec::new(),
             opaque_families: Vec::new(),
+            opaque_families_enabled: false,
+            opaque_families_changed: false,
+            singleton_c3_error_texels: None,
+            stock_meshes_pending: false,
             materials: HashMap::default(),
             policy,
             camera_sun: None,
@@ -308,7 +316,9 @@ fn extract(
     surface: Extract<Option<Res<Surface>>>,
     pilot: Extract<Res<Pilot>>,
     stream: Extract<Res<Stream>>,
+    demand: Extract<Option<Res<PlacementDemand>>>,
     meshes: Extract<Res<MeshStream>>,
+    mut mesh_events: Extract<MessageReader<AssetEvent<Mesh>>>,
     capture: Extract<Option<Res<crate::spawn_capture::SpawnCapture>>>,
     mut refinement: Option<ResMut<near_receiver::NearReceiverRefinement>>,
     mut candidates: ResMut<Candidates>,
@@ -325,8 +335,22 @@ fn extract(
     c.camera_sun = surface
         .as_ref()
         .and_then(|s| Some((s.main_camera, stream.exterior_sun(&pilot.space)?)));
-    if c.policy.far_opaque_error_texels.is_some() && c.camera_sun.is_some() {
-        meshes.resident_opaque_shadow_families(&mut c.opaque_families);
+    let radial = demand.as_ref().is_some_and(|demand| demand.uses_radial_demand());
+    c.singleton_c3_error_texels = (radial && !c.fixed_main_geometry(3))
+        .then_some(c.policy.c3_max_error_texels)
+        .flatten();
+    let compact_only = c.policy.far_opaque_error_texels.is_some();
+    let enabled = c.camera_sun.is_some() && (compact_only || c.singleton_c3_error_texels.is_some());
+    let assets_changed = mesh_events.read().fold(false, |changed, event| {
+        changed || !matches!(event, AssetEvent::LoadedWithDependencies { .. })
+    });
+    let pending = meshes.stock_meshes_pending();
+    let was_pending = std::mem::replace(&mut c.stock_meshes_pending, pending);
+    c.opaque_families_changed = enabled != c.opaque_families_enabled
+        || enabled && (compact_only || assets_changed || pending || was_pending);
+    c.opaque_families_enabled = enabled;
+    if enabled && c.opaque_families_changed {
+        meshes.resident_opaque_shadow_families(&mut c.opaque_families, compact_only);
         let mut count = 0;
         for index in 0..c.opaque_families.len() {
             if c.opaque_families[index]
@@ -338,7 +362,7 @@ fn extract(
             }
         }
         c.opaque_families.truncate(count);
-    } else {
+    } else if !enabled {
         c.opaque_families.clear();
     }
     c.paired = if c.camera_sun.is_some() && c.policy.paired_mask_indices.is_some() {
@@ -759,11 +783,19 @@ fn prepare(
         })
     });
     choices.begin(frame.0, primary.map(|(entity, _, _)| entity));
-    for family in &c.opaque_families {
-        choices.add_opaque_family(family);
+    if c.opaque_families_changed {
+        choices.clear_opaque_families();
+        for family in &c.opaque_families {
+            choices.add_opaque_family(family);
+        }
     }
     if let Some((entity, view, texel)) = primary {
         set_opaque_error(&c, &mut choices, entity, view);
+        if let Some(limit) = c.singleton_c3_error_texels
+            && let Some(pitch) = directional_texel_size(&view.clip_from_view, view.viewport)
+        {
+            choices.set_singleton_opaque_error(entity, (pitch * f64::from(limit)) as f32);
+        }
         select_view(
             &c,
             &mut choices,

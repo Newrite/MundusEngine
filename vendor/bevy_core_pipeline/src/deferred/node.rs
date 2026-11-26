@@ -275,7 +275,7 @@ fn run_deferred_prepass_system(
     }
 
     let mut opaque_succeeded = true;
-    if !opaque_deferred_phase.is_empty() {
+    if !opaque_deferred_phase.is_empty() || direct_draw.is_some() {
         #[cfg(feature = "trace")]
         let _opaque_prepass_span = info_span!("opaque_deferred_prepass").entered();
         let result = direct_draw
@@ -293,7 +293,7 @@ fn run_deferred_prepass_system(
         render_pass.begin_pipeline_statistics_query(query, 0);
     }
     let mut mask_succeeded = true;
-    if !alpha_mask_deferred_phase.is_empty() {
+    if !alpha_mask_deferred_phase.is_empty() || direct_draw.is_some() {
         #[cfg(feature = "trace")]
         let _alpha_mask_deferred_span = info_span!("alpha_mask_deferred_prepass").entered();
         let result = direct_draw

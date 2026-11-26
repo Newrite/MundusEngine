@@ -48,7 +48,7 @@ pub struct StaticMeshInstances {
 }
 
 // Maximum absolute row sum of M^T M bounds its largest eigenvalue, including shear.
-fn scale_bound(transform: &Affine3A) -> f64 {
+pub(super) fn scale_bound(transform: &Affine3A) -> f64 {
     if !transform.is_finite() {
         return f64::INFINITY;
     }
@@ -876,6 +876,21 @@ impl StaticMeshInstanceBuffers {
         })
     }
 
+    pub(super) fn bind_model_metadata(
+        &mut self,
+        pipeline: &MeshPipeline,
+        device: &RenderDevice,
+        cache: &PipelineCache,
+        model: &Buffer,
+        metadata: &Buffer,
+    ) -> Arc<BindGroup> {
+        self.model_bind_groups.entry((model.id(), metadata.id()))
+            .or_insert_with(|| Arc::new(pipeline.mesh_layouts.model_only(
+                device, cache, &model.as_entire_binding(), metadata,
+            )))
+            .clone()
+    }
+
     /// Bytes of physical model storage, including managed and range pages awaiting their last GPU readers.
     pub fn resident_bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
@@ -1116,7 +1131,7 @@ pub(super) struct ResolvedBinding {
 
 type BindingCache = HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>), Option<ResolvedBinding>>;
 
-fn needs_vertex_decode_metadata(compression: MeshAttributeCompressionFlags) -> bool {
+pub(super) fn needs_vertex_decode_metadata(compression: MeshAttributeCompressionFlags) -> bool {
     compression.intersects(
         MeshAttributeCompressionFlags::COMPRESS_POSITION
             | MeshAttributeCompressionFlags::COMPRESS_UV0

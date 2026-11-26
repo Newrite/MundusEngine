@@ -37,8 +37,8 @@ use bevy::{
     pbr::{
         ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
         PreprocessPipelines, RenderMaterialInstances, RenderMeshInstances, Shadow,
-        SpecializedMaterialPipelineCache, SpecializedShadowMaterialPipelineCache,
-        StaticMeshInstanceBuffers, StaticMeshInstances,
+        SpecializedMaterialPipelineCache, SpecializedShadowMaterialPipelineCache, StaticColorLod,
+        StaticColorLods, StaticMeshInstanceBuffers, StaticMeshInstances,
     },
     prelude::*,
     render::{
@@ -372,6 +372,7 @@ struct StaticDraws {
     counts: Vec<u32>,
     poses: Vec<Weak<[bevy::math::Affine3A]>>,
     mesh_slots: Vec<Option<usize>>,
+    deferred: bool,
     lods: Vec<Option<SpatialDraw>>,
     planar_scales: Vec<f64>,
     reserved_bytes: u64,
@@ -519,6 +520,7 @@ struct MeshGroup {
     material_draw_revision: Option<(u64, u64, bool, bool)>,
     material_draw_tiers: Vec<AssetId<Mesh>>,
     material_draw_priority: u64,
+    separate_main_color: bool,
     view_revision: Option<(u64, bool)>,
     available_meshes: [Option<AssetId<Mesh>>; 3],
     retained_mesh: Option<AssetId<Mesh>>,
@@ -533,6 +535,15 @@ struct MeshGroup {
     bound: Option<AssetId<Mesh>>,
     /// Only skinned direct groups have a cursor. Joints are installed once.
     installed_skins: Option<usize>,
+}
+
+#[derive(Default)]
+struct BindingWork {
+    color_selections: usize,
+    material_draws: usize,
+    spatial_draws: usize,
+    shared_draws: usize,
+    component_commands: usize,
 }
 
 struct RetiringSkins {
@@ -1617,6 +1628,7 @@ impl Stream {
         })
     }
 
+    #[cfg(test)]
     pub fn bind_geometry(
         &mut self,
         geometry: &mut MeshStream,
@@ -1627,12 +1639,25 @@ impl Stream {
         self.bind_geometry_timed(geometry, projected, textures, commands, Instant::now)
     }
 
+    #[cfg(test)]
     fn bind_geometry_timed(
         &mut self,
         geometry: &mut MeshStream,
         projected: &PlacementDemand,
         textures: Option<&TextureStream>,
         commands: &mut Commands,
+        clock: impl FnMut() -> Instant,
+    ) -> io::Result<()> {
+        self.bind_geometry_with_color(geometry, projected, textures, commands, None, clock)
+    }
+
+    pub(crate) fn bind_geometry_with_color(
+        &mut self,
+        geometry: &mut MeshStream,
+        projected: &PlacementDemand,
+        textures: Option<&TextureStream>,
+        commands: &mut Commands,
+        mut color_lods: Option<&mut StaticColorLods>,
         clock: impl FnMut() -> Instant,
     ) -> io::Result<()> {
         #[cfg(feature = "tracy")]
@@ -1693,6 +1718,7 @@ impl Stream {
         let trace_visits = demand::trace_forest_visits();
         let footprint_trace = projected.trace_footprint_enabled();
         let report_work = bevy::log::tracing::enabled!(target: "mundus_viewer::stream::binding_work", bevy::log::Level::DEBUG);
+        let work_started = report_work.then(Instant::now);
         let trace_counts = trace_visits || footprint_trace || report_work;
         let mut visits = projected.visits;
         let before_visits = visits;
@@ -1700,6 +1726,7 @@ impl Stream {
         let mut draw_sets = 0;
         let mut changed_draw_sets = 0;
         let mut changed_bindings = 0;
+        let mut binding_work = BindingWork::default();
         let mut skipped_draw_sets = 0;
         let mut trace_reservations = None;
         // A recovered forest cut starts a new pass and takes fresh snapshots.
@@ -1710,6 +1737,8 @@ impl Stream {
             .collect(projected, geometry, materials, &mut self.slot_bindings);
         for (name, room) in &mut self.resident {
             let before = room.placements.mesh_binding_revision;
+            let separate_main_color =
+                room.preparation.ready() && projected.binding_views().is_some();
             bind_draw_geometry(
                 name,
                 &mut room.placements,
@@ -1723,6 +1752,9 @@ impl Stream {
                 &mut trace_reservations,
                 None,
                 None,
+                color_lods.as_deref_mut(),
+                separate_main_color,
+                &mut binding_work,
                 trace_counts,
                 &mut visits,
             )?;
@@ -1734,6 +1766,9 @@ impl Stream {
                 changed_bindings += changed;
             }
             if let Some(pages) = &mut room.pages {
+                let separate_main_color = pages.main_ready_once
+                    && projected.is_main_space(name)
+                    && projected.binding_views().is_some();
                 for (&id, page) in &mut pages.resident {
                     let residual = forest
                         .as_ref()
@@ -1754,6 +1789,9 @@ impl Stream {
                         &mut trace_reservations,
                         residual,
                         Some(&self.binding_wakeups),
+                        color_lods.as_deref_mut(),
+                        separate_main_color,
+                        &mut binding_work,
                         trace_counts,
                         &mut visits,
                     )?;
@@ -1788,9 +1826,17 @@ impl Stream {
             }
         }
         self.slot_bindings.clear();
-        if report_work {
+        if let Some(started) = work_started {
+            let BindingWork {
+                color_selections: changed_color_lods,
+                material_draws,
+                spatial_draws,
+                shared_draws,
+                component_commands,
+            } = binding_work;
             debug!(target: "mundus_viewer::stream::binding_work", frame = projected.application_frame,
-                geometry_frame = geometry.frame(), draw_sets, skipped_draw_sets, groups, changed_draw_sets, changed_bindings,
+                geometry_frame = geometry.frame(), draw_sets, skipped_draw_sets, groups, changed_draw_sets, changed_bindings, changed_color_lods,
+                binding_us = started.elapsed().as_micros() as u64, material_draws, spatial_draws, shared_draws, component_commands,
                 shared = visits.shared_binding_draws - before_visits.shared_binding_draws,
                 main_original = visits.main_original_binding_draws - before_visits.main_original_binding_draws,
                 main_residual = visits.main_residual_binding_draws - before_visits.main_residual_binding_draws,
@@ -2295,6 +2341,9 @@ fn bind_draw_geometry(
     trace_reservations: &mut Option<MeshTraceReservations>,
     residual: Option<(&ForestPageResidual, &Arc<()>)>,
     wakeups: Option<&binding::BindingWakeups>,
+    mut color_lods: Option<&mut StaticColorLods>,
+    separate_main_color: bool,
+    work: &mut BindingWork,
     trace_visits: bool,
     visits: &mut ForestProjectionVisits,
 ) -> io::Result<bool> {
@@ -2305,6 +2354,8 @@ fn bind_draw_geometry(
     };
     let shadows = preparation.shadows();
     let main_space = projected.is_main_space(name);
+    let separate_main_color =
+        separate_main_color && main_space && room.static_draws.deferred && color_lods.is_some();
     if preparation.ready()
         && main_space
         && !coverage_changed
@@ -2312,7 +2363,7 @@ fn bind_draw_geometry(
         && room
             .motion_binding
             .as_ref()
-            .is_some_and(|sample| sample.contains(room, projected, shadows))
+            .is_some_and(|sample| sample.contains(room, projected, shadows, separate_main_color))
         && !wakeups.changed(room)
     {
         for &(tier, savings) in &room.detail_offers {
@@ -2323,7 +2374,7 @@ fn bind_draw_geometry(
     let sampled = (preparation.ready() && main_space)
         .then_some(wakeups)
         .flatten()
-        .and_then(|_| binding::PageBinding::new(room, projected, shadows));
+        .and_then(|_| binding::PageBinding::new(room, projected, shadows, separate_main_color));
     let page_view_changed = sampled.is_some() || room.motion_binding.is_some();
     let motion = sampled.as_ref().map_or((0.0, 0.0), |sample| sample.radius);
     room.motion_binding = sampled;
@@ -2337,6 +2388,8 @@ fn bind_draw_geometry(
     let main_eye = projected.main_eye_position();
     let shared = projected.uses_secondary_geometry(name, shadows);
     for (&slot, group) in &mut room.mesh_groups {
+        let color_ownership_changed = group.separate_main_color != separate_main_color;
+        group.separate_main_color = separate_main_color;
         if coverage_changed {
             group.main_view_revision = None;
             if let Some(singletons) = &mut group.forest_singletons {
@@ -2385,9 +2438,11 @@ fn bind_draw_geometry(
                 || tier_change
                 || coverage_changed
                 || page_view_changed
+                || color_ownership_changed
             {
                 let mut priority = 0_u64;
                 let update_shared = tier_change
+                    || color_ownership_changed
                     || group.material_draw_revision.is_none_or(
                         |(_, material, casts, was_residual)| {
                             (material, casts, was_residual)
@@ -2434,7 +2489,7 @@ fn bind_draw_geometry(
                     let main_pixels = primary.then(|| {
                         projected.main_footprint(bounds, widths, widths.as_dvec3().length(), motion)
                     });
-                    let stock_wanted = || {
+                    let stock_wanted = |main_pixels| {
                         room.static_draws.lod(draw).map_or(tier.level, |lod| {
                             let (visible, pixels) = project(lod, main_pixels);
                             choices
@@ -2442,19 +2497,22 @@ fn bind_draw_geometry(
                                 .map_or(tier.level, |(tier, _)| tier.level)
                         })
                     };
-                    let wanted = if let Some(bands) = binding
-                        .forest
-                        .filter(|_| main_pixels.is_some_and(|(_, pixels)| pixels > 0))
-                        && let Some(eye) = main_eye
-                    {
-                        let level = usize::from(bands.level_with_motion(eye, bounds, motion.0));
-                        if shared && main_pixels.is_some_and(|(inside, _)| !inside) {
-                            level.min(stock_wanted())
+                    let separated = separate_main_color
+                        && authored.profile.supports_deferred_color()
+                        && room.static_draws.lod(draw).is_some();
+                    let distance_lod = binding.forest.zip(main_eye).map(|(bands, eye)| {
+                        usize::from(bands.level_with_motion(eye, bounds, motion.0))
+                    });
+                    let wanted = if let Some(level) = distance_lod.filter(|_| {
+                        (separated && primary) || main_pixels.is_some_and(|(_, pixels)| pixels > 0)
+                    }) {
+                        if !separated && shared && main_pixels.is_some_and(|(inside, _)| !inside) {
+                            level.min(stock_wanted(main_pixels))
                         } else {
                             level
                         }
                     } else {
-                        stock_wanted()
+                        stock_wanted(main_pixels)
                     };
                     if primary && wanted == 1 {
                         priority = priority.saturating_add(u64::from(count));
@@ -2483,7 +2541,50 @@ fn bind_draw_geometry(
                             .then(|| authored.select(wanted, tiers, materials.prepared))
                             .flatten()
                         });
-                    let Some((tier, mesh, material)) = selected else {
+                    let source = if separated {
+                        // A secondary view and its caster floor nominate stock geometry.
+                        // Main color uses its own ready pair even when its lens turns away.
+                        // Forest distance bands also define the stock surface. Keep
+                        // that material available to authored directional cohorts.
+                        let wanted = distance_lod.unwrap_or_else(|| stock_wanted(Some((false, 0))));
+                        authored
+                            .select(wanted, tiers, materials.with_textures)
+                            .or_else(|| {
+                                (!current_is_available)
+                                    .then(|| authored.select(wanted, tiers, materials.prepared))
+                                    .flatten()
+                            })
+                    } else {
+                        selected
+                    };
+                    let source_id = source.map(|(_, mesh, _)| mesh.id()).or(room.assets[draw].1);
+                    let source_material =
+                        source.map_or(room.assets[draw].2, |(_, _, material)| material.id());
+                    if let Some(color_lods) = color_lods.as_deref_mut()
+                        && let Some(lod) = room.static_draws.lod_mut(draw)
+                        && (separated || color_ownership_changed)
+                    {
+                        let candidate = if separated && primary {
+                            source_id
+                                .zip(selected)
+                                .and_then(|(source, (_, mesh, material))| {
+                                    (source != mesh.id() || source_material != material.id())
+                                        .then_some(StaticColorLod {
+                                            source,
+                                            mesh: mesh.id(),
+                                            material: material.id(),
+                                        })
+                                })
+                        } else {
+                            None
+                        };
+                        work.color_selections += usize::from(lod.select_color(
+                            room.assets[draw].0,
+                            candidate,
+                            color_lods,
+                        ));
+                    }
+                    let Some((tier, mesh, material)) = source else {
                         continue;
                     };
                     let unbound = room.assets[draw].1.is_none();
@@ -2493,6 +2594,8 @@ fn bind_draw_geometry(
                     if !changed {
                         continue;
                     }
+                    work.material_draws += 1;
+                    work.component_commands += 1;
                     room.ray_watch.invalidate();
                     room.mesh_binding_revision += 1;
                     if unbound {
@@ -2564,8 +2667,7 @@ fn bind_draw_geometry(
                     geometry,
                     projected,
                     commands,
-                    page_view_changed,
-                    motion,
+                    motion.0,
                 );
                 room.detail_offers
                     .extend(offer.filter(|&(_, savings)| savings > 0));
@@ -2600,6 +2702,7 @@ fn bind_draw_geometry(
                 || main_visual != group.main_visual
                 || shared_scope_changed
                 || coverage_changed
+                || color_ownership_changed
             {
                 #[cfg(feature = "tracy")]
                 let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
@@ -2631,14 +2734,21 @@ fn bind_draw_geometry(
                             visits.main_original_binding_draws += 1;
                         }
                     }
-                    if primary && main_view_changed {
+                    if primary
+                        && (main_view_changed
+                            || (separate_main_color && view_changed)
+                            || color_ownership_changed)
+                    {
                         (lod.main_in_crop, lod.main_pixels) =
                             projected.main_footprint(lod.bounds, lod.widths, lod.diameter, motion);
                         lod.main_forest_lod = forest.zip(main_eye).map_or(0, |(bands, eye)| {
                             bands.level_with_motion(eye, lod.bounds, motion.0)
                         });
                     }
-                    if view_changed || (coverage_changed && primary && detail) {
+                    if view_changed
+                        || (coverage_changed && primary && detail)
+                        || color_ownership_changed
+                    {
                         (lod.color_visible, lod.pixels) = project(
                             lod,
                             main_visual
@@ -2647,9 +2757,17 @@ fn bind_draw_geometry(
                         );
                     }
                     let (entity, current, material) = &mut room.assets[draw];
-                    let (chosen, chosen_id) = choices
+                    let (visual_stock, visual_stock_id) = choices
                         .for_draw(lod.pixels, lod.color_visible, shadows, *current)
                         .expect("confirmed group");
+                    let (chosen, chosen_id) = if separate_main_color {
+                        let (visible, pixels) = project(lod, Some((false, 0)));
+                        choices
+                            .for_draw(pixels, visible, shadows, *current)
+                            .expect("confirmed stock representation")
+                    } else {
+                        (visual_stock, visual_stock_id)
+                    };
                     if primary && main_space && trace_visits {
                         if residual.is_some() {
                             visits.main_residual_color_draws += 1;
@@ -2671,7 +2789,7 @@ fn bind_draw_geometry(
                                 visual,
                                 choices,
                                 main_detail,
-                                chosen,
+                                visual_stock,
                                 lod.main_forest_lod,
                                 lod.members.len(),
                             )
@@ -2680,7 +2798,7 @@ fn bind_draw_geometry(
                                 visual,
                                 choices,
                                 main_detail,
-                                chosen,
+                                visual_stock,
                                 lod.main_pixels,
                                 lod.members.len(),
                             )
@@ -2692,7 +2810,7 @@ fn bind_draw_geometry(
                             let benefit = geometry.main_detail_savings(
                                 middle,
                                 choices,
-                                chosen,
+                                visual_stock,
                                 lod.pixels,
                                 lod.members.len(),
                             );
@@ -2700,7 +2818,44 @@ fn bind_draw_geometry(
                             middle.ready.filter(|_| benefit > 0)
                         })
                     };
-                    if primary {
+                    if let Some(color_lods) = color_lods.as_deref_mut()
+                        && (separate_main_color || color_ownership_changed)
+                    {
+                        let mesh = if !primary || !separate_main_color {
+                            None
+                        } else if lod.main_pixels == 0 {
+                            // Retain the last valid selection while the view
+                            // has no footprint. Re-entry always uses live LOD.
+                            lod.held_color_mesh(chosen_id).filter(|&mesh| {
+                                available.contains(&Some(mesh))
+                                    || retained == Some(mesh)
+                                    || main_detail.is_some_and(|detail| detail.ready == Some(mesh))
+                                    || main_visual.is_some_and(|visual| {
+                                        visual.contains(choices, main_detail, mesh)
+                                    })
+                            })
+                        } else {
+                            target.or(Some(visual_stock_id))
+                        };
+                        let color =
+                            mesh.filter(|&mesh| mesh != chosen_id)
+                                .map(|mesh| StaticColorLod {
+                                    source: chosen_id,
+                                    mesh,
+                                    material: *material,
+                                });
+                        work.color_selections +=
+                            usize::from(lod.select_color(*entity, color, color_lods));
+                    }
+                    if separate_main_color {
+                        if lod.main_detail.is_some() {
+                            commands
+                                .entity(*entity)
+                                .remove::<bevy::pbr::MainViewMeshLod>();
+                            work.component_commands += 1;
+                            lod.main_detail = None;
+                        }
+                    } else if primary {
                         if let Some(target) = target {
                             if lod.main_detail != Some(target) || *current != Some(chosen_id) {
                                 commands
@@ -2711,11 +2866,13 @@ fn bind_draw_geometry(
                                         *material,
                                         poses.clone(),
                                     ));
+                                work.component_commands += 1;
                             }
                         } else if lod.main_detail.is_some() {
                             commands
                                 .entity(*entity)
                                 .remove::<bevy::pbr::MainViewMeshLod>();
+                            work.component_commands += 1;
                         }
                         lod.main_detail = target;
                     }
@@ -2723,6 +2880,8 @@ fn bind_draw_geometry(
                         continue;
                     }
                     *current = Some(chosen_id);
+                    work.spatial_draws += 1;
+                    work.component_commands += 1;
                     room.ray_watch.invalidate();
                     room.mesh_binding_revision += 1;
                     commands
@@ -2794,11 +2953,14 @@ fn bind_draw_geometry(
                     visits.main_residual_binding_draws += 1;
                 }
                 let (entity, current, _) = &mut room.assets[draw];
-                if *current != Some(id) {
-                    room.ray_watch.invalidate();
-                    room.mesh_binding_revision += 1;
+                if *current == Some(id) {
+                    continue;
                 }
+                room.ray_watch.invalidate();
+                room.mesh_binding_revision += 1;
                 *current = Some(id);
+                work.shared_draws += 1;
+                work.component_commands += 1;
                 commands.entity(*entity).insert(Mesh3d(mesh.clone()));
             }
         }
@@ -4092,6 +4254,7 @@ fn spawn_placements(
     let mut deferred_singletons = 0;
     let mut static_draws = StaticDraws {
         reserved_bytes: batches.reserved_bytes,
+        deferred,
         ..default()
     };
     let space_id: Arc<str> = name.into();
@@ -4116,7 +4279,10 @@ fn spawn_placements(
         let material = mat.id();
         let poses = batch.instances.pose_lifetime();
         if let Some(page) = batch.instances.page_ref()
-            && static_draws.model_pages.last().is_none_or(|previous| !previous.same_page(&page))
+            && static_draws
+                .model_pages
+                .last()
+                .is_none_or(|previous| !previous.same_page(&page))
         {
             static_draws.model_pages.push(page);
         }

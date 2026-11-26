@@ -61,8 +61,9 @@ A per-view bitset enables jobs for culling independently of their geometry
 and instance ranges. Hidden slots can be released when a dependency changes
 or the shared memory budget needs space. Buffer growth preserves mesh slab
 identity and element offsets. Draw groups resolve the current backing at
-recording time. Model-row
-changes, mesh publication and authored LOD changes update affected members.
+recording time. Model-row changes and mesh publication update affected
+members. Main-color LOD changes use the view's submission state and reuse
+the existing model rows.
 The view shares its visible-row output across groups that read the same
 model slab. Material descriptors are resolved by the group's current slab ID.
 
@@ -92,6 +93,14 @@ ownership. Shared eyes address the same physical cascade. The direct fallback
 uses the queue's original draw functions, including for probes that require
 per-item receipts, pending resources and memory pressure. The native encoder control can submit separate
 cascade encoders for parallel finalization in graph order.
+
+When placement admission uses the radial estimate, an ordinary opaque
+single-instance draw can select coarser resident geometry for C3. The stock
+transform supplies a conservative scale bound. The selector checks the
+combined authored tier error against the physical cascade's texel allowance
+and reuses the prepared stock pipeline only for compatible geometry. Mesh
+publication refreshes the resident family roster. Regional coverage and
+authored material cohorts retain their own proofs.
 [Directional arguments](../../../../vendor/bevy_pbr/src/render/directional_scene.rs)
 [Preparation and submission](../../../../vendor/bevy_pbr/src/render/mesh/deferred_static/gpu_scene.rs)
 
@@ -106,11 +115,20 @@ buffer. Mundus generates the indices in compute. Godot's MultiMesh owns
 persistent instance backing and optional indirect arguments, while the Forward+
 render list selects mesh surface LOD on the CPU. [Flax render list](../../../../examples/flaxengine/Source/Engine/Renderer/RenderList.cpp) · [Godot mesh storage](../../../../examples/godot/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp) · [Godot Forward+](../../../../examples/godot/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp)
 
-The CPU chooses the currently published authored mesh and material. Moving
-that choice to the GPU requires a table of resident alternatives with
-compatible layouts, decode metadata, material slots and the authored
-selection policy. Compaction is view-specific, while future views can reuse
-the backing and resident alternatives. Temporal occlusion also needs the depth
-producer's exact view and a current-depth recovery step for newly visible
-geometry after motion, turns and residency changes. The current compute pass
-uses frustum visibility. [Reference index](../../../../docs/references/INDEX.md)
+For ready rigid deferred batches, the CPU chooses main-color detail from the
+resident mesh tiers and the authored material profile. The stock source
+retains the secondary-view and caster bindings. A changed main-color choice
+passes the source identity and the selected mesh and material IDs to the
+renderer. Preparation resolves the selected allocation, bounds, prepass
+pipeline, material slot and vertex decode metadata. The selected surface
+determines the opaque or masked draw lane. Indirect draws carry the model row
+index and selected bindings through compaction. The pooled direct variant
+supplies the same selected bindings at draw time. A pending alternative can
+draw the prepared stock source until its pipeline is ready.
+[Color LOD selection](../../../../vendor/bevy_pbr/src/render/mesh/deferred_static/color_lods.rs)
+
+The current compute pass uses frustum visibility. A future GPU selector can
+consume the resident representation descriptors while sharing the same
+static model backing and view-local compaction. Temporal occlusion also
+needs the depth producer's exact view and a current-depth recovery step for
+newly visible geometry. [Reference index](../../../../docs/references/INDEX.md)

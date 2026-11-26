@@ -10,6 +10,14 @@ struct CullJob {
     first_index: u32,
     base_vertex: i32,
     test_frustum: u32,
+    bindings: vec2<u32>,
+    _pad: vec2<u32>,
+}
+
+struct VisibleRow {
+    model_row: u32,
+    material_slot: u32,
+    metadata_index: u32,
 }
 
 struct DrawIndexed {
@@ -27,7 +35,7 @@ struct Dispatch {
 @group(0) @binding(0) var<storage> models: array<Mesh>;
 @group(0) @binding(1) var<storage> jobs: array<CullJob>;
 @group(0) @binding(2) var<storage, read_write> args: array<DrawIndexed>;
-@group(0) @binding(3) var<storage, read_write> visible_rows: array<u32>;
+@group(0) @binding(3) var<storage, read_write> visible_rows: array<VisibleRow>;
 @group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(5) var<uniform> view: View;
 var<immediate> dispatch: Dispatch;
@@ -85,7 +93,7 @@ fn cull(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_i
             let row = job.first_row + offset;
             if job.test_frustum == 0u || intersects_frustum(job, models[row].world_from_local) {
                 let compact = atomicAdd(&visible_count, 1u);
-                visible_rows[job.first_row + compact] = row;
+                visible_rows[job.first_row + compact] = VisibleRow(row, job.bindings.x, job.bindings.y);
             }
         }
     }

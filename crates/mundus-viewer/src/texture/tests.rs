@@ -603,6 +603,7 @@ fn managed_standby_rebinds_sufficient_typed_tails_without_new_io_or_memory() {
     assert_eq!(textures.reserved(), 84 + 42 + 10 + 20);
 
     projected.textures.entry(3).or_default().main = Some(4);
+    projected.aggregate_revision += 1;
     textures.apply_placement_demand(&projected, None);
     textures.schedule();
     assert_eq!(textures.reads.values().next().unwrap().tier.slot, 3);
@@ -613,6 +614,7 @@ fn managed_standby_rebinds_sufficient_typed_tails_without_new_io_or_memory() {
     );
 
     projected.textures.entry(1).or_default().main = Some(2);
+    projected.aggregate_revision += 1;
     textures.apply_placement_demand(&projected, None);
     textures.promote_reusable();
     textures.bind(&mut stream, "room", &mut materials);
@@ -641,6 +643,7 @@ fn managed_standby_rebinds_sufficient_typed_tails_without_new_io_or_memory() {
 
     projected.textures.remove(&1);
     projected.textures.remove(&2);
+    projected.aggregate_revision += 1;
     textures.apply_placement_demand(&projected, None);
     textures.evict_unrequested(None, None, None);
     textures.bind(&mut stream, "room", &mut materials);
@@ -655,11 +658,13 @@ fn managed_standby_rebinds_sufficient_typed_tails_without_new_io_or_memory() {
     // Both mips 0 and 1 satisfy a one-pixel request. Reuse the smaller tail.
     projected.textures.entry(1).or_default().main = Some(1);
     projected.textures.entry(2).or_default().main = Some(4); // Only mip 1 is cached.
+    projected.aggregate_revision += 1;
     textures.apply_placement_demand(&projected, None);
     textures.promote_reusable();
     assert_eq!(textures.confirmed_tail(1), Some(normal));
     assert_eq!(textures.confirmed_tail(2), None);
     projected.textures.entry(2).or_default().main = Some(2);
+    projected.aggregate_revision += 1;
     textures.apply_placement_demand(&projected, None);
     textures.promote_reusable();
     textures.bind(&mut stream, "room", &mut materials);

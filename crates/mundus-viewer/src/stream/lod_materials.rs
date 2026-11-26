@@ -104,6 +104,15 @@ impl MaterialProfile {
             .map_or(&self.base, |i| &self.alternatives[i].1)
     }
 
+    pub(super) fn supports_deferred_color(&self) -> bool {
+        matches!(
+            self.base.alpha,
+            BaseAlpha::Opaque {} | BaseAlpha::Mask { .. }
+        ) && self.alternatives.iter().all(|(_, binding)| {
+            matches!(binding.alpha, BaseAlpha::Opaque {} | BaseAlpha::Mask { .. })
+        })
+    }
+
     pub(super) fn material_ids(&self) -> impl Iterator<Item = AssetId<StandardMaterial>> + '_ {
         std::iter::once(self.base.material.id()).chain(
             self.alternatives

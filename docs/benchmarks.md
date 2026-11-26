@@ -63,6 +63,15 @@ $config = 'config/viewer-coastal-continental.json'
 
 Use a separate launch for the `profiling.startup_coverage` control. It holds the initial pose, records prepared geometry coverage and first base-color binding coverage at any resident mip, then confirms requested mesh and texture detail and captures the result. `profiling.gpu_frame_timing` records submission-correlated GPU and CPU sidecars during any flight. Validate those sidecars with `python -B tools/verify_frame_timeline.py <route>`.
 
+For warm reversal isolation, use repeated snap-turn holds with a fixed sun and
+compare the first update after each turn with settled updates at the same
+destination pose. Join the placement demand, binding work and submission
+diagnostics to the application frame and the confirmed render submission.
+Count mesh publication and texture acknowledgements in both samples. Record
+actual display intervals with PresentMon and match its QPC clock to the
+frame timeline. Compare emitted instance and index counts alongside elapsed
+time so a visibility or LOD difference remains visible in the result.
+
 For a vegetation LOD comparison, keep the Original and Expanded authoring roots fixed across both cooks and verify the packed placement population. Keep the Continental's 100 m and 250 m bands fixed. Capture representative distances and opposing headings, and use a separate moving-sun run to compare caster coverage and update cost. Record routine pacing separately from GPU timing and fragment probes. [Main-view alpha samples](lighting/validation/alpha-mask.md) · [Directional shadow samples](lighting/validation/directional/shadow-mask-fragments.md)
 
 When comparing changes confined to far forest geometry, cook a fresh overlay with `mundus-cook forest-lods <overlay> settings/forest-far-lods.json <base-pack>` and mount it after the base. This reuses the unchanged placement, terrain, and source asset payloads. Prewarm the current compact shadow products against the same ordered pack list in each arm. Record C3 texel pitch with the selected caster work and compare physical draw receipts separately from prepared phase membership. A separate held run with `bevy_pbr::compact_shadow=debug` confirms when each cascade first draws the generated tiers. Game startup can regenerate superseded far geometry into the private cache when the effective donors and policy are available.

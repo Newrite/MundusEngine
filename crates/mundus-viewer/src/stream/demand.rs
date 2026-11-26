@@ -8,11 +8,11 @@ use crate::{Pilot, render::Surface, texture::TextureView, transform};
 use bevy::diagnostic::FrameCount;
 use bevy::{prelude::*, window::PrimaryWindow};
 use mundus_world::PlacementPageId;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-mod motion;
-use motion::MotionDemand;
+mod samples;
+use samples::DemandSamples;
 
 #[derive(Clone)]
 pub(super) enum ForestDemandCut {
@@ -131,7 +131,7 @@ pub(crate) struct PlacementDemand {
     forest: [Option<ForestDemandCut>; 2],
     scoped_pages: BTreeSet<PlacementPageId>,
     uncut: Option<UncutDemand>,
-    motion: Option<MotionDemand>,
+    samples: Option<DemandSamples>,
     last_eye_change: Option<u32>,
     continuous_motion: bool,
     pub(super) visits: ForestProjectionVisits,
@@ -251,7 +251,7 @@ impl PlacementDemand {
         &'a self,
         pass: ForestProjectionPass,
         cache: Option<&'a ForestProjectionCache>,
-    ) -> Option<&'a std::collections::BTreeMap<usize, u32>> {
+    ) -> Option<&'a Arc<BTreeMap<usize, u32>>> {
         match self.forest[pass.index()].as_ref() {
             Some(ForestDemandCut::Scoped(view)) => Some(view.retained_texture_pixels()),
             _ => cache?.retained_texture_pixels(pass),
@@ -279,7 +279,15 @@ impl PlacementDemand {
     }
 
     pub(super) fn uses_motion_binding(&self) -> bool {
-        self.motion.is_some()
+        self.samples.is_some()
+            && self.continuous_motion
+            && self
+                .last_eye_change
+                .is_some_and(|frame| self.application_frame.wrapping_sub(frame) <= 2)
+    }
+
+    pub(crate) fn uses_radial_demand(&self) -> bool {
+        self.samples.is_some()
     }
 
     pub(super) fn binding_eye_changed(&self) -> bool {
@@ -510,6 +518,17 @@ impl PlacementDemand {
                     .as_ref()
                     .map(|view| (self.previous.portal_space.as_str(), view));
         let views_changed = main_changed || mirror_changed || portal_changed;
+        let positions_changed = self.previous.main_space != main_space
+            || self
+                .previous
+                .main
+                .as_ref()
+                .is_none_or(|old| !main.same_position_projection(old))
+            || match (self.previous.mirror.as_ref(), mirror) {
+                (Some(old), Some(new)) => !new.same_position_projection(old),
+                (None, None) => false,
+                _ => true,
+            };
         let inputs_changed = views_changed || placement_updates != 0;
         if main_changed || mirror_changed {
             let recent = self
@@ -526,16 +545,11 @@ impl PlacementDemand {
                 && (!mirror_changed
                     || mirror.is_some_and(|view| continuous(view, self.previous.mirror.as_ref())));
         }
-        let moving = self.continuous_motion
-            && self
-                .last_eye_change
-                .is_some_and(|frame| self.application_frame.wrapping_sub(frame) <= 2);
-        // Initial coverage uses exact streaming priorities until its normal
-        // publication gate completes. A cut and a settled camera also use
-        // exact priorities, so prefetch cannot keep fine draws bound at rest.
-        let motion_room = stream.resident.get(main_space).filter(|room| {
-            moving
-                && stream.static_mesh_batch_spatial_lod
+        // Request exact startup coverage before preparing the surrounding
+        // area. The ordinary page set then needs a fresh estimate on position,
+        // projection, source or coverage changes, independently of heading.
+        let sampled_room = stream.resident.get(main_space).filter(|room| {
+            stream.static_mesh_batch_spatial_lod
                 && !self.trace_footprint_enabled()
                 && portal.is_none()
                 && stream.resident.len() == 1
@@ -544,13 +558,18 @@ impl PlacementDemand {
                     .as_ref()
                     .is_some_and(|pages| pages.main_ready_once)
         });
-        let motion_available = motion_room.is_some()
+        if views_changed && stream.static_mesh_batch_spatial_lod {
+            self.main_volume = main.culling_volume();
+            self.mirror_volume = mirror.and_then(TextureView::culling_volume);
+            self.portal_volume = portal.and_then(|(_, view)| view.culling_volume());
+        }
+        let samples_available = sampled_room.is_some()
             && self.main_volume.is_some()
             && (mirror.is_none() || self.mirror_volume.is_some());
         if !inputs_changed
             && !main_cut_changed
             && !reflected_cut_changed
-            && motion_available == self.motion.is_some()
+            && samples_available == self.samples.is_some()
         {
             // Physical submission and standby receipts can refresh independently.
             self.forest = forest;
@@ -576,27 +595,38 @@ impl PlacementDemand {
             self.uncut = None;
             self.binding_view_revision += 1;
         }
-        if views_changed && stream.static_mesh_batch_spatial_lod {
-            self.main_volume = main.culling_volume();
-            self.mirror_volume = mirror.and_then(TextureView::culling_volume);
-            self.portal_volume = portal.and_then(|(_, view)| view.culling_volume());
-        }
-        if let Some(room) = motion_room
-            && (mirror.is_none() || self.mirror_volume.is_some())
-            && let Some(volume) = self.main_volume.take()
+        if let Some(room) = sampled_room
+            && samples_available
         {
-            let entered = self.motion.is_none();
-            let mut motion = self.motion.take().unwrap_or_else(|| {
+            let entered = self.samples.is_none();
+            if !entered
+                && !positions_changed
+                && placement_updates == 0
+                && !main_cut_changed
+                && !reflected_cut_changed
+            {
+                self.forest = forest;
+                debug!(target: "mundus_viewer::stream::demand_work", frame = self.application_frame,
+                    draw_sets = 0, projected_draw_sets = 0, removed_draw_sets = 0,
+                    groups = 0, exact_subjects = 0, changed_slots = 0,
+                    meshes = self.meshes.len(), textures = self.textures.len(), reused = true, "placement demand updated");
+                return true;
+            }
+            let mut samples = self.samples.take().unwrap_or_else(|| {
                 self.reset_aggregate();
-                MotionDemand::default()
+                DemandSamples::default()
             });
-            let mirror_volume = self.mirror_volume.take();
+            let radial = self.main_volume.as_ref().unwrap().radial_demand();
+            let reflected_radial = self
+                .mirror_volume
+                .as_ref()
+                .map(|volume| volume.radial_demand());
             let reflected =
                 mirror
-                    .zip(mirror_volume.as_ref())
-                    .map(|(view, volume)| motion::Projection {
+                    .zip(reflected_radial.as_ref())
+                    .map(|(view, radial)| samples::Projection {
                         view,
-                        volume,
+                        radial,
                         forest: forest[1].as_ref(),
                         channel: DemandView::Reflected,
                         owner: if stream.planar_lods {
@@ -605,13 +635,13 @@ impl PlacementDemand {
                             DemandView::Main
                         },
                     });
-            let changed = motion.collect(
+            let changed = samples.collect(
                 self,
                 room,
                 [
-                    Some(motion::Projection {
+                    Some(samples::Projection {
                         view: main,
-                        volume: &volume,
+                        radial: &radial,
                         forest: forest[0].as_ref(),
                         channel: DemandView::Main,
                         owner: DemandView::Main,
@@ -620,16 +650,14 @@ impl PlacementDemand {
                 ],
                 entered || main_cut_changed,
             );
-            self.motion = Some(motion);
-            self.main_volume = Some(volume);
-            self.mirror_volume = mirror_volume;
+            self.samples = Some(samples);
             self.aggregate_revision += u64::from(entered || changed);
             self.forest = forest;
             return true;
         }
-        let left_motion = self.motion.take().is_some();
+        let left_samples = self.samples.take().is_some();
         self.aggregate_revision += 1;
-        if left_motion {
+        if left_samples {
             self.reset_aggregate();
         }
         let mut scope_grew = false;
@@ -640,7 +668,7 @@ impl PlacementDemand {
             self.uncut = None;
         }
         let cached = self.uncut.is_some();
-        let append_only = !views_changed && !destructive_change && !scope_grew && !left_motion;
+        let append_only = !views_changed && !destructive_change && !scope_grew && !left_samples;
         let incremental = append_only && (cached || self.scoped_pages.is_empty());
         let views = DemandViews {
             main_space,
@@ -978,6 +1006,11 @@ pub(crate) fn update_placement_demand(
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.placement_demand").entered();
+    let started = bevy::log::tracing::enabled!(
+        target: "mundus_viewer::stream::demand_work",
+        bevy::log::Level::DEBUG
+    )
+    .then(std::time::Instant::now);
     let main = TextureView::main(transform(pilot.pose), window.physical_size());
     let portal = surface
         .texture_view
@@ -1010,6 +1043,10 @@ pub(crate) fn update_placement_demand(
     demand.record_retained_texture_slots(forest.as_deref());
     if !stream.placement_demand_additions.is_empty() {
         stream.placement_demand_additions.clear();
+    }
+    if let Some(started) = started {
+        debug!(target: "mundus_viewer::stream::demand_work", frame = frame.0,
+            demand_us = started.elapsed().as_micros() as u64, "placement demand CPU");
     }
 }
 
@@ -1068,18 +1105,14 @@ mod tests {
         let close = TextureView::main(Transform::from_xyz(0.0, 0.0, -95.0), UVec2::new(900, 600));
         let mut demand = PlacementDemand::default();
         assert!(demand.collect(&stream, "room", &main, None, false, None));
-        let draw = super::super::SpatialDraw {
-            bounds: [Vec3::new(-1.0, -1.0, -101.0), Vec3::new(1.0, 1.0, -99.0)],
-            widths: Vec3::splat(2.0),
-            diameter: 12.0_f64.sqrt(),
-            pixels: 0,
-            color_visible: false,
-            main_pixels: 0,
-            main_in_crop: false,
-            main_forest_lod: 0,
-            members: Vec::new(),
-            main_detail: None,
-        };
+        let draw = super::super::SpatialDraw::new(
+            bevy::camera::primitives::Aabb::from_min_max(
+                Vec3::new(-1.0, -1.0, -101.0),
+                Vec3::new(1.0, 1.0, -99.0),
+            ),
+            Vec3::splat(2.0),
+            0,
+        );
         let pixels = demand.main_draw_pixels(&draw);
         assert!(pixels > 0);
         assert_eq!(

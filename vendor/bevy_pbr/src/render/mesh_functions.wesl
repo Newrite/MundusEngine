@@ -158,8 +158,14 @@ fn get_tag(instance_index: u32) -> u32 {
 
 @if(!MESHLET_MESH_MATERIAL_PASS)
 fn get_metadata(instance_index: u32) -> MeshMetadata {
+    return get_metadata_at(instance_index, 0xffffffffu);
+}
+
+@if(!MESHLET_MESH_MATERIAL_PASS)
+fn get_metadata_at(instance_index: u32, override_index: u32) -> MeshMetadata {
 @if(METADATA_USE_UNIFORM_BUFFERS)
     return metadata;
 @else
-    return metadata[mesh[instance_index].metadata_index];
+    let index = select(override_index, mesh[instance_index].metadata_index, override_index == 0xffffffffu);
+    return metadata[index];
 }

@@ -20,22 +20,29 @@ confirmed near coverage and the current render bindings.
 - [batches.rs](batches.rs) groups compatible static draws into spatial batches.
   [draw_lod.rs](draw_lod.rs) tracks bound mesh tiers and reports their receipts.
   [lod_materials.rs](lod_materials.rs) prepares complete material replacements
-  in the shared texture stream and binds each selected mesh and material
-  together. Equivalent profiles share prepared material state across pages.
+  in the shared texture stream. Ready deferred batches select a mesh and
+  material pair for main color through the submission owner. The shared stock
+  binding serves casters and secondary views. An authored forest distance band
+  supplies the stock surface for directional coverage proofs. Equivalent
+  profiles share prepared material state across pages.
   Ordinary batches require matching surfaces at each LOD, and forest batches
   also preserve per-base spatial recipe ownership. Forest distance bands can
   select a replacement whose value comes from reduced fragment work.
+  [Static GPU scene](../render/README.md#static-gpu-scene)
 - [spatial.rs](spatial.rs) indexes placements for culling and picking.
   [Spatial index tests](spatial/README.md)
   [demand.rs](demand.rs) projects main, portal, and reflection demand into
   shared mesh and texture requests, with the current forest coverage cut.
-  After initial coverage, [motion demand](demand/motion.rs) retains each
-  page's footprint estimate during continuous motion. A widened
-  crop anticipates viewport entry, with a small margin on projected size.
-  Page admission, removal, edits and changes to forest coverage replace the
+  After initial coverage, [page demand samples](demand/samples.rs) estimate
+  resource footprints using a centered perspective estimate from distance
+  and focal length. The estimate covers potential viewing directions within
+  a small translation neighborhood.
+  Page admission, removal, edits, and changes to forest coverage replace the
   affected contributions to each resource maximum. Main and reflected views
-  retain separate neighborhoods. Initial coverage, held views, camera cuts,
-  portals, and overlapping rooms use view-exact projection.
+  retain separate neighborhoods. Initial coverage, portals, overlapping
+  rooms, and footprint traces use view-exact projection. Streaming demand
+  prioritizes residency. The live render views determine visible coverage
+  and authored detail.
 - [binding.rs](binding.rs) wakes page binding work when the camera leaves its
   neighborhood, an input mesh or material changes, or the source or forest
   coverage changes. Resource selection uses conservative bounds with a tighter

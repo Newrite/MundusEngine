@@ -103,6 +103,7 @@ pub(super) struct PageBinding {
     pub radius: (f64, f64),
     source: u64,
     shadows: bool,
+    separate_main_color: bool,
 }
 
 impl PageBinding {
@@ -110,6 +111,7 @@ impl PageBinding {
         draws: &PlacementDraws,
         demand: &PlacementDemand,
         shadows: bool,
+        separate_main_color: bool,
     ) -> Option<Self> {
         let (main, reflected) = demand.binding_views()?;
         let [min, max] = draws.index.bounds?;
@@ -141,6 +143,7 @@ impl PageBinding {
             radius,
             source: draws.projection_revision,
             shadows,
+            separate_main_color,
         })
     }
 
@@ -149,11 +152,15 @@ impl PageBinding {
         draws: &PlacementDraws,
         demand: &PlacementDemand,
         shadows: bool,
+        separate_main_color: bool,
     ) -> bool {
         let Some((main, reflected)) = demand.binding_views() else {
             return false;
         };
-        if self.source != draws.projection_revision || self.shadows != shadows {
+        if self.source != draws.projection_revision
+            || self.shadows != shadows
+            || self.separate_main_color != separate_main_color
+        {
             return false;
         }
         let exact = self.radius == (0.0, 0.0);

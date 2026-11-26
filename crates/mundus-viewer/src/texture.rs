@@ -60,7 +60,7 @@ use retention::{HeldTextures, Hold, RetentionFrame, RoomTextures, StandbyTexture
 pub(crate) use tail::ResidentShadowTail;
 #[cfg(feature = "tracy")]
 use trace_file::TraceFile;
-pub(crate) use view::CullingVolume;
+pub(crate) use view::{CullingVolume, RadialDemand};
 pub use view::{SubjectBounds, TextureView};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +302,26 @@ struct TextureStaging {
     elapsed: Duration,
 }
 
+struct AppliedPlacementDemand {
+    revision: u64,
+    floors: [Option<Arc<BTreeMap<usize, u32>>>; 2],
+}
+
+impl AppliedPlacementDemand {
+    fn matches(&self, revision: u64, floors: [Option<&Arc<BTreeMap<usize, u32>>>; 2]) -> bool {
+        self.revision == revision
+            && self
+                .floors
+                .iter()
+                .zip(floors)
+                .all(|(old, new)| match (old, new) {
+                    (Some(old), Some(new)) => Arc::ptr_eq(old, new) || *old == *new,
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
+}
+
 struct Job<T> {
     memory: Option<crate::memory::Lease>,
     tier: Tier,
@@ -475,6 +495,7 @@ pub struct TextureStream {
     vfs: Arc<Vfs>,
     metadata: Vec<Metadata>,
     demands: BTreeMap<usize, Demand>,
+    applied_placement_demand: Option<AppliedPlacementDemand>,
     demand_room: Option<(Entity, u64)>,
     resident: BTreeMap<usize, Allocation>,
     standby: StandbyTextures,
@@ -539,6 +560,7 @@ impl TextureStream {
             vfs,
             metadata,
             demands: default(),
+            applied_placement_demand: None,
             demand_room: None,
             resident: default(),
             standby: default(),
@@ -608,6 +630,7 @@ impl TextureStream {
         }
         self.lod_texture_slots
             .extend(self.lod_material_slots.values().flatten().copied());
+        self.applied_placement_demand = None;
         self
     }
 
@@ -988,10 +1011,22 @@ impl TextureStream {
         projected: &PlacementDemand,
         forest: Option<&ForestProjectionCache>,
     ) {
-        self.update_demand(
-            projected,
-            ForestProjectionPass::ALL.map(|pass| projected.forest_texture_pixels(pass, forest)),
-        );
+        let floors =
+            ForestProjectionPass::ALL.map(|pass| projected.forest_texture_pixels(pass, forest));
+        let revision = projected.aggregate_revision;
+        if self
+            .applied_placement_demand
+            .as_ref()
+            .is_none_or(|last| !last.matches(revision, floors))
+        {
+            self.update_demand(projected, floors.map(|floor| floor.map(Arc::as_ref)));
+        }
+        // Keep only the immutable admission inputs. A renewed forest proof
+        // can replace its floor snapshot without changing requested mips.
+        self.applied_placement_demand = Some(AppliedPlacementDemand {
+            revision,
+            floors: floors.map(|floor| floor.cloned()),
+        });
     }
 
     fn update_demand(
@@ -1525,7 +1560,8 @@ impl TextureStream {
             let reserve = usize::from(self.read_ahead && !first_main);
             let may_stage = self.uploads.len() < upload_window - reserve
                 && (self.staging.bytes == 0
-                    || (read.tier.bytes <= self.budgets.read_bytes.saturating_sub(self.staging.bytes)
+                    || (read.tier.bytes
+                        <= self.budgets.read_bytes.saturating_sub(self.staging.bytes)
                         && self.staging.elapsed + started.elapsed() < TEXTURE_STAGE_BUDGET));
             // A completed task keeps its lease while waiting for staging. Stale
             // work can drain independently and never consumes an upload slot.

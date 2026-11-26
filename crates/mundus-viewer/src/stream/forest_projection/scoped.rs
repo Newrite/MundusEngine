@@ -5,8 +5,8 @@ use std::{
     sync::Weak,
 };
 
-use mundus_world::hlod::{HlodLevel, HlodNode};
 use mundus_world::PlacementPageId;
+use mundus_world::hlod::{HlodLevel, HlodNode};
 
 use crate::forest_view::{frontier::ForestFrontierScope, runtime::PreparedCut};
 use crate::stream::forest_source::ForestProjectionRejection;
@@ -96,7 +96,7 @@ impl ScopedStandbyAttempt {
 
 pub(crate) struct ScopedForestProjection {
     roots: BTreeMap<HlodNode, Arc<ProjectedRoot>>,
-    pixels: BTreeMap<usize, u32>,
+    pixels: Arc<BTreeMap<usize, u32>>,
 }
 
 struct ProjectedRoot {
@@ -524,16 +524,14 @@ impl ScopedForestProjection {
         if roots.is_empty() {
             return None;
         }
-        let mut out = Self {
-            roots,
-            pixels: BTreeMap::new(),
-        };
         let mut pixels = BTreeMap::<_, u32>::new();
-        for standby in out.standby() {
+        for standby in roots.values().flat_map(|root| root.standby()) {
             standby.add_texture_floors(&mut pixels);
         }
-        out.pixels = pixels;
-        Some(Arc::new(out))
+        Some(Arc::new(Self {
+            roots,
+            pixels: Arc::new(pixels),
+        }))
     }
 
     pub(in crate::stream) fn page_partition(
@@ -573,7 +571,7 @@ impl ScopedForestProjection {
         ))
     }
 
-    pub(crate) fn retained_texture_pixels(&self) -> &BTreeMap<usize, u32> {
+    pub(crate) fn retained_texture_pixels(&self) -> &Arc<BTreeMap<usize, u32>> {
         &self.pixels
     }
 

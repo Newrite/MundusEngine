@@ -1373,7 +1373,7 @@ pub fn queue_prepass_material_meshes(
     (gpu_preprocessing_support, packet_buffers, gpu_scene, opaque_draws, mask_draws): (
         Res<GpuPreprocessingSupport>,
         Res<crate::StaticMeshInstanceBuffers>,
-        Option<Res<crate::render::mesh::StaticGpuSceneEnabled>>,
+        Option<Res<crate::render::mesh::StaticColorSceneEnabled>>,
         Res<DrawFunctions<Opaque3dDeferred>>,
         Res<DrawFunctions<AlphaMask3dDeferred>>,
     ),

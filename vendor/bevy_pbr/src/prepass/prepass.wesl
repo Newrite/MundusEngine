@@ -17,6 +17,9 @@ import package::{
 @if(DEFERRED_PREPASS)
 import package::render::rgb9e5;
 
+@if(STATIC_COLOR_LOD)
+var<immediate> color_lod: vec2<u32>;
+
 @if(MORPH_TARGETS)
 // The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
 // See https://github.com/gfx-rs/naga/issues/2416
@@ -71,10 +74,20 @@ fn morph_prev_vertex(vertex_in: UncompressedVertex, instance_index: u32) -> Unco
 fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     var out: VertexOutput;
 @if(STATIC_SCENE_ROWS)
-    let instance_index = vertex_no_morph.static_scene_row;
+    let instance_index = vertex_no_morph.static_scene_row.x;
 @else
     let instance_index = vertex_no_morph.instance_index;
-    let uncompressed_vertex_no_morph = decompress_vertex(vertex_no_morph, instance_index);
+@if(STATIC_SCENE_ROWS)
+    let material_slot = vertex_no_morph.static_scene_row.y;
+@elif(STATIC_COLOR_LOD)
+    let material_slot = color_lod.x;
+@if(STATIC_SCENE_ROWS)
+    let metadata_index = vertex_no_morph.static_scene_row.z;
+@elif(STATIC_COLOR_LOD)
+    let metadata_index = color_lod.y;
+@else
+    let metadata_index = 0xffffffffu;
+    let uncompressed_vertex_no_morph = decompress_vertex(vertex_no_morph, instance_index, metadata_index);
 @if(MORPH_TARGETS)
     var vertex = morph_vertex(uncompressed_vertex_no_morph, instance_index);
 @else
@@ -168,6 +181,13 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     // Use instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
     // See https://github.com/gfx-rs/naga/issues/2416
     out.instance_index = instance_index;
+
+@if((STATIC_SCENE_ROWS || STATIC_COLOR_LOD) && BINDLESS)
+    out.static_color_material_slot = select(
+        material_slot,
+        mesh[instance_index].material_and_lightmap_bind_group_slot & 0xffffu,
+        material_slot == 0xffffffffu,
+    );
 
 @if(VISIBILITY_RANGE_DITHER)
     out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(

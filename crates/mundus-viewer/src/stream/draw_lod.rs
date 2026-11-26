@@ -1,7 +1,11 @@
 use crate::geometry::{
     ForestDistanceBands, MainDetailLod, MainVisualLods, MeshStream, SpatialLods, Tier, handle_text,
 };
-use bevy::{camera::primitives::Aabb, prelude::*};
+use bevy::{
+    camera::primitives::Aabb,
+    pbr::{StaticColorLod, StaticColorLods},
+    prelude::*,
+};
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},
@@ -43,13 +47,14 @@ struct ForestSingleton {
     alternative: Option<(AssetId<Mesh>, AssetId<Mesh>)>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct ForestSingletonBinding {
     source: Tier,
     mesh: AssetId<Mesh>,
     visual: Option<MainVisualLods>,
     middle: Option<MainDetailLod>,
-    main_revision: Option<u64>,
+    eye: Option<bevy::math::DVec3>,
+    translation_margin: f64,
 }
 
 impl ForestSingletonLods {
@@ -93,41 +98,29 @@ impl ForestSingletonLods {
         geometry: &MeshStream,
         projected: &PlacementDemand,
         commands: &mut Commands,
-        page_view_changed: bool,
-        motion: (f64, f64),
+        translation_margin: f64,
     ) -> (usize, Option<(Tier, u64)>) {
         let choices = &selection.spatial;
         let middle = main.then_some(selection.main_detail).flatten();
         let visual = main.then_some(selection.main_visual).flatten();
+        let eye = main.then(|| projected.main_eye_position()).flatten();
         let binding = ForestSingletonBinding {
             source,
             mesh,
             visual,
             middle,
-            main_revision: main.then_some(projected.main_revision),
+            eye,
+            translation_margin,
         };
         let mut visits = 0;
-        if self.previous.as_ref() != Some(&binding) || page_view_changed {
+        if self.previous.as_ref() != Some(&binding) {
             let mut savings = 0u64;
-            let eye = main.then(|| projected.main_eye_position()).flatten();
             let mut select = |singleton: &mut ForestSingleton| {
                 visits += usize::from(main);
                 let (entity, _, material) = assets[singleton.draw];
                 let bounds = index.subject(singleton.ordinal).bounds.world_bounds();
-                let widths = bounds[1] - bounds[0];
                 let (replacement, work) = visual.zip(eye).map_or((None, 0), |(visual, eye)| {
-                    if projected
-                        .main_footprint(bounds, widths, widths.as_dvec3().length(), motion)
-                        .1
-                        == 0
-                    {
-                        let held = singleton.alternative.and_then(|(source, target)| {
-                            (source == mesh && visual.contains(choices, middle, target))
-                                .then_some(target)
-                        });
-                        return (held, 0);
-                    }
-                    let level = bands.level_with_motion(eye, bounds, motion.0);
+                    let level = bands.level_with_motion(eye, bounds, translation_margin);
                     geometry.main_forest_choice(visual, choices, middle, source, level, 1)
                 });
                 savings = savings.saturating_add(work);
@@ -174,6 +167,7 @@ pub(super) struct SpatialDraw {
     pub main_forest_lod: u8,
     pub members: Vec<usize>,
     pub main_detail: Option<AssetId<Mesh>>,
+    color_lod: Option<StaticColorLod>,
 }
 
 impl SpatialDraw {
@@ -189,6 +183,7 @@ impl SpatialDraw {
             main_forest_lod: 0,
             members: Vec::with_capacity(count as usize),
             main_detail: None,
+            color_lod: None,
         };
         draw.update_bounds(bounds, widths);
         draw
@@ -203,6 +198,26 @@ impl SpatialDraw {
         ];
         self.widths = widths;
         self.diameter = widths.as_dvec3().length();
+    }
+
+    pub(super) fn select_color(
+        &mut self,
+        entity: Entity,
+        selection: Option<StaticColorLod>,
+        color_lods: &mut StaticColorLods,
+    ) -> bool {
+        if self.color_lod == selection {
+            return false;
+        }
+        self.color_lod = selection;
+        color_lods.set(entity, selection);
+        true
+    }
+
+    pub(super) fn held_color_mesh(&self, source: AssetId<Mesh>) -> Option<AssetId<Mesh>> {
+        self.color_lod
+            .filter(|lod| lod.source == source)
+            .map(|lod| lod.mesh)
     }
 }
 

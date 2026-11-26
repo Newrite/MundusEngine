@@ -1,7 +1,7 @@
 mod static_instances;
 pub(crate) mod deferred_static;
-pub use deferred_static::StaticGpuSceneBudget;
-pub(crate) use deferred_static::StaticGpuSceneEnabled;
+pub use deferred_static::{StaticColorLod, StaticColorLods, StaticGpuSceneBudget};
+pub(crate) use deferred_static::{StaticColorSceneEnabled, StaticGpuSceneEnabled};
 mod shadow_lods;
 mod paired_cards;
 mod compact_shadow;
@@ -1422,6 +1422,26 @@ impl RenderMeshInstances {
             }
             RenderMeshInstances::GpuBuilding(ref instances) => {
                 instances.render_mesh_queue_data(entity)
+            }
+        }
+    }
+
+    fn owned_world_from_local(
+        &self,
+        entity: MainEntity,
+        buffers: Option<&gpu_preprocessing::BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
+    ) -> Option<Affine3> {
+        match self {
+            Self::CpuBuilding(instances) => Some(instances.get(&entity)?.transforms.world_from_local),
+            Self::GpuBuilding(instances) => {
+                let index = instances.get(&entity)?.gpu_specific.current_uniform_index();
+                let inputs = &buffers?.current_input_buffer;
+                if index as usize >= inputs.len() {
+                    return None;
+                }
+                // The live instance owns this slot. Removal withdraws its
+                // map entry before freeing the input, so no free-list scan is needed.
+                Some(Affine3::from_transpose(inputs.get_unchecked(index).world_from_local))
             }
         }
     }
@@ -5004,6 +5024,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
         Option<SRes<crate::LocalShadowGroupDrawProbe>>,
         SRes<FrameCount>,
         Option<SRes<super::directional_shadow_source::StaticShadowPlans>>,
+        Option<SRes<gpu_preprocessing::BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
     );
     type ViewQuery = (Entity, Has<PreprocessBindGroups>, Has<NoIndirectDrawing>);
     type ItemQuery = ();
@@ -5012,7 +5033,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
         item: &Shadow,
         (view, preprocess, direct): ROQueryItem<Self::ViewQuery>,
         _: Option<()>,
-        (params, lods, materials, cards, prepared, packet, compact, probe, frame, static_depth): SystemParamItem<'w, '_, Self::Param>,
+        (params, lods, materials, cards, prepared, packet, compact, probe, frame, static_depth, instance_buffers): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         if let Some(packet) = packet
@@ -5042,14 +5063,22 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
         let cards = cards.map(|cards| cards.into_inner());
         let bound_prepared_local = core::cell::Cell::new(false);
         let groups = Res::clone(&params.7).into_inner();
-        let exact_seed = direct && compact.is_some() && super::directional_shadow_source::queued_seed(
+        let seeded = direct && super::directional_shadow_source::queued_seed(
             static_depth.as_deref(), view, frame.0,
         ).is_some();
+        let exact_seed = seeded && compact.is_some();
+        let singleton = direct
+            && !LOCAL_GROUP
+            && !seeded
+            && item.batch_range().len() == 1
+            && matches!(item.extra_index(), PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_))
+            && lods.as_ref().is_some_and(|lods| lods.has_singleton_opaque_policy(view, frame.0));
+        let mesh_instances = Res::clone(&params.1).into_inner();
         DrawMesh::render_geometry(
             item,
             None,
             preprocess,
-            direct && compact.is_some(),
+            (direct && compact.is_some()) || singleton,
             LOCAL_GROUP,
             params,
             pass,
@@ -5061,9 +5090,22 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
                     return Some(geometry);
                 }
                 let compact = compact.filter(|_| !LOCAL_GROUP);
-                let material = (compact.is_some() || (static_group && (lods.is_some() || cards.is_some())))
+                let material = (singleton || compact.is_some() || (static_group && (lods.is_some() || cards.is_some())))
                     .then(|| ShadowCasterMaterial::resolve(item.main_entity(), &materials, &prepared))
                     .flatten();
+                if singleton
+                    && !static_group
+                    && item.bin_key.asset_id == source.untyped()
+                    && let (Some(lods), Some(material)) = (lods.as_deref(), material)
+                    && material.prepared.is_some_and(|prepared| prepared.properties.alpha_mode == AlphaMode::Opaque)
+                    && let Some(geometry) = lods.opaque_singleton_replacement(
+                        view, source, meshes, allocator,
+                        || mesh_instances.owned_world_from_local(item.main_entity(), instance_buffers.as_deref())
+                            .map(|pose| static_instances::scale_bound(&pose.into())),
+                    )
+                {
+                    return Some(geometry);
+                }
                 DrawShadowMesh::select_geometry(
                     item, view, source, static_group, lods.as_deref(), cards,
                     compact, (!exact_seed).then_some(groups), material,

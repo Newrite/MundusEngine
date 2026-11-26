@@ -360,6 +360,7 @@ pub(crate) struct ShadowLodTargets {
     pub(crate) meshes: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
     pub(crate) groups: HashMap<MainEntity, ShadowGroupLod>,
     pub(crate) opaque_world_error: Option<f32>,
+    singleton_opaque_world_error: Option<f32>,
     pub(crate) opaque_casters: HashMap<AssetId<Mesh>, OpaqueCaster>,
     pub(crate) generated_error: HashMap<AssetId<Mesh>, OpaqueCaster>,
 }
@@ -451,11 +452,11 @@ impl StaticMeshShadowLods {
             targets.meshes.clear();
             targets.groups.clear();
             targets.opaque_world_error = None;
+            targets.singleton_opaque_world_error = None;
             targets.opaque_casters.clear();
             targets.generated_error.clear();
         }
         self.view_slots.clear();
-        self.opaque_families.clear();
         self.frame = Some(frame);
         self.primary = view;
         if let Some(view) = view {
@@ -506,6 +507,11 @@ impl StaticMeshShadowLods {
         }
     }
 
+    /// Replacing the resident family snapshot is independent of view preparation.
+    pub fn clear_opaque_families(&mut self) {
+        self.opaque_families.clear();
+    }
+
     /// The maximum world-space error at the physical directional layer's resolution.
     pub fn set_opaque_error(&mut self, view: Entity, max_error_m: f32) {
         if let Some(&slot) = self.view_slots.get(&view)
@@ -513,6 +519,21 @@ impl StaticMeshShadowLods {
         {
             self.view_targets[slot].opaque_world_error = Some(max_error_m);
         }
+    }
+
+    /// Allow ordinary one-row opaque casters to choose resident authored geometry.
+    pub fn set_singleton_opaque_error(&mut self, view: Entity, max_error_m: f32) {
+        if let Some(&slot) = self.view_slots.get(&view)
+            && max_error_m.is_finite() && max_error_m > 0.
+        {
+            self.view_targets[slot].singleton_opaque_world_error = Some(max_error_m);
+        }
+    }
+
+    pub(super) fn has_singleton_opaque_policy(&self, view: Entity, frame: u32) -> bool {
+        self.frame == Some(frame)
+            && !self.opaque_families.is_empty()
+            && self.view(view).is_some_and(|targets| targets.singleton_opaque_world_error.is_some())
     }
 
     pub(crate) fn has_opaque_policy(&self, view: Entity) -> bool {
@@ -525,7 +546,15 @@ impl StaticMeshShadowLods {
     ) -> (&ShadowLodTargets, &HashMap<AssetId<Mesh>, AuthoredOpaqueShadowFamily>) {
         static STOCK: std::sync::LazyLock<ShadowLodTargets> =
             std::sync::LazyLock::new(ShadowLodTargets::default);
-        (self.view(view).unwrap_or(&STOCK), &self.opaque_families)
+        static NO_FAMILIES: std::sync::LazyLock<HashMap<AssetId<Mesh>, AuthoredOpaqueShadowFamily>> =
+            std::sync::LazyLock::new(HashMap::default);
+        let targets = self.view(view).unwrap_or(&STOCK);
+        let families = if targets.opaque_world_error.is_some() {
+            &self.opaque_families
+        } else {
+            &NO_FAMILIES
+        };
+        (targets, families)
     }
 
     pub(crate) fn opaque_family(&self, source: AssetId<Mesh>) -> Option<&AuthoredOpaqueShadowFamily> {
@@ -624,6 +653,42 @@ impl StaticMeshShadowLods {
                 && geometry.rigid_index_count().is_some()
             {
                 geometry.independent_opaque = true;
+                return Some(geometry);
+            }
+        }
+        None
+    }
+
+    pub(super) fn opaque_singleton_replacement<'a>(
+        &self,
+        view: Entity,
+        source: AssetId<Mesh>,
+        meshes: &'a RenderAssets<RenderMesh>,
+        allocator: &'a MeshAllocator,
+        scale: impl FnOnce() -> Option<f64>,
+    ) -> Option<ShadowDrawGeometry<'a>> {
+        let limit = f64::from(self.view(view)?.singleton_opaque_world_error?);
+        let family = self.opaque_family(source)?;
+        let source_level = family.iter().position(|&(_, mesh, _)| mesh == source)?;
+        if source_level == 0 {
+            return None;
+        }
+        let source_error = f64::from(family[source_level].2);
+        let scale = scale().filter(|scale| scale.is_finite() && *scale > 0.0)?;
+        let source = meshes.get(source)?;
+        let RenderMeshBufferInfo::Indexed { count: source_count, .. } = source.buffer_info else {
+            return None;
+        };
+        for &(_, target, target_error) in &family[..source_level] {
+            if (source_error + f64::from(target_error)) * scale > limit {
+                continue;
+            }
+            let Some(geometry) = ShadowDrawGeometry::get(target, meshes, allocator) else {
+                continue;
+            };
+            if geometry.rigid_index_count().is_some_and(|count| {
+                compatible_static_mesh(source, geometry.mesh, source_count, count)
+            }) {
                 return Some(geometry);
             }
         }
