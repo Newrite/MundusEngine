@@ -3,11 +3,12 @@
 use crate::directional_shadow_candidates::DirectionalShadowView;
 use bevy_camera::primitives::{Aabb, CascadesFrusta, Frustum, Sphere};
 use bevy_ecs::{
+    change_detection::Tick,
     entity::{EntityHashMap, EntityHashSet},
     prelude::*,
     system::SystemParam,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::{Arc, Weak}};
 
 mod local_visibility;
 mod projected_receivers;
@@ -51,6 +52,104 @@ pub struct ShadowCasterCuts {
     pub(crate) directional: BTreeMap<DirectionalShadowView, DirectionalCut>,
     pub(crate) local: BTreeMap<LocalShadowMap, DirectionalCut>,
     local_work: BTreeMap<LocalShadowMap, LocalShadowWork>,
+}
+
+/// A complete set of stock draws in one published page that a ready regional
+/// shadow mesh can replace. Members are sorted and belong to the current
+/// indexed page roster. Other members of a mixed page remain ordinary casters.
+#[derive(Clone)]
+pub struct RegionalShadowPage {
+    /// Root of the current packed placement page.
+    pub page: Entity,
+    /// Fingerprint of the regional geometry that owns these stock groups.
+    pub region: [u8; 32],
+    /// Sorted stock group IDs. The current indexed membership is checked at use.
+    pub members: Arc<[Entity]>,
+}
+
+/// One-frame C3 deferrals and the exact page sets available to restore stock
+/// if the render handoff cannot accept a proposed regional caster.
+#[derive(Resource, Default)]
+pub struct DirectionalRegionalCasters {
+    pub(super) pending: BTreeMap<DirectionalShadowView, EntityHashMap<RegionalShadowPage>>,
+    pub(super) deferred: BTreeMap<DirectionalShadowView, Vec<RegionalShadowPage>>,
+    verified: EntityHashMap<RegionalMembership>,
+}
+
+struct RegionalMembership {
+    requested: Weak<[Entity]>,
+    indexed_change: Tick,
+    // None means the complete requested set is known to be indexed.
+    restricted: Option<Arc<[Entity]>>,
+}
+
+impl DirectionalRegionalCasters {
+    /// Publish this view's next regional C3 page claims before visibility.
+    pub fn replace(
+        &mut self,
+        view: DirectionalShadowView,
+        pages: impl IntoIterator<Item = RegionalShadowPage>,
+    ) {
+        let pages = pages.into_iter()
+            .filter(|page| !page.members.is_empty())
+            .map(|page| (page.page, page))
+            .collect();
+        self.pending.insert(view, pages);
+    }
+
+    /// Actual deferrals for the C3 view after the spatial ownership check.
+    pub fn deferred(
+        &self,
+    ) -> impl Iterator<Item = (DirectionalShadowView, &[RegionalShadowPage])> + '_ {
+        self.deferred.iter().map(|(&view, pages)| (view, pages.as_slice()))
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        rosters: &Query<Ref<ShadowPageCasters>>,
+    ) -> BTreeMap<DirectionalShadowView, EntityHashMap<RegionalShadowPage>> {
+        self.deferred.clear();
+        let mut pending = core::mem::take(&mut self.pending);
+        self.verified.retain(|_, proof| proof.requested.strong_count() != 0);
+        pending.retain(|_, pages| {
+            pages.retain(|root, page| {
+                let Ok(indexed) = rosters.get(*root) else {
+                    return false;
+                };
+                let change = indexed.last_changed();
+                let proof = self.verified.entry(*root).or_insert_with(|| RegionalMembership {
+                    requested: Arc::downgrade(&page.members),
+                    indexed_change: change,
+                    restricted: indexed_members(&indexed.0, &page.members),
+                });
+                if proof.indexed_change != change
+                    || !core::ptr::eq(proof.requested.as_ptr(), Arc::as_ptr(&page.members))
+                {
+                    *proof = RegionalMembership {
+                        requested: Arc::downgrade(&page.members),
+                        indexed_change: change,
+                        restricted: indexed_members(&indexed.0, &page.members),
+                    };
+                }
+                if let Some(restricted) = &proof.restricted {
+                    page.members = restricted.clone();
+                }
+                !page.members.is_empty()
+            });
+            !pages.is_empty()
+        });
+        pending
+    }
+}
+
+fn indexed_members(indexed: &EntityHashSet, requested: &[Entity]) -> Option<Arc<[Entity]>> {
+    if !requested.is_sorted_by(|a, b| a < b) {
+        return Some(Arc::from([]));
+    }
+    if requested.iter().all(|entity| indexed.contains(entity)) {
+        return None;
+    }
+    Some(requested.iter().copied().filter(|entity| indexed.contains(entity)).collect())
 }
 
 /// The four independent near frusta and two common far frusta of two four-cascade eyes.

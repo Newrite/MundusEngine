@@ -252,10 +252,31 @@ pub struct RenderStartup;
 #[derive(Resource)]
 pub struct RenderExtractionGuard(pub fn(&mut World, &mut World));
 
+/// Additional extraction handoffs installed by independent render features.
+#[derive(Resource, Default)]
+pub struct RenderExtractionHandoffs {
+    callbacks: Vec<fn(&mut World, &mut World, bool)>,
+}
+
+impl RenderExtractionHandoffs {
+    pub fn register(&mut self, callback: fn(&mut World, &mut World, bool)) {
+        if !self.callbacks.iter().any(|prior| core::ptr::fn_addr_eq(*prior, callback)) {
+            self.callbacks.push(callback);
+        }
+    }
+}
+
 fn prepare_render_extraction(main: &mut World, render: &mut World) {
     error_handler::update_state(main, render);
     if let Some(guard) = render.get_resource::<RenderExtractionGuard>() {
         (guard.0)(main, render);
+    }
+    if let Some(handoffs) = render.remove_resource::<RenderExtractionHandoffs>() {
+        let ready = matches!(render.get_resource::<RenderState>(), Some(RenderState::Ready));
+        for handoff in &handoffs.callbacks {
+            handoff(main, render, ready);
+        }
+        render.insert_resource(handoffs);
     }
 }
 

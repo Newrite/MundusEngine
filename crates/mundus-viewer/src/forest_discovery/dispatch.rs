@@ -522,6 +522,7 @@ fn dispatch(
     mut directional: ResMut<DirectionalForestViews>,
     mut shadow_progress: ResMut<DirectionalForestProgress>,
     canopy: Option<Res<crate::forest_tier_startup::CanopyJobs>>,
+    independent_canopy: Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
     cameras: Cameras,
     mut local: Local<Dispatch>,
 ) {
@@ -771,15 +772,24 @@ fn dispatch(
             if let Some(view) =
                 current.filter(|current| frozen.is_some_and(|frozen| frozen.eye == current.eye))
             {
-                let regional = matches!(
-                    view.eye,
-                    Eye::Directional {
+                let regional_pass = match view.eye {
+                    Eye::Directional { camera, light, cascade: 3, link: None } => Some(DirectionalForestPass {
+                        eye: camera,
+                        sun: light,
                         cascade: 3,
-                        link: None,
-                        ..
-                    }
-                ) && canopy.as_ref().is_some_and(|canopy| canopy.enabled());
+                        mirror_revision: None,
+                    }),
+                    _ => None,
+                };
+                let active_cut = regional_pass.zip(independent_canopy.as_deref())
+                    .filter(|(pass, regions)| regions.has_cut(*pass));
+                let covered = |node| active_cut.is_some_and(|(pass, regions)| regions.covers(pass, node));
+                let regional = regional_pass.is_some() && active_cut.is_none()
+                    && canopy.as_ref().is_some_and(|canopy| canopy.enabled());
                 for candidate in &scan.candidates {
+                    if covered(candidate.request.node) {
+                        continue;
+                    }
                     index.directional_subtrees(
                         candidate.request.node,
                         view.position,
@@ -792,7 +802,9 @@ fn dispatch(
                                 .or_insert_with(|| page_ready(page))
                         },
                         |candidate, directional_rows| {
-                            candidates.push(Candidate::directional(candidate, directional_rows))
+                            if !covered(candidate.node) {
+                                candidates.push(Candidate::directional(candidate, directional_rows));
+                            }
                         },
                     );
                 }

@@ -9,12 +9,10 @@ use mundus_cook::hlod::forest_tiers::{
 };
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::hlod::donors::DonorResolver;
-use mundus_world::hlod::forest_canopy::ForestCanopyOutcome;
+use mundus_world::hlod::forest_canopy::{ForestCanopyOutcome, ForestCanopyRegionBuild};
 use mundus_world::hlod::forest_geometry::FAR_FOREST_LEVELS;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
-use mundus_world::hlod::service::{
-    HlodProductService, HlodPublicationGrant, node_packet::NodePacketStore,
-};
+use mundus_world::hlod::service::{HlodProductService, HlodPublicationGrant};
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{PackedPlacementSource, PackedPlacementStartup, PlacementPages, WorldError};
 
@@ -98,6 +96,7 @@ pub(super) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
     let mut ready = 0;
     let mut cached = 0;
     let mut grant_limited = 0;
+    let mut regions = Vec::new();
     let mut windows: Vec<_> = roots.into_iter().rev().collect();
     while let Some(window) = windows.pop() {
         if let Err(error) = policy.dependency_window([window]) {
@@ -172,11 +171,22 @@ pub(super) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
                 || true,
             )?;
             nodes += 1;
-            ready += usize::from(matches!(cooked.outcome, ForestCanopyOutcome::Ready(_)));
+            if let ForestCanopyOutcome::Ready(proxy) = &cooked.outcome {
+                regions.push(ForestCanopyRegionBuild::from_cooked(proxy, plan, &slabs)?);
+                ready += 1;
+            }
             cached += usize::from(cooked.cold.is_none());
-            log_result(tier, cooked, open_canopy, canopy_grant.product_bytes, start)?;
+            log_result(tier, cooked, start);
         }
     }
+    open_canopy()?.publish_canopy_catalogue_if_current(
+        source,
+        request,
+        regions,
+        node,
+        canopy_grant.write_bytes,
+        || true,
+    )?;
     println!(
         "Forest canopy complete nodes={nodes} ready={ready} cached={cached} grant_limited={grant_limited} seconds={:.2}",
         started.elapsed().as_secs_f64()
@@ -209,21 +219,14 @@ fn forest_roots(
         .collect()
 }
 
-fn log_result(
-    node: HlodNode,
-    cooked: canopy::ForestCanopyCooked,
-    open: impl FnOnce() -> Result<NodePacketStore, WorldError>,
-    product_bytes: u64,
-    started: Instant,
-) -> Result<(), WorldError> {
+fn log_result(node: HlodNode, cooked: canopy::ForestCanopyCooked, started: Instant) {
     let result = match &cooked.outcome {
         ForestCanopyOutcome::Declined => "declined".to_owned(),
         ForestCanopyOutcome::Ready(proxy) => {
-            let mesh = open()?.read_canopy_mesh(proxy, product_bytes)?;
             format!(
                 "ready vertices={} triangles={} body_bytes={} bounds={:?}",
-                mesh.positions.len(),
-                mesh.indices.len() / 3,
+                proxy.mesh.vertices,
+                proxy.mesh.indices / 3,
                 proxy.mesh.body.len,
                 proxy.mesh.bounds
             )
@@ -243,5 +246,4 @@ fn log_result(
     if let Some(diagnostics) = cooked.cold {
         println!("{diagnostics:?}");
     }
-    Ok(())
 }

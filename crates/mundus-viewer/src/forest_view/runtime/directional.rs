@@ -37,7 +37,7 @@ use crate::{
     forest_discovery::dispatch::{
         DirectionalForestPass, DirectionalForestView, DirectionalForestViews, is_in_tier,
     },
-    forest_tier_startup::{CurrentForestTiers, ForestTierStartup},
+    forest_tier_startup::{CurrentForestTiers, ForestTierStartup, regional::RegionalCanopies},
     geometry::MeshStream,
     stream::Stream,
     texture::TextureStream,
@@ -113,6 +113,7 @@ pub(super) struct Inputs<'a> {
     pub(super) geometry: &'a MeshStream,
     pub(super) index: &'a crate::SceneIndex,
     pub(super) canopies: &'a crate::forest_tier_startup::CanopyJobs,
+    pub(super) regional: Option<&'a RegionalCanopies>,
 }
 
 impl Directional {
@@ -133,13 +134,17 @@ impl Directional {
         self.refused
             .retain(|_, refused| frame.wrapping_sub(*refused) < REFUSAL_RETRY_FRAMES);
         for view in views {
-            self.canopy.select(view, bands, input, &mut demand);
+            let regional = input.regional.filter(|regions| regions.has_cut(view.pass));
+            let covered = |node| regional.is_some_and(|regions| regions.covers(view.pass, node));
+            if regional.is_none() {
+                self.canopy.select(view, bands, input, &mut demand);
+            }
             let started = Instant::now();
             let mut visited = 0;
             let mut offered = 0;
             for footprint in roots.clone() {
                 let scope = footprint.scope_for(view.pass.eye);
-                if !same_tiers(scope, input.tiers) {
+                if covered(scope.root) || !same_tiers(scope, input.tiers) {
                     continue;
                 }
                 visited += 1;
@@ -260,7 +265,7 @@ impl Directional {
             // A rolling cook wave owns preparation. Previously submitted
             // groups own their exact rosters and models independently.
             for (&address, cut) in &self.cuts {
-                if address.0 != view.pass {
+                if address.0 != view.pass || covered(address.1) {
                     continue;
                 }
                 let live = |cut: &Cut| {

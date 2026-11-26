@@ -3,6 +3,13 @@
 use mundus_vfs::ResourceFingerprint;
 use serde::{Deserialize, Serialize};
 
+mod catalogue;
+pub(crate) use catalogue::CanopyCatalogueRecord;
+pub use catalogue::{
+    ForestCanopyBase, ForestCanopyCatalogue, ForestCanopyCell, ForestCanopyPage,
+    ForestCanopyRegion, ForestCanopyRegionBuild,
+};
+
 use super::forest_geometry::ForestGeometry;
 use super::node_packet::tier::{NodeTierDraw, NodeTierPayload, NodeTierPlan};
 use super::{HlodNode, HlodRequest};
@@ -41,6 +48,7 @@ pub struct ForestCanopyProxy {
     pub source_draws: Vec<u32>,
     node: HlodNode,
     request: HlodRequest,
+    tier: NodeTierPayload,
     fingerprint: ResourceFingerprint,
     recipe_fingerprint: ResourceFingerprint,
 }
@@ -242,6 +250,7 @@ impl CanopyRecord {
             source_draws: proxy.source_draws,
             node: plan.node(),
             request: plan.request(),
+            tier: self.tier,
             fingerprint,
             recipe_fingerprint: recipe,
         })))
@@ -250,33 +259,8 @@ impl CanopyRecord {
 
 impl CanopyProduct {
     fn validate(&self, plan: &NodeTierPlan, geometry: &ForestGeometry) -> Result<(), WorldError> {
-        let mesh = &self.mesh;
-        let quality = &self.quality;
-        let [x, z] = plan.node().xz();
-        let scale = f64::from(plan.node().level().width_meters());
-        let [min_elevation, max_elevation] = quality.light_elevation_degrees;
-        if !(mesh.origin.into_iter().all(f32::is_finite)
-            && mesh.origin[0] == (x as f64 * scale) as f32
-            && mesh.origin[2] == (z as f64 * scale) as f32
-            && (0..3).all(|axis| {
-                mesh.bounds.min[axis].is_finite()
-                    && mesh.bounds.max[axis].is_finite()
-                    && mesh.bounds.min[axis] < mesh.bounds.max[axis]
-            })
-            && mesh.vertices >= 3
-            && mesh.indices > 0
-            && mesh.indices.is_multiple_of(3)
-            && mesh.body.len == mesh_bytes(mesh.vertices, mesh.indices)
-            && self.source_draws.is_sorted_by(|a, b| a < b)
-            && quality.directions >= 4
-            && quality.sample_spacing_meters.is_finite()
-            && quality.sample_spacing_meters > 0.0
-            && quality.min_world_units_per_texel.is_finite()
-            && quality.min_world_units_per_texel >= quality.sample_spacing_meters
-            && (0.0..90.0).contains(&min_elevation)
-            && (min_elevation..=90.0).contains(&max_elevation)
-            && (0.0..1.0).contains(&quality.worst_missing_coverage)
-            && (0.0..1.0).contains(&quality.worst_added_coverage))
+        if !valid_mesh(plan.node(), &self.mesh, &self.quality)
+            || !self.source_draws.is_sorted_by(|a, b| a < b)
         {
             return Err(invalid("invalid forest canopy proxy mesh or quality"));
         }
@@ -295,11 +279,38 @@ impl CanopyProduct {
             source_indices =
                 source_indices.saturating_add(rows * u64::from(draw.binding.indices.get()));
         }
-        if u64::from(mesh.indices) >= source_indices {
+        if u64::from(self.mesh.indices) >= source_indices {
             return Err(invalid("canopy proxy does not reduce source geometry"));
         }
         Ok(())
     }
+}
+
+fn valid_mesh(node: HlodNode, mesh: &ForestCanopyMesh, quality: &ForestCanopyQuality) -> bool {
+    let [x, z] = node.xz();
+    let scale = f64::from(node.level().width_meters());
+    let [min_elevation, max_elevation] = quality.light_elevation_degrees;
+    mesh.origin.into_iter().all(f32::is_finite)
+        && mesh.origin[0] == (x as f64 * scale) as f32
+        && mesh.origin[2] == (z as f64 * scale) as f32
+        && (0..3).all(|axis| {
+            mesh.bounds.min[axis].is_finite()
+                && mesh.bounds.max[axis].is_finite()
+                && mesh.bounds.min[axis] < mesh.bounds.max[axis]
+        })
+        && mesh.vertices >= 3
+        && mesh.indices > 0
+        && mesh.indices.is_multiple_of(3)
+        && mesh.body.len == mesh_bytes(mesh.vertices, mesh.indices)
+        && quality.directions >= 4
+        && quality.sample_spacing_meters.is_finite()
+        && quality.sample_spacing_meters > 0.0
+        && quality.min_world_units_per_texel.is_finite()
+        && quality.min_world_units_per_texel >= quality.sample_spacing_meters
+        && (0.0..90.0).contains(&min_elevation)
+        && (min_elevation..=90.0).contains(&max_elevation)
+        && (0.0..1.0).contains(&quality.worst_missing_coverage)
+        && (0.0..1.0).contains(&quality.worst_added_coverage)
 }
 
 fn tier_fingerprint(plan: &NodeTierPlan) -> Result<NodeTierPayload, WorldError> {

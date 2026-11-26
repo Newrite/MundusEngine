@@ -1,6 +1,7 @@
 use crate::hlod::forest_canopy::{
-    CanopyRecord, FOREST_CANOPY_RECIPE_BYTES, FOREST_CANOPY_RECIPE_KEY, ForestCanopyMeshData,
-    ForestCanopyOutcome, ForestCanopyProxy,
+    CanopyCatalogueRecord, CanopyRecord, FOREST_CANOPY_RECIPE_BYTES, FOREST_CANOPY_RECIPE_KEY,
+    ForestCanopyCatalogue, ForestCanopyMesh, ForestCanopyMeshData, ForestCanopyOutcome,
+    ForestCanopyProxy, ForestCanopyRegion,
 };
 use crate::hlod::forest_geometry::ForestGeometry;
 
@@ -71,12 +72,71 @@ impl NodePacketStore {
         proxy: &ForestCanopyProxy,
         max_bytes: u64,
     ) -> Result<ForestCanopyMeshData, WorldError> {
-        let mesh = &proxy.mesh;
-        let (record_key, mesh_key) = self.canopy_keys(proxy.node())?;
-        if mesh.key != mesh_key
-            || fingerprint(&self.derived, &record_key)? != Some(proxy.fingerprint().into())
-        {
+        let (record_key, _) = self.canopy_keys(proxy.node())?;
+        if fingerprint(&self.derived, &record_key)? != Some(proxy.fingerprint().into()) {
             return Err(invalid("canopy proxy is foreign to this store snapshot"));
+        }
+        self.read_canopy_body(proxy.node(), &proxy.mesh, max_bytes)
+    }
+
+    /// Payload length of the standalone catalogue before allocating read space.
+    pub fn canopy_catalogue_bytes(&self) -> Result<Option<u64>, WorldError> {
+        Ok(fingerprint(&self.derived, &self.canopy_catalogue_key()?)?.map(|body| body.len))
+    }
+
+    /// Discover ready regions in one authenticated metadata read. Verify current
+    /// donor and placement catalog entries, without loading their payloads.
+    pub fn canopy_catalogue(
+        &self,
+        source: NodePacketSource<'_>,
+        max_bytes: u64,
+    ) -> Result<Option<ForestCanopyCatalogue>, WorldError> {
+        let Some(recipe) = self.canopy_recipe_fingerprint(source)? else {
+            return Ok(None);
+        };
+        let key = self.canopy_catalogue_key()?;
+        let Some((_, record)) =
+            read_receipt::<CanopyCatalogueRecord>(&self.derived, &key, max_bytes)?
+        else {
+            return Ok(None);
+        };
+        if record.target != self.target || record.recipe != recipe.into() {
+            return Ok(None);
+        }
+        record
+            .open(source, |node, mesh| {
+                let (_, mesh_key) = self.canopy_keys(node)?;
+                if mesh.key != mesh_key {
+                    return Err(invalid("canopy catalogue names a foreign mesh address"));
+                }
+                Ok(fingerprint(&self.derived, &mesh_key)?
+                    == Some(Body {
+                        len: mesh.body.len,
+                        digest: mesh.body.digest,
+                    }))
+            })
+            .map(Some)
+    }
+
+    /// Read a region's checked position-only body from the immutable catalogue
+    /// snapshot. Its virtual address and resource fingerprint must still agree.
+    pub fn read_canopy_region_mesh(
+        &self,
+        region: &ForestCanopyRegion,
+        max_bytes: u64,
+    ) -> Result<ForestCanopyMeshData, WorldError> {
+        self.read_canopy_body(region.node(), &region.mesh, max_bytes)
+    }
+
+    fn read_canopy_body(
+        &self,
+        node: HlodNode,
+        mesh: &ForestCanopyMesh,
+        max_bytes: u64,
+    ) -> Result<ForestCanopyMeshData, WorldError> {
+        let (_, mesh_key) = self.canopy_keys(node)?;
+        if mesh.key != mesh_key {
+            return Err(invalid("canopy mesh has a foreign address"));
         }
         let body = Body {
             len: mesh.body.len,
@@ -87,6 +147,10 @@ impl NodePacketStore {
             return Err(invalid("canopy mesh body digest mismatch"));
         }
         ForestCanopyMeshData::decode(mesh, &bytes)
+    }
+
+    pub(super) fn canopy_catalogue_key(&self) -> Result<String, WorldError> {
+        Ok(format!("{}/canopy-catalogue.json", self.target.prefix()?))
     }
 
     pub(super) fn canopy_keys(&self, node: HlodNode) -> Result<(String, String), WorldError> {
@@ -105,14 +169,27 @@ impl NodePacketStore {
         geometry: &ForestGeometry,
     ) -> Result<Option<ResourceFingerprint>, WorldError> {
         let (vfs, world) = source.pages.source();
-        let Some(recipe) = fingerprint(vfs, FOREST_CANOPY_RECIPE_KEY)? else {
+        let Some(recipe) = self.canopy_recipe_fingerprint(source)? else {
             return Ok(None);
         };
-        if recipe.len > FOREST_CANOPY_RECIPE_BYTES || !geometry.matches_placement_source(vfs, world)
-        {
+        if !geometry.matches_placement_source(vfs, world) {
             return Err(invalid(
                 "forest canopy recipe or geometry is foreign to the source",
             ));
+        }
+        Ok(Some(recipe))
+    }
+
+    pub(super) fn canopy_recipe_fingerprint(
+        &self,
+        source: NodePacketSource<'_>,
+    ) -> Result<Option<ResourceFingerprint>, WorldError> {
+        self.require_source(source)?;
+        let Some(recipe) = fingerprint(source.pages.source().0, FOREST_CANOPY_RECIPE_KEY)? else {
+            return Ok(None);
+        };
+        if recipe.len > FOREST_CANOPY_RECIPE_BYTES {
+            return Err(invalid("forest canopy recipe exceeds its byte grant"));
         }
         Ok(Some(recipe.into()))
     }

@@ -1,15 +1,158 @@
 //! Frame-local ownership of spatial shadow draws. QueueMeshes commits a whole
 //! selection or leaves its current visible sources with the ordinary phase.
 use super::*;
+use crate::render::directional_shadow_source::StaticShadowPlans;
+use bevy_app::App;
+use bevy_camera::Camera;
 use bevy_ecs::{
     entity::EntityHashMap,
     system::{SystemParamItem, lifetimeless::SRes},
 };
+use bevy_light::{
+    Cascades, DirectionalLight, DirectionalLightShadowMap,
+    directional_shadow_candidates::{DirectionalShadowView, restore_deferred_regional_casters},
+    shadow_spatial::DirectionalRegionalCasters,
+};
+use bevy_math::Vec3;
 use bevy_render::{
+    RenderApp, RenderExtractionHandoffs, RenderStartup,
     camera::MipBias,
     render_phase::{InputUniformIndex, RenderCommand, RenderCommandResult},
 };
-use std::sync::atomic::AtomicBool;
+use bevy_transform::components::GlobalTransform;
+use std::{collections::BTreeMap, sync::atomic::AtomicBool};
+
+/// Exact current offers published before CPU page visibility.
+#[derive(Resource, Default)]
+pub struct RegionalCanopyHandoff(Vec<RegionalCanopyOffer>);
+
+impl RegionalCanopyHandoff {
+    pub fn replace(&mut self, offers: impl IntoIterator<Item = RegionalCanopyOffer>) {
+        self.0.clear();
+        self.0.extend(offers);
+    }
+}
+
+/// Enable the early C3 page handoff with pre-extraction stock repair.
+pub fn install_regional_canopy_handoff(app: &mut App) -> bool {
+    let Some(render) = app.get_sub_app_mut(RenderApp) else {
+        return false;
+    };
+    render.world_mut().init_resource::<RenderExtractionHandoffs>();
+    render.world_mut().resource_mut::<RenderExtractionHandoffs>().register(pin_regional_canopies);
+    render.add_systems(RenderStartup, reset_regional_backing);
+    app.init_resource::<RegionalCanopyHandoff>()
+        .init_resource::<DirectionalRegionalCasters>();
+    true
+}
+
+#[derive(Default, Resource)]
+struct PinnedRegionalCanopies(BTreeMap<DirectionalShadowView, PinnedView>);
+
+struct PinnedView {
+    pipeline_id: CachedRenderPipelineId,
+    pipeline: RenderPipeline,
+    draws: Vec<(RegionalCanopyOffer, Arc<canopy::Resident>)>,
+}
+
+fn reset_regional_backing(
+    queued: Option<ResMut<QueuedDirectionalForest>>,
+    geometry: Option<ResMut<ForestCanopyGeometry>>,
+) {
+    if let Some(mut queued) = queued {
+        queued.1.clear();
+    }
+    if let Some(mut geometry) = geometry {
+        geometry.reset_device();
+    }
+}
+
+fn pin_regional_canopies(main: &mut World, render: &mut World, ready: bool) {
+    let mut pinned = PinnedRegionalCanopies::default();
+    if ready
+        && !render.contains_resource::<crate::DirectionalDepthHistory>()
+        && !render.contains_resource::<StaticShadowPlans>()
+        && !render.contains_resource::<ForestShadowPacket>()
+        && !render.contains_resource::<LateDirectionalShadowRefinement>()
+        && !render.contains_resource::<crate::ShadowLayerDrawProbe>()
+        && !render.contains_resource::<crate::ShadowFragmentProbe>()
+        && render.get_resource::<crate::ShadowMaskBypass>().is_none_or(|b| b.view.is_none())
+        && render.get_resource::<ForestDirectionalOrder>()
+            .is_none_or(|order| *order == ForestDirectionalOrder::Suffix)
+        && let Some(requests) = main.get_resource::<RegionalCanopyHandoff>()
+        && let Some(deferred) = main.get_resource::<DirectionalRegionalCasters>()
+        && let Some(previous) = render.get_resource::<QueuedDirectionalForest>()
+    {
+        for (view, pages) in deferred.deferred() {
+            let retained = RetainedViewEntity::new(view.light.into(), Some(view.camera.into()), 3);
+            let Some(prior) = previous.1.values().find(|p| p.committed && p.retained == retained)
+            else {
+                continue;
+            };
+            let Some((clip, projection)) = current_handoff_projection(main, render, view) else {
+                continue;
+            };
+            let regions: std::collections::BTreeSet<_> = pages.iter().map(|p| p.region).collect();
+            let mut draws: Vec<(RegionalCanopyOffer, Arc<canopy::Resident>)> = Vec::new();
+            for offer in &requests.0 {
+                if offer.eye.id() != view.camera || offer.sun.id() != view.light
+                    || offer.clip_from_world != clip || !regions.contains(&offer.mesh.fingerprint)
+                    || !offer.mesh.eligible(projection)
+                    || draws.iter().any(|(prior, _)| prior.overlaps(offer))
+                {
+                    continue;
+                }
+                if let Some(old) = prior.draws.iter().find(|old| {
+                    old.fingerprint == offer.mesh.fingerprint
+                        && Arc::ptr_eq(&old.receipt, &offer.receipt)
+                }) {
+                    draws.push((offer.clone(), old.resident.clone()));
+                }
+            }
+            if !draws.is_empty() {
+                pinned.0.insert(view, PinnedView {
+                    pipeline_id: prior.pipeline_id,
+                    pipeline: prior.pipeline.clone(),
+                    draws,
+                });
+            }
+        }
+    }
+    restore_deferred_regional_casters(main, |view, region| {
+        pinned.0.get(&view).is_some_and(|view|
+            view.draws.iter().any(|(offer, _)| offer.mesh.fingerprint == region))
+    });
+    render.insert_resource(pinned);
+}
+
+fn current_handoff_projection(
+    main: &World,
+    render: &World,
+    view: DirectionalShadowView,
+) -> Option<([u32; 16], canopy::CanopyProjection)> {
+    let camera = main.get::<Camera>(view.camera)?;
+    let light = main.get::<DirectionalLight>(view.light)?;
+    let cascades = &main.get::<Cascades>(view.light)?.cascades;
+    let cascade = cascades.get(&view.camera)?.get(3)?;
+    if !camera.is_active || !light.shadow_maps_enabled
+        || main.get::<NoIndirectDrawing>(view.camera).is_none()
+        || main.get::<OcclusionCulling>(view.camera).is_some()
+        || main.get::<OcclusionCulling>(view.light).is_some()
+        || main.get::<crate::PlanarDepthRetention>(view.camera).is_some()
+        || main.get::<MipBias>(view.camera).is_some_and(|bias| bias.0 != 0.)
+        || cascade.shared_with.is_some()
+        || cascades.values().any(|cascades| cascades.get(3)
+            .is_some_and(|cascade| cascade.shared_with == Some(view.camera)))
+    {
+        return None;
+    }
+    let limit = render.get_resource::<RenderDevice>()?.limits().max_texture_dimension_2d;
+    let size = main.get_resource::<DirectionalLightShadowMap>()?.size.min(limit as usize) as u32;
+    let clip = cascade.clip_from_world;
+    let light_up = main.get::<GlobalTransform>(view.light)?.back().dot(Vec3::Y);
+    let projection = canopy::CanopyProjection::from_clip(clip, [size; 2], light_up)?;
+    Some((clip.to_cols_array().map(f32::to_bits), projection))
+}
 
 /// A producer will refine primary C3 source groups after queueing.
 #[derive(Resource)]
@@ -44,6 +187,153 @@ struct CanopyDraw {
     pipeline_id: CachedRenderPipelineId,
     pipeline: RenderPipeline,
     resident: Arc<canopy::Resident>,
+}
+
+pub(crate) struct RegionalView {
+    frame: u32,
+    retained: RetainedViewEntity,
+    committed: bool,
+    pipeline_id: CachedRenderPipelineId,
+    pipeline: RenderPipeline,
+    view_group: BindGroup,
+    view_offset: u32,
+    draws: Vec<RegionalDraw>,
+}
+
+struct RegionalDraw {
+    fingerprint: [u8; 32],
+    receipt: Arc<RegionalCanopyReceipt>,
+    resident: Arc<canopy::Resident>,
+    excluded: Arc<[Entity]>,
+}
+
+impl RegionalView {
+    fn prepare(
+        world: &World,
+        cuts: &ForestDirectionalCuts,
+        stamp: &ShadowOverlayView,
+        geometry: &mut ForestCanopyGeometry,
+        pinned: Option<&PinnedView>,
+    ) -> Option<Self> {
+        let mut offers = cuts.regional_for(stamp.retained, stamp.clip_from_world).peekable();
+        if pinned.is_none() {
+            offers.peek()?;
+        }
+        let prepass = world.get_resource::<PrepassViewBindGroup>()?;
+        let LightEntity::Directional { light_entity, .. } = world.get::<LightEntity>(stamp.view)?
+        else {
+            return None;
+        };
+        let light = world.get::<ExtractedDirectionalLight>(*light_entity)?;
+        let eye = stamp.retained.auxiliary_entity?.id();
+        if prepass.no_motion_frame != Some(stamp.frame)
+            || light.cascades.values().any(|maps| maps.get(3)
+                .is_some_and(|map| map.shared_with == Some(eye)))
+            || world.contains_resource::<crate::DirectionalDepthHistory>()
+            || world.get_resource::<crate::ShadowFragmentProbe>()
+                .is_some_and(|probe| probe.matches(stamp))
+            || world.contains_resource::<LateDirectionalShadowRefinement>()
+        {
+            return None;
+        }
+        let view_group = prepass.no_motion_vectors.as_ref()?.clone();
+        let view_offset = world.get::<ViewUniformOffset>(stamp.view)?.offset;
+        let projection = canopy::CanopyProjection::current(world, stamp)?;
+        let (pipeline_id, pipeline) = if let Some(pinned) = pinned {
+            (pinned.pipeline_id, pinned.pipeline.clone())
+        } else {
+            geometry.pipeline(world)?
+        };
+        let device = world.get_resource::<RenderDevice>()?;
+        let mut accepted: Vec<&RegionalCanopyOffer> = Vec::new();
+        let mut draws = Vec::new();
+        if let Some(pinned) = pinned {
+            for (offer, resident) in &pinned.draws {
+                draws.push(RegionalDraw {
+                    fingerprint: offer.mesh.fingerprint,
+                    receipt: offer.receipt.clone(),
+                    resident: resident.clone(),
+                    excluded: offer.excluded.clone(),
+                });
+                accepted.push(offer);
+            }
+        }
+        for offer in offers {
+            // Mesh preparation has no dependency on stock view membership,
+            // model buffers, material preparation or stock pipeline specialization.
+            if !offer.mesh.eligible(projection) {
+                continue;
+            }
+            if accepted.iter().any(|prior| prior.overlaps(offer)) {
+                // An overlapping parent can finish uploading while its ready
+                // children own today's pass.
+                if !offer.receipt.ready()
+                    && let Some(resident) = geometry.regional(device, &offer.mesh)
+                {
+                    offer.receipt.prepare(&resident);
+                }
+                continue;
+            }
+            let Some(resident) = geometry.regional(device, &offer.mesh) else {
+                continue;
+            };
+            offer.receipt.prepare(&resident);
+            draws.push(RegionalDraw {
+                fingerprint: offer.mesh.fingerprint,
+                receipt: offer.receipt.clone(),
+                resident,
+                excluded: offer.excluded.clone(),
+            });
+            accepted.push(offer);
+        }
+        if draws.is_empty() {
+            return None;
+        }
+        Some(Self {
+            frame: stamp.frame,
+            retained: stamp.retained,
+            committed: false,
+            pipeline_id,
+            pipeline,
+            view_group,
+            view_offset,
+            draws,
+        })
+    }
+
+    pub(crate) fn rosters(&self) -> impl Iterator<Item = ([u8; 32], &Arc<[Entity]>)> {
+        self.draws.iter().map(|draw| (draw.fingerprint, &draw.excluded))
+    }
+
+    pub(crate) fn record<'a>(&'a self, pass: &mut TrackedRenderPass<'a>) {
+        pass.with_forest_proxy_draws(|pass| {
+            pass.set_item_pipeline(self.pipeline_id, &self.pipeline);
+            pass.set_bind_group(0, &self.view_group, &[self.view_offset]);
+            for draw in &self.draws {
+                let resident = &draw.resident;
+                pass.set_vertex_buffer(0, resident.buffer.slice(..resident.index_offset));
+                pass.set_index_buffer(resident.buffer.slice(resident.index_offset..), IndexFormat::Uint32);
+                pass.draw_indexed(0..resident.index_count, 0, 0..1);
+            }
+        });
+    }
+
+    pub(crate) fn completion(&self, view: Entity) -> impl FnOnce() + Send + 'static {
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(frame = self.frame, ?view,
+                excluded_group_claims = self.draws.iter().map(|draw| draw.excluded.len()).sum::<usize>(),
+                canopy_draws = self.draws.len(),
+                proxy_indices = self.draws.iter().map(|draw| u64::from(draw.resident.index_count)).sum::<u64>(),
+                "independent regional canopy physical cut");
+        }
+        let frame = self.frame;
+        let receipts: Vec<_> = self.draws.iter().map(|draw| draw.receipt.clone()).collect();
+        move || {
+            for receipt in receipts {
+                receipt.record(frame);
+            }
+        }
+    }
 }
 
 enum SelectionDraws {
@@ -179,7 +469,7 @@ impl View {
 
 /// The frame's sealed per-view HLOD draws and the stock entity pairs they own.
 #[derive(Resource, Default)]
-pub struct QueuedDirectionalForest(EntityHashMap<View>);
+pub struct QueuedDirectionalForest(EntityHashMap<View>, EntityHashMap<RegionalView>);
 
 impl QueuedDirectionalForest {
     pub(crate) fn committed(&self, view: Entity, frame: u32) -> Option<&View> {
@@ -188,14 +478,28 @@ impl QueuedDirectionalForest {
             .filter(|plan| plan.ownership.frame == frame && plan.ownership.committed)
     }
 
-    pub(crate) fn commit(&mut self, view: Entity, frame: u32, available: bool) -> Option<&View> {
-        let plan = self.0.get_mut(&view)?;
-        plan.ownership.commit(frame, available).then_some(plan)
+    pub(crate) fn committed_regional(&self, view: Entity, frame: u32) -> Option<&RegionalView> {
+        self.1.get(&view).filter(|plan| plan.frame == frame && plan.committed)
+    }
+
+    pub(crate) fn commit(
+        &mut self, view: Entity, frame: u32, available: bool,
+    ) -> (Option<&View>, Option<&RegionalView>) {
+        let legacy = self.0.get_mut(&view).and_then(|plan| {
+            plan.ownership.commit(frame, available).then_some(&*plan)
+        });
+        let regional = self.1.get_mut(&view).and_then(|plan| {
+            plan.committed = plan.frame == frame && available;
+            plan.committed.then_some(&*plan)
+        });
+        (legacy, regional)
     }
 
     pub(crate) fn prepare(world: &mut World) {
         let mut queued = world.remove_resource::<Self>().unwrap_or_default();
+        let pinned = world.remove_resource::<PinnedRegionalCanopies>().unwrap_or_default();
         let previous = std::mem::take(&mut queued.0);
+        queued.1.clear();
         let mut canopy_geometry = world.remove_resource::<ForestCanopyGeometry>();
         let mut views = world.query_filtered::<Entity, (
             With<DirectionalShadowLayer>,
@@ -213,10 +517,11 @@ impl QueuedDirectionalForest {
                 world,
                 cuts.canopies
                     .iter()
-                    .map(ForestDirectionalCanopyOffer::fingerprint),
+                    .map(ForestDirectionalCanopyOffer::fingerprint)
+                    .chain(cuts.regional.iter().map(|offer| offer.mesh.fingerprint)),
             );
         }
-        if (!cuts.offers.is_empty() || !cuts.canopies.is_empty())
+        if (!cuts.offers.is_empty() || !cuts.canopies.is_empty() || !cuts.regional.is_empty() || !pinned.0.is_empty())
             && world
                 .get_resource::<ForestDirectionalOrder>()
                 .is_none_or(|order| *order == ForestDirectionalOrder::Suffix)
@@ -241,14 +546,27 @@ impl QueuedDirectionalForest {
                 {
                     continue;
                 }
+                let regional = canopy_geometry.as_mut().and_then(|geometry| {
+                    let handoff = stamp.retained.auxiliary_entity
+                        .filter(|_| stamp.retained.subview_index == 3)
+                        .and_then(|eye| pinned.0.get(&DirectionalShadowView {
+                            camera: eye.id(),
+                            light: stamp.retained.main_entity.id(),
+                        }));
+                    RegionalView::prepare(world, cuts, &stamp, geometry, handoff)
+                });
                 if let Some(view) = Self::prepare_view(
                     world,
                     cuts,
                     &stamp,
                     canopy_geometry.as_mut(),
                     previous.get(&entity),
+                    regional.as_ref(),
                 ) {
                     queued.0.insert(entity, view);
+                }
+                if let Some(regional) = regional {
+                    queued.1.insert(entity, regional);
                 }
             }
         }
@@ -265,6 +583,7 @@ impl QueuedDirectionalForest {
         stamp: &ShadowOverlayView,
         canopy_geometry: Option<&mut ForestCanopyGeometry>,
         previous: Option<&View>,
+        regional: Option<&RegionalView>,
     ) -> Option<View> {
         let mut offers = cuts
             .offers_for(stamp.retained, stamp.clip_from_world)
@@ -357,7 +676,16 @@ impl QueuedDirectionalForest {
         let fragment_probe = world
             .get_resource::<crate::ShadowFragmentProbe>()
             .is_some_and(|probe| probe.matches(stamp));
-        if canopies.peek().is_some()
+        let regional_covered: Option<MainEntityHashSet> = (!fragment_probe && offers.peek().is_some())
+            .then_some(regional)
+            .flatten()
+            .map(|view| {
+                view.rosters()
+                    .flat_map(|(_, members)| members.iter().copied().map(MainEntity::from))
+                    .collect()
+            });
+        if regional.is_none()
+            && canopies.peek().is_some()
             && !fragment_probe
             && let Some(owner) = canopy_geometry
             && let Some(projection) = canopy::CanopyProjection::current(world, stamp)
@@ -453,12 +781,13 @@ impl QueuedDirectionalForest {
         );
         for offer in offers.filter(|_| !fragment_probe) {
             for choice in core::iter::once(&offer.primary).chain(offer.standby.iter()) {
-                if !canopy_covered.is_empty()
+                if (!canopy_covered.is_empty() || regional_covered.is_some())
                     && choice.groups.iter().any(|group| {
                         group
                             .sources
                             .iter()
-                            .any(|member| canopy_covered.contains_key(&member.main))
+                            .any(|member| canopy_covered.contains_key(&member.main)
+                                || regional_covered.as_ref().is_some_and(|groups| groups.contains(&member.main)))
                     })
                 {
                     continue;

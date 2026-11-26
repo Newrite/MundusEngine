@@ -230,10 +230,10 @@ struct Node {
 
 /// Catalog descriptors are already ordered by spatial cell, then shard.
 /// Keep that order and enclose actual geometry, including cell-crossing bounds.
-pub(super) struct Index(Vec<Node>);
+pub(crate) struct Index(Vec<Node>);
 
 impl Index {
-    pub(super) fn new(len: usize, bounds_at: impl Fn(usize) -> Bounds) -> Self {
+    pub(crate) fn new(len: usize, bounds_at: impl Fn(usize) -> Bounds) -> Self {
         let mut tree = Self(Vec::new());
         if len != 0 {
             tree.build(&bounds_at, 0..len);
@@ -270,6 +270,10 @@ impl Index {
         self.0[slot].bounds = bounds;
         self.0[slot].children = children;
         slot
+    }
+
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        (self.0.capacity() * size_of::<Node>()) as u64
     }
 
     pub(super) fn refit(&mut self, index: usize, bounds_at: impl Fn(usize) -> Bounds) {
@@ -322,7 +326,7 @@ impl Index {
         )
     }
 
-    fn visit_matching(
+    pub(crate) fn visit_matching(
         &self,
         includes: impl Fn(Bounds) -> bool,
         bounds_at: impl Fn(usize) -> Bounds,

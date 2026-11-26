@@ -1,6 +1,7 @@
 use super::*;
 mod authored;
 mod coverage;
+pub(crate) use coverage::Index as CoverageIndex;
 pub(crate) mod shadow_visibility;
 pub(in crate::stream) use coverage::{MotionSunCoverage, ViewSettings};
 use mundus_world::Pose;
@@ -566,6 +567,60 @@ enum MissingPage {
     Absent,
     Stale,
     Preparing,
+}
+
+/// The room's packed-page draw membership changes on page admission or retirement.
+pub(crate) struct RegionalStock<'a>(&'a PageRoom);
+
+impl<'a> RegionalStock<'a> {
+    pub(crate) fn revision(&self) -> u64 {
+        self.0.shadow_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn page(&self, id: PlacementPageId) -> Option<Entity> {
+        self.0.resident.get(&id).map(|page| page.draws.root)
+    }
+
+    /// An entity can batch unrelated placements. Omit it only when every row
+    /// belongs to the authenticated cohort. Handles can change independently.
+    pub(crate) fn collect(
+        &self,
+        id: PlacementPageId,
+        includes_base: impl Fn(&str) -> bool,
+        out: &mut Vec<Entity>,
+    ) {
+        let Some(page) = self.0.resident.get(&id) else { return };
+        let draws = &page.draws;
+        let mut ownership = vec![(false, false); draws.assets.len()];
+        for placement in &draws.mesh_placements {
+            let flags = &mut ownership[placement.draw];
+            if placement.record.marker.is_none() && includes_base(&placement.record.base) {
+                flags.0 = true;
+            } else {
+                flags.1 = true;
+            }
+        }
+        out.extend(
+            draws.assets.iter().zip(ownership).filter_map(
+                |(&(entity, _, _), (covered, other))| (covered && !other).then_some(entity),
+            ),
+        );
+    }
+}
+
+impl Stream {
+    pub(crate) fn regional_stock(
+        &self,
+        room: Entity,
+        source: &Arc<PlacementPages>,
+    ) -> Option<RegionalStock<'_>> {
+        let live = self.resident.get(&source.space().id)?;
+        let pages = live.pages.as_ref()?;
+        (live.root == room
+            && live.revision == live.requested_revision
+            && Arc::ptr_eq(pages.packed_source()?, source))
+        .then_some(RegionalStock(pages))
+    }
 }
 
 pub(super) struct PageDraws {

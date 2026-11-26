@@ -3,7 +3,7 @@
 use bevy_camera::{
     primitives::{Aabb, CascadesFrusta, Frustum},
     visibility::{
-        InheritedVisibility, NoCpuCulling, NoFrustumCulling, RenderLayers, VisibilityRange,
+        InheritedVisibility, NoCpuCulling, NoFrustumCulling, RenderLayers, SetViewVisibility, VisibilityRange,
         VisibleEntityRanges, VisibleMeshEntities,
     },
 };
@@ -24,7 +24,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use crate::{
     DirectionalLight, NotShadowCaster,
     shadow_spatial::{
-        DirectionalCut, PairedDirectionalFrusta, ShadowCasterCuts, ShadowCasterPage, SpatialPages,
+        DirectionalCut, DirectionalRegionalCasters, PairedDirectionalFrusta, RegionalShadowPage,
+        ShadowCasterCuts, ShadowCasterPage, ShadowPageCasters, SpatialPages,
     },
 };
 
@@ -379,6 +380,8 @@ pub struct DirectionalShadowScopeStats {
     pub receiver_tests: usize,
     /// Caster/cascade jobs removed before ordinary geometry visibility testing.
     pub receiver_rejected: usize,
+    /// Indexed C3 stock groups handed off to ready regional depth.
+    pub regional_deferred_groups: usize,
     /// Indexed members covered by a whole-page receiver proof.
     pub receiver_interior_members: usize,
     /// Aggregate-cascade tests before selecting lists.
@@ -433,12 +436,15 @@ struct Visible {
     lists: Vec<Vec<Entity>>,
     shared: Vec<Entity>,
     stats: DirectionalShadowScopeStats,
+    deferred: Vec<RegionalShadowPage>,
 }
 
 #[derive(SystemParam)]
 pub struct DirectionalShadowScopeVisibility<'w, 's> {
     selections: Option<ResMut<'w, DirectionalShadowCandidateScopes>>,
     sparse: Option<ResMut<'w, ShadowCasterCuts>>,
+    regional: Option<ResMut<'w, DirectionalRegionalCasters>>,
+    regional_rosters: Query<'w, 's, Ref<'static, ShadowPageCasters>>,
     spatial: PageVisibility<'w, 's>,
     scopes: Query<'w, 's, (Entity, Ref<'static, DirectionalShadowCandidates>)>,
     stock: Query<
@@ -504,6 +510,7 @@ struct PageVisibility<'w, 's> {
 pub(super) struct FrameScopes {
     forest: BTreeMap<DirectionalShadowView, EntityHashMap<Publication>>,
     pages: BTreeMap<DirectionalShadowView, DirectionalCut>,
+    regional: BTreeMap<DirectionalShadowView, EntityHashMap<RegionalShadowPage>>,
 }
 
 impl DirectionalShadowScopeVisibility<'_, '_> {
@@ -521,6 +528,9 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
                 .sparse
                 .as_deref_mut()
                 .map_or_else(BTreeMap::new, |cuts| mem::take(&mut cuts.directional)),
+            regional: self.regional.as_deref_mut().map_or_else(BTreeMap::new, |regional| {
+                regional.begin(&self.regional_rosters)
+            }),
         }
     }
 
@@ -566,7 +576,16 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
         };
         let queues = &*self.queues;
         if let Some(cut) = spatial {
-            self.spatial.collect(&world, cut, &current, queues);
+            let proposed = frame.regional.get(&view);
+            self.spatial.collect(&world, cut, &current, proposed, queues);
+            if proposed.is_some() && let Some(regional) = self.regional.as_deref_mut() {
+                let deferred: Vec<_> = self.queues.iter_mut()
+                    .flat_map(|queue| queue.deferred.drain(..))
+                    .collect();
+                if !deferred.is_empty() {
+                    regional.deferred.insert(view, deferred);
+                }
+            }
         } else {
             self.stock.par_iter().for_each_init(
                 || {
@@ -678,6 +697,7 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
             stats.spatial_member_visits += recorded.spatial_member_visits;
             stats.receiver_tests += recorded.receiver_tests;
             stats.receiver_rejected += recorded.receiver_rejected;
+            stats.regional_deferred_groups += recorded.regional_deferred_groups;
             stats.receiver_interior_members += recorded.receiver_interior_members;
             stats.aggregate_tests += recorded.aggregate_tests;
             stats.original_visits += recorded.original_visits;
@@ -700,7 +720,7 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
         frame: &FrameScopes,
         light: Entity,
         pair: &PairedDirectionalFrusta,
-        frusta: &bevy_camera::primitives::CascadesFrusta,
+        frusta: &CascadesFrusta,
         mask: &RenderLayers,
         ranges: Option<&VisibleEntityRanges>,
         outputs: [&mut Vec<VisibleMeshEntities>; 2],
@@ -716,6 +736,7 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
                 cut.current(&frusta.frusta[&view.camera])
                     && cut.receiver.is_none()
                     && !frame.forest.contains_key(&view)
+                    && !frame.regional.contains_key(&view)
             })
         }) else {
             return false;
@@ -749,6 +770,67 @@ impl DirectionalShadowScopeVisibility<'_, '_> {
             );
         }
         true
+    }
+}
+
+/// Repair the ordinary C3 visibility for any handoff that the current renderer
+/// could not pin. Called before normal mesh and light extraction.
+pub fn restore_deferred_regional_casters(
+    world: &mut World,
+    mut committed: impl FnMut(DirectionalShadowView, [u8; 32]) -> bool,
+) {
+    let Some(mut regional) = world.get_resource_mut::<DirectionalRegionalCasters>() else {
+        return;
+    };
+    let mut deferred = mem::take(&mut regional.deferred);
+    deferred.retain(|&view, pages| {
+        pages.retain(|page| !committed(view, page.region));
+        !pages.is_empty()
+    });
+    if deferred.is_empty() {
+        return;
+    }
+    let mut casters = world.query_filtered::<CasterData, CasterFilter>();
+    let mut visible = world.query::<&mut bevy_camera::visibility::ViewVisibility>();
+    for (identity, pages) in deferred {
+        let Some(frustum) = world.get::<CascadesFrusta>(identity.light)
+            .and_then(|frusta| frusta.frusta.get(&identity.camera)?.get(3))
+        else {
+            continue;
+        };
+        let mask = world.get::<RenderLayers>(identity.light).cloned().unwrap_or_default();
+        let view = View {
+            identity,
+            mask: &mask,
+            frusta: core::slice::from_ref(frustum),
+            ranges: world.get_resource::<VisibleEntityRanges>(),
+        };
+        let mut restored = Vec::new();
+        for page in pages {
+            for item in casters.iter_many(world, page.members.iter().copied()).flatten() {
+                if view.accepts(item)
+                    && view.bounds(item).is_none_or(|(bounds, transform)| {
+                        frustum.intersects_obb(bounds, &transform, false, true)
+                    })
+                {
+                    restored.push(item.0);
+                }
+            }
+        }
+        if restored.is_empty() {
+            continue;
+        }
+        if let Some(mut sets) = world.get_mut::<bevy_camera::visibility::CascadesVisibleEntities>(identity.light)
+            && let Some(c3) = sets.entities.get_mut(&identity.camera).and_then(|sets| sets.get_mut(3))
+        {
+            c3.entities.extend(restored.iter().copied());
+            c3.entities.sort_unstable();
+            c3.entities.dedup();
+            let mut query = visible.iter_many_mut(world, restored).matched();
+            while let Some(mut value) = query.fetch_next() {
+                value.set_visible();
+            }
+        }
     }
 }
 
@@ -804,6 +886,7 @@ impl PageVisibility<'_, '_> {
         view: &View,
         cut: &DirectionalCut,
         forest: &EntityHashMap<&Publication>,
+        regional: Option<&EntityHashMap<RegionalShadowPage>>,
         queues: &Parallel<Visible>,
     ) {
         let full = ((1u16 << view.frusta.len()) - 1) as u8;
@@ -880,6 +963,17 @@ impl PageVisibility<'_, '_> {
             queue.lists.resize(view.frusta.len(), Vec::new());
             queue.stats.spatial_hit_pages += usize::from(hit);
             queue.stats.spatial_fallback_pages += usize::from(!hit);
+            let region = regional.and_then(|regional| regional.get(&root))
+                .filter(|_| hit && lanes & 0b1000 != 0 && view.frusta.len() == 4);
+            if let Some(region) = region {
+                queue.deferred.push(region.clone());
+                queue.stats.regional_deferred_groups += region.members.len();
+            }
+            let whole = region.is_some_and(|region| region.members.len() == members.len());
+            let lanes = if whole { lanes & !0b1000 } else { lanes };
+            if lanes == 0 {
+                return;
+            }
             let mut boundary = cut
                 .receiver
                 .as_ref()
@@ -890,9 +984,18 @@ impl PageVisibility<'_, '_> {
             }
             for &entity in members {
                 queue.stats.spatial_member_visits += 1;
+                let mut lanes = lanes;
+                if !whole && region.is_some_and(|region| {
+                    region.members.binary_search(&entity).is_ok()
+                }) {
+                    lanes &= !0b1000;
+                    if lanes == 0 {
+                        continue;
+                    }
+                }
                 if let Ok(item) = self.bounded.get(entity) {
-                    let mut lanes = lanes;
                     if let Some((cascade, receiver)) = boundary
+                        && lanes & (1 << cascade) != 0
                         && let Some(bounds) = item.3
                         && item.4.is_some_and(|t| t.affine() == Affine3A::IDENTITY)
                         && item.8.is_none()
@@ -1484,6 +1587,63 @@ mod tests {
         app.world_mut()
             .resource_mut::<ShadowCasterCuts>()
             .publish_directional(view, &frusta, domain, generation, hits)
+    }
+
+    #[test]
+    fn regional_handoff_preserves_mixed_page_members_and_repairs_refused_stock() {
+        use crate::shadow_spatial::{ShadowPageDomain, ShadowSpatialGeneration};
+
+        let mut app = app();
+        app.init_resource::<ShadowCasterCuts>()
+            .init_resource::<DirectionalRegionalCasters>();
+        let camera = app.world_mut().spawn_empty().id();
+        let light = light(&mut app, [(camera, vec![frustum(100.), frustum(100.), frustum(100.), frustum(0.)])]);
+        let view = DirectionalShadowView { camera, light };
+        let room = app.world_mut().spawn(ShadowSpatialGeneration(1)).id();
+        let page = app.world_mut().spawn(ShadowPageDomain(room)).id();
+        let covered = ordinary_caster(&mut app, 0.);
+        let residual = ordinary_caster(&mut app, 0.);
+        let unindexed = ordinary_caster(&mut app, 0.);
+        for entity in [covered, residual] {
+            app.world_mut().entity_mut(entity).insert(ShadowCasterPage(page));
+        }
+        let region = [13; 32];
+        let mut members = [covered, unindexed];
+        members.sort_unstable();
+        let members: Arc<[_]> = members.into();
+        let publish = |app: &mut App| {
+            assert!(offer_pages(app, view, room, 1, vec![(page, 0b1000)]));
+            app.world_mut().resource_mut::<DirectionalRegionalCasters>().replace(
+                view,
+                [RegionalShadowPage { page, region, members: members.clone() }],
+            );
+        };
+
+        publish(&mut app);
+        app.update();
+        assert!(!visible(&app, view, 3, covered));
+        assert!(visible(&app, view, 3, residual));
+        assert!(visible(&app, view, 3, unindexed));
+        assert!(!app.world().get::<ViewVisibility>(covered).unwrap().get());
+        restore_deferred_regional_casters(app.world_mut(), |_, _| false);
+        assert!(visible(&app, view, 3, covered));
+        assert!(app.world().get::<ViewVisibility>(covered).unwrap().get());
+
+        publish(&mut app);
+        app.update();
+        restore_deferred_regional_casters(app.world_mut(), |seen_view, seen_region| {
+            (seen_view, seen_region) == (view, region)
+        });
+        assert!(!visible(&app, view, 3, covered));
+        assert!(visible(&app, view, 3, residual));
+
+        // Stale page cuts leave stock visible before any extraction handoff.
+        app.world_mut().entity_mut(room).insert(ShadowSpatialGeneration(2));
+        publish(&mut app);
+        app.update();
+        assert!(visible(&app, view, 3, covered));
+        assert!(visible(&app, view, 3, residual));
+        assert!(app.world().resource::<DirectionalRegionalCasters>().deferred().next().is_none());
     }
 
     #[test]

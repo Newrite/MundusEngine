@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::hlod::forest_canopy::{
-    CanopyProduct, CanopyRecord, ForestCanopyBuild, ForestCanopyMesh,
+    CanopyCatalogueRecord, CanopyProduct, CanopyRecord, ForestCanopyBuild, ForestCanopyMesh,
+    ForestCanopyRegionBuild,
 };
 use crate::hlod::forest_geometry::ForestGeometry;
 use crate::hlod::node_packet::tier::{
@@ -79,6 +80,39 @@ pub struct PublishedNodePacketBatch {
 }
 
 impl NodePacketStore {
+    /// Publish standalone coverage after the cooker finishes the region or
+    /// world. The v2 fit receipts and position bodies remain immutable inputs.
+    pub fn publish_canopy_catalogue_if_current(
+        &self,
+        source: NodePacketSource<'_>,
+        request: HlodRequest,
+        regions: Vec<ForestCanopyRegionBuild>,
+        replace: Option<HlodNode>,
+        max_bytes: u64,
+        current: impl Fn() -> bool,
+    ) -> Result<DeltaPublishStats, WorldError> {
+        let recipe = self
+            .canopy_recipe_fingerprint(source)?
+            .ok_or_else(|| invalid("canopy catalogue requires its current recipe"))?;
+        let key = self.canopy_catalogue_key()?;
+        let mut batch = self.prepare_batch(source, request, [])?;
+        let mut record = if replace.is_some() {
+            read_receipt::<CanopyCatalogueRecord>(&self.derived, &key, max_bytes)?
+                .map(|(_, record)| record)
+                .filter(|record| record.target == self.target && record.recipe == recipe.into())
+        } else {
+            None
+        }
+        .unwrap_or_else(|| CanopyCatalogueRecord::new(self.target.clone(), recipe));
+        record.update(regions, replace)?;
+        let body = batch.prepared.stage_record_body(&key, &record, max_bytes)?;
+        if super::fingerprint(&self.derived, &key)? == Some(body) {
+            return Ok(DeltaPublishStats::default());
+        }
+        batch.prepared.changed.push(key);
+        Ok(batch.finish()?.publish_if_current(request, current)?.stats)
+    }
+
     /// Commit one optional canopy outcome against an already published ordinary tier.
     pub fn publish_canopy_if_current(
         &self,
@@ -435,16 +469,22 @@ impl PreparedNodePacketBatch {
         record: &R,
         limit: u64,
     ) -> Result<u64, WorldError> {
+        Ok(self.stage_record_body(key, record, limit)?.len)
+    }
+
+    fn stage_record_body<R: Record>(
+        &mut self,
+        key: &str,
+        record: &R,
+        limit: u64,
+    ) -> Result<Body, WorldError> {
         let file = stage_file(ensure_stage(&mut self.stage)?, key)?;
         let mut writer = ProductWriter::new(file, limit);
         serde_json::to_writer(&mut writer, record).map_err(|source| WorldError::Json {
             record: R::NAME,
             source,
         })?;
-        Ok(writer
-            .complete()
-            .map_err(|error| resource_io(key, error))?
-            .len)
+        writer.complete().map_err(|error| resource_io(key, error))
     }
 
     pub fn publish_if_current(

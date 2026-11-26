@@ -62,7 +62,9 @@ pub use forest_directional::{
     ForestDirectionalAlpha, ForestDirectionalCanopy, ForestDirectionalCanopyOffer,
     ForestDirectionalCuts, ForestDirectionalGroup, ForestDirectionalModel, ForestDirectionalOffer,
     ForestDirectionalOrder, ForestDirectionalReceipt, ForestDirectionalSelection,
-    LateDirectionalShadowRefinement, QueuedDirectionalForest,
+    LateDirectionalShadowRefinement, QueuedDirectionalForest, RegionalCanopyMesh,
+    RegionalCanopyHandoff, RegionalCanopyOffer, RegionalCanopyReceipt,
+    install_regional_canopy_handoff,
 };
 pub(crate) use forest_directional::DrawQueuedDirectionalForest;
 #[path = "directional_stock_runs.rs"]

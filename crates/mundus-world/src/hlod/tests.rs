@@ -15,6 +15,7 @@ use super::donors::geometry::GroupPlacementBases;
 use super::placement_contributions::{LeafPlacementContribution, PlacementShardContributions};
 use super::*;
 
+mod forest_canopy_catalogue;
 mod node_packet_coastal;
 mod node_packet_tiers;
 

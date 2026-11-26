@@ -472,6 +472,7 @@ pub struct TextureStream {
     lod_material_slots: BTreeMap<usize, BTreeSet<usize>>,
     lod_texture_slots: BTreeSet<usize>,
     lod_texture_revision: u64,
+    authored_shadow_revision: u64,
     pub(crate) shadow_tail_retention: Option<ShadowTailRetention>,
     idle_shadow_tails: IdleShadowTails,
     room_textures: RoomTextures,
@@ -534,6 +535,7 @@ impl TextureStream {
             lod_material_slots: default(),
             lod_texture_slots: default(),
             lod_texture_revision: 0,
+            authored_shadow_revision: 0,
             shadow_tail_retention: None,
             idle_shadow_tails: default(),
             room_textures: default(),
@@ -726,6 +728,10 @@ impl TextureStream {
         self.pending_for_slot(slot).is_some_and(|(_, stale)| !stale)
     }
 
+    pub(crate) fn authored_shadow_revision(&self) -> u64 {
+        self.authored_shadow_revision
+    }
+
     pub(crate) fn shadow_tail_bytes_tainted(&self, slot: usize) -> bool {
         self.resident
             .get(&slot)
@@ -752,6 +758,7 @@ impl TextureStream {
             .values_mut()
             .find(|tail| tail.image.id() == id)
         {
+            self.authored_shadow_revision += u64::from(resident.authored_bytes_current);
             resident.authored_bytes_current = false;
         }
     }
@@ -1073,8 +1080,10 @@ impl TextureStream {
             image,
             gpu,
             mut memory,
+            authored_bytes_current,
             ..
         } = old;
+        self.authored_shadow_revision += u64::from(!authored_bytes_current);
         if let Some(lease) = &mut memory {
             lease.retire();
         }
@@ -1419,7 +1428,10 @@ impl TextureStream {
                 self.retire(next, Retire::StaleUpload);
             } else {
                 self.pressure_scan.rescan();
+                let tainted = !next.authored_bytes_current;
                 let old = self.resident.insert(slot, next);
+                let old_tainted = old.as_ref().is_some_and(|old| !old.authored_bytes_current);
+                self.authored_shadow_revision += u64::from(tainted != old_tainted);
                 if old.is_none() {
                     self.lod_texture_revision += u64::from(self.lod_texture_slots.contains(&slot));
                 }

@@ -89,7 +89,7 @@ pub(crate) mod forest_source;
 pub(crate) mod placement_page_tests;
 mod placement_pages;
 pub(crate) use placement_pages::MissingPlacementPages;
-pub(crate) use placement_pages::shadow_visibility;
+pub(crate) use placement_pages::{CoverageIndex, RegionalStock, shadow_visibility};
 pub(crate) mod ray_draws;
 mod spatial;
 use draw_lod::{DrawLodSelection, DrawLodTrace, ForestSingletonLods, SpatialDraw};

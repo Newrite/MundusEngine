@@ -517,7 +517,7 @@ fn empty_span() -> NodeRowSpan {
     }
 }
 
-fn union(left: Option<Bounds>, right: Option<Bounds>) -> Option<Bounds> {
+pub(super) fn union(left: Option<Bounds>, right: Option<Bounds>) -> Option<Bounds> {
     match (left, right) {
         (Some(a), Some(b)) => Some(Bounds {
             min: std::array::from_fn(|axis| a.min[axis].min(b.min[axis])),

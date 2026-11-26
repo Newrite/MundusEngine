@@ -359,6 +359,106 @@ impl ShadowQueueCoverage {
     }
 }
 
+/// Regional coverage follows main-world entity generations. The current
+/// render pair is resolved only when a group returns to stock.
+#[derive(Default)]
+pub struct RegionalShadowQueueCoverage {
+    views: HashMap<RetainedViewEntity, RegionalQueueView>,
+}
+
+#[derive(Default)]
+struct RegionalQueueView {
+    epoch: bool,
+    rosters: HashMap<[u8; 32], RegionalRoster>,
+    groups: MainEntityHashMap<usize>,
+    replaced: Vec<Arc<[Entity]>>,
+}
+
+struct RegionalRoster {
+    epoch: bool,
+    members: Arc<[Entity]>,
+}
+
+impl RegionalShadowQueueCoverage {
+    pub(super) fn update<'a>(
+        &mut self,
+        view: RetainedViewEntity,
+        current: impl Iterator<Item = ([u8; 32], &'a Arc<[Entity]>)>,
+        mut remove: impl FnMut(MainEntity),
+        mut restore: impl FnMut(MainEntity),
+    ) -> (Option<&MainEntityHashMap<usize>>, usize) {
+        let mut current = current.filter(|(_, members)| !members.is_empty()).peekable();
+        if current.peek().is_none() {
+            let mut changed = 0;
+            if let Some(old) = self.views.remove(&view) {
+                changed = old.rosters.len();
+                for &main in old.groups.keys() {
+                    restore(main);
+                }
+            }
+            return (None, changed);
+        }
+
+        let state = self.views.entry(view).or_default();
+        state.epoch = !state.epoch;
+        let epoch = state.epoch;
+        let mut changed = 0;
+        // Install new memberships before withdrawing old ones. A group that
+        // changes region owners remains suppressed in the same stock phase.
+        for (fingerprint, members) in current {
+            if let Some(old) = state.rosters.get_mut(&fingerprint) {
+                old.epoch = epoch;
+                if Arc::ptr_eq(&old.members, members) {
+                    continue;
+                }
+                state.replaced.push(core::mem::replace(&mut old.members, members.clone()));
+            } else {
+                state.rosters.insert(fingerprint, RegionalRoster {
+                    epoch,
+                    members: members.clone(),
+                });
+            }
+            changed += 1;
+            for &source in members.iter() {
+                let main = MainEntity::from(source);
+                let count = state.groups.entry(main).or_default();
+                if *count == 0 {
+                    remove(main);
+                }
+                *count += 1;
+            }
+        }
+
+        let mut retire = |members: &[Entity]| {
+            for &source in members {
+                let main = MainEntity::from(source);
+                let count = state.groups.get_mut(&main).expect("a retired region owns its groups");
+                *count -= 1;
+                if *count == 0 {
+                    state.groups.remove(&main);
+                    restore(main);
+                }
+            }
+        };
+        state.rosters.retain(|_, roster| {
+            if roster.epoch == epoch {
+                return true;
+            }
+            changed += 1;
+            retire(&roster.members);
+            false
+        });
+        for members in state.replaced.drain(..) {
+            retire(&members);
+        }
+        (Some(&state.groups), changed)
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(RetainedViewEntity) -> bool) {
+        self.views.retain(|view, _| keep(*view));
+    }
+}
+
 pub(super) fn covered(
     coverage: Option<&CoveredShadowCasters>,
     main: MainEntity,
@@ -484,5 +584,50 @@ mod tests {
         assert!(covered(Some(&first), main, render));
         assert!(!covered(Some(&next), main, render));
         assert!(!covered(None, main, render));
+    }
+
+    #[test]
+    fn regional_queue_updates_changed_rosters_and_keeps_groups_across_owner_changes() {
+        let mut world = World::new();
+        let owner = MainEntity::from(world.spawn_empty().id());
+        let camera = MainEntity::from(world.spawn_empty().id());
+        let view = RetainedViewEntity::new(owner, Some(camera), 3);
+        let [a, b, c, d] = core::array::from_fn(|_| world.spawn_empty().id());
+        let west: Arc<[_]> = [a, b].into();
+        let east: Arc<[_]> = [b, c].into();
+        let parent: Arc<[_]> = [a, b, c, d].into();
+        let trimmed: Arc<[_]> = [b, d].into();
+        let west_claim = ([1; 32], &west);
+        let east_claim = ([2; 32], &east);
+        let parent_claim = ([3; 32], &parent);
+        let mut state = RegionalShadowQueueCoverage::default();
+        let mut check = |rosters: &[([u8; 32], &Arc<[Entity]>)],
+                         changed, current, covered: &[Entity], restored: &[Entity]| {
+            let mut newly_covered = Vec::new();
+            let mut withdrawn = Vec::new();
+            let (groups, delta) = state.update(
+                view,
+                rosters.iter().copied(),
+                |main| newly_covered.push(main.id()),
+                |main| withdrawn.push(main.id()),
+            );
+            assert_eq!(delta, changed);
+            assert_eq!(groups.map_or(0, |groups| groups.len()), current);
+            let mut expected_covered = covered.to_vec();
+            let mut expected_restored = restored.to_vec();
+            newly_covered.sort_unstable();
+            withdrawn.sort_unstable();
+            expected_covered.sort_unstable();
+            expected_restored.sort_unstable();
+            assert_eq!(newly_covered, expected_covered);
+            assert_eq!(withdrawn, expected_restored);
+        };
+
+        check(&[west_claim, east_claim], 2, 3, &[a, b, c], &[]);
+        check(&[east_claim, west_claim], 0, 3, &[], &[]);
+        check(&[parent_claim], 3, 4, &[d], &[]);
+        check(&[([3; 32], &trimmed)], 1, 2, &[], &[a, c]);
+        check(&[], 1, 0, &[], &[b, d]);
+        check(&[], 0, 0, &[], &[]);
     }
 }

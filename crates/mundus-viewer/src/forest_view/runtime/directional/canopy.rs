@@ -708,22 +708,7 @@ impl Loader {
                 key,
                 IoTaskPool::get().spawn(async move {
                     let geometry = reader.read(&proxy)?;
-                    let mut data = Vec::with_capacity(bytes as usize);
-                    for position in geometry.positions {
-                        for (offset, origin) in position.into_iter().zip(proxy.mesh.origin) {
-                            let position = offset + origin;
-                            if !position.is_finite() {
-                                return Err(WorldError::Invalid(
-                                    "regional canopy world position is out of range".into(),
-                                ));
-                            }
-                            data.extend_from_slice(&position.to_le_bytes());
-                        }
-                    }
-                    for index in geometry.indices {
-                        data.extend_from_slice(&index.to_le_bytes());
-                    }
-                    let bytes = Arc::<[u8]>::from(data);
+                    let bytes = crate::forest_view::canopy_world_bytes(geometry, &proxy.mesh)?;
                     lease.confirm_upload(bytes.len() as u64 + overhead, 0);
                     Ok(Loaded {
                         binding: None,

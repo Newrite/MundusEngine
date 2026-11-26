@@ -1,6 +1,6 @@
 use super::spot_shadow_fade::{SpotShadowTarget, VISIBILITY_SHIFT};
 use super::directional_cadence;
-use super::directional_shadow_source::{self, ShadowQueueCoverage, StaticShadowPlans};
+use super::directional_shadow_source::{self, RegionalShadowQueueCoverage, ShadowQueueCoverage, StaticShadowPlans};
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::UntypedAssetId;
@@ -3206,7 +3206,11 @@ pub fn queue_shadows(
     frame: Res<FrameCount>,
     replacement: (Option<ResMut<StaticShadowPlans>>, Option<ResMut<crate::ForestShadowPacket>>, Option<ResMut<crate::QueuedDirectionalForest>>),
     mut static_coverage: Local<ShadowQueueCoverage>,
-    (mut restored, mut previous_carriers): (Local<MainEntityHashMap<Entity>>, Local<HashMap<RetainedViewEntity, Vec<MainEntity>>>),
+    (mut restored, mut previous_carriers, mut regional_coverage): (
+        Local<MainEntityHashMap<Entity>>,
+        Local<HashMap<RetainedViewEntity, Vec<MainEntity>>>,
+        Local<RegionalShadowQueueCoverage>,
+    ),
 ) {
     let (mut static_depth, mut forest, mut directional_forest) = replacement;
     let queue_inputs = StockShadowQueue {
@@ -3238,6 +3242,14 @@ pub fn queue_shadows(
                 }
             }
         }
+        let ready =
+            directional_shadow_source::queued_seed(static_depth.as_deref(), view_entity, frame.0);
+        let forest_coverage = forest.as_deref_mut().and_then(|packet|
+            packet.commit(view_entity, frame.0, ready.is_none())
+        );
+        let (spatial, regional) = directional_forest.as_deref_mut().map_or((None, None), |plans|
+            plans.commit(view_entity, frame.0, ready.is_none() && forest_coverage.is_none())
+        );
         let Some(view_specialized_material_pipeline_cache) =
             specialized_material_pipeline_cache.get(&extracted_view_light.retained_view_entity)
         else {
@@ -3259,15 +3271,6 @@ pub fn queue_shadows(
             continue;
         };
 
-        let ready =
-            directional_shadow_source::queued_seed(static_depth.as_deref(), view_entity, frame.0);
-        // The exact atlas has first ownership of its view. A forest packet keeps one
-        // ordinary phase carrier to reuse the stock view, pipeline and pass bindings.
-        let forest_coverage = forest.as_deref_mut().and_then(|packet|
-            packet.commit(view_entity, frame.0, ready.is_none())
-        );
-        let spatial = directional_forest.as_deref_mut().and_then(|plans|
-            plans.commit(view_entity, frame.0, ready.is_none() && forest_coverage.is_none()));
         let coverage = ready.map(|(seed, _)| &seed.covered).or(forest_coverage).or_else(|| spatial.map(|plan| &plan.covered));
         restored.clear();
         let mut removed_binned = 0_u32;
@@ -3282,6 +3285,30 @@ pub fn queue_shadows(
             },
             |main, render| {
                 restored.insert(main, render);
+            },
+        );
+        let mut regional_removed_binned = 0_u32;
+        let mut regional_newly_covered = 0_u32;
+        let mut regional_withdrawn = 0_u32;
+        let (regional_groups, regional_rosters_changed) = regional_coverage.update(
+            extracted_view_light.retained_view_entity,
+            regional.into_iter().flat_map(|plan| plan.rosters()),
+            |main| {
+                regional_newly_covered += 1;
+                if shadow_phase.queued_batch(main).is_some() {
+                    shadow_phase.remove(main);
+                    regional_removed_binned += 1;
+                }
+            },
+            |main| {
+                regional_withdrawn += 1;
+                let render = visible_entities.entities_cpu_culling
+                    .binary_search_by_key(&main, |&(_, id)| id).ok()
+                    .map(|index| visible_entities.entities_cpu_culling[index].0)
+                    .or_else(|| visible_entities.entities_gpu_culling.get(&main).copied());
+                if let Some(render) = render {
+                    restored.insert(main, render);
+                }
             },
         );
 
@@ -3307,7 +3334,9 @@ pub fn queue_shadows(
         let mut skipped = 0_u32;
         let pending = &mut view_pending_shadow_queues.current_frame;
         let mut queue = |render_entity, main_entity| {
-            if directional_shadow_source::covered(coverage.map(|map| &**map), main_entity, render_entity) {
+            if regional_groups.is_some_and(|excluded| excluded.contains_key(&main_entity))
+                || directional_shadow_source::covered(coverage.map(|map| &**map), main_entity, render_entity)
+            {
                 skipped += 1;
                 return false;
             }
@@ -3364,18 +3393,22 @@ pub fn queue_shadows(
             plan.queue(shadow_phase);
             previous_carriers.insert(extracted_view_light.retained_view_entity, plan.carriers().collect());
         }
-        if ready.is_some() || forest_coverage.is_some() || spatial.is_some() || restored_visible != 0 {
+        if ready.is_some() || forest_coverage.is_some() || spatial.is_some() || regional.is_some() || restored_visible != 0 {
             let cascade = extracted_view_light.retained_view_entity.subview_index;
             tracing::debug!(frame = frame.0, view = ?view_entity,
                 retained = ?extracted_view_light.retained_view_entity,
                 generation = ?ready.map(|(_, generation)| generation.revision),
                 approximate_forest = forest_coverage.is_some(), spatial_sources_excluded = spatial.map_or(0, |p| p.covered.len()),
                 spatial_phase_items = spatial.map_or(0, |p| p.carriers().count()),
+                regional_sources_excluded = regional_groups.map_or(0, |groups| groups.len()),
+                regional_rosters_changed, regional_newly_covered, regional_withdrawn,
+                regional_removed_binned,
                 previous_spatial_items_removed, removed_binned, skipped, restored_visible, restored_queued,
                 "directional C{cascade} source queue");
         }
     }
     static_coverage.finish();
+    regional_coverage.retain(|view| shadow_render_phases.contains_key(&view));
     previous_carriers.retain(|view, _| shadow_render_phases.contains_key(view));
 }
 
@@ -3860,7 +3893,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let queued_forest = (!IS_LATE).then(|| {
         world.get_resource::<crate::QueuedDirectionalForest>()?.committed(view_light_entity, world.resource::<FrameCount>().0)
     }).flatten();
-    let forest = (queued_forest.is_none() && !IS_LATE
+    let queued_regional = (!IS_LATE).then(|| {
+        world.get_resource::<crate::QueuedDirectionalForest>()?.committed_regional(view_light_entity, world.resource::<FrameCount>().0)
+    }).flatten();
+    let forest = (queued_forest.is_none() && queued_regional.is_none() && !IS_LATE
         && clear
         && !occlusion_culling
         && !matches!(footprint, Footprint::ClearOnly)
@@ -3979,7 +4015,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         && world.contains_resource::<RawGpuPassSpans>()
         && tracing::enabled!(tracing::Level::DEBUG);
     let lattice = lattice.filter(|_| clear && !occlusion_culling);
-    let measure_forest = (forest.is_some() || queued_forest.is_some())
+    let measure_forest = (forest.is_some() || queued_forest.is_some() || queued_regional.is_some())
         && tracing::enabled!(tracing::Level::DEBUG);
     let measure_directional = !IS_LATE
         && world.contains_resource::<RawGpuPassSpans>()
@@ -4156,6 +4192,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
             }
         }
     };
+    if let Some(regional) = queued_regional {
+        regional.record(&mut render_pass);
+    }
     if defer_pipeline {
         render_pass.end_pipeline_deferral();
     }
@@ -4250,7 +4289,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         if encoded && let Some((ticket, _)) = history_write.as_ref() {
             // Independent meshes and regional replacements need their own world
             // bounds before changes can be tested against stock caster support.
-            let bounded_casters = forest.is_none()
+            let bounded_casters = forest.is_none() && queued_regional.is_none()
                 && queued_forest.is_none_or(|plan| plan.covered.is_empty())
                 && world.get_resource::<crate::ForestShadowPacket>().is_none_or(|packet| {
                     !packet.replaces_stock(view_light_entity, layer.frame)
@@ -4291,6 +4330,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     if result.is_ok() && let Some(done) = queued_forest.and_then(|forest| forest.completion(view_light_entity, counts.as_ref())) {
         ctx.command_encoder().on_submitted_work_done(done);
+    }
+    if result.is_ok() && let Some(regional) = queued_regional {
+        ctx.command_encoder().on_submitted_work_done(regional.completion(view_light_entity));
     }
     if let (Some(candidate), Some(items), Some(commands)) = (retention, &observed_items, &counts) {
         candidate.capture(ctx, result.is_ok(), items, commands);

@@ -24,13 +24,17 @@ use std::sync::{
 
 #[path = "forest_directional_queue.rs"]
 mod queue;
-pub use queue::{LateDirectionalShadowRefinement, QueuedDirectionalForest};
+pub use queue::{
+    LateDirectionalShadowRefinement, QueuedDirectionalForest, RegionalCanopyHandoff,
+    install_regional_canopy_handoff,
+};
 pub(crate) use queue::DrawQueuedDirectionalForest;
 #[path = "forest_directional_canopy.rs"]
 mod canopy;
 pub use canopy::{
     ForestCanopyAlpha, ForestCanopyGeometry, ForestCanopyMaskBinding, ForestCanopyRoster, ForestCanopySource,
-    ForestDirectionalCanopy, ForestDirectionalCanopyOffer,
+    ForestDirectionalCanopy, ForestDirectionalCanopyOffer, RegionalCanopyMesh, RegionalCanopyOffer,
+    RegionalCanopyReceipt,
 };
 
 /// Shared model storage, equivalent to the current ordinary canonical rows.
@@ -230,6 +234,7 @@ pub struct ForestDirectionalCuts {
     max_source_draws: usize,
     offers: Vec<ForestDirectionalOffer>,
     canopies: Vec<ForestDirectionalCanopyOffer>,
+    regional: Vec<RegionalCanopyOffer>,
 }
 
 impl ForestDirectionalCuts {
@@ -240,6 +245,24 @@ impl ForestDirectionalCuts {
 
     pub fn replace_canopies(&mut self, canopies: Vec<ForestDirectionalCanopyOffer>) {
         self.canopies = canopies;
+    }
+
+    /// Replace the current frame's independent regional offers.
+    pub fn replace_regional(&mut self, offers: Vec<RegionalCanopyOffer>) {
+        self.regional = offers;
+    }
+
+    fn regional_for(
+        &self,
+        view: RetainedViewEntity,
+        clip_from_world: [u32; 16],
+    ) -> impl Iterator<Item = &RegionalCanopyOffer> {
+        self.regional.iter().filter(move |offer| {
+            view.subview_index == 3
+                && Some(offer.eye) == view.auxiliary_entity
+                && offer.sun == view.main_entity
+                && offer.clip_from_world == clip_from_world
+        })
     }
 
     fn canopies_for(

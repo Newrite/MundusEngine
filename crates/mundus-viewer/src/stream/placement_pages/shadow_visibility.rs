@@ -512,6 +512,7 @@ fn trace_work(
                     paired = work.paired,
                     paired_frustum_reuses = work.paired_frustum_reuses,
                     receiver_tests = work.receiver_tests,
+                    regional_deferred_groups = work.regional_deferred_groups,
                     receiver_rejected = work.receiver_rejected,
                     "directional page caster work"
                 );

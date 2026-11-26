@@ -6,3 +6,5 @@
 - [projection.rs](projection.rs) samples directional coverage through masked and opaque sources on independently phased lattices. The same source result serves every candidate in that direction. Filter footprints use the recipe's certified texel pitch, with separate limits on missing coverage, added coverage, filled gaps, and filtered density error. The lowest-triangle candidate within the quality and savings limits wins. Receiver depth and temporal stability are checked against native shadow captures.
 
 The compilation and publication boundary is in [canopy.rs](../canopy.rs).
+
+The full offline command assembles one standalone canopy catalogue over the qualified fits. A region records the exact placement pages in each source cell and counts for complete base cohorts. Current donor and page fingerprints allow the viewer to withdraw affected regions before any mesh-body read. Re-running the command against the same prepared store reuses the fit receipts and position payloads. A single-node cook updates that catalogue entry using the same publication marker.

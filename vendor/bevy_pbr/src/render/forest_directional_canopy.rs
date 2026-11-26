@@ -4,6 +4,7 @@ use super::*;
 use bevy_asset::{Handle, load_embedded_asset};
 use bevy_math::{Mat4, Vec3};
 use bevy_mesh::VertexBufferLayout;
+use bevy_platform::time::Instant;
 use bevy_render::{
     dedicated_memory::{DedicatedGpuBudget, DedicatedGpuReservation},
     render_resource::{
@@ -12,7 +13,7 @@ use bevy_render::{
     },
     renderer::RenderQueue,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
 /// The current stock binding for a cooked authored-alpha canopy cohort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,16 +240,19 @@ pub(super) struct CanopyProjection {
 impl CanopyProjection {
     pub(super) fn current(world: &World, stamp: &ShadowOverlayView) -> Option<Self> {
         let clip = Mat4::from_cols_array(&stamp.clip_from_world.map(f32::from_bits));
-        let projection = clip.transpose();
-        let [width, height] = stamp.size;
-        let x = 2. / (projection.x_axis.truncate().length() * width as f32);
-        let y = 2. / (projection.y_axis.truncate().length() * height as f32);
         let LightEntity::Directional { light_entity, .. } = world.get::<LightEntity>(stamp.view)?
         else {
             return None;
         };
         let light = world.get::<ExtractedDirectionalLight>(*light_entity)?;
         let up = light.transform.back().dot(Vec3::Y);
+        Self::from_clip(clip, stamp.size, up)
+    }
+
+    pub(super) fn from_clip(clip: Mat4, [width, height]: [u32; 2], up: f32) -> Option<Self> {
+        let projection = clip.transpose();
+        let x = 2. / (projection.x_axis.truncate().length() * width as f32);
+        let y = 2. / (projection.y_axis.truncate().length() * height as f32);
         let elevation = f64::from(up.clamp(-1., 1.)).asin().to_degrees();
         (x.is_finite() && y.is_finite() && elevation.is_finite()).then_some(Self {
             texel: f64::from(x.min(y)),
@@ -279,13 +283,120 @@ impl ForestDirectionalCanopyOffer {
     }
 }
 
+/// Cooked world-space float32x3 positions followed by u32 indices. The
+/// fingerprint identifies those immutable bytes and their raster quality.
+pub struct RegionalCanopyMesh {
+    pub(super) fingerprint: [u8; 32],
+    bytes: Arc<[u8]>,
+    index_offset: u64,
+    index_count: u32,
+    min_texel: f64,
+    light_elevation: [f64; 2],
+    _owner: Option<Arc<dyn Send + Sync>>,
+}
+
+impl RegionalCanopyMesh {
+    pub fn new(
+        fingerprint: [u8; 32],
+        bytes: Arc<[u8]>,
+        vertex_count: u32,
+        index_count: u32,
+        min_texel: f64,
+        light_elevation: [f64; 2],
+    ) -> Option<Self> {
+        let index_offset = u64::from(vertex_count) * 12;
+        let [min, max] = light_elevation;
+        (vertex_count >= 3
+            && index_count > 0
+            && index_count.is_multiple_of(3)
+            && index_offset + u64::from(index_count) * 4 == bytes.len() as u64
+            && min_texel.is_finite()
+            && min_texel > 0.
+            && (0. ..=90.).contains(&min)
+            && (min..=90.).contains(&max))
+        .then_some(Self {
+            fingerprint,
+            bytes,
+            index_offset,
+            index_count,
+            min_texel,
+            light_elevation,
+            _owner: None,
+        })
+    }
+
+    /// Hold the producer's host allocation charge for as long as the immutable
+    /// upload bytes can be read by the render world.
+    pub fn with_owner(mut self, owner: Arc<dyn Send + Sync>) -> Self {
+        self._owner = Some(owner);
+        self
+    }
+
+    pub(super) fn eligible(&self, projection: CanopyProjection) -> bool {
+        projection.texel >= self.min_texel
+            && (self.light_elevation[0]..=self.light_elevation[1]).contains(&projection.elevation)
+    }
+}
+
+/// A prior frame's GPU readiness and actual submission for an independent
+/// region. A weak backing reference lets pressure revoke idle readiness.
+#[derive(Default)]
+pub struct RegionalCanopyReceipt {
+    backing: Mutex<Weak<Resident>>,
+    issued: ForestDirectionalReceipt,
+}
+
+impl RegionalCanopyReceipt {
+    /// The renderer has prepared an allocation and a compatible pipeline.
+    pub fn ready(&self) -> bool {
+        self.backing.lock().unwrap().strong_count() != 0
+    }
+
+    /// Most recent completed frame that physically drew this region.
+    pub fn frame(&self) -> Option<u32> {
+        self.issued.frame()
+    }
+
+    pub(super) fn prepare(&self, backing: &Arc<Resident>) {
+        *self.backing.lock().unwrap() = Arc::downgrade(backing);
+    }
+
+    pub(super) fn record(&self, frame: u32) {
+        self.issued.record(frame);
+    }
+}
+
+/// A regional draw and optional transition-time set of stock groups that it
+/// owns for this projection. The producer authenticates each excluded group
+/// against the same source generation as the cooked mesh.
+#[derive(Clone)]
+pub struct RegionalCanopyOffer {
+    pub eye: MainEntity,
+    pub sun: MainEntity,
+    pub clip_from_world: [u32; 16],
+    pub cell: [[i128; 2]; 2],
+    pub mesh: Arc<RegionalCanopyMesh>,
+    pub excluded: Arc<[Entity]>,
+    pub receipt: Arc<RegionalCanopyReceipt>,
+}
+
+impl RegionalCanopyOffer {
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        (0..2).all(|axis| {
+            self.cell[0][axis] < other.cell[1][axis]
+                && other.cell[0][axis] < self.cell[1][axis]
+        })
+    }
+}
+
 /// Resident opaque region meshes use the shared shadow memory account.
 #[derive(Resource)]
 pub struct ForestCanopyGeometry {
     budget: DedicatedGpuBudget,
     resident: BTreeMap<[u8; 32], Arc<Resident>>,
     pipeline: Option<CachedRenderPipelineId>,
-    uploaded: bool,
+    legacy_uploaded: bool,
+    upload_elapsed: Duration,
 }
 
 pub(super) struct Resident {
@@ -301,8 +412,14 @@ impl ForestCanopyGeometry {
             budget,
             resident: BTreeMap::new(),
             pipeline: None,
-            uploaded: false,
+            legacy_uploaded: false,
+            upload_elapsed: Duration::ZERO,
         }
+    }
+
+    pub(super) fn reset_device(&mut self) {
+        self.resident.clear();
+        self.pipeline = None;
     }
 
     pub(super) fn begin(
@@ -310,13 +427,11 @@ impl ForestCanopyGeometry {
         world: &World,
         requested: impl Iterator<Item = [u8; 32]> + Clone,
     ) {
-        self.uploaded = false;
+        self.legacy_uploaded = false;
+        self.upload_elapsed = Duration::ZERO;
         if self.budget.pressure() > 0 {
             self.resident
                 .retain(|key, _| requested.clone().any(|request| &request == key));
-        }
-        if self.budget.pressure() > 0 {
-            self.resident.clear();
         }
         if let Some(queue) = world.get_resource::<RenderQueue>() {
             self.budget.fence_retired(queue);
@@ -379,33 +494,59 @@ impl ForestCanopyGeometry {
         device: &RenderDevice,
         canopy: &ForestDirectionalCanopy,
     ) -> Option<Arc<Resident>> {
-        if let Some(resident) = self.resident.get(&canopy.fingerprint) {
+        self.upload(device, canopy.fingerprint, &canopy.bytes, canopy.index_offset, canopy.index_count, false)
+    }
+
+    pub(super) fn regional(
+        &mut self,
+        device: &RenderDevice,
+        mesh: &RegionalCanopyMesh,
+    ) -> Option<Arc<Resident>> {
+        self.upload(device, mesh.fingerprint, &mesh.bytes, mesh.index_offset, mesh.index_count, true)
+    }
+
+    fn upload(
+        &mut self,
+        device: &RenderDevice,
+        fingerprint: [u8; 32],
+        bytes: &[u8],
+        index_offset: u64,
+        index_count: u32,
+        regional: bool,
+    ) -> Option<Arc<Resident>> {
+        if let Some(resident) = self.resident.get(&fingerprint) {
             return Some(resident.clone());
         }
-        if self.uploaded
+        // Creation includes the mapped write. Cap repeated uploads by their
+        // observed CPU time while guaranteeing progress for one large mesh.
+        const FRAME_UPLOAD_TIME: Duration = Duration::from_micros(400);
+        if self.upload_elapsed >= FRAME_UPLOAD_TIME
+            || (!regional && self.legacy_uploaded)
             || self.budget.pressure() > 0
-            || canopy.bytes.len() as u64 > device.limits().max_buffer_size
+            || bytes.len() as u64 > device.limits().max_buffer_size
         {
             return None;
         }
-        let mut reservation = self.budget.reserve(canopy.bytes.len() as u64)?;
+        let mut reservation = self.budget.reserve(bytes.len() as u64)?;
         reservation.begin_allocation();
+        let start = Instant::now();
         let buffer = device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("regional canopy shadow geometry"),
-            contents: &canopy.bytes,
+            contents: bytes,
             usage: BufferUsages::VERTEX | BufferUsages::INDEX,
         });
+        self.upload_elapsed += start.elapsed();
         let retired = buffer.clone();
         reservation.destroy_after_use(move || retired.destroy());
         reservation.confirm();
         let resident = Arc::new(Resident {
             buffer,
-            index_offset: canopy.index_offset,
-            index_count: canopy.index_count,
+            index_offset,
+            index_count,
             _reservation: reservation,
         });
-        self.resident.insert(canopy.fingerprint, resident.clone());
-        self.uploaded = true;
+        self.resident.insert(fingerprint, resident.clone());
+        self.legacy_uploaded |= !regional;
         Some(resident)
     }
 }

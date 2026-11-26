@@ -28,6 +28,7 @@ use crate::stream::{self, Stream};
 mod canopy;
 pub(crate) use canopy::CanopyJobs;
 pub(crate) mod cook;
+pub(crate) mod regional;
 mod requests;
 use requests::Requests;
 pub(crate) use requests::{

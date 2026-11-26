@@ -76,6 +76,29 @@ use crate::{
     transform,
 };
 
+/// Convert the cooker-local coordinates once for the position-only shadow pipeline.
+pub(crate) fn canopy_world_bytes(
+    geometry: mundus_world::hlod::forest_canopy::ForestCanopyMeshData,
+    mesh: &mundus_world::hlod::forest_canopy::ForestCanopyMesh,
+) -> Result<Arc<[u8]>, mundus_world::WorldError> {
+    let mut data = Vec::with_capacity(mesh.body.len as usize);
+    for position in geometry.positions {
+        for (offset, origin) in position.into_iter().zip(mesh.origin) {
+            let position = offset + origin;
+            if !position.is_finite() {
+                return Err(mundus_world::WorldError::Invalid(
+                    "regional canopy world position is out of range".into(),
+                ));
+            }
+            data.extend_from_slice(&position.to_le_bytes());
+        }
+    }
+    for index in geometry.indices {
+        data.extend_from_slice(&index.to_le_bytes());
+    }
+    Ok(data.into())
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
 enum Coverage {
