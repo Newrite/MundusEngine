@@ -70,8 +70,8 @@ use super::super::{
     upper::models::ModelAllocation,
 };
 use super::{
-    ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestRuntime,
-    PendingCut, PreparedMember, SourceProgress, SubmittedCut,
+    ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestRuntime, PendingCut,
+    PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
     directional, grazing, mirror,
     models::{GeometryGate, ModelProbe, Models},
@@ -541,6 +541,7 @@ fn update(
 
     let mut demand = [Vec::new(), Vec::new()];
     let mut stages = Vec::new();
+    let mut regional_stages = Vec::new();
     let mut directional_leads = Vec::new();
     let mut completed = None;
     let mut shadow_roots = BTreeSet::new();
@@ -616,6 +617,19 @@ fn update(
             input
                 .visual
                 .set_demand(&tiers, demand[0].iter().map(|&(_, node)| node));
+            let has_regional_product = |node| {
+                tiers
+                    .plans
+                    .get(&node)
+                    .and_then(|plan| input.visual.ready_for(plan))
+                    .is_some()
+            };
+            regional_stages.extend(
+                demand[0]
+                    .iter()
+                    .map(|&(_, node)| node)
+                    .filter(|&node| has_regional_product(node)),
+            );
             let shadow_demand = match (directional_views, input.canopy_jobs.as_deref()) {
                 (Some((policy, views)), Some(jobs)) => driver.directional.select(
                     views,
@@ -658,6 +672,7 @@ fn update(
             // take precedence over speculative requests in either view.
             let mut ordered = demand[0]
                 .iter()
+                .filter(|&&(_, node)| !has_regional_product(node))
                 .map(|&(intent, node)| (intent, 0, node))
                 .chain(demand[1].iter().map(|&(intent, node)| (intent, 1, node)))
                 .chain(
@@ -783,7 +798,7 @@ fn update(
         &mut commands,
         driver.retired.get_mut().unwrap(),
     );
-    for &node in &stages {
+    for node in regional_stages {
         let Some(product) = input.visual.ready(node).cloned() else {
             continue;
         };

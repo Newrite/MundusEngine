@@ -79,6 +79,9 @@ struct Dispatch {
     shadow_waiting: bool,
     shadow_page_revision: Option<u64>,
     shadow_wave: Option<ShadowWave>,
+    main_wave: Option<MainWave>,
+    deferred_main: BTreeMap<HlodNode, DeferredMain>,
+    next_main_probe: Option<Instant>,
 }
 
 // A refused or cold optional wave must leave room for another visible root.
@@ -90,6 +93,45 @@ struct ShadowWave {
     since: Instant,
     published: bool,
     progress: u64,
+}
+
+const MAIN_WAVE_STALL: Duration = Duration::from_secs(1);
+const MAIN_RETRY: Duration = Duration::from_secs(3);
+const MAIN_PROBE_INTERVAL: Duration = Duration::from_millis(50);
+
+struct MainWave {
+    candidates: Vec<ForestTierRequest>,
+    since: Instant,
+    published: bool,
+}
+
+struct DeferredMain {
+    bounds: Bounds,
+    retry: Instant,
+}
+
+impl MainWave {
+    fn retain_pending(
+        &mut self,
+        covered: &BTreeSet<HlodNode>,
+        published: &[HlodNode],
+        view: View,
+        now: Instant,
+    ) -> bool {
+        let old_len = self.candidates.len();
+        self.candidates.retain(|candidate| {
+            !covered.contains(&candidate.node) && view.visible(candidate.bounds)
+        });
+        let ready = self
+            .candidates
+            .iter()
+            .any(|candidate| published.binary_search(&candidate.node).is_ok());
+        if ready && (!self.published || self.candidates.len() < old_len) {
+            self.since = now;
+        }
+        self.published |= ready;
+        !self.candidates.is_empty() && now.duration_since(self.since) < MAIN_WAVE_STALL
+    }
 }
 
 #[derive(Resource, Default)]
@@ -580,6 +622,9 @@ fn dispatch(
         state.sweep = None;
         state.staged = None;
         state.shadow_wave = None;
+        state.main_wave = None;
+        state.deferred_main.clear();
+        state.next_main_probe = None;
         state.tried_shadow_tiers.clear();
         state.deferred_shadow_tiers.clear();
         state.shadow_waiting = false;
@@ -697,10 +742,70 @@ fn dispatch(
         true
     });
     let revision = pages.as_ref().map(|pages| pages.revision());
-    if state.shadow_waiting && !resumed && state.shadow_page_revision == revision {
+    let shadow_wake = !state.shadow_waiting || resumed || state.shadow_page_revision != revision;
+    if !shadow_wake && (runtime.is_none() || state.next_main_probe.is_some_and(|next| now < next)) {
         return;
     }
-    state.shadow_waiting = false;
+    state.next_main_probe = runtime.is_some().then_some(now + MAIN_PROBE_INTERVAL);
+    let covered: BTreeSet<_> = runtime
+        .as_ref()
+        .into_iter()
+        .flat_map(|runtime| {
+            runtime.submitted_regional_nodes(
+                views.main.eye.camera(),
+                scope.room,
+                scope.authority,
+                scope.request,
+            )
+        })
+        .collect();
+    state.deferred_main.retain(|node, deferred| {
+        deferred.retry > now && !covered.contains(node) && views.main.visible(deferred.bounds)
+    });
+    let mut hold_main = false;
+    if let Some(mut wave) = state.main_wave.take() {
+        hold_main =
+            wave.retain_pending(&covered, retained, views.main, now) && !owner.request_rejected();
+        if hold_main {
+            state.main_wave = Some(wave);
+        } else {
+            for candidate in wave.candidates {
+                if !wave.published
+                    || retained.binary_search(&candidate.node).is_ok()
+                    || owner.request_rejected()
+                {
+                    state.deferred_main.insert(
+                        candidate.node,
+                        DeferredMain {
+                            bounds: candidate.bounds,
+                            retry: now + MAIN_RETRY,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let main_eligible = |candidate: &Candidate| {
+        let node = candidate.request.node;
+        runtime.is_none()
+            || (!covered.contains(&node)
+                && !state.deferred_main.contains_key(&node)
+                && views.main.visible(candidate.request.bounds))
+    };
+    let main_current = runtime.is_some()
+        && staged.scans[0].candidates.iter().any(|candidate| {
+            candidate.intent == ForestDiscoveryIntent::Current && main_eligible(candidate)
+        });
+    let main_scan = &staged.scans[0];
+    let color_wake = runtime.is_some()
+        && !hold_main
+        && (main_current || !main_scan.done || main_scan.cap.is_some());
+    if !shadow_wake && !color_wake {
+        return;
+    }
+    if shadow_wake {
+        state.shadow_waiting = false;
+    }
     state.shadow_page_revision = revision;
     if let Some(wave) = state.shadow_wave.as_mut() {
         let visible = wave
@@ -777,7 +882,7 @@ fn dispatch(
         .collect();
     let mut page_readiness = BTreeMap::new();
     let mut directional = Vec::new();
-    if pages.is_some() {
+    if shadow_wake && pages.is_some() {
         let max_rows = owner.request_max_rows_per_node();
         for ((frozen, current), scan) in staged
             .views
@@ -838,13 +943,17 @@ fn dispatch(
         &mut state.shadow_view_turn,
         grant,
         |node| owner.request_dependencies(node),
+        &main_eligible,
     );
     let (requests, selected) = match wave {
         Some(wave) => wave,
         None => {
+            if hold_main {
+                return;
+            }
             // A scan that exhausted its work grant keeps its cursor. Advance
             // the rest after the admitted batch, including on a fixed pose.
-            if pages.is_some() {
+            if shadow_wake && pages.is_some() {
                 match staged.resume_directional(index, grant) {
                     Ok(true) => return,
                     Ok(false) => {}
@@ -853,13 +962,51 @@ fn dispatch(
                     }
                 }
             }
+            if runtime.is_some() && !main_current {
+                match staged.resume_main(index, &state.previous[0], grant) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => warn!(%error, "forest main discovery continuation rejected"),
+                }
+            }
             (
-                color_window(&staged.scans[..COLOR_VIEWS], retained, grant),
+                color_window(
+                    &staged.scans[..COLOR_VIEWS],
+                    retained,
+                    grant,
+                    &main_eligible,
+                ),
                 Vec::new(),
             )
         }
     };
+    let main_wave = (runtime.is_some() && !hold_main)
+        .then(|| {
+            let mut candidates: Vec<_> = staged.scans[0]
+                .candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.intent == ForestDiscoveryIntent::Current
+                        && main_eligible(candidate)
+                        && requests
+                            .iter()
+                            .any(|request| request.node == candidate.request.node)
+                })
+                .map(|candidate| candidate.request)
+                .collect();
+            candidates.sort_unstable_by_key(|candidate| candidate.node);
+            candidates.dedup_by_key(|candidate| candidate.node);
+            MainWave {
+                candidates,
+                since: now,
+                published: false,
+            }
+        })
+        .filter(|wave| !wave.candidates.is_empty());
     if requests == state.submitted && selected.is_empty() {
+        if main_wave.is_some() {
+            state.main_wave = main_wave;
+        }
         state.shadow_waiting = true;
         *shadow_progress = DirectionalForestProgress::default();
         return;
@@ -868,6 +1015,7 @@ fn dispatch(
         let [main, mirror, shadow @ ..] = &staged.scans;
         debug!(room = ?scope.room,
             main_visits = main.visits, main_candidates = main.candidates.len(), main_cap = ?main.cap,
+            main_submitted_regional = covered.len(), main_deferred = state.deferred_main.len(),
             mirror_visits = mirror.visits, mirror_candidates = mirror.candidates.len(), mirror_cap = ?mirror.cap,
             directional = ?staged.views.directional.iter().zip(shadow).zip(&directional).filter_map(|((view, scan), subtrees)| {
                 Some((view.as_ref()?.eye, scan.visits, scan.candidates.len(), subtrees.len(), scan.cap.as_ref()))
@@ -876,6 +1024,9 @@ fn dispatch(
             offered = requests.len(), admitted, node_grant = grant,
             "forest discovery submitted shared view requests");
         state.submitted = requests;
+        if main_wave.is_some() {
+            state.main_wave = main_wave;
+        }
         if selected.is_empty() {
             state.shadow_waiting = true;
             *shadow_progress = DirectionalForestProgress::default();
@@ -1028,6 +1179,26 @@ impl Sweep {
         }
     }
 
+    fn resume_main(
+        &mut self,
+        index: &ForestDiscovery,
+        previous: &BTreeSet<HlodNode>,
+        grant: usize,
+    ) -> Result<bool, WorldError> {
+        let scan = &mut self.scans[0];
+        if scan.cap.take().is_some() {
+            scan.candidates.clear();
+            scan.visits = 0;
+            scan.updates = 0;
+            scan.done = false;
+        }
+        if scan.done {
+            return Ok(false);
+        }
+        scan.advance(index, self.views.main, previous, grant)?;
+        Ok(true)
+    }
+
     fn resume_directional(
         &mut self,
         index: &ForestDiscovery,
@@ -1110,10 +1281,15 @@ fn advance(
     Ok(())
 }
 
-fn color_window(scans: &[Scan], retained: &[HlodNode], grant: usize) -> Vec<ForestTierRequest> {
+fn color_window(
+    scans: &[Scan],
+    retained: &[HlodNode],
+    grant: usize,
+    main_eligible: &impl Fn(&Candidate) -> bool,
+) -> Vec<ForestTierRequest> {
     let mut offers = Vec::new();
     let mut seen = BTreeSet::new();
-    extend_views(scans, retained, |candidate| {
+    extend_views(scans, retained, main_eligible, |candidate| {
         if offers.len() == grant || !seen.insert(candidate.request.node) {
             return false;
         }
@@ -1131,6 +1307,7 @@ fn directional_window(
     turn: &mut usize,
     grant: usize,
     mut dependencies: impl FnMut(HlodNode) -> Option<Vec<HlodNode>>,
+    main_eligible: &impl Fn(&Candidate) -> bool,
 ) -> Option<(Vec<ForestTierRequest>, Vec<Candidate>)> {
     if shadow.is_empty() {
         return None;
@@ -1186,7 +1363,7 @@ fn directional_window(
     if selected.is_empty() {
         return None;
     }
-    extend_views(color, retained, |candidate| {
+    extend_views(color, retained, main_eligible, |candidate| {
         window.offer(candidate.request, grant, &mut dependencies)
     });
     Some((window.offers, selected))
@@ -1240,19 +1417,25 @@ impl DependencyWindow {
     }
 }
 
-fn extend_views(scans: &[Scan], retained: &[HlodNode], mut offer: impl FnMut(&Candidate) -> bool) {
+fn extend_views(
+    scans: &[Scan],
+    retained: &[HlodNode],
+    main_eligible: &impl Fn(&Candidate) -> bool,
+    mut offer: impl FnMut(&Candidate) -> bool,
+) {
     use ForestDiscoveryIntent::{Current, Near, Prefetch};
     use HlodLevel::{Cell256, Cell512, Cell1024};
 
     // Reserve the closest still-requested published root per eye before trying a
     // large new dependency closure. A pending window finishes before this swap.
-    for scan in scans {
+    for (view, scan) in scans.iter().enumerate() {
         if let Some(candidate) = scan
             .candidates
             .iter()
             .filter(|candidate| {
                 candidate.request.intent == ForestTierIntent::Current
                     && retained.binary_search(&candidate.request.node).is_ok()
+                    && (view != 0 || main_eligible(candidate))
             })
             .min_by(|left, right| distance_order(left, right))
         {
@@ -1275,12 +1458,14 @@ fn extend_views(scans: &[Scan], retained: &[HlodNode], mut offer: impl FnMut(&Ca
         let mut ranked = bands
             .iter()
             .flat_map(|&(intent, level)| {
-                scans.iter().map(move |scan| {
+                scans.iter().enumerate().map(move |(view, scan)| {
                     let mut ordered = scan
                         .candidates
                         .iter()
                         .filter(|candidate| {
-                            candidate.intent == intent && candidate.request.node.level() == level
+                            candidate.intent == intent
+                                && candidate.request.node.level() == level
+                                && (view != 0 || main_eligible(candidate))
                         })
                         .collect::<Vec<_>>();
                     ordered.sort_unstable_by(|left, right| distance_order(left, right));
@@ -1347,6 +1532,36 @@ mod tests {
     }
 
     #[test]
+    fn main_window_advances_past_pinned_regions_and_can_rediscover_them() {
+        let applied = candidate(Cell1024, 4, Current, 4100.);
+        let next = candidate(Cell1024, 6, Current, 6200.);
+        let retained = [applied.request.node];
+        let scans = [
+            Scan {
+                candidates: vec![applied, next],
+                ..default()
+            },
+            Scan {
+                candidates: vec![applied],
+                ..default()
+            },
+        ];
+        let uncovered = |candidate: &Candidate| candidate.request.node != applied.request.node;
+        assert_eq!(
+            color_window(&scans[..1], &retained, 1, &uncovered),
+            [next.request]
+        );
+        assert_eq!(
+            color_window(&scans, &retained, 2, &uncovered),
+            [applied.request, next.request]
+        );
+        assert_eq!(
+            color_window(&scans[..1], &retained, 1, &|_| true),
+            [applied.request]
+        );
+    }
+
+    #[test]
     fn keeps_a_visible_retained_root_and_alternates_new_current_eyes() {
         let retained = candidate(Cell256, -1, Near, 70.0);
         let main = candidate(Cell1024, 10, Current, 4100.0);
@@ -1364,11 +1579,11 @@ mod tests {
             },
         ];
         assert_eq!(
-            color_window(&scans, &[retained.request.node], 3),
+            color_window(&scans, &[retained.request.node], 3, &|_| true),
             [retained.request, main.request, mirror.request]
         );
         assert_eq!(
-            color_window(&scans, &[retained.request.node], 6),
+            color_window(&scans, &[retained.request.node], 6, &|_| true),
             [
                 retained.request,
                 main.request,
@@ -1393,7 +1608,7 @@ mod tests {
             Scan::default(),
         ];
 
-        let offers = color_window(&scans, &[], 32);
+        let offers = color_window(&scans, &[], 32, &|_| true);
         assert_eq!(offers.len(), 32);
         assert_eq!(
             &offers[..4],
@@ -1438,6 +1653,7 @@ mod tests {
             &mut 0,
             policy.max_nodes(),
             |node| policy.dependency_window([node]).ok(),
+            &|_| true,
         )
         .unwrap();
         let nodes = |candidates: &[Candidate]| {
@@ -1481,6 +1697,7 @@ mod tests {
             &mut 0,
             5,
             |node| policy.dependency_window([node]).ok(),
+            &|_| true,
         )
         .unwrap();
         assert_eq!(selected.len(), 1);
@@ -1553,6 +1770,7 @@ mod tests {
                 &mut 0,
                 policy.max_nodes(),
                 |node| policy.dependency_window([node]).ok(),
+                &|_| true,
             )
             .unwrap()
         };
