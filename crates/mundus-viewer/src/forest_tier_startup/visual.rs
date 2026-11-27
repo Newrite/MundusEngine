@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     num::NonZeroU32,
+    ops::Bound::{Excluded, Unbounded},
     path::PathBuf,
     sync::{
         Arc,
@@ -49,10 +50,16 @@ use super::CurrentForestTiers;
 use crate::{
     forest_spatial::ForestTierScope,
     frame_budget::FrameBudget,
+    geometry::{
+        MeshStream, NATIVE_RECLAIM_PROBES_PER_EXTRACT, NativeMeshBacking, native_mesh_backing,
+        native_mesh_ready,
+    },
     memory::{Account, BackingKind, Consumer, Lease, Memory},
+    texture::TextureStream,
 };
 
 const VERTEX_BYTES: u64 = size_of::<[f32; 10]>() as u64;
+type ProductKey = (HlodNode, [u8; 32]);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Coverage {
@@ -113,7 +120,7 @@ pub(crate) struct VisualForestProducts {
     workers: BTreeMap<HlodNode, Worker>,
     uploads: BTreeMap<HlodNode, Upload>,
     ready: BTreeMap<HlodNode, Arc<ReadyProduct>>,
-    residents: BTreeMap<(HlodNode, [u8; 32]), Resident>,
+    residents: BTreeMap<ProductKey, Resident>,
     unavailable: HashSet<HlodNode>,
     retry: BTreeMap<HlodNode, Retry>,
     retiring: Vec<Retiring>,
@@ -121,6 +128,7 @@ pub(crate) struct VisualForestProducts {
     account: Account,
     observed_device: bool,
     backing_revision: u64,
+    native_reclaim: NativeReclaim,
 }
 
 #[derive(Clone)]
@@ -186,6 +194,28 @@ struct Retiring {
     id: AssetId<Mesh>,
     unused: bool,
     gpu: Lease,
+    native_backing: NativeMeshBacking,
+}
+
+#[derive(Default)]
+struct NativeReclaim {
+    cursor: Option<ProductKey>,
+    candidate: Option<NativeCandidate>,
+    granted: Option<NativeCandidate>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NativeCandidate {
+    key: ProductKey,
+    mesh: AssetId<Mesh>,
+    backing: NativeMeshBacking,
+}
+
+impl NativeCandidate {
+    fn confirm(self, next: Option<Self>, project: impl FnOnce(u64) -> bool) -> bool {
+        let bytes = self.backing.iter().flatten().map(|slab| slab.bytes).sum();
+        next == Some(self) && bytes != 0 && project(bytes)
+    }
 }
 
 pub(crate) fn install(app: &mut App) {
@@ -223,6 +253,7 @@ pub(crate) fn install(app: &mut App) {
         account,
         observed_device: false,
         backing_revision: 0,
+        native_reclaim: NativeReclaim::default(),
     })
     .add_systems(PostUpdate, poll.before(AssetEventSystems));
     app.sub_app_mut(RenderApp).add_systems(
@@ -427,13 +458,109 @@ impl VisualForestProducts {
         self.retry.remove(&node);
     }
 
-    fn retire(&mut self, id: AssetId<Mesh>, mut gpu: Lease) {
+    fn retire(&mut self, id: AssetId<Mesh>, gpu: Lease) {
+        self.retire_with_backing(id, gpu, [None; 4]);
+    }
+
+    fn retire_with_backing(
+        &mut self,
+        id: AssetId<Mesh>,
+        mut gpu: Lease,
+        native_backing: NativeMeshBacking,
+    ) {
         gpu.retire();
         self.retiring.push(Retiring {
             id,
             unused: false,
             gpu,
+            native_backing,
         });
+    }
+
+    fn is_wanted(&self, (node, identity): ProductKey) -> bool {
+        self.wanted.contains(&node)
+            && self
+                .ready
+                .get(&node)
+                .is_some_and(|current| current.identity == identity && current.current())
+    }
+
+    fn withdraw_backing(&mut self, (node, identity): ProductKey) -> Option<Resident> {
+        let item = self.residents.remove(&(node, identity))?;
+        item.backing_live.store(false, Ordering::Release);
+        if self
+            .ready
+            .get(&node)
+            .is_some_and(|product| product.identity == identity)
+        {
+            self.ready.remove(&node);
+        }
+        Some(item)
+    }
+
+    fn reclaim_native_grant(&mut self) {
+        let Some(victim) = self.native_reclaim.granted.take() else {
+            return;
+        };
+        let Some(item) = self.withdraw_backing(victim.key) else {
+            return;
+        };
+        // Revoke before visibility and primary handoff, which can restore
+        // stock if today's camera needs a previously inactive region.
+        self.backing_revision = self.backing_revision.wrapping_add(1);
+        self.retire_with_backing(item.mesh.id(), item.gpu, victim.backing);
+        debug!(node = ?victim.key.0, asset = ?victim.mesh, ?victim.backing,
+            "regional visual native mesh reclaim scheduled");
+    }
+
+    fn probe_native_reclaim(
+        &mut self,
+        stock_precedes: bool,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+        extracted: &ExtractedAssets<RenderMesh>,
+    ) {
+        if stock_precedes
+            || self.residents.is_empty()
+            || !self.retiring.is_empty()
+            || self.native_reclaim.granted.is_some()
+            || self.account.native_mesh_reclaim_pressure() == 0
+        {
+            self.native_reclaim.candidate = None;
+            return;
+        }
+        let inspect = |products: &Self, key| {
+            let mesh = products.residents.get(&key)?.mesh.id();
+            if products.is_wanted(key) || !native_mesh_ready(mesh, meshes, allocator, extracted) {
+                return None;
+            }
+            let backing = native_mesh_backing(mesh, allocator);
+            backing
+                .iter()
+                .any(Option::is_some)
+                .then_some(NativeCandidate { key, mesh, backing })
+        };
+        if let Some(candidate) = self.native_reclaim.candidate.take()
+            && candidate.confirm(inspect(self, candidate.key), |bytes| {
+                self.account.try_project_mesh_reclaim(bytes)
+            })
+        {
+            self.native_reclaim.granted = Some(candidate);
+            return;
+        }
+        for _ in 0..self.residents.len().min(NATIVE_RECLAIM_PROBES_PER_EXTRACT) {
+            let next = self
+                .native_reclaim
+                .cursor
+                .and_then(|cursor| self.residents.range((Excluded(cursor), Unbounded)).next())
+                .or_else(|| self.residents.first_key_value());
+            let Some((&key, _)) = next else { return };
+            self.native_reclaim.cursor = Some(key);
+            if let Some(candidate) = inspect(self, key) {
+                self.native_reclaim.candidate = Some(candidate);
+                return;
+            }
+        }
     }
 
     fn reclaim(&mut self) {
@@ -448,31 +575,15 @@ impl VisualForestProducts {
             .residents
             .iter()
             .map(|(&(node, identity), item)| {
-                (
-                    self.wanted.contains(&node)
-                        && self.ready.get(&node).is_some_and(|current| {
-                            current.identity == identity && current.current()
-                        }),
-                    item.used,
-                    node,
-                    identity,
-                )
+                (self.is_wanted((node, identity)), item.used, node, identity)
             })
             .collect();
         candidates.sort_unstable();
         let mut released = 0u64;
         for (_, _, node, identity) in candidates {
-            let Some(item) = self.residents.remove(&(node, identity)) else {
+            let Some(item) = self.withdraw_backing((node, identity)) else {
                 continue;
             };
-            item.backing_live.store(false, Ordering::Release);
-            if self
-                .ready
-                .get(&node)
-                .is_some_and(|product| product.identity == identity)
-            {
-                self.ready.remove(&node);
-            }
             self.retire(item.mesh.id(), item.gpu);
             released = released.saturating_add(item.bytes);
             if released >= pressure {
@@ -660,6 +771,7 @@ fn render_mesh(product: VisualForestMesh) -> Mesh {
 
 fn poll(mut products: ResMut<VisualForestProducts>, mut meshes: ResMut<Assets<Mesh>>) {
     let products = &mut *products;
+    products.reclaim_native_grant();
     products.reclaim();
     let mut budget = FrameBudget::new(Duration::from_micros(150), Instant::now);
     let nodes: Vec<_> = products.workers.keys().copied().collect();
@@ -751,15 +863,25 @@ fn observe_uploads(
     extracted: Res<ExtractedAssets<RenderMesh>>,
     mut gate: ResMut<ManagedMeshUpload>,
 ) {
+    let stock_precedes = world
+        .get_resource::<TextureStream>()
+        .is_some_and(TextureStream::has_memory_standby)
+        || world
+            .get_resource::<MeshStream>()
+            .is_some_and(MeshStream::native_reclaim_precedes_optional);
     let Some(mut products) = world.get_resource_mut::<VisualForestProducts>() else {
         return;
     };
-    if device.is_changed() && products.observed_device && !products.residents.is_empty() {
-        products.ready.clear();
-        products.backing_revision = products.backing_revision.wrapping_add(1);
-        for (_, entry) in std::mem::take(&mut products.residents) {
-            entry.backing_live.store(false, Ordering::Release);
-            products.retire(entry.mesh.id(), entry.gpu);
+    let device_changed = device.is_changed() && products.observed_device;
+    if device_changed {
+        products.native_reclaim = NativeReclaim::default();
+        if !products.residents.is_empty() {
+            products.ready.clear();
+            products.backing_revision = products.backing_revision.wrapping_add(1);
+            for (_, entry) in std::mem::take(&mut products.residents) {
+                entry.backing_live.store(false, Ordering::Release);
+                products.retire(entry.mesh.id(), entry.gpu);
+            }
         }
     }
     products.observed_device = true;
@@ -834,22 +956,89 @@ fn observe_uploads(
         if !retiring.unused && extracted.removed.contains(&retiring.id) {
             retiring.unused = true;
         }
+        for descriptor in &mut retiring.native_backing {
+            if device_changed
+                || descriptor.is_some_and(|backing| {
+                    allocator
+                        .buffer_for_slab(backing.slab)
+                        .is_some_and(|buffer| buffer.id() != backing.buffer)
+                })
+            {
+                *descriptor = None;
+            }
+        }
         if retiring.unused
             && meshes.get(retiring.id).is_none()
             && allocator.mesh_vertex_slice(&retiring.id).is_none()
             && allocator.mesh_index_slice(&retiring.id).is_none()
         {
+            for &backing in retiring.native_backing.iter().flatten() {
+                if !allocator.has_backing(backing)
+                    && allocator.buffer_for_slab(backing.slab).is_none()
+                {
+                    debug!(asset = ?retiring.id, slab = ?backing.slab, buffer = ?backing.buffer,
+                        bytes = backing.bytes, "regional visual native mesh backing detached");
+                }
+            }
             released.push(products.retiring.swap_remove(index).gpu);
         }
     }
     if !released.is_empty() {
         queue.on_submitted_work_done(move || drop(released));
     }
+    if !device_changed {
+        products.probe_native_reclaim(stock_precedes, &meshes, &allocator, &extracted);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::render::{mesh::allocator::MeshBacking, render_resource::BufferId};
+
+    #[test]
+    fn native_regional_reclaim_grants_only_stable_exclusive_backing() {
+        let candidate = NativeCandidate {
+            key: (HlodNode::new(HlodLevel::Cell256, [0, 0]).unwrap(), [0; 32]),
+            mesh: Handle::<Mesh>::default().id(),
+            backing: [
+                Some(MeshBacking {
+                    slab: Default::default(),
+                    buffer: BufferId::new(),
+                    bytes: 4096,
+                }),
+                None,
+                None,
+                None,
+            ],
+        };
+        let shared = NativeCandidate {
+            backing: [None; 4],
+            ..candidate
+        };
+        let changed = NativeCandidate {
+            backing: [
+                Some(MeshBacking {
+                    buffer: BufferId::new(),
+                    ..candidate.backing[0].unwrap()
+                }),
+                None,
+                None,
+                None,
+            ],
+            ..candidate
+        };
+        let reject = |_| panic!("unconfirmed backing must not claim credit");
+        assert!(!candidate.confirm(None, reject));
+        assert!(!shared.confirm(Some(shared), reject));
+        assert!(!candidate.confirm(Some(changed), reject));
+        let mut credited = 0;
+        assert!(candidate.confirm(Some(candidate), |bytes| {
+            credited = bytes;
+            true
+        }));
+        assert_eq!(credited, 4096);
+    }
 
     #[test]
     fn restoring_content_does_not_restore_an_obsolete_edit_authority() {

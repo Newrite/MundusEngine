@@ -6,6 +6,9 @@ mod pipeline;
 mod retention;
 mod visual_tier;
 pub(crate) use main_detail::{ForestDistanceBands, MainDetailLod, MainVisualLods};
+pub(crate) use retention::{
+    NATIVE_RECLAIM_PROBES_PER_EXTRACT, NativeMeshBacking, native_mesh_backing, native_mesh_ready,
+};
 pub(crate) mod shadow;
 #[cfg(test)]
 mod tests;

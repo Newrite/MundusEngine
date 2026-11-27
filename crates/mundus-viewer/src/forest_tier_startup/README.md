@@ -13,5 +13,8 @@
   a render cut. Valid backing can survive view changes and be reauthorized after
   Undo. Under pressure, the mesh owner revokes coverage eligibility and retires
   reservations after the last render reference and the submission fence.
+  For native allocator pressure, the stock texture and mesh owners have first
+  access to reclamation. The visual owner can then quote exclusive slabs from
+  an inactive mesh and recheck their backing before requesting retirement.
 
 [Forest discovery](../forest_discovery/README.md) supplies demand. [Forest views](../forest_view/README.md) decide whether to consume prepared products.

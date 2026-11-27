@@ -23,12 +23,34 @@ use bevy::{
 
 use super::{FrameBudget, Instant, Loaded, MeshStream, RetainedDetail, Tier, shadow::Owner};
 
-const NATIVE_RECLAIM_PROBES_PER_EXTRACT: usize = 8;
+pub(crate) const NATIVE_RECLAIM_PROBES_PER_EXTRACT: usize = 8;
 const STANDBY_RECLAIM_PROBES_PER_UPDATE: usize = 16;
 const RETAINED_RECLAIM_PROBES_PER_UPDATE: usize = 16;
 const STANDBY_RESTORES_PER_UPDATE: usize = 32;
 
-type Backing = [Option<MeshBacking>; 4];
+pub(crate) type NativeMeshBacking = [Option<MeshBacking>; 4];
+type Backing = NativeMeshBacking;
+
+pub(crate) fn native_mesh_ready(
+    id: AssetId<Mesh>,
+    meshes: &RenderAssets<RenderMesh>,
+    allocator: &MeshAllocator,
+    extracted: &ExtractedAssets<RenderMesh>,
+) -> bool {
+    !extracted.modified.contains(&id)
+        && !extracted.removed.contains(&id)
+        && meshes.get(id).is_some()
+        && allocator.mesh_vertex_slice(&id).is_some()
+        && allocator.mesh_index_slice(&id).is_some()
+}
+
+pub(crate) fn native_mesh_backing(
+    id: AssetId<Mesh>,
+    allocator: &MeshAllocator,
+) -> NativeMeshBacking {
+    let mut slabs = allocator.exclusive_backing(&id).into_iter();
+    std::array::from_fn(|_| slabs.next())
+}
 
 /// Resident authored tiers held without a published draw role. The memory
 /// account already owns every allocation here; parking never reserves bytes.
@@ -384,20 +406,18 @@ impl MeshStream {
             return;
         }
         let account = self.memory.as_ref().expect("managed mesh reclaim").clone();
-        let ready = |id| {
-            !extracted.modified.contains(&id)
-                && !extracted.removed.contains(&id)
-                && meshes.get(id).is_some()
-                && allocator.mesh_vertex_slice(&id).is_some()
-                && allocator.mesh_index_slice(&id).is_some()
-        };
-        let backing = |id| {
-            let mut slabs = allocator.exclusive_backing(&id).into_iter();
-            std::array::from_fn(|_| slabs.next())
-        };
-        self.probe_native_retained(ready, backing, |bytes| {
-            account.try_project_mesh_reclaim(bytes)
-        });
+        self.probe_native_retained(
+            |id| native_mesh_ready(id, meshes, allocator, extracted),
+            |id| native_mesh_backing(id, allocator),
+            |bytes| account.try_project_mesh_reclaim(bytes),
+        );
+    }
+
+    /// Optional consumers run after the stock reclamation observer.
+    pub(crate) fn native_reclaim_precedes_optional(&self) -> bool {
+        !self.retired.is_empty()
+            || self.native_mesh_reclaim.candidate.is_some()
+            || self.native_mesh_reclaim.retiring.is_some()
     }
 
     pub(super) fn observe_native_mesh_detachment(
