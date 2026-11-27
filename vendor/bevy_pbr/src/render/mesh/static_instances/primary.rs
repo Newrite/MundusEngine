@@ -565,6 +565,7 @@ struct PreparedSuccessor {
     aliases: CpuVisibilitySelection,
     stock_added: CpuVisibilitySelection,
     stock_removed: CpuVisibilitySelection,
+    transfer: Option<Arc<cut::RegionalStockTransfer>>,
 }
 
 struct DonorHold {
@@ -619,6 +620,7 @@ pub(super) struct PrimaryFrame {
     successors: HashMap<Address, PreparedSuccessor>,
     preview_members: HashMap<(Entity, MainEntity), Address>,
     successor_members: std::collections::HashSet<(Entity, MainEntity)>,
+    successor_stock: std::collections::HashSet<(Entity, MainEntity)>,
     pending_donors: HashMap<(Entity, MainEntity), DonorHold>,
     preview_stock: HashMap<(Entity, MainEntity), Address>,
     promoted: std::collections::HashSet<Address>,
@@ -834,6 +836,13 @@ impl PrimaryFrame {
                 self.successor_members.insert((address.0, id.into()));
                 self.changed.entry(view).or_default().insert(id.into());
             }
+            let transfer = staged.routing.as_ref().and_then(|r| r.transfer.clone());
+            if let Some(stock) = &transfer {
+                for &id in &stock.release_ids {
+                    self.successor_stock.insert((address.0, id));
+                    self.changed.entry(view).or_default().insert(id);
+                }
+            }
             self.successors.insert(
                 address,
                 PreparedSuccessor {
@@ -850,6 +859,7 @@ impl PrimaryFrame {
                         .as_ref()
                         .map(|r| r.covered_removed.clone())
                         .unwrap_or_default(),
+                    transfer,
                 },
             );
         }
@@ -857,6 +867,12 @@ impl PrimaryFrame {
 
     fn clear_successor(&mut self, address: Address) {
         if let Some(pending) = self.successors.remove(&address) {
+            if let Some(stock) = pending.transfer {
+                for &id in &stock.release_ids {
+                    self.successor_stock.remove(&(address.0, id));
+                    self.changed.entry(pending.view).or_default().insert(id);
+                }
+            }
             for &id in pending.aliases.candidates() {
                 self.successor_members.remove(&(address.0, id.into()));
                 self.changed
@@ -1522,16 +1538,12 @@ impl StaticMeshInstanceBuffers {
     /// Whether the primary transaction requires an individually recorded stock draw.
     /// An authoritative product can acquire coverage without a stock draw witness.
     pub(crate) fn primary_source_witness(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
-        self.primary
-            .views
-            .get(&view)
-            .is_some_and(|&eye| self.primary.preview_stock.contains_key(&(eye, id)))
-            || self
-                .primary
-                .for_view(view, id)
-                .is_some_and(|s| {
-                    !s.packet.is_authoritative_regional() && s.packet.0.sources.contains(&id)
-                })
+        self.primary.views.get(&view).is_some_and(|&eye| {
+            self.primary.preview_stock.contains_key(&(eye, id))
+                || self.primary.successor_stock.contains(&(eye, id))
+        }) || self.primary.for_view(view, id).is_some_and(|s| {
+            !s.packet.is_authoritative_regional() && s.packet.0.sources.contains(&id)
+        })
     }
 
     /// A named deferred alias supplies all model rows itself. Its phase item

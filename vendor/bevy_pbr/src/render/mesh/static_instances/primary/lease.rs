@@ -410,7 +410,13 @@ fn propose(
                         .successor
                         .as_ref()
                         .filter(|s| valid.is_some() && s.intent.frame == frame.0)
-                        .map(|s| &s.added)
+                        .map(|s| {
+                            if desired.same_selection(&slot.packet.0.overlap) {
+                                &s.added
+                            } else {
+                                &s.staged
+                            }
+                        })
                         .or_else(|| slot.preview.as_ref().map(|p| &p.0.selection));
                     scopes.set_staged(key, staged);
                     scopes.set_additional_footprint(key, slot.added.as_ref());

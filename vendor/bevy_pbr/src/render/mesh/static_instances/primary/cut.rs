@@ -29,11 +29,12 @@ pub(super) struct Slot {
     pub(super) complete: CpuVisibilitySelection,
 }
 
-/// One independently prepared representation of the incumbent's exact cover.
+/// One independently prepared representation of a live regional footprint.
 pub(super) struct RegionalSuccessor {
     pub(super) intent: StaticMeshPrimaryIntent,
     pub(super) added: CpuVisibilitySelection,
     pub(super) removed: CpuVisibilitySelection,
+    pub(super) staged: CpuVisibilitySelection,
     pub(super) routing: Option<StockRoutingDelta>,
 }
 
@@ -45,6 +46,14 @@ pub(super) struct StockRoutingDelta {
     pub(super) removed: CpuVisibilitySelection,
     pub(super) covered_added: CpuVisibilitySelection,
     pub(super) covered_removed: CpuVisibilitySelection,
+    pub(super) transfer: Option<Arc<RegionalStockTransfer>>,
+}
+
+pub(super) struct RegionalStockTransfer {
+    pub(super) release: Box<[StaticMeshStockCoverage]>,
+    pub(super) absorb: Box<[StaticMeshStockCoverage]>,
+    pub(super) release_ids: MainEntityHashSet,
+    pub(super) absorb_ids: MainEntityHashSet,
 }
 
 impl RegionalSuccessor {
@@ -86,6 +95,51 @@ impl StaticMeshPrimaryCut {
         intent: StaticMeshPrimaryIntent,
         complete: CpuVisibilitySelection,
     ) -> bool {
+        self.request_regional_stock_successor(key, incumbent, intent, complete, None)
+    }
+
+    /// Transfer exactly the canonical difference between two authoritative covers
+    /// on the same source basis. Released draws become ordinary residuals. Any
+    /// newly published release must carry an incumbent donor hold. Absorbed draws
+    /// already belong to the incumbent's ordinary residual. The application owns
+    /// exact whole-draw mappings and keeps both sides resident through receipt.
+    /// Refresh the same candidate's per-frame intent with `request_regional_successor`.
+    pub fn request_regional_mixed_successor(
+        &mut self,
+        key: StaticMeshCutScope,
+        incumbent: NonZeroU64,
+        intent: StaticMeshPrimaryIntent,
+        complete: CpuVisibilitySelection,
+        release: Box<[StaticMeshStockCoverage]>,
+        absorb: Box<[StaticMeshStockCoverage]>,
+    ) -> bool {
+        let release_ids: MainEntityHashSet = release.iter().map(|draw| draw.draw).collect();
+        let absorb_ids: MainEntityHashSet = absorb.iter().map(|draw| draw.draw).collect();
+        if release_ids.len() != release.len() || absorb_ids.len() != absorb.len() {
+            return false;
+        }
+        self.request_regional_stock_successor(
+            key,
+            incumbent,
+            intent,
+            complete,
+            Some(Arc::new(RegionalStockTransfer {
+                release,
+                absorb,
+                release_ids,
+                absorb_ids,
+            })),
+        )
+    }
+
+    fn request_regional_stock_successor(
+        &mut self,
+        key: StaticMeshCutScope,
+        incumbent: NonZeroU64,
+        intent: StaticMeshPrimaryIntent,
+        complete: CpuVisibilitySelection,
+        transfer: Option<Arc<RegionalStockTransfer>>,
+    ) -> bool {
         let Some(slot) = self
             .slots
             .get(&key)
@@ -97,32 +151,52 @@ impl StaticMeshPrimaryCut {
             && intent.matches_packet(&staged.intent.packet)
         {
             if !staged.routing.as_ref().is_some_and(|routing| {
-                routing.complete.same_selection(&complete)
-                    || routing.complete.candidates() == complete.candidates()
+                routing.transfer.is_none()
+                    && transfer.is_none()
+                    && (routing.complete.same_selection(&complete)
+                        || routing.complete.candidates() == complete.candidates())
             }) {
                 return false;
             }
             return self.request_regional_successor_inner(key, intent, None);
         }
         let next = &intent.packet.0.sources;
-        // Same logical cover requires exactly the same ordinary residual.
+        let old = &slot.packet.0.sources;
+        let contains = |id: MainEntity| complete.candidates().binary_search(&id.id()).is_ok();
+        let was_residual =
+            |id: MainEntity| slot.residual.candidates().binary_search(&id.id()).is_ok();
         if slot.residual.candidates().iter().any(|&id| {
-            next.contains(&MainEntity::from(id))
-                || complete.candidates().binary_search(&id).is_err()
-        }) || next
-            .iter()
-            .any(|&id| complete.candidates().binary_search(&id.id()).is_err())
+            let id = MainEntity::from(id);
+            !contains(id)
+                || (next.contains(&id)
+                    && !transfer
+                        .as_ref()
+                        .is_some_and(|stock| stock.absorb_ids.contains(&id)))
+        }) || next.iter().any(|&id| !contains(id))
         {
             return false;
         }
-        let old = &slot.packet.0.sources;
+        if let Some(stock) = &transfer {
+            if stock
+                .release_ids
+                .iter()
+                .any(|&id| !contains(id) || next.contains(&id) || was_residual(id))
+                || stock
+                    .absorb_ids
+                    .iter()
+                    .any(|&id| !was_residual(id) || !next.contains(&id))
+            {
+                return false;
+            }
+        }
         let covered_added = CpuVisibilitySelection::new(next.difference(old).map(|id| id.id()));
         let covered_removed = CpuVisibilitySelection::new(old.difference(next).map(|id| id.id()));
-        if covered_removed
-            .candidates()
-            .iter()
-            .any(|id| complete.candidates().binary_search(id).is_ok())
-        {
+        if covered_removed.candidates().iter().any(|&id| {
+            contains(id.into())
+                && !transfer
+                    .as_ref()
+                    .is_some_and(|stock| stock.release_ids.contains(&MainEntity::from(id)))
+        }) {
             return false;
         }
         let added = selection_difference(&complete, &slot.complete);
@@ -135,18 +209,19 @@ impl StaticMeshPrimaryCut {
         }) {
             return false;
         }
-        let residual =
-            if complete.candidates().len() - next.len() == slot.residual.candidates().len() {
-                slot.residual.clone()
-            } else {
-                CpuVisibilitySelection::new(
-                    complete
-                        .candidates()
-                        .iter()
-                        .copied()
-                        .filter(|&id| !next.contains(&MainEntity::from(id))),
-                )
-            };
+        let residual = if transfer.is_none()
+            && complete.candidates().len() - next.len() == slot.residual.candidates().len()
+        {
+            slot.residual.clone()
+        } else {
+            CpuVisibilitySelection::new(
+                complete
+                    .candidates()
+                    .iter()
+                    .copied()
+                    .filter(|&id| !next.contains(&MainEntity::from(id))),
+            )
+        };
         self.request_regional_successor_inner(
             key,
             intent,
@@ -157,6 +232,7 @@ impl StaticMeshPrimaryCut {
                 removed,
                 covered_added,
                 covered_removed,
+                transfer,
             }),
         )
     }
@@ -195,7 +271,13 @@ impl StaticMeshPrimaryCut {
             || !old
                 .regional_coverage(Parent)
                 .zip(next.regional_coverage(Parent))
-                .is_some_and(|(old, next)| old.same_authority(next))
+                .is_some_and(|(old, next)| {
+                    if let Some(stock) = routing.as_ref().and_then(|r| r.transfer.as_ref()) {
+                        old.transfers(next, &stock.release, &stock.absorb)
+                    } else {
+                        old.same_authority(next)
+                    }
+                })
             || next.0.aliases.iter().any(|id| {
                 self.claimed.get(id).is_some_and(|&owner| owner != key)
                     || slot.complete.candidates().binary_search(&id.id()).is_ok()
@@ -216,11 +298,30 @@ impl StaticMeshPrimaryCut {
         }
         let added = difference(&next.0.aliases, &old.0.aliases);
         let removed = difference(&old.0.aliases, &next.0.aliases);
+        let staged = routing
+            .as_ref()
+            .and_then(|r| r.transfer.as_ref())
+            .filter(|transfer| !transfer.release.is_empty())
+            .map_or_else(
+                || added.clone(),
+                |transfer| {
+                    CpuVisibilitySelection::new(
+                        added
+                            .candidates()
+                            .iter()
+                            .copied()
+                            .chain(transfer.release.iter()
+                                .filter(|draw| old.0.sources.contains(&draw.draw))
+                                .map(|draw| draw.draw.id())),
+                    )
+                },
+            );
         self.cancel_regional_successor(key);
         let successor = RegionalSuccessor {
             intent,
             added,
             removed,
+            staged,
             routing,
         };
         self.claimed
@@ -589,6 +690,150 @@ impl StaticMeshPrimaryPacket {
 mod tests {
     use super::*;
     use bevy_core_pipeline::core_3d::Opaque3d;
+
+    #[test]
+    fn mixed_regional_successor_requires_exact_stock_on_both_sides() {
+        use StaticMeshRangeFrontier::Parent;
+        use bevy_core_pipeline::core_3d::Opaque3d;
+        use core::num::NonZeroU32;
+
+        let mut world = World::new();
+        let eye = world.spawn_empty().id();
+        let alias: MainEntity = world.spawn_empty().id().into();
+        let exposed: MainEntity = world.spawn_empty().id().into();
+        let absorbed: MainEntity = world.spawn_empty().id().into();
+        let unchanged: MainEntity = world.spawn_empty().id().into();
+        let basis = StaticMeshCoverageBasis::new(Box::new([StaticMeshCoverageSlab {
+            identity: [1; 32],
+            rows: NonZeroU32::new(8).unwrap(),
+        }]))
+        .unwrap();
+        let canonical = |rows| {
+            StaticMeshCanonicalRows::new(
+                &basis,
+                Box::new([StaticMeshCanonicalRun { slab: 0, rows }]),
+            )
+            .unwrap()
+        };
+        let packet = |generation, source: MainEntity, rows| {
+            let cover = [canonical(rows)];
+            StaticMeshPrimaryPacket::new_authoritative_regional(
+                NonZeroU64::new(generation).unwrap(),
+                [source],
+                [2; 32],
+                &cover,
+                &cover,
+                [StaticMeshRegionalBinding {
+                    representative: alias,
+                    mesh: AssetId::default(),
+                    material: AssetId::default(),
+                    instance_rows: NonZeroU32::MIN,
+                }],
+            )
+            .unwrap()
+        };
+        let incumbent = packet(1, exposed, 0..5);
+        let next = packet(2, absorbed, 3..8);
+        let witness = |draw, rows| StaticMeshStockCoverage {
+            draw,
+            material: AssetId::default(),
+            rows: canonical(rows),
+        };
+        let members = CpuVisibilitySelection::new([exposed.id(), absorbed.id(), unchanged.id()]);
+        let mut cut = StaticMeshPrimaryCut::default();
+        let key = NonZeroU64::MIN;
+        assert!(cut.install_partial(key, members.clone(), incumbent.clone()));
+        incumbent
+            .0
+            .regional_coverage_frame
+            .store(1, Ordering::Release);
+        let stage = |cut: &mut StaticMeshPrimaryCut, release, absorb| {
+            cut.request_regional_mixed_successor(
+                key,
+                incumbent.generation(),
+                StaticMeshPrimaryIntent::new(&next, 1, Parent),
+                members.clone(),
+                release,
+                absorb,
+            )
+        };
+        assert!(!stage(
+            &mut cut,
+            Box::new([witness(exposed, 1..4)]),
+            Box::new([witness(absorbed, 5..8)]),
+        ));
+        assert!(!stage(
+            &mut cut,
+            Box::new([witness(exposed, 0..3)]),
+            Box::new([witness(unchanged, 5..8)]),
+        ));
+        assert!(!stage(
+            &mut cut,
+            Box::new([witness(exposed, 0..3)]),
+            Box::new([])
+        ));
+        assert!(stage(
+            &mut cut,
+            Box::new([witness(exposed, 0..3)]),
+            Box::new([witness(absorbed, 5..8)]),
+        ));
+        assert!(
+            cut.slots[&key]
+                .residual
+                .candidates()
+                .contains(&absorbed.id())
+        );
+
+        let view = RetainedViewEntity::new(eye.into(), None, 0);
+        let current = |packet| Current {
+            view,
+            eye,
+            packet,
+            overlap: false,
+            state: EyeState {
+                leased: Some(Parent),
+                ..default()
+            },
+        };
+        let mut rows = StaticMeshInstanceBuffers::default();
+        rows.primary.begin();
+        rows.primary.update(current(incumbent.clone()));
+        rows.primary
+            .set_successor((eye, Some(key)), view, cut.slots[&key].successor.as_ref());
+        rows.primary.finish();
+        assert!(rows.primary_source_witness(view, exposed));
+        assert!(rows.primary_blocks::<Opaque3d>(Some(eye), exposed));
+        assert!(!rows.primary_blocks::<Opaque3d>(Some(eye), absorbed));
+
+        cut.commit_regional_successor(key);
+        assert!(
+            cut.slots[&key]
+                .residual
+                .candidates()
+                .contains(&exposed.id())
+        );
+        assert!(
+            cut.slots[&key]
+                .residual
+                .candidates()
+                .contains(&unchanged.id())
+        );
+        assert!(
+            !cut.slots[&key]
+                .residual
+                .candidates()
+                .contains(&absorbed.id())
+        );
+        next.0.regional_coverage_frame.store(2, Ordering::Release);
+        rows.primary.begin();
+        rows.primary.update(current(next));
+        rows.primary.set_successor((eye, Some(key)), view, None);
+        rows.primary.finish();
+        assert!(!rows.primary_blocks::<Opaque3d>(Some(eye), exposed));
+        assert!(rows.primary_blocks::<Opaque3d>(Some(eye), absorbed));
+        assert!(!rows.primary_rebin_contains(view, &unchanged));
+        assert!(!rows.primary_rebin_contains(view, &alias));
+    }
 
     #[test]
     fn donor_routing_change_keeps_residual_and_uses_the_incumbent_receipt() {
