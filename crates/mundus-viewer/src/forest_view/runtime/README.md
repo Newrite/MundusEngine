@@ -12,7 +12,8 @@ its stock roster changes, a successor can reuse the same verified alias backing.
 Packed and strict stock proofs share the source preparation allowance. Stock
 classification is resumable by published shard. A completed proof is shared
 across regional candidates while its canonical slab and page roots are current.
-The renderer can withdraw stale physical coverage while a new roster is pending.
+Installed rosters get renewal priority when their physical stock changes. The
+renderer can withdraw stale physical coverage while a new roster is pending.
 
 The renderer grants coverage after checking the current mesh slices, model
 storage, deferred material and pipeline. It records physical submission
@@ -26,7 +27,8 @@ revalidation. A prepared regional draw can refresh unchanged material and
 mesh data after shared GPU storage is rebuilt, preserving coverage in that frame.
 The next finer tier's exit distance limits coarse fallback on approach.
 Refinement requests ordinary stock while the incumbent still covers the view.
-The switch checks fallback readiness for source sections in the current frustum.
+An excessively coarse visible incumbent can release to ready stock while a
+finer regional candidate is pending, including between discovery windows.
 Only main-eye deferred color and its represented prepass phases participate in
 the compact cut. Shadow and reflection views keep their own eligibility.
 

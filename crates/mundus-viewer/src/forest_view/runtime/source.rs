@@ -196,14 +196,16 @@ pub(super) struct SourceProofs {
     ready: BTreeMap<HlodNode, Arc<Proof>>,
     packed: BTreeMap<HlodNode, Arc<Proof>>,
     paused: BTreeMap<(HlodNode, bool), Instant>,
-    building: Option<(
-        HlodNode,
-        bool,
-        Arc<NodeTierSlab>,
-        ForestSourcePartitionBuild,
-        Instant,
-    )>,
+    building: [Option<SourceBuild>; 2],
+    prefer_packed: bool,
     trace: Option<Mutex<BTreeMap<HlodNode, SourceGate>>>,
+}
+
+struct SourceBuild {
+    node: HlodNode,
+    slab: Arc<NodeTierSlab>,
+    work: ForestSourcePartitionBuild,
+    last_progress: Instant,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -301,13 +303,16 @@ impl SourceProofs {
         shadow_leads: &BTreeSet<HlodNode>,
         preferred: &BTreeSet<HlodNode>,
         packed: &BTreeSet<HlodNode>,
+        installed: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
     ) -> SourceProgress {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.forest.source_proof_step").entered();
         let now = Instant::now();
-        let wanted = |node: &HlodNode| packed.contains(node) || requested.contains(node);
+        let wanted = |node: &HlodNode| {
+            packed.contains(node) || requested.contains(node) || installed.contains_key(node)
+        };
         if let Some(trace) = &mut self.trace {
             trace.get_mut().unwrap().retain(|node, _| wanted(node));
         }
@@ -318,6 +323,7 @@ impl SourceProofs {
                 && tiers
                     .slabs
                     .get(node)
+                    .or_else(|| installed.get(node))
                     .is_some_and(|current| current.receipt() == old.receipt())
         };
         self.ready.retain(|node, proof| {
@@ -326,65 +332,82 @@ impl SourceProofs {
         self.packed.retain(|node, proof| {
             matches(node, &proof.slab) && proof.current(stream, tiers.request)
         });
-        if self
-            .building
-            .as_ref()
-            .is_some_and(|(node, _, slab, _, _)| !matches(node, slab))
-        {
-            self.building = None;
+        for build in &mut self.building {
+            if build
+                .as_ref()
+                .is_some_and(|job| !matches(&job.node, &job.slab))
+            {
+                *build = None;
+            }
         }
         let mut budget = FrameBudget::new(SOURCE_PROOF_BUDGET, Instant::now);
+        let mut strict_progress = None;
+        let prefer_packed = self.prefer_packed;
+        self.prefer_packed = !prefer_packed;
         for _ in 0..MAX_SOURCE_STEPS {
             let Some((is_packed, progress)) = budget.run(|| {
-                let (node, is_packed) = match self.building.as_ref() {
-                    Some((node, is_packed, ..)) => (*node, *is_packed),
-                    None => {
-                        let (node, is_packed) = packed
+                let strict_node = || {
+                    self.building[0].as_ref().map(|job| job.node).or_else(|| {
+                        shadow_leads
                             .iter()
-                            .map(|&node| (node, true))
-                            .chain(
-                                shadow_leads
-                                    .iter()
-                                    .chain(preferred)
-                                    .chain(requested)
-                                    .map(|&node| (node, false)),
-                            )
-                            .find(|&(node, is_packed)| {
+                            .chain(preferred)
+                            .chain(requested)
+                            .copied()
+                            .find(|&node| {
                                 !self.ready.contains_key(&node)
-                                    && (!is_packed || !self.packed.contains_key(&node))
-                                    && !self.paused.contains_key(&(node, is_packed))
-                            })?;
-                        if !self.begin(node, is_packed, tiers, stream, now) {
-                            return Some((is_packed, SourceProgress::MixedOrUnavailable));
-                        }
-                        (node, is_packed)
-                    }
+                                    && !self.paused.contains_key(&(node, false))
+                            })
+                    })
                 };
-                let packed_waiting = !is_packed
-                    && packed.iter().any(|node| {
-                        !self.ready.contains_key(node)
-                            && !self.packed.contains_key(node)
-                            && !self.paused.contains_key(&(*node, true))
-                    });
-                let progress = self.step(node, is_packed, tiers, stream, now, packed_waiting);
-                let progress = if is_packed {
-                    match progress {
-                        SourceProgress::Prepared(proof) => {
-                            self.publish(proof, stream);
-                            SourceProgress::Advanced(node)
-                        }
-                        progress => progress,
-                    }
+                let packed_node = || {
+                    self.building[1].as_ref().map(|job| job.node).or_else(|| {
+                        installed.keys().chain(packed).copied().find(|&node| {
+                            !self.ready.contains_key(&node)
+                                && !self.packed.contains_key(&node)
+                                && !self.paused.contains_key(&(node, true))
+                        })
+                    })
+                };
+                let strict = || {
+                    strict_progress
+                        .is_none()
+                        .then(strict_node)
+                        .flatten()
+                        .map(|node| (node, false))
+                };
+                let packed_job = || packed_node().map(|node| (node, true));
+                let (node, is_packed) = if prefer_packed {
+                    packed_job().or_else(strict)
                 } else {
-                    progress
+                    strict().or_else(packed_job)
+                }?;
+                let lane = usize::from(is_packed);
+                if self.building[lane].is_none() {
+                    let slab = tiers
+                        .slabs
+                        .get(&node)
+                        .or_else(|| is_packed.then(|| installed.get(&node)).flatten());
+                    if !self.begin(node, is_packed, slab, tiers, stream, now) {
+                        return Some((is_packed, SourceProgress::MixedOrUnavailable));
+                    }
+                }
+                let progress = match self.step(is_packed, tiers, stream, now) {
+                    SourceProgress::Prepared(proof) if is_packed => {
+                        self.publish(proof, stream);
+                        SourceProgress::Advanced(node)
+                    }
+                    progress => progress,
                 };
                 Some((is_packed, progress))
             }) else {
                 break;
             };
             if !is_packed {
-                return progress;
+                strict_progress = Some(progress);
             }
+        }
+        if let Some(progress) = strict_progress {
+            return progress;
         }
         if requested.iter().all(|node| self.ready.contains_key(node))
             && packed
@@ -399,23 +422,22 @@ impl SourceProofs {
 
     fn step(
         &mut self,
-        node: HlodNode,
         is_packed: bool,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
         now: Instant,
-        packed_waiting: bool,
     ) -> SourceProgress {
         use SourceProgress::MixedOrUnavailable;
-        let (_, _, _, work, since) = self.building.as_mut().expect("selected source proof");
-        match work.advance(stream, tiers.request, tiers.max_rows) {
+        let lane = usize::from(is_packed);
+        let job = self.building[lane].as_mut().expect("selected source proof");
+        let node = job.node;
+        match job.work.advance(stream, tiers.request, tiers.max_rows) {
             Ok(ForestSourceStep::More) => {
-                *since = now;
+                job.last_progress = now;
                 SourceProgress::Advanced(node)
             }
             Ok(ForestSourceStep::WaitingForPage(page)) => {
-                let stalled =
-                    packed_waiting || now.duration_since(*since) > Duration::from_millis(250);
+                let stalled = now.duration_since(job.last_progress) > Duration::from_millis(250);
                 self.gate(node, SourceGate::PagePending(page));
                 if stalled {
                     self.pause(node, is_packed, now);
@@ -423,7 +445,8 @@ impl SourceProofs {
                 SourceProgress::PagePending(node, page)
             }
             Ok(ForestSourceStep::Ready) => {
-                let (_, _, slab, work, _) = self.building.take().expect("advanced source proof");
+                let SourceBuild { slab, work, .. } =
+                    self.building[lane].take().expect("advanced source proof");
                 let finished = work.finish(stream, tiers.request).ok().and_then(|report| {
                     if report.census.mixed_draws != 0 {
                         self.gate(
@@ -471,11 +494,12 @@ impl SourceProofs {
         &mut self,
         node: HlodNode,
         is_packed: bool,
+        slab: Option<&Arc<NodeTierSlab>>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
         now: Instant,
     ) -> bool {
-        let Some(slab) = tiers.slabs.get(&node) else {
+        let Some(slab) = slab else {
             self.pause(node, is_packed, now);
             return false;
         };
@@ -501,18 +525,17 @@ impl SourceProofs {
             self.pause(node, is_packed, now);
             return false;
         };
-        self.building = Some((
+        self.building[usize::from(is_packed)] = Some(SourceBuild {
             node,
-            is_packed,
-            slab.clone(),
-            build.with_canonical_rows(),
-            now,
-        ));
+            slab: slab.clone(),
+            work: build.with_canonical_rows(),
+            last_progress: now,
+        });
         true
     }
 
     fn pause(&mut self, node: HlodNode, packed: bool, now: Instant) {
-        self.building = None;
+        self.building[usize::from(packed)] = None;
         self.paused
             .insert((node, packed), now + Duration::from_secs(1));
     }
@@ -831,13 +854,14 @@ impl SourceRoster {
         })
     }
 
-    pub(super) fn retain_packed(&self, demanded: &mut BTreeSet<HlodNode>) {
+    pub(super) fn retain_packed(&self, demanded: &mut BTreeMap<HlodNode, Arc<NodeTierSlab>>) {
         if self.packed {
-            demanded.extend(
-                self.sections
-                    .iter()
-                    .map(|section| section.proof.slab.packet().parent()),
-            );
+            demanded.extend(self.sections.iter().map(|section| {
+                (
+                    section.proof.slab.packet().parent(),
+                    section.proof.slab.clone(),
+                )
+            }));
         }
     }
 

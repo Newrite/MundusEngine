@@ -73,7 +73,7 @@ use super::super::{
 };
 use super::{
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestRuntime, PendingCut,
-    PreparedMember, SourceProgress, SubmittedCut,
+    PreparedCut, PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
     directional, grazing, mirror,
     models::{GeometryGate, ModelProbe, Models},
@@ -126,6 +126,7 @@ pub(super) struct Driver {
     models: Models,
     directional_policy: Option<DirectionalForestHlod>,
     directional: directional::Directional,
+    directional_source_slabs: BTreeSet<HlodNode>,
     retired: Mutex<Vec<Arc<ModelAllocation>>>,
     generation: u64,
     trace_frames: bool,
@@ -215,6 +216,8 @@ struct Root {
     key: StaticMeshCutScope,
     canonical: Option<Arc<CanonicalRoot>>,
     incoming: Option<Arc<ForestFrontier<PreparedMember>>>,
+    prepared: Option<Arc<PreparedCut>>,
+    near_stock: bool,
     distance_frontier: Option<Arc<ForestFrontier<PreparedMember>>>,
     installed: Option<Arc<Attachment>>,
     submitted: Option<StaticMeshSubmittedCover>,
@@ -503,6 +506,7 @@ fn update(
             driver.retired.get_mut().unwrap(),
         );
         driver.scope = scope;
+        driver.directional_source_slabs.clear();
         driver
             .models
             .retain_regional(true, &mut commands, driver.retired.get_mut().unwrap());
@@ -526,11 +530,12 @@ fn update(
     };
     if next_window.is_none() {
         driver.directional = directional::Directional::default();
+        driver.directional_source_slabs.clear();
     }
     let space = input.pilot.space.as_str();
     let layers = input.stream.layers(space);
     let frame = input.frame.0;
-    for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
+    for (eye, view) in driver.eyes.iter().zip(&mut views) {
         let Some(current) = view else { continue };
         if eye.current.is_none()
             || (next_window.is_none() && editor_scope.is_none() && eye.roots.is_empty())
@@ -545,11 +550,78 @@ fn update(
             *view = None;
             continue;
         }
+    }
+    // Use the last selection's pending work and renew the installed roster
+    // before checking its physical claims against newly published stock.
+    let mut completed = None;
+    with_window(
+        next_window.as_ref(),
+        input.editor.as_deref().zip(editor_room),
+        &input.stream,
+        |_, tiers| {
+            if tiers.space != space {
+                return;
+            }
+            let requested = driver.eyes.iter().zip(&views).flat_map(|(eye, view)| {
+                let allow_absent = view
+                    .as_ref()
+                    .is_some_and(|view| view.optics.is_none() && driver.stock_control.is_none());
+                eye.roots
+                    .values()
+                    .filter_map(move |root| Some((root.incoming.as_deref()?, allow_absent)))
+            });
+            let preferred_shadows = driver
+                .directional_source_slabs
+                .iter()
+                .copied()
+                .filter(|node| {
+                    shadow_progress
+                        .as_ref()
+                        .is_some_and(|progress| progress.wants(*node))
+                })
+                .collect();
+            match owner.prepare_sources(
+                requested,
+                driver.directional_source_slabs.iter().copied(),
+                preferred_shadows,
+                &tiers,
+                &input.stream,
+            ) {
+                SourceProgress::Prepared(proof) => completed = Some(proof),
+                SourceProgress::Advanced(node) => {
+                    if let Some(progress) = shadow_progress.as_deref_mut() {
+                        progress.advanced(node);
+                    }
+                }
+                SourceProgress::PagePending(node, page) => {
+                    if let Some(progress) = shadow_progress.as_deref_mut() {
+                        progress.waiting_for_page(node, page);
+                    }
+                }
+                _ => {}
+            }
+        },
+    );
+    if let Some(proof) = completed {
+        let node = proof.node();
+        let bytes = proof.needed_bytes();
+        let admitted = owner.admit_source(proof, &input.stream);
+        if let Some(progress) = shadow_progress.as_deref_mut() {
+            if admitted {
+                progress.advanced(node);
+            } else if input.stream.forest_host_headroom() < bytes {
+                progress.waiting_for_host(node, bytes);
+            }
+        }
+    }
+    for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
+        let Some(current) = view else { continue };
         refresh_eye(
             eye,
             current,
             &mut owner,
             &bindings,
+            bands,
             frame,
             &mut driver.generation,
             &mut commands,
@@ -568,7 +640,6 @@ fn update(
     let mut stages = Vec::new();
     let mut regional_stages = Vec::new();
     let mut directional_leads = Vec::new();
-    let mut completed = None;
     let mut shadow_roots = BTreeSet::new();
     with_window(
         next_window.as_ref(),
@@ -730,45 +801,7 @@ fn update(
                     &input.index,
                 );
             }
-            let requested = driver.eyes.iter().zip(&views).flat_map(|(eye, view)| {
-                let allow_absent = view
-                    .as_ref()
-                    .is_some_and(|view| view.optics.is_none() && driver.stock_control.is_none());
-                eye.roots
-                    .values()
-                    .filter_map(move |root| Some((root.incoming.as_deref()?, allow_absent)))
-            });
-            let preferred_shadows =
-                shadow_progress
-                    .as_ref()
-                    .map_or_else(BTreeSet::new, |progress| {
-                        shadow_demand
-                            .slabs
-                            .iter()
-                            .copied()
-                            .filter(|node| progress.wants(*node))
-                            .collect()
-                    });
-            match owner.prepare_sources(
-                requested,
-                shadow_demand.slabs,
-                preferred_shadows,
-                &tiers,
-                &input.stream,
-            ) {
-                SourceProgress::Prepared(proof) => completed = Some(proof),
-                SourceProgress::Advanced(node) => {
-                    if let Some(progress) = shadow_progress.as_deref_mut() {
-                        progress.advanced(node);
-                    }
-                }
-                SourceProgress::PagePending(node, page) => {
-                    if let Some(progress) = shadow_progress.as_deref_mut() {
-                        progress.waiting_for_page(node, page);
-                    }
-                }
-                _ => {}
-            }
+            driver.directional_source_slabs = shadow_demand.slabs;
             for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
                 let Some(view) = view else { continue };
                 if install_one(
@@ -789,17 +822,9 @@ fn update(
             }
         },
     );
-    if let Some(proof) = completed {
-        let node = proof.node();
-        let bytes = proof.needed_bytes();
-        let admitted = owner.admit_source(proof, &mut input.stream);
-        if let Some(progress) = shadow_progress.as_deref_mut() {
-            if admitted {
-                progress.advanced(node);
-            } else if input.stream.forest_host_headroom() < bytes {
-                progress.waiting_for_host(node, bytes);
-            }
-        }
+    for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
+        let Some(view) = view else { continue };
+        restore_near_stock(eye, view, &mut owner, &input.stream, &mut commands);
     }
     let keep = stages
         .iter()
@@ -930,6 +955,8 @@ impl EyeRoots {
                         key,
                         canonical: None,
                         incoming: None,
+                        prepared: None,
+                        near_stock: false,
                         distance_frontier: None,
                         installed: None,
                         submitted: None,
@@ -971,6 +998,7 @@ fn refresh_eye(
     view: &mut CameraView,
     owner: &mut ForestRuntime,
     bindings: &ResidentBindings<'_>,
+    bands: HlodDistanceBands,
     frame: u32,
     generation: &mut u64,
     commands: &mut Commands,
@@ -1072,6 +1100,24 @@ fn refresh_eye(
                 frame, coverage_frame = ?installed.pending.packet.coverage_frame(),
                 "forest runtime authoritative regional coverage acquired");
         }
+        let prepared = installed.pending.cut();
+        root.near_stock = installed.authoritative
+            && root
+                .canonical
+                .as_ref()
+                .and_then(|root| root.footprint.as_ref())
+                .is_some_and(|footprint| {
+                    prepared.models().iter().any(|model| {
+                        model.regional_product().is_some()
+                            && model.intersects(&view.frustum)
+                            && !footprint.allows_coarse_fallback(
+                                model.node,
+                                view.position.to_array(),
+                                bands,
+                            )
+                    })
+                });
+        owner.need_stock(prepared.scope(), root.near_stock);
         if let Some(receipt) = installed.report.lock().unwrap().take() {
             let phase_cost = receipt.phase_cost;
             let canonical = receipt.canonical.clone();
@@ -1080,6 +1126,7 @@ fn refresh_eye(
                 info!(camera = ?view.camera, root = ?installed.pending.cut().scope().root, ?phase_cost,
                     covered_rows = installed.pending.cut().covered_rows(),
                     regional_rows = installed.pending.cut().regional_rows(),
+                    models = ?installed.pending.cut().models().iter().map(|model| model.node).collect::<Vec<_>>(),
                     source_generation = installed.pending.cut().scope().tier.request.source_generation,
                     residual = installed.pending.cut().residual().len(), reflected = view.optics.is_some(),
                     "forest runtime whole cut physically applied");
@@ -1292,40 +1339,6 @@ fn select_eye(
                 })
                 .map(|item| (item.intent, item.node)),
         );
-        let too_coarse = root
-            .installed
-            .as_ref()
-            .filter(|cut| cut.authoritative)
-            .is_some_and(|cut| {
-                cut.pending.cut().models().iter().any(|model| {
-                    model.regional_product().is_some()
-                        && !footprint.allows_coarse_fallback(
-                            model.node,
-                            view.position.to_array(),
-                            *bands,
-                        )
-                })
-            });
-        owner.need_stock(scope, too_coarse);
-        if too_coarse
-            && !matches!(choice.decision, ForestFrontierDecision::Apply(_))
-            && let Some(incumbent) = &root.installed
-            && incumbent
-                .pending
-                .cut()
-                .stock_ready_for_view(bindings.stream, &view.frustum)
-        {
-            debug!(root = ?scope.root, camera = ?view.camera, position = ?view.position,
-                "forest runtime restored near stock while regional refinement prepares");
-            detach(
-                root,
-                view.cut.as_mut().unwrap(),
-                view.selections.as_mut().unwrap(),
-                owner,
-                commands,
-            );
-            continue;
-        }
         if let ForestFrontierDecision::Apply(next) = choice.decision {
             let has_proxy = next.entries().iter().any(|entry| matches!(entry,
                 ForestFrontierEntry::Drawable(draw) if draw.member.kind == ForestFrontierKind::Proxy
@@ -1380,6 +1393,32 @@ fn select_eye(
     }
 }
 
+fn restore_near_stock(
+    eye: &mut EyeRoots,
+    view: &mut CameraView,
+    owner: &mut ForestRuntime,
+    stream: &Stream,
+    commands: &mut Commands,
+) {
+    for root in eye.roots.values_mut().filter(|root| root.near_stock) {
+        let Some(incumbent) = root.installed.as_ref() else {
+            continue;
+        };
+        if !stock_ready(incumbent, stream, &view.frustum) {
+            continue;
+        }
+        debug!(root = ?incumbent.pending.cut().scope().root, camera = ?view.camera, position = ?view.position,
+            "forest runtime restored near stock while regional refinement prepares");
+        detach(
+            root,
+            view.cut.as_mut().unwrap(),
+            view.selections.as_mut().unwrap(),
+            owner,
+            commands,
+        );
+    }
+}
+
 fn stock_ready(cut: &Attachment, stream: &Stream, frustum: &Frustum) -> bool {
     let prepared = cut.pending.cut();
     if cut.authoritative {
@@ -1410,18 +1449,27 @@ fn install_one(
 ) -> bool {
     for root in eye.roots.values_mut() {
         let Some(incoming) = root.incoming.clone() else {
+            root.prepared = None;
             continue;
         };
         let Some(basis) = root.canonical.as_ref().and_then(|root| root.basis()) else {
             continue;
         };
         let allow_absent = view.optics.is_none() && stock_control.is_none();
-        let Some(prepared) = owner
-            .compose(incoming, tiers, basis, stream, allow_absent)
-            .map(Arc::new)
-        else {
+        let prepared = root.prepared.take().filter(|prepared| {
+            prepared.frontier().same_members(&incoming)
+                && prepared.same_models(&incoming)
+                && prepared.current(stream)
+        });
+        let newly_prepared = prepared.is_none();
+        let Some(prepared) = prepared.or_else(|| {
+            owner
+                .compose(incoming, tiers, basis, stream, allow_absent)
+                .map(Arc::new)
+        }) else {
             continue;
         };
+        root.prepared = Some(prepared.clone());
         let grazing = if !prepared.is_regional()
             && prepared
                 .models()
@@ -1445,6 +1493,11 @@ fn install_one(
                 // The ordinary stock path is the transition bridge while the
                 // incoming packet establishes independent physical readiness.
                 if !stock_ready(outgoing, stream, &view.frustum) {
+                    if newly_prepared {
+                        debug!(root = ?prepared.scope().root, camera = ?view.camera, position = ?view.position,
+                            outgoing_regional = outgoing.pending.cut().is_regional(), incoming_regional = prepared.is_regional(),
+                            "forest runtime waiting for stock bridge");
+                    }
                     owner.need_stock(outgoing.pending.cut().scope(), true);
                     continue;
                 }
@@ -1470,6 +1523,7 @@ fn install_one(
                     preview.request(cut, root.key, frame);
                     root.preview = Some(Arc::new(preview));
                     root.incoming = None;
+                    root.prepared = None;
                     return true;
                 }
                 continue;
@@ -1524,6 +1578,8 @@ fn install_one(
         owner.nominate(&pending);
         root.declared_stock = prepared.stock().iter().copied().collect();
         root.incoming = None;
+        root.prepared = None;
+        root.near_stock = false;
         root.clipped_aliases = false;
         if authoritative {
             debug!(root = ?prepared.scope().root, camera = ?view.camera, position = ?view.position,
@@ -1779,6 +1835,8 @@ fn detach(
         }
     }
     root.incoming = None;
+    root.prepared = None;
+    root.near_stock = false;
     root.distance_frontier = None;
     root.canonical = None;
     root.declared_stock.clear();

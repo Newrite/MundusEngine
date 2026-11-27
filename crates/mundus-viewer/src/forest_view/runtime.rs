@@ -184,7 +184,7 @@ impl ForestRuntime {
 
     /// Stage only an incoming complete CPU/runtime frontier. On pending work
     /// the previous applied cut remains intact in its own independently pinned
-    /// slot. The caller can advance a union of demand one proof at a time.
+    /// slot. Renew installed stock rosters before evaluating their physical handoff.
     pub(super) fn prepare_sources<'a>(
         &mut self,
         incoming: impl IntoIterator<Item = (&'a ForestFrontier<PreparedMember>, bool)>,
@@ -211,15 +211,21 @@ impl ForestRuntime {
         }
         let mut requested = preferred.clone();
         requested.extend(directional);
-        for cut in self.active.values() {
+        let mut installed = BTreeMap::new();
+        for cut in self
+            .active
+            .values()
+            .filter(|cut| same_tiers(cut.cut.scope(), tiers))
+        {
             self.source.share(&cut.cut.roster);
-            cut.cut.roster.retain_packed(&mut packed);
+            cut.cut.roster.retain_packed(&mut installed);
         }
         self.source.advance(
             &requested,
             &shadow_leads,
             &preferred,
             &packed,
+            &installed,
             tiers,
             stream,
         )
@@ -274,7 +280,7 @@ impl ForestRuntime {
         }))
     }
 
-    pub(super) fn admit_source(&mut self, completed: CompletedProof, stream: &mut Stream) -> bool {
+    pub(super) fn admit_source(&mut self, completed: CompletedProof, stream: &Stream) -> bool {
         self.source.publish(completed, stream)
     }
 
