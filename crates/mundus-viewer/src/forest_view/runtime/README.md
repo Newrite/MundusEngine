@@ -9,6 +9,10 @@ request continues. Packed placement authority certifies the product's canonical
 donor runs and reconciles whole draws for whichever stock pages have published.
 An unpublished page contributes logical coverage with no render entities. When
 its stock roster changes, a successor can reuse the same verified alias backing.
+Packed and strict stock proofs share the source preparation allowance. Stock
+classification is resumable by published shard. A completed proof is shared
+across regional candidates while its canonical slab and page roots are current.
+The renderer can withdraw stale physical coverage while a new roster is pending.
 
 The renderer grants coverage after checking the current mesh slices, model
 storage, deferred material and pipeline. It records physical submission

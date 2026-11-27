@@ -730,11 +730,14 @@ fn update(
                     &input.index,
                 );
             }
-            let requested = driver
-                .eyes
-                .iter()
-                .flat_map(|eye| eye.roots.values())
-                .filter_map(|root| root.incoming.as_deref());
+            let requested = driver.eyes.iter().zip(&views).flat_map(|(eye, view)| {
+                let allow_absent = view
+                    .as_ref()
+                    .is_some_and(|view| view.optics.is_none() && driver.stock_control.is_none());
+                eye.roots
+                    .values()
+                    .filter_map(move |root| Some((root.incoming.as_deref()?, allow_absent)))
+            });
             let preferred_shadows =
                 shadow_progress
                     .as_ref()

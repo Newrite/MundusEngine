@@ -341,6 +341,10 @@ impl Stream {
         .map(ForestSourcePartitionBuild::with_canonical_rows)
     }
 
+    pub(crate) fn can_prepare_packed_forest_stock(&self, source: &Arc<PlacementPages>) -> bool {
+        self.static_mesh_batch_deferred && self.forest_leaf_bases(source).is_some()
+    }
+
     fn begin_forest_source_partition_with(
         &self,
         input: ForestSourceInput<'_>,
