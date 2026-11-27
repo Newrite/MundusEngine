@@ -6,5 +6,12 @@
 - [cook.rs](cook.rs) assembles authenticated CPU tier plans and slabs using the cooker.
 - [regional.rs](regional.rs) streams standalone canopy catalogues and shadow meshes under the shared memory budget. Current C3 receivers drive selection. Packed page admission and retirement update the stock ownership roster by page. Host pressure can release upload payloads while their GPU mesh stays resident. GPU pressure withdraws regional backing before extraction can pin it, allowing the same-frame stock repair to restore coverage.
 - [canopy.rs](canopy.rs) reuses prewarmed canopy products and fits missing regions from published tiers when the standalone catalogue is unavailable.
+- [visual.rs](visual.rs) prepares regional color meshes from the checked tier
+  roster. Workers use shipped products or a private content-addressed cache and
+  build misses against the same source. Source generations govern publication.
+  The ordinary mesh allocator confirms slices before a product can be offered for
+  a render cut. Valid backing can survive view changes and be reauthorized after
+  Undo. Under pressure, the mesh owner revokes coverage eligibility and retires
+  reservations after the last render reference and the submission fence.
 
 [Forest discovery](../forest_discovery/README.md) supplies demand. [Forest views](../forest_view/README.md) decide whether to consume prepared products.

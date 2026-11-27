@@ -1,20 +1,25 @@
 //! Shared CPU preparation of one current forest tier window.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicU64};
 
+use bevy::prelude::Entity;
 use mundus_cook::hlod::forest_packets::{self, ForestPacketPolicy};
 use mundus_cook::hlod::forest_tiers::{
     ForestTierPolicy, ForestTierProgress, ForestTierReport, ForestTierWork,
 };
+use mundus_vfs::Vfs;
 use mundus_world::hlod::donors::DonorResolver;
 use mundus_world::hlod::forest_canopy::{FOREST_CANOPY_RECIPE_KEY, ForestCanopyProxy};
+use mundus_world::hlod::forest_geometry::ForestGeometry;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
-use mundus_world::hlod::node_packet::tier::NodeTierSlab;
+use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
 use mundus_world::hlod::service::HlodProductService;
 use mundus_world::hlod::{HlodNode, HlodRequest};
 use mundus_world::{PlacementPages, WorldError};
+
+use super::CurrentForestTiers;
 
 pub(crate) struct Window<'a> {
     pub(crate) policy: &'a ForestTierPolicy,
@@ -30,8 +35,113 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    #[cfg(test)]
     pub(crate) fn into_report(self) -> (ForestTierReport, u64) {
         (self.report, self.slabs.source_placement_bytes)
+    }
+
+    pub(crate) fn source_placement_bytes(&self) -> u64 {
+        self.slabs.source_placement_bytes
+    }
+}
+
+/// The current editor demand owns only its prepared root plans. Shared slab
+/// handles are assembled once per publication, then borrowed by frame selection.
+#[derive(Default)]
+pub(crate) struct EditorWindows {
+    roots: Vec<HlodNode>,
+    geometry: Option<Arc<ForestGeometry>>,
+    plans: BTreeMap<HlodNode, NodeTierPlan>,
+    slabs: BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+    canopies: BTreeMap<HlodNode, Arc<ForestCanopyProxy>>,
+    bytes: BTreeMap<HlodNode, u64>,
+    working_bytes: u64,
+}
+
+impl EditorWindows {
+    pub(crate) fn contains(&self, node: HlodNode) -> bool {
+        self.bytes.contains_key(&node)
+    }
+
+    pub(crate) fn insert(&mut self, root: HlodNode, prepared: Prepared) -> ForestTierReport {
+        let Prepared { report, slabs, .. } = prepared;
+        assert!(!self.contains(root), "one accepted edition per visual root");
+        debug_assert!(
+            self.geometry
+                .as_ref()
+                .is_none_or(|previous| { previous.fingerprint() == report.geometry.fingerprint() })
+        );
+        self.geometry = Some(report.geometry.clone());
+        self.roots.push(root);
+        self.plans.extend(
+            report
+                .plans
+                .iter()
+                .map(|(&node, plan)| (node, plan.clone())),
+        );
+        self.slabs.extend(slabs.by_node);
+        self.bytes.insert(root, slabs.working_bytes);
+        self.working_bytes = self.working_bytes.saturating_add(slabs.working_bytes);
+        report
+    }
+
+    pub(crate) fn retain(&mut self, wanted: &BTreeSet<HlodNode>) {
+        let before = self.roots.len();
+        self.roots.retain(|root| wanted.contains(root));
+        if self.roots.len() == before {
+            return;
+        }
+        self.bytes.retain(|node, _| wanted.contains(node));
+        let retained = |mut node: HlodNode| {
+            while let Some(parent) = node.parent() {
+                node = parent;
+            }
+            wanted.contains(&node)
+        };
+        self.plans.retain(|&node, _| retained(node));
+        self.slabs.retain(|&node, _| retained(node));
+        self.working_bytes = self.bytes.values().copied().sum();
+    }
+
+    pub(crate) fn tiers<'a>(
+        &'a self,
+        room: Entity,
+        authority: [u8; 32],
+        request: HlodRequest,
+        pages: &'a Arc<PlacementPages>,
+        vfs: &'a Arc<Vfs>,
+        lower: &'a ForestPacketPolicy,
+        cache: &'a Path,
+        sequence: &'a Arc<AtomicU64>,
+    ) -> Option<(&'a [HlodNode], CurrentForestTiers<'a>)> {
+        if self.roots.is_empty() {
+            return None;
+        }
+        let geometry = self.geometry.as_ref()?;
+        let (_, world) = pages.source();
+        Some((
+            &self.roots,
+            CurrentForestTiers {
+                space: &pages.space().id,
+                room,
+                source: pages,
+                bases: lower.placement_bases(),
+                max_rows: lower.node_packet_read_grant().max_rows as usize,
+                authority,
+                request,
+                vfs,
+                world,
+                geometry_manifest: geometry.fingerprint(),
+                geometry,
+                spatial: None,
+                plans: &self.plans,
+                slabs: &self.slabs,
+                canopies: &self.canopies,
+                slab_working_bytes: self.working_bytes,
+                cache,
+                editor_sequence: Some(sequence),
+            },
+        ))
     }
 }
 

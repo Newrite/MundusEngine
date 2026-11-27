@@ -10,9 +10,9 @@ use mundus_cook::hlod::forest_packets::ForestPacketPolicy;
 use mundus_cook::hlod::{self, HlodCookReceipt, HlodCookRecipe, PreparedHlodCook};
 use mundus_vfs::Vfs;
 use mundus_world::hlod::HlodRequest;
-use mundus_world::hlod::service::{HlodProductTarget, HlodPublicationGrant};
 #[cfg(test)]
 use mundus_world::hlod::service::HlodPublished;
+use mundus_world::hlod::service::{HlodProductTarget, HlodPublicationGrant};
 use mundus_world::{PlacementPages, ResolvedPlacements, WorldEditor};
 
 mod forest;
@@ -131,7 +131,9 @@ impl Rebuild {
             return None;
         }
         let pages = self.pages.as_ref()?;
-        let (policy, output, grant) = self.forest.as_ref()?
+        let (policy, output, grant) = self
+            .forest
+            .as_ref()?
             .canopy_store(self.verified.as_ref()?.forest_tiers.as_deref()?);
         Some(RegionalCanopySource {
             pages,
@@ -141,6 +143,41 @@ impl Rebuild {
             request,
             sequence: &self.sequence,
         })
+    }
+
+    pub(super) fn request_visual_forest_roots(
+        &mut self,
+        roots: impl IntoIterator<Item = mundus_world::hlod::HlodNode>,
+    ) {
+        if let Some(forest) = &mut self.forest {
+            forest.request_visual_roots(roots);
+        }
+    }
+
+    pub(super) fn configure_forest_source(&self, stream: &mut crate::stream::Stream) {
+        if let Some(forest) = &self.forest {
+            forest.configure_forest_source(self.space(), stream);
+        }
+    }
+
+    pub(super) fn with_current_visual_forest<T>(
+        &self,
+        world: &WorldEditor,
+        room: Entity,
+        visit: impl FnOnce(
+            &[mundus_world::hlod::HlodNode],
+            crate::forest_tier_startup::CurrentForestTiers<'_>,
+            &Arc<AtomicU64>,
+        ) -> T,
+    ) -> Option<T> {
+        let source = self.current_canopy(world)?;
+        let (roots, tiers) = self.forest.as_ref()?.current_visual(
+            source.request,
+            source.pages,
+            source.sequence,
+            room,
+        )?;
+        Some(visit(roots, tiers, source.sequence))
     }
 
     pub(super) fn status(&self) -> &str {

@@ -52,6 +52,16 @@ The direct view supplies CPU-managed instance ranges and authored LOD
 overrides. Stock GPU indirect preprocessing uses a different instance stream
 and cannot substitute for those owners by changing the camera flag alone.
 
+The main color lease checks a regional product's canonical source cover
+when the packet is built. Its physical bindings carry independent model row counts.
+The renderer stages the handoff only after checking indexed geometry, materials,
+pipelines and the current stock fallback. A physical draw receipt permits
+early source omission on subsequent frames. Invalidation restores the eye's
+stock candidates before extraction. Directional, local-light and reflected
+color retain separate coverage. The G-buffer diagnostic logs active
+`jobs` and `dispatched_jobs` for the static GPU scene, including disabled slots
+inside dispatched run spans in the latter count.
+
 ## Exterior renderers and allocator
 
 | Crate and source | Local contract | Verification when changing the fork |

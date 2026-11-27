@@ -17,7 +17,7 @@ use mundus_world::hlod::node_packet::tier::{
     NodeTierDraw, NodeTierPayload, NodeTierPlan, NodeTierSlab,
 };
 use mundus_world::hlod::{HlodLevel, HlodNode};
-use mundus_world::{BaseAlpha, TextureFormat, WorldError};
+use mundus_world::{BaseAlpha, MeshGeometry, TextureFormat, WorldError};
 
 use super::{invalid, io};
 
@@ -264,7 +264,15 @@ impl<'a> VisualForestInput<'a> {
     }
 
     pub fn working_bytes(&self) -> Result<u64, WorldError> {
-        let donor_bytes = self.draws.iter().try_fold(0u64, |total, source| {
+        self.donor_working_bytes()?
+            .checked_add(visual_forest_working_bytes(self.node, self.rows))
+            .ok_or_else(|| invalid("visual forest construction memory overflow"))
+    }
+
+    fn donor_working_bytes(&self) -> Result<u64, WorldError> {
+        let mut retained = 0u64;
+        let mut scratch = 0u64;
+        for source in &self.draws {
             let (range, body) = mesh_range(source)?;
             let bytes = range.end - range.start;
             let read = read_memory(range, body.len)?;
@@ -272,14 +280,20 @@ impl<'a> VisualForestInput<'a> {
                 .map(|(_, range, body)| read_memory(range, body.len))
                 .transpose()?
                 .unwrap_or_default();
-            total
-                .checked_add(read.max(albedo))
-                .and_then(|n| n.checked_add(bytes))
-                .ok_or_else(|| invalid("visual forest donor memory overflow"))
-        })?;
-        donor_bytes
-            .checked_add(visual_forest_working_bytes(self.node, self.rows))
-            .ok_or_else(|| invalid("visual forest construction memory overflow"))
+            retained = retained
+                .checked_add(bytes)
+                .and_then(|n| n.checked_add(size_of::<(MeshGeometry, [f32; 3])>() as u64))
+                .and_then(|n| {
+                    n.checked_add(
+                        (source.draw.runs.len() * size_of::<VisualForestDonor<'_>>()) as u64,
+                    )
+                })
+                .ok_or_else(|| invalid("visual forest donor memory overflow"))?;
+            scratch = scratch.max(read).max(albedo);
+        }
+        retained
+            .checked_add(scratch)
+            .ok_or_else(|| invalid("visual forest donor memory overflow"))
     }
 
     pub fn build(
@@ -288,11 +302,8 @@ impl<'a> VisualForestInput<'a> {
         working_bytes: u64,
         current: impl Fn() -> bool,
     ) -> Result<Option<VisualForestMesh>, WorldError> {
-        require_grant(
-            "visual forest construction",
-            self.working_bytes()?,
-            working_bytes,
-        )?;
+        let donor_bytes = self.donor_working_bytes()?;
+        require_grant("visual forest construction", donor_bytes, working_bytes)?;
         let mut geometry = Vec::with_capacity(self.draws.len());
         for source in &self.draws {
             if !current() {
@@ -302,25 +313,42 @@ impl<'a> VisualForestInput<'a> {
             let mesh = &source.asset.mesh;
             let bytes = read_donor(vfs, &mesh.key, range, fingerprint)?;
             let mesh = mesh.decode_lod(source.draw.binding.variant_lod as usize, &bytes)?;
+            drop(bytes);
             geometry.push((mesh, donor_color(vfs, source.asset)?));
         }
-        let donors = self
-            .draws
-            .iter()
-            .zip(&geometry)
-            .flat_map(|(source, (mesh, color))| {
-                source.draw.runs.iter().map(|run| {
-                    let packet = self.slabs[run.slab as usize].packet();
-                    VisualForestDonor {
-                        mesh,
-                        color: *color,
-                        poses: &packet.poses()[run.rows.start as usize..run.rows.end as usize],
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        let geometry_grant = visual_forest_working_bytes(self.node, self.rows);
-        let product = build_visual_forest(self.node, &donors, geometry_grant, current)?;
+        let mut donors =
+            Vec::with_capacity(self.draws.iter().map(|source| source.draw.runs.len()).sum());
+        donors.extend(
+            self.draws
+                .iter()
+                .zip(&geometry)
+                .flat_map(|(source, (mesh, color))| {
+                    source.draw.runs.iter().map(|run| {
+                        let packet = self.slabs[run.slab as usize].packet();
+                        VisualForestDonor {
+                            mesh,
+                            color: *color,
+                            poses: &packet.poses()[run.rows.start as usize..run.rows.end as usize],
+                        }
+                    })
+                }),
+        );
+        let geometry_grant = working_bytes - donor_bytes;
+        let product =
+            build_visual_forest(self.node, &donors, geometry_grant, current).map_err(|error| {
+                match error {
+                    WorldError::ReadGrant {
+                        key,
+                        required_bytes,
+                        ..
+                    } => WorldError::ReadGrant {
+                        key,
+                        required_bytes: required_bytes.saturating_add(donor_bytes),
+                        available_bytes: working_bytes,
+                    },
+                    error => error,
+                }
+            })?;
         Ok(product.filter(|product| (product.geometry.indices.len() as u64) < self.indices))
     }
 }

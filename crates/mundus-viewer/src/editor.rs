@@ -185,6 +185,35 @@ impl Editor {
         self.hlod.as_ref()?.current_canopy(&self.world)
     }
 
+    pub(crate) fn request_visual_forest_roots(
+        &mut self,
+        roots: impl IntoIterator<Item = mundus_world::hlod::HlodNode>,
+    ) {
+        if let Some(rebuild) = &mut self.hlod {
+            rebuild.request_visual_forest_roots(roots);
+        }
+    }
+
+    pub(crate) fn configure_forest_source(&self, stream: &mut Stream) {
+        if let Some(rebuild) = &self.hlod {
+            rebuild.configure_forest_source(stream);
+        }
+    }
+
+    pub(crate) fn with_current_visual_forest<T>(
+        &self,
+        room: Entity,
+        visit: impl FnOnce(
+            &[mundus_world::hlod::HlodNode],
+            crate::forest_tier_startup::CurrentForestTiers<'_>,
+            &Arc<std::sync::atomic::AtomicU64>,
+        ) -> T,
+    ) -> Option<T> {
+        self.hlod
+            .as_ref()?
+            .with_current_visual_forest(&self.world, room, visit)
+    }
+
     pub fn new(world: WorldEditor, directory: PathBuf) -> Self {
         Self {
             world,

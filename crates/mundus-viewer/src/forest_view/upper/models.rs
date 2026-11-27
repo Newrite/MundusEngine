@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::{
     Arc,
@@ -20,7 +21,7 @@ use bevy::{
     pbr::{
         ForestDirectionalAlpha, ForestDirectionalModel, OpaqueShadowSource,
         PrepareStaticMeshInstances, StaticMeshCanonicalRows, StaticMeshInstanceBuffers,
-        StaticMeshInstanceRange, StaticMeshInstances,
+        StaticMeshInstanceRange, StaticMeshInstances, StaticMeshRegionalBinding,
     },
     prelude::*,
     render::{
@@ -38,7 +39,10 @@ use mundus_world::{
     hlod::{HlodNode, node_packet::tier::NodeTierBinding},
 };
 
-use crate::{geometry::MeshStream, stream::Stream, texture::TextureStream};
+use crate::{
+    forest_tier_startup::visual::ReadyProduct, geometry::MeshStream, stream::Stream,
+    texture::TextureStream,
+};
 
 use super::{
     BindingMesh, Draw, ForestSpatialPrefetch, ForestTierScope, Layout, Material, UpperLayouts,
@@ -71,7 +75,7 @@ pub(in crate::forest_view) struct ModelAllocation {
     bounds: Bounds,
     range: StaticMeshInstanceRange,
     mesh: Handle<Mesh>,
-    binding: BindingMesh,
+    binding: ModelMesh,
     authored_binding: u64,
     material: Handle<StandardMaterial>,
     recipe: Material,
@@ -82,11 +86,27 @@ pub(in crate::forest_view) struct ModelAllocation {
     _reservation: crate::memory::Lease,
 }
 
+enum ModelMesh {
+    Authored(BindingMesh),
+    Regional(Arc<ReadyProduct>),
+}
+
 impl Deref for Model {
     type Target = ModelAllocation;
 
     fn deref(&self) -> &Self::Target {
         &self.allocation
+    }
+}
+
+impl Model {
+    pub(in crate::forest_view) fn regional_binding(&self) -> Option<StaticMeshRegionalBinding> {
+        Some(StaticMeshRegionalBinding {
+            representative: self.representative.into(),
+            mesh: self.mesh.id(),
+            material: self.material.id(),
+            instance_rows: NonZeroU32::new(self.rows)?,
+        })
     }
 }
 
@@ -180,9 +200,19 @@ impl ModelAllocation {
     }
 
     pub(in crate::forest_view) fn mesh_current(&self, geometry: &MeshStream) -> bool {
-        self.binding
-            .confirmed(geometry)
-            .is_some_and(|mesh| mesh.id() == self.mesh.id())
+        match &self.binding {
+            ModelMesh::Authored(binding) => binding
+                .confirmed(geometry)
+                .is_some_and(|mesh| mesh.id() == self.mesh.id()),
+            ModelMesh::Regional(product) => product.current(),
+        }
+    }
+
+    pub(in crate::forest_view) fn regional_product(&self) -> Option<&ReadyProduct> {
+        match &self.binding {
+            ModelMesh::Regional(product) => Some(product),
+            ModelMesh::Authored(_) => None,
+        }
     }
 
     pub(in crate::forest_view) fn inside(
@@ -190,6 +220,16 @@ impl ModelAllocation {
         frustum: &bevy::camera::primitives::Frustum,
     ) -> bool {
         frustum.contains_aabb_identity(&Aabb::from_min_max(
+            Vec3::from_array(self.bounds.min),
+            Vec3::from_array(self.bounds.max),
+        ))
+    }
+
+    pub(in crate::forest_view) fn intersects(
+        &self,
+        frustum: &bevy::camera::primitives::Frustum,
+    ) -> bool {
+        frustum.intersects_obb_identity(&Aabb::from_min_max(
             Vec3::from_array(self.bounds.min),
             Vec3::from_array(self.bounds.max),
         ))
@@ -226,22 +266,24 @@ impl ModelAllocation {
         range: StaticMeshInstanceRange,
         commands: &mut Commands,
     ) -> Model {
-        let representative = commands
-            .spawn((
-                ChildOf(self.room),
-                Transform::IDENTITY,
-                Visibility::Hidden,
-                layers.clone(),
-                Aabb::from_min_max(
-                    Vec3::from_array(self.bounds.min),
-                    Vec3::from_array(self.bounds.max),
-                ),
-                Mesh3d(self.mesh.clone()),
-                MeshMaterial3d(self.material.clone()),
-                ListedVisibilityCandidate,
-                range,
-            ))
-            .id();
+        let mut representative = commands.spawn((
+            ChildOf(self.room),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            layers.clone(),
+            Aabb::from_min_max(
+                Vec3::from_array(self.bounds.min),
+                Vec3::from_array(self.bounds.max),
+            ),
+            Mesh3d(self.mesh.clone()),
+            MeshMaterial3d(self.material.clone()),
+            ListedVisibilityCandidate,
+            range,
+        ));
+        if self.regional_product().is_some() {
+            representative.insert(NotShadowCaster);
+        }
+        let representative = representative.id();
         Model {
             representative,
             eye,
@@ -467,30 +509,140 @@ pub(in crate::forest_view) fn stage_allocation(
     device: &RenderDevice,
     commands: &mut Commands,
 ) -> Option<Arc<ModelAllocation>> {
-    let indices_per_instance = identity.indices.get();
-    if draw.rows == 0 || draw.rows > StaticMeshInstances::capacity(device) {
+    let mut hash = DefaultHasher::new();
+    (
+        &identity.mesh,
+        identity.variant_lod,
+        identity.mesh_body.digest,
+        identity.material,
+    )
+        .hash(&mut hash);
+    stage_model(
+        ModelSetup {
+            room,
+            node: layout.node,
+            bounds: draw.bounds,
+            rows: draw.rows,
+            indices_per_instance: identity.indices.get(),
+            mesh,
+            binding: ModelMesh::Authored(draw.mesh.clone()),
+            authored_binding: hash.finish(),
+            material,
+            recipe: draw.material,
+            parent_only,
+            canonical,
+        },
+        stream,
+        device,
+        commands,
+        |packed| {
+            for run in draw.runs.values() {
+                if run.binding_rows.start as usize != packed.len() {
+                    return None;
+                }
+                packed.extend(
+                    run.poses(&layout.slabs)
+                        .iter()
+                        .map(|&pose| crate::transform(pose).compute_affine()),
+                );
+                if run.binding_rows.end as usize != packed.len() {
+                    return None;
+                }
+            }
+            Some(())
+        },
+    )
+}
+
+pub(in crate::forest_view) fn stage_regional_allocation(
+    node: HlodNode,
+    product: Arc<ReadyProduct>,
+    room: Entity,
+    stream: &mut Stream,
+    device: &RenderDevice,
+    commands: &mut Commands,
+) -> Option<Arc<ModelAllocation>> {
+    let origin = product.origin;
+    let bounds = Bounds {
+        min: std::array::from_fn(|i| origin[i] + product.bounds.min[i]),
+        max: std::array::from_fn(|i| origin[i] + product.bounds.max[i]),
+    };
+    stage_model(
+        ModelSetup {
+            room,
+            node,
+            bounds,
+            rows: 1,
+            indices_per_instance: product.index_count.get(),
+            mesh: product.mesh.clone(),
+            material: product.material.clone(),
+            recipe: Material {
+                color: [1.; 3],
+                alpha: BaseAlpha::Opaque {},
+                textures: Default::default(),
+            },
+            binding: ModelMesh::Regional(product),
+            authored_binding: 0,
+            parent_only: true,
+            canonical: None,
+        },
+        stream,
+        device,
+        commands,
+        |packed| {
+            packed.push(Affine3A::from_translation(Vec3::from_array(origin)));
+            Some(())
+        },
+    )
+}
+
+struct ModelSetup {
+    room: Entity,
+    node: HlodNode,
+    bounds: Bounds,
+    rows: u32,
+    indices_per_instance: u32,
+    mesh: Handle<Mesh>,
+    binding: ModelMesh,
+    authored_binding: u64,
+    material: Handle<StandardMaterial>,
+    recipe: Material,
+    parent_only: bool,
+    canonical: Option<StaticMeshCanonicalRows>,
+}
+
+fn stage_model(
+    setup: ModelSetup,
+    stream: &mut Stream,
+    device: &RenderDevice,
+    commands: &mut Commands,
+    pack: impl FnOnce(&mut Vec<Affine3A>) -> Option<()>,
+) -> Option<Arc<ModelAllocation>> {
+    let ModelSetup {
+        room,
+        node,
+        bounds,
+        rows,
+        indices_per_instance,
+        mesh,
+        binding,
+        authored_binding,
+        material,
+        recipe,
+        parent_only,
+        canonical,
+    } = setup;
+    if rows == 0 || rows > StaticMeshInstances::capacity(device) {
         return None;
     }
-    let pose_bytes = u64::from(draw.rows) * size_of::<Affine3A>() as u64;
-    let page = stream.reserve_forest_model_page(draw.rows)?;
+    let pose_bytes = u64::from(rows) * size_of::<Affine3A>() as u64;
+    let page = stream.reserve_forest_model_page(rows)?;
     let gpu_bytes = page.bytes();
     // The stock owner retains one packed affine allocation for a later binding rewrite.
     let mut reservation = stream.reserve_forest_host(pose_bytes.checked_mul(2)?)?;
-    let mut packed = Vec::with_capacity(draw.rows as usize);
-    for run in draw.runs.values() {
-        if run.binding_rows.start as usize != packed.len() {
-            return None;
-        }
-        packed.extend(
-            run.poses(&layout.slabs)
-                .iter()
-                .map(|&pose| crate::transform(pose).compute_affine()),
-        );
-        if run.binding_rows.end as usize != packed.len() {
-            return None;
-        }
-    }
-    if packed.len() != draw.rows as usize {
+    let mut packed = Vec::with_capacity(rows as usize);
+    pack(&mut packed)?;
+    if packed.len() != rows as usize {
         return None;
     }
     let instances = StaticMeshInstances::new(packed.into())?.with_reserved_page(page)?;
@@ -502,7 +654,7 @@ pub(in crate::forest_view) fn stage_allocation(
         &instances,
         mesh.id(),
         material.id(),
-        0..draw.rows,
+        0..rows,
     )
     .and_then(|range| match canonical {
         Some(rows) => range.with_canonical_rows(rows),
@@ -526,26 +678,18 @@ pub(in crate::forest_view) fn stage_allocation(
         instances,
         NotShadowCaster,
     ));
-    let mut hash = DefaultHasher::new();
-    (
-        &identity.mesh,
-        identity.variant_lod,
-        identity.mesh_body.digest,
-        identity.material,
-    )
-        .hash(&mut hash);
     Some(Arc::new(ModelAllocation {
         storage,
         room,
-        node: layout.node,
-        bounds: draw.bounds,
+        node,
+        bounds,
         range,
         mesh,
-        binding: draw.mesh.clone(),
-        authored_binding: hash.finish(),
+        binding,
+        authored_binding,
         material,
-        recipe: draw.material,
-        rows: draw.rows,
+        recipe,
+        rows,
         indices_per_instance,
         pose_bytes,
         gpu_bytes,

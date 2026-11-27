@@ -177,6 +177,78 @@ fn bases(base: &str) -> GroupPlacementBases {
 }
 
 #[test]
+fn editor_uses_verified_packet_rows_with_live_page_ownership_until_sequence_changes() {
+    use crate::stream::placement_pages::prepare_authoring;
+
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let mut scene = fixture.source.read_metadata().unwrap();
+    scene.placements = fixture.source.read_page(fixture.page).unwrap();
+    let index = fixture.app.world().resource::<SceneIndex>();
+    let mut authored = PageRoom::new(
+        prepare_authoring(
+            &scene,
+            fixture.source.space(),
+            &index.0,
+            &index.2,
+            Some(Arc::new(fixture.bases.clone())),
+        )
+        .unwrap(),
+    );
+    let sequence = Arc::new(AtomicU64::new(REQUEST.sequence));
+    let room = {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        let room = stream.resident.get_mut(&fixture.source.space().id).unwrap();
+        authored.resident = std::mem::take(&mut room.pages.as_mut().unwrap().resident);
+        room.pages = Some(authored);
+        let root = room.root;
+        assert!(stream.set_editor_forest_source(
+            fixture.source.clone(),
+            AUTHORITY,
+            REQUEST,
+            sequence.clone(),
+        ));
+        root
+    };
+    assert!(fixture.stream().forest_coverage_source_current(
+        room,
+        &fixture.source,
+        AUTHORITY,
+        REQUEST,
+    ));
+    let packet = fixture.packet(&fixture.bases);
+    let mut build = fixture
+        .begin(packet.clone(), ForestSourceCoverage::Parent, 4)
+        .unwrap()
+        .with_canonical_rows();
+    assert_eq!(
+        build.advance(fixture.stream(), REQUEST, 4).unwrap(),
+        ForestSourceStep::Ready
+    );
+    let partition = build
+        .finish(fixture.stream(), REQUEST)
+        .unwrap()
+        .partition
+        .unwrap();
+    let authored_rows: u32 = partition
+        .canonical_draws(fixture.stream(), REQUEST)
+        .unwrap()
+        .flat_map(|draw| draw.rows)
+        .map(|span| span.end - span.start)
+        .sum();
+    assert_eq!(authored_rows as usize, packet.members().len());
+
+    sequence.fetch_add(1, Ordering::Release);
+    assert!(!fixture.stream().forest_coverage_source_current(
+        room,
+        &fixture.source,
+        AUTHORITY,
+        REQUEST,
+    ));
+    assert!(!partition.is_current(fixture.stream(), REQUEST));
+}
+
+#[test]
 fn authored_singleton_scope_uses_deferred_only_for_covered_rigid_members() {
     let mut fixture = Fixture::new();
     let parent = HlodNode::new(HlodLevel::Cell256, fixture.page.cell).unwrap();

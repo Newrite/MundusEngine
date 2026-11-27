@@ -656,6 +656,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         plugins.disable::<bevy::anti_alias::dlss::DlssInitPlugin>()
     };
     let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
+    if let Some(editor) = &author {
+        editor.configure_forest_source(&mut stream);
+    }
     // Offline atlas export and certified cooked restores qualify the complete caster domain.
     stream.require_all_placement_pages = shadow_atlas_export.is_some()
         || settings
@@ -837,6 +840,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         forest_view::runtime::install(&mut app);
         forest_tier_startup::regional::install(&mut app)?;
     } else if hlod_editor_base.is_some() {
+        forest_view::runtime::install(&mut app);
         forest_tier_startup::regional::install(&mut app)?;
     }
     stream::local_lights::install(&mut app);

@@ -27,8 +27,8 @@ use bevy_camera::visibility::CpuVisibilityScopes;
 pub use coverage::{
     StaticMeshCanonicalRows, StaticMeshCanonicalRun, StaticMeshCoverageBasis,
     StaticMeshCoverageSlab, StaticMeshPromotionCandidate, StaticMeshPromotionCoverage,
-    StaticMeshPromotionPreparation, StaticMeshStockCoverage, StaticMeshStockRoster,
-    StaticMeshSubmittedCover,
+    StaticMeshPromotionPreparation, StaticMeshRegionalBinding, StaticMeshStockCoverage,
+    StaticMeshStockRoster, StaticMeshSubmittedCover,
 };
 pub use cut::{StaticMeshCutScope, StaticMeshPrimaryCut};
 type Address = (Entity, Option<StaticMeshCutScope>);
@@ -53,6 +53,7 @@ struct Membership {
     promotion_delta: bool,
     sources: MainEntityHashSet,
     canonical_stock: Option<StaticMeshStockRoster>,
+    regional: [Option<coverage::RegionalCoverage>; 2],
     overlap: CpuVisibilitySelection,
     proxy_only: CpuVisibilitySelection,
     recovery: bevy_camera::visibility::CpuVisibilityRecovery,
@@ -192,6 +193,7 @@ impl StaticMeshPrimaryPacket {
             authority: Arc::default(),
             sources: members,
             canonical_stock: None,
+            regional: [None, None],
             aliases: aliases.into_boxed_slice(),
             tier_aliases,
             tier_visibility,
@@ -202,11 +204,53 @@ impl StaticMeshPrimaryPacket {
     /// authoring, before sharing this packet with cameras/render systems.
     pub fn with_stock_roster(mut self, roster: StaticMeshStockRoster) -> Option<Self> {
         let p = Arc::get_mut(&mut self.0)?;
-        if !roster.permits(&p.sources) {
+        if !roster.permits(&p.sources) || p.regional.iter().any(Option::is_some) {
             return None;
         }
         p.canonical_stock = Some(roster);
         Some(self)
+    }
+
+    /// Attach a product built from exactly the authoritative stock footprint.
+    /// The caller authenticates the product fingerprint and its dependencies
+    /// against the current world before issuing intent. Its canonical coverage
+    /// describes source members, and its bindings describe physical draw rows.
+    pub fn with_regional_coverage(
+        mut self,
+        frontier: StaticMeshRangeFrontier,
+        product: [u8; 32],
+        covered: &[StaticMeshCanonicalRows],
+        bindings: impl IntoIterator<Item = StaticMeshRegionalBinding>,
+    ) -> Option<Self> {
+        let ids = self.frontier_aliases(frontier)?;
+        let proof = coverage::RegionalCoverage::new(
+            product,
+            self.0.canonical_stock.as_ref()?,
+            covered,
+            ids,
+            bindings,
+        )?;
+        let p = Arc::get_mut(&mut self.0)?;
+        let slot = if p.tier_aliases.is_some() { frontier.slot() } else { 0 };
+        let slot = &mut p.regional[slot];
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(proof);
+        Some(self)
+    }
+
+    /// Fingerprint of the immutable regional product for this frontier.
+    pub fn regional_product(&self, frontier: StaticMeshRangeFrontier) -> Option<[u8; 32]> {
+        self.regional_coverage(frontier).map(|coverage| coverage.product)
+    }
+
+    fn regional_coverage(
+        &self,
+        frontier: StaticMeshRangeFrontier,
+    ) -> Option<&coverage::RegionalCoverage> {
+        let slot = if self.0.tier_aliases.is_some() { frontier.slot() } else { 0 };
+        self.0.regional[slot].as_ref()
     }
 
     /// The owner may extend a newly constructed packet with the lifetime of
@@ -227,6 +271,8 @@ impl StaticMeshPrimaryPacket {
                 (Some(a), Some(b)) => a.same(b),
                 _ => false,
             }
+            || !before.children.is_empty() && old.0.regional[0] != next.regional[0]
+            || !before.parent.is_empty() && old.0.regional[1] != next.regional[1]
             || next.sources != old.0.sources
             || !((before.children.is_empty()
                 && !after.children.is_empty()
@@ -270,6 +316,7 @@ impl StaticMeshPrimaryPacket {
     fn same_tier(&self, other: &Self, tier: StaticMeshRangeFrontier) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
             || self.same_source(other)
+                && self.regional_coverage(tier) == other.regional_coverage(tier)
                 && self
                     .frontier_aliases(tier)
                     .is_some_and(|ids| other.frontier_aliases(tier) == Some(ids))
@@ -1243,6 +1290,19 @@ impl StaticMeshInstanceBuffers {
     /// An exact cloned membership authenticates this transaction across world handoff.
     /// A failed or duplicate commit cannot partially activate a packet.
     pub fn commit_primary_ranges(
+        &mut self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        frontier: StaticMeshRangeFrontier,
+        phases: &StaticMeshPacketPhases,
+    ) -> bool {
+        if packet.regional_coverage(frontier).is_some() {
+            return false;
+        }
+        self.commit_primary_ranges_checked(eye, packet, frontier, phases)
+    }
+
+    fn commit_primary_ranges_checked(
         &mut self,
         eye: Entity,
         packet: &StaticMeshPrimaryPacket,

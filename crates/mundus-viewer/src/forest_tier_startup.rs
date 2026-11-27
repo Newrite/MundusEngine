@@ -1,9 +1,9 @@
 //! Selected-room CPU preparation of authored forest tiers on the shared packet store.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use bevy::prelude::*;
@@ -30,6 +30,7 @@ pub(crate) use canopy::CanopyJobs;
 pub(crate) mod cook;
 pub(crate) mod regional;
 mod requests;
+pub(crate) mod visual;
 use requests::Requests;
 pub(crate) use requests::{
     ForestTierIntent, ForestTierRequest, ForestTierRequestScope, ForestTierWindow,
@@ -102,6 +103,8 @@ pub(crate) struct CurrentForestTiers<'a> {
     pub(crate) slabs: &'a BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     pub(crate) canopies: &'a BTreeMap<HlodNode, Arc<ForestCanopyProxy>>,
     pub(crate) slab_working_bytes: u64,
+    pub(crate) cache: &'a Path,
+    pub(crate) editor_sequence: Option<&'a Arc<AtomicU64>>,
 }
 
 pub(crate) struct ForestCanopyReader {
@@ -156,7 +159,8 @@ impl ForestTierStartup {
             return None;
         };
         let scope = self.request_scope(stream)?;
-        (ready.request == scope.request).then(|| visit(ready.view(&scope, &self.vfs)))
+        (ready.request == scope.request)
+            .then(|| visit(ready.view(&scope, &self.vfs, &self.job.output)))
     }
 }
 
@@ -165,6 +169,7 @@ impl ReadyTiers {
         &'a self,
         scope: &'a ForestTierRequestScope,
         vfs: &'a Arc<Vfs>,
+        cache: &'a Path,
     ) -> CurrentForestTiers<'a> {
         let geometry_manifest = self.geometry.fingerprint();
         CurrentForestTiers {
@@ -194,6 +199,8 @@ impl ReadyTiers {
             slabs: &self.slabs,
             canopies: &self.canopies,
             slab_working_bytes: self.slab_working_bytes,
+            cache,
+            editor_sequence: None,
         }
     }
 }

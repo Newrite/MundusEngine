@@ -10,6 +10,7 @@ use bevy::{
     prelude::{AppExit, Commands, EntityWorldMut, MessageWriter, Vec3, error},
 };
 use mundus_vfs::Vfs;
+use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::{AuthoringSceneRequest, Placement, SpaceScene, WorldIndex};
 use std::{
     fs::File,
@@ -22,7 +23,7 @@ use std::{
 pub(super) mod tests;
 
 pub(super) enum EditorInput {
-    Load(AuthoringSceneRequest),
+    Load(AuthoringSceneRequest, Option<Arc<GroupPlacementBases>>),
     Resident(Vec<Placement>, Option<DrawSnapshot>),
 }
 
@@ -128,7 +129,7 @@ impl DrawSnapshot {
 impl EditorInput {
     pub(super) fn source(&self) -> &'static str {
         match self {
-            Self::Load(_) => "authoring",
+            Self::Load(..) => "authoring",
             Self::Resident(..) => "resident",
         }
     }
@@ -143,7 +144,7 @@ impl EditorInput {
         budget: Option<&crate::rtgi::environment::EnvironmentBudget>,
     ) -> Result<LoadedRoom, String> {
         match self {
-            Self::Load(request) => {
+            Self::Load(request, forest) => {
                 let loaded = request
                     .load(|key| {
                         let bytes = vfs.read(key)?;
@@ -161,7 +162,7 @@ impl EditorInput {
                 )?;
                 if budget.is_none() {
                     room.page_source = Some(super::placement_pages::prepare_authoring(
-                        scene, space, index, slots,
+                        scene, space, index, slots, forest,
                     )?);
                 }
                 room.placements.ray = budget.and_then(|budget| {

@@ -1,7 +1,10 @@
 //! Source coverage for a forest packet, using the room's actual published draws.
 
 use std::ops::Range;
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
@@ -64,6 +67,13 @@ pub(crate) struct ForestSourceInput<'a> {
     pub authority: [u8; 32],
     pub request: HlodRequest,
     pub bases: &'a GroupPlacementBases,
+}
+
+pub(super) struct EditorForestSource {
+    source: Arc<PlacementPages>,
+    authority: [u8; 32],
+    request: HlodRequest,
+    sequence: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Debug)]
@@ -138,18 +148,12 @@ struct ForestSourceOwner {
 
 impl ForestSourceOwner {
     fn published<'a>(&self, stream: &'a Stream, request: HlodRequest) -> Option<&'a PageRoom> {
-        let (source, authority) = stream.selected_placement_source(&self.space)?;
         let room = stream.resident.get(&self.space)?;
-        let pages = room.pages.as_ref()?;
-        (request == self.request
-            && authority == self.authority
-            && room.root == self.room
-            && room.revision == self.room_revision
-            && room.requested_revision == self.room_revision
-            && Arc::as_ptr(source) == self.source.as_ptr()
-            && Arc::ptr_eq(source, pages.packed_source()?)
-            && !stream.failed.contains_key(&self.space))
-        .then_some(pages)
+        if request != self.request || room.revision != self.room_revision {
+            return None;
+        }
+        let source = self.source.upgrade()?;
+        stream.forest_coverage_pages(self.room, &source, self.authority, request)
     }
 }
 
@@ -176,9 +180,76 @@ pub(crate) struct ForestSourcePartitionBuild {
     rows: Vec<PacketRow>,
     matched_rows: usize,
     retain_canonical_rows: bool,
+    editor: bool,
 }
 
 impl Stream {
+    /// Register the verified packed projection of the live Editor source.
+    /// Cancellation revokes coverage even while old page handles remain resident.
+    pub(crate) fn set_editor_forest_source(
+        &mut self,
+        source: Arc<PlacementPages>,
+        authority: [u8; 32],
+        request: HlodRequest,
+        sequence: Arc<AtomicU64>,
+    ) -> bool {
+        if sequence.load(Ordering::Acquire) != request.sequence
+            || self.regional_editor_stock(&source.space().id).is_none()
+        {
+            return false;
+        }
+        self.editor_forest_source = Some(EditorForestSource {
+            source,
+            authority,
+            request,
+            sequence,
+        });
+        true
+    }
+
+    pub(crate) fn forest_coverage_source_current(
+        &self,
+        room: Entity,
+        source: &Arc<PlacementPages>,
+        authority: [u8; 32],
+        request: HlodRequest,
+    ) -> bool {
+        self.forest_coverage_pages(room, source, authority, request)
+            .is_some()
+    }
+
+    fn forest_coverage_pages(
+        &self,
+        root: Entity,
+        source: &Arc<PlacementPages>,
+        authority: [u8; 32],
+        request: HlodRequest,
+    ) -> Option<&PageRoom> {
+        let space = &source.space().id;
+        let room = self.resident.get(space)?;
+        let pages = room.pages.as_ref()?;
+        if room.root != root
+            || room.revision != room.requested_revision
+            || self.failed.contains_key(space)
+        {
+            return None;
+        }
+        if let Some(packed) = pages.packed_source() {
+            let (selected, selected_authority) = self.selected_placement_source(space)?;
+            return (Arc::ptr_eq(source, packed)
+                && Arc::ptr_eq(source, selected)
+                && authority == selected_authority)
+                .then_some(pages);
+        }
+        let editor = self.editor_forest_source.as_ref()?;
+        (pages.is_authoring()
+            && Arc::ptr_eq(source, &editor.source)
+            && authority == editor.authority
+            && request == editor.request
+            && editor.sequence.load(Ordering::Acquire) == request.sequence)
+            .then_some(pages)
+    }
+
     /// Prepare only the named 256 m node. `row_limit` bounds the packet roster and
     /// the total source rows from which retained indexes can be built.
     /// The owner supplies a packet opened against the current donor and source proof.
@@ -220,10 +291,7 @@ impl Stream {
             return Err("forest node packet has an unauthorized base".into());
         }
 
-        let descriptors = pages
-            .packed_source()
-            .ok_or("missing packed forest source")?
-            .pages();
+        let descriptors = input.source.pages();
         let cell = packet.parent().xz();
         let start = descriptors.partition_point(|page| page.id.cell < cell);
         let end = descriptors.partition_point(|page| page.id.cell <= cell);
@@ -231,8 +299,6 @@ impl Stream {
         if descriptors.len() != packet.shards().len() {
             return Err("forest node packet lacks the complete current shard roster".into());
         }
-        let mut source_rows = 0usize;
-        let mut shards = Vec::new();
         for (page, proof) in descriptors.iter().zip(packet.shards()) {
             if page.id != proof.page
                 || page.byte_len() != proof.body.len
@@ -246,15 +312,32 @@ impl Stream {
                     page.id
                 ));
             }
-            source_rows = source_rows
-                .checked_add(page.placement_count)
-                .filter(|&rows| rows <= row_limit)
-                .ok_or("forest source node exceeds its row grant")?;
-            shards.push(SourceShard {
-                id: page.id,
-                rows: page.placement_count,
-            });
         }
+        let editor = pages.is_authoring();
+        let shards: Vec<_> = if editor {
+            pages
+                .authoring_forest_shards(packet.members().iter().map(|row| row.id.as_str()))
+                .ok_or("missing authored forest source pages")?
+                .into_iter()
+                .map(|(id, rows)| SourceShard { id, rows })
+                .collect()
+        } else {
+            descriptors
+                .iter()
+                .map(|page| SourceShard {
+                    id: page.id,
+                    rows: page.placement_count,
+                })
+                .collect()
+        };
+        let source_rows = shards
+            .iter()
+            .try_fold(0usize, |total, page| {
+                total
+                    .checked_add(page.rows)
+                    .filter(|&rows| rows <= row_limit)
+            })
+            .ok_or("forest source node exceeds its row grant")?;
 
         let mut rows = Vec::with_capacity(packet.members().len());
         for bucket in packet.buckets() {
@@ -295,6 +378,7 @@ impl Stream {
             rows,
             matched_rows: 0,
             retain_canonical_rows: false,
+            editor,
         })
     }
 }
@@ -321,7 +405,7 @@ impl ForestSourcePartitionBuild {
         let Some(shard) = self.shards.get(self.pages.len()) else {
             return Ok(ForestSourceStep::Ready);
         };
-        let Some(page) = pages.resident.get(&shard.id) else {
+        let Some(page) = pages.current_forest_page(shard.id) else {
             return Ok(ForestSourceStep::WaitingForPage(shard.id));
         };
         if shard.rows > row_allowance {
@@ -340,6 +424,11 @@ impl ForestSourcePartitionBuild {
         let mut buckets = vec![None; draws.assets.len()];
         let mut canonical = self.retain_canonical_rows.then(Vec::new);
         for row in &draws.mesh_placements {
+            if self.editor
+                && PlacementPageId::cell_for_pose(row.record.pose) != self.packet.parent().xz()
+            {
+                continue;
+            }
             let member = match_member(
                 &self.packet,
                 &mut self.rows,
@@ -983,7 +1072,7 @@ impl ForestSourcePartition {
         self.pages
             .iter()
             .all(|page| {
-                room.resident.get(&page.id).is_some_and(|resident| {
+                room.current_forest_page(page.id).is_some_and(|resident| {
                     let draws = &resident.draws;
                     draws.root == page.root
                         && (page.partition.is_none()

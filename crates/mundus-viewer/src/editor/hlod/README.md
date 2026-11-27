@@ -17,6 +17,12 @@ selection. Catalogue validation on the new snapshot rejects affected
 regional bodies and reuses the unchanged regions. An undo can admit the
 original product again when its source pages match.
 
+Visual forest demand uses the same current placement snapshot and ordinary
+upper-tier worker. Editor root requests admit the selected current tier plans
+and their shared canonical slabs. The visual product store can reuse a matching
+content fingerprint across edits and Undo. The current editor request sequence
+controls whether that geometry is eligible to render.
+
 For a native undo/redo check, prewarm a region and a neighboring control
 through the ordinary canopy cook against the editor's provenance-bearing
 base pack. Set `MUNDUS_CANOPY_EDITOR_FIXTURE` to a JSON file with

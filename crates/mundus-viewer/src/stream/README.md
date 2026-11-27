@@ -57,7 +57,11 @@ confirmed near coverage and the current render bindings.
   uses conservative bounds with a tighter neighborhood than streaming demand.
   Actual visibility uses the live render views.
 - [forest_source.rs](forest_source.rs) identifies source draws and residual
-  coverage from current placement pages. [Source tests](forest_source/README.md)
+  coverage from current placement pages. Editor packets authenticate against the
+  current verified packed projection. The authored page catalogue narrows the
+  search by placement ID, including moves across cells. The partition checks
+  the exact live ID, base and pose before granting ownership of a whole draw.
+  [Source tests](forest_source/README.md)
   [forest_projection.rs](forest_projection.rs) coordinates forest coverage,
   source standby, and per-pass replacement. [Scoped projection](forest_projection/README.md)
 - [material_textures.rs](material_textures.rs) maps texture roles onto Bevy

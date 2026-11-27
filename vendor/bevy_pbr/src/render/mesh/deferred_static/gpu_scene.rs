@@ -1201,6 +1201,7 @@ impl ViewScene {
         let mut pages_in_use = HashSet::<BufferId>::default();
         let allocator = world.resource::<MeshAllocator>();
         let (mut jobs, mut uploaded, mut runs, mut bytes) = (0, 0, 0, 0);
+        let mut dispatched_jobs = 0;
         let (mut visibility_words, mut changed_jobs) = (0, 0);
         for phase in &mut self.phases {
             for (key, run) in &mut phase.runs {
@@ -1322,6 +1323,7 @@ impl ViewScene {
                 run.active = true;
                 runs += 1;
                 jobs += run.members.len();
+                dispatched_jobs += run.jobs.len();
                 bytes += gpu.bytes;
             }
         }
@@ -1330,7 +1332,8 @@ impl ViewScene {
         if runs != 0 {
             bytes += self.rows.values().map(|row| row.buffer.size()).sum::<u64>();
             tracing::debug!(target: "bevy_core_pipeline::gbuffer_work",
-                jobs, changed_jobs, uploaded_jobs = uploaded, visibility_words, runs, bytes, "static GPU scene commands");
+                jobs, dispatched_jobs, changed_jobs, uploaded_jobs = uploaded, visibility_words, runs, bytes,
+                "static GPU scene commands");
             self.active = true;
         }
     }

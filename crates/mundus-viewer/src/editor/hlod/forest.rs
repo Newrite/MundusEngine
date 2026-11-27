@@ -9,17 +9,24 @@ use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use mundus_cook::hlod::EditorSourceGrant;
 use mundus_cook::hlod::forest_packets::{self, ForestPacketPolicy, ForestPacketReport};
-use mundus_cook::hlod::forest_tiers::{ForestTierPolicy, ForestTierReport};
-use mundus_world::hlod::{HlodNode, HlodRequest};
+use mundus_cook::hlod::forest_tiers::ForestTierPolicy;
+#[cfg(test)]
+use mundus_cook::hlod::forest_tiers::ForestTierReport;
+use mundus_vfs::Vfs;
 use mundus_world::hlod::service::HlodPublicationGrant;
+use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{EditorPlacementSource, PlacementPage, PlacementPageId, PlacementPages};
 
 use super::source::Verified;
-use crate::forest_tier_startup::cook::Window;
+use crate::forest_tier_startup::{
+    CurrentForestTiers,
+    cook::{EditorWindows, Prepared, Window},
+};
 
 #[derive(Clone)]
 struct Cut {
     pages: Arc<PlacementPages>,
+    vfs: Arc<Vfs>,
     authority: [u8; 32],
     footprint: Arc<BTreeSet<[i128; 2]>>,
 }
@@ -28,14 +35,14 @@ struct Worker {
     request: HlodRequest,
     cut: Cut,
     task: Task<Result<Publication, String>>,
+    upper_root: Option<HlodNode>,
 }
 
 enum Publication {
     Lower(ForestPacketReport),
     Upper {
         root: HlodNode,
-        report: ForestTierReport,
-        placement_bytes: u64,
+        prepared: Box<Prepared>,
     },
 }
 
@@ -45,6 +52,9 @@ pub(super) struct Rebuild {
     last_cut: Option<Cut>,
     pending: BTreeSet<HlodNode>,
     pending_upper: BTreeSet<HlodNode>,
+    visual_demand: Vec<HlodNode>,
+    visual_windows: EditorWindows,
+    failed_upper: BTreeSet<HlodNode>,
     #[cfg(test)]
     upper_report: Option<ForestTierReport>,
     issued: bool,
@@ -61,6 +71,9 @@ impl Rebuild {
             last_cut: None,
             pending: BTreeSet::new(),
             pending_upper: BTreeSet::new(),
+            visual_demand: Vec::new(),
+            visual_windows: EditorWindows::default(),
+            failed_upper: BTreeSet::new(),
             #[cfg(test)]
             upper_report: None,
             issued: false,
@@ -78,6 +91,13 @@ impl Rebuild {
         self.policy.editor_source_grant()
     }
 
+    pub(super) fn configure_forest_source(&self, space: &str, stream: &mut crate::stream::Stream) {
+        stream.configure_editor_forest_leaf_batches(
+            space,
+            Arc::new(self.policy.placement_bases().clone()),
+        );
+    }
+
     pub(super) fn canopy_store(
         &self,
         tiers: &ForestTierPolicy,
@@ -89,9 +109,58 @@ impl Rebuild {
     pub(super) fn invalidate(&mut self) {
         self.issued = false;
         self.report.take();
+        self.visual_windows = EditorWindows::default();
+        self.failed_upper.clear();
         #[cfg(test)]
         self.upper_report.take();
         self.status = "Forest packets are awaiting the current placement source".into();
+    }
+
+    pub(super) fn request_visual_roots(&mut self, roots: impl IntoIterator<Item = HlodNode>) {
+        let mut seen = BTreeSet::new();
+        let next: Vec<_> = roots
+            .into_iter()
+            .filter(|node| node.level() == HlodLevel::Cell1024 && seen.insert(*node))
+            .collect();
+        if next == self.visual_demand {
+            return;
+        }
+        self.visual_demand = next;
+        self.visual_windows.retain(&seen);
+        if self.next_upper().is_some() {
+            self.issued = false;
+        }
+    }
+
+    pub(super) fn current_visual<'a>(
+        &'a self,
+        request: HlodRequest,
+        pages: &'a Arc<PlacementPages>,
+        sequence: &'a Arc<AtomicU64>,
+        room: Entity,
+    ) -> Option<(&'a [HlodNode], CurrentForestTiers<'a>)> {
+        let cut = self
+            .last_cut
+            .as_ref()
+            .filter(|cut| Arc::ptr_eq(&cut.pages, pages))?;
+        self.visual_windows.tiers(
+            room,
+            cut.authority,
+            request,
+            pages,
+            &cut.vfs,
+            &self.policy,
+            &self.output,
+            sequence,
+        )
+    }
+
+    fn next_upper(&self) -> Option<HlodNode> {
+        self.pending_upper
+            .iter()
+            .chain(&self.visual_demand)
+            .find(|root| !self.failed_upper.contains(root) && !self.visual_windows.contains(**root))
+            .copied()
     }
 
     pub(super) fn diff_input(&self) -> DiffInput {
@@ -116,6 +185,7 @@ impl Rebuild {
             }
         }
         self.last_cut = Some(Cut {
+            vfs: Arc::new(pages.source().0.clone()),
             pages,
             authority,
             footprint: changes.footprint,
@@ -160,6 +230,10 @@ impl Rebuild {
                     Ok(publication) => self.accept_window(publication, worker.cut.authority),
                     Err(error) => {
                         self.status = format!("Forest packet update unavailable: {error}");
+                        if let Some(root) = worker.upper_root {
+                            self.failed_upper.insert(root);
+                            self.issued = self.next_upper().is_none();
+                        }
                     }
                 }
             }
@@ -186,7 +260,7 @@ impl Rebuild {
         let upper = proof
             .forest_tiers
             .as_ref()
-            .zip(self.pending_upper.first().copied())
+            .zip(self.next_upper())
             .map(|(policy, root)| (policy.clone(), root));
         let parents: BTreeSet<_> = if upper.is_none() {
             self.policy
@@ -214,6 +288,7 @@ impl Rebuild {
         self.worker = Some(Worker {
             request,
             cut,
+            upper_root: upper.as_ref().map(|(_, root)| *root),
             task: AsyncComputeTaskPool::get().spawn(async move {
                 let current = || sequence.load(Ordering::Acquire) == request.sequence;
                 let verify = || proof.current();
@@ -226,13 +301,9 @@ impl Rebuild {
                     })
                     .reconcile(&pages, request, &BTreeMap::new(), current, verify)
                     .map_err(|error| error.to_string())?
-                    .map(|prepared| {
-                        let (report, placement_bytes) = prepared.into_report();
-                        Publication::Upper {
-                            root,
-                            report,
-                            placement_bytes,
-                        }
+                    .map(|prepared| Publication::Upper {
+                        root,
+                        prepared: Box::new(prepared),
                     })
                     .ok_or_else(|| "current forest tier window is unavailable".into())
                 } else {
@@ -247,17 +318,23 @@ impl Rebuild {
     }
 
     fn accept_window(&mut self, publication: Publication, authority: [u8; 32]) {
-        let (root, report, placement_bytes) = match publication {
+        let (root, prepared) = match publication {
             Publication::Lower(report) => return self.accept_publication(report, authority),
-            Publication::Upper {
-                root,
-                report,
-                placement_bytes,
-            } => (root, report, placement_bytes),
+            Publication::Upper { root, prepared } => (root, prepared),
         };
         self.pending_upper.remove(&root);
+        let report = &prepared.report;
         let dirty = report.plans.len() - report.warm;
-        let remaining = self.pending_upper.len();
+        let remaining = self
+            .pending_upper
+            .iter()
+            .chain(&self.visual_demand)
+            .filter(|candidate| {
+                **candidate != root
+                    && !self.visual_windows.contains(**candidate)
+                    && !self.failed_upper.contains(candidate)
+            })
+            .count();
         self.status = if remaining == 0 {
             format!(
                 "Forest tiers current ({dirty} built, {} warm in the last window)",
@@ -274,13 +351,18 @@ impl Rebuild {
             ?root,
             dirty_tiers = dirty,
             warm_tiers = report.warm,
-            placement_bytes,
+            placement_bytes = prepared.source_placement_bytes(),
             remaining,
             "editor forest CPU tier window ready"
         );
+        let _report = if self.visual_demand.contains(&root) {
+            self.visual_windows.insert(root, *prepared)
+        } else {
+            prepared.report
+        };
         #[cfg(test)]
         {
-            self.upper_report = Some(report);
+            self.upper_report = Some(_report);
         }
     }
 

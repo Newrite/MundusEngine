@@ -221,6 +221,29 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
             .membership(),
         NodeChildMembership::Empty
     );
+
+    // The live visual consumer receives one current aggregate with both
+    // roots, including the explicitly empty region from the same snapshot.
+    app.world_mut()
+        .resource_mut::<Editor>()
+        .request_visual_forest_roots([root, held_root]);
+    wait_until(&mut app, |editor| {
+        editor
+            .with_current_visual_forest(Entity::PLACEHOLDER, |roots, tiers, sequence| {
+                roots.len() == 2
+                    && tiers.plans[&held_root].membership() == NodeChildMembership::Empty
+                    && tiers.plans[&root].request() == tiers.request
+                    && sequence.load(Ordering::Acquire) == tiers.request.sequence
+            })
+            .unwrap_or_default()
+    });
+    let mut editor = app.world_mut().resource_mut::<Editor>();
+    assert!(editor.world.undo());
+    assert!(
+        editor
+            .with_current_visual_forest(Entity::PLACEHOLDER, |_, _, _| ())
+            .is_none()
+    );
 }
 
 fn upper_publication(editor: &Editor) -> Option<&ForestTierReport> {

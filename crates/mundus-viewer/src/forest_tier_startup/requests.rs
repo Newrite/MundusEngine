@@ -65,6 +65,7 @@ pub(crate) struct ForestTierWindow {
     vfs: Arc<Vfs>,
     ready: Arc<ReadyTiers>,
     roots: Arc<[HlodNode]>,
+    cache: Arc<std::path::PathBuf>,
 }
 
 impl ForestTierWindow {
@@ -78,7 +79,7 @@ impl ForestTierWindow {
         visit: impl FnOnce(CurrentForestTiers<'_>) -> T,
     ) -> Option<T> {
         (self.scope.is_current(stream) && self.ready.request == self.scope.request)
-            .then(|| visit(self.ready.view(&self.scope, &self.vfs)))
+            .then(|| visit(self.ready.view(&self.scope, &self.vfs, &self.cache)))
     }
 }
 
@@ -223,7 +224,7 @@ impl ForestTierStartup {
 
     pub(super) fn poll_requests(&mut self, stream: &Stream, lower: Option<&ForestStartup>) {
         let requests = &mut self.requests;
-        requests.collect(stream, &self.vfs, Instant::now());
+        requests.collect(stream, &self.vfs, &self.job.output, Instant::now());
         if requests.worker.is_some() || lower.is_some_and(ForestStartup::worker_pending) {
             return;
         }
@@ -306,7 +307,7 @@ impl Requests {
         self.retry = Retry::Ready;
     }
 
-    fn collect(&mut self, stream: &Stream, vfs: &Arc<Vfs>, now: Instant) {
+    fn collect(&mut self, stream: &Stream, vfs: &Arc<Vfs>, cache: &std::path::Path, now: Instant) {
         if self
             .desired
             .as_ref()
@@ -351,6 +352,7 @@ impl Requests {
                     roots: worker.roots.clone(),
                     vfs: vfs.clone(),
                     ready: Arc::new(ready),
+                    cache: Arc::new(cache.to_owned()),
                 });
                 self.retry = Retry::Ready;
             }
