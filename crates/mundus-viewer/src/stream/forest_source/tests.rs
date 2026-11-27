@@ -1096,8 +1096,11 @@ fn donor_recovery_keeps_the_residual_root_and_draw_identity() {
     let space = fixture.source.space().id.clone();
     let packet = fixture.packet(&fixture.bases);
     let plan = PackedForestCoverage::from_packet(packet.clone(), Arc::new(fixture.bases.clone()));
-    fixture.app.world_mut().resource_mut::<Stream>()
-        .configure_forest_leaf_batches(&fixture.source, fixture.bases.clone());
+    {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        stream.static_mesh_batch_deferred = true;
+        stream.configure_forest_leaf_batches(&fixture.source, fixture.bases.clone());
+    }
 
     assert!(publish_test_section(fixture.app.world_mut(), &space, fixture.page, 32, Some(plan)));
     let page = fixture.stream().resident[&space].pages.as_ref().unwrap()
