@@ -17,6 +17,7 @@ pub use primary::{
     StaticMeshPromotionStatus, RequestStaticMeshPrimary, StaticMeshPacketPhases, StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
     StaticMeshCutScope, StaticMeshPrimaryCut,
     StaticMeshCoverageSlab, StaticMeshCoverageBasis, StaticMeshCanonicalRun, StaticMeshCanonicalRows,
+    StaticMeshRegionalBinding,
     StaticMeshStockRoster, StaticMeshStockCoverage, StaticMeshSubmittedCover, StaticMeshPromotionCoverage, StaticMeshPromotionCandidate, StaticMeshPromotionPreparation,
     StaticMeshPrimarySteady, StaticMeshPrimaryWork, StaticMeshSourceReceipt, StaticMeshSourceRecipes,
     install_static_mesh_primary_steady, leased_deferred_mask_material, leased_deferred_opaque_material,

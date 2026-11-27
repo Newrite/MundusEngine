@@ -152,7 +152,7 @@ fn downsample(
     })
 }
 
-fn srgb_to_linear(byte: u8) -> f32 {
+pub(crate) fn srgb_to_linear(byte: u8) -> f32 {
     let value = f32::from(byte) / 255.0;
     if value <= 0.04045 {
         value / 12.92

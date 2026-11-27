@@ -42,6 +42,7 @@ use bevy::{
     },
     window::WindowRef,
 };
+use mundus_world::Bounds;
 use mundus_world::hlod::{
     HlodNode, node_packet::tier::NodeTierSlabReceipt, selection::HlodDistanceBands,
 };
@@ -49,9 +50,12 @@ use mundus_world::hlod::{
 use crate::{
     Pilot, SceneIndex,
     config::{DirectionalForestHlod, ExteriorView},
+    editor::Editor,
     forest_discovery::dispatch::{DirectionalForestProgress, DirectionalForestViews},
-    forest_spatial::ForestTierScope,
-    forest_tier_startup::{CurrentForestTiers, ForestTierStartup},
+    forest_spatial::{ForestSpatialIndex, ForestTierScope},
+    forest_tier_startup::{
+        CurrentForestTiers, ForestTierStartup, ForestTierWindow, visual::VisualForestProducts,
+    },
     geometry::MeshStream,
     render::MainEye,
     stream::{DeferredReadiness, Stream, forest_source::ForestSourceDraw},
@@ -66,8 +70,8 @@ use super::super::{
     upper::models::ModelAllocation,
 };
 use super::{
-    ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope, ForestRuntime,
-    PendingCut, PreparedMember, SourceProgress, SubmittedCut,
+    ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestRuntime, PendingCut,
+    PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
     directional, grazing, mirror,
     models::{GeometryGate, ModelProbe, Models},
@@ -97,8 +101,10 @@ type MainCutQuery<'w, 's> = Query<
 #[derive(SystemParam)]
 struct MainInputs<'w, 's> {
     eye: MainCutQuery<'w, 's>,
-    startup: Res<'w, ForestTierStartup>,
-    canopy_jobs: ResMut<'w, crate::forest_tier_startup::CanopyJobs>,
+    startup: Option<Res<'w, ForestTierStartup>>,
+    editor: Option<ResMut<'w, Editor>>,
+    canopy_jobs: Option<ResMut<'w, crate::forest_tier_startup::CanopyJobs>>,
+    visual: ResMut<'w, VisualForestProducts>,
     stream: ResMut<'w, Stream>,
     pilot: Res<'w, Pilot>,
     index: Res<'w, SceneIndex>,
@@ -121,6 +127,15 @@ pub(super) struct Driver {
     generation: u64,
     trace_frames: bool,
     stock_control: Option<super::cpu_receipt::StockControl>,
+    editor_roots: EditorRoots,
+    regional_backing_revision: u64,
+}
+
+#[derive(Default)]
+struct EditorRoots {
+    roster: Option<(Entity, u64)>,
+    nodes: Vec<(HlodNode, Bounds)>,
+    bands: Option<HlodDistanceBands>,
 }
 
 impl Driver {
@@ -225,6 +240,7 @@ enum StockGate {
     GrazingViewChanged,
     StockControl,
     AliasPhasePending,
+    RegionalPending(&'static str),
     OfferPending,
     Offered,
     Exclusive,
@@ -245,7 +261,9 @@ impl Attachment {
 pub(super) fn install(app: &mut App, trace: bool) {
     let directional_policy = app
         .world()
-        .get_resource::<ExteriorView>()
+        .contains_resource::<ForestTierStartup>()
+        .then(|| app.world().get_resource::<ExteriorView>())
+        .flatten()
         .and_then(|view| view.shadows)
         .and_then(|shadows| shadows.forest_hlod);
     crate::geometry::install_authored_mesh_tracking(app);
@@ -316,7 +334,9 @@ fn update(
     mut commands: Commands,
 ) {
     let driver = &mut *driver;
-    input.canopy_jobs.set_wanted(Vec::new());
+    if let Some(jobs) = input.canopy_jobs.as_deref_mut() {
+        jobs.set_wanted(Vec::new());
+    }
     if let Some(progress) = shadow_progress.as_deref_mut() {
         progress.mesh_work(
             driver
@@ -326,9 +346,10 @@ fn update(
     }
     let selected = input
         .startup
-        .request_scope(&input.stream)
+        .as_ref()
+        .and_then(|startup| startup.request_scope(&input.stream))
         .filter(|scope| scope.source.space().id == input.pilot.space);
-    let scope = selected.as_ref().and_then(|source| {
+    let game_scope = selected.as_ref().and_then(|source| {
         Some(ForestTierScope {
             room: source.room,
             authority: source.authority,
@@ -336,6 +357,65 @@ fn update(
             geometry_manifest: input.geometry.forest_geometry_manifest()?,
         })
     });
+    let editor_room = input.editor.as_deref_mut().and_then(|editor| {
+        let (room, stock) = input.stream.regional_editor_stock(&input.pilot.space)?;
+        let stamp = (room, stock.authored_root_revision()?);
+        if driver.editor_roots.roster != Some(stamp) {
+            driver.editor_roots.roster = Some(stamp);
+            driver.editor_roots.nodes = stock.authored_roots().into_iter().collect();
+        }
+        let (_, camera, _, pose, frustum, _, _) = input.eye.single_mut().ok()?;
+        if !camera.is_active {
+            return None;
+        }
+        let mut wanted = driver
+            .editor_roots
+            .nodes
+            .iter()
+            .filter(|(_, bounds)| frustum.intersects_obb_identity(&aabb(*bounds)))
+            .map(|&(node, bounds)| {
+                let distance = aabb(bounds)
+                    .center
+                    .distance_squared(pose.translation().into());
+                (node, distance)
+            })
+            .collect::<Vec<_>>();
+        wanted.sort_by(|(a, distance_a), (b, distance_b)| {
+            distance_a.total_cmp(distance_b).then_with(|| a.cmp(b))
+        });
+        editor.request_visual_forest_roots(wanted.into_iter().map(|(node, _)| node));
+        Some(room)
+    });
+    let editor_scope = input
+        .editor
+        .as_deref()
+        .zip(editor_room)
+        .and_then(|(editor, room)| {
+            editor
+                .with_current_visual_forest(room, |_, tiers, sequence| {
+                    let scope = ForestTierScope {
+                        room,
+                        authority: tiers.authority,
+                        request: tiers.request,
+                        geometry_manifest: tiers.geometry_manifest,
+                    };
+                    if !input.stream.set_editor_forest_source(
+                        tiers.source.clone(),
+                        tiers.authority,
+                        tiers.request,
+                        sequence.clone(),
+                    ) {
+                        return None;
+                    }
+                    if driver.editor_roots.bands.is_none() {
+                        driver.editor_roots.bands =
+                            ForestSpatialIndex::read_bands(tiers.vfs).ok().flatten();
+                    }
+                    Some(scope)
+                })
+                .flatten()
+        });
+    let scope = game_scope.or(editor_scope);
     let bindings = ResidentBindings {
         stream: &input.stream,
         geometry: &input.geometry,
@@ -358,7 +438,7 @@ fn update(
                 })
         },
     );
-    let reflected = match (main.as_ref(), scope) {
+    let reflected = match (main.as_ref(), game_scope) {
         (Some(main), Some(scope)) => mirrors.current(main.camera, scope.room),
         _ => None,
     }
@@ -396,6 +476,7 @@ fn update(
         eye.raster = view.as_ref().and_then(|view| view.raster);
     }
     if driver.scope != scope {
+        input.visual.clear_demand();
         driver.directional = directional::Directional::default();
         driver.canonical.clear();
         driver.models.retain(
@@ -405,25 +486,38 @@ fn update(
             driver.retired.get_mut().unwrap(),
         );
         driver.scope = scope;
+        driver
+            .models
+            .retain_regional(true, &mut commands, driver.retired.get_mut().unwrap());
     }
-    let (Some(scope), Some(source)) = (scope, selected.as_ref()) else {
+    let Some(scope) = scope else {
         let _ = input.geometry.set_upper_forest_geometry_demand([]);
         return;
     };
-    let next_window = input.startup.current_window(&input.stream);
-    let Some(bands) = input.startup.request_distance_bands(&input.stream) else {
+    let next_window = input
+        .startup
+        .as_ref()
+        .and_then(|startup| startup.current_window(&input.stream));
+    let Some(bands) = input
+        .startup
+        .as_ref()
+        .and_then(|startup| startup.request_distance_bands(&input.stream))
+        .or(driver.editor_roots.bands)
+    else {
         driver.directional = directional::Directional::default();
         return;
     };
     if next_window.is_none() {
         driver.directional = directional::Directional::default();
     }
-    let space = &source.source.space().id;
+    let space = input.pilot.space.as_str();
     let layers = input.stream.layers(space);
     let frame = input.frame.0;
     for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
         let Some(current) = view else { continue };
-        if eye.current.is_none() || (next_window.is_none() && eye.roots.is_empty()) {
+        if eye.current.is_none()
+            || (next_window.is_none() && editor_scope.is_none() && eye.roots.is_empty())
+        {
             *view = None;
             continue;
         }
@@ -436,22 +530,35 @@ fn update(
         }
         refresh_eye(eye, current, &mut owner, &bindings, frame, &mut commands);
     }
+    let backing_revision = input.visual.backing_revision();
+    if driver.regional_backing_revision != backing_revision {
+        driver.regional_backing_revision = backing_revision;
+        driver
+            .models
+            .retain_regional(false, &mut commands, driver.retired.get_mut().unwrap());
+    }
+    driver.models.clear_completed_regional_probes();
 
     let mut demand = [Vec::new(), Vec::new()];
     let mut stages = Vec::new();
+    let mut regional_stages = Vec::new();
     let mut directional_leads = Vec::new();
     let mut completed = None;
     let mut shadow_roots = BTreeSet::new();
-    if let Some(window) = &next_window {
-        let visible: BTreeSet<_> = window.roots().iter().copied().map(stable_root).collect();
-        let _ = window.with_current(&input.stream, |tiers| {
+    with_window(
+        next_window.as_ref(),
+        input.editor.as_deref().zip(editor_room),
+        &input.stream,
+        |roots, tiers| {
+            let visible: BTreeSet<_> = roots.iter().copied().map(stable_root).collect();
             if tiers.space != space {
                 return;
             }
             let mut directional_views = driver
                 .directional_policy
                 .zip(shadow_views.as_deref())
-                .map(|(policy, views)| (policy, views.current(source).peekable()));
+                .zip(selected.as_ref())
+                .map(|((policy, views), source)| (policy, views.current(source).peekable()));
             let has_directional = directional_views
                 .as_mut()
                 .is_some_and(|(_, views)| views.peek().is_some());
@@ -501,13 +608,30 @@ fn update(
                     &mut owner,
                     &bindings,
                     &mut driver.models,
+                    (index == 0).then_some((&*input.visual, &tiers)),
                     &mut demand[index],
                     &mut commands,
                     driver.trace_frames,
                 );
             }
-            let shadow_demand = match directional_views {
-                Some((policy, views)) => driver.directional.select(
+            input
+                .visual
+                .set_demand(&tiers, demand[0].iter().map(|&(_, node)| node));
+            let has_regional_product = |node| {
+                tiers
+                    .plans
+                    .get(&node)
+                    .and_then(|plan| input.visual.ready_for(plan))
+                    .is_some()
+            };
+            regional_stages.extend(
+                demand[0]
+                    .iter()
+                    .map(|&(_, node)| node)
+                    .filter(|&node| has_regional_product(node)),
+            );
+            let shadow_demand = match (directional_views, input.canopy_jobs.as_deref()) {
+                (Some((policy, views)), Some(jobs)) => driver.directional.select(
                     views,
                     Driver::directional_roots(&driver.canonical, &shadow_roots),
                     bands,
@@ -520,13 +644,15 @@ fn update(
                         stream: &input.stream,
                         geometry: &input.geometry,
                         index: &input.index,
-                        canopies: &input.canopy_jobs,
+                        canopies: jobs,
                         regional: regional.as_deref(),
                     },
                 ),
                 _ => directional::Demand::default(),
             };
-            input.canopy_jobs.set_wanted(shadow_demand.canopies);
+            if let Some(jobs) = input.canopy_jobs.as_deref_mut() {
+                jobs.set_wanted(shadow_demand.canopies);
+            }
             if let Some(progress) = shadow_progress.as_deref_mut() {
                 progress.offered(|node| driver.directional.offered_groups(node));
             }
@@ -546,6 +672,7 @@ fn update(
             // take precedence over speculative requests in either view.
             let mut ordered = demand[0]
                 .iter()
+                .filter(|&&(_, node)| !has_regional_product(node))
                 .map(|&(intent, node)| (intent, 0, node))
                 .chain(demand[1].iter().map(|&(intent, node)| (intent, 1, node)))
                 .chain(
@@ -562,17 +689,19 @@ fn update(
                     .into_iter()
                     .filter_map(|(_, _, node)| seen.insert(node).then_some(node)),
             );
-            driver.models.resolve_one(
-                directional_leads.iter().chain(&stages).filter_map(|&node| {
-                    Some((
-                        node,
-                        driver.canonical.get(&stable_root(node))?.basis()?.clone(),
-                    ))
-                }),
-                &tiers,
-                &input.geometry,
-                &input.index,
-            );
+            if game_scope.is_some() {
+                driver.models.resolve_one(
+                    directional_leads.iter().chain(&stages).filter_map(|&node| {
+                        Some((
+                            node,
+                            driver.canonical.get(&stable_root(node))?.basis()?.clone(),
+                        ))
+                    }),
+                    &tiers,
+                    &input.geometry,
+                    &input.index,
+                );
+            }
             let requested = driver
                 .eyes
                 .iter()
@@ -625,8 +754,8 @@ fn update(
                     break;
                 }
             }
-        });
-    }
+        },
+    );
     if let Some(proof) = completed {
         let node = proof.node();
         let bytes = proof.needed_bytes();
@@ -669,6 +798,21 @@ fn update(
         &mut commands,
         driver.retired.get_mut().unwrap(),
     );
+    for node in regional_stages {
+        let Some(product) = input.visual.ready(node).cloned() else {
+            continue;
+        };
+        if driver.models.stage_regional(
+            scope.room,
+            node,
+            product,
+            &mut input.stream,
+            &input.device,
+            &mut commands,
+        ) {
+            break;
+        }
+    }
     let staged = driver.models.stage_one(
         stages,
         directional_leads,
@@ -688,6 +832,23 @@ fn update(
             progress.texture_work(node);
         }
     }
+}
+
+fn with_window(
+    game: Option<&ForestTierWindow>,
+    editor: Option<(&Editor, Entity)>,
+    stream: &Stream,
+    visit: impl FnOnce(&[HlodNode], CurrentForestTiers<'_>),
+) {
+    if let Some(game) = game {
+        game.with_current(stream, |tiers| visit(game.roots(), tiers));
+    } else if let Some((editor, room)) = editor {
+        editor.with_current_visual_forest(room, |roots, tiers, _| visit(roots, tiers));
+    }
+}
+
+fn aabb(bounds: Bounds) -> Aabb {
+    Aabb::from_min_max(Vec3::from_array(bounds.min), Vec3::from_array(bounds.max))
 }
 
 impl EyeRoots {
@@ -748,10 +909,15 @@ fn model_current(
     frustum: Option<&Frustum>,
     bindings: &ResidentBindings<'_>,
 ) -> bool {
-    frustum.is_none_or(|frustum| model.inside(frustum))
-        && model
-            .confirmed_image(bindings.geometry, bindings.textures, bindings.materials)
-            .is_some()
+    frustum.is_none_or(|frustum| {
+        if model.regional_product().is_some() {
+            model.intersects(frustum)
+        } else {
+            model.inside(frustum)
+        }
+    }) && model
+        .confirmed_image(bindings.geometry, bindings.textures, bindings.materials)
+        .is_some()
 }
 
 fn refresh_eye(
@@ -780,11 +946,21 @@ fn refresh_eye(
             });
         let clip_is_current =
             motion.is_some() || grazing.is_none_or(|proof| view.raster == Some(proof.view));
+        let regional = installed.pending.cut().is_regional();
+        let any_visible = !regional
+            || installed
+                .pending
+                .cut()
+                .models()
+                .iter()
+                .any(|model| model.intersects(&view.frustum));
         if refused.is_some()
             || !clip_is_current
+            || !any_visible
             || !installed.pending.cut().current(bindings.stream)
             || !installed.pending.cut().models().iter().all(|model| {
-                model_current(model, grazing.is_none().then_some(&view.frustum), bindings)
+                let clip = grazing.is_none() && !regional;
+                model_current(model, clip.then_some(&view.frustum), bindings)
             })
         {
             detach(
@@ -816,6 +992,9 @@ fn refresh_eye(
             if owner.apply(receipt, bindings.stream) {
                 root.submitted = Some(canonical);
                 info!(camera = ?view.camera, root = ?installed.pending.cut().scope().root, ?phase_cost,
+                    covered_rows = installed.pending.cut().covered_rows(),
+                    regional_rows = installed.pending.cut().regional_rows(),
+                    source_generation = installed.pending.cut().scope().tier.request.source_generation,
                     residual = installed.pending.cut().residual().len(), reflected = view.optics.is_some(),
                     "forest runtime whole cut physically applied");
             }
@@ -855,6 +1034,7 @@ fn select_eye(
     owner: &mut ForestRuntime,
     bindings: &ResidentBindings<'_>,
     models: &mut Models,
+    visual: Option<(&VisualForestProducts, &CurrentForestTiers<'_>)>,
     demand: &mut Vec<(ForestPreparationIntent, HlodNode)>,
     commands: &mut Commands,
     trace: bool,
@@ -883,6 +1063,11 @@ fn select_eye(
                     .applied(footprint.scope_for(view.camera))
                     .map(|cut| cut.frontier())
             });
+        let staged_regional = |node| {
+            let (products, tiers) = visual?;
+            let plan = tiers.plans.get(&node)?;
+            products.ready_for(plan)
+        };
         let choice = footprint.select_with_ordinary(
             view.camera,
             view.position.to_array(),
@@ -890,14 +1075,32 @@ fn select_eye(
             previous,
             |ready| match &*ready.token {
                 PreparedMember::Source => true,
-                PreparedMember::Proxy(models) => models
-                    .iter()
-                    .all(|model| model_current(model, (!allow_grazing).then_some(&view.frustum), bindings)),
+                PreparedMember::Proxy(models) => models.iter().all(|model| {
+                    if model.regional_product().is_some() {
+                        model_current(model, None, bindings)
+                    } else {
+                        staged_regional(model.node).is_none()
+                            && model_current(model, (!allow_grazing).then_some(&view.frustum), bindings)
+                    }
+                }),
             },
             |scope, member| {
                 let token = match member.kind {
                     ForestFrontierKind::Source => PreparedMember::Source,
                     ForestFrontierKind::Proxy => {
+                        if let Some((products, tiers)) = visual
+                            && let Some(plan) = tiers.plans.get(&member.node)
+                            && products.ready_for(plan).is_some()
+                            && let Some(regional) = models.regional_for(
+                                member.node, view.camera, layers, &view.frustum, products, commands,
+                            )
+                        {
+                            return Some(ForestFrontierReady {
+                                scope,
+                                member,
+                                token: Arc::new(PreparedMember::Proxy(regional)),
+                            });
+                        }
                         if trace {
                             let state = models.gate(member.node, basis, &view.frustum, allow_grazing);
                             if root.geometry_gates.insert(member.node, state) != Some(state) {
@@ -957,7 +1160,7 @@ fn select_eye(
                     let incumbent = root
                         .installed
                         .as_ref()
-                        .is_some_and(|old| old.pending.cut().frontier().same_proxies(&next));
+                        .is_some_and(|old| old.pending.cut().same_models(&next));
                     root.incoming = (!incumbent).then(|| Arc::new(next));
                 }
             } else if let Some(old) = &root.installed {
@@ -1012,10 +1215,11 @@ fn install_one(
         let Some(prepared) = owner.compose(incoming, tiers, basis, stream).map(Arc::new) else {
             continue;
         };
-        let grazing = if prepared
-            .models()
-            .iter()
-            .any(|model| !model.inside(&view.frustum))
+        let grazing = if !prepared.is_regional()
+            && prepared
+                .models()
+                .iter()
+                .any(|model| !model.inside(&view.frustum))
         {
             let Some(raster) = view.raster.filter(|_| view.stationary) else {
                 continue;
@@ -1029,29 +1233,51 @@ fn install_one(
             None
         };
         if let Some(outgoing) = &root.installed {
-            // Promotion compares separately verified incumbent and stock-delta
-            // work. The stock-only witness is for initial acquisition.
-            if grazing.is_some() || outgoing.grazing.is_some() {
+            if prepared.is_regional() || outgoing.pending.cut().is_regional() {
+                // The ordinary stock path is the transition bridge while the
+                // incoming packet establishes independent physical readiness.
+                if !outgoing
+                    .pending
+                    .cut()
+                    .source_inputs(stream)
+                    .is_some_and(|draws| draws.iter().all(|draw| draw.mesh.is_some()))
+                {
+                    continue;
+                }
+                let canonical = root.canonical.clone();
+                detach(
+                    root,
+                    view.cut.as_mut().unwrap(),
+                    view.selections.as_mut().unwrap(),
+                    owner,
+                    commands,
+                );
+                root.canonical = canonical;
+            } else {
+                // Promotion compares separately verified incumbent and stock-delta
+                // work. The stock-only witness is for initial acquisition.
+                if grazing.is_some() || outgoing.grazing.is_some() {
+                    continue;
+                }
+                let cut = view.cut.as_mut().unwrap();
+                if let Some(submitted) = &root.submitted
+                    && let Some(preview) = Preview::install(
+                        cut,
+                        root.key,
+                        outgoing.pending.cut(),
+                        submitted,
+                        prepared,
+                        &mut root.declared_stock,
+                        commands,
+                    )
+                {
+                    preview.request(cut, root.key, frame);
+                    root.preview = Some(Arc::new(preview));
+                    root.incoming = None;
+                    return true;
+                }
                 continue;
             }
-            let cut = view.cut.as_mut().unwrap();
-            if let Some(submitted) = &root.submitted
-                && let Some(preview) = Preview::install(
-                    cut,
-                    root.key,
-                    outgoing.pending.cut(),
-                    submitted,
-                    prepared,
-                    &mut root.declared_stock,
-                    commands,
-                )
-            {
-                preview.request(cut, root.key, frame);
-                root.preview = Some(Arc::new(preview));
-                root.incoming = None;
-                return true;
-            }
-            continue;
         }
         let Some(generation) = next_serial(generation) else {
             return false;
@@ -1077,7 +1303,7 @@ fn install_one(
         for alias in prepared.aliases() {
             let mut representative = commands.entity(alias);
             representative.insert(Visibility::Visible);
-            if grazing.is_some() {
+            if grazing.is_some() || prepared.is_regional() {
                 representative.insert(NoFrustumCulling);
             } else {
                 representative.remove::<NoFrustumCulling>();
@@ -1320,6 +1546,10 @@ fn detach(
     }
     root.submitted = None;
     if let Some(old) = root.installed.take() {
+        if old.pending.cut().is_regional() {
+            debug!(scope = ?old.pending.cut().scope(), covered_rows = old.pending.cut().covered_rows(),
+                "regional visual cut withdrawn");
+        }
         cut.detach(root.key, selections);
         owner.retire(old.pending.cut().scope());
         for alias in old.pending.cut().aliases() {
@@ -1616,6 +1846,22 @@ fn publish(
                 .iter()
                 .map(|draw| (draw.entity.into(), draw.mesh, draw.material, draw.instances))
         };
+        if attachment.pending.cut().is_regional() && target.stock_control.is_none() {
+            let offered = steady.stage_regional(
+                eye,
+                packet,
+                StaticMeshRangeFrontier::Parent,
+                &mut rows,
+                &phases,
+                inputs(),
+            );
+            attachment.report_stock_gate(if offered {
+                StockGate::Offered
+            } else {
+                StockGate::RegionalPending(steady.target_reason_for(eye, packet))
+            });
+            continue;
+        }
         let recipes = phases.source_recipes(eye, packet, &rows, inputs());
         if !recipes
             .as_ref()

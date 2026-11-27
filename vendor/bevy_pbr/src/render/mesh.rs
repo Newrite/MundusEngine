@@ -45,6 +45,7 @@ pub use static_instances::{
     StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
     StaticMeshCutScope, StaticMeshPrimaryCut,
     StaticMeshCoverageSlab, StaticMeshCoverageBasis, StaticMeshCanonicalRun, StaticMeshCanonicalRows,
+    StaticMeshRegionalBinding,
     StaticMeshStockRoster, StaticMeshStockCoverage, StaticMeshSubmittedCover, StaticMeshPromotionCoverage, StaticMeshPromotionCandidate, StaticMeshPromotionPreparation, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
     StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshSourceReceipt, StaticMeshSourceRecipes,
     StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch, StaticMeshStockWorkItem,

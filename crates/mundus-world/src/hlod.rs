@@ -19,6 +19,7 @@ pub mod cache;
 pub mod donors;
 pub mod forest_canopy;
 pub mod forest_geometry;
+pub mod forest_visual;
 mod node;
 pub mod node_packet;
 pub mod placement_contributions;

@@ -151,6 +151,25 @@ pub(super) fn member_rows(tiers: &CurrentForestTiers<'_>, node: HlodNode) -> Opt
     })
 }
 
+pub(super) fn member_mapping(
+    tiers: &CurrentForestTiers<'_>,
+    basis: &CanonicalSlabs,
+    node: HlodNode,
+) -> Option<StaticMeshCanonicalRows> {
+    let mut masks = BTreeMap::new();
+    mark_leaves(node, &mut masks)?;
+    let mut ranges = Vec::new();
+    for (slab, mask) in masks {
+        let slab = tiers.slabs.get(&slab)?;
+        ranges.extend(
+            leaf_ranges(slab, mask)
+                .into_iter()
+                .map(|rows| (slab.receipt(), rows)),
+        );
+    }
+    basis.rows(ranges)
+}
+
 fn intersection_rows(draw: &[Range<u32>], selection: &[Range<u32>]) -> u64 {
     draw.iter()
         .map(|run| {

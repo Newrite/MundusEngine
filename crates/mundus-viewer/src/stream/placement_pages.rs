@@ -578,13 +578,21 @@ impl<'a> RegionalStock<'a> {
     }
 
     pub(crate) fn page(&self, id: PlacementPageId) -> Option<Entity> {
-        let page = self.0.resident.get(&id)?;
-        if let PageSource::Authoring(catalogue) = &self.0.source
-            && page.revision != catalogue.page(id)?.descriptor.revision
-        {
-            return None;
+        Some(self.0.current_forest_page(id)?.draws.root)
+    }
+
+    pub(crate) fn authored_roots(&self) -> BTreeMap<HlodNode, Bounds> {
+        match &self.0.source {
+            PageSource::Authoring(catalog) => catalog.root_bounds(),
+            PageSource::Packed(_) => BTreeMap::new(),
         }
-        Some(page.draws.root)
+    }
+
+    pub(crate) fn authored_root_revision(&self) -> Option<u64> {
+        match &self.0.source {
+            PageSource::Authoring(catalog) => Some(catalog.root_revision),
+            PageSource::Packed(_) => None,
+        }
     }
 
     /// An entity can batch unrelated placements. Omit it only when every row
@@ -838,6 +846,26 @@ impl PageWork {
 }
 
 impl PageRoom {
+    pub(super) fn authoring_forest_shards<'a>(
+        &self,
+        members: impl IntoIterator<Item = &'a str>,
+    ) -> Option<Vec<(PlacementPageId, usize)>> {
+        let PageSource::Authoring(catalog) = &self.source else {
+            return None;
+        };
+        catalog.pages_matching_ids(members)
+    }
+
+    pub(super) fn current_forest_page(&self, id: PlacementPageId) -> Option<&PageDraws> {
+        let page = self.resident.get(&id)?;
+        if let PageSource::Authoring(catalog) = &self.source
+            && page.revision != catalog.page(id)?.descriptor.revision
+        {
+            return None;
+        }
+        Some(page)
+    }
+
     pub(super) fn packed_source(&self) -> Option<&Arc<PlacementPages>> {
         match &self.source {
             PageSource::Packed(pages) => Some(pages),
@@ -1649,12 +1677,14 @@ pub(super) fn prepare_authoring(
     space: &mundus_world::Space,
     world: &mundus_world::WorldIndex,
     slots: &crate::ModelSlots,
+    forest: Option<Arc<GroupPlacementBases>>,
 ) -> Result<PreparedPageSource, String> {
     let source = PageSource::Authoring(authored::Catalog::new(
         &scene.placements,
         space,
         world,
         slots,
+        forest,
     )?);
     Ok(PreparedPageSource {
         index: source.coverage(),
@@ -1708,9 +1738,10 @@ pub(super) fn schedule(
             origin: bounds.min,
             cell_meters: cell,
             capacity,
-            forest_leaves: pages
-                .packed_source()
-                .and_then(|source| stream.forest_leaf_bases(source)),
+            forest_leaves: match pages.packed_source() {
+                Some(source) => stream.forest_leaf_bases(source),
+                None => stream.editor_forest_leaf_bases(space),
+            },
             model_page_budget: stream.model_page_budget.clone(),
             model_page_pool: stream.model_page_pool.clone(),
         };
@@ -2132,9 +2163,11 @@ fn publish_page(
             .checked_add(batches.groups.len())?;
         budget.reserve(draw_count)
     });
-    let singletons = packed
-        .as_ref()
-        .and_then(|source| stream.forest_singleton_bases(&space, id, source));
+    let singletons = match &packed {
+        Some(source) => stream.forest_singleton_bases(&space, id, source),
+        None if stream.static_mesh_batch_deferred => stream.editor_forest_leaf_bases(&space),
+        None => None,
+    };
     let draws = spawn_placements(
         &space,
         layer_root,
@@ -2275,7 +2308,11 @@ pub(super) fn publish_test_page(
                 .iter()
                 .map(|&ordinal| scene.placements[ordinal].clone())
                 .collect();
-            (rows, PageOwner::Authoring(page.ordinals.clone()), None)
+            (
+                rows,
+                PageOwner::Authoring(page.ordinals.clone()),
+                stream.editor_forest_leaf_bases(space),
+            )
         }
     };
     let placements = PreparedPlacements::new(
@@ -2733,6 +2770,10 @@ mod tests {
             stream.ray_environment = None;
             stream.static_mesh_batch = true;
             stream.delay = Duration::ZERO;
+            stream.configure_editor_forest_leaf_batches(
+                &space,
+                Arc::new(GroupPlacementBases::try_from(BTreeSet::from(["sculpture".to_owned()])).unwrap()),
+            );
             stream.placement_page_jobs = 1;
             stream.placement_page_read_bytes = 512;
             stream.placement_page_apply_budget = Duration::from_millis(10);
@@ -2864,6 +2905,17 @@ mod tests {
                 .source
                 .descriptor(pages.source.index_of(near).unwrap());
             assert!(descriptor.bounds.contains([expected, 0., -72.]));
+            assert_eq!(
+                pages.authoring_forest_shards(["near-second"]).unwrap(),
+                [(near, 2)]
+            );
+            let (_, authored) = stream.regional_editor_stock(&space).unwrap();
+            assert_eq!(authored.authored_root_revision(), Some(revision));
+            let root_node = HlodNode::from_world_xz(
+                mundus_world::hlod::HlodLevel::Cell1024,
+                [expected, -72.],
+            ).unwrap();
+            assert!(authored.authored_roots()[&root_node].contains([expected, 0., -72.]));
             let instances = app.world().get::<StaticMeshInstances>(group).unwrap();
             assert_eq!(instances.transforms()[1].translation.x, expected);
             assert!(app.world().get::<ShadowCasterPage>(group).is_none());

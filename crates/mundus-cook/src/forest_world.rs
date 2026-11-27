@@ -8,6 +8,7 @@ use std::path::Path;
 use mundus_cook::hlod::forest_packets::{self, ForestPacketPolicy};
 use mundus_cook::hlod::forest_tiers::canopy::ForestCanopyRecipe;
 use mundus_cook::hlod::forest_tiers::{self, ForestTierPolicy, ForestTierWork};
+use mundus_cook::hlod::forest_visual;
 use mundus_cook::source_provenance::AuthoringProvenance;
 use mundus_vfs::{Mount, PublishStats, Vfs, publish};
 use mundus_world::hlod::HlodRequest;
@@ -83,8 +84,14 @@ pub(super) fn publish_world(
             );
         }
     }
-    let combined = Vfs::new(vec![baseline, forest]);
+    let combined = Vfs::new(vec![baseline.clone(), forest.clone()]);
     verify(&combined)?;
+    let visual = work.path().join("visual");
+    std::fs::create_dir(&visual)?;
+    let cache = destination.join(".cook-cache").join("forest-visual");
+    let stats = forest_visual::cook_packed(&combined, &visual, &cache, None)?;
+    println!("Visual forest cook {stats:?}");
+    let combined = Vfs::new(vec![baseline, forest, Mount::loose(&visual)?]);
     Ok(publish(&combined, destination)?)
 }
 

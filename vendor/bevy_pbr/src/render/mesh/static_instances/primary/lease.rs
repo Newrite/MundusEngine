@@ -224,6 +224,7 @@ impl PhysicalInputs {
         clock: &mut ScopeClock,
         planar: Option<PlanarRequest>,
         motion_support: Option<&Arc<StaticMeshStockMotionSupport>>,
+        regional: bool,
     ) -> Option<Self> {
         let eye = world.get_entity(main).ok()?;
         let camera = eye.get::<Camera>()?;
@@ -232,6 +233,7 @@ impl PhysicalInputs {
             || !eye.contains::<DeferredPrepass>()
             || eye.get::<Msaa>() != Some(&Msaa::Off)
             || eye.contains::<NoCpuCulling>()
+            || regional && eye.contains::<crate::PlanarWaterCapture>()
         {
             return None;
         }
@@ -291,7 +293,7 @@ impl PhysicalInputs {
             mesh, image, material, event_watermark::<Shader>(world)?,
             event_watermark::<bevy_render::storage::ShaderBuffer>(world)?,
         ];
-        let motion_support = motion_support.filter(|_| forced_clip);
+        let motion_support = motion_support.filter(|_| forced_clip && !regional);
         if let Some(support) = motion_support
             && (!support.current(StaticMeshStockSupportEpoch { source: source_epoch, assets })
                 || !support.proves(eye.get::<bevy_camera::primitives::Frustum>()?))
@@ -328,7 +330,9 @@ impl PhysicalInputs {
                 tick::<RenderLayers>(&eye),
             ],
             clip_from_view,
-            forced_clip_camera: if forced_clip {
+            // Regional geometry uses bounded, independently selected footprints.
+            // The owner keeps crossing regions nominated and hardware clips them.
+            forced_clip_camera: if forced_clip && !regional {
                 let pose = if motion_support.is_some() { None } else {
                     Some(eye.get::<GlobalTransform>()?.to_matrix())
                 };
@@ -868,6 +872,7 @@ fn guard_eye(
                     &mut state.clocks[tier.slot()],
                     intent.planar,
                     intent.motion_support.as_ref(),
+                    packet.regional_coverage(tier).is_some(),
                 )
                 .map(Arc::new);
             }
@@ -1033,6 +1038,9 @@ impl StaticMeshPacketPhases<'_, '_> {
         let mesh_id = c.source.mesh?;
         let geometry = ShadowDrawGeometry::get(mesh_id, &self.meshes, &self.allocator)?;
         let (mesh, vertex, index) = geometry.stock_indexed()?;
+        if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+            return None;
+        }
         let RenderMeshBufferInfo::Indexed {
             count,
             index_format,
@@ -1155,14 +1163,27 @@ impl Published {
             .iter()
             .map(|id| phases.lease_bucket(current, rows, *id))
             .collect::<Option<Box<[_]>>>()?;
-        Some(Self {
+        let proof = Self {
             tier,
             packet: packet.clone(),
             view: current.view,
             eye,
             sample: input.clone(),
             buckets,
-        })
+        };
+        if let Some(coverage) = packet.regional_coverage(tier) {
+            if coverage.bindings.len() != proof.buckets.len()
+                || coverage.bindings.iter().zip(&proof.buckets).any(|(binding, bucket)| {
+                    binding.representative != bucket.main
+                        || binding.mesh != bucket.mesh_id
+                        || binding.material != bucket.material_id
+                        || binding.instance_rows.get() != bucket.parent.end - bucket.parent.start
+                })
+            {
+                return None;
+            }
+        }
+        Some(proof)
     }
 
     fn rows(&self) -> Option<u64> {
@@ -1228,8 +1249,17 @@ impl Published {
             || self.eye != other.eye
             || self.view != other.view
             || self.tier == other.tier
-            || !self.same_cover(other)
         {
+            return false;
+        }
+        let exact_cover = if self.packet.regional_coverage(self.tier).is_some()
+            || other.packet.regional_coverage(other.tier).is_some()
+        {
+            self.has_canonical_cover() && other.has_canonical_cover()
+        } else {
+            self.same_cover(other)
+        };
+        if !exact_cover {
             return false;
         }
         let (child, parent) = if self.tier == StaticMeshRangeFrontier::Children {
@@ -1241,6 +1271,20 @@ impl Published {
             .cost()
             .zip(parent.cost())
             .is_some_and(|(c, p)| p.0 < c.0 && p.1 < c.1)
+    }
+
+    fn has_canonical_cover(&self) -> bool {
+        if self.packet.regional_coverage(self.tier).is_some() {
+            return true;
+        }
+        let Some(stock) = self.packet.0.canonical_stock.as_ref() else {
+            return false;
+        };
+        self.buckets
+            .iter()
+            .map(|bucket| Some((bucket.material_id, bucket.canonical.as_ref()?)))
+            .collect::<Option<Vec<_>>>()
+            .is_some_and(|draws| stock.matches_rows(draws))
     }
 
     fn rejection(
@@ -1503,6 +1547,15 @@ impl StaticMeshPrimarySteady {
             return None;
         }
         let f = state.active.as_ref()?;
+        if f.proof.packet.regional_coverage(f.frontier).is_some() {
+            return StaticMeshSubmittedCover::from_regional(
+                Arc::downgrade(&f.proof),
+                eye,
+                f.application_frame,
+                f.frontier,
+                &f.proof.packet,
+            );
+        }
         let basis = f.proof.buckets.first()?.canonical.as_ref()?.basis();
         let draws = f
             .proof
@@ -1780,9 +1833,63 @@ impl StaticMeshPrimarySteady {
             ),
         >,
     ) -> bool {
-        self.eyes
-            .get_mut(&packet.address(eye))
-            .is_some_and(|s| s.stage(eye, packet, rows, phases, sources))
+        let address = packet.address(eye);
+        let Some(tier) = rows.primary.eyes.get(&address).and_then(|current| current.state.selected)
+        else {
+            return false;
+        };
+        if packet.regional_coverage(tier).is_some() {
+            return false;
+        }
+        let Some(state) = self.eyes.get_mut(&address) else {
+            return false;
+        };
+        let Ok(proof) = state.capture_offer(eye, packet, tier, rows, phases, sources) else {
+            return false;
+        };
+        state.set_offer(proof);
+        true
+    }
+
+    /// Validate both sides of a regional handoff before changing the emitting
+    /// representation. Source visibility may be omitted on a subsequent frame
+    /// once the physical draw receipt confirms the offer.
+    pub fn stage_regional(
+        &mut self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        tier: StaticMeshRangeFrontier,
+        rows: &mut StaticMeshInstanceBuffers,
+        phases: &StaticMeshPacketPhases,
+        sources: impl IntoIterator<
+            Item = (
+                MainEntity,
+                Option<AssetId<Mesh>>,
+                AssetId<StandardMaterial>,
+                u32,
+            ),
+        >,
+    ) -> bool {
+        if packet.regional_coverage(tier).is_none() {
+            return false;
+        }
+        let Some(state) = self.eyes.get_mut(&packet.address(eye)) else {
+            return false;
+        };
+        let proof = match state.capture_offer(eye, packet, tier, rows, phases, sources) {
+            Ok(proof) => proof,
+            Err(reason) => {
+                state.target_reason = reason;
+                return false;
+            }
+        };
+        if !rows.commit_primary_ranges_checked(eye, packet, tier, phases) {
+            state.target_reason = "regional range selection changed";
+            return false;
+        }
+        state.set_offer(proof);
+        state.target_reason = "regional draw staged";
+        true
     }
 }
 
@@ -1883,13 +1990,11 @@ impl EyeLease {
         })
     }
 
-    /// Stage once during overlap, after a current packet-wide range commit and
-    /// current authored image validation. The next extraction checks actual
-    /// submitted stock draws for every bucket before this can omit any source.
-    pub fn stage(
+    fn capture_offer(
         &mut self,
         eye: Entity,
         packet: &StaticMeshPrimaryPacket,
+        tier: StaticMeshRangeFrontier,
         rows: &StaticMeshInstanceBuffers,
         phases: &StaticMeshPacketPhases,
         sources: impl IntoIterator<
@@ -1900,31 +2005,42 @@ impl EyeLease {
                 u32,
             ),
         >,
-    ) -> bool {
-        let Some((main, sampled, input, roster)) = self.sample.as_ref() else {
-            return false;
-        };
-        let Some(current) = rows.primary.eyes.get(&packet.address(eye)) else {
-            return false;
-        };
+    ) -> Result<Published, &'static str> {
+        let (main, sampled, inputs, roster) =
+            self.sample.as_ref().ok_or("no current source and view sample")?;
+        let current = rows.primary.eyes.get(&packet.address(eye)).ok_or("no extracted cut")?;
         if packet.0.authority.withdrawn.load(Ordering::Acquire)
             || self.active.is_some()
-            || current.state.selected.is_none()
+            || !current.overlap
             || *main != current.view.main_entity.id()
             || !Arc::ptr_eq(&sampled.0, &packet.0)
         {
-            return false;
+            return Err("source, view or overlap changed");
         }
+        let input = inputs[tier.slot()].as_ref().ok_or("view or selected aliases incomplete")?;
+        if input
+            .planar
+            .as_ref()
+            .is_some_and(|p| self.confirmed != Some(p.request.link))
+        {
+            return Err("reciprocal mirror binding unconfirmed");
+        }
+        let proof = Published::capture(eye, packet, tier, input, current, rows, phases)
+            .ok_or("draw ranges, geometry, pipeline or material pending")?;
         let sources: Vec<_> = sources
             .into_iter()
             .take(roster.draws.len().saturating_add(1))
             .collect();
-        let Some(source_rows) = sources
-            .iter()
-            .try_fold(0u64, |n, (_, _, _, count)| n.checked_add(u64::from(*count)))
-        else {
-            return false;
-        };
+        let regional = packet.regional_coverage(tier).is_some();
+        if !regional {
+            let source_rows = sources
+                .iter()
+                .try_fold(0u64, |sum, (_, _, _, count)| sum.checked_add(u64::from(*count)))
+                .ok_or("source row count overflow")?;
+            if proof.rows() != Some(source_rows) {
+                return Err("instanced source and draw row counts differ");
+            }
+        }
         self.work.stage_source_inputs += sources.len();
         if sources.len() != roster.draws.len()
             || sources.iter().any(|&(id, mesh, mat, count)| {
@@ -1938,51 +2054,40 @@ impl EyeLease {
                         .get(&id)
                         .is_some_and(|&(m, a)| Some(m) == mesh && a == mat)
             })
-            || !phases
-                .source_recipes(eye, packet, rows, sources.iter().copied())
-                .is_some_and(|r| r.all_deferred())
-            || phases.source_ready(eye, packet, rows, sources).is_none()
         {
-            return false;
+            return Err("source bindings differ from the covered roster");
         }
-        let tier = current.state.selected.unwrap();
-        let inputs = input;
-        let Some(input) = inputs[tier.slot()].as_ref() else {
-            return false;
-        };
-        if input
-            .planar
-            .as_ref()
-            .is_some_and(|p| self.confirmed != Some(p.request.link))
+        if !phases
+            .source_recipes(eye, packet, rows, sources.iter().copied())
+            .is_some_and(|r| r.all_deferred())
         {
-            return false;
+            return Err("source deferred recipes pending or unsupported");
         }
-        let Some(proof) = Published::capture(eye, packet, tier, input, current, rows, phases)
-        else {
-            return false;
-        };
-        if proof.rows() != Some(source_rows) {
-            return false;
+        if phases.source_ready(eye, packet, rows, sources).is_none() {
+            return Err("visible stock source phase pending");
         }
-        if packet.0.tier_aliases.is_some() && tier == StaticMeshRangeFrontier::Parent {
+        if packet.0.tier_aliases.is_some() && tier == StaticMeshRangeFrontier::Parent
+            && (!regional || packet.frontier_aliases(StaticMeshRangeFrontier::Children).is_some())
+        {
             let children = StaticMeshRangeFrontier::Children;
-            let Some(child) = inputs[children.slot()]
+            let child = inputs[children.slot()]
                 .as_ref()
                 .and_then(|i| Published::capture(eye, packet, children, i, current, rows, phases))
-            else {
-                return false;
-            };
+                .ok_or("child draw ranges or resources pending")?;
             if !child.valid_successor(&proof) {
-                return false;
+                return Err("parent does not improve the same cover");
             }
         }
-        packet
+        Ok(proof)
+    }
+
+    fn set_offer(&mut self, proof: Published) {
+        proof.packet
             .0
             .authority
             .offer_hint
-            .store(tier.hint(), Ordering::Release);
+            .store(proof.tier.hint(), Ordering::Release);
         self.offer = Some(Arc::new(proof));
-        true
     }
 }
 

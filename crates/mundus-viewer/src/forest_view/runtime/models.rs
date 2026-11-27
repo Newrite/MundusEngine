@@ -12,20 +12,37 @@ use bevy::{camera::visibility::RenderLayers, prelude::*, render::renderer::Rende
 use mundus_world::hlod::{HlodLevel, HlodNode, node_packet::tier::NodeTierBinding};
 
 use crate::{
-    SceneIndex, forest_tier_startup::CurrentForestTiers, geometry::MeshStream, stream::Stream,
+    SceneIndex,
+    forest_tier_startup::{
+        CurrentForestTiers,
+        visual::{ReadyProduct, VisualForestProducts},
+    },
+    geometry::MeshStream,
+    stream::Stream,
     texture::TextureStream,
 };
 
 use super::super::upper::{
     Layout,
-    models::{Model, ModelAllocation, ModelImage, material_image, stage_allocation},
+    models::{
+        Model, ModelAllocation, ModelImage, material_image, stage_allocation,
+        stage_regional_allocation,
+    },
 };
 use super::canonical::CanonicalSlabs;
 
 #[derive(Default)]
 pub(super) struct Models {
     nodes: BTreeMap<HlodNode, Node>,
+    regional: BTreeMap<HlodNode, RegionalModel>,
+    regional_pending: Vec<HlodNode>,
     directional_lead: Option<HlodNode>,
+}
+
+struct RegionalModel {
+    allocation: Arc<ModelAllocation>,
+    ready: Arc<AtomicBool>,
+    alias: Option<Arc<Model>>,
 }
 
 struct Node {
@@ -134,6 +151,95 @@ impl Node {
 }
 
 impl Models {
+    pub(super) fn stage_regional(
+        &mut self,
+        room: Entity,
+        node: HlodNode,
+        product: Arc<ReadyProduct>,
+        stream: &mut Stream,
+        device: &RenderDevice,
+        commands: &mut Commands,
+    ) -> bool {
+        if self.regional.contains_key(&node) {
+            return false;
+        }
+        let Some(allocation) =
+            stage_regional_allocation(node, product, room, stream, device, commands)
+        else {
+            return false;
+        };
+        self.regional.insert(
+            node,
+            RegionalModel {
+                allocation,
+                ready: Arc::default(),
+                alias: None,
+            },
+        );
+        self.regional_pending.push(node);
+        true
+    }
+
+    pub(super) fn clear_completed_regional_probes(&mut self) {
+        self.regional_pending.retain(|node| {
+            self.regional
+                .get(node)
+                .is_some_and(|model| !model.ready.load(Ordering::Acquire))
+        });
+    }
+
+    pub(super) fn regional_for(
+        &mut self,
+        node: HlodNode,
+        eye: Entity,
+        layers: &RenderLayers,
+        frustum: &bevy::camera::primitives::Frustum,
+        products: &VisualForestProducts,
+        commands: &mut Commands,
+    ) -> Option<Box<[Arc<Model>]>> {
+        let resident = self.regional.get_mut(&node)?;
+        let product = products.ready(node)?;
+        if !resident.ready.load(Ordering::Acquire)
+            || !resident.allocation.intersects(frustum)
+            || !resident
+                .allocation
+                .regional_product()
+                .is_some_and(|built| built.current() && built.identity == product.identity)
+        {
+            return None;
+        }
+        let alias = resident
+            .alias
+            .get_or_insert_with(|| Arc::new(resident.allocation.for_eye(eye, layers, commands)));
+        Some(Box::new([alias.clone()]))
+    }
+
+    pub(super) fn retain_regional(
+        &mut self,
+        clear: bool,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
+    ) {
+        self.regional.retain(|_, resident| {
+            if !clear
+                && resident
+                    .allocation
+                    .regional_product()
+                    .is_some_and(ReadyProduct::current)
+            {
+                return true;
+            }
+            if let Some(alias) = &resident.alias
+                && let Ok(mut entity) = commands.get_entity(alias.representative)
+            {
+                entity.despawn();
+            }
+            resident.allocation.despawn(commands);
+            retired.push(resident.allocation.clone());
+            false
+        });
+    }
+
     pub(super) fn directional_preparing(
         &self,
         geometry: &MeshStream,
@@ -365,6 +471,20 @@ impl Models {
                     ready: node.ready.clone(),
                 })
             })
+            .chain(
+                self.regional_pending
+                    .iter()
+                    .filter_map(|node| self.regional.get(node))
+                    .map(|resident| ModelProbe {
+                        owners: Box::new([(
+                            resident.allocation.clone(),
+                            resident
+                                .allocation
+                                .confirmed_image(geometry, textures, materials),
+                        )]),
+                        ready: resident.ready.clone(),
+                    }),
+            )
             .collect()
     }
 
@@ -391,6 +511,17 @@ impl Models {
     /// Removing one eye's representatives leaves the buffer owner and other
     /// eyes intact.
     pub(super) fn release_eye(&mut self, eye: Entity, commands: &mut Commands) {
+        for resident in self.regional.values_mut() {
+            if resident
+                .alias
+                .as_ref()
+                .is_some_and(|alias| alias.eye == eye)
+                && let Some(alias) = resident.alias.take()
+                && let Ok(mut entity) = commands.get_entity(alias.representative)
+            {
+                entity.despawn();
+            }
+        }
         for node in self.nodes.values_mut() {
             if let Some(aliases) = node.by_eye.remove(&eye) {
                 aliases.despawn(commands);

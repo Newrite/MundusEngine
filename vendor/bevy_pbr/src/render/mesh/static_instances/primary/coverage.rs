@@ -1,7 +1,7 @@
 //! Exact authored row identities for selectively promoting an already covered
 //! footprint. World records and placement IDs are resolved by the caller once.
 use super::*;
-use core::ops::Range;
+use core::{num::NonZeroU32, ops::Range};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StaticMeshCoverageSlab {
@@ -101,6 +101,50 @@ pub struct StaticMeshStockCoverage {
     pub draw: MainEntity,
     pub material: AssetId<StandardMaterial>,
     pub rows: StaticMeshCanonicalRows,
+}
+
+/// One physical draw binding belonging to a regional product.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StaticMeshRegionalBinding {
+    /// Entity allowed to draw this range for the packet's view.
+    pub representative: MainEntity,
+    /// Indexed mesh that must have a prepared allocation.
+    pub mesh: AssetId<Mesh>,
+    /// Material that must have a prepared binding.
+    pub material: AssetId<StandardMaterial>,
+    /// Number of model rows in the actual GPU draw range.
+    pub instance_rows: NonZeroU32,
+}
+
+#[derive(PartialEq)]
+pub(super) struct RegionalCoverage {
+    pub(super) product: [u8; 32],
+    pub(super) bindings: Box<[StaticMeshRegionalBinding]>,
+}
+
+impl RegionalCoverage {
+    pub(super) fn new(
+        product: [u8; 32],
+        stock: &StaticMeshStockRoster,
+        covered: &[StaticMeshCanonicalRows],
+        aliases: &[MainEntity],
+        bindings: impl IntoIterator<Item = StaticMeshRegionalBinding>,
+    ) -> Option<Self> {
+        let mut bindings = bindings
+            .into_iter()
+            .take(aliases.len().checked_add(1)?)
+            .collect::<Box<[_]>>();
+        bindings.sort_unstable_by_key(|binding| binding.representative);
+        if !bindings
+            .iter()
+            .map(|binding| binding.representative)
+            .eq(aliases.iter().copied())
+            || !stock.matches_row_coverage(covered)
+        {
+            return None;
+        }
+        Some(Self { product, bindings })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -287,6 +331,24 @@ impl StaticMeshSubmittedCover {
             cover: Cover::collect(basis, draws)?,
         })
     }
+
+    pub(super) fn from_regional(
+        proof: std::sync::Weak<super::lease::Published>,
+        eye: Entity,
+        frame: u32,
+        frontier: StaticMeshRangeFrontier,
+        packet: &StaticMeshPrimaryPacket,
+    ) -> Option<Self> {
+        packet.regional_coverage(frontier)?;
+        Some(Self {
+            proof,
+            packet: packet.clone(),
+            eye,
+            frame,
+            frontier,
+            cover: packet.0.canonical_stock.as_ref()?.0.cover.clone(),
+        })
+    }
 }
 
 /// Structural proof for adding a strictly nonempty, disjoint group of ordinary
@@ -466,6 +528,84 @@ pub struct StaticMeshPromotionPreparation {
 mod tests {
     use super::*;
     use bevy_core_pipeline::core_3d::Opaque3d;
+
+    #[test]
+    fn regional_bindings_prove_source_coverage_independently_of_physical_rows() {
+        let mut world = World::new();
+        let [source, alias, other] = std::array::from_fn(|_| world.spawn_empty().id().into());
+        let basis = StaticMeshCoverageBasis::new(Box::new([StaticMeshCoverageSlab {
+            identity: [1; 32],
+            rows: NonZeroU32::new(10_001).unwrap(),
+        }]))
+        .unwrap();
+        let span = |rows| {
+            StaticMeshCanonicalRows::new(
+                &basis,
+                Box::new([StaticMeshCanonicalRun { slab: 0, rows }]),
+            )
+            .unwrap()
+        };
+        let material = AssetId::default();
+        let binding = StaticMeshRegionalBinding {
+            representative: alias,
+            mesh: AssetId::default(),
+            material,
+            instance_rows: NonZeroU32::MIN,
+        };
+        let packet = || {
+            StaticMeshPrimaryPacket::new(NonZeroU64::MIN, [source], [alias])
+                .unwrap()
+                .with_stock_roster(
+                    StaticMeshStockRoster::new(Box::new([StaticMeshStockCoverage {
+                        draw: source,
+                        material,
+                        rows: span(0..10_000),
+                    }]))
+                    .unwrap(),
+                )
+                .unwrap()
+        };
+        let parent = StaticMeshRangeFrontier::Parent;
+        let product = [2; 32];
+        assert!(
+            packet()
+                .with_regional_coverage(parent, product, &[span(1..10_001)], [binding])
+                .is_none()
+        );
+        assert!(
+            packet()
+                .with_regional_coverage(parent, product, &[span(0..5_001), span(5_000..10_000)], [binding])
+                .is_none()
+        );
+        assert!(
+            packet()
+                .with_regional_coverage(parent, product, &[span(0..10_000)], [binding, binding])
+                .is_none()
+        );
+        let foreign = StaticMeshRegionalBinding { representative: other, ..binding };
+        assert!(
+            packet()
+                .with_regional_coverage(parent, product, &[span(0..10_000)], [foreign])
+                .is_none()
+        );
+        let regional = packet()
+            .with_regional_coverage(parent, product, &[span(5_000..10_000), span(0..5_000)], [binding])
+            .unwrap();
+        assert_eq!(regional.regional_product(parent), Some(product));
+        assert_eq!(
+            regional.regional_coverage(parent).unwrap().bindings[0].instance_rows.get(),
+            1,
+        );
+        let eye = world.spawn_empty().id();
+        let token = StaticMeshSubmittedCover::from_regional(std::sync::Weak::new(), eye, 10, parent, &regional)
+            .unwrap();
+        assert!(regional.0.canonical_stock.as_ref().unwrap().certifies(&token));
+        assert!(
+            StaticMeshSubmittedCover::from_regional(std::sync::Weak::new(), eye, 10, parent, &packet())
+                .is_none()
+        );
+    }
+
     #[test]
     fn exact_promotion_prewarm_keeps_incumbent_stock_delta_and_sibling_current() {
         let mut world = World::new();

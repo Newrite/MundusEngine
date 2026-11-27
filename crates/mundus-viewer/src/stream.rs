@@ -631,6 +631,7 @@ pub struct Stream {
     delay: Duration,
     /// Installed once before streaming when startup opts particular rooms into resolved placements.
     effective_placements: Option<BTreeMap<String, EffectivePlacementSource>>,
+    editor_forest_source: Option<forest_source::EditorForestSource>,
     inflight: Option<Load>,
     page_work: PageWork,
     pub(crate) placement_page_apply_budget: Duration,
@@ -650,6 +651,7 @@ pub struct Stream {
     pub(crate) planar_lods: bool,
     pub(crate) static_mesh_batch_deferred: bool,
     forest_leaf_batches: Option<ForestLeafBatches>,
+    editor_forest_leaf_batches: Option<(String, Arc<GroupPlacementBases>)>,
     forest_deferred_singletons: Option<ForestDeferredSingletons>,
     draw_lod_trace: Option<DrawLodTrace>,
     slot_bindings: HashMap<usize, Option<MeshSlotBinding>>,
@@ -907,6 +909,7 @@ impl Stream {
             vfs,
             delay,
             effective_placements: None,
+            editor_forest_source: None,
             inflight: None,
             page_work: default(),
             placement_page_apply_budget: Duration::from_micros(
@@ -928,6 +931,7 @@ impl Stream {
             planar_lods: false,
             static_mesh_batch_deferred: false,
             forest_leaf_batches: None,
+            editor_forest_leaf_batches: None,
             forest_deferred_singletons: None,
             draw_lod_trace: None,
             slot_bindings: default(),
@@ -2334,6 +2338,19 @@ impl Stream {
     fn forest_leaf_bases(&self, source: &Arc<PlacementPages>) -> Option<Arc<GroupPlacementBases>> {
         let scope = self.forest_leaf_batches.as_ref()?;
         (scope.source.as_ptr() == Arc::as_ptr(source)).then(|| scope.bases.clone())
+    }
+
+    pub(crate) fn configure_editor_forest_leaf_batches(
+        &mut self,
+        space: &str,
+        bases: Arc<GroupPlacementBases>,
+    ) {
+        self.editor_forest_leaf_batches = Some((space.to_owned(), bases));
+    }
+
+    fn editor_forest_leaf_bases(&self, space: &str) -> Option<Arc<GroupPlacementBases>> {
+        let (configured, bases) = self.editor_forest_leaf_batches.as_ref()?;
+        (space == configured).then(|| bases.clone())
     }
 
     fn forest_singleton_bases(
@@ -4294,7 +4311,10 @@ pub fn stream_spaces(
             ))
         } else {
             match e.world.begin_scene_load(name) {
-                Ok(request) => Some(authoring::EditorInput::Load(request)),
+                Ok(request) => Some(authoring::EditorInput::Load(
+                    request,
+                    stream.editor_forest_leaf_bases(name),
+                )),
                 Err(err) => {
                     error!("authoring request for {name}: {err}");
                     exit.write(AppExit::error());
