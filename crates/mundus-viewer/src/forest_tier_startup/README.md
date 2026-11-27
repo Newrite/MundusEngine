@@ -10,6 +10,10 @@
 - [visual.rs](visual.rs) prepares regional color meshes from the checked tier
   roster. Workers use shipped products or a private content-addressed cache and
   build misses against the same source. Source generations govern publication.
+  A mounted [visual catalogue](visual/catalogue.rs) can start nearby eligible
+  cooked products before the canonical tier window arrives. Early acquisition
+  requests that same window through the tier owner. Coverage starts after
+  canonical membership and physical bindings are confirmed.
   The ordinary mesh allocator confirms slices before a product can be offered for
   a render cut. Valid backing can survive view changes and be reauthorized after
   Undo, including reuse when memory admission would reject a new allocation.

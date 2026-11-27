@@ -23,7 +23,7 @@ use bevy::pbr::{
 use bevy::render::{Extract, ExtractSchedule, RenderApp};
 use bevy::tasks::IoTaskPool;
 use mundus_world::hlod::{
-    forest_canopy::{ForestCanopyBase, ForestCanopyCatalogue, ForestCanopyRegion},
+    forest_canopy::{ForestCanopyBase, ForestCanopyCatalogue, ForestCanopyCell, ForestCanopyPage, ForestCanopyRegion},
     service::node_packet::NodePacketStore,
 };
 use mundus_world::{BaseAlpha, BaseGeometry, Bounds, PlacementPageId, Pose};
@@ -60,6 +60,7 @@ pub(crate) struct RegionalCanopies {
     entries: HashMap<usize, Entry>,
     candidates: Candidates,
     reads: Vec<usize>,
+    read_candidates: Vec<CanopyReadCandidate>,
     offers: Vec<RegionalCanopyOffer>,
     applied_view: Option<DirectionalForestPass>,
     applied: BTreeSet<HlodNode>,
@@ -138,6 +139,43 @@ struct CanopyStockCell {
     receipt: Arc<RegionalCanopyReceipt>,
 }
 
+/// A checked packed body and a whole non-marker canopy cohort within it.
+/// Its provenance follows the catalogue, independently of GPU allocation and view.
+#[derive(Clone)]
+pub(crate) struct CanopyDonorPage {
+    catalogue: Arc<Catalogue>,
+    product: usize,
+    cell: usize,
+    page: ForestCanopyPage,
+}
+
+impl CanopyDonorPage {
+    fn new(catalogue: &Arc<Catalogue>, product: usize, cell: usize, page: PlacementPageId) -> Option<Self> {
+        let cohort = &catalogue.products.regions()[product].cells()[cell];
+        if cohort.bases.is_empty() {
+            return None;
+        }
+        let index = cohort.pages.binary_search_by_key(&page, |entry| entry.id).ok()?;
+        Some(Self { catalogue: catalogue.clone(), product, cell, page: cohort.pages[index] })
+    }
+
+    pub(crate) fn bases(&self) -> &[ForestCanopyBase] {
+        &self.catalogue.products.regions()[self.product].cells()[self.cell].bases
+    }
+
+    /// Page reads from this immutable source have already validated the body
+    /// fingerprint that the catalogue records for this exact address.
+    pub(crate) fn matches_source(&self, source: &PlacementPages, page: PlacementPageId) -> bool {
+        std::ptr::eq(source, Arc::as_ptr(&self.catalogue.source)) && self.page.id == page
+    }
+
+    pub(crate) fn same_membership(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.catalogue.source, &other.catalogue.source)
+            && self.page == other.page
+            && self.bases().iter().map(|base| &base.id).eq(other.bases().iter().map(|base| &base.id))
+    }
+}
+
 /// Canonical game source cohorts for the main eye's physically submitted C3 cut.
 pub(crate) struct CanopyStockCoverage {
     catalogue: Arc<Catalogue>,
@@ -149,6 +187,14 @@ pub(crate) struct CanopyStockCoverage {
 impl CanopyStockCoverage {
     pub(crate) fn same(&self, other: &Self) -> bool {
         self.revision == other.revision && self.view == other.view
+    }
+
+    pub(crate) fn donor_page(&self, page: PlacementPageId) -> Option<CanopyDonorPage> {
+        let selection = self.cells.get(&page.cell)?;
+        self.submitted(selection)?;
+        let plan = CanopyDonorPage::new(&self.catalogue, selection.product, selection.cell, page)?;
+        selection.receipt.retain_for_stock_coverage();
+        Some(plan)
     }
 
     pub(crate) fn matches_bases<'b>(
@@ -184,18 +230,20 @@ impl CanopyStockCoverage {
         }).then_some(receipt)
     }
 
-    fn cohorts(&self, page: PlacementPageId) -> Option<(&[ForestCanopyBase], &RegionalCanopyReceipt)> {
-        let CanopyStockCell { product, cell, receipt } = self.cells.get(&page.cell)?;
-        let cell = &self.catalogue.products.regions()[*product].cells()[*cell];
-        cell.pages
-            .binary_search_by_key(&page, |entry| entry.id)
-            .ok()?;
-        receipt.submitted_to(
+    fn submitted(&self, selection: &CanopyStockCell) -> Option<u32> {
+        selection.receipt.submitted_to(
             self.view.shadow.camera.into(),
             self.view.shadow.light.into(),
             self.view.clip,
-        )?;
-        Some((&cell.bases, receipt))
+        )
+    }
+
+    fn cohorts(&self, page: PlacementPageId) -> Option<(&[ForestCanopyBase], &RegionalCanopyReceipt)> {
+        let selection = self.cells.get(&page.cell)?;
+        let cell = &self.catalogue.products.regions()[selection.product].cells()[selection.cell];
+        cell.pages.binary_search_by_key(&page, |entry| entry.id).ok()?;
+        self.submitted(selection)?;
+        Some((&cell.bases, &selection.receipt))
     }
 
 }
@@ -237,24 +285,40 @@ pub(crate) struct PlannedCanopyStock<'a> {
 }
 
 impl PlannedCanopyStock<'_> {
-    /// A live catalogue reader permits a brief provisional lead. Once its
-    /// source proof is available, only a matching admitted product can lead.
+    pub(crate) fn reading_catalogue(&self) -> bool {
+        self.opening_catalogue
+    }
+
+    /// A live catalogue reader permits a brief provisional lead for checked
+    /// visual cohorts. It carries no canopy-only donor proof until it resolves.
     pub(crate) fn can_wait_for_bases<'a>(
         &self,
         page: PlacementPageId,
         bases: impl Iterator<Item = &'a str> + Clone,
     ) -> bool {
-        self.opening_catalogue || self.owner.catalogue.as_ref().is_some_and(|catalogue| {
-            self.owner.planned_products.iter().any(|&index| {
-                let cells = catalogue.products.regions()[index].cells();
-                let Ok(index) = cells.binary_search_by_key(&page.cell, |cell| cell.cell) else {
-                    return false;
-                };
-                let cell = &cells[index];
-                cell.pages.binary_search_by_key(&page, |page| page.id).is_ok()
-                    && bases.clone().all(|base| {
-                        cell.bases.binary_search_by(|cohort| cohort.id.as_str().cmp(base)).is_ok()
-                    })
+        self.opening_catalogue || self.cohorts(page).any(|(_, _, cell)| {
+            bases.clone().all(|base| {
+                cell.bases.binary_search_by(|cohort| cohort.id.as_str().cmp(base)).is_ok()
+            })
+        })
+    }
+
+    pub(crate) fn donor_page(&self, page: PlacementPageId) -> Option<CanopyDonorPage> {
+        let (product, cell, _) = self.cohorts(page).next()?;
+        CanopyDonorPage::new(self.owner.catalogue.as_ref()?, product, cell, page)
+    }
+
+    fn cohorts(&self, page: PlacementPageId) -> impl Iterator<Item = (usize, usize, &ForestCanopyCell)> {
+        self.owner.catalogue.iter().flat_map(move |catalogue| {
+            self.owner.planned_products.iter().filter_map(move |&product| {
+                let cells = catalogue.products.regions()[product].cells();
+                let cell = cells.binary_search_by_key(&page.cell, |entry| entry.cell).ok()?;
+                let cohort = &cells[cell];
+                if cohort.bases.is_empty() {
+                    return None;
+                }
+                cohort.pages.binary_search_by_key(&page, |entry| entry.id).ok()?;
+                Some((product, cell, cohort))
             })
         })
     }
@@ -275,6 +339,12 @@ enum Body {
         upload_reclaimed: bool,
     },
     Failed,
+}
+
+struct CanopyReadCandidate {
+    product: usize,
+    view_priority: Option<(u32, u32)>,
+    order: usize,
 }
 
 struct Entry {
@@ -395,6 +465,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         entries: HashMap::new(),
         candidates: Candidates::default(),
         reads: Vec::new(),
+        read_candidates: Vec::new(),
         offers: Vec::new(),
         applied_view: None,
         applied: BTreeSet::new(),
@@ -709,6 +780,8 @@ fn select(
 
     let mut readers = state.reads.len();
     let worker_count = IoTaskPool::get().thread_num().div_ceil(2).max(1);
+    state.read_candidates.clear();
+    let eye = stock_view.and_then(|view| transforms.get(view.shadow.camera).ok());
     let mut requested = BTreeSet::new();
     let mut covered = BTreeSet::new();
     let mut early_pages = Vec::new();
@@ -731,28 +804,15 @@ fn select(
         });
         if needs_upload && !has_ancestor(&requested, node) {
             if readers < worker_count {
-                if let Some(task) = prepare(&catalogue.store, product, &state.account) {
-                    readers += 1;
-                    state.reads.push(index);
-                    match state.entries.entry(index) {
-                        std::collections::hash_map::Entry::Occupied(mut existing) => {
-                            let entry = existing.get_mut();
-                            entry.body = Body::Reading(task);
-                            entry.lead = CanopyLead::new(now);
-                        }
-                        std::collections::hash_map::Entry::Vacant(new) => {
-                            new.insert(Entry {
-                                body: Body::Reading(task),
-                                used: clock,
-                                receipt: Arc::default(),
-                                lead: CanopyLead::new(now),
-                                stock: StockRoster::default(),
-                            });
-                        }
-                    }
-                } else {
-                    stats.denied_host += 1;
-                }
+                state.read_candidates.push(CanopyReadCandidate {
+                    product: index,
+                    view_priority: eye.and_then(|eye| {
+                        canopy_read_priority(product, eye, &sources.stream, &sources.pilot.space, room)
+                    }),
+                    order: state.read_candidates.len(),
+                });
+            } else {
+                stats.denied_host += 1;
             }
             requested.insert(node);
         }
@@ -852,6 +912,46 @@ fn select(
         });
     }
 
+    state.read_candidates.sort_unstable_by_key(|candidate| {
+        (candidate.view_priority.is_none(), candidate.view_priority, candidate.order)
+    });
+    for candidate in state.read_candidates.drain(..) {
+        if readers == worker_count {
+            break;
+        }
+        let index = candidate.product;
+        let product = &products[index];
+        if let Some(task) = prepare(&catalogue.store, product, &state.account) {
+            readers += 1;
+            state.reads.push(index);
+            match state.entries.entry(index) {
+                std::collections::hash_map::Entry::Occupied(mut existing) => {
+                    let entry = existing.get_mut();
+                    entry.body = Body::Reading(task);
+                    entry.lead = CanopyLead::new(now);
+                }
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    new.insert(Entry {
+                        body: Body::Reading(task),
+                        used: clock,
+                        receipt: Arc::default(),
+                        lead: CanopyLead::new(now),
+                        stock: StockRoster::default(),
+                    });
+                }
+            }
+            if stock_view.is_some() {
+                state.planned_products.push(index);
+            }
+            if trace && candidate.view_priority.is_some() {
+                debug!(node = ?product.node(), priority = ?candidate.view_priority,
+                    "canopy read prioritized for avoidable main-eye stock");
+            }
+        } else {
+            stats.denied_host += 1;
+        }
+    }
+
     early_casters.replace(
         DirectionalShadowView {
             camera: view.pass.eye,
@@ -888,6 +988,30 @@ fn select(
             "independent forest canopy demand"
         );
     }
+}
+
+fn canopy_read_priority(
+    product: &ForestCanopyRegion,
+    eye: &GlobalTransform,
+    stream: &Stream,
+    space: &str,
+    room: Entity,
+) -> Option<(u32, u32)> {
+    let direction = *eye.forward();
+    product.cells().iter().filter_map(|cell| {
+        if cell.bases.is_empty() || !stream.can_avoid_forest_stock(space, room, cell.cell) {
+            return None;
+        }
+        let center = Vec3::from_array(cell.bounds.min).midpoint(Vec3::from_array(cell.bounds.max));
+        let offset = center - eye.translation();
+        let depth = offset.dot(direction);
+        if !depth.is_finite() || depth <= 0. {
+            return None;
+        }
+        let lateral = (offset - depth * direction).length_squared() / (depth * depth);
+        let distance = offset.length_squared();
+        (lateral.is_finite() && distance.is_finite()).then_some((lateral.to_bits(), distance.to_bits()))
+    }).min()
 }
 
 fn reclaim_upload_bodies(account: &Account, entries: &mut HashMap<usize, Entry>, clock: u64) {

@@ -1109,8 +1109,9 @@ impl PageRoom {
         id: PlacementPageId,
         omission: &PackedForestCoverage,
     ) -> Option<&RegionalDonorCoverage> {
+        let identity = omission.visual_identity()?;
         self.regional_donors.get(&id.cell).filter(|grant| {
-            grant.coverage.identity == omission.identity && grant.packet.coverage_frame().is_some()
+            grant.coverage.visual_identity() == Some(identity) && grant.packet.coverage_frame().is_some()
         })
     }
 
@@ -1132,6 +1133,22 @@ impl PageRoom {
             } else {
                 true
             }
+    }
+
+    pub(super) fn can_avoid_forest_stock(&self, cell: [i128; 2]) -> bool {
+        let (Some(source), Some(demand)) = (self.packed_source(), self.demand.as_ref()) else {
+            return false;
+        };
+        let pages = source.pages();
+        let first = pages.partition_point(|page| page.id.cell < cell);
+        pages[first..].iter().take_while(|page| page.id.cell == cell)
+            .enumerate().any(|(offset, page)| {
+                let need = demand.donors[first + offset];
+                need.main_color && !need.independent
+                    && self.resident.get(&page.id).is_none_or(|resident| {
+                        resident.omission.is_some() && resident.donor.is_none()
+                    })
+            })
     }
 
     #[cfg(test)]
@@ -1386,7 +1403,7 @@ impl PageRoom {
             && page
                 .donor
                 .as_ref()
-                .is_none_or(|donor| donor.protected_by.is_none())
+                .is_none_or(|donor| !self.donor_has_current_hold(id, donor))
             && page
                 .sections()
                 .all(|(draws, preparation)| preparation.ready() && !draws.ray_watch.pending())
@@ -1396,6 +1413,14 @@ impl PageRoom {
                     && demand.pending_sun.binary_search(&index).is_err()
                     && demand.pending_lights.binary_search(&index).is_err()
             })
+    }
+
+    fn donor_has_current_hold(&self, id: PlacementPageId, donor: &DonorSection) -> bool {
+        donor.protected_by.is_some_and(|generation| {
+            self.regional_donors.get(&id.cell).is_some_and(|grant| {
+                grant.packet.generation() == generation && grant.packet.coverage_frame().is_some()
+            })
+        })
     }
 
     fn reclaimable_donor<'a>(
@@ -1411,7 +1436,7 @@ impl PageRoom {
             return None;
         };
         if demand.settings.all
-            || donor.protected_by.is_some()
+            || self.donor_has_current_hold(id, donor)
             || !matches!(donor.preparation, Preparation::Ready(bound) if bound == view)
             || donor.draws.ray_watch.pending()
             || page.revision != self.source.descriptor(index).revision
@@ -2291,6 +2316,14 @@ fn schedule_into_queue(
             {
                 return Some(grant.coverage.clone());
             }
+            if need.main_c3 && !need.main_color {
+                let canopy = demand.canopy.as_ref().and_then(|canopy| canopy.coverage.as_ref());
+                let donor = canopy.and_then(|coverage| coverage.donor_page(page.id))
+                    .or_else(|| planned_canopy.as_ref()?.donor_page(page.id));
+                if let Some(donor) = donor {
+                    return Some(PackedForestCoverage::from_canopy(donor));
+                }
+            }
             let visual = visual?;
             let coverage = if let Some(plan) = visual.planned_color_stock(generation, source, page.id.cell, started) {
                 let bases = settings.forest_leaves.as_ref()?.clone();
@@ -2330,16 +2363,31 @@ fn schedule_into_queue(
                 return;
             }
             let planned = defer_donors(page);
+            if planned.is_none()
+                && planned_canopy.as_ref().is_some_and(|canopy| canopy.reading_catalogue())
+                && pages.source.index_of(page.id).is_some_and(|index| {
+                    pages.demand.as_ref().is_some_and(|demand| {
+                        let need = demand.donors[index];
+                        need.main_c3 && !need.main_color && !need.independent
+                    })
+                })
+            {
+                // This has no immediate color or near caster requirement. Let
+                // the live, bounded catalogue read decide its donor membership.
+                continue;
+            }
             if receipts::enabled() && planned.is_some()
                 && pages.source.index_of(page.id).is_some_and(|i| {
                     pages.demand.as_ref().is_some_and(|demand| demand.donors[i].main_c3)
                 })
             {
+                let canopy_only = planned.as_ref().is_some_and(|plan| plan.visual_identity().is_none());
                 debug!(target: "mundus_viewer::placement_page_receipts",
-                    %space, ?generation, id = ?page.id, "placement donor deferral uses main C3 representation demand");
+                    %space, ?generation, id = ?page.id, canopy_only,
+                    "placement donor deferral uses main C3 representation demand");
             }
             if let Some(omission) = pages.resident.get(&page.id).and_then(|page| page.omission.as_ref())
-                && planned.as_ref().is_some_and(|coverage| coverage.identity == omission.identity)
+                && planned.as_ref().is_some_and(|coverage| coverage.same_membership(omission))
             {
                 continue;
             }
@@ -2483,7 +2531,7 @@ fn prepare_page(
             match work {
                 PackedPreparation::Whole => {}
                 PackedPreparation::Residual(coverage) => {
-                    if let Ok(members) = coverage.membership(&records, &source)
+                    if let Ok(members) = coverage.membership(&records, &source, id)
                         && records.iter().zip(&members).all(|(placement, &donor)| {
                             !donor || !matches!(
                                 &world.base_objects[slots.bases[&placement.base]].geometry,
@@ -2501,7 +2549,7 @@ fn prepare_page(
                     }
                 }
                 PackedPreparation::Donors(coverage) => {
-                    let mut members = coverage.membership(&records, &source)?.into_iter();
+                    let mut members = coverage.membership(&records, &source, id)?.into_iter();
                     records.retain(|_| members.next() == Some(true));
                     *section = PackedPublication::Donors;
                 }

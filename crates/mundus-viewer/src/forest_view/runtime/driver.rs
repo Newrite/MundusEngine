@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -78,6 +78,7 @@ use super::{
     directional, grazing, mirror,
     models::{GeometryGate, ModelProbe, Models},
     promotion::{ExtractedPreview, Preview},
+    source::RegionalStockDelta,
 };
 
 type MainCutQuery<'w, 's> = Query<
@@ -223,6 +224,7 @@ struct Root {
     submitted: Option<StaticMeshSubmittedCover>,
     preview: Option<Arc<Preview>>,
     successor: Option<Arc<Attachment>>,
+    missing_delta: Option<(Weak<PreparedCut>, Weak<PreparedCut>)>,
     geometry_gates: BTreeMap<HlodNode, GeometryGate>,
     declared_stock: Arc<BTreeSet<Entity>>,
     refused_grazing: Option<grazing::CameraStamp>,
@@ -404,8 +406,8 @@ fn adopt_regional_successors(
             }
         }
         owner.nominate(&next.pending);
-        if owner.accept_authoritative(&next.pending, &stream)
-            && let Some(stock) = &next.routed_stock
+        owner.accept_authoritative(&next.pending, &stream);
+        if let Some(stock) = &next.routed_stock
             && let Some(old) = old
         {
             stream.acknowledge_packed_donors(
@@ -1088,6 +1090,7 @@ impl EyeRoots {
                         successor: None,
                         geometry_gates: BTreeMap::new(),
                         declared_stock: Arc::default(),
+                        missing_delta: None,
                         refused_grazing: None,
                         clipped_aliases: false,
                     })
@@ -1738,6 +1741,8 @@ fn install_one(
                 && outgoing.pending.packet.coverage_frame().is_some()
                 && prepared.scope() == outgoing.pending.cut().scope()
                 && outgoing.pending.cut().current(stream)
+                && let Some(transition) =
+                    regional_transition(&mut root.missing_delta, outgoing.pending.cut(), &prepared)
                 && let Some(generation) = next_serial(generation)
                 && let Some(pending) = prepared.packet(generation, true)
                 && let Some(routed_stock) = stage_representation_successor(
@@ -1747,8 +1752,16 @@ fn install_one(
                     outgoing,
                     &pending,
                     frame,
+                    transition,
                 )
             {
+                if let Some(stock) = &routed_stock {
+                    for &entity in &stock.added {
+                        commands
+                            .entity(entity)
+                            .insert_if_new(ManagedVisibilityCandidate);
+                    }
+                }
                 for alias in prepared
                     .aliases()
                     .filter(|&alias| !outgoing.pending.cut().aliases().any(|old| old == alias))
@@ -1903,6 +1916,31 @@ fn install_one(
     false
 }
 
+enum RegionalTransition {
+    SameRouting,
+    Mixed(RegionalStockDelta),
+}
+
+fn regional_transition(
+    missing: &mut Option<(Weak<PreparedCut>, Weak<PreparedCut>)>,
+    incumbent: &Arc<PreparedCut>,
+    candidate: &Arc<PreparedCut>,
+) -> Option<RegionalTransition> {
+    if candidate.same_regional_routing(incumbent) {
+        return Some(RegionalTransition::SameRouting);
+    }
+    if missing.as_ref().is_some_and(|(old, new)| {
+        old.as_ptr() == Arc::as_ptr(incumbent) && new.as_ptr() == Arc::as_ptr(candidate)
+    }) {
+        return None;
+    }
+    if let Some(delta) = candidate.regional_stock_delta(incumbent) {
+        return Some(RegionalTransition::Mixed(delta));
+    }
+    *missing = Some((Arc::downgrade(incumbent), Arc::downgrade(candidate)));
+    None
+}
+
 fn stage_representation_successor(
     view: &mut CameraView,
     key: StaticMeshCutScope,
@@ -1910,15 +1948,15 @@ fn stage_representation_successor(
     incumbent: &Attachment,
     next: &PendingCut,
     frame: u32,
+    transition: RegionalTransition,
 ) -> Option<Option<StockRouting>> {
     let intent = view.intent(&next.packet, frame);
     let cut = view.cut.as_mut()?;
     let from = incumbent.pending.cut();
     let to = next.cut();
-    if to.stock() == from.stock() && cut.request_regional_successor(key, intent.clone()) {
-        return Some(None);
-    }
-    let delta = to.regional_stock_delta(from)?;
+    let RegionalTransition::Mixed(delta) = transition else {
+        return cut.request_regional_successor(key, intent).then_some(None);
+    };
     let complete: BTreeSet<_> = declared_stock
         .iter()
         .copied()
@@ -2177,6 +2215,7 @@ fn detach(
     root.distance_frontier = None;
     root.canonical = None;
     root.declared_stock = Arc::default();
+    root.missing_delta = None;
 }
 
 #[derive(Resource, Default)]

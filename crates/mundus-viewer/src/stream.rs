@@ -1527,6 +1527,12 @@ impl Stream {
         commands.entity(draws.root).despawn();
     }
 
+    pub(crate) fn can_avoid_forest_stock(&self, space: &str, room: Entity, cell: [i128; 2]) -> bool {
+        self.resident.get(space).is_some_and(|current| {
+            current.root == room && current.pages.as_ref().is_some_and(|pages| pages.can_avoid_forest_stock(cell))
+        })
+    }
+
     pub(crate) fn acknowledge_packed_donors(
         &mut self,
         room: Entity,

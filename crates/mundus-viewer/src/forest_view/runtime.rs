@@ -675,6 +675,13 @@ impl PreparedCut {
         self.roster.regional_delta(&outgoing.roster)
     }
 
+    pub(super) fn same_regional_routing(&self, other: &Self) -> bool {
+        self.scope() == other.scope()
+            && Weak::ptr_eq(&self.source, &other.source)
+            && self.stock() == other.stock()
+            && self.roster.same_canonical_cover(&other.roster)
+    }
+
     pub(super) fn released_donor_cells(&self, next: &Self) -> BTreeSet<HlodNode> {
         self.roster.released_cells(&next.roster)
     }

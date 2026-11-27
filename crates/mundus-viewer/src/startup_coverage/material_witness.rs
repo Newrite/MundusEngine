@@ -247,7 +247,12 @@ pub(super) struct RenderSources<'w> {
 }
 
 impl RenderSources<'_> {
-    fn queued(&self, draw: &Draw, material: &PreparedMaterial) -> Option<()> {
+    fn queued(
+        &self,
+        draw: &Draw,
+        material: &PreparedMaterial,
+        uses_normal_map: bool,
+    ) -> Option<()> {
         let entity = draw.entity.into();
         if self.material_instances.instances.get(&entity)?.asset_id != draw.material.untyped() {
             return None;
@@ -257,12 +262,13 @@ impl RenderSources<'_> {
         if mesh.mesh_asset_id() != draw.mesh
             || binding.group != material.binding.group
             || binding.slot != material.binding.slot
-            || !self
-                .meshes
-                .get(draw.mesh)?
-                .layout
-                .0
-                .contains(Mesh::ATTRIBUTE_TANGENT)
+            || uses_normal_map
+                && !self
+                    .meshes
+                    .get(draw.mesh)?
+                    .layout
+                    .0
+                    .contains(Mesh::ATTRIBUTE_TANGENT)
         {
             return None;
         }
@@ -326,10 +332,14 @@ pub(super) fn confirm(
         .iter()
         .filter_map(|binding| Some((binding.slot, sources.binding(binding)?)))
         .collect();
+    let uses_normal_map = query
+        .bindings
+        .iter()
+        .any(|binding| binding.slot.1 == TextureFormat::NormalXy);
     let queued = sources
         .materials
         .get(draw.material)
-        .is_some_and(|material| sources.queued(draw, material).is_some());
+        .is_some_and(|material| sources.queued(draw, material, uses_normal_map).is_some());
     let witness_ready = queued && materials.len() == query.bindings.len();
     if let Some(shot) = &proof.shot {
         shot.attest(frame.0, query.generation, witness_ready);

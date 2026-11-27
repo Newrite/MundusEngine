@@ -819,6 +819,18 @@ pub(super) struct RegionalStockDelta {
 }
 
 impl SourceRoster {
+    pub(super) fn same_canonical_cover(&self, other: &Self) -> bool {
+        self.sections.len() == other.sections.len()
+            && self
+                .sections
+                .iter()
+                .zip(&other.sections)
+                .all(|(left, right)| {
+                    left.proof.slab.receipt() == right.proof.slab.receipt()
+                        && left.ranges == right.ranges
+                })
+    }
+
     pub(super) fn routed_packed_roots(
         &self,
     ) -> impl Iterator<Item = (PlacementPageId, Entity)> + '_ {
