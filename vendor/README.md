@@ -37,6 +37,11 @@ can go to the owning lane and deferred materials can skip the stock surface
 queue. The change-list iterator walks sorted visibility additions directly and
 resolves pending retries against the current render entity. [Bevy pending retry fix](https://github.com/bevyengine/bevy/pull/25816)
 
+Off-frustum directional warmup specializes from the current prepared mesh
+and material and records a shader-only receipt for the exact caster and
+cascade. Visible stock casters still require ordinary extraction and queue
+readiness. A missing prepared mesh keeps visible specialization pending.
+
 Light visibility defers exact covered C3 page members. The render extraction handoff pins the matching physical pipeline and backing or restores their stock visibility before extraction. The PBR directional pass draws independently streamed regional geometry and preserves ordinary casters outside the cut. [Regional depth contract](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 
 Directional forest preparation waits for current view bindings and finishes
