@@ -218,16 +218,11 @@ impl Retry {
 /// This is a planning input. It cannot satisfy any rendering pass's readiness.
 pub(crate) struct PlannedForestColor {
     slab: Arc<NodeTierSlab>,
-    complete_cell: bool,
 }
 
 impl PlannedForestColor {
     pub(crate) fn slab(&self) -> &Arc<NodeTierSlab> {
         &self.slab
-    }
-
-    pub(crate) fn covers_entire_cell(&self) -> bool {
-        self.complete_cell
     }
 }
 
@@ -414,6 +409,28 @@ impl VisualForestProducts {
         };
     }
 
+    pub(crate) fn early_canonical_request(
+        &self,
+        scope: &super::ForestTierRequestScope,
+        now: Instant,
+        needs: impl Fn(HlodNode, Bounds) -> bool,
+    ) -> Option<super::ForestTierRequest> {
+        if !self.authority.current() || self.authority.editor.is_some() {
+            return None;
+        }
+        self.early.canonical_request(scope, now, needs, |node| {
+            if self.ready(node).is_some() {
+                Some(ColorLeadStage::Ready)
+            } else if self.uploads.contains_key(&node) {
+                Some(ColorLeadStage::Uploading)
+            } else if self.workers.contains_key(&node) {
+                Some(ColorLeadStage::Preparing)
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn early_color_stock(
         &self,
         room: Entity,
@@ -528,31 +545,15 @@ impl VisualForestProducts {
             // The tier closure was authenticated against this exact packed source.
             // Each slab retains the canonical donor population for a mixed cell.
             // The v1 page payload determines its own shard/ordinal split.
-            let source = tiers.source.pages();
             self.stock_leads.entry(node).or_insert_with(|| {
                 let cells = slabs
                     .values()
-                    .filter_map(|slab| {
-                        let receipt = slab.receipt();
-                        if receipt.rows == 0 {
-                            return None;
-                        }
-                        let cell = receipt.cell;
-                        let begin = source.partition_point(|page| page.id.cell < cell);
-                        let end = source.partition_point(|page| page.id.cell <= cell);
-                        let rows = source[begin..end]
-                            .iter()
-                            .map(|page| page.placement_count)
-                            .sum::<usize>();
-                        (receipt.rows as usize <= rows).then(|| {
-                            (
-                                cell,
-                                PlannedForestColor {
-                                    slab: slab.clone(),
-                                    complete_cell: receipt.rows as usize == rows,
-                                },
-                            )
-                        })
+                    .filter(|slab| slab.receipt().rows != 0)
+                    .map(|slab| {
+                        (
+                            slab.receipt().cell,
+                            PlannedForestColor { slab: slab.clone() },
+                        )
                     })
                     .collect();
                 CoarseColorLead {
@@ -599,21 +600,6 @@ impl VisualForestProducts {
             return None;
         }
         self.color_lead_for_cell(cell, now)
-    }
-
-    // Retain the old whole-page admission API while callers adopt page sections.
-    pub(crate) fn has_coarse_color_lead(&self, room: Entity, now: Instant) -> bool {
-        self.scope.is_some_and(|scope| scope.room == room)
-            && self.authority.current()
-            && self
-                .stock_leads
-                .iter()
-                .any(|(&node, lead)| self.leads_stock(node, lead, now))
-    }
-
-    pub(crate) fn leads_color_stock(&self, cell: [i128; 2], now: Instant) -> bool {
-        self.color_lead_for_cell(cell, now)
-            .is_some_and(PlannedForestColor::covers_entire_cell)
     }
 
     fn color_lead_for_cell(&self, cell: [i128; 2], now: Instant) -> Option<&PlannedForestColor> {

@@ -15,7 +15,9 @@ use mundus_world::hlod::selection::{HlodDistance, HlodDistanceBands};
 
 use crate::{
     Pilot,
-    forest_tier_startup::ForestTierStartup,
+    forest_tier_startup::{
+        ForestTierIntent, ForestTierRequest, ForestTierRequestScope, ForestTierStartup,
+    },
     render::MainEye,
     stream::{CoverageIndex, Stream},
 };
@@ -102,6 +104,51 @@ impl EarlyColors {
                 (lead.current(now) && physically_preparing(node)).then_some(())?;
                 catalogue.products.region(node)?.cell(cell)
             })
+    }
+
+    pub(super) fn canonical_request(
+        &self,
+        scope: &ForestTierRequestScope,
+        now: Instant,
+        needs: impl Fn(HlodNode, Bounds) -> bool,
+        stage: impl Fn(HlodNode) -> Option<ColorLeadStage>,
+    ) -> Option<ForestTierRequest> {
+        let active = self.scope?;
+        if active.room != scope.room
+            || active.authority != scope.authority
+            || active.request != scope.request
+            || self.source.as_ptr() != Arc::as_ptr(&scope.source)
+        {
+            return None;
+        }
+        let Load::Ready(catalogue) = &self.load else {
+            return None;
+        };
+        self.candidates
+            .iter()
+            .filter_map(|&(node, distance)| {
+                let lead = self.leads.get(&node)?;
+                if !lead.current(now) {
+                    return None;
+                }
+                let stage = stage(node)?;
+                let bounds = catalogue.products.region(node)?.source_bounds();
+                needs(node, bounds).then_some((
+                    stage,
+                    distance,
+                    ForestTierRequest {
+                        node,
+                        bounds,
+                        intent: ForestTierIntent::Current,
+                    },
+                ))
+            })
+            .min_by(|(stage_a, a, _), (stage_b, b, _)| {
+                stage_b
+                    .cmp(stage_a)
+                    .then_with(|| a.partial_cmp(b).expect("finite catalogue distance"))
+            })
+            .map(|(_, _, request)| request)
     }
 
     fn prepare(
@@ -273,6 +320,7 @@ pub(super) fn install(app: &mut App) {
         acquire
             .after(CameraUpdateSystems)
             .after(VisibilitySystems::UpdateFrusta)
+            .before(crate::forest_discovery::dispatch::DispatchForestDiscovery)
             .before(bevy::pbr::RequestStaticMeshPrimary)
             .before(crate::stream::admit_packed_pages),
     );

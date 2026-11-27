@@ -799,6 +799,45 @@ fn dispatch(
         *directional = DirectionalForestViews::default();
     }
 
+    let grant = owner.request_max_nodes();
+    let now = Instant::now();
+    // A spatially qualified catalogue product has already begun acquisition.
+    // Bind its ordinary canonical tier without waiting for a fresh scan wave.
+    // The shared worker and every admitted current dependency remain owned by
+    // their existing scheduler. A denied append leaves the current wave intact.
+    if runtime.is_some()
+        && !owner.request_worker_pending()
+        && let Some(products) = products.as_deref()
+        && let Some(early) = products.early_canonical_request(&scope, now, |node, bounds| {
+            views.main.visible(bounds)
+                && !state.declined_tiers.contains(&node)
+                && !state
+                    .main_covered
+                    .iter()
+                    .any(|&root| is_in_tier(node, root))
+                && !state
+                    .submitted
+                    .iter()
+                    .any(|request| is_in_tier(node, request.node))
+        })
+        && let Some(requests) = append_early_color(&state.submitted, early, grant, |node| {
+            owner.request_dependencies(node)
+        })
+        && let Some(admitted) = owner.set_requests(&stream, &scope, requests.iter().copied())
+    {
+        debug!(room = ?scope.room, node = ?early.node, admitted,
+            "forest discovery joined early color to its canonical tier");
+        state.submitted = requests;
+        let wave = state.main_wave.get_or_insert_with(|| MainWave {
+            candidates: Vec::new(),
+            since: now,
+            prepared: 0,
+            ready: 0,
+        });
+        wave.candidates.push(early);
+        return;
+    }
+
     if matches!(state.index, Index::Idle) {
         let Some(bands) = owner.request_distance_bands(&stream) else {
             return;
@@ -828,8 +867,6 @@ fn dispatch(
     let Index::Ready(index) = &state.index else {
         return;
     };
-    let grant = owner.request_max_nodes();
-    let now = Instant::now();
     let discovery_views = Views {
         main: sample_main_view(&mut state.main_anchor, views.main, now),
         ..views
@@ -1590,6 +1627,35 @@ fn advance(
     Ok(())
 }
 
+fn append_early_color(
+    current: &[ForestTierRequest],
+    early: ForestTierRequest,
+    grant: usize,
+    mut dependencies: impl FnMut(HlodNode) -> Option<Vec<HlodNode>>,
+) -> Option<Vec<ForestTierRequest>> {
+    let mut window = DependencyWindow::default();
+    for request in current
+        .iter()
+        .copied()
+        .filter(|request| request.intent == ForestTierIntent::Current)
+    {
+        if !window.offer(request, grant, &mut dependencies) {
+            return None;
+        }
+    }
+    if !window.offer(early, grant, &mut dependencies) {
+        return None;
+    }
+    for request in current
+        .iter()
+        .copied()
+        .filter(|request| request.intent == ForestTierIntent::Prefetch)
+    {
+        window.offer(request, grant, &mut dependencies);
+    }
+    Some(window.offers)
+}
+
 fn color_window(
     scans: &[Scan],
     retained: &[HlodNode],
@@ -1892,6 +1958,22 @@ mod tests {
 
     fn leaf_dependency(node: HlodNode) -> Option<Vec<HlodNode>> {
         Some(vec![node])
+    }
+
+    #[test]
+    fn early_color_precedes_speculative_prefetch_without_displacing_current_work() {
+        let current = candidate(Cell256, 4, Current, 650.).request;
+        let prefetch = candidate(Cell256, 5, Prefetch, 710.).request;
+        let early = candidate(Cell256, 6, Current, 720.).request;
+        assert_eq!(
+            append_early_color(&[current, prefetch], early, 2, leaf_dependency),
+            Some(vec![current, early]),
+        );
+        assert_eq!(
+            append_early_color(&[current, prefetch], early, 3, leaf_dependency),
+            Some(vec![current, early, prefetch]),
+        );
+        assert!(append_early_color(&[current], early, 1, leaf_dependency).is_none());
     }
 
     #[test]
