@@ -50,6 +50,15 @@ pub(crate) enum ForestFrontierEntry<T> {
     Ordinary(HlodNode),
 }
 
+impl<T> ForestFrontierEntry<T> {
+    fn node(&self) -> HlodNode {
+        match self {
+            Self::Drawable(draw) => draw.member.node,
+            Self::Empty(node) | Self::Ordinary(node) => *node,
+        }
+    }
+}
+
 /// Exactly one nonoverlapping representation per descendant leaf. A coarse
 /// entry terminates traversal. A source entry spans a complete 128 m leaf.
 pub(crate) struct ForestFrontier<T> {
@@ -392,7 +401,7 @@ impl ForestFrontierFootprints {
             allow_ordinary,
             directional_max,
             coarse_first,
-            previous_fallbacks: previous.map(|cut| &cut.coarse_fallbacks),
+            previous,
             previous_draws,
             prepare,
             visible,
@@ -403,7 +412,7 @@ impl ForestFrontierFootprints {
         let result = solver.cover(scope.root)?;
         let decision = if retain
             && (!result.complete
-                || (directional_max.is_none() && !result.preferred)
+                || (directional_max.is_none() && !coarse_first && !result.preferred)
                 || previous.is_some_and(|prior| {
                     prior.coarse_fallbacks == solver.coarse_fallbacks
                         && same_members(&prior.entries, &solver.entries)
@@ -476,7 +485,7 @@ struct Solver<'a, T, F, V> {
     allow_ordinary: bool,
     directional_max: Option<HlodLevel>,
     coarse_first: bool,
-    previous_fallbacks: Option<&'a BTreeSet<HlodNode>>,
+    previous: Option<&'a ForestFrontier<T>>,
     previous_draws: BTreeMap<ForestFrontierMember, &'a ForestFrontierReady<T>>,
     prepare: F,
     visible: V,
@@ -498,6 +507,10 @@ impl Coverage {
     };
     const PENDING: Self = Self {
         complete: false,
+        preferred: false,
+    };
+    const FALLBACK: Self = Self {
+        complete: true,
         preferred: false,
     };
 }
@@ -539,6 +552,9 @@ where
             if self.has_outgoing && self.directional_max.is_none() && !self.coarse_first {
                 return Ok(self.ordinary(node));
             }
+            if self.coarse_first && self.retain_branch(node) {
+                return Ok(Coverage::FALLBACK);
+            }
         } else if adjacent == Some(HlodCoverage::Proxy) {
             self.demand(node, ForestPreparation::Proxy, Prefetch, Some(bounds));
         }
@@ -572,7 +588,14 @@ where
                     member,
                     token: previous.token.clone(),
                 })
-                .or_else(|| (self.prepare)(self.scope, member))
+                .or_else(|| {
+                    // A cold ancestor is useful over ordinary stock, but must
+                    // not replace valid descendants because a sibling is pending.
+                    if self.has_outgoing && self.previous_proxy_within(node) {
+                        return None;
+                    }
+                    (self.prepare)(self.scope, member)
+                })
                 .filter(|ready| ready.scope == self.scope && ready.member == member);
             if let Some(ready) = ready {
                 for entry in self.entries.drain(start..) {
@@ -582,10 +605,7 @@ where
                 }
                 self.entries.push(ForestFrontierEntry::Drawable(ready));
                 self.coarse_fallbacks.insert(node);
-                return Ok(Coverage {
-                    complete: true,
-                    preferred: false,
-                });
+                return Ok(Coverage::FALLBACK);
             }
         }
         finer.preferred &= !proxy;
@@ -600,6 +620,46 @@ where
             finer.preferred &= part.preferred;
         }
         Ok(finer)
+    }
+
+    fn previous_proxy_within(&self, node: HlodNode) -> bool {
+        self.previous_draws
+            .keys()
+            .any(|member| member.kind == ForestFrontierKind::Proxy && contains(node, member.node))
+    }
+
+    fn retain_branch(&mut self, node: HlodNode) -> bool {
+        if !self.has_outgoing || !self.previous_proxy_within(node) {
+            return false;
+        }
+        let previous = self.previous.expect("current outgoing forest cut");
+        // A complete disjoint cut with an entry inside this subtree cannot
+        // also have a spanning ancestor. Its contained entries cover the branch.
+        self.entries.extend(
+            previous
+                .entries
+                .iter()
+                .filter(|entry| contains(node, entry.node()))
+                .map(|entry| match entry {
+                    ForestFrontierEntry::Drawable(draw) => {
+                        ForestFrontierEntry::Drawable(ForestFrontierReady {
+                            scope: draw.scope,
+                            member: draw.member,
+                            token: draw.token.clone(),
+                        })
+                    }
+                    ForestFrontierEntry::Empty(node) => ForestFrontierEntry::Empty(*node),
+                    ForestFrontierEntry::Ordinary(node) => ForestFrontierEntry::Ordinary(*node),
+                }),
+        );
+        self.coarse_fallbacks.extend(
+            previous
+                .coarse_fallbacks
+                .iter()
+                .copied()
+                .filter(|&old| contains(node, old)),
+        );
+        true
     }
 
     fn ordinary(&mut self, node: HlodNode) -> Coverage {
@@ -664,8 +724,8 @@ where
             node,
             kind: ForestFrontierKind::Proxy,
         }) && self
-            .previous_fallbacks
-            .is_none_or(|fallbacks| !fallbacks.contains(&node));
+            .previous
+            .is_none_or(|prior| !prior.coarse_fallbacks.contains(&node));
         let distance = HlodDistance::to_bounds(self.eye_position, bounds)?;
         let proxy = self
             .bands
@@ -1146,6 +1206,64 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(reversal.decision, ForestFrontierDecision::Retain));
+    }
+
+    #[test]
+    fn visual_frontier_coarsens_a_ready_branch_while_its_sibling_waits() {
+        let map = snapshot(None);
+        let blocked = node(HlodLevel::Cell512, 0, 0);
+        let ready_branch = node(HlodLevel::Cell512, 1, 0);
+        let near = [0.0, 800.0, 0.0];
+        let far = [0.0, 1600.0, 0.0];
+        let select = |position, previous: Option<&ForestFrontier<()>>, unavailable| {
+            map.select_with_ordinary(
+                Entity::PLACEHOLDER,
+                position,
+                bands(),
+                previous,
+                |_| true,
+                |scope, member| {
+                    (Some(member.node) != unavailable).then(|| ready(scope, member).unwrap())
+                },
+                true,
+            )
+            .unwrap()
+        };
+        let finer = apply(select(near, None, None));
+        assert_eq!(drawn(&finer).len(), 3);
+        assert!(
+            drawn(&finer)
+                .iter()
+                .all(|member| member.node.level() == HlodLevel::Cell256)
+        );
+
+        let partial = select(far, Some(&finer), Some(blocked));
+        assert!(partial.demand.iter().any(|entry| {
+            entry.node == blocked && entry.intent == ForestPreparationIntent::Current
+        }));
+        let mixed = apply(partial);
+        let mut expected: Vec<_> = drawn(&finer)
+            .into_iter()
+            .filter(|entry| contains(blocked, entry.node))
+            .collect();
+        expected.push(ForestFrontierMember {
+            node: ready_branch,
+            kind: ForestFrontierKind::Proxy,
+        });
+        assert_eq!(drawn(&mixed), expected);
+        assert!(matches!(
+            select(far, Some(&mixed), Some(blocked)).decision,
+            ForestFrontierDecision::Retain
+        ));
+
+        let coarser = apply(select(far, Some(&mixed), None));
+        assert_eq!(
+            drawn(&coarser)
+                .into_iter()
+                .map(|entry| entry.node)
+                .collect::<Vec<_>>(),
+            [blocked, ready_branch]
+        );
     }
 
     #[test]
