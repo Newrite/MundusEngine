@@ -3500,35 +3500,37 @@ impl SunReadiness<'_, '_> {
         if !material.properties.shadows_enabled {
             return Ok(true);
         }
-        if !visible {
-            // The shader-only request has no physical draw to acknowledge.
-            return match self.warmups.pipeline(
-                cascade.retained,
-                main,
-                mesh.id(),
-                material_id,
-                world.get::<Lightmap>(entity).is_some(),
-            ) {
-                Some(id) => pipeline_ready(pipelines, id),
-                None => Ok(false),
-            };
-        }
-        if self.mesh_instances.mesh_asset_id(main) != Some(mesh.id())
-            || self.material_instances.instances.get(&main)
-                .map(|instance| instance.asset_id) != Some(material_id)
+        let extracted_matches = self.mesh_instances.mesh_asset_id(main) == Some(mesh.id())
+            && self
+                .material_instances
+                .instances
+                .get(&main)
+                .is_some_and(|instance| instance.asset_id == material_id);
+        if extracted_matches
+            && let Some(&(pipeline, _, _)) = self
+                .specialized
+                .get(&cascade.retained)
+                .and_then(|view| view.get(&main))
+            && pipeline_ready(pipelines, pipeline)?
         {
+            // A later visibility change can leave a current stock pipeline
+            // without a bin. It still warms this exact caster variant.
+            return Ok(true);
+        }
+        if visible {
             return Ok(false);
         }
-        // A visible caster can have no ordinary bin when a selected cut owns
-        // its physical contribution. Require the live stock specialization.
-        let Some(&(id, _, _)) = self
-            .specialized
-            .get(&cascade.retained)
-            .and_then(|view| view.get(&main))
-        else {
-            return Ok(false);
-        };
-        pipeline_ready(pipelines, id)
+        // A genuinely hidden caster has only the shader warmup receipt.
+        match self.warmups.pipeline(
+            cascade.retained,
+            main,
+            mesh.id(),
+            material_id,
+            world.get::<Lightmap>(entity).is_some(),
+        ) {
+            Some(pipeline) => pipeline_ready(pipelines, pipeline),
+            None => Ok(false),
+        }
     }
 }
 
@@ -3886,6 +3888,9 @@ pub fn gpu_readiness(
                                         frame, ?page, ?entity, cascade = ?cascade.retained,
                                         warm, visible, ?mesh, ?material, ?warm_pipeline,
                                         extracted_mesh = ?sunlight.mesh_instances.mesh_asset_id(main),
+                                        stock_pipeline = ?sunlight.specialized.get(&cascade.retained)
+                                            .and_then(|view| view.get(&main)).map(|entry| entry.0),
+                                        no_frustum_culling = world.get::<NoFrustumCulling>(entity).is_some(),
                                         queued = cascade.queue.0.queued_batch(main).is_some(),
                                         "first blocked directional caster");
                                     break;
