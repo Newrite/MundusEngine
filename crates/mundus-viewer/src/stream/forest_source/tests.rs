@@ -659,6 +659,7 @@ fn partial_projection_reuses_canonical_whole_draws_and_keeps_sibling_placements(
         .unwrap()
         .draws
         .root = Entity::PLACEHOLDER;
+    stream.placement_revision += 1;
     assert!(projected.residual(&stream, REQUEST, fixture.page).is_none());
     let shared = Arc::clone(&projected);
     drop(projected);
@@ -1059,6 +1060,7 @@ fn mixed_child_batch_blocks_the_whole_frontier_and_eviction_revokes_it() {
         .resident
         .remove(&fixture.page);
     assert!(page.is_some());
+    stream.placement_revision += 1;
     assert!(!partition.is_current(&stream, REQUEST));
     assert!(partition.residual(&stream, REQUEST, fixture.page).is_none());
 }

@@ -835,6 +835,7 @@ impl ForestSourcePartitionBuild {
             complete_packed_cell: self.packed_bases.is_some()
                 && census.selected_rows == census.source_rows,
             pages: self.pages.into_boxed_slice(),
+            validated_placement_revision: AtomicU64::new(0),
             canonical_rows: self.retain_canonical_rows,
             packed_bases: self.packed_bases,
             _projection_reservation: None,
@@ -1260,6 +1261,10 @@ pub(crate) struct ForestSourcePartition {
     pub coverage: ForestSourceCoverage,
     complete_packed_cell: bool,
     pages: Box<[ForestSourcePage]>,
+    // A successful publication check, encoded as revision + 1. Check the
+    // authority separately on every use because the editor can revoke it
+    // without a placement publication.
+    validated_placement_revision: AtomicU64,
     canonical_rows: bool,
     packed_bases: Option<Arc<GroupPlacementBases>>,
     _projection_reservation: Option<crate::memory::Lease>,
@@ -1368,6 +1373,7 @@ impl ForestSourcePartition {
             coverage,
             complete_packed_cell: false,
             pages: pages.into_boxed_slice(),
+            validated_placement_revision: AtomicU64::new(0),
             canonical_rows: false,
             packed_bases: self.packed_bases.clone(),
             _projection_reservation: None,
@@ -1551,7 +1557,18 @@ impl ForestSourcePartition {
     }
 
     fn published<'a>(&self, stream: &'a Stream, current: HlodRequest) -> Option<&'a PageRoom> {
-        self.with_page_bindings(stream, current, |_, _| true)
+        let room = self.published_source(stream, current)?;
+        let revision = stream.placement_revision.wrapping_add(1);
+        if revision != 0
+            && self.validated_placement_revision.load(Ordering::Relaxed) == revision
+        {
+            return Some(room);
+        }
+        if !self.page_bindings_current(room, |_, _| true) {
+            return None;
+        }
+        self.validated_placement_revision.store(revision, Ordering::Relaxed);
+        Some(room)
     }
 
     /// Visit current source page roots and mutable draw bindings in partition order.
@@ -1562,32 +1579,33 @@ impl ForestSourcePartition {
         request: HlodRequest,
         visit: &mut impl FnMut(Entity, u64) -> bool,
     ) -> bool {
-        self.with_page_bindings(stream, request, visit).is_some()
+        self.published_source(stream, request)
+            .is_some_and(|room| self.page_bindings_current(room, visit))
     }
 
-    fn with_page_bindings<'a>(
+    fn page_bindings_current(
         &self,
-        stream: &'a Stream,
-        request: HlodRequest,
+        room: &PageRoom,
         mut visit: impl FnMut(Entity, u64) -> bool,
-    ) -> Option<&'a PageRoom> {
-        let room = self.published_source(stream, request)?;
-        self.pages
-            .iter()
-            .all(
-                |page| match (page.root, room.current_forest_page(page.id)) {
-                    (None, None) => true,
-                    (None, Some(resident)) => {
-                        self.is_packed_stock() && resident.donor.is_none()
-                            && resident.omission.as_ref().is_some_and(|coverage| coverage.visual_identity() == Some(self.identity))
-                    }
-                    (Some(root), Some(resident)) => resident.forest_section().is_some_and(|(draws, _)| {
-                        draws.root == root && (page.partition.is_none() || visit(root, draws.mesh_binding_revision))
-                    }),
-                    _ => false,
-                },
-            )
-            .then_some(room)
+    ) -> bool {
+        self.pages.iter().all(
+            |page| match (page.root, room.current_forest_page(page.id)) {
+                (None, None) => true,
+                (None, Some(resident)) => {
+                    self.is_packed_stock()
+                        && resident.donor.is_none()
+                        && resident
+                            .omission
+                            .as_ref()
+                            .is_some_and(|coverage| coverage.visual_identity() == Some(self.identity))
+                }
+                (Some(root), Some(resident)) => resident.forest_section().is_some_and(|(draws, _)| {
+                    draws.root == root
+                        && (page.partition.is_none() || visit(root, draws.mesh_binding_revision))
+                }),
+                _ => false,
+            },
+        )
     }
 
     /// Resolve current source bindings once at transition time. Dropping this plan
