@@ -200,7 +200,8 @@ fn candidate(
     }
     sample.reason = "texture_pending";
     let mut bindings = Vec::with_capacity(3);
-    for (role, slot) in MaterialTextures::for_base(base, &index.2).iter() {
+    let expected = MaterialTextures::for_base(base, &index.2);
+    for (role, slot) in expected.iter() {
         let asset = index.0.textures.get(slot)?;
         let demand = sources.textures.startup_main_target(slot);
         let allocation = sources.textures.confirmed_tail(slot);
@@ -228,7 +229,7 @@ fn candidate(
             });
         }
     }
-    (bindings.len() == 3).then_some((draw, bindings))
+    (bindings.len() == expected.iter().count()).then_some((draw, bindings))
 }
 
 #[derive(SystemParam)]
@@ -329,7 +330,7 @@ pub(super) fn confirm(
         .materials
         .get(draw.material)
         .is_some_and(|material| sources.queued(draw, material).is_some());
-    let witness_ready = queued && materials.len() == 3;
+    let witness_ready = queued && materials.len() == query.bindings.len();
     if let Some(shot) = &proof.shot {
         shot.attest(frame.0, query.generation, witness_ready);
     }
