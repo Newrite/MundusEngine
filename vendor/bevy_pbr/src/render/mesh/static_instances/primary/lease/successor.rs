@@ -413,3 +413,75 @@ impl StaticMeshPrimarySteady {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::num::NonZeroU32;
+    use StaticMeshRangeFrontier::Parent;
+
+    #[test]
+    fn removing_residual_waits_for_exact_entity_retirement() {
+        let mut main = World::new();
+        let render = World::new();
+        let eye = main.spawn_empty().id();
+        let alias = main.spawn_empty().id().into();
+        let retiring = main.spawn_empty().id();
+        let retained = main.spawn_empty().id();
+        let added = main.spawn_empty().id();
+        let basis = StaticMeshCoverageBasis::new(Box::new([StaticMeshCoverageSlab {
+            identity: [1; 32],
+            rows: NonZeroU32::MIN,
+        }]))
+        .unwrap();
+        let cover = [StaticMeshCanonicalRows::new(
+            &basis,
+            Box::new([StaticMeshCanonicalRun { slab: 0, rows: 0..1 }]),
+        )
+        .unwrap()];
+        let packet = |generation| {
+            StaticMeshPrimaryPacket::new_authoritative_regional(
+                NonZeroU64::new(generation).unwrap(),
+                [],
+                [2; 32],
+                &cover,
+                &cover,
+                [StaticMeshRegionalBinding {
+                    representative: alias,
+                    mesh: AssetId::default(),
+                    material: AssetId::default(),
+                    instance_rows: NonZeroU32::MIN,
+                }],
+            )
+            .unwrap()
+        };
+        let incumbent = packet(1);
+        let next = packet(2);
+        let mut cut = StaticMeshPrimaryCut::default();
+        let key = NonZeroU64::MIN;
+        assert!(cut.install_partial(
+            key,
+            CpuVisibilitySelection::new([retiring, retained]),
+            incumbent.clone(),
+        ));
+        incumbent.0.regional_coverage_frame.store(1, Ordering::Release);
+        let complete = CpuVisibilitySelection::new([retained, added]);
+        assert!(cut.request_regional_routing_successor(
+            key,
+            incumbent.generation(),
+            StaticMeshPrimaryIntent::new(&next, 1, Parent),
+            complete.clone(),
+        ));
+        let staged = cut.slots[&key].successor.as_ref().unwrap();
+        let delta = staged.routing.as_ref().unwrap();
+        let ready = |main: &World| {
+            routing_ready(main, &render, eye, &incumbent, delta, &MainEntityHashMap::default())
+        };
+        assert!(!ready(&main));
+        assert!(main.despawn(retiring));
+        assert!(ready(&main));
+
+        cut.commit_regional_successor(key);
+        assert_eq!(cut.slots[&key].residual.candidates(), complete.candidates());
+    }
+}

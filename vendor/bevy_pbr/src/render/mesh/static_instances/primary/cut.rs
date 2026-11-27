@@ -82,12 +82,10 @@ impl StaticMeshPrimaryCut {
     }
 
     /// Stage a newly authenticated physical stock roster under the same logical cover.
-    /// The caller preserves the ordinary residual, claims new donor entities with
-    /// `StaticMeshRegionalDonor` before extraction, and authenticates the complete
-    /// candidate list against the expected incumbent generation. A covered draw
-    /// can leave this roster after it has retired from the main world. Ownership
-    /// changes only at the extraction guard, acknowledged by the successor packet's
-    /// coverage frame.
+    /// The caller attaches `StaticMeshRegionalDonor` to new donor entities before
+    /// extraction and authenticates the complete candidate list against the incumbent.
+    /// The extraction guard commits after omitted stock draws have retired from the
+    /// main world. The successor packet's coverage frame acknowledges the transfer.
     pub fn request_regional_routing_successor(
         &mut self,
         key: StaticMeshCutScope,
@@ -101,8 +99,9 @@ impl StaticMeshPrimaryCut {
     /// Transfer exactly the canonical difference between two authoritative covers
     /// on the same source basis. Released draws become ordinary residuals. Any
     /// newly published release must carry an incumbent donor hold. Absorbed draws
-    /// already belong to the incumbent's ordinary residual. The application owns
-    /// exact whole-draw mappings and keeps both sides resident through receipt.
+    /// come from the incumbent's ordinary residual or the unclaimed remainder.
+    /// The application owns exact whole-draw mappings and keeps both sides resident
+    /// through receipt.
     /// Refresh the same candidate's per-frame intent with `request_regional_successor`.
     pub fn request_regional_mixed_successor(
         &mut self,
@@ -167,11 +166,10 @@ impl StaticMeshPrimaryCut {
             |id: MainEntity| slot.residual.candidates().binary_search(&id.id()).is_ok();
         if slot.residual.candidates().iter().any(|&id| {
             let id = MainEntity::from(id);
-            !contains(id)
-                || (next.contains(&id)
-                    && !transfer
-                        .as_ref()
-                        .is_some_and(|stock| stock.absorb_ids.contains(&id)))
+            next.contains(&id)
+                && !transfer
+                    .as_ref()
+                    .is_some_and(|stock| stock.absorb_ids.contains(&id))
         }) || next.iter().any(|&id| !contains(id))
         {
             return false;
@@ -184,7 +182,13 @@ impl StaticMeshPrimaryCut {
                 || stock
                     .absorb_ids
                     .iter()
-                    .any(|&id| !was_residual(id) || !next.contains(&id))
+                    .any(|&id| {
+                        !next.contains(&id)
+                            || old.contains(&id)
+                            || (!was_residual(id)
+                                && (slot.packet.0.aliases.binary_search(&id).is_ok()
+                                    || self.claimed.contains_key(&id)))
+                    })
             {
                 return false;
             }
@@ -200,6 +204,7 @@ impl StaticMeshPrimaryCut {
             return false;
         }
         let added = selection_difference(&complete, &slot.complete);
+        // Extraction checks that all removed stock identities have retired.
         let removed = selection_difference(&slot.complete, &complete);
         if added.candidates().iter().any(|&id| {
             self.claimed
@@ -211,6 +216,7 @@ impl StaticMeshPrimaryCut {
         }
         let residual = if transfer.is_none()
             && complete.candidates().len() - next.len() == slot.residual.candidates().len()
+            && removed.candidates().iter().all(|&id| !was_residual(id.into()))
         {
             slot.residual.clone()
         } else {
@@ -702,6 +708,7 @@ mod tests {
         let alias: MainEntity = world.spawn_empty().id().into();
         let exposed: MainEntity = world.spawn_empty().id().into();
         let absorbed: MainEntity = world.spawn_empty().id().into();
+        let unclaimed: MainEntity = world.spawn_empty().id().into();
         let unchanged: MainEntity = world.spawn_empty().id().into();
         let basis = StaticMeshCoverageBasis::new(Box::new([StaticMeshCoverageSlab {
             identity: [1; 32],
@@ -715,11 +722,11 @@ mod tests {
             )
             .unwrap()
         };
-        let packet = |generation, source: MainEntity, rows| {
+        let packet = |generation, sources: Vec<MainEntity>, rows| {
             let cover = [canonical(rows)];
             StaticMeshPrimaryPacket::new_authoritative_regional(
                 NonZeroU64::new(generation).unwrap(),
-                [source],
+                sources,
                 [2; 32],
                 &cover,
                 &cover,
@@ -732,8 +739,8 @@ mod tests {
             )
             .unwrap()
         };
-        let incumbent = packet(1, exposed, 0..5);
-        let next = packet(2, absorbed, 3..8);
+        let incumbent = packet(1, vec![exposed], 0..5);
+        let next = packet(2, vec![absorbed, unclaimed], 3..8);
         let witness = |draw, rows| StaticMeshStockCoverage {
             draw,
             material: AssetId::default(),
@@ -752,7 +759,12 @@ mod tests {
                 key,
                 incumbent.generation(),
                 StaticMeshPrimaryIntent::new(&next, 1, Parent),
-                members.clone(),
+                CpuVisibilitySelection::new([
+                    exposed.id(),
+                    absorbed.id(),
+                    unchanged.id(),
+                    unclaimed.id(),
+                ]),
                 release,
                 absorb,
             )
@@ -760,7 +772,7 @@ mod tests {
         assert!(!stage(
             &mut cut,
             Box::new([witness(exposed, 1..4)]),
-            Box::new([witness(absorbed, 5..8)]),
+            Box::new([witness(absorbed, 5..7), witness(unclaimed, 7..8)]),
         ));
         assert!(!stage(
             &mut cut,
@@ -775,7 +787,7 @@ mod tests {
         assert!(stage(
             &mut cut,
             Box::new([witness(exposed, 0..3)]),
-            Box::new([witness(absorbed, 5..8)]),
+            Box::new([witness(absorbed, 5..7), witness(unclaimed, 7..8)]),
         ));
         assert!(
             cut.slots[&key]
@@ -804,6 +816,7 @@ mod tests {
         assert!(rows.primary_source_witness(view, exposed));
         assert!(rows.primary_blocks::<Opaque3d>(Some(eye), exposed));
         assert!(!rows.primary_blocks::<Opaque3d>(Some(eye), absorbed));
+        assert!(!rows.primary_blocks::<Opaque3d>(Some(eye), unclaimed));
 
         cut.commit_regional_successor(key);
         assert!(
@@ -831,6 +844,8 @@ mod tests {
         rows.primary.finish();
         assert!(!rows.primary_blocks::<Opaque3d>(Some(eye), exposed));
         assert!(rows.primary_blocks::<Opaque3d>(Some(eye), absorbed));
+        assert!(rows.primary_blocks::<Opaque3d>(Some(eye), unclaimed));
+        assert!(rows.primary_rebin_contains(view, &unclaimed));
         assert!(!rows.primary_rebin_contains(view, &unchanged));
         assert!(!rows.primary_rebin_contains(view, &alias));
     }
@@ -897,7 +912,7 @@ mod tests {
             next.generation(),
             vec![residual.id(), donor.id()]
         ));
-        assert!(!stage(&mut cut, incumbent.generation(), vec![donor.id()]));
+        assert!(!stage(&mut cut, incumbent.generation(), vec![residual.id()]));
         assert!(stage(
             &mut cut,
             incumbent.generation(),
