@@ -3,7 +3,10 @@ pub(crate) mod gpu_scene;
 mod color_lods;
 
 pub use color_lods::{StaticColorLod, StaticColorLods};
-pub use gpu_scene::{StaticGpuSceneBudget, resident_static_culling_supported};
+pub use gpu_scene::{
+    PrepareStaticColorGpuScene, StaticColorCoverage, StaticColorRequirement, StaticGpuSceneBudget,
+    resident_static_culling_supported, static_color_lods_confirmed,
+};
 pub(crate) use gpu_scene::{StaticColorSceneEnabled, StaticGpuSceneEnabled};
 
 pub(crate) fn install(app: &mut bevy_app::App) {

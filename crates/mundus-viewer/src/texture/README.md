@@ -16,12 +16,18 @@ without base color get first use of available slots, followed by missing
 material channels and mip refinements. Completed first tails can still bind
 after a requested mip change while the slot remains demanded.
 
-Projection requests the finest mip needed for coverage. A finer resident tail
-already contains that mip and stays bound as projected size falls. An in-flight
-upgrade remains useful while it improves an insufficient incumbent. Reuse the
-smallest confirmed standby tail that meets the request when available. Shared
-pressure can replace an active tail with a smaller allocation, using the
-current demand, source, and incumbent identity checks at publication.
+Initial coverage and portals use exact projection. After startup, placement
+samples request a coarser mip around the eye where it avoids a packed read
+block. Only those candidate groups are projected into the live color views
+to prioritize refinement. Small tails stream at their full estimated quality
+once. Authored replacement materials inherit the source
+mesh's refinement, and retained forest products supply their existing mip
+floors. A finer resident tail covers a coarser request and stays bound. The
+stream can also finish an in-flight refinement after the eye turns away while
+memory allows. Reuse the smallest confirmed standby tail that meets the request
+when available. Shared pressure can replace an active tail with a smaller
+allocation, using the current demand, source, and incumbent identity checks at
+publication.
 
 Current tails remain on installed materials outside the view and share the same
 reclaim budget as unbound standby. Authored retention settings give recent and

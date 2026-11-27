@@ -117,6 +117,8 @@ pub(super) fn sample(
                 witness: Some(draw),
                 bindings,
                 groups: Arc::default(),
+                camera: None,
+                color_lods: Vec::new(),
             }));
         }
         let query = probe.query.as_ref().expect("installed witness request");
@@ -337,6 +339,7 @@ pub(super) fn confirm(
         materials,
         group_query: query.groups.clone(),
         groups: 0,
+        color_lods: StaticColorCoverage::default(),
         witness_ready,
     });
 }

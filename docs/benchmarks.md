@@ -75,6 +75,12 @@ Use `bevy_render::frame_preparation=debug` for the visibility extraction,
 render-world handoff and render schedule stage timings. An additional run with
 `MUNDUS_STATIC_GPU_SCENE=cpu-visibility` isolates CPU frustum admission while
 retaining counted indirect submission and the same placement and LOD policy.
+Enable `bevy_light::directional_shadow_candidates=debug` and
+`bevy_pbr::directional_work=debug` to attribute cascade visibility, shadow
+queueing, forest coverage and argument preparation.
+`MUNDUS_STATIC_SHADOW_QUEUE=stock` repeats stock shadow admission.
+`MUNDUS_STATIC_COLOR_LOD=projected` restores the heading-dependent footprint
+for the main geometry-only color batches.
 
 For a vegetation LOD comparison, keep the Original and Expanded authoring roots fixed across both cooks and verify the packed placement population. Keep the Continental's 100 m and 250 m bands fixed. Capture representative distances and opposing headings, and use a separate moving-sun run to compare caster coverage and update cost. Record routine pacing separately from GPU timing and fragment probes. [Main-view alpha samples](lighting/validation/alpha-mask.md) · [Directional shadow samples](lighting/validation/directional/shadow-mask-fragments.md)
 

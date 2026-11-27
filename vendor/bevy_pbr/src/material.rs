@@ -1273,7 +1273,9 @@ pub fn queue_material_meshes(
     render_material_instances: Res<RenderMaterialInstances>,
     mesh_assets: Res<RenderAssets<RenderMesh>>,
     mesh_allocator: Res<MeshAllocator>,
-    (gpu_preprocessing_support, packet_buffers): (Res<GpuPreprocessingSupport>, Res<crate::StaticMeshInstanceBuffers>),
+    (gpu_preprocessing_support, packet_buffers, frame): (
+        Res<GpuPreprocessingSupport>, Res<crate::StaticMeshInstanceBuffers>, Res<bevy_diagnostic::FrameCount>,
+    ),
     maybe_batched_instance_buffers: Option<
         Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     >,
@@ -1293,6 +1295,8 @@ pub fn queue_material_meshes(
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
+    let started = tracing::enabled!(target: "bevy_render::frame_preparation", tracing::Level::DEBUG)
+        .then(bevy_platform::time::Instant::now);
     for (view, visible_entities, has_transmission, main_lod, direct) in &views {
         let (
             Some(opaque_phase),
@@ -1551,6 +1555,10 @@ pub fn queue_material_meshes(
                 }
             }
         }
+    }
+    if let Some(started) = started {
+        tracing::debug!(target: "bevy_render::frame_preparation",
+            frame = frame.0, cpu_us = started.elapsed().as_micros() as u64, "queue surface materials");
     }
 }
 

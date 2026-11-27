@@ -157,6 +157,8 @@ type ShadowViews = QueryState<
 >;
 
 pub(crate) fn prepare(world: &mut World, mut views: Local<Option<ShadowViews>>) {
+    let detailed = tracing::enabled!(target: "bevy_pbr::directional_work", tracing::Level::DEBUG)
+        .then(std::time::Instant::now);
     if !world.contains_resource::<ViewBinnedRenderPhases<Shadow>>() {
         return;
     }
@@ -185,6 +187,9 @@ pub(crate) fn prepare(world: &mut World, mut views: Local<Option<ShadowViews>>) 
     let statistics =
         tracing::enabled!(target: "bevy_pbr::directional_gpu_scene", tracing::Level::DEBUG);
     let started = statistics.then(std::time::Instant::now);
+    let mut update_work = std::time::Duration::ZERO;
+    let mut pack_work = std::time::Duration::ZERO;
+    let mut demand_work = std::time::Duration::ZERO;
     #[cfg(feature = "trace")]
     let _span = tracing::info_span!("prepare directional GPU scene").entered();
     world.resource_scope(|world, mut state: Mut<DirectionalScene>| {
@@ -220,16 +225,28 @@ pub(crate) fn prepare(world: &mut World, mut views: Local<Option<ShadowViews>>) 
                 continue;
             }
             let scene = state.views.entry(view).or_default();
+            let update_started = detailed.map(|_| std::time::Instant::now());
             let changed = scene.update(
                 world, phase, &draws, &bindings, allocator,
                 &changes, compact_pipelines_changed,
             );
+            if let Some(update_started) = update_started {
+                update_work += update_started.elapsed();
+            }
             if changed || !scene.valid {
+                let pack_started = detailed.map(|_| std::time::Instant::now());
                 scene.pack();
                 scene.valid = scene.upload(world, &budget);
+                if let Some(pack_started) = pack_started {
+                    pack_work += pack_started.elapsed();
+                }
             }
             if let Some(compact) = draws.compact {
+                let demand_started = detailed.map(|_| std::time::Instant::now());
                 compact.demand_directional(scene.demands.keys().copied());
+                if let Some(demand_started) = demand_started {
+                    demand_work += demand_started.elapsed();
+                }
             }
             scene.prepared = scene.valid;
             if statistics {
@@ -252,6 +269,12 @@ pub(crate) fn prepare(world: &mut World, mut views: Local<Option<ShadowViews>>) 
             frame = world.resource::<FrameCount>().0,
             prepare_us = started.elapsed().as_micros() as u64,
             "directional GPU scene preparation");
+    }
+    if let Some(detailed) = detailed {
+        tracing::debug!(target: "bevy_pbr::directional_work", frame = world.resource::<FrameCount>().0,
+            update_us = update_work.as_micros() as u64, pack_upload_us = pack_work.as_micros() as u64,
+            demand_us = demand_work.as_micros() as u64,
+            total_us = detailed.elapsed().as_micros() as u64, "prepare directional submissions");
     }
 }
 

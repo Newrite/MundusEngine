@@ -39,7 +39,9 @@ confirmed near coverage and the current render bindings.
   a small translation neighborhood.
   Page admission, removal, edits, and changes to forest coverage replace the
   affected contributions to each resource maximum. Main and reflected views
-  retain separate neighborhoods. Initial coverage, portals, overlapping
+  retain separate neighborhoods. Expensive texture refinements use a sparse
+  list of sampled groups to resolve the live color footprint alongside a
+  coarser heading-independent coverage request. Initial coverage, portals, overlapping
   rooms, and footprint traces use view-exact projection. Streaming demand
   prioritizes residency. The live render views determine visible coverage
   and authored detail.
@@ -47,6 +49,10 @@ confirmed near coverage and the current render bindings.
   neighborhood, an input mesh or material changes, or the source or forest
   coverage changes. At an unchanged position and lens, a new heading replays
   only mesh groups whose current selection depends on a projected footprint.
+  Geometry-only color batches with a separate stock owner use a centered
+  distance footprint. This preserves their authored tier selection across
+  turns. Reflection, portal, and authored material choices retain their own
+  projection and ownership rules.
   Each page keeps the detail offers from its other groups. Resource selection
   uses conservative bounds with a tighter neighborhood than streaming demand.
   Actual visibility uses the live render views.

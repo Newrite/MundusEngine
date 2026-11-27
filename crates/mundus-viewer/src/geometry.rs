@@ -228,6 +228,23 @@ pub(crate) struct StartupMeshSlot {
     pub(crate) material_lods: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StartupMeshSelection {
+    Shared,
+    Spatial {
+        pixels: u32,
+        visible: bool,
+        shadows: bool,
+    },
+    Material {
+        wanted: usize,
+    },
+    Separate {
+        color: Option<AssetId<Mesh>>,
+        material_lods: bool,
+    },
+}
+
 impl StartupMeshSlot {
     pub(super) fn ready(&self) -> bool {
         self.required
@@ -915,11 +932,22 @@ impl MeshStream {
     pub(crate) fn selected_skin(&self, slot: usize) -> Option<&PreparedSkin> {
         self.active(slot)?.skin.as_ref()
     }
+
+    pub(crate) fn startup_material_color_satisfies(
+        &self,
+        slot: usize,
+        mesh: Option<AssetId<Mesh>>,
+        wanted: usize,
+    ) -> bool {
+        self.representation_handles(slot)
+            .any(|(tier, handle)| tier.level <= wanted && Some(handle.id()) == mesh)
+    }
+
     pub(crate) fn startup_slot(
         &self,
         slot: usize,
         bound: Option<AssetId<Mesh>>,
-        draws: impl ExactSizeIterator<Item = (Option<u32>, Option<AssetId<Mesh>>, Option<usize>)>,
+        draws: impl ExactSizeIterator<Item = (Option<AssetId<Mesh>>, StartupMeshSelection)>,
     ) -> StartupMeshSlot {
         let selected = self.active(slot);
         let id = selected.map(|loaded| loaded.mesh.id());
@@ -927,27 +955,65 @@ impl MeshStream {
         let mut confirmed_draws_by_lod = BTreeMap::new();
         let choices = self.spatial_lods(slot);
         let mut material_lods = false;
-        let mut representations = None;
-        for (pixels, physical, material_wanted) in draws {
-            if let Some(wanted) = material_wanted {
-                material_lods = true;
-                let tiers = representations.get_or_insert_with(|| self.representation_tiers(slot));
-                if let Some((tier, _)) = tiers
-                    .iter()
-                    .find(|(tier, mesh)| tier.level <= wanted && Some(mesh.id()) == physical)
-                {
-                    *confirmed_draws_by_lod.entry(tier.level).or_insert(0) += 1;
-                }
+        let representation_level = |mesh: AssetId<Mesh>| {
+            // Include retained and extra shadow handles as they can remain the
+            // actual stock or color binding while another tier is active.
+            choices
+                .levels
+                .iter()
+                .flatten()
+                .copied()
+                .chain(choices.retained_detail)
+                .find(|&(_, id, _)| id == mesh)
+                .map(|(tier, _, _)| tier.level)
+                .or_else(|| {
+                    self.retained
+                        .get(&slot)
+                        .map(|r| &r.loaded)
+                        .into_iter()
+                        .chain(self.shadow.confirmed(slot))
+                        .find(|loaded| loaded.mesh.id() == mesh)
+                        .map(|loaded| loaded.allocation.tier.level)
+                })
+        };
+        for (physical, selection) in draws {
+            material_lods |= matches!(
+                selection,
+                StartupMeshSelection::Material { .. }
+                    | StartupMeshSelection::Separate {
+                        material_lods: true,
+                        ..
+                    },
+            );
+            let Some(physical) = physical else {
                 continue;
-            }
-            let expected = match pixels {
-                Some(pixels) => choices.choose(pixels),
-                None => selected.map(|l| (l.allocation.tier, l.mesh.id())),
             };
-            if let Some((tier, handle)) = expected
-                && Some(handle) == physical
-            {
-                *confirmed_draws_by_lod.entry(tier.level).or_insert(0) += 1;
+            let level = match selection {
+                StartupMeshSelection::Shared => selected
+                    .filter(|loaded| loaded.mesh.id() == physical)
+                    .map(|loaded| loaded.allocation.tier.level),
+                StartupMeshSelection::Spatial {
+                    pixels,
+                    visible,
+                    shadows,
+                } => choices
+                    .for_draw(pixels, visible, shadows, Some(physical))
+                    .filter(|&(_, id)| id == physical)
+                    .map(|(tier, _)| tier.level),
+                StartupMeshSelection::Material { wanted } => self
+                    .representation_handles(slot)
+                    .find(|(tier, mesh)| tier.level <= wanted && mesh.id() == physical)
+                    .map(|(tier, _)| tier.level),
+                StartupMeshSelection::Separate { color, .. } => {
+                    // Stock is shared with other views and the caster floor.
+                    // Validate both identities here. Render coverage owns the
+                    // authored detail threshold for its current raster scope.
+                    representation_level(physical)
+                        .and_then(|_| representation_level(color.unwrap_or(physical)))
+                }
+            };
+            if let Some(level) = level {
+                *confirmed_draws_by_lod.entry(level).or_insert(0) += 1;
             }
         }
         StartupMeshSlot {

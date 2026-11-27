@@ -1,7 +1,9 @@
 mod static_instances;
 pub(crate) mod deferred_static;
 pub use deferred_static::{
-    StaticColorLod, StaticColorLods, StaticGpuSceneBudget, resident_static_culling_supported,
+    PrepareStaticColorGpuScene, StaticColorCoverage, StaticColorLod, StaticColorLods,
+    StaticColorRequirement, StaticGpuSceneBudget, resident_static_culling_supported,
+    static_color_lods_confirmed,
 };
 pub(crate) use deferred_static::{StaticColorSceneEnabled, StaticGpuSceneEnabled};
 mod shadow_lods;

@@ -392,8 +392,11 @@ pub fn check_dir_light_mesh_visibility(
     mut scoped: DirectionalShadowScopeVisibility,
     mut paired_views: Local<Vec<Entity>>,
 ) {
+    let started = tracing::enabled!(target: "bevy_light::directional_shadow_candidates", tracing::Level::DEBUG)
+        .then(bevy_platform::time::Instant::now);
     let visible_entity_ranges = visible_entity_ranges.as_deref();
     let scopes = scoped.begin();
+    let scopes_ready = started.map(|_| bevy_platform::time::Instant::now());
 
     for (
         light,
@@ -576,14 +579,28 @@ pub fn check_dir_light_mesh_visibility(
     // TODO: use resource to avoid unnecessary memory alloc
     let mut defer_queue = mem::take(defer_visible_entities_queue.deref_mut());
     commands.queue(move |world: &mut World| {
+        let apply_started = started.map(|_| bevy_platform::time::Instant::now());
+        let mut marks = 0;
         let mut query = world.query::<&mut ViewVisibility>();
         for entities in defer_queue.iter_mut() {
+            if apply_started.is_some() {
+                marks += entities.len();
+            }
             let mut iter = query.iter_many_mut(world, entities.iter()).matched();
             while let Some(mut view_visibility) = iter.fetch_next() {
                 view_visibility.set_visible();
             }
         }
+        if let Some(apply_started) = apply_started {
+            tracing::debug!(target: "bevy_light::directional_shadow_candidates", marks,
+                cpu_us = apply_started.elapsed().as_micros() as u64, "mark directional caster visibility");
+        }
     });
+    if let Some((started, scopes_ready)) = started.zip(scopes_ready) {
+        tracing::debug!(target: "bevy_light::directional_shadow_candidates",
+            scope_us = scopes_ready.duration_since(started).as_micros() as u64,
+            cull_us = scopes_ready.elapsed().as_micros() as u64, "prepare directional caster visibility");
+    }
 }
 
 /// Updates the visibility for [`PointLight`]s and [`SpotLight`]s so that shadow

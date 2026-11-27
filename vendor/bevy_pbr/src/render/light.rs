@@ -459,6 +459,7 @@ fn extract_directional_caster_list(
 
 pub fn extract_lights(
     mut commands: Commands,
+    frame: Extract<Option<Res<FrameCount>>>,
     point_light_shadow_map: Extract<Res<PointLightShadowMap>>,
     directional_light_shadow_map: Extract<Res<DirectionalLightShadowMap>>,
     point_lights: Extract<
@@ -953,6 +954,9 @@ pub fn extract_lights(
                 }
             }
             // Calculate the added and removed entities for each cascade.
+            let started = tracing::enabled!(target: "bevy_pbr::directional_work", tracing::Level::DEBUG)
+                .then(std::time::Instant::now);
+            let mut pairs = 0;
             let mut all_cascades_seen = HashSet::new();
             for (main_auxiliary_entity, visible_mesh_entities_list) in
                 visible_entities.entities.iter()
@@ -979,7 +983,15 @@ pub fn extract_lights(
                         cascades,
                         |id| mapper.get(id).map_or(Entity::PLACEHOLDER, |r| **r),
                     );
+                    if started.is_some() && let Some(list) = visible_mesh_entities_list.get(subview_index as usize) {
+                        pairs += list.entities.len();
+                    }
                 }
+            }
+            if let Some(started) = started {
+                tracing::debug!(target: "bevy_pbr::directional_work", frame = ?frame.as_ref().map(|frame| frame.0),
+                    light = ?main_entity, views = all_cascades_seen.len(), pairs,
+                    cpu_us = started.elapsed().as_micros() as u64, "extract directional caster pairs");
             }
 
             // Clear out visible entity lists corresponding to cascades that no
@@ -2863,6 +2875,8 @@ pub(crate) fn specialize_shadows(
     mut work_items: Local<Vec<ShadowSpecializationWorkItem>>,
     mut all_shadow_views: Local<HashSet<RetainedViewEntity, FixedHasher>>,
 ) {
+    let started = tracing::enabled!(target: "bevy_pbr::directional_work", tracing::Level::DEBUG)
+        .then(std::time::Instant::now);
     work_items.clear();
     all_shadow_views.clear();
 
@@ -3065,6 +3079,8 @@ pub(crate) fn specialize_shadows(
         pending_shadow_queues.expire_stale_views(&all_shadow_views);
     }
 
+    let gathered = started.map(|_| std::time::Instant::now());
+    let requested = work_items.len();
     let depth_clip_control_supported = world
         .resource::<PrepassPipeline>()
         .depth_clip_control_supported;
@@ -3118,6 +3134,12 @@ pub(crate) fn specialize_shadows(
     world
         .resource_mut::<SpecializedShadowMaterialPipelineCache>()
         .retain(|view, _| all_shadow_views.contains(view));
+    if let Some((started, gathered)) = started.zip(gathered) {
+        tracing::debug!(target: "bevy_pbr::directional_work",
+            frame = world.resource::<FrameCount>().0, requested,
+            gather_us = gathered.duration_since(started).as_micros() as u64,
+            resolve_us = gathered.elapsed().as_micros() as u64, "specialize stock shadow views");
+    }
 }
 
 /// Stock inputs shared by incremental shadow queueing and keyed draw inspection.
@@ -3209,13 +3231,18 @@ pub fn queue_shadows(
     frame: Res<FrameCount>,
     replacement: (Option<ResMut<StaticShadowPlans>>, Option<ResMut<crate::ForestShadowPacket>>, Option<ResMut<crate::QueuedDirectionalForest>>),
     mut static_coverage: Local<ShadowQueueCoverage>,
-    (mut restored, mut previous_carriers, mut regional_coverage): (
+    (mut restored, mut previous_carriers, mut regional_coverage, mut retain_directional_bins): (
         Local<MainEntityHashMap<Entity>>,
         Local<HashMap<RetainedViewEntity, Vec<MainEntity>>>,
         ResMut<RegionalShadowQueueCoverage>,
+        Local<Option<bool>>,
     ),
 ) {
     let (mut static_depth, mut forest, mut directional_forest) = replacement;
+    let retain_directional_bins = *retain_directional_bins.get_or_insert_with(|| {
+        std::env::var_os("MUNDUS_STATIC_SHADOW_QUEUE").as_deref() != Some(std::ffi::OsStr::new("stock"))
+    });
+    let trace_work = tracing::enabled!(target: "bevy_pbr::directional_work", tracing::Level::DEBUG);
     let queue_inputs = StockShadowQueue {
         meshes: &render_mesh_instances,
         materials: &render_materials,
@@ -3227,6 +3254,8 @@ pub fn queue_shadows(
         directional_shadow_source::begin_queue(plans, frame.0);
     }
     for (view_entity, light_entity, extracted_view_light, view_light_render_layers, direct, occlusion) in &view_light_entities {
+        let directional = matches!(light_entity, LightEntity::Directional { .. });
+        let started = (trace_work && directional).then(std::time::Instant::now);
         let Some(shadow_phase) =
             shadow_render_phases.get_mut(&extracted_view_light.retained_view_entity)
         else {
@@ -3273,6 +3302,10 @@ pub fn queue_shadows(
         let Some(visible_entities) = visible_entities.get::<Mesh3d>() else {
             continue;
         };
+        let local = matches!(light_entity, LightEntity::Point { .. } | LightEntity::Spot { .. });
+        let scene = gpu_scene.is_some() && direct && !occlusion && directional;
+        let retain_hidden = scene && retain_directional_bins;
+        let view = extracted_view_light.retained_view_entity;
 
         let coverage = ready.map(|(seed, _)| &seed.covered).or(forest_coverage).or_else(|| spatial.map(|plan| &plan.covered));
         restored.clear();
@@ -3344,28 +3377,48 @@ pub fn queue_shadows(
             },
         );
 
-        // First, remove meshes that need to be respecialized, and those that were removed, from the bins.
-        for &main_entity in dirty_specializations
-            .iter_to_dequeue(extracted_view_light.retained_view_entity, visible_entities)
-        {
-            shadow_phase.remove(main_entity);
+        let coverage_done = started.map(|_| std::time::Instant::now());
+        let mut hidden = 0;
+        // The fitted CPU roster determines which external bins are active.
+        // Bindings, role changes and view specialization invalidate even hidden bins.
+        for &(_, main) in &visible_entities.removed_entities {
+            if retain_hidden && shadow_phase.hide_external(main) {
+                hidden += usize::from(started.is_some());
+            } else {
+                shadow_phase.remove(main);
+            }
+        }
+        if retain_hidden && dirty_specializations.must_wipe_specializations_for_view(view) {
+            shadow_phase.clear_hidden_external();
+        }
+        for &main in dirty_specializations.iter_to_invalidate_bins(view, visible_entities) {
+            shadow_phase.remove(main);
         }
 
         // A representative can gain or lose its own model rows while its mesh and
         // visibility stay unchanged. Remove its previous kind before adding the new bin.
-        let local = matches!(light_entity, LightEntity::Point { .. } | LightEntity::Spot { .. });
-        let scene = gpu_scene.is_some() && !local && direct && !occlusion
-            && matches!(light_entity, LightEntity::Directional { .. });
-        if (local || scene) && !shadow_phase.is_empty() {
+        if retain_hidden || (local || scene) && !shadow_phase.is_empty() {
             for (&main, &render) in groups.local_role_changes() {
-                if shadow_phase.queued_batch(main).is_some() {
+                let was_active = shadow_phase.queued_batch(main).is_some();
+                if retain_hidden || was_active {
                     shadow_phase.remove(main);
+                }
+                if was_active {
                     restored.insert(main, render);
                 }
             }
         }
+        let invalidation_done = started.map(|_| std::time::Instant::now());
 
         let mut skipped = 0_u32;
+        let mut revealed = 0;
+        let mut classified = 0;
+        let mut external_ready = 0;
+        let mut stock_direct_ready = 0;
+        let mut stock_batched_ready = 0;
+        let mut stock_model_owners = 0;
+        let mut pending_classifications = 0;
+        let mut ineligible = 0;
         let pending = &mut view_pending_shadow_queues.current_frame;
         let mut queue = |render_entity, main_entity| {
             if regional_groups.is_some_and(|excluded| excluded.contains_key(&main_entity))
@@ -3374,6 +3427,16 @@ pub fn queue_shadows(
                 skipped += 1;
                 return false;
             }
+            if retain_hidden
+                && let Some(&(pipeline, draw, _)) = view_specialized_material_pipeline_cache.get(&main_entity)
+                && shadow_phase.reveal_external(main_entity, render_entity, |batch| {
+                    batch.pipeline == pipeline && batch.draw_function == draw
+                })
+            {
+                revealed += usize::from(started.is_some());
+                return true;
+            }
+            classified += usize::from(started.is_some());
             match queue_inputs.classify(
                 main_entity,
                 view_specialized_material_pipeline_cache,
@@ -3399,14 +3462,30 @@ pub fn queue_shadows(
                     {
                         kind = BinnedRenderPhaseType::ExternalMesh;
                     }
+                    if started.is_some() {
+                        match kind {
+                            BinnedRenderPhaseType::ExternalMesh => external_ready += 1,
+                            BinnedRenderPhaseType::UnbatchableMesh | BinnedRenderPhaseType::NonMesh => {
+                                stock_direct_ready += 1;
+                            }
+                            _ => stock_batched_ready += 1,
+                        }
+                        if kind != BinnedRenderPhaseType::ExternalMesh && groups.contains_group(main_entity) {
+                            stock_model_owners += 1;
+                        }
+                    }
                     shadow_phase.add(batch, bin, (render_entity, main_entity), uniform, kind);
                     true
                 }
                 StockShadowQueueResult::Pending => {
+                    pending_classifications += usize::from(started.is_some());
                     pending.insert((render_entity, main_entity));
                     false
                 }
-                StockShadowQueueResult::Ineligible => false,
+                StockShadowQueueResult::Ineligible => {
+                    ineligible += usize::from(started.is_some());
+                    false
+                }
             }
         };
 
@@ -3434,6 +3513,22 @@ pub fn queue_shadows(
         if let Some(plan) = spatial {
             plan.queue(shadow_phase);
             previous_carriers.insert(extracted_view_light.retained_view_entity, plan.carriers().collect());
+        }
+        if let Some(((started, coverage_done), invalidation_done)) =
+            started.zip(coverage_done).zip(invalidation_done)
+        {
+            tracing::debug!(target: "bevy_pbr::directional_work", frame = frame.0,
+                view = ?view_entity, cascade = view.subview_index,
+                cpu_visible = visible_entities.entities_cpu_culling.len(),
+                gpu_visible = visible_entities.entities_gpu_culling.len(),
+                added = visible_entities.added_entities.len(), removed = visible_entities.removed_entities.len(),
+                hidden, revealed, classified, retain_hidden,
+                external_ready, stock_direct_ready, stock_batched_ready, stock_model_owners,
+                pending = pending_classifications, ineligible,
+                coverage_us = coverage_done.duration_since(started).as_micros() as u64,
+                invalidate_us = invalidation_done.duration_since(coverage_done).as_micros() as u64,
+                admit_us = invalidation_done.elapsed().as_micros() as u64,
+                "directional stock queue work");
         }
         if ready.is_some() || forest_coverage.is_some() || spatial.is_some() || regional.is_some() || restored_visible != 0 {
             let cascade = extracted_view_light.retained_view_entity.subview_index;
@@ -4542,6 +4637,35 @@ pub fn extract_shadow_lod_origin(
 #[cfg(test)]
 mod stock_shadow_tests {
     use super::*;
+
+    #[test]
+    fn directional_external_bin_survives_crop_but_withdraws_when_invalidated() {
+        let mut world = World::new();
+        let render = world.spawn_empty().id();
+        let main = MainEntity::from(world.spawn_empty().id());
+        let view = RetainedViewEntity::new(main, None, 3);
+        let batch = ShadowBatchSetKey {
+            pipeline: CachedRenderPipelineId::INVALID,
+            draw_function: DrawFunctionId(1),
+            material_bind_group_index: Some(2),
+            slabs: default(),
+        };
+        let bin = ShadowBinKey {
+            asset_id: bevy_asset::AssetId::<bevy_mesh::Mesh>::default().untyped(),
+        };
+        let mut phases = ViewBinnedRenderPhases::<Shadow>::default();
+        phases.prepare_for_new_frame(view, GpuPreprocessingMode::None);
+        let phase = phases.get_mut(&view).unwrap();
+        phase.add(batch.clone(), bin, (render, main), default(), BinnedRenderPhaseType::ExternalMesh);
+        assert!(phase.hide_external(main));
+        assert!(phase.external_item(main).is_none());
+        assert!(!phase.reveal_external(main, render, |key| key.draw_function == DrawFunctionId(2)));
+        assert!(phase.reveal_external(main, render, |key| key == &batch));
+        assert!(phase.external_item(main).is_some());
+        assert!(phase.hide_external(main));
+        phase.remove(main);
+        assert!(!phase.reveal_external(main, render, |_| true));
+    }
 
     #[test]
     fn reciprocal_directional_cascades_map_one_union_into_independent_current_lists() {

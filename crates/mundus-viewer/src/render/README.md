@@ -86,7 +86,9 @@ arguments address the selected mesh allocation and original model range.
 The stream identity includes the pipeline, material and model bindings,
 and vertex and index backing. Mesh slab growth preserves element offsets.
 Authored LODs, compact products and paired-card indices use the same
-geometry selector as the direct command. The argument cache updates from
+geometry selector as the direct command. The fitted CPU crop activates
+admitted external bins again when casters return. Source, model-role and
+pipeline changes invalidate the saved bin. The argument cache updates from
 queue, model, mesh and representation changes. Compatible contiguous
 ranges can share an argument. The renderer issues groups through counted
 multidraw and uses a direct indexed command for a single range.
@@ -96,6 +98,9 @@ ownership. Shared eyes address the same physical cascade. The direct fallback
 uses the queue's original draw functions, including for probes that require
 per-item receipts, pending resources and memory pressure. The native encoder control can submit separate
 cascade encoders for parallel finalization in graph order.
+
+Set `MUNDUS_STATIC_SHADOW_QUEUE=stock` to measure stock queue admission with
+the same CPU shadow crop and indirect submission.
 
 When placement admission uses the radial estimate, an ordinary opaque
 single-instance draw can select coarser resident geometry for C3. The stock

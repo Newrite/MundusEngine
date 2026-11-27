@@ -16,6 +16,11 @@ use bevy_render::{
 };
 use bytemuck::{Pod, Zeroable};
 
+mod startup;
+pub use startup::{
+    PrepareStaticColorGpuScene, StaticColorCoverage, StaticColorRequirement, static_color_lods_confirmed,
+};
+
 /// Transient view backing participates in the same physical budget as the model pages.
 #[derive(Resource)]
 pub struct StaticGpuSceneBudget(pub Arc<DedicatedGpuBudget>);
@@ -308,6 +313,7 @@ pub(crate) fn install(app: &mut App) {
         .add_systems(
             Render,
             prepare
+                .in_set(PrepareStaticColorGpuScene)
                 .after(RenderSystems::PrepareBindGroups)
                 .before(RenderSystems::Render),
         );
@@ -496,6 +502,7 @@ struct PhaseChanges {
     pipeline: usize,
     prepared_lods: usize,
     material_lods: usize,
+    shared_lod_runs: usize,
 }
 
 type SceneCameras = QueryState<(Entity, &'static ExtractedView), With<MainViewMeshLodCamera>>;
@@ -562,6 +569,7 @@ fn prepare(world: &mut World, mut cameras: Local<Option<SceneCameras>>) {
                     pipeline = opaque.pipeline + mask.pipeline,
                     prepared_lods = opaque.prepared_lods + mask.prepared_lods,
                     material_lods = opaque.material_lods + mask.material_lods,
+                    shared_lod_runs = opaque.shared_lod_runs + mask.shared_lod_runs,
                     "static GPU scene preparation");
             }
         }
@@ -798,11 +806,18 @@ fn update_phase<P: StaticDeferredPhase>(
                     None
                 }
             };
-            if statistics && candidate.is_some() && color_pipeline.is_some() {
+            if statistics && let (Some(candidate), Some(color)) = (&candidate, color_pipeline) {
                 stats.prepared_lods += 1;
-                stats.material_lods += usize::from(target_material.is_some_and(|target| {
+                let different_material = target_material.is_some_and(|target| {
                     sources.material_instances.mesh_material(entity) != Some(target.untyped())
-                }));
+                });
+                stats.material_lods += usize::from(different_material);
+                let shared_slabs = sources.allocator.mesh_slabs(&source).is_some_and(|slabs| {
+                    slabs.vertex_slab_id == candidate.key.vertex
+                        && slabs.index_slab_id == Some(candidate.key.index)
+                });
+                stats.shared_lod_runs += usize::from(!different_material && shared_slabs
+                    && color.phase == P::INDEX && color.stock == queued.pipeline);
             }
             scene.update(entity, queued, target, target_material, waiting, candidate);
         }

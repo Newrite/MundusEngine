@@ -129,6 +129,15 @@ fn scheduler_with_formats(
     gpu_bytes: u64,
     requests: &[(TextureFormat, u32)],
 ) -> (tempfile::TempDir, TextureStream) {
+    scheduler_with_size(read_ahead, gpu_bytes, requests, 4)
+}
+
+fn scheduler_with_size(
+    read_ahead: bool,
+    gpu_bytes: u64,
+    requests: &[(TextureFormat, u32)],
+    size: u32,
+) -> (tempfile::TempDir, TextureStream) {
     IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
     let dir = tempfile::tempdir().unwrap();
     let assets: Vec<_> = requests
@@ -140,8 +149,8 @@ fn scheduler_with_formats(
                 id: key.clone(),
                 format,
                 key,
-                width: 4,
-                height: 4,
+                width: size,
+                height: size,
             };
             let bytes = asset.layout().unwrap().byte_len();
             fs::write(
@@ -158,7 +167,7 @@ fn scheduler_with_formats(
         &assets,
         Budgets {
             gpu_bytes,
-            read_bytes: 84,
+            read_bytes: TextureLayout::new(size, size).unwrap().byte_len(),
         },
         read_ahead,
         Duration::ZERO,
@@ -397,7 +406,7 @@ fn forest_tail_demand_survives_stock_overlap_and_releases_on_handoff() {
         if let Some(pixels) = source_pixels {
             projected.textures.entry(0).or_default().main = Some(pixels);
         }
-        textures.update_demand(&projected, preferred);
+        textures.update_demand(&projected, preferred, None);
         textures.evict_unrequested(None, None, None);
         textures.schedule();
         assert_eq!(textures.demands[&0].requested(), Some(1));
@@ -405,12 +414,66 @@ fn forest_tail_demand_survives_stock_overlap_and_releases_on_handoff() {
         assert!(textures.settled());
     }
     projected.textures.entry(0).or_default().portal = Some(4);
-    textures.update_demand(&projected, [None, Some(&floors)]);
+    textures.update_demand(&projected, [None, Some(&floors)], None);
     assert_eq!(textures.demands[&0].requested(), Some(0));
 
     projected.textures.entry(0).or_default().portal = None;
-    textures.update_demand(&projected, [None; 2]);
+    textures.update_demand(&projected, [None; 2], None);
     assert_eq!(textures.demands[&0].requested(), Some(2));
+}
+
+#[test]
+fn directional_refinement_reuses_coverage_and_tracks_derived_textures() {
+    let (_dir, mut textures) = scheduler_with_size(
+        false,
+        2 * 1024 * 1024,
+        &[(TextureFormat::BaseColorSrgb, 1); 3],
+        256,
+    );
+    assert_eq!(textures.metadata[0].coverage_mip(4), None);
+    assert_eq!(textures.metadata[0].coverage_mip(1024), Some(1));
+    Arc::make_mut(&mut textures.lod_material_slots).insert(7, BTreeSet::from([1]));
+    let sources = textures.refinement_sources();
+    assert_eq!(sources.mesh_textures(7, 256).collect::<Vec<_>>(), [1]);
+    assert_eq!(sources.mesh_textures(7, 4).next(), None);
+    let forward = BTreeMap::from([(0, 256)]);
+    let reverse = BTreeMap::from([(1, 256)]);
+    let mut projected = PlacementDemand::default();
+    projected.textures.entry(0).or_default().main = Some(1024);
+    projected.textures.entry(2).or_default().main = Some(256);
+    projected.meshes.entry(7).or_default().main = Some(256);
+    let floors = BTreeMap::from([(2, 256)]);
+    let refinements = textures.update_demand(&projected, [Some(&floors), None], Some(&forward));
+    assert_eq!(
+        textures
+            .demands
+            .values()
+            .map(|d| d.main)
+            .collect::<Vec<_>>(),
+        [Some(0), Some(1), Some(0)]
+    );
+    assert!(textures.demands[&1].surrounding_coverage);
+    assert!(
+        textures.work_priority(0, textures.demands[&0])
+            < textures.work_priority(1, textures.demands[&1])
+    );
+
+    let mut images = Assets::default();
+    confirm_next_texture(&mut textures, &mut images);
+    let current = textures.confirmed_tail(0).unwrap();
+    assert_eq!(current.2, 0);
+    textures.update_refinements(&refinements, &reverse);
+    assert_eq!(
+        textures
+            .demands
+            .values()
+            .map(|d| d.main)
+            .collect::<Vec<_>>(),
+        [Some(1), Some(0), Some(0)]
+    );
+    assert!(textures.demands[&0].surrounding_coverage);
+    assert!(!textures.demands[&1].surrounding_coverage);
+    assert_eq!(textures.confirmed_tail(0), Some(current));
 }
 
 #[test]

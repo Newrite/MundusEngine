@@ -1391,7 +1391,10 @@ pub fn queue_prepass_material_meshes(
     mut pending_prepass_mesh_material_queues: ResMut<PendingPrepassMeshMaterialQueues>,
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
+    frame: Res<bevy_diagnostic::FrameCount>,
 ) {
+    let started = tracing::enabled!(target: "bevy_render::frame_preparation", tracing::Level::DEBUG)
+        .then(bevy_platform::time::Instant::now);
     let stock_opaque = opaque_draws.read().get_id::<DrawPrepass>();
     let stock_mask = mask_draws.read().get_id::<DrawPrepass>();
     for (extracted_view, visible_entities, main_lod, direct) in &views {
@@ -1669,6 +1672,10 @@ pub fn queue_prepass_material_meshes(
                 _ => {}
             }
         }
+    }
+    if let Some(started) = started {
+        tracing::debug!(target: "bevy_render::frame_preparation",
+            frame = frame.0, cpu_us = started.elapsed().as_micros() as u64, "queue prepass materials");
     }
 }
 

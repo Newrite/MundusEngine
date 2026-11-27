@@ -2142,7 +2142,10 @@ fn queue_lease(
     mut masked: ResMut<ViewBinnedRenderPhases<AlphaMask3dDeferred>>,
     opaque_draw: Res<DrawFunctions<Opaque3dDeferred>>,
     masked_draw: Res<DrawFunctions<AlphaMask3dDeferred>>,
+    frame: Res<bevy_diagnostic::FrameCount>,
 ) {
+    let started = tracing::enabled!(target: "bevy_render::frame_preparation", tracing::Level::DEBUG)
+        .then(bevy_platform::time::Instant::now);
     for active in state.eyes.values().filter_map(EyeLease::effective) {
         let (Some(opaque), Some(masked)) = (
             opaque.get_mut(&active.proof.view),
@@ -2186,6 +2189,10 @@ fn queue_lease(
                 );
             }
         }
+    }
+    if let Some(started) = started {
+        tracing::debug!(target: "bevy_render::frame_preparation",
+            frame = frame.0, cpu_us = started.elapsed().as_micros() as u64, "queue primary forest draws");
     }
 }
 

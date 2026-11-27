@@ -410,7 +410,17 @@ fn startup_requires_main_lod_and_every_physical_binding_to_its_gpu_handle() {
     publish(&mut stream, &mut assets, 2);
     let coarse = Some(stream.selected(0).unwrap().1.id());
     stream.hold(Tier { slot: 0, level: 0 });
-    let direct = |id| (None, id, None);
+    let direct = |id| (id, StartupMeshSelection::Shared);
+    let spatial = |pixels, mesh| {
+        (
+            mesh,
+            StartupMeshSelection::Spatial {
+                pixels,
+                visible: true,
+                shadows: false,
+            },
+        )
+    };
     let held = stream.startup_slot(0, coarse, [direct(coarse)].into_iter());
     assert_eq!(
         (held.required, held.selected, held.held_lod),
@@ -431,13 +441,13 @@ fn startup_requires_main_lod_and_every_physical_binding_to_its_gpu_handle() {
     let split = stream.startup_slot(
         0,
         fine,
-        [(Some(120), fine, None), (Some(2), coarse, None)].into_iter(),
+        [spatial(120, fine), spatial(2, coarse)].into_iter(),
     );
     assert!(split.ready());
     assert_eq!(split.confirmed_draws_by_lod, [(0, 1), (2, 1)].into());
     assert!(
         !stream
-            .startup_slot(0, fine, [(Some(2), fine, None)].into_iter())
+            .startup_slot(0, fine, [spatial(2, fine)].into_iter())
             .ready()
     );
     stream.demand.get_mut(&0).unwrap().main = Some(1);
@@ -453,6 +463,38 @@ fn startup_requires_main_lod_and_every_physical_binding_to_its_gpu_handle() {
             .startup_slot(0, fine, [direct(fine)].into_iter())
             .ready()
     );
+}
+
+#[test]
+fn startup_accepts_valid_stock_with_a_separate_color_tier() {
+    let mut stream = stream();
+    let mut assets = Assets::<Mesh>::default();
+    publish(&mut stream, &mut assets, 2);
+    let coarse = stream.selected(0).unwrap().1.id();
+    publish(&mut stream, &mut assets, 0);
+    let fine = stream.selected(0).unwrap().1.id();
+    let split = |stock, color| {
+        (
+            stock,
+            StartupMeshSelection::Separate {
+                color,
+                material_lods: true,
+            },
+        )
+    };
+    let ready = stream.startup_slot(0, Some(fine), [split(Some(coarse), Some(fine))].into_iter());
+    assert!(ready.ready());
+    assert_eq!(ready.confirmed_draws_by_lod, [(0, 1)].into());
+    assert!(stream.startup_material_color_satisfies(0, Some(fine), 0));
+    assert!(!stream.startup_material_color_satisfies(0, Some(coarse), 0));
+    assert!(stream.startup_material_color_satisfies(0, Some(coarse), 2));
+    for (stock, color) in [(None, Some(fine)), (Some(coarse), Some(AssetId::default()))] {
+        assert!(
+            !stream
+                .startup_slot(0, Some(fine), [split(stock, color)].into_iter())
+                .ready()
+        );
+    }
 }
 
 #[test]
@@ -719,8 +761,20 @@ fn culled_then_far_batch_keeps_finer_detail_warm_until_exact_demand_returns() {
     assert_eq!(s.handle("test", 0), Some(fine));
     assert_eq!(s.selected_for_draw(0, Some(500)).unwrap().1.id(), middle);
     assert!(
-        !s.startup_slot(0, Some(middle), [(Some(500), Some(fine), None)].into_iter())
-            .ready()
+        !s.startup_slot(
+            0,
+            Some(middle),
+            [(
+                Some(fine),
+                StartupMeshSelection::Spatial {
+                    pixels: 500,
+                    visible: true,
+                    shadows: true,
+                }
+            )]
+            .into_iter(),
+        )
+        .ready()
     );
     s.demand.get_mut(&0).unwrap().main = Some(0);
     s.retained_dirty.insert(0);

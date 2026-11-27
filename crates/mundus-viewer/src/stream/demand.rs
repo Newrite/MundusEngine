@@ -4,7 +4,12 @@ use super::forest_projection::{
 };
 use super::forest_source::{ForestPageResidual, ForestSourcePartition};
 use super::{PlacementDraws, PlacementIndex, Stream};
-use crate::{Pilot, render::Surface, texture::TextureView, transform};
+use crate::{
+    Pilot,
+    render::Surface,
+    texture::{TextureRefinementSources, TextureStream, TextureView},
+    transform,
+};
 use bevy::diagnostic::FrameCount;
 use bevy::{prelude::*, window::PrimaryWindow};
 use mundus_world::PlacementPageId;
@@ -132,6 +137,8 @@ pub(crate) struct PlacementDemand {
     scoped_pages: BTreeSet<PlacementPageId>,
     uncut: Option<UncutDemand>,
     samples: Option<DemandSamples>,
+    texture_refinement_sources: Option<TextureRefinementSources>,
+    texture_refinements: Arc<BTreeMap<usize, u32>>,
     last_eye_change: Option<u32>,
     continuous_motion: bool,
     pub(super) visits: ForestProjectionVisits,
@@ -290,6 +297,10 @@ impl PlacementDemand {
         self.samples.is_some()
     }
 
+    pub(crate) fn texture_refinements(&self) -> Option<&Arc<BTreeMap<usize, u32>>> {
+        self.samples.as_ref().map(|_| &self.texture_refinements)
+    }
+
     pub(super) fn outside_binding_views(&self, bounds: [Vec3; 2], motion: (f64, f64)) -> bool {
         [&self.main_volume, &self.mirror_volume]
             .into_iter()
@@ -387,6 +398,15 @@ impl PlacementDemand {
             .map_or((true, u32::MAX), |volume| {
                 moving_footprint(volume, bounds, widths, diameter, motion)
             })
+    }
+
+    pub(super) fn main_color_radial_demand(&self) -> Option<crate::texture::RadialDemand> {
+        if self.previous.active || self.previous.mirror.is_some() {
+            return None;
+        }
+        self.main_volume
+            .as_ref()
+            .map(crate::texture::CullingVolume::radial_demand)
     }
 
     pub(crate) fn evaluated_for(&self, stream: &Stream, space: &str) -> bool {
@@ -595,19 +615,11 @@ impl PlacementDemand {
             && samples_available
         {
             let entered = self.samples.is_none();
-            if !entered
+            let reuse = !entered
                 && !positions_changed
                 && placement_updates == 0
                 && !main_cut_changed
-                && !reflected_cut_changed
-            {
-                self.forest = forest;
-                debug!(target: "mundus_viewer::stream::demand_work", frame = self.application_frame,
-                    draw_sets = 0, projected_draw_sets = 0, removed_draw_sets = 0,
-                    groups = 0, exact_subjects = 0, changed_slots = 0,
-                    meshes = self.meshes.len(), textures = self.textures.len(), reused = true, "placement demand updated");
-                return true;
-            }
+                && !reflected_cut_changed;
             let mut samples = self.samples.take().unwrap_or_else(|| {
                 self.reset_aggregate();
                 DemandSamples::default()
@@ -631,21 +643,35 @@ impl PlacementDemand {
                             DemandView::Main
                         },
                     });
-            let changed = samples.collect(
-                self,
+            let projections = [
+                Some(samples::Projection {
+                    view: main,
+                    radial: &radial,
+                    forest: forest[0].as_ref(),
+                    channel: DemandView::Main,
+                    owner: DemandView::Main,
+                }),
+                reflected,
+            ];
+            let changed = if reuse {
+                debug!(target: "mundus_viewer::stream::demand_work", frame = self.application_frame,
+                    draw_sets = 0, projected_draw_sets = 0, removed_draw_sets = 0,
+                    groups = 0, exact_subjects = 0, changed_slots = 0,
+                    meshes = self.meshes.len(), textures = self.textures.len(), reused = true, "placement demand updated");
+                false
+            } else {
+                samples.collect(self, room, projections, entered || main_cut_changed)
+            };
+            let mut refined = BTreeMap::new();
+            samples.refine_textures(
                 room,
-                [
-                    Some(samples::Projection {
-                        view: main,
-                        radial: &radial,
-                        forest: forest[0].as_ref(),
-                        channel: DemandView::Main,
-                        owner: DemandView::Main,
-                    }),
-                    reflected,
-                ],
-                entered || main_cut_changed,
+                projections,
+                [self.main_volume.as_ref(), self.mirror_volume.as_ref()],
+                &mut refined,
             );
+            if *self.texture_refinements != refined {
+                self.texture_refinements = Arc::new(refined);
+            }
             self.samples = Some(samples);
             self.aggregate_revision += u64::from(entered || changed);
             self.forest = forest;
@@ -760,6 +786,7 @@ impl PlacementDemand {
     fn reset_aggregate(&mut self) {
         self.textures.clear();
         self.meshes.clear();
+        self.texture_refinements = Arc::default();
         self.spatial_meshes.clear();
         self.scoped_pages.clear();
         self.uncut = None;
@@ -990,6 +1017,10 @@ fn current_forest(cache: Option<&ForestProjectionCache>) -> [Option<ForestDemand
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streaming inputs share the placement update"
+)]
 pub(crate) fn update_placement_demand(
     mut stream: ResMut<Stream>,
     pilot: Res<Pilot>,
@@ -997,6 +1028,7 @@ pub(crate) fn update_placement_demand(
     window: Single<&Window, With<PrimaryWindow>>,
     mirror: Option<Res<crate::render::water::Mirror>>,
     forest: Option<Res<ForestProjectionCache>>,
+    textures: Option<Res<TextureStream>>,
     frame: Res<FrameCount>,
     mut demand: ResMut<PlacementDemand>,
 ) {
@@ -1008,6 +1040,12 @@ pub(crate) fn update_placement_demand(
     )
     .then(std::time::Instant::now);
     let main = TextureView::main(transform(pilot.pose), window.physical_size());
+    // Keep the scene's immutable texture inputs available to later forest
+    // reconciliation, which can resample an affected page in the same update.
+    if demand.texture_refinement_sources.is_none() {
+        demand.texture_refinement_sources =
+            textures.as_deref().map(TextureStream::refinement_sources);
+    }
     let portal = surface
         .texture_view
         .as_ref()

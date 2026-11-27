@@ -219,6 +219,10 @@ impl SpatialDraw {
             .filter(|lod| lod.source == source)
             .map(|lod| lod.mesh)
     }
+
+    pub(super) fn selected_color(&self) -> Option<StaticColorLod> {
+        self.color_lod
+    }
 }
 
 /// A bind is a Mesh3d replacement on a stable draw. A release invalidates every

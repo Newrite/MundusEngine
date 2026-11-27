@@ -18,7 +18,8 @@ use crate::{
     },
     editor::Editor,
     geometry::{
-        ForestDistanceBands, MainDetailLod, MainVisualLods, MeshStream, MeshTraceReservations, Tier,
+        ForestDistanceBands, MainDetailLod, MainVisualLods, MeshStream, MeshTraceReservations,
+        StartupMeshSelection, Tier,
     },
     portal,
     render::Surface,
@@ -38,7 +39,7 @@ use bevy::{
         ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
         PreprocessPipelines, RenderMaterialInstances, RenderMeshInstances, Shadow,
         SpecializedMaterialPipelineCache, SpecializedShadowMaterialPipelineCache, StaticColorLod,
-        StaticColorLods, StaticMeshInstanceBuffers, StaticMeshInstances,
+        StaticColorLods, StaticColorRequirement, StaticMeshInstanceBuffers, StaticMeshInstances,
     },
     prelude::*,
     render::{
@@ -553,6 +554,7 @@ struct BindingWork {
     groups: usize,
     heading_groups: usize,
     hidden_color_groups: usize,
+    radial_color_groups: usize,
     color_selections: usize,
     material_draws: usize,
     spatial_draws: usize,
@@ -1219,11 +1221,20 @@ impl Stream {
         space: &str,
         meshes: &MeshStream,
         physical_meshes: &Query<&Mesh3d>,
+        color_lods: &mut Vec<StaticColorRequirement>,
     ) -> StartupMeshCoverage {
         let room = self.resident.get(space);
         let mut slots = BTreeMap::<usize, crate::geometry::StartupMeshSlot>::new();
         if let Some(room) = room {
-            for draws in room.draw_sets() {
+            let pages = room.pages.iter().flat_map(|pages| {
+                pages
+                    .resident
+                    .values()
+                    .map(|page| (&page.draws, page.preparation))
+            });
+            for (draws, preparation) in
+                std::iter::once((&room.placements, room.preparation)).chain(pages)
+            {
                 for (&slot, group) in &draws.mesh_groups {
                     let next = meshes.startup_slot(
                         slot,
@@ -1231,12 +1242,46 @@ impl Stream {
                         group.draws.iter().map(|&d| {
                             let (entity, cached, _) = draws.assets[d];
                             let physical = physical_meshes.get(entity).ok().map(|mesh| mesh.id());
-                            let pixels = draws.lod_pixels(d);
-                            let wanted = draws
-                                .material_lod_draws
-                                .get(&d)
-                                .map(|draw| draw.startup_wanted);
-                            (pixels, physical.filter(|id| cached == Some(*id)), wanted)
+                            let material = draws.material_lod_draws.get(&d);
+                            let lod = draws.static_draws.lod(d);
+                            let selection = if let Some(lod) = lod.filter(|_| {
+                                group.separate_main_color
+                                    && material
+                                        .is_none_or(|draw| draw.profile.supports_deferred_color())
+                            }) {
+                                let color = lod.selected_color();
+                                let detail_ready = material.is_none_or(|draw| {
+                                    meshes.startup_material_color_satisfies(
+                                        slot,
+                                        color.map(|lod| lod.mesh).or(cached),
+                                        draw.startup_wanted,
+                                    )
+                                });
+                                if color.is_some() || !detail_ready {
+                                    color_lods.push(StaticColorRequirement {
+                                        owner: entity,
+                                        selection: color,
+                                        detail_ready,
+                                    });
+                                }
+                                StartupMeshSelection::Separate {
+                                    color: color.map(|lod| lod.mesh),
+                                    material_lods: material.is_some(),
+                                }
+                            } else if let Some(material) = material {
+                                StartupMeshSelection::Material {
+                                    wanted: material.startup_wanted,
+                                }
+                            } else if let Some(lod) = lod {
+                                StartupMeshSelection::Spatial {
+                                    pixels: lod.pixels,
+                                    visible: lod.color_visible,
+                                    shadows: preparation.shadows(),
+                                }
+                            } else {
+                                StartupMeshSelection::Shared
+                            };
+                            (physical.filter(|id| cached == Some(*id)), selection)
                         }),
                     );
                     if let Some(total) = slots.get_mut(&slot) {
@@ -1840,6 +1885,7 @@ impl Stream {
                 groups,
                 heading_groups,
                 hidden_color_groups,
+                radial_color_groups,
                 color_selections: changed_color_lods,
                 material_draws,
                 spatial_draws,
@@ -1847,7 +1893,7 @@ impl Stream {
                 component_commands,
             } = binding_work;
             debug!(target: "mundus_viewer::stream::binding_work", frame = projected.application_frame,
-                geometry_frame = geometry.frame(), draw_sets, skipped_draw_sets, groups, heading_groups, hidden_color_groups, changed_draw_sets, changed_bindings, changed_color_lods,
+                geometry_frame = geometry.frame(), draw_sets, skipped_draw_sets, groups, heading_groups, hidden_color_groups, radial_color_groups, changed_draw_sets, changed_bindings, changed_color_lods,
                 binding_us = started.elapsed().as_micros() as u64, material_draws, spatial_draws, shared_draws, component_commands,
                 shared = visits.shared_binding_draws - before_visits.shared_binding_draws,
                 main_original = visits.main_original_binding_draws - before_visits.main_original_binding_draws,
@@ -2430,6 +2476,10 @@ fn bind_draw_geometry(
     let main_eye = projected.main_eye_position();
     let shared = projected.uses_secondary_geometry(name, shadows);
     let collect_color_bounds = sampled.is_some() && !heading_only;
+    let radial_color =
+        (sampled.is_some() && !heading_only && residual.is_none() && radial_color_enabled())
+            .then(|| projected.main_color_radial_demand())
+            .flatten();
     let mut color_bounds: Option<[Vec3; 2]> = None;
     let mut bind_group = |slot,
                           group: &mut MeshGroup|
@@ -2773,9 +2823,17 @@ fn bind_draw_geometry(
                 heading_group = Some(binding::HeadingGroup { slot, color_only });
             }
             let forest = main_visual.and(forest_bands);
+            let radial_color = radial_color
+                .as_ref()
+                .filter(|_| color_only && heading_group.is_some());
+            if radial_color.is_some() {
+                heading_group = None;
+                work.radial_color_groups += 1;
+            }
             let main_view_changed = main_visual.is_some()
                 && (group.main_view_revision != Some(projected.main_revision) || page_view_changed);
-            if view_changed
+            if radial_color.is_some()
+                || view_changed
                 || available != group.available_meshes
                 || retained != group.retained_mesh
                 || main_detail != group.main_detail
@@ -2808,7 +2866,7 @@ fn bind_draw_geometry(
                         .static_draws
                         .lod_and_poses_mut(draw)
                         .expect("published spatial batch");
-                    if collect_color_bounds && color_only {
+                    if collect_color_bounds && color_only && radial_color.is_none() {
                         color_bounds = Some(color_bounds.map_or(lod.bounds, |[min, max]| {
                             [min.min(lod.bounds[0]), max.max(lod.bounds[1])]
                         }));
@@ -2821,17 +2879,30 @@ fn bind_draw_geometry(
                         }
                     }
                     if primary
-                        && (main_view_changed
+                        && (radial_color.is_some()
+                            || main_view_changed
                             || (separate_main_color && view_changed)
                             || color_ownership_changed)
                     {
-                        (lod.main_in_crop, lod.main_pixels) =
-                            projected.main_footprint(lod.bounds, lod.widths, lod.diameter, motion);
+                        (lod.main_in_crop, lod.main_pixels) = radial_color.map_or_else(
+                            || {
+                                projected.main_footprint(
+                                    lod.bounds,
+                                    lod.widths,
+                                    lod.diameter,
+                                    motion,
+                                )
+                            },
+                            |radial| (true, radial.pixels(lod.bounds, lod.diameter, motion.0)),
+                        );
                         lod.main_forest_lod = forest.zip(main_eye).map_or(0, |(bands, eye)| {
                             bands.level_with_motion(eye, lod.bounds, motion.0)
                         });
                     }
-                    if view_changed
+                    if radial_color.is_some() {
+                        lod.color_visible = true;
+                        lod.pixels = lod.main_pixels;
+                    } else if view_changed
                         || (coverage_changed && primary && detail)
                         || color_ownership_changed
                     {
@@ -2864,7 +2935,11 @@ fn bind_draw_geometry(
                     let stock = if current_stock.is_some() {
                         None
                     } else if separate_main_color {
-                        let (visible, pixels) = project(lod, Some((false, 0)));
+                        let (visible, pixels) = if radial_color.is_some() {
+                            (false, if shadows { lod.main_pixels } else { 0 })
+                        } else {
+                            project(lod, Some((false, 0)))
+                        };
                         choices.for_draw(pixels, visible, shadows, *current)
                     } else {
                         Some((visual_stock, visual_stock_id))
@@ -3112,6 +3187,11 @@ fn bind_draw_geometry(
         geometry.request_main_detail(tier, savings);
     }
     Ok(true)
+}
+
+fn radial_color_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MUNDUS_STATIC_COLOR_LOD").as_deref() != Ok("projected"))
 }
 
 fn pipeline_ready(cache: &PipelineCache, id: CachedRenderPipelineId) -> Result<bool, String> {

@@ -19,7 +19,10 @@ use crate::{
 use bevy::{
     app::AppExit,
     diagnostic::FrameCount,
-    pbr::{PreparedMaterial, StaticMeshInstanceBuffers},
+    pbr::{
+        PrepareStaticColorGpuScene, PreparedMaterial, StaticColorCoverage, StaticColorRequirement,
+        StaticMeshInstanceBuffers, static_color_lods_confirmed,
+    },
     prelude::*,
     render::{
         ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
@@ -27,6 +30,7 @@ use bevy::{
         material_bind_groups::MaterialBindGroupAllocators,
         render_asset::RenderAssets,
         render_resource::TextureId,
+        sync_world::RenderEntity,
         texture::GpuImage,
     },
     window::PrimaryWindow,
@@ -55,6 +59,8 @@ struct Request {
     generation: u64,
     bindings: Vec<Binding>,
     groups: Arc<[StaticGroup]>,
+    camera: Option<Entity>,
+    color_lods: Vec<StaticColorRequirement>,
     witness: Option<material_witness::Draw>,
 }
 
@@ -125,6 +131,7 @@ struct Acknowledgement {
     materials: HashMap<MaterialSlot, (AssetId<Image>, TextureId)>,
     group_query: Arc<[StaticGroup]>,
     groups: usize,
+    color_lods: StaticColorCoverage,
     witness_ready: bool,
 }
 
@@ -179,6 +186,11 @@ struct Sample {
     textures: Vec<TextureSlot>,
     native_groups_required: usize,
     native_groups_confirmed: usize,
+    color_lods_required: usize,
+    color_lods_confirmed: usize,
+    color_lods_prepared: usize,
+    color_lods_outside_scope: usize,
+    color_detail_pending: usize,
     reason: &'static str,
 }
 
@@ -367,6 +379,7 @@ pub(crate) fn install(app: &mut App, path: PathBuf, witness: Option<MaterialWitn
                     .before(prepare_erased_assets::<MeshMaterial3d<StandardMaterial>>),
                 confirm
                     .after(RenderSystems::PrepareBindGroups)
+                    .after(PrepareStaticColorGpuScene)
                     .before(RenderSystems::Render),
             ),
         );
@@ -390,12 +403,15 @@ fn sample(
     window: Single<&Window, With<PrimaryWindow>>,
     route: Res<crate::route::TerrainFlightRoute>,
     physical_meshes: Query<&Mesh3d>,
+    camera: Query<&RenderEntity, With<crate::render::MainEye>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let space = &pilot.space;
     let evaluated = projected.evaluated_for(&stream, space);
     let terrain = terrain.revealed_coverage(space, Vec3::from_array(pilot.pose.translation));
-    let meshes = stream.startup_mesh_coverage(space, &meshes, &physical_meshes);
+    let camera = camera.single().ok().map(|eye| eye.id());
+    let mut color_lods = Vec::new();
+    let meshes = stream.startup_mesh_coverage(space, &meshes, &physical_meshes, &mut color_lods);
     let mut by_slot = BTreeMap::<_, Vec<MaterialSlot>>::new();
     for (room, slot, role, material) in stream.texture_bindings() {
         if room == space {
@@ -463,7 +479,12 @@ fn sample(
                 a.id == b.id && a.required_mip == b.required_mip && a.bindings == b.bindings
             })
     });
-    if !(same_sample && same_groups && previous.is_some_and(|p| p.bindings == bindings)) {
+    if !(same_sample
+        && same_groups
+        && previous.is_some_and(|p| {
+            p.bindings == bindings && p.camera == camera && p.color_lods == color_lods
+        }))
+    {
         let generation = previous.map_or(1, |p| p.generation + 1);
         let groups = if same_groups {
             Arc::clone(&previous.unwrap().groups)
@@ -474,6 +495,8 @@ fn sample(
             generation,
             groups,
             bindings,
+            camera,
+            color_lods,
             witness: None,
         }));
     }
@@ -516,6 +539,9 @@ fn sample(
         .as_ref()
         .filter(|a| Arc::ptr_eq(&a.group_query, &query.groups));
     let native_groups_confirmed = group_ack.map_or(0, |a| a.groups);
+    let color_lods_required = query.color_lods.len();
+    let color_lods = ack.map_or_else(StaticColorCoverage::default, |a| a.color_lods);
+    let color_lods_confirmed = color_lods.confirmed();
     let color_pages_published = evaluated && stream.startup_color_pages_published(space);
     let geometry_ready = color_pages_published
         && terrain.ready
@@ -537,6 +563,8 @@ fn sample(
         "texture_pending"
     } else if ack.is_none() || native_groups_confirmed != native_groups_required {
         "render_pending"
+    } else if color_lods_confirmed != color_lods_required {
+        "color_lod_pending"
     } else {
         "ready"
     };
@@ -559,6 +587,11 @@ fn sample(
         textures: slots,
         native_groups_required,
         native_groups_confirmed,
+        color_lods_required,
+        color_lods_confirmed,
+        color_lods_prepared: color_lods.prepared,
+        color_lods_outside_scope: color_lods.outside_scope,
+        color_detail_pending: color_lods.detail_pending,
         reason,
     });
     let mut milestone = false;
@@ -629,18 +662,21 @@ fn observe_extracted(
     }
 }
 
-fn confirm(
-    mut proof: ResMut<RenderProof>,
-    prepared: Res<ErasedRenderAssets<PreparedMaterial>>,
-    allocators: Res<MaterialBindGroupAllocators>,
-    images: Res<RenderAssets<GpuImage>>,
-    buffers: Option<Res<StaticMeshInstanceBuffers>>,
-    frame: Res<FrameCount>,
-) {
+fn confirm(world: &mut World) {
+    world.resource_scope(|world, mut proof: Mut<RenderProof>| confirm_request(world, &mut proof));
+}
+
+fn confirm_request(world: &World, proof: &mut RenderProof) {
     let Some(q) = &proof.query else {
         return;
     };
-    let allocator = allocators.get(&TypeId::of::<StandardMaterial>());
+    let prepared = world.resource::<ErasedRenderAssets<PreparedMaterial>>();
+    let images = world.resource::<RenderAssets<GpuImage>>();
+    let buffers = world.get_resource::<StaticMeshInstanceBuffers>();
+    let frame = world.resource::<FrameCount>().0;
+    let allocator = world
+        .resource::<MaterialBindGroupAllocators>()
+        .get(&TypeId::of::<StandardMaterial>());
     let materials: HashMap<_, _> = q
         .bindings
         .iter()
@@ -658,22 +694,29 @@ fn confirm(
         .groups
         .iter()
         .filter(|&&(entity, mesh, count)| {
-            mesh.and_then(|id| buffers.as_ref()?.instance_count(entity.into(), id)) == Some(count)
+            mesh.and_then(|id| buffers?.instance_count(entity.into(), id)) == Some(count)
         })
         .count();
+    let color_lods = q
+        .camera
+        .map_or_else(StaticColorCoverage::default, |camera| {
+            static_color_lods_confirmed(world, camera, &q.color_lods)
+        });
     if let Some(shot) = &proof.shot {
         let ready = groups == q.groups.len()
+            && color_lods.confirmed() == q.color_lods.len()
             && q.bindings
                 .iter()
                 .all(|b| materials.get(&b.slot) == Some(&(b.image, b.gpu)));
-        shot.attest(frame.0, q.generation, ready);
+        shot.attest(frame, q.generation, ready);
     }
     proof.ack = Some(Acknowledgement {
         generation: q.generation,
-        render_frame: frame.0,
+        render_frame: frame,
         materials,
         group_query: Arc::clone(&q.groups),
         groups,
+        color_lods,
         witness_ready: false,
     });
 }

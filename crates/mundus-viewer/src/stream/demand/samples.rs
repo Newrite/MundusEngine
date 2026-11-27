@@ -1,10 +1,11 @@
 use super::{DemandView, ForestDemandCut, PlacementDemand, PlacementDraws, ViewPixels};
 use crate::stream::Resident;
-use crate::texture::{RadialDemand, TextureView};
+use crate::texture::{CullingVolume, RadialDemand, TextureRefinementSources, TextureView};
 use bevy::prelude::*;
 use mundus_world::PlacementPageId;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
     sync::{Arc, Weak},
 };
 
@@ -20,6 +21,7 @@ type Contributions = Vec<(Slot, u32)>;
 #[derive(Default)]
 pub(super) struct DemandSamples {
     pages: HashMap<(Entity, DemandView), PageSample>,
+    refining_pages: HashSet<(Entity, DemandView)>,
     coarse_forest: Contributions,
     maxima: HashMap<Slot, BTreeMap<u32, usize>>,
     changed: HashSet<Slot>,
@@ -43,6 +45,9 @@ struct PageSample {
     source: u64,
     residual: Option<Weak<()>>,
     slots: Contributions,
+    page: Option<PlacementPageId>,
+    refinement_groups: Vec<(usize, Range<usize>)>,
+    refinement_slots: Vec<usize>,
     visit: u64,
 }
 
@@ -58,23 +63,25 @@ impl DemandSamples {
         let _zone = info_span!("streaming.update.placement_demand.samples").entered();
         self.visit += 1;
         let mut work = SampleWork::default();
+        let sources = demand.texture_refinement_sources.as_ref();
         {
             #[cfg(feature = "tracy")]
             let _zone = info_span!("streaming.update.placement_demand.sample_pages").entered();
             for projection in projections.into_iter().flatten() {
-                self.sample(&room.placements, None, projection, &mut work);
+                self.sample(&room.placements, None, projection, sources, &mut work);
                 if let Some(pages) = &room.pages {
                     for (&id, page) in &pages.resident {
-                        self.sample(&page.draws, Some(id), projection, &mut work);
+                        self.sample(&page.draws, Some(id), projection, sources, &mut work);
                     }
                 }
             }
         }
-        self.pages.retain(|_, sample| {
+        self.pages.retain(|key, sample| {
             if sample.visit == self.visit {
                 return true;
             }
             replace(&mut self.maxima, &mut self.changed, &sample.slots, &[]);
+            self.refining_pages.remove(key);
             work.removed += 1;
             false
         });
@@ -123,11 +130,67 @@ impl DemandSamples {
         changed != 0
     }
 
+    /// Only the page groups whose finer tail needs additional I/O participate
+    /// in the live-view projection. The original index owns their bounds.
+    pub(super) fn refine_textures(
+        &self,
+        room: &Resident,
+        projections: [Option<Projection<'_>>; 2],
+        volumes: [Option<&CullingVolume>; 2],
+        pixels: &mut BTreeMap<usize, u32>,
+    ) {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.update.placement_demand.texture_refinement").entered();
+        let mut groups = 0;
+        for &(root, channel) in &self.refining_pages {
+            let sample = &self.pages[&(root, channel)];
+            let eye = usize::from(channel == DemandView::Reflected);
+            let (Some(projection), Some(volume)) = (projections[eye], volumes[eye]) else {
+                continue;
+            };
+            let draws = match sample.page {
+                None => Some(&room.placements),
+                Some(page) => room
+                    .pages
+                    .as_ref()
+                    .and_then(|pages| pages.resident.get(&page))
+                    .map(|page| &page.draws),
+            };
+            let Some(draws) = draws.filter(|draws| draws.root == root) else {
+                continue;
+            };
+            let residual = sample.page.and_then(|id| projection.forest?.page(id, root));
+            let index = residual.map_or(&draws.index, |page| &page.index);
+            for (group, slots) in &sample.refinement_groups {
+                groups += 1;
+                let slots = &sample.refinement_slots[slots.clone()];
+                let floor = slots
+                    .iter()
+                    .map(|slot| pixels.get(slot).copied().unwrap_or(0))
+                    .min()
+                    .unwrap_or_default();
+                let projected =
+                    index.maximum(&index.groups[*group], Some(volume), floor, |bounds| {
+                        projection.view.pixels(bounds)
+                    });
+                if projected > floor {
+                    for &slot in slots {
+                        let prior = pixels.entry(slot).or_default();
+                        *prior = (*prior).max(projected);
+                    }
+                }
+            }
+        }
+        debug!(target: "mundus_viewer::stream::demand_work", groups, texture_slots = pixels.len(),
+            "projected expensive texture refinements");
+    }
+
     fn sample(
         &mut self,
         draws: &PlacementDraws,
         page: Option<PlacementPageId>,
         projection: Projection<'_>,
+        sources: Option<&TextureRefinementSources>,
         work: &mut SampleWork,
     ) {
         work.visited += 1;
@@ -137,6 +200,7 @@ impl DemandSamples {
             forest,
             channel,
             owner,
+            ..
         } = projection;
         let key = (draws.root, channel);
         let residual = page.and_then(|id| forest?.page_binding(id, draws.root));
@@ -167,7 +231,9 @@ impl DemandSamples {
                 }
             }
         }
-        for group in &index.groups {
+        let mut refinement_groups = Vec::new();
+        let mut refinement_slots = Vec::new();
+        for (group_index, group) in index.groups.iter().enumerate() {
             work.groups += 1;
             let (bounds, diameter) = index.group_extent(group);
             let pixels = radial.pixels(bounds, diameter, translation);
@@ -184,9 +250,23 @@ impl DemandSamples {
                         .iter()
                         .map(|(_, slot)| Slot::Texture(owner, slot)),
                 );
+            let start = refinement_slots.len();
             for slot in slots {
                 let current = self.scratch.entry(slot).or_default();
                 *current = (*current).max(pixels);
+                let Some(sources) = sources else { continue };
+                match slot {
+                    Slot::Mesh(_, id) => refinement_slots.extend(sources.mesh_textures(id, pixels)),
+                    Slot::Texture(_, id) => {
+                        if sources.texture(id, pixels) && !refinement_slots[start..].contains(&id) {
+                            refinement_slots.push(id);
+                        }
+                    }
+                    Slot::Spatial(_) => {}
+                }
+            }
+            if start != refinement_slots.len() {
+                refinement_groups.push((group_index, start..refinement_slots.len()));
             }
         }
         let mut slots = std::mem::take(&mut self.staged_slots);
@@ -198,8 +278,16 @@ impl DemandSamples {
             source: draws.projection_revision,
             residual: residual.map(|(_, generation)| Arc::downgrade(generation)),
             slots,
+            page,
+            refinement_groups,
+            refinement_slots,
             visit: self.visit,
         };
+        if sample.refinement_groups.is_empty() {
+            self.refining_pages.remove(&key);
+        } else {
+            self.refining_pages.insert(key);
+        }
         let old = self.pages.insert(key, sample);
         replace(
             &mut self.maxima,

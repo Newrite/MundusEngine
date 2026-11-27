@@ -505,6 +505,10 @@ impl QueuedDirectionalForest {
     }
 
     pub(crate) fn prepare(world: &mut World) {
+        let started = tracing::enabled!(target: "bevy_pbr::directional_work", tracing::Level::DEBUG)
+            .then(std::time::Instant::now);
+        let mut regional_work = std::time::Duration::ZERO;
+        let mut legacy_work = std::time::Duration::ZERO;
         let mut queued = world.remove_resource::<Self>().unwrap_or_default();
         let pinned = world.remove_resource::<PinnedRegionalCanopies>().unwrap_or_default();
         let previous = std::mem::take(&mut queued.0);
@@ -556,6 +560,7 @@ impl QueuedDirectionalForest {
                 {
                     continue;
                 }
+                let regional_started = started.map(|_| std::time::Instant::now());
                 let mut regional = canopy_geometry.as_mut().and_then(|geometry| {
                     let handoff = stamp.retained.auxiliary_entity
                         .filter(|_| stamp.retained.subview_index == 3)
@@ -565,6 +570,10 @@ impl QueuedDirectionalForest {
                         }));
                     RegionalView::prepare(world, cuts, &stamp, geometry, handoff)
                 });
+                if let Some(regional_started) = regional_started {
+                    regional_work += regional_started.elapsed();
+                }
+                let legacy_started = started.map(|_| std::time::Instant::now());
                 if let Some(view) = Self::prepare_view(
                     world,
                     cuts,
@@ -575,6 +584,9 @@ impl QueuedDirectionalForest {
                 ) {
                     queued.0.insert(entity, view);
                 }
+                if let Some(legacy_started) = legacy_started {
+                    legacy_work += legacy_started.elapsed();
+                }
                 if let Some(regional) = regional {
                     queued.1.insert(entity, regional);
                 }
@@ -583,6 +595,11 @@ impl QueuedDirectionalForest {
         drop(previous);
         if let Some(geometry) = canopy_geometry {
             world.insert_resource(geometry);
+        }
+        if let Some(started) = started {
+            tracing::debug!(target: "bevy_pbr::directional_work", frame = world.resource::<FrameCount>().0,
+                regional_us = regional_work.as_micros() as u64, legacy_us = legacy_work.as_micros() as u64,
+                total_us = started.elapsed().as_micros() as u64, "prepare directional forest queue");
         }
         world.insert_resource(queued);
     }

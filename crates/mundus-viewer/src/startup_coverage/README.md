@@ -7,3 +7,9 @@ with the held eye and the accepted terrain and mesh cut.
 The general report records when coarse geometry is prepared, when all demanded
 base-color slots have render-prepared bindings at any mip, and when the
 requested mesh LODs and texture mips are confirmed for the target readback.
+For static deferred batches it checks the resident stock owner and the
+view's prepared color choice separately. For the current raster scope, the
+color check joins the selected geometry and material against the active
+G-buffer run and requires the requested authored material detail. Outside
+that scope, the stock owner can serve its other consumers without upgrading
+the held eye's color choice.
