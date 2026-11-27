@@ -8,7 +8,7 @@ use std::{
 };
 
 use bevy::{
-    camera::primitives::{Aabb, Frustum},
+    camera::primitives::Frustum,
     pbr::{StaticMeshCanonicalRows, StaticMeshStockCoverage, StaticMeshStockRoster},
     prelude::*,
 };
@@ -805,39 +805,15 @@ impl SourceRoster {
         request: HlodRequest,
         frustum: &Frustum,
     ) -> bool {
-        let mut visible = BTreeSet::new();
-        for section in &self.sections {
-            let packet = section.proof.slab.packet();
-            let selected = |ordinal: usize| match section.coverage {
-                ForestSourceCoverage::Parent => true,
-                ForestSourceCoverage::Children(leaves) => leaves[ordinal],
-            };
-            if !packet.buckets().iter().any(|bucket| {
-                bucket.children.iter().enumerate().any(|(ordinal, child)| {
-                    selected(ordinal)
-                        && child.bounds.is_some_and(|bounds| {
-                            frustum.intersects_obb_identity(&Aabb::from_min_max(
-                                Vec3::from_array(bounds.min),
-                                Vec3::from_array(bounds.max),
-                            ))
-                        })
-                })
-            }) {
-                continue;
-            }
-            let partition = &section.proof.partition;
-            if partition.is_packed_stock() && !partition.packed_stock_complete() {
-                return false;
-            }
-            visible.insert(packet.parent());
-        }
-        self.draws
-            .iter()
-            .filter(|draw| visible.contains(&draw.proof.slab.packet().parent()))
-            .all(|draw| {
-                draw.live(stream, request)
-                    .is_some_and(|draw| draw.mesh.is_some())
-            })
+        self.sections.iter().all(|section| {
+            section
+                .proof
+                .partition
+                .unpublished_stock_outside_view(stream, request, frustum)
+        }) && self.draws.iter().all(|draw| {
+            draw.live(stream, request)
+                .is_some_and(|draw| draw.stock_ready_for_view(frustum))
+        })
     }
 
     pub(super) fn stock_rows(&self) -> u64 {
