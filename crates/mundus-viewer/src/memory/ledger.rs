@@ -1356,6 +1356,16 @@ fn dedicated_coverage_claim(claim: Option<(usize, CoverageNeed)>) -> CoverageNee
 }
 
 impl Lease {
+    /// Current product-level reservations. Shared slabs and fenced staging
+    /// may still carry separate physical memory charges.
+    pub(crate) fn reservation_bytes(&self) -> (u64, u64) {
+        let host = match self.host {
+            HostCharge::Pending { peak, .. } => peak,
+            HostCharge::Retained { reserved, .. } => reserved,
+        };
+        (self.bytes, host)
+    }
+
     /// Change quota participation without surrendering the physical reservation.
     pub(crate) fn set_pinned(&mut self, pinned: bool) {
         if self.pinned == pinned {

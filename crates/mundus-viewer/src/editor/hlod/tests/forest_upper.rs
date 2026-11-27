@@ -231,8 +231,14 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
         editor
             .with_current_visual_forest(Entity::PLACEHOLDER, |roots, tiers, sequence| {
                 roots.len() == 2
-                    && tiers.plans[&held_root].membership() == NodeChildMembership::Empty
-                    && tiers.plans[&root].request() == tiers.request
+                    && tiers
+                        .plans
+                        .get(&held_root)
+                        .is_some_and(|plan| plan.membership() == NodeChildMembership::Empty)
+                    && tiers
+                        .plans
+                        .get(&root)
+                        .is_some_and(|plan| plan.request() == tiers.request)
                     && sequence.load(Ordering::Acquire) == tiers.request.sequence
             })
             .unwrap_or_default()

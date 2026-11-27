@@ -2,6 +2,7 @@ use super::*;
 mod authored;
 mod coverage;
 mod receipts;
+mod retained;
 pub(crate) use coverage::Index as CoverageIndex;
 pub(crate) mod shadow_visibility;
 pub(in crate::stream) use coverage::{MotionSunCoverage, ViewSettings};
@@ -24,6 +25,7 @@ use crate::{
 };
 use bevy::tasks::{AsyncComputeTaskPool, TaskPool};
 use mundus_world::Bounds;
+use retained::{RetainedDonorPage, RetainedDonorRows};
 
 const MODEL_RECLAIM_PROBES_PER_ROOM: usize = 8;
 
@@ -535,6 +537,7 @@ pub(super) struct PageRoom {
     source: PageSource,
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
     pub resident: BTreeMap<PlacementPageId, PageDraws>,
+    retained_donors: BTreeMap<PlacementPageId, RetainedDonorPage>,
     pub announced_view: Option<RoomView>,
     pub(super) main_ready_once: bool,
     shadow_revision: Arc<AtomicU64>,
@@ -779,14 +782,24 @@ enum PageOwner {
 
 enum PackedPublication {
     Whole,
-    Residual(PackedForestCoverage),
-    Donors,
+    Residual {
+        coverage: PackedForestCoverage,
+        retained: Option<Arc<RetainedDonorRows>>,
+    },
+    Donors {
+        coverage: PackedForestCoverage,
+        retained: Option<Arc<RetainedDonorRows>>,
+    },
 }
 
 enum PackedPreparation {
     Whole,
     Residual(PackedForestCoverage),
     Donors(PackedForestCoverage),
+    RetainedDonors {
+        coverage: PackedForestCoverage,
+        retained: Arc<RetainedDonorRows>,
+    },
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -1043,6 +1056,7 @@ impl PageRoom {
             source: prepared.source,
             environment: prepared.environment,
             resident: BTreeMap::new(),
+            retained_donors: BTreeMap::new(),
             announced_view: None,
             main_ready_once: false,
             shadow_revision: Arc::new(AtomicU64::new(0)),
@@ -1803,8 +1817,16 @@ impl PageRoom {
         let input = match &self.source {
             PageSource::Packed(source) => {
                 let incumbent = self.resident.get(&page.id);
-                let section = if let Some(omission) = incumbent.and_then(|page| page.omission.as_ref()) {
-                    PackedPreparation::Donors(omission.clone())
+                let section = if let Some(incumbent) = incumbent
+                    && let Some(omission) = &incumbent.omission
+                {
+                    match self.retained_donor_rows(page, source, generation, incumbent, omission) {
+                        Some(retained) => PackedPreparation::RetainedDonors {
+                            coverage: omission.clone(),
+                            retained,
+                        },
+                        None => PackedPreparation::Donors(omission.clone()),
+                    }
                 } else if let Some(coverage) = planned {
                     PackedPreparation::Residual(coverage)
                 } else {
@@ -2058,6 +2080,7 @@ fn detach_model_page(
     let cut = pages.demand.as_ref().expect("evaluated placement cut");
     let (current_pages, attempted_pages) = (cut.required.len(), cut.approaching.len());
     let page = pages.resident.remove(&id).expect("selected resident page");
+    pages.retained_donors.remove(&id);
     pages.spatial.changed(id);
     if let PageSource::Authoring(catalog) = &mut pages.source {
         catalog.refresh_resident.remove(&id);
@@ -2173,6 +2196,7 @@ pub(super) fn schedule(
     products: (Option<&VisualForestProducts>, Option<&RegionalCanopies>),
 ) {
     let started = Instant::now();
+    retained::reclaim(stream);
     let before = stream.page_work.active_read_pages();
     let workers_before = stream.page_work.active_reads();
     schedule_into_queue(stream, index, editor, main, portal, device, products);
@@ -2284,7 +2308,9 @@ fn schedule_into_queue(
                         groups
                             .into_iter()
                             .filter(|group| !group.is_empty())
-                            .map(|group| start_pages(group, index, settings.clone(), delay, pool)),
+                            .map(|group| {
+                                start_pages(group, index, settings.clone(), delay, pool, None)
+                            }),
                     );
                 }
                 return;
@@ -2386,11 +2412,18 @@ fn schedule_into_queue(
                     %space, ?generation, id = ?page.id, canopy_only,
                     "placement donor deferral uses main C3 representation demand");
             }
-            if let Some(omission) = pages.resident.get(&page.id).and_then(|page| page.omission.as_ref())
-                && planned.as_ref().is_some_and(|coverage| coverage.same_membership(omission))
+            let omission = pages
+                .resident
+                .get(&page.id)
+                .and_then(|page| page.omission.as_ref());
+            if let Some(omission) = omission
+                && planned
+                    .as_ref()
+                    .is_some_and(|coverage| coverage.same_membership(omission))
             {
                 continue;
             }
+            let changed_cohort = planned.is_some() && omission.is_some();
             let Some(job) = pages.job(
                 page,
                 space,
@@ -2401,18 +2434,77 @@ fn schedule_into_queue(
             ) else {
                 continue;
             };
+            if let (Some(omission), Some(receipt)) = (omission, job.request.receipt) {
+                record_donor_recovery(
+                    pages,
+                    space,
+                    generation,
+                    page.id,
+                    omission,
+                    receipt,
+                    changed_cohort,
+                    planned_canopy.as_ref(),
+                    visual,
+                    started,
+                );
+            }
             stream.page_work.loads.push(start_pages(
                 vec![job],
                 index,
                 settings.clone(),
                 delay,
                 IoTaskPool::get(),
+                stream.model_host_account.as_ref(),
             ));
             reserved.read_bytes += read_bytes;
             if stream.page_work.loads.len() >= jobs {
                 return;
             }
         }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "joins the actual dispatch with its current consumer proofs"
+)]
+fn record_donor_recovery(
+    pages: &PageRoom,
+    space: &str,
+    generation: Entity,
+    id: PlacementPageId,
+    omission: &PackedForestCoverage,
+    receipt: receipts::Request,
+    changed_cohort: bool,
+    planned_canopy: Option<&crate::forest_tier_startup::regional::PlannedCanopyStock<'_>>,
+    visual: Option<&crate::forest_tier_startup::visual::VisualForestProducts>,
+    now: Instant,
+) {
+    let Some(source) = pages.packed_source() else {
+        return;
+    };
+    let Some(demand) = &pages.demand else { return };
+    let Some(index) = pages.source.index_of(id) else {
+        return;
+    };
+    let need = demand.donors[index];
+    let grant = pages.regional_donors.get(&id.cell);
+    let canopy = demand
+        .canopy
+        .as_ref()
+        .and_then(|canopy| canopy.coverage.as_ref());
+    debug!(target: "mundus_viewer::placement_page_receipts",
+        ticket = receipt.ticket, reasons = receipt.reasons, %space, ?id, ?generation,
+        main_color = need.main_color, independent_stock = need.independent,
+        main_c3 = need.main_c3, changed_cohort,
+        main_color_grant_same_cohort = grant.is_some_and(|grant| grant.coverage.same_membership(omission)),
+        main_color_grant_frame = ?grant.and_then(|grant| grant.packet.coverage_frame()),
+        main_color_needs_stock = grant.is_some_and(|grant| grant.stock_needed),
+        c3_current = canopy.is_some_and(|canopy| canopy.matches_bases(id, omission.donor_bases())),
+        c3_planned = planned_canopy.is_some_and(|canopy| canopy.can_wait_for_bases(id, omission.donor_bases())),
+        "placement donor recovery decision");
+    if let Some(visual) = visual {
+        visual.record_donor_color_progress(receipt.ticket, generation, source, id.cell, now);
     }
 }
 
@@ -2435,9 +2527,11 @@ fn start_pages(
     settings: batches::BatchSettings,
     delay: Duration,
     pool: &TaskPool,
+    account: Option<&crate::memory::Account>,
 ) -> PageLoad {
     let slots = index.2.clone();
     let world = index.0.clone();
+    let account = account.cloned();
     let (tickets, inputs): (Vec<_>, Vec<_>) = jobs.into_iter().map(|job| {
         let PageJob { request, reserved, input } = job;
         let (id, generation) = (request.id, request.generation);
@@ -2459,7 +2553,16 @@ fn start_pages(
     let task = pool.spawn(async move {
         inputs
             .into_iter()
-            .map(|page| prepare_page(page, &world, &slots, settings.clone(), delay))
+            .map(|page| {
+                prepare_page(
+                    page,
+                    &world,
+                    &slots,
+                    settings.clone(),
+                    delay,
+                    account.as_ref(),
+                )
+            })
             .collect()
     });
     PageLoad { tickets, task }
@@ -2471,6 +2574,7 @@ fn prepare_page(
     slots: &crate::ModelSlots,
     settings: batches::BatchSettings,
     delay: Duration,
+    account: Option<&crate::memory::Account>,
 ) -> WorkerResult {
     let WorkerPage {
         id,
@@ -2487,20 +2591,47 @@ fn prepare_page(
         return None;
     }
     let read_started = Instant::now();
+    let mut reused = None;
     let (records, mut owner, previous, replaces, packed_input) = {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.placement_page.read").entered();
         match input {
-            PageInput::Packed { source, section, anchor } => (
-                source.read_page(id).map_err(|error| error.to_string()),
-                PageOwner::Packed {
-                    source: Arc::downgrade(&source),
-                    section: PackedPublication::Whole,
-                },
-                None,
+            PageInput::Packed {
+                source,
+                section,
                 anchor,
-                Some((source, section)),
-            ),
+            } => {
+                let owner = Arc::downgrade(&source);
+                let (records, section, packed_input) = match section {
+                    PackedPreparation::RetainedDonors { coverage, retained } => {
+                        reused =
+                            Some((retained.records.len(), retained.source_rows, retained.bytes));
+                        (
+                            Ok(retained.records.clone()),
+                            PackedPublication::Donors {
+                                coverage,
+                                retained: None,
+                            },
+                            None,
+                        )
+                    }
+                    section => (
+                        source.read_page(id).map_err(|error| error.to_string()),
+                        PackedPublication::Whole,
+                        Some((source, section)),
+                    ),
+                };
+                (
+                    records,
+                    PageOwner::Packed {
+                        source: owner,
+                        section,
+                    },
+                    None,
+                    anchor,
+                    packed_input,
+                )
+            }
             PageInput::Authoring {
                 rows,
                 ordinals,
@@ -2513,9 +2644,15 @@ fn prepare_page(
     if let Some(receipt) = receipt {
         let packed = matches!(owner, PageOwner::Packed { .. });
         let consumed = records.is_ok();
+        let read_payload = packed && consumed && reused.is_none();
+        let (reused_donor_rows, avoided_decode_rows, reused_host_bytes) =
+            reused.unwrap_or_default();
         debug!(target: "mundus_viewer::placement_page_receipts",
-            ticket = receipt.ticket, packed, consumed, payload_bytes = if packed && consumed { input_bytes } else { 0 },
-            source_rows = records.as_ref().map_or(0, Vec::len),
+            ticket = receipt.ticket, packed, consumed, read_payload,
+            payload_bytes = if read_payload { input_bytes } else { 0 },
+            source_rows = if reused.is_none() { records.as_ref().map_or(0, Vec::len) } else { 0 },
+            avoided_payload_bytes = if reused.is_some() { input_bytes } else { 0 },
+            reused_donor_rows, avoided_decode_rows, reused_host_bytes,
             start_us = %read_started.duration_since(receipt.admitted).as_micros(),
             read_us = %read.as_micros(), "placement page payload");
     }
@@ -2524,6 +2661,7 @@ fn prepare_page(
     }
     let prepare_started = Instant::now();
     let mut skipped_donors = 0;
+    let mut retained_host_bytes = 0;
     let placements = records.and_then(|mut records| {
         if let Some((source, work)) = packed_input
             && let PageOwner::Packed { section, .. } = &mut owner
@@ -2539,20 +2677,28 @@ fn prepare_page(
                             )
                         })
                     {
-                        let mut members = members.into_iter();
                         let before = records.len();
-                        records.retain(|_| members.next() == Some(false));
+                        let retained = RetainedDonorRows::extract(&mut records, &members, account);
+                        if retained.is_none() {
+                            let mut members = members.into_iter();
+                            records.retain(|_| members.next() == Some(false));
+                        }
                         skipped_donors = before - records.len();
                         if skipped_donors != 0 {
-                            *section = PackedPublication::Residual(coverage);
+                            retained_host_bytes = retained.as_ref().map_or(0, |retained| retained.bytes);
+                            *section = PackedPublication::Residual { coverage, retained };
                         }
                     }
                 }
                 PackedPreparation::Donors(coverage) => {
+                    let source_rows = records.len();
                     let mut members = coverage.membership(&records, &source, id)?.into_iter();
                     records.retain(|_| members.next() == Some(true));
-                    *section = PackedPublication::Donors;
+                    let retained = RetainedDonorRows::copy(&records, source_rows, account);
+                    retained_host_bytes = retained.as_ref().map_or(0, |retained| retained.bytes);
+                    *section = PackedPublication::Donors { coverage, retained };
                 }
+                PackedPreparation::RetainedDonors { .. } => unreachable!("retained donor input skips the payload"),
             }
         }
         PreparedPlacements::new(
@@ -2590,7 +2736,7 @@ fn prepare_page(
             debug!(target: "mundus_viewer::placement_page_receipts",
                 ticket = receipt.ticket, elapsed_us = %receipt.admitted.elapsed().as_micros(),
                 prepare_us = %prepare.as_micros(), batch_plan_us = %batch_started.elapsed().as_micros(),
-                omitted_rows = skipped_donors, render_rows,
+                omitted_rows = skipped_donors, render_rows, retained_host_bytes,
                 "placement page cpu ready");
         }
         prepared
@@ -2809,11 +2955,17 @@ fn publish_page(
             });
         return false;
     }
-    let supplemental = matches!(section, PackedPublication::Donors);
-    let donor_grant = if supplemental {
-        let Some(incumbent) = pages.resident.get(&id) else { return false };
-        let Some(omission) = &incumbent.omission else { return false };
-        if incumbent.donor.is_some() { return false };
+    let supplemental = matches!(section, PackedPublication::Donors { .. });
+    let donor_grant = if let PackedPublication::Donors { coverage, .. } = &section {
+        let Some(incumbent) = pages.resident.get(&id) else {
+            return false;
+        };
+        let Some(omission) = &incumbent.omission else {
+            return false;
+        };
+        if incumbent.donor.is_some() || !coverage.same_membership(omission) {
+            return false;
+        }
         pages.published_grant(id, omission).cloned()
     } else {
         None
@@ -2884,7 +3036,7 @@ fn publish_page(
     }
     // The current source must see a new owner before its stock draws are ready.
     pages.advance_shadow_revision();
-    if supplemental {
+    if let PackedPublication::Donors { coverage, retained } = section {
         let protected_by = donor_grant.as_ref().and_then(|grant| {
             let hold = bevy::pbr::StaticMeshRegionalDonor::new(grant.eye, &grant.packet)?;
             for (entity, _, _) in draws.draws() {
@@ -2898,13 +3050,51 @@ fn publish_page(
             receipts::record_publication(&index, &space, id, receipt, &draws, "donors");
         }
         let page = pages.resident.get_mut(&id).expect("checked page anchor");
-        page.donor = Some(DonorSection { draws, preparation: Preparation::default(), protected_by });
+        let residual = page.draws.root;
+        page.donor = Some(DonorSection {
+            draws,
+            preparation: Preparation::default(),
+            protected_by,
+        });
+        if let Some(rows) = retained {
+            let source = packed.expect("retained rows came from a packed source");
+            pages.install_retained_donor_rows(
+                id,
+                RetainedDonorPage {
+                    source,
+                    generation,
+                    revision,
+                    residual,
+                    coverage,
+                    rows,
+                },
+            );
+        }
         stream.placement_demand_additions.push((space, id));
         stream.placement_revision += 1;
         return true;
     }
+    pages.retained_donors.remove(&id);
     let omission = match section {
-        PackedPublication::Residual(coverage) => Some(coverage),
+        PackedPublication::Residual { coverage, retained } => {
+            if let Some(rows) = retained {
+                let source = packed
+                    .clone()
+                    .expect("retained rows came from a packed source");
+                pages.install_retained_donor_rows(
+                    id,
+                    RetainedDonorPage {
+                        source,
+                        generation,
+                        revision,
+                        residual: draws.root,
+                        coverage: coverage.clone(),
+                        rows,
+                    },
+                );
+            }
+            Some(coverage)
+        }
         _ => None,
     };
     let shadow_owner = proof_budget
@@ -3040,7 +3230,30 @@ pub(super) fn publish_test_section(
 }
 
 #[cfg(test)]
-fn prepare_test_page(world: &World, space: &str, id: PlacementPageId, capacity: u32) -> PublishPage {
+pub(super) fn retained_donor_input(
+    stream: &Stream,
+    space: &str,
+    id: PlacementPageId,
+    generation: Entity,
+) -> Option<(usize, usize, u64)> {
+    let pages = stream.resident[space].pages.as_ref()?;
+    let page = pages.source.descriptor(pages.source.index_of(id)?);
+    match pages.job(page, space, generation, None, None, None)?.input {
+        PageInput::Packed {
+            section: PackedPreparation::RetainedDonors { retained, .. },
+            ..
+        } => Some((retained.records.len(), retained.source_rows, retained.bytes)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn prepare_test_page(
+    world: &World,
+    space: &str,
+    id: PlacementPageId,
+    capacity: u32,
+) -> PublishPage {
     prepare_test_page_with_plan(world, space, id, capacity, None)
 }
 
@@ -3102,6 +3315,7 @@ fn prepare_test_page_with_plan(
             model_page_pool: stream.model_page_pool.clone(),
         },
         Duration::ZERO,
+        stream.model_host_account.as_ref(),
     )
     .unwrap()
     .unwrap();

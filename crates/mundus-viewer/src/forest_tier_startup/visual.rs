@@ -47,6 +47,8 @@ use mundus_world::{
 };
 
 mod catalogue;
+mod retention;
+pub(crate) use retention::CoarseRetentionMode;
 
 use super::CurrentForestTiers;
 use crate::{
@@ -129,6 +131,7 @@ pub(crate) struct VisualForestProducts {
     workers: BTreeMap<HlodNode, Worker>,
     planned_source: Weak<PlacementPages>,
     early: catalogue::EarlyColors,
+    retention: Option<retention::Retention>,
     stock_leads: BTreeMap<HlodNode, CoarseColorLead>,
     uploads: BTreeMap<HlodNode, Upload>,
     ready: BTreeMap<HlodNode, Arc<ReadyProduct>>,
@@ -241,6 +244,13 @@ enum ColorLeadStage {
     Nominated,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorLeadEnd {
+    Rejected,
+    LifetimeExpired,
+    ProgressStalled,
+}
+
 struct ColorLeadProgress {
     started: Instant,
     advanced: Instant,
@@ -259,9 +269,19 @@ impl ColorLeadProgress {
     }
 
     fn current(&self, now: Instant) -> bool {
-        !self.rejected
-            && now.duration_since(self.started) < MAX_COARSE_COLOR_LEAD
-            && now.duration_since(self.advanced) < COLOR_LEAD_PROGRESS_WINDOW
+        self.ended(now).is_none()
+    }
+
+    fn ended(&self, now: Instant) -> Option<ColorLeadEnd> {
+        if self.rejected {
+            Some(ColorLeadEnd::Rejected)
+        } else if now.duration_since(self.started) >= MAX_COARSE_COLOR_LEAD {
+            Some(ColorLeadEnd::LifetimeExpired)
+        } else if now.duration_since(self.advanced) >= COLOR_LEAD_PROGRESS_WINDOW {
+            Some(ColorLeadEnd::ProgressStalled)
+        } else {
+            None
+        }
     }
 
     fn advance(&mut self, stage: ColorLeadStage, now: Instant) {
@@ -274,11 +294,15 @@ impl ColorLeadProgress {
 
 struct Worker {
     authority: Authority,
+    retained: bool,
+    receipt: Option<Arc<retention::WorkReceipt>>,
     task: Task<Result<Preparation, WorldError>>,
 }
 
 struct Upload {
     coverage: Coverage,
+    retained: bool,
+    receipt: Option<Arc<retention::WorkReceipt>>,
     authority: Authority,
     data: Metadata,
     mesh: Handle<Mesh>,
@@ -296,6 +320,7 @@ struct Resident {
 }
 
 struct Retiring {
+    node: HlodNode,
     id: AssetId<Mesh>,
     unused: bool,
     gpu: Lease,
@@ -340,6 +365,12 @@ pub(crate) fn install(app: &mut App) {
             opaque_render_method: OpaqueRendererMethod::Deferred,
             ..default()
         });
+    let retention = app
+        .world()
+        .get_resource::<CoarseRetentionMode>()
+        .copied()
+        .map(retention::Retention::new);
+    let observe_retention = retention.is_some();
     app.insert_resource(VisualForestProducts {
         scope: None,
         authority: Authority {
@@ -351,6 +382,7 @@ pub(crate) fn install(app: &mut App) {
         workers: BTreeMap::new(),
         planned_source: Weak::new(),
         early: catalogue::EarlyColors::default(),
+        retention,
         stock_leads: BTreeMap::new(),
         uploads: BTreeMap::new(),
         ready: BTreeMap::new(),
@@ -371,6 +403,9 @@ pub(crate) fn install(app: &mut App) {
         crate::stream::admit_packed_pages.after(bevy::pbr::RequestStaticMeshPrimary),
     );
     catalogue::install(app);
+    if observe_retention {
+        retention::install(app);
+    }
     app.sub_app_mut(RenderApp).add_systems(
         ExtractSchedule,
         observe_uploads
@@ -463,6 +498,18 @@ impl VisualForestProducts {
                 || self.uploads.contains_key(&node)
                 || self.ready(node).is_some()
         })
+    }
+
+    pub(crate) fn record_donor_color_progress(
+        &self,
+        ticket: u64,
+        room: Entity,
+        source: &PlacementPages,
+        cell: [i128; 2],
+        now: Instant,
+    ) {
+        self.early
+            .record_donor_color_progress(ticket, room, source, cell, now, self);
     }
 
     pub(crate) fn ready(&self, node: HlodNode) -> Option<&Arc<ReadyProduct>> {
@@ -579,7 +626,9 @@ impl VisualForestProducts {
                     current,
                 }
             });
+            let receipt = retention::track_worker(self, node, false);
             let input = Work {
+                receipt: receipt.clone(),
                 plan: plan.clone(),
                 slabs,
                 geometry: tiers.geometry.clone(),
@@ -594,7 +643,16 @@ impl VisualForestProducts {
                 node,
                 Worker {
                     authority: self.authority.clone(),
-                    task: pool.spawn(async move { input.prepare() }),
+                    retained: false,
+                    receipt,
+                    task: pool.spawn(async move {
+                        let receipt = input.receipt.clone();
+                        let result = input.prepare();
+                        if let Some(receipt) = receipt {
+                            receipt.finish(&result);
+                        }
+                        result
+                    }),
                 },
             );
         }
@@ -697,6 +755,8 @@ impl VisualForestProducts {
         &mut self,
         node: HlodNode,
         authority: Authority,
+        retained: bool,
+        receipt: Option<Arc<retention::WorkReceipt>>,
         result: Result<Preparation, WorldError>,
         meshes: &mut Assets<Mesh>,
     ) {
@@ -736,6 +796,8 @@ impl VisualForestProducts {
                         node,
                         Upload {
                             coverage,
+                            retained,
+                            receipt,
                             authority,
                             data,
                             mesh,
@@ -761,6 +823,11 @@ impl VisualForestProducts {
                 data.source_rows = source_rows;
                 let (mesh, backing) = (resident.mesh.clone(), resident.backing_live.clone());
                 self.offer(node, coverage, authority, data, mesh, backing);
+                if node.level() == HlodLevel::Cell1024
+                    && let Some(retention) = &self.retention
+                {
+                    retention.counters.reused.fetch_add(1, Ordering::Relaxed);
+                }
                 debug!(?node, source_rows, "regional visual mesh backing reused");
             }
             Preparation::Unavailable => {
@@ -774,14 +841,37 @@ impl VisualForestProducts {
     fn promote(&mut self, upload: Upload, queue: &RenderQueue) {
         let Upload {
             coverage,
+            retained: _,
+            receipt,
             authority,
             data,
             mesh,
             cpu,
             mut gpu,
         } = upload;
+        let counters = self
+            .retention
+            .as_ref()
+            .filter(|_| data.node.level() == HlodLevel::Cell1024)
+            .map(|retention| retention.counters.clone());
+        let bytes = gpu.reservation_bytes().0;
+        if let Some(counters) = &counters {
+            counters.uploads.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(upload) = gpu.confirm_upload(0, 0) {
-            queue.on_submitted_work_done(move || drop(upload));
+            if let Some(receipt) = &receipt {
+                receipt.stage(bytes, 0);
+            }
+            if let Some(counters) = &counters {
+                counters.fenced_host.fetch_add(bytes, Ordering::Relaxed);
+            }
+            queue.on_submitted_work_done(move || {
+                drop(upload);
+                drop(receipt);
+                if let Some(counters) = counters {
+                    counters.fenced_host.fetch_sub(bytes, Ordering::Relaxed);
+                }
+            });
         }
         drop(cpu);
         // Move the remaining GPU lease into ordinary resident state.
@@ -845,18 +935,20 @@ impl VisualForestProducts {
         self.progress_revision = self.progress_revision.wrapping_add(1);
     }
 
-    fn retire(&mut self, id: AssetId<Mesh>, gpu: Lease) {
-        self.retire_with_backing(id, gpu, [None; 4]);
+    fn retire(&mut self, node: HlodNode, id: AssetId<Mesh>, gpu: Lease) {
+        self.retire_with_backing(node, id, gpu, [None; 4]);
     }
 
     fn retire_with_backing(
         &mut self,
+        node: HlodNode,
         id: AssetId<Mesh>,
         mut gpu: Lease,
         native_backing: NativeMeshBacking,
     ) {
         gpu.retire();
         self.retiring.push(Retiring {
+            node,
             id,
             unused: false,
             gpu,
@@ -882,6 +974,11 @@ impl VisualForestProducts {
 
     fn withdraw_backing(&mut self, (node, identity): ProductKey) -> Option<Resident> {
         let item = self.residents.remove(&(node, identity))?;
+        if node.level() == HlodLevel::Cell1024
+            && let Some(retention) = &self.retention
+        {
+            retention.counters.withdrawn.fetch_add(1, Ordering::Relaxed);
+        }
         item.backing_live.store(false, Ordering::Release);
         if self
             .ready
@@ -907,7 +1004,7 @@ impl VisualForestProducts {
         // Revoke before visibility and primary handoff, which can restore
         // stock if today's camera needs a previously inactive region.
         self.backing_revision = self.backing_revision.wrapping_add(1);
-        self.retire_with_backing(item.mesh.id(), item.gpu, victim.backing);
+        self.retire_with_backing(victim.key.0, item.mesh.id(), item.gpu, victim.backing);
         debug!(node = ?victim.key.0, asset = ?victim.mesh, ?victim.backing,
             "regional visual native mesh reclaim scheduled");
     }
@@ -1010,7 +1107,7 @@ impl VisualForestProducts {
                 bytes = item.bytes,
                 "regional visual mesh withdrawn for managed pressure"
             );
-            self.retire(item.mesh.id(), item.gpu);
+            self.retire(node, item.mesh.id(), item.gpu);
             released = released.saturating_add(item.bytes);
             if released >= target {
                 break;
@@ -1034,6 +1131,7 @@ enum BackingUse {
 }
 
 struct Work {
+    receipt: Option<Arc<retention::WorkReceipt>>,
     plan: NodeTierPlan,
     slabs: BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     geometry: Arc<ForestGeometry>,
@@ -1092,6 +1190,9 @@ impl Work {
                     host_peak: bytes,
                 })));
             };
+            if let Some(receipt) = &self.receipt {
+                receipt.stage(bytes, 0);
+            }
             let packed = input.read(&self.vfs, cache_bytes);
             let product = match packed {
                 Ok(Some(mesh)) => {
@@ -1109,7 +1210,12 @@ impl Work {
                     None
                 }
             };
-            product.map(|product| (product, lease, bytes))
+            product.map(|product| {
+                if let Some(receipt) = &self.receipt {
+                    receipt.read(cache_bytes);
+                }
+                (product, lease, bytes)
+            })
         } else {
             None
         };
@@ -1124,8 +1230,16 @@ impl Work {
                         host_peak: bytes,
                     })));
                 };
+                if let Some(receipt) = &self.receipt {
+                    receipt.stage(bytes, 0);
+                }
                 let product = match input.build(&self.vfs, bytes, current) {
-                    Ok(Some(product)) => product,
+                    Ok(Some(product)) => {
+                        if let Some(receipt) = &self.receipt {
+                            receipt.counters.builds.fetch_add(1, Ordering::Relaxed);
+                        }
+                        product
+                    }
                     Ok(None) => return Ok(Preparation::Unavailable),
                     Err(WorldError::ReadGrant { required_bytes, .. }) if required_bytes > bytes => {
                         return Ok(Preparation::Deferred(RetryCause::Scratch(
@@ -1164,6 +1278,9 @@ impl Work {
                 host_peak: scratch_bytes.saturating_add(upload_peak),
             })));
         };
+        if let Some(receipt) = &self.receipt {
+            receipt.stage(scratch_bytes.saturating_add(upload_peak), bytes);
+        }
         let node = self.plan.node();
         let data = Metadata {
             node,
@@ -1177,6 +1294,9 @@ impl Work {
         };
         let mesh = render_mesh(product);
         let _ = cpu.confirm_upload(bytes, 0);
+        if let Some(receipt) = &self.receipt {
+            receipt.stage(bytes.saturating_add(upload_peak), bytes);
+        }
         debug!(?node, vertices, indices = %index_count, source_rows = data.source_rows,
             bytes, scratch_bytes, cache_hit, packed_hit, elapsed = ?start.elapsed(),
             "regional visual mesh prepared");
@@ -1230,7 +1350,14 @@ fn poll(mut products: ResMut<VisualForestProducts>, mut meshes: ResMut<Assets<Me
             let result = block_on(poll_once(&mut products.workers.get_mut(&node)?.task))?;
             let worker = products.workers.remove(&node).unwrap();
             if worker.authority.current() {
-                products.apply_preparation(node, worker.authority, result, &mut meshes);
+                products.apply_preparation(
+                    node,
+                    worker.authority,
+                    worker.retained,
+                    worker.receipt,
+                    result,
+                    &mut meshes,
+                );
             }
             Some(())
         });
@@ -1266,9 +1393,9 @@ fn observe_uploads(
             products.ready.clear();
             products.progress_revision = products.progress_revision.wrapping_add(1);
             products.backing_revision = products.backing_revision.wrapping_add(1);
-            for (_, entry) in std::mem::take(&mut products.residents) {
+            for ((node, _), entry) in std::mem::take(&mut products.residents) {
                 entry.backing_live.store(false, Ordering::Release);
-                products.retire(entry.mesh.id(), entry.gpu);
+                products.retire(node, entry.mesh.id(), entry.gpu);
             }
         }
     }
@@ -1305,7 +1432,7 @@ fn observe_uploads(
                     debug!(?node, ?id, actual_vertices = render.vertex_count,
                         expected_vertices = upload.data.vertices, ?render.buffer_info,
                         "regional visual mesh GPU binding failed validation");
-                    products.retire(id, upload.gpu);
+                    products.retire(node, id, upload.gpu);
                     products.unavailable.insert(node);
                 }
             }

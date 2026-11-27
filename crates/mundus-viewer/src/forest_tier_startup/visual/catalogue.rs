@@ -71,6 +71,13 @@ impl Default for EarlyColors {
 }
 
 impl EarlyColors {
+    pub(super) fn catalogue_identity(&self, node: HlodNode) -> Option<[u8; 32]> {
+        let Load::Ready(catalogue) = &self.load else {
+            return None;
+        };
+        Some(catalogue.products.region(node)?.fingerprint())
+    }
+
     pub(super) fn selected(&self, node: HlodNode) -> bool {
         self.selected.contains(&node)
     }
@@ -123,6 +130,63 @@ impl EarlyColors {
                 (lead.current(now) && physically_preparing(node)).then_some(())?;
                 catalogue.products.region(node)?.cell(cell)
             })
+    }
+
+    pub(super) fn record_donor_color_progress(
+        &self,
+        ticket: u64,
+        room: Entity,
+        source: &PlacementPages,
+        cell: [i128; 2],
+        now: Instant,
+        products: &VisualForestProducts,
+    ) {
+        let Some(leaf) = HlodNode::new(HlodLevel::Cell256, cell).ok() else {
+            return;
+        };
+        let scope_matches = products.scope.is_some_and(|scope| scope.room == room)
+            && std::ptr::eq(source, products.planned_source.as_ptr())
+            && products.authority.editor.is_none()
+            && products.authority.current();
+        let catalogue = match &self.load {
+            Load::Ready(catalogue)
+                if self.scope.is_some_and(|scope| scope.room == room)
+                    && std::ptr::eq(source, self.source.as_ptr()) =>
+            {
+                Some(catalogue)
+            }
+            _ => None,
+        };
+        let parent = leaf.parent();
+        for node in [parent.and_then(HlodNode::parent), parent, Some(leaf)]
+            .into_iter()
+            .flatten()
+        {
+            let early = self.leads.get(&node);
+            let tier = products.stock_leads.get(&node);
+            let progress = |lead: &ColorLeadProgress| {
+                (
+                    lead.stage,
+                    lead.ended(now),
+                    now.duration_since(lead.started).as_micros(),
+                    now.duration_since(lead.advanced).as_micros(),
+                )
+            };
+            debug!(target: "mundus_viewer::placement_page_receipts",
+                ticket, ?room, ?cell, ?node, scope_matches,
+                catalogue_current = catalogue.is_some(),
+                catalogue_cell = catalogue.and_then(|catalogue| catalogue.products.region(node))
+                    .and_then(|region| region.cell(cell)).is_some(),
+                selected = self.selected(node),
+                worker = products.workers.contains_key(&node),
+                uploading = products.uploads.contains_key(&node),
+                backing_ready = products.ready(node).is_some(),
+                unavailable = products.unavailable.contains(&node),
+                retrying = products.retry.contains_key(&node),
+                early = ?early.map(progress),
+                tier = ?tier.map(|lead| (lead.current, progress(&lead.progress))),
+                "placement donor color acquisition at dispatch");
+        }
     }
 
     pub(super) fn canonical_request(
@@ -462,9 +526,17 @@ fn acquire(
         let mut awaiting = products.early.awaiting_canonical(now).peekable();
         awaiting
             .peek()
-            .and_then(|_| owner.current_window(&stream))
-            .and_then(|window| {
-                window.with_current(&stream, |tiers| {
+            .and_then(|_| {
+                let regular = owner.current_window(&stream);
+                let early = owner.early_window(&stream);
+                let (window, companion) = match regular {
+                    Some(window) => (window, early),
+                    None => (early?, None),
+                };
+                Some((window, companion))
+            })
+            .and_then(|(window, companion)| {
+                window.with_companion(&stream, companion.as_ref(), |_, tiers| {
                     awaiting
                         .filter(|node| {
                             tiers
@@ -480,16 +552,25 @@ fn acquire(
     for node in canonical {
         products.early.advance(node, ColorLeadStage::Canonical);
     }
+    let Load::Ready(catalogue) = &products.early.load else {
+        return;
+    };
+    if let Some(retention) = &mut products.retention {
+        retention.demand(
+            scope,
+            &catalogue.products,
+            &catalogue.index,
+            transform.translation(),
+            bands,
+        );
+    }
     let limit = AsyncComputeTaskPool::get().thread_num().div_ceil(2).max(1);
     let free = limit.saturating_sub(products.workers.len() + products.uploads.len());
     if free == 0 || !products.account.allows_growth() {
         return;
     }
-    let Load::Ready(catalogue) = &products.early.load else {
-        return;
-    };
-    let pool = IoTaskPool::get();
-    for candidate in products
+    let regions = catalogue.products.clone();
+    let primary = products
         .early
         .candidates
         .iter()
@@ -503,15 +584,14 @@ fn acquire(
                 && !products.retry.contains_key(node)
         })
         .take(free)
-        .collect::<Vec<_>>()
-    {
+        .collect::<Vec<_>>();
+    for candidate in primary {
         let Candidate {
             node,
             distance,
             avoidable_rows,
             center_distance,
         } = candidate;
-        let regions = catalogue.products.clone();
         let Some(region) = regions.region(node) else {
             continue;
         };
@@ -526,28 +606,128 @@ fn acquire(
             retained,
             "early visual forest product admitted"
         );
-        let vfs = owner.vfs.clone();
-        let account = products.account.clone();
-        let authority = products.authority.clone();
         products
             .early
             .leads
             .entry(node)
             .or_insert_with(|| ColorLeadProgress::new(now));
-        products.workers.insert(
+        spawn_product(
+            products,
+            &regions,
+            &owner.vfs,
+            scope.request,
             node,
-            Worker {
-                authority: authority.clone(),
-                task: pool.spawn(async move {
-                    if !authority.current() {
-                        return Ok(Preparation::Deferred(RetryCause::Cooldown));
-                    }
-                    let region = regions.region(node).expect("selected catalogue region");
-                    prepare(region, &vfs, scope.request, &account, retained)
-                }),
-            },
+            retained,
+            false,
         );
     }
+    if products.retention.is_none() || !products.retiring.is_empty() {
+        return;
+    }
+    let held = products
+        .workers
+        .values()
+        .filter(|worker| worker.retained)
+        .count()
+        + products
+            .uploads
+            .values()
+            .filter(|upload| upload.retained)
+            .count();
+    // Leave most worker slots available as the camera creates new visible work.
+    let spare = limit
+        .div_ceil(4)
+        .saturating_sub(held)
+        .min(limit.saturating_sub(products.workers.len() + products.uploads.len()));
+    let mut submitted = 0;
+    for _ in 0..spare.saturating_mul(8) {
+        if submitted == spare {
+            break;
+        }
+        let Some(node) = products
+            .retention
+            .as_mut()
+            .and_then(|retention| retention.next(products.backing_revision, now))
+        else {
+            break;
+        };
+        if products.workers.contains_key(&node) || products.uploads.contains_key(&node) {
+            // The pending request can still fail before the next catalogue walk.
+            products.retention.as_mut().unwrap().revisit_after(now);
+            continue;
+        }
+        if products.ready.contains_key(&node) || products.unavailable.contains(&node) {
+            continue;
+        }
+        if products
+            .retry
+            .get_mut(&node)
+            .is_some_and(|retry| !retry.allows_work(now, &products.account))
+        {
+            products.retention.as_mut().unwrap().revisit_after(now);
+            continue;
+        }
+        let Some(region) = regions.region(node) else {
+            continue;
+        };
+        let retained = products
+            .residents
+            .contains_key(&(node, region.fingerprint()));
+        spawn_product(
+            products,
+            &regions,
+            &owner.vfs,
+            scope.request,
+            node,
+            retained,
+            true,
+        );
+        products.retention.as_mut().unwrap().revisit_after(now);
+        submitted += 1;
+    }
+}
+
+fn spawn_product(
+    products: &mut VisualForestProducts,
+    regions: &Arc<VisualForestCatalogue>,
+    vfs: &Arc<Vfs>,
+    request: HlodRequest,
+    node: HlodNode,
+    reuse_backing: bool,
+    retained: bool,
+) {
+    let regions = regions.clone();
+    let vfs = vfs.clone();
+    let account = products.account.clone();
+    let authority = products.authority.clone();
+    let receipt = retention::track_worker(products, node, retained);
+    let worker_receipt = receipt.clone();
+    products.workers.insert(
+        node,
+        Worker {
+            authority: authority.clone(),
+            retained,
+            receipt,
+            task: IoTaskPool::get().spawn(async move {
+                if !authority.current() {
+                    return Ok(Preparation::Deferred(RetryCause::Cooldown));
+                }
+                let region = regions.region(node).expect("selected catalogue region");
+                let result = prepare(
+                    region,
+                    &vfs,
+                    request,
+                    &account,
+                    reuse_backing,
+                    worker_receipt.as_deref(),
+                );
+                if let Some(receipt) = worker_receipt {
+                    receipt.finish(&result);
+                }
+                result
+            }),
+        },
+    );
 }
 
 fn prepare(
@@ -556,6 +736,7 @@ fn prepare(
     request: HlodRequest,
     account: &Account,
     retained: bool,
+    receipt: Option<&retention::WorkReceipt>,
 ) -> Result<Preparation, WorldError> {
     let identity = region.fingerprint();
     let coverage = Coverage {
@@ -580,8 +761,14 @@ fn prepare(
             host_peak,
         })));
     };
+    if let Some(receipt) = receipt {
+        receipt.stage(host_peak, 0);
+    }
     let started = Instant::now();
     let mesh = region.read_mesh(vfs, bytes)?;
+    if let Some(receipt) = receipt {
+        receipt.read(bytes);
+    }
     debug!(node = ?region.node(), bytes, elapsed = ?started.elapsed(), "early visual forest mesh read");
     let vertices = u32::try_from(mesh.geometry.vertices.len())
         .map_err(|_| WorldError::Invalid("visual forest vertex count exceeds u32".into()))?;
@@ -602,6 +789,9 @@ fn prepare(
             host_peak: host_peak.saturating_add(upload_peak),
         })));
     };
+    if let Some(receipt) = receipt {
+        receipt.stage(host_peak.saturating_add(upload_peak), bytes);
+    }
     let data = Metadata {
         node: region.node(),
         origin: mesh.origin,
@@ -614,6 +804,9 @@ fn prepare(
     };
     let mesh = render_mesh(mesh);
     cpu.confirm_upload(bytes, 0);
+    if let Some(receipt) = receipt {
+        receipt.stage(bytes.saturating_add(upload_peak), bytes);
+    }
     Ok(Preparation::Ready {
         coverage,
         data,

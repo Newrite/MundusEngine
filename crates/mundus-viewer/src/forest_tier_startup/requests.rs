@@ -84,8 +84,31 @@ impl ForestTierWindow {
         stream: &Stream,
         visit: impl FnOnce(CurrentForestTiers<'_>) -> T,
     ) -> Option<T> {
-        (self.scope.is_current(stream) && self.ready.request == self.scope.request)
-            .then(|| visit(self.ready.view(&self.scope, &self.vfs, &self.cache)))
+        self.with_companion(stream, None, |_, tiers| visit(tiers))
+    }
+
+    pub(crate) fn with_companion<'a, T>(
+        &'a self,
+        stream: &Stream,
+        companion: Option<&'a Self>,
+        visit: impl FnOnce(&'a [HlodNode], CurrentForestTiers<'a>) -> T,
+    ) -> Option<T> {
+        if !self.scope.is_current(stream) || self.ready.request != self.scope.request {
+            return None;
+        }
+        let mut tiers = self.ready.view(&self.scope, &self.vfs, &self.cache);
+        let mut roots = &[][..];
+        if let Some(companion) = companion.filter(|window| {
+            window.scope.same(&self.scope)
+                && Arc::ptr_eq(&window.vfs, &self.vfs)
+                && window.ready.request == tiers.request
+                && window.ready.geometry.fingerprint() == tiers.geometry_manifest
+        }) {
+            tiers.plans.additional = Some(&companion.ready.plans);
+            tiers.slabs.additional = Some(&companion.ready.slabs);
+            roots = companion.roots();
+        }
+        Some(visit(roots, tiers))
     }
 }
 

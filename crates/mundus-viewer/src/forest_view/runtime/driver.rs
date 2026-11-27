@@ -648,6 +648,11 @@ fn update(
         .startup
         .as_ref()
         .and_then(|startup| startup.current_window(&input.stream));
+    let early_window = input
+        .startup
+        .as_ref()
+        .and_then(|startup| startup.early_window(&input.stream));
+    let has_game_window = next_window.is_some() || early_window.is_some();
     let Some(bands) = input
         .startup
         .as_ref()
@@ -657,7 +662,7 @@ fn update(
         driver.directional = directional::Directional::default();
         return;
     };
-    if next_window.is_none() {
+    if !has_game_window {
         driver.directional = directional::Directional::default();
         driver.directional_source_slabs.clear();
     }
@@ -667,7 +672,7 @@ fn update(
     for (eye, view) in driver.eyes.iter().zip(&mut views) {
         let Some(current) = view else { continue };
         if eye.current.is_none()
-            || (next_window.is_none() && editor_scope.is_none() && eye.roots.is_empty())
+            || (!has_game_window && editor_scope.is_none() && eye.roots.is_empty())
         {
             *view = None;
             continue;
@@ -685,9 +690,10 @@ fn update(
     let mut completed = None;
     with_window(
         next_window.as_ref(),
+        early_window.as_ref(),
         input.editor.as_deref().zip(editor_room),
         &input.stream,
-        |_, tiers| {
+        |_, _, tiers| {
             if tiers.space != space {
                 return;
             }
@@ -772,10 +778,16 @@ fn update(
     let mut shadow_roots = BTreeSet::new();
     with_window(
         next_window.as_ref(),
+        early_window.as_ref(),
         input.editor.as_deref().zip(editor_room),
         &input.stream,
-        |roots, tiers| {
-            let visible: BTreeSet<_> = roots.iter().copied().map(stable_root).collect();
+        |roots, early_roots, tiers| {
+            let visible: BTreeSet<_> = roots
+                .iter()
+                .chain(early_roots)
+                .copied()
+                .map(stable_root)
+                .collect();
             if tiers.space != space {
                 return;
             }
@@ -1039,14 +1051,19 @@ fn update(
 
 fn with_window(
     game: Option<&ForestTierWindow>,
+    early: Option<&ForestTierWindow>,
     editor: Option<(&Editor, Entity)>,
     stream: &Stream,
-    visit: impl FnOnce(&[HlodNode], CurrentForestTiers<'_>),
+    visit: impl FnOnce(&[HlodNode], &[HlodNode], CurrentForestTiers<'_>),
 ) {
     if let Some(game) = game {
-        game.with_current(stream, |tiers| visit(game.roots(), tiers));
+        game.with_companion(stream, early, |early_roots, tiers| {
+            visit(game.roots(), early_roots, tiers);
+        });
+    } else if let Some(early) = early {
+        early.with_current(stream, |tiers| visit(early.roots(), &[], tiers));
     } else if let Some((editor, room)) = editor {
-        editor.with_current_visual_forest(room, |roots, tiers, _| visit(roots, tiers));
+        editor.with_current_visual_forest(room, |roots, tiers, _| visit(roots, &[], tiers));
     }
 }
 

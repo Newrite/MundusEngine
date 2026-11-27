@@ -30,6 +30,13 @@ residual root and draw entities stay live throughout. Independent shadow,
 secondary view, Editor, and ray requirements can still require stock work.
 Pressure can retire a ready supplemental donor without moving the residual
 when the current cut covers the omitted cohort and ordinary demand permits it.
+The first validated read can keep only the omitted donor records under the
+shared optional host budget. Recovery reuses them for the same packed source,
+room generation, shard revision, residual root, and donor membership, and
+prepares only the required donor draws. The retained records can outlive a
+donor draw retirement. Host pressure can discard them independently. A miss
+returns to the ordinary authenticated read and can retain the records again
+if the shared budget admits them.
 
 Editor pose edits keep authored page membership and picking ordinals stable.
 The worker reuses the live draw layout for moves within a forest leaf. Moving
@@ -43,6 +50,8 @@ replacing that page's draw set.
 - [coverage.rs](coverage.rs) indexes page bounds and selects a conservative
   view and receiver set. An off-camera caster remains eligible when its light
   ray can reach the receiver volume.
+- [retained.rs](retained.rs) keeps optional decoded donor records and releases
+  their shared host reservation under pressure.
 - [shadow_visibility.rs](shadow_visibility.rs) publishes page caster
   visibility for directional and local shadow lanes.
 
@@ -76,6 +85,12 @@ entities and batched model rows separately and names stock mesh and texture
 dependencies for correlation with their own stream traces. A dependency can
 already be resident or shared by other pages. Add `mundus_viewer::stream=debug` to
 include page GPU readiness by room generation and page address. Resource allocation and physical submission have their own receipts.
+
+For packed tickets, `read_payload`, `payload_bytes`, and `source_rows` report
+completed reads and decoded rows. Reused donor input reports
+`avoided_payload_bytes`, `avoided_decode_rows`, and `reused_donor_rows`.
+Retained-record publication and reclamation receipts carry the host lease
+bytes separately from model rows and GPU resource requests.
 
 A regional-only coverage episode records a page geometrically considered by
 main or attempted color that dropped out of every stock admission lane.
