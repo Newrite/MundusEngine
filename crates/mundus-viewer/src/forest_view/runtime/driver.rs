@@ -932,6 +932,7 @@ fn update(
                     &mut owner,
                     &input.stream,
                     &input.materials,
+                    &mut input.visual,
                     driver.stock_control,
                     frame,
                     &mut driver.generation,
@@ -1684,6 +1685,7 @@ fn install_one(
     owner: &mut ForestRuntime,
     stream: &Stream,
     materials: &Assets<StandardMaterial>,
+    visual: &mut VisualForestProducts,
     stock_control: Option<super::cpu_receipt::StockControl>,
     frame: u32,
     generation: &mut u64,
@@ -1780,6 +1782,13 @@ fn install_one(
                 );
                 let released_cells = outgoing.pending.cut().released_donor_cells(&prepared);
                 owner.need_stock_cells(prepared.scope(), released_cells.clone());
+                for model in prepared
+                    .models()
+                    .iter()
+                    .filter(|model| model.regional_product().is_some())
+                {
+                    visual.nominate_early_color(model.node);
+                }
                 root.successor = Some(Arc::new(Attachment {
                     pending,
                     authoritative: true,
@@ -1895,6 +1904,13 @@ fn install_one(
         root.near_stock = false;
         root.clipped_aliases = false;
         if authoritative {
+            for model in prepared
+                .models()
+                .iter()
+                .filter(|model| model.regional_product().is_some())
+            {
+                visual.nominate_early_color(model.node);
+            }
             debug!(root = ?prepared.scope().root, camera = ?view.camera, position = ?view.position,
                 models = ?prepared.models().iter().map(|model| model.node).collect::<Vec<_>>(),
                 "forest runtime nominated authoritative regional representation");
@@ -1926,13 +1942,13 @@ fn regional_transition(
     incumbent: &Arc<PreparedCut>,
     candidate: &Arc<PreparedCut>,
 ) -> Option<RegionalTransition> {
-    if candidate.same_regional_routing(incumbent) {
-        return Some(RegionalTransition::SameRouting);
-    }
     if missing.as_ref().is_some_and(|(old, new)| {
         old.as_ptr() == Arc::as_ptr(incumbent) && new.as_ptr() == Arc::as_ptr(candidate)
     }) {
         return None;
+    }
+    if candidate.same_regional_routing(incumbent) {
+        return Some(RegionalTransition::SameRouting);
     }
     if let Some(delta) = candidate.regional_stock_delta(incumbent) {
         return Some(RegionalTransition::Mixed(delta));

@@ -232,11 +232,13 @@ struct CoarseColorLead {
     current: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ColorLeadStage {
     Preparing,
     Uploading,
     Ready,
+    Canonical,
+    Nominated,
 }
 
 struct ColorLeadProgress {
@@ -429,6 +431,15 @@ impl VisualForestProducts {
                 None
             }
         })
+    }
+
+    /// A current stock-independent application cut has installed this model.
+    /// Publication has its own physical receipt. Nomination only extends the
+    /// existing planning lead while the extraction transaction progresses.
+    pub(crate) fn nominate_early_color(&mut self, node: HlodNode) {
+        if let Some(rows) = self.ready(node).map(|product| product.source_rows) {
+            self.note_color_lead_progress(node, u64::from(rows), ColorLeadStage::Nominated);
+        }
     }
 
     pub(crate) fn early_color_stock(
@@ -1398,6 +1409,21 @@ mod tests {
         lead.advance(ColorLeadStage::Ready, start + before_stall * 2);
         assert!(lead.current(start + MAX_COARSE_COLOR_LEAD - Duration::from_millis(1)));
         assert!(!lead.current(start + MAX_COARSE_COLOR_LEAD));
+    }
+
+    #[test]
+    fn an_authenticated_tier_and_cut_nomination_continue_the_existing_hold() {
+        let start = Instant::now();
+        let mut lead = ColorLeadProgress::new(start);
+        let at = |ms| start + Duration::from_millis(ms);
+        lead.advance(ColorLeadStage::Ready, at(14));
+        lead.advance(ColorLeadStage::Canonical, at(82));
+        lead.advance(ColorLeadStage::Nominated, at(105));
+        assert!(lead.current(at(130)));
+        lead.advance(ColorLeadStage::Nominated, at(180));
+        assert!(!lead.current(at(205)));
+        lead.advance(ColorLeadStage::Nominated, at(220));
+        assert!(!lead.current(at(221)));
     }
 
     #[test]

@@ -76,8 +76,18 @@ impl EarlyColors {
 
     pub(super) fn advance(&mut self, node: HlodNode, stage: ColorLeadStage) {
         if let Some(lead) = self.leads.get_mut(&node) {
+            let previous = lead.stage;
             lead.advance(stage, Instant::now());
+            if lead.stage != previous {
+                debug!(?node, ?stage, "early visual forest stock lead advanced");
+            }
         }
+    }
+
+    fn awaiting_canonical(&self, now: Instant) -> impl Iterator<Item = HlodNode> + '_ {
+        self.leads.iter().filter_map(move |(&node, lead)| {
+            (lead.stage == ColorLeadStage::Ready && lead.current(now)).then_some(node)
+        })
     }
 
     pub(super) fn reject(&mut self, node: HlodNode) {
@@ -271,7 +281,11 @@ impl EarlyColors {
                         node,
                         distance,
                         avoidable_rows,
-                        center_distance: center_distance(clip_from_world, region.source_bounds()),
+                        center_distance: if avoidable_rows == 0 {
+                            0.0
+                        } else {
+                            center_distance(clip_from_world, region.source_bounds())
+                        },
                     });
                 }
                 true
@@ -283,13 +297,27 @@ impl EarlyColors {
 }
 
 fn center_distance(clip_from_world: Mat4, bounds: Bounds) -> f32 {
-    let center = (Vec3::from_array(bounds.min) + Vec3::from_array(bounds.max)) * 0.5;
-    let clip = clip_from_world * center.extend(1.0);
-    if !clip.is_finite() || clip.w <= f32::EPSILON {
-        return f32::INFINITY;
+    // Use the projected footprint instead of the centroid. Two products
+    // covering the center should compete on avoidable source work.
+    let mut minimum = Vec2::splat(f32::INFINITY);
+    let mut maximum = Vec2::splat(f32::NEG_INFINITY);
+    for corner in 0..8 {
+        let point = Vec3::from_array(std::array::from_fn(|axis| {
+            if corner & (1 << axis) == 0 {
+                bounds.min[axis]
+            } else {
+                bounds.max[axis]
+            }
+        }));
+        let clip = clip_from_world * point.extend(1.0);
+        if !clip.is_finite() || clip.w <= f32::EPSILON {
+            return f32::INFINITY;
+        }
+        let projected = clip.truncate().truncate() / clip.w;
+        minimum = minimum.min(projected);
+        maximum = maximum.max(projected);
     }
-    let projected = clip.truncate() / clip.w;
-    projected.truncate().length_squared()
+    Vec2::ZERO.clamp(minimum, maximum).length_squared()
 }
 
 fn rank_frontier(candidates: &mut Vec<Candidate>, selected: &mut HashSet<HlodNode>) {
@@ -429,6 +457,28 @@ fn acquire(
         now,
         |cell| stream.can_avoid_forest_stock(&pilot.space, scope.room, cell),
     );
+    let canonical = {
+        let mut awaiting = products.early.awaiting_canonical(now).peekable();
+        awaiting
+            .peek()
+            .and_then(|_| owner.current_window(&stream))
+            .and_then(|window| {
+                window.with_current(&stream, |tiers| {
+                    awaiting
+                        .filter(|node| {
+                            tiers
+                                .plans
+                                .get(node)
+                                .is_some_and(|plan| products.ready_for(plan).is_some())
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default()
+    };
+    for node in canonical {
+        products.early.advance(node, ColorLeadStage::Canonical);
+    }
     let pool = AsyncComputeTaskPool::get();
     let limit = pool.thread_num().div_ceil(2).max(1);
     let free = limit.saturating_sub(products.workers.len() + products.uploads.len());
@@ -615,6 +665,42 @@ mod tests {
                 .map(|candidate| candidate.node)
                 .collect::<Vec<_>>(),
             vec![centered, centered_small, off_center, near_mandatory],
+        );
+    }
+
+    #[test]
+    fn regions_that_both_cover_the_view_center_rank_by_avoidable_rows() {
+        let small = HlodNode::new(HlodLevel::Cell256, [1, 0]).unwrap();
+        let useful = HlodNode::new(HlodLevel::Cell512, [2, 0]).unwrap();
+        let small_distance = center_distance(
+            Mat4::IDENTITY,
+            Bounds {
+                min: [-0.03, -0.03, 0.0],
+                max: [0.03, 0.03, 0.5],
+            },
+        );
+        let useful_distance = center_distance(
+            Mat4::IDENTITY,
+            Bounds {
+                min: [-0.02, -0.10, 0.0],
+                max: [0.40, 0.40, 0.5],
+            },
+        );
+        let mut candidates = vec![
+            candidate(small, 1600.0, 4, small_distance),
+            candidate(useful, 2100.0, 4900, useful_distance),
+        ];
+        rank_frontier(&mut candidates, &mut HashSet::new());
+        assert_eq!(candidates[0].node, useful);
+        assert_eq!(
+            center_distance(
+                Mat4::IDENTITY,
+                Bounds {
+                    min: [0.5, -0.1, 0.0],
+                    max: [0.7, 0.1, 0.5],
+                }
+            ),
+            0.25
         );
     }
 

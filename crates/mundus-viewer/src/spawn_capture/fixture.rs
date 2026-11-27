@@ -9,13 +9,14 @@ use std::{
 use bevy::{camera::Camera, diagnostic::FrameCount, prelude::*};
 use serde::Deserialize;
 
-use crate::{Pilot, portal::Motion, render::viewport_depth::ViewportDepth};
+use crate::{Pilot, Pose, portal::Motion, render::viewport_depth::ViewportDepth};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Fixture {
     version: u32,
     settle_ms: NonZeroU32,
+    initial: Option<Pose>,
     #[serde(default)]
     motion: Vec<Leg>,
     #[serde(default)]
@@ -47,13 +48,23 @@ impl Fixture {
         if fixture.version != 1 {
             return Err("capture fixture requires version 1".into());
         }
-        if fixture.motion.iter().any(|leg| {
-            !Vec3::from_array(leg.translation).is_finite()
-                || (Quat::from_array(leg.rotation).length_squared() - 1.0).abs() > 1e-4
-                || !Quat::from_array(leg.rotation).is_finite()
-        }) || fixture.hdr_pairs.iter().any(|pair| {
-            pair[0] == pair[1] || pair.iter().any(|v| !Vec3::from_array(*v).is_finite())
-        }) {
+        let valid_pose = |translation, rotation| {
+            let rotation = Quat::from_array(rotation);
+            Vec3::from_array(translation).is_finite()
+                && rotation.is_finite()
+                && (rotation.length_squared() - 1.0).abs() <= 1e-4
+        };
+        if fixture
+            .initial
+            .is_some_and(|pose| !valid_pose(pose.translation, pose.rotation))
+            || fixture
+                .motion
+                .iter()
+                .any(|leg| !valid_pose(leg.translation, leg.rotation))
+            || fixture.hdr_pairs.iter().any(|pair| {
+                pair[0] == pair[1] || pair.iter().any(|v| !Vec3::from_array(*v).is_finite())
+            })
+        {
             return Err("capture fixture contains an invalid pose or HDR pair".into());
         }
         let motion_time = fixture.motion.iter().map(Leg::duration).sum::<Duration>();
@@ -62,6 +73,10 @@ impl Fixture {
             return Err("capture fixture motion and settling exceed the capture deadline".into());
         }
         Ok(fixture)
+    }
+
+    pub(crate) fn initial_pose(&self) -> Option<Pose> {
+        self.initial
     }
 
     fn settle(&self) -> Duration {
