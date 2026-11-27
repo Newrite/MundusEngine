@@ -1,6 +1,6 @@
 //! Stream authenticated shadow geometry for the physical main C3 pass.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use bevy::camera::primitives::Aabb;
@@ -19,10 +19,10 @@ use bevy::pbr::{
 use bevy::render::{Extract, ExtractSchedule, RenderApp};
 use bevy::tasks::IoTaskPool;
 use mundus_world::hlod::{
-    forest_canopy::{ForestCanopyCatalogue, ForestCanopyRegion},
+    forest_canopy::{ForestCanopyBase, ForestCanopyCatalogue, ForestCanopyRegion},
     service::node_packet::NodePacketStore,
 };
-use mundus_world::{BaseAlpha, BaseGeometry, Bounds};
+use mundus_world::{BaseAlpha, BaseGeometry, Bounds, PlacementPageId, Pose};
 
 use crate::SceneIndex;
 use crate::forest_discovery::dispatch::{
@@ -58,8 +58,110 @@ pub(crate) struct RegionalCanopies {
     offers: Vec<RegionalCanopyOffer>,
     applied_view: Option<DirectionalForestPass>,
     applied: BTreeSet<HlodNode>,
+    stock_coverage: StockCoverage,
     clock: u64,
     last_trace: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct CanopyStockView {
+    room: Entity,
+    pose: Pose,
+    shadow: DirectionalShadowView,
+    sun_revision: u64,
+    clip: [u32; 16],
+}
+
+#[derive(Default)]
+struct StockCoverage {
+    view: Option<CanopyStockView>,
+    selected: Vec<usize>,
+    next: Vec<usize>,
+    cells: BTreeMap<[i128; 2], (usize, usize)>,
+    revision: u64,
+}
+
+impl StockCoverage {
+    fn publish(&mut self, products: &[ForestCanopyRegion], view: CanopyStockView) {
+        self.view = Some(view);
+        if self.selected == self.next {
+            return;
+        }
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("C3 coverage revision exhausted");
+        std::mem::swap(&mut self.selected, &mut self.next);
+        self.cells.clear();
+        for &product in &self.selected {
+            for (cell, cohort) in products[product].cells().iter().enumerate() {
+                if !cohort.bases.is_empty() {
+                    self.cells.insert(cohort.cell, (product, cell));
+                }
+            }
+        }
+    }
+
+    fn reset_source(&mut self) {
+        self.view = None;
+        self.selected.clear();
+        self.next.clear();
+        self.cells.clear();
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("C3 coverage revision exhausted");
+    }
+}
+
+/// Canonical game source cohorts for the main eye's physically submitted C3 cut.
+pub(crate) struct CanopyStockCoverage<'a> {
+    owner: &'a RegionalCanopies,
+    products: &'a [ForestCanopyRegion],
+    view: CanopyStockView,
+}
+
+impl CanopyStockCoverage<'_> {
+    pub(crate) fn revision(&self) -> u64 {
+        self.owner.stock_coverage.revision
+    }
+
+    /// A claim keeps this canopy allocation available under ordinary pressure
+    /// while the current C3 selection continues to offer the product.
+    pub(crate) fn covers_bases<'b>(
+        &self,
+        page: PlacementPageId,
+        mut bases: impl Iterator<Item = &'b str>,
+    ) -> bool {
+        let Some((cohorts, receipt)) = self.cohorts(page) else {
+            return false;
+        };
+        if !bases.all(|base| {
+            cohorts
+                .binary_search_by(|cohort| cohort.id.as_str().cmp(base))
+                .is_ok()
+        }) {
+            return false;
+        }
+        receipt.retain_for_stock_coverage();
+        true
+    }
+
+    fn cohorts(&self, page: PlacementPageId) -> Option<(&[ForestCanopyBase], &RegionalCanopyReceipt)> {
+        let &(product, cell) = self.owner.stock_coverage.cells.get(&page.cell)?;
+        let cell = &self.products[product].cells()[cell];
+        cell.pages
+            .binary_search_by_key(&page, |entry| entry.id)
+            .ok()?;
+        let receipt = &self.owner.entries.get(&product)?.receipt;
+        receipt.submitted_to(
+            self.view.shadow.camera.into(),
+            self.view.shadow.light.into(),
+            self.view.clip,
+        )?;
+        Some((&cell.bases, receipt))
+    }
+
 }
 
 struct Catalogue {
@@ -95,6 +197,11 @@ struct StockRoster {
 
 #[derive(Default)]
 struct PageStock {
+    sections: [SectionStock; 2],
+}
+
+#[derive(Default)]
+struct SectionStock {
     root: Option<Entity>,
     groups: Arc<[Entity]>,
 }
@@ -116,27 +223,35 @@ impl StockRoster {
                 self.pages.push(PageStock::default());
             }
             let page = &mut self.pages[index];
-            let root = stock.page(id);
-            if page.root != root {
+            for (section, root) in page.sections.iter_mut().zip(stock.roots(id)) {
+                if section.root == root {
+                    continue;
+                }
                 changed = true;
-                page.root = root;
+                section.root = root;
                 let mut groups = Vec::new();
-                if root.is_some() {
+                if let Some(root) = root {
                     stock.collect(
                         id,
-                        |base| cell.bases.iter().any(|candidate| candidate.id == base),
+                        root,
+                        |base| {
+                            cell.bases
+                                .binary_search_by(|candidate| candidate.id.as_str().cmp(base))
+                                .is_ok()
+                        },
                         &mut groups,
                     );
                     groups.sort_unstable();
                 }
-                page.groups = groups.into();
+                section.groups = groups.into();
             }
         }
         if changed {
             self.groups = self
                 .pages
                 .iter()
-                .flat_map(|page| page.groups.iter().copied())
+                .flat_map(|page| &page.sections)
+                .flat_map(|section| section.groups.iter().copied())
                 .collect();
         }
     }
@@ -185,6 +300,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         offers: Vec::new(),
         applied_view: None,
         applied: BTreeSet::new(),
+        stock_coverage: StockCoverage::default(),
         clock: 0,
         last_trace: now,
     });
@@ -227,6 +343,34 @@ impl RegionalCanopies {
     /// If the next cut changes, unprepared legacy tiers still have normal stock coverage.
     pub(crate) fn covers(&self, view: DirectionalForestPass, node: HlodNode) -> bool {
         self.has_cut(view) && (self.applied.contains(&node) || has_ancestor(&self.applied, node))
+    }
+
+    pub(crate) fn stock_coverage(
+        &self,
+        room: Entity,
+        source: &Arc<PlacementPages>,
+        eye: Entity,
+        sun: Entity,
+        pose: Pose,
+        sun_revision: u64,
+    ) -> Option<CanopyStockCoverage<'_>> {
+        let catalogue = self.catalogue.as_ref()?;
+        let view = self.stock_coverage.view?;
+        (view.room == room
+            && view.pose == pose
+            && view.sun_revision == sun_revision
+            && view.shadow
+                == (DirectionalShadowView {
+                    camera: eye,
+                    light: sun,
+                })
+            && Arc::ptr_eq(source, &catalogue.source)
+            && !self.stock_coverage.cells.is_empty())
+        .then_some(CanopyStockCoverage {
+            owner: self,
+            products: catalogue.products.regions(),
+            view,
+        })
     }
 
     fn update_taints(&mut self, sources: &Sources) {
@@ -299,6 +443,8 @@ fn select(
     state.offers.clear();
     state.applied_view = None;
     state.applied.clear();
+    state.stock_coverage.view = None;
+    state.stock_coverage.next.clear();
     handoff.replace(std::iter::empty());
     let now = Instant::now();
     let game = sources.owner.as_ref().zip(sources.canopy.as_ref())
@@ -375,6 +521,20 @@ fn select(
         .map(|(_, region)| region.as_ref());
     let intersects = |bounds| view.intersects(bounds) && reaches_receiver(bounds, region);
     state.applied_view = Some(view.pass);
+    let stock_view = matches!(input, CatalogueInput::Game(..))
+        .then(|| sources.stream.resident_sun(&sources.pilot.space))
+        .flatten()
+        .filter(|sun| sun.root == room && sun.light == view.pass.sun)
+        .map(|sun| CanopyStockView {
+            room,
+            pose: sources.pilot.pose,
+            shadow: DirectionalShadowView {
+                camera: view.pass.eye,
+                light: view.pass.sun,
+            },
+            sun_revision: sun.sun_revision,
+            clip: view.clip_from_world,
+        });
 
     state.clock = state.clock.wrapping_add(1);
     let clock = state.clock;
@@ -495,6 +655,18 @@ fn select(
             if entry.receipt.frame().is_some() {
                 state.applied.insert(node);
             }
+            if let Some(stock_view) = stock_view
+                && entry
+                    .receipt
+                    .submitted_to(
+                        stock_view.shadow.camera.into(),
+                        stock_view.shadow.light.into(),
+                        stock_view.clip,
+                    )
+                    .is_some()
+            {
+                state.stock_coverage.next.push(index);
+            }
             stats.ready += 1;
             stats.rows += rows;
             stats.groups += excluded.len();
@@ -509,13 +681,20 @@ fn select(
                 );
             }
             let fingerprint = product.fingerprint().digest;
-            early_pages.extend(entry.stock.pages.iter().filter_map(|page| {
-                Some(RegionalShadowPage {
-                    page: page.root?,
-                    region: fingerprint,
-                    members: page.groups.clone(),
-                })
-            }));
+            early_pages.extend(
+                entry
+                    .stock
+                    .pages
+                    .iter()
+                    .flat_map(|page| &page.sections)
+                    .filter_map(|section| {
+                        Some(RegionalShadowPage {
+                            page: section.root?,
+                            region: fingerprint,
+                            members: section.groups.clone(),
+                        })
+                    }),
+            );
         }
         stats.drawn += usize::from(entry.receipt.frame().is_some());
         state.offers.push(RegionalCanopyOffer {
@@ -537,6 +716,9 @@ fn select(
         early_pages,
     );
     handoff.replace(state.offers.iter().cloned());
+    if let Some(stock_view) = stock_view {
+        state.stock_coverage.publish(products, stock_view);
+    }
     reclaim_upload_bodies(&state.account, &mut state.entries, clock);
     if trace {
         state.last_trace = now;

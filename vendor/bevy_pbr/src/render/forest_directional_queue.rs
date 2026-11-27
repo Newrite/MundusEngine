@@ -20,7 +20,10 @@ use bevy_render::{
     render_phase::{InputUniformIndex, RenderCommand, RenderCommandResult},
 };
 use bevy_transform::components::GlobalTransform;
-use std::{collections::BTreeMap, sync::atomic::AtomicBool};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::AtomicBool,
+};
 
 /// Exact current offers published before CPU page visibility.
 #[derive(Resource, Default)]
@@ -70,13 +73,9 @@ fn reset_regional_backing(
 fn pin_regional_canopies(main: &mut World, render: &mut World, ready: bool) {
     #[cfg(feature = "trace")]
     let _span = tracing::info_span!("regional_canopy.handoff").entered();
-    if let Some(requests) = main.get_resource::<RegionalCanopyHandoff>()
-        && !requests.0.is_empty()
-        && let Some(mut geometry) = render.get_resource_mut::<ForestCanopyGeometry>()
-    {
-        geometry.reclaim(requests.0.iter().map(|offer| offer.mesh.fingerprint));
-    }
+    let requested = main.get_resource::<RegionalCanopyHandoff>();
     let mut pinned = PinnedRegionalCanopies::default();
+    let mut protected = BTreeSet::new();
     if ready
         && !render.contains_resource::<crate::DirectionalDepthHistory>()
         && !render.contains_resource::<StaticShadowPlans>()
@@ -87,39 +86,65 @@ fn pin_regional_canopies(main: &mut World, render: &mut World, ready: bool) {
         && render.get_resource::<crate::ShadowMaskBypass>().is_none_or(|b| b.view.is_none())
         && render.get_resource::<ForestDirectionalOrder>()
             .is_none_or(|order| *order == ForestDirectionalOrder::Suffix)
-        && let Some(requests) = main.get_resource::<RegionalCanopyHandoff>()
-        && let Some(deferred) = main.get_resource::<DirectionalRegionalCasters>()
+        && let Some(requests) = requested
         && let Some(geometry) = render.get_resource::<ForestCanopyGeometry>()
         && let Some((pipeline_id, pipeline)) = geometry.ready_pipeline(render)
     {
-        for (view, pages) in deferred.deferred() {
-            let Some((clip, projection)) = current_handoff_projection(main, render, view) else {
+        let mut projections = BTreeMap::new();
+        for offer in &requests.0 {
+            let view = DirectionalShadowView {
+                camera: offer.eye.id(),
+                light: offer.sun.id(),
+            };
+            let Some((clip, projection)) = *projections
+                .entry(view)
+                .or_insert_with(|| current_handoff_projection(main, render, view))
+            else {
                 continue;
             };
-            let regions: std::collections::BTreeSet<_> = pages.iter().map(|p| p.region).collect();
-            let mut draws: Vec<(RegionalCanopyOffer, Arc<canopy::Resident>)> = Vec::new();
-            for offer in &requests.0 {
-                if offer.eye.id() != view.camera || offer.sun.id() != view.light
-                    || offer.clip_from_world != clip || !regions.contains(&offer.mesh.fingerprint)
-                    || !offer.mesh.eligible(projection)
-                    || draws.iter().any(|(prior, _)| prior.overlaps(offer))
-                {
-                    continue;
-                }
-                // The current offer reattests this receiver and source cut.
-                // Its already drawn backing remains valid across camera turns.
-                if let Some(resident) = geometry.ready_regional(offer) {
-                    draws.push((offer.clone(), resident));
-                }
+            if offer.clip_from_world != clip || !offer.mesh.eligible(projection) {
+                continue;
             }
-            if !draws.is_empty() {
-                pinned.0.insert(view, PinnedView {
-                    pipeline_id,
-                    pipeline: pipeline.clone(),
-                    draws,
-                });
+            if offer.retains_stock_coverage() {
+                protected.insert(offer.mesh.fingerprint);
             }
         }
+        if let Some(mut geometry) = render.get_resource_mut::<ForestCanopyGeometry>() {
+            geometry.reclaim(
+                requests.0.iter().map(|offer| offer.mesh.fingerprint),
+                |key| protected.contains(key),
+            );
+        }
+        let geometry = render.resource::<ForestCanopyGeometry>();
+        for offer in &requests.0 {
+            let view = DirectionalShadowView {
+                camera: offer.eye.id(),
+                light: offer.sun.id(),
+            };
+            let Some((clip, projection)) = projections.get(&view).copied().flatten() else {
+                continue;
+            };
+            if offer.clip_from_world != clip || !offer.mesh.eligible(projection) {
+                continue;
+            }
+            if let Some(resident) = geometry.ready_regional(offer) {
+                let current = pinned.0.entry(view).or_insert_with(|| PinnedView {
+                    pipeline_id,
+                    pipeline: pipeline.clone(),
+                    draws: Vec::new(),
+                });
+                if !current.draws.iter().any(|(prior, _)| prior.overlaps(offer)) {
+                    current.draws.push((offer.clone(), resident));
+                }
+            }
+        }
+    } else if let Some(requests) = requested
+        && let Some(mut geometry) = render.get_resource_mut::<ForestCanopyGeometry>()
+    {
+        geometry.reclaim(
+            requests.0.iter().map(|offer| offer.mesh.fingerprint),
+            |_| false,
+        );
     }
     restore_deferred_regional_casters(main, |view, region| {
         pinned.0.get(&view).is_some_and(|view|
@@ -193,7 +218,7 @@ struct CanopyDraw {
 }
 
 pub(crate) struct RegionalView {
-    frame: u32,
+    submission: canopy::RegionalCanopySubmission,
     committed: bool,
     pipeline_id: CachedRenderPipelineId,
     pipeline: RenderPipeline,
@@ -208,6 +233,7 @@ struct RegionalDraw {
     receipt: Arc<RegionalCanopyReceipt>,
     resident: Arc<canopy::Resident>,
     excluded: Arc<[Entity]>,
+    stock_independent: bool,
 }
 
 impl RegionalView {
@@ -259,6 +285,7 @@ impl RegionalView {
                     receipt: offer.receipt.clone(),
                     resident: resident.clone(),
                     excluded: offer.excluded.clone(),
+                    stock_independent: true,
                 });
                 accepted.push(offer);
             }
@@ -288,6 +315,7 @@ impl RegionalView {
                 receipt: offer.receipt.clone(),
                 resident,
                 excluded: offer.excluded.clone(),
+                stock_independent: false,
             });
             accepted.push(offer);
         }
@@ -295,7 +323,12 @@ impl RegionalView {
             return None;
         }
         Some(Self {
-            frame: stamp.frame,
+            submission: canopy::RegionalCanopySubmission {
+                view: stamp.retained,
+                clip: stamp.clip_from_world,
+                frame: stamp.frame,
+                stock_independent: false,
+            },
             committed: false,
             pipeline_id,
             pipeline,
@@ -329,17 +362,41 @@ impl RegionalView {
 
     pub(crate) fn completion(&self, view: Entity) -> impl FnOnce() + Send + 'static {
         if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!(frame = self.frame, ?view,
-                excluded_group_claims = self.draws.iter().map(|draw| draw.excluded.len()).sum::<usize>(),
+            tracing::debug!(
+                frame = self.submission.frame,
+                ?view,
+                excluded_group_claims = self
+                    .draws
+                    .iter()
+                    .map(|draw| draw.excluded.len())
+                    .sum::<usize>(),
                 canopy_draws = self.draws.len(),
+                stock_independent_draws = self.draws.iter().filter(|draw| draw.stock_independent).count(),
+                empty_stock_roster_draws = self.draws.iter().filter(|draw| draw.excluded.is_empty()).count(),
                 proxy_indices = self.draws.iter().map(|draw| u64::from(draw.resident.index_count)).sum::<u64>(),
                 "independent regional canopy physical cut");
         }
-        let frame = self.frame;
-        let receipts: Vec<_> = self.draws.iter().map(|draw| draw.receipt.clone()).collect();
+        let submission = self.submission;
+        let receipts: Vec<_> = self
+            .draws
+            .iter()
+            .map(|draw| {
+                (
+                    draw.receipt.clone(),
+                    Arc::downgrade(&draw.resident),
+                    draw.stock_independent,
+                )
+            })
+            .collect();
         move || {
-            for receipt in receipts {
-                receipt.record(frame);
+            for (receipt, resident, stock_independent) in receipts {
+                receipt.record(
+                    canopy::RegionalCanopySubmission {
+                        stock_independent,
+                        ..submission
+                    },
+                    resident,
+                );
             }
         }
     }
@@ -488,7 +545,9 @@ impl QueuedDirectionalForest {
     }
 
     pub(crate) fn committed_regional(&self, view: Entity, frame: u32) -> Option<&RegionalView> {
-        self.1.get(&view).filter(|plan| plan.frame == frame && plan.committed)
+        self.1
+            .get(&view)
+            .filter(|plan| plan.submission.frame == frame && plan.committed)
     }
 
     pub(crate) fn commit(
@@ -498,7 +557,7 @@ impl QueuedDirectionalForest {
             plan.ownership.commit(frame, available).then_some(&*plan)
         });
         let regional = self.1.get_mut(&view).and_then(|plan| {
-            plan.committed = plan.frame == frame && available;
+            plan.committed = plan.submission.frame == frame && available;
             plan.committed.then_some(plan)
         });
         (legacy, regional)

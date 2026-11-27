@@ -86,6 +86,7 @@ impl RegionalCanopies {
     }
 
     fn publish_catalogue(&mut self, catalogue: Catalogue) {
+        self.stock_coverage.reset_source();
         // Editor snapshots can differ in just one cell. Retain only bodies
         // with the same authenticated product identity in the new catalogue.
         if let Some(previous) = &self.catalogue {
