@@ -203,30 +203,32 @@ impl EarlyColors {
                 true
             },
         );
-        self.candidates
-            .sort_unstable_by(|(left, near), (right, far)| {
-                right
-                    .level()
-                    .cmp(&left.level())
-                    .then_with(|| near.partial_cmp(far).unwrap_or(std::cmp::Ordering::Equal))
-                    .then_with(|| left.cmp(right))
-            });
-        // No need to prefetch a child under an independently usable coarse
-        // product. The ordinary tier owner remains responsible for refinement.
-        let selected = &mut self.selected;
-        selected.clear();
-        self.candidates.retain(|&(node, _)| {
-            let mut parent = node.parent();
-            while let Some(ancestor) = parent {
-                if selected.contains(&ancestor) {
-                    return false;
-                }
-                parent = ancestor.parent();
-            }
-            selected.insert(node)
-        });
-        self.leads.retain(|node, _| selected.contains(node));
+        rank_frontier(&mut self.candidates, &mut self.selected);
+        self.leads.retain(|node, _| self.selected.contains(node));
     }
+}
+
+fn rank_frontier(candidates: &mut Vec<(HlodNode, HlodDistance)>, selected: &mut HashSet<HlodNode>) {
+    // Coarseness breaks ownership ties inside one branch. It does not order
+    // acquisition of spatially independent regions.
+    candidates.sort_unstable_by_key(|&(node, _)| (std::cmp::Reverse(node.level()), node));
+    selected.clear();
+    candidates.retain(|&(node, _)| {
+        let mut parent = node.parent();
+        while let Some(ancestor) = parent {
+            if selected.contains(&ancestor) {
+                return false;
+            }
+            parent = ancestor.parent();
+        }
+        selected.insert(node)
+    });
+    candidates.sort_unstable_by(|(left, near), (right, far)| {
+        near.partial_cmp(far)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| right.level().cmp(&left.level()))
+            .then_with(|| left.cmp(right))
+    });
 }
 
 fn load(
@@ -332,7 +334,7 @@ fn acquire(
     let Load::Ready(catalogue) = &products.early.load else {
         return;
     };
-    for (node, _) in products
+    for (node, distance) in products
         .early
         .candidates
         .iter()
@@ -354,6 +356,12 @@ fn acquire(
         let retained = products
             .residents
             .contains_key(&(node, region.fingerprint()));
+        debug!(
+            ?node,
+            ?distance,
+            retained,
+            "early visual forest product admitted"
+        );
         let vfs = owner.vfs.clone();
         let account = products.account.clone();
         let authority = products.authority.clone();
@@ -447,4 +455,28 @@ fn prepare(
         cpu,
         gpu,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearby_eligible_product_leads_unrelated_coarser_work() {
+        let far = HlodNode::new(HlodLevel::Cell1024, [3, 0]).unwrap();
+        let near = HlodNode::new(HlodLevel::Cell512, [2, 1]).unwrap();
+        let redundant = near.children().unwrap()[0];
+        let mut candidates = vec![
+            (far, HlodDistance::from_meters(4500.0).unwrap()),
+            (redundant, HlodDistance::from_meters(2100.0).unwrap()),
+            (near, HlodDistance::from_meters(2200.0).unwrap()),
+        ];
+        let mut selected = HashSet::new();
+        rank_frontier(&mut candidates, &mut selected);
+        assert_eq!(
+            candidates.iter().map(|&(node, _)| node).collect::<Vec<_>>(),
+            vec![near, far]
+        );
+        assert!(!selected.contains(&redundant));
+    }
 }
