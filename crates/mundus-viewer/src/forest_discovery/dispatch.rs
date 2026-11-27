@@ -112,6 +112,33 @@ struct DeferredMain {
 }
 
 impl MainWave {
+    fn from_requests(
+        main: &Scan,
+        requests: &[ForestTierRequest],
+        eligible: &impl Fn(&Candidate) -> bool,
+        now: Instant,
+    ) -> Option<Self> {
+        let mut candidates: Vec<_> = main
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.intent == ForestDiscoveryIntent::Current
+                    && eligible(candidate)
+                    && requests
+                        .iter()
+                        .any(|request| request.node == candidate.request.node)
+            })
+            .map(|candidate| candidate.request)
+            .collect();
+        candidates.sort_unstable_by_key(|candidate| candidate.node);
+        candidates.dedup_by_key(|candidate| candidate.node);
+        (!candidates.is_empty()).then_some(Self {
+            candidates,
+            since: now,
+            published: false,
+        })
+    }
+
     fn retain_pending(
         &mut self,
         covered: &BTreeSet<HlodNode>,
@@ -745,10 +772,13 @@ fn dispatch(
     });
     let revision = pages.as_ref().map(|pages| pages.revision());
     let shadow_wake = !state.shadow_waiting || resumed || state.shadow_page_revision != revision;
-    if !shadow_wake && (runtime.is_none() || state.next_main_probe.is_some_and(|next| now < next)) {
+    let probe_main = runtime.is_some() && state.next_main_probe.is_none_or(|next| now >= next);
+    if !shadow_wake && !probe_main {
         return;
     }
-    state.next_main_probe = runtime.is_some().then_some(now + MAIN_PROBE_INTERVAL);
+    if probe_main {
+        state.next_main_probe = Some(now + MAIN_PROBE_INTERVAL);
+    }
     let covered: BTreeSet<_> = runtime
         .as_ref()
         .into_iter()
@@ -823,10 +853,10 @@ fn dispatch(
             .candidates
             .iter()
             .any(|candidate| shadow_visible(candidate.request.bounds));
-        let published = state
-            .submitted
+        let published = wave
+            .candidates
             .iter()
-            .all(|request| retained.binary_search(&request.node).is_ok());
+            .all(|candidate| retained.binary_search(&candidate.request.node).is_ok());
         if (published && !wave.published) || shadow_progress.progress != wave.progress {
             wave.published = published;
             wave.progress = shadow_progress.progress;
@@ -851,11 +881,45 @@ fn dispatch(
                 wave.since = now;
             }
         }
-        let rejected = owner.request_rejected();
+        // A color addition can fail while every incumbent shadow dependency
+        // stays published in the prior window.
+        let rejected = !published && owner.request_rejected();
         if visible
             && !rejected
             && (!published || now.duration_since(wave.since) < SHADOW_WAVE_STALL)
         {
+            if published && color_wake && probe_main {
+                if !main_current {
+                    match staged.resume_main(index, &state.previous[0], grant) {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(error) => warn!(%error, "forest main discovery continuation rejected"),
+                    }
+                }
+                if let Some(requests) = color_with_pending_shadows(
+                    &staged.scans[..COLOR_VIEWS],
+                    &wave.candidates,
+                    grant,
+                    &main_eligible,
+                    |node| owner.request_dependencies(node),
+                ) && let Some(main_wave) =
+                    MainWave::from_requests(&staged.scans[0], &requests, &main_eligible, now)
+                    && main_wave.candidates.iter().any(|candidate| {
+                        !state
+                            .submitted
+                            .iter()
+                            .any(|request| request.node == candidate.node)
+                    })
+                    && let Some(admitted) =
+                        owner.set_requests(&stream, &scope, requests.iter().copied())
+                {
+                    debug!(room = ?scope.room, main_submitted_regional = covered.len(),
+                        pending_shadows = wave.candidates.len(), offered = requests.len(),
+                        admitted, node_grant = grant, "forest discovery advanced main requests within shared wave");
+                    state.submitted = requests;
+                    state.main_wave = Some(main_wave);
+                }
+            }
             return;
         }
         for candidate in wave.candidates.iter().copied() {
@@ -992,28 +1056,8 @@ fn dispatch(
         }
     };
     let main_wave = (runtime.is_some() && !hold_main)
-        .then(|| {
-            let mut candidates: Vec<_> = staged.scans[0]
-                .candidates
-                .iter()
-                .filter(|candidate| {
-                    candidate.intent == ForestDiscoveryIntent::Current
-                        && main_eligible(candidate)
-                        && requests
-                            .iter()
-                            .any(|request| request.node == candidate.request.node)
-                })
-                .map(|candidate| candidate.request)
-                .collect();
-            candidates.sort_unstable_by_key(|candidate| candidate.node);
-            candidates.dedup_by_key(|candidate| candidate.node);
-            MainWave {
-                candidates,
-                since: now,
-                published: false,
-            }
-        })
-        .filter(|wave| !wave.candidates.is_empty());
+        .then(|| MainWave::from_requests(&staged.scans[0], &requests, &main_eligible, now))
+        .flatten();
     if requests == state.submitted && selected.is_empty() {
         if main_wave.is_some() {
             state.main_wave = main_wave;
@@ -1310,6 +1354,27 @@ fn color_window(
     offers
 }
 
+fn color_with_pending_shadows(
+    color: &[Scan],
+    shadows: &[Candidate],
+    grant: usize,
+    main_eligible: &impl Fn(&Candidate) -> bool,
+    mut dependencies: impl FnMut(HlodNode) -> Option<Vec<HlodNode>>,
+) -> Option<Vec<ForestTierRequest>> {
+    let mut window = DependencyWindow::default();
+    for candidate in shadows {
+        if !window.offer(candidate.request, grant, &mut dependencies) {
+            return None;
+        }
+    }
+    // The shadow wave already owns the required closures. Spend only the
+    // remaining grant on current color, without reserving a prior color root.
+    extend_views(color, &[], main_eligible, |candidate| {
+        window.offer(candidate.request, grant, &mut dependencies)
+    });
+    Some(window.offers)
+}
+
 fn directional_window(
     color: &[Scan],
     shadow: &[Vec<Candidate>],
@@ -1540,6 +1605,42 @@ mod tests {
             distance: HlodDistance::from_meters(distance).unwrap(),
             directional_rows: 0,
         }
+    }
+
+    #[test]
+    fn main_wave_uses_spare_grant_without_taking_shadow_dependencies() {
+        let policy = mundus_cook::hlod::forest_tiers::ForestTierPolicy::from_bytes(include_bytes!(
+            "../../../../data/coastal-forest-tiers/settings/forest-tiers.json"
+        ))
+        .unwrap();
+        let shadow = candidate(Cell512, 1, Current, 1600.);
+        let retained = candidate(Cell256, 4, Current, 650.);
+        let next = candidate(Cell256, 6, Current, 710.);
+        let distant = candidate(Cell1024, 8, Current, 4400.);
+        let scans = [Scan {
+            candidates: vec![retained, next, distant],
+            ..default()
+        }];
+        let requests = color_with_pending_shadows(
+            &scans,
+            &[shadow],
+            6,
+            &|candidate| candidate.request.node != retained.request.node,
+            |node| policy.dependency_window([node]).ok(),
+        )
+        .unwrap();
+        assert_eq!(requests, [shadow.request, next.request]);
+        let dependency_window = policy
+            .dependency_window(requests.iter().map(|request| request.node))
+            .unwrap();
+        assert_eq!(dependency_window.len(), 6);
+        assert!(
+            policy
+                .dependency_window([shadow.request.node])
+                .unwrap()
+                .iter()
+                .all(|node| dependency_window.contains(node))
+        );
     }
 
     #[test]
