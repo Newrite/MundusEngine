@@ -56,6 +56,12 @@ confirmed near coverage and the current render bindings.
   Each page keeps the detail offers from its other groups. Resource selection
   uses conservative bounds with a tighter neighborhood than streaming demand.
   Actual visibility uses the live render views.
+  Tracy emits one placement draw-set scope per ordinary geometry binding pass.
+  The debug target `mundus_viewer::stream::binding_work` adds aggregate
+  candidate eligibility, selection, and offer counts. Its spatial candidate
+  and material-check counts show how many draw lookups the published group
+  roster avoids. Set `MUNDUS_BINDING_SPATIAL_TRACY=1` in a Tracy build to restore
+  individual spatial group zones for detailed captures.
 - [forest_source.rs](forest_source.rs) identifies source draws and residual
   coverage from current placement pages. Editor packets authenticate against the
   current verified packed projection. The authored page catalogue narrows the

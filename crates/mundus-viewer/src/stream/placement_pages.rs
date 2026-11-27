@@ -2195,6 +2195,8 @@ pub(super) fn schedule(
     device: Option<&RenderDevice>,
     products: (Option<&VisualForestProducts>, Option<&RegionalCanopies>),
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.placements.admit").entered();
     let started = Instant::now();
     retained::reclaim(stream);
     let before = stream.page_work.active_read_pages();
@@ -2767,6 +2769,8 @@ pub(super) fn poll(
     commands: &mut Commands,
     exit: &mut MessageWriter<AppExit>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.placements.collect_workers").entered();
     let completions = stream
         .page_work
         .take_completed(|request| owns(&stream.resident, &stream.failed, request));

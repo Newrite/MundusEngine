@@ -373,6 +373,8 @@ fn adopt_regional_successors(
     mut stream: ResMut<Stream>,
     mut commands: Commands,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.adopt_successors").entered();
     for root in driver
         .eyes
         .iter_mut()
@@ -472,6 +474,8 @@ fn update(
     mut driver: ResMut<Driver>,
     mut commands: Commands,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.update").entered();
     let driver = &mut *driver;
     if let Some(jobs) = input.canopy_jobs.as_deref_mut() {
         jobs.set_wanted(Vec::new());
@@ -2364,6 +2368,8 @@ fn extract(
     demand: Extract<Option<Res<crate::stream::PlacementDemand>>>,
     queue: Res<RenderQueue>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.extract").entered();
     frame.probes = driver.models.probes(&geometry, &textures, &materials);
     frame.targets.clear();
     frame.previews.clear();
@@ -2491,6 +2497,9 @@ fn prepare_previews(
     allocator: Res<MeshAllocator>,
     images: Res<RenderAssets<GpuImage>>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = (!frame.successors.is_empty() || !frame.previews.is_empty())
+        .then(|| bevy::log::info_span!("streaming.forest.prepare_successors").entered());
     for (eye, next) in &frame.successors {
         if steady.stage_regional_successor(*eye, &next.pending.packet, &rows, &phases) {
             next.report_stock_gate(StockGate::Offered);
@@ -2512,6 +2521,9 @@ fn probe_models(
     allocator: Res<MeshAllocator>,
     images: Res<RenderAssets<GpuImage>>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = (!frame.probes.is_empty())
+        .then(|| bevy::log::info_span!("streaming.forest.prepare_models").entered());
     for probe in &frame.probes {
         let ready = probe.owners.iter().all(|(owner, image)| {
             owner
@@ -2533,6 +2545,8 @@ fn publish(
     receivers: Query<(&PlanarWaterReceiver, &ExtractedView, &PlanarBinding)>,
     mut steady: ResMut<StaticMeshPrimarySteady>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.publish").entered();
     let mirror = frame.mirror.as_ref().and_then(|current| {
         let camera = current.optics.link.mirror;
         if !deferred.geometry_view_ready(current.eye, camera)
@@ -2715,6 +2729,8 @@ fn observe(
     steady: Res<StaticMeshPrimarySteady>,
     rows: Res<StaticMeshInstanceBuffers>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.observe_submission").entered();
     for entry in &frame.previews {
         if entry.view_current() {
             entry.preview.observe(&steady, &rows);

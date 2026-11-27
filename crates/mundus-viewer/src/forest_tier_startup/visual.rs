@@ -1361,6 +1361,8 @@ fn extract_pipeline_view(
 }
 
 fn poll(mut products: ResMut<VisualForestProducts>, mut meshes: ResMut<Assets<Mesh>>) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.visual_workers").entered();
     let _span = bevy::log::info_span!("streaming.forest_visual.poll").entered();
     let products = &mut *products;
     products.reclaim_native_grant();

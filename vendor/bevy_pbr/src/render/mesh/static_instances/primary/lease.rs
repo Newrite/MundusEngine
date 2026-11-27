@@ -697,6 +697,8 @@ fn completed(
 }
 
 fn guard(main: &mut World, render: &mut World) {
+    #[cfg(feature = "trace")]
+    let _zone = tracing::info_span!("streaming.primary.guard").entered();
     let trial = main.resource::<Trial>();
     let trials = trial.eyes.clone();
     let promotions = trial.promotions.clone();

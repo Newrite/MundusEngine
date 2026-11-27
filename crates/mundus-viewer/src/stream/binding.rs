@@ -6,6 +6,12 @@ use crate::{geometry::MeshStream, texture::TextureView};
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(feature = "tracy")]
+pub(super) fn trace_spatial_groups() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MUNDUS_BINDING_SPATIAL_TRACY").as_deref() == Ok("1"))
+}
+
 #[derive(Default)]
 pub(super) struct BindingWakeups {
     slots: HashMap<usize, SlotBinding>,

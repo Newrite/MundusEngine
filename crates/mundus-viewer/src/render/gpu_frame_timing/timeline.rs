@@ -97,6 +97,8 @@ impl GameTimeline {
             game_after_last: at,
         });
         self.rows += 1;
+        #[cfg(feature = "tracy")]
+        trace_anchor("app", row.get(), at);
     }
 
     fn take_unextracted(&mut self) -> Option<Snapshot> {
@@ -198,6 +200,18 @@ fn game_first(mut game: ResMut<GameTimeline>) {
 fn game_after_last(route: Res<TerrainFlightRoute>, mut game: ResMut<GameTimeline>) {
     let at = game.clock.now();
     game.finish(route.recorded_rows(), route.recorded_at(), at);
+}
+
+#[cfg(feature = "tracy")]
+pub(super) fn trace_anchor(stage: &'static str, row: u64, cpu_ns: u64) {
+    if tracy_client::Client::is_connected()
+        && let Some(client) = tracy_client::Client::running()
+    {
+        client.message(
+            &format!("streaming.timeline stage={stage} row={row} cpu_ns={cpu_ns}"),
+            0,
+        );
+    }
 }
 
 pub(super) struct RenderTimeline {

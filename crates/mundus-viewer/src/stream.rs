@@ -550,16 +550,54 @@ struct MeshGroup {
 }
 
 #[derive(Default)]
+struct BindingTimings {
+    candidate_eligibility: Duration,
+    selection: Duration,
+}
+
+#[derive(Default)]
 struct BindingWork {
+    timings: Option<BindingTimings>,
+    #[cfg(feature = "tracy")]
+    trace_spatial_groups: bool,
     groups: usize,
     heading_groups: usize,
     hidden_color_groups: usize,
     radial_color_groups: usize,
     color_selections: usize,
     material_draws: usize,
+    spatial_lod_groups: usize,
+    spatial_candidates: usize,
+    spatial_material_checks: usize,
     spatial_draws: usize,
     shared_draws: usize,
     component_commands: usize,
+    detail_offers: usize,
+}
+
+impl BindingWork {
+    fn new(report_work: bool) -> Self {
+        Self {
+            timings: report_work.then(BindingTimings::default),
+            #[cfg(feature = "tracy")]
+            trace_spatial_groups: binding::trace_spatial_groups(),
+            ..Default::default()
+        }
+    }
+
+    fn begin_selection(&mut self, candidate_started: Option<Instant>) -> Option<Instant> {
+        let (timings, started) = self.timings.as_mut().zip(candidate_started)?;
+        let now = Instant::now();
+        timings.candidate_eligibility += now.duration_since(started);
+        Some(now)
+    }
+
+    fn finish_selection(&mut self, started: Option<Instant>, detail_offers: usize) {
+        if let Some((timings, started)) = self.timings.as_mut().zip(started) {
+            self.detail_offers += detail_offers;
+            timings.selection += started.elapsed();
+        }
+    }
 }
 
 struct RetiringSkins {
@@ -1828,7 +1866,7 @@ impl Stream {
         let mut draw_sets = 0;
         let mut changed_draw_sets = 0;
         let mut changed_bindings = 0;
-        let mut binding_work = BindingWork::default();
+        let mut binding_work = BindingWork::new(report_work);
         let mut skipped_draw_sets = 0;
         let mut trace_reservations = None;
         // Store the choices needed for this pass. Pages still own their
@@ -1839,6 +1877,9 @@ impl Stream {
             self.binding_wakeups
                 .collect(projected, geometry, materials, &mut self.slot_bindings);
         geometry.clear_binding_changes();
+        let draw_sets_started = report_work.then(Instant::now);
+        #[cfg(feature = "tracy")]
+        let draw_sets_span = info_span!("streaming.geometry.binding_draw_sets").entered();
         for (name, room) in &mut self.resident {
             let before = room.placements.mesh_binding_revision;
             let separate_main_color =
@@ -1931,22 +1972,40 @@ impl Stream {
                 }
             }
         }
+        #[cfg(feature = "tracy")]
+        drop(draw_sets_span);
+        let draw_sets_elapsed = draw_sets_started.map(|started| started.elapsed());
         self.slot_bindings.clear();
         if let Some(started) = work_started {
             let BindingWork {
+                timings,
                 groups,
                 heading_groups,
                 hidden_color_groups,
                 radial_color_groups,
                 color_selections: changed_color_lods,
                 material_draws,
+                spatial_lod_groups,
+                spatial_candidates,
+                spatial_material_checks,
                 spatial_draws,
                 shared_draws,
                 component_commands,
+                detail_offers,
+                ..
             } = binding_work;
+            let timings = timings.unwrap_or_default();
             debug!(target: "mundus_viewer::stream::binding_work", frame = projected.application_frame,
-                geometry_frame = geometry.frame(), slot_snapshots, draw_sets, skipped_draw_sets, groups, heading_groups, hidden_color_groups, radial_color_groups, changed_draw_sets, changed_bindings, changed_color_lods,
-                binding_us = started.elapsed().as_micros() as u64, material_draws, spatial_draws, shared_draws, component_commands,
+                geometry_frame = geometry.frame(), slot_snapshots,
+                candidate_draw_sets = draw_sets + skipped_draw_sets, draw_sets, skipped_draw_sets,
+                groups, heading_groups, hidden_color_groups, radial_color_groups, changed_draw_sets,
+                changed_bindings, changed_color_lods, detail_offers,
+                binding_us = started.elapsed().as_micros() as u64,
+                draw_sets_us = draw_sets_elapsed.unwrap_or_default().as_micros() as u64,
+                candidate_eligibility_us = timings.candidate_eligibility.as_micros() as u64,
+                selection_us = timings.selection.as_micros() as u64,
+                material_draws, spatial_lod_groups, spatial_candidates, spatial_material_checks,
+                spatial_draws, shared_draws, component_commands,
                 shared = visits.shared_binding_draws - before_visits.shared_binding_draws,
                 main_original = visits.main_original_binding_draws - before_visits.main_original_binding_draws,
                 main_residual = visits.main_residual_binding_draws - before_visits.main_residual_binding_draws,
@@ -2001,7 +2060,8 @@ impl Stream {
         let materials = self.placement_assets.lod_material_readiness(textures);
         let trace_visits = demand::trace_forest_visits() || projected.trace_footprint_enabled();
         let mut visits = projected.visits;
-        let mut work = BindingWork::default();
+        let report_work = bevy::log::tracing::enabled!(target: "mundus_viewer::stream::binding_work", bevy::log::Level::DEBUG);
+        let mut work = BindingWork::new(report_work);
         let mut trace_reservations = None;
         let mut rebound = 0;
         for &(owner, id) in released {
@@ -2060,6 +2120,8 @@ impl Stream {
         self.slot_bindings.clear();
         debug!(target: "mundus_viewer::stream::binding_work", frame = projected.application_frame,
             geometry_frame = geometry.frame(), released = released.len(), rebound, groups = work.groups,
+            spatial_lod_groups = work.spatial_lod_groups, spatial_candidates = work.spatial_candidates,
+            spatial_material_checks = work.spatial_material_checks, detail_offers = work.detail_offers,
             component_commands = work.component_commands, "restored main geometry pages");
         if let Some(trace) = &mut self.draw_lod_trace {
             trace.flush()?;
@@ -2566,6 +2628,7 @@ fn bind_draw_geometry(
     trace_visits: bool,
     visits: &mut ForestProjectionVisits,
 ) -> io::Result<bool> {
+    let candidate_started = work.timings.is_some().then(Instant::now);
     let coverage_changed = match (&room.forest_projection, residual) {
         (Some(old), Some((_, generation))) => old.as_ptr() != Arc::as_ptr(generation),
         (None, None) => false,
@@ -2584,10 +2647,12 @@ fn bind_draw_geometry(
     } else {
         None
     };
+    let selection_started = work.begin_selection(candidate_started);
     if matches!(reuse, Some(binding::PageBindingReuse::Current)) {
         for &(_, tier, savings) in &room.detail_offers {
             geometry.request_main_detail(tier, savings);
         }
+        work.finish_selection(selection_started, room.detail_offers.len());
         return Ok(false);
     }
     let previous = room.motion_binding.take();
@@ -3005,18 +3070,29 @@ fn bind_draw_geometry(
                 || color_ownership_changed
             {
                 #[cfg(feature = "tracy")]
-                let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
+                let _zone = work.trace_spatial_groups.then(|| {
+                    info_span!("streaming.geometry.spatial_draw_lod").entered()
+                });
                 let mut savings = 0u64;
                 let originals = &group.draws[..group.spatial_count];
                 let remaining = remaining.map_or(&[][..], |group| group.spatial());
                 let draws = if residual_only { remaining } else { originals };
+                // The published roster already identifies entirely ordinary groups.
+                let check_material_draws = group.spatial_material_draws != 0;
+                if work.timings.is_some() {
+                    work.spatial_lod_groups += 1;
+                    work.spatial_candidates += draws.len();
+                    if check_material_draws {
+                        work.spatial_material_checks += draws.len();
+                    }
+                }
                 let mut main_draws = remaining.iter().peekable();
                 for &draw in draws {
                     // Compare two existing ordered slices while visiting shared
                     // bindings. The primary consumer never searches a covered roster.
                     let primary =
                         residual.is_none() || main_draws.next_if(|&&next| next == draw).is_some();
-                    if room.material_lod_draws.contains_key(&draw) {
+                    if check_material_draws && room.material_lod_draws.contains_key(&draw) {
                         continue;
                     }
                     if trace_visits && shared {
@@ -3347,6 +3423,7 @@ fn bind_draw_geometry(
     for &(_, tier, savings) in &room.detail_offers {
         geometry.request_main_detail(tier, savings);
     }
+    work.finish_selection(selection_started, room.detail_offers.len());
     Ok(true)
 }
 
