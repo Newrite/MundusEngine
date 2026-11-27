@@ -14,20 +14,20 @@ For source draws currently covered by an authoritative regional cut, the main
 view accepts the cut's color readiness alongside the ordinary backing and
 independent shadow checks.
 
-A renderer-granted regional model can satisfy the primary eye before page
-reads when the authenticated packet accounts for every authored record in
-the packed cell. This uses the existing packet and shard identities. Pages
-with unaccounted records, independent shadow or reflected demand, and
-pages needed by the editor, same-space portals or ray environment retain
-ordinary admission. Withdrawing a grant returns the page to ordinary
-demand if the eye still requires it.
+A packed Game page may publish ordinary residual draws under its page root
+while an authenticated regional acquisition prepares. The v1 packed body is
+still read and validated in full. The worker uses canonical donor membership
+to omit donor indexing, batch preparation, and rendering resources. Planned
+coverage leads admission while work progresses. A current renderer grant
+authorizes readiness for the omitted section.
 
-In a packed Game room with no portal or ray demand, the visual product owner
-can lead stock admission. The placement scheduler gives an admitted, current
-regional request up to 250 ms to cover a fully represented cell. The page
-still participates in required coverage during this interval. A deadline,
-independent demand, or loss of product preparation returns it to ordinary
-admission. This uses the existing worker and render owners.
+When independent demand or a failed regional acquisition needs stock again,
+the same page owner prepares a donor-only section beneath the residual root.
+The old regional packet can hold the new draws out of main color while their
+mesh, material, model rows, and independent shadow passes prepare. A guarded
+routing successor adopts those draws with the same canonical coverage. The
+residual root and draw entities stay live throughout. Independent shadow,
+secondary view, Editor, and ray requirements can still require stock work.
 
 Editor pose edits keep authored page membership and picking ordinals stable.
 The worker reuses the live draw layout for moves within a forest leaf. Moving

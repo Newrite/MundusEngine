@@ -232,6 +232,7 @@ struct Root {
 struct Attachment {
     pending: PendingCut,
     authoritative: bool,
+    routing_only: bool,
     exclusive: AtomicBool,
     acknowledged: AtomicBool,
     report: Mutex<Option<SubmittedCut>>,
@@ -363,6 +364,14 @@ fn adopt_regional_successors(
                 models = ?next.pending.cut().models().iter().map(|model| model.node).collect::<Vec<_>>(),
                 "forest runtime adopted direct regional successor"
             );
+        }
+        if next.routing_only {
+            root.declared_stock = next.pending.cut().stock().iter().copied().collect();
+            for &entity in next.pending.cut().stock() {
+                if let Ok(mut entity) = commands.get_entity(entity) {
+                    entity.remove::<bevy::pbr::StaticMeshRegionalDonor>();
+                }
+            }
         }
         owner.nominate(&next.pending);
         owner.accept_authoritative(&next.pending, &stream);
@@ -1084,8 +1093,12 @@ fn refresh_eye(
         if root.installed.as_ref().is_some_and(|installed| {
             installed.authoritative && !installed.pending.cut().current(bindings.stream)
         }) {
-            cancel_regional_successor(root, view.cut.as_mut().unwrap(), commands);
-            refresh_stock(root, view, owner, bindings, frame, generation, commands);
+            if !root.successor.as_ref().is_some_and(|staged| {
+                staged.routing_only && staged.pending.cut().current(bindings.stream)
+            }) {
+                cancel_regional_successor(root, view.cut.as_mut().unwrap(), commands);
+                refresh_stock(root, view, owner, bindings, frame, generation, commands);
+            }
         }
         let Some(installed) = root.installed.as_ref() else {
             continue;
@@ -1125,7 +1138,11 @@ fn refresh_eye(
             || !clip_is_current
             || !any_visible
             || !in_reach
-            || !installed.pending.cut().current(bindings.stream)
+            || (!installed.pending.cut().current(bindings.stream)
+                && !(installed.pending.packet.coverage_frame().is_some()
+                    && installed.pending.cut().retains_routed_stock(
+                        bindings.stream, installed.pending.packet.generation(),
+                    )))
             || !installed.pending.cut().models().iter().all(|model| {
                 let clip = grazing.is_none() && !regional;
                 model_current(model, clip.then_some(&view.frustum), bindings)
@@ -1252,6 +1269,34 @@ fn refresh_stock(
         return None;
     }
     let mut pending = prepared.packet(next_serial(generation)?, true)?;
+    let incumbent = old.pending.packet.generation();
+    if old.pending.packet.coverage_frame().is_some()
+        && old.pending.cut().retains_routed_stock(bindings.stream, incumbent)
+    {
+        let request = view.intent(&pending.packet, frame);
+        if !view.cut.as_mut()?.request_regional_routing_successor(
+            root.key,
+            incumbent,
+            request,
+            CpuVisibilitySelection::new(prepared.stock().iter().copied()),
+        ) {
+            return None;
+        }
+        for &entity in prepared.stock() {
+            commands.entity(entity).insert_if_new(ManagedVisibilityCandidate);
+        }
+        root.successor = Some(Arc::new(Attachment {
+            pending,
+            authoritative: true,
+            routing_only: true,
+            exclusive: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            report: Mutex::new(None),
+            stock_gate: old.stock_gate.as_ref().map(|_| Mutex::default()),
+            grazing: None,
+        }));
+        return Some(());
+    }
     if !pending
         .packet
         .continue_authoritative_aliases(&old.pending.packet)
@@ -1280,6 +1325,7 @@ fn refresh_stock(
     root.installed = Some(Arc::new(Attachment {
         pending,
         authoritative: true,
+        routing_only: false,
         exclusive: AtomicBool::new(true),
         acknowledged: AtomicBool::new(false),
         report: Mutex::new(None),
@@ -1310,6 +1356,16 @@ fn select_eye(
     for root in eye.roots.values_mut() {
         // Pending coverage must be nominated from this frame's own view.
         root.incoming = None;
+        if let Some(staged) = &root.successor
+            && staged.routing_only
+            && staged.pending.cut().current(bindings.stream)
+            && {
+                let intent = view.intent(&staged.pending.packet, frame);
+                view.cut.as_mut().unwrap().request_regional_successor(root.key, intent)
+            }
+        {
+            continue;
+        }
         let Some((footprint, basis)) = root
             .canonical
             .as_ref()
@@ -1637,6 +1693,7 @@ fn install_one(
                 root.successor = Some(Arc::new(Attachment {
                     pending,
                     authoritative: true,
+                    routing_only: false,
                     exclusive: AtomicBool::new(false),
                     acknowledged: AtomicBool::new(false),
                     report: Mutex::new(None),
@@ -1745,6 +1802,7 @@ fn install_one(
         root.installed = Some(Arc::new(Attachment {
             pending,
             authoritative,
+            routing_only: false,
             exclusive: AtomicBool::new(false),
             acknowledged: AtomicBool::new(false),
             report: Mutex::new(None),

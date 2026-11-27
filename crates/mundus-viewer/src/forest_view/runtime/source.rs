@@ -814,12 +814,24 @@ pub(super) struct SourceRoster {
 }
 
 impl SourceRoster {
-    pub(super) fn complete_packed_cells(&self) -> impl Iterator<Item = HlodNode> + '_ {
+    pub(super) fn packed_donor_coverage(
+        &self,
+    ) -> impl Iterator<Item = (HlodNode, bool, crate::stream::forest_source::PackedForestCoverage)> + '_ {
         self.sections.iter().filter_map(|section| {
+            (section.coverage == ForestSourceCoverage::Parent).then_some(())?;
             let partition = &section.proof.partition;
-            (section.coverage == ForestSourceCoverage::Parent
-                && partition.covers_complete_packed_cell())
-            .then_some(partition.parent)
+            Some((partition.parent, partition.covers_complete_packed_cell(), partition.packed_coverage()?))
+        })
+    }
+
+    pub(super) fn retains_routed_stock(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        incumbent: std::num::NonZeroU64,
+    ) -> bool {
+        self.packed && self.sections.iter().all(|section| {
+            section.proof.partition.retains_routed_stock(stream, request, incumbent)
         })
     }
 

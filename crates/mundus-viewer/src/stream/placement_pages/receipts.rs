@@ -278,6 +278,7 @@ pub(super) fn record_publication(
     id: PlacementPageId,
     receipt: Request,
     draws: &PlacementDraws,
+    section: &str,
 ) {
     let mesh_ids: Vec<_> = draws
         .mesh_groups
@@ -290,7 +291,7 @@ pub(super) fn record_publication(
         .map(|&slot| &index.0.textures[slot].id)
         .collect();
     debug!(target: "mundus_viewer::placement_page_receipts",
-        ticket = receipt.ticket, %space, ?id, root = ?draws.root,
+        ticket = receipt.ticket, %space, ?id, root = ?draws.root, section,
         mesh_placements = draws.mesh_placements.len(), render_entities = draws.assets.len(),
         batches = draws.static_draws.counts.len(),
         model_rows = draws.static_draws.counts.iter().copied().map(u64::from).sum::<u64>(),
