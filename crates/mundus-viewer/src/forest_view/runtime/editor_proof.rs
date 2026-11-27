@@ -27,9 +27,9 @@ enum Phase {
 }
 
 struct Receipt {
+    node: HlodNode,
     product: [u8; 32],
     pose: Pose,
-    request: HlodRequest,
 }
 
 #[derive(Resource)]
@@ -38,7 +38,7 @@ struct Proof {
     phase: Phase,
     initial: Option<Receipt>,
     moved: Option<Receipt>,
-    prior_sequence: Option<u64>,
+    prior_request: Option<HlodRequest>,
 }
 
 pub(super) fn install(app: &mut App) {
@@ -62,7 +62,7 @@ pub(super) fn install(app: &mut App) {
         phase: Phase::Baseline,
         initial: None,
         moved: None,
-        prior_sequence: None,
+        prior_request: None,
     })
     .add_systems(Update, advance.after(crate::editor::poll_hlod));
 }
@@ -78,25 +78,65 @@ fn advance(
     mut exit: MessageWriter<AppExit>,
 ) {
     let Some(mut editor) = editor else { return };
+    let fixtures = &proof.fixture;
+    let Some(scene) = editor.world.scene(&fixtures.space) else {
+        return;
+    };
+    let Some(placement) = scene.placements.iter().find(|p| p.id == fixtures.placement) else {
+        error!(phase = ?proof.phase, placement = %fixtures.placement, "visual forest editor placement is missing");
+        exit.write(AppExit::error());
+        return;
+    };
+    let pose = placement.pose;
+    let scene_generation = editor.world.scene_revision(&fixtures.space);
+    let prior = match proof.phase {
+        Phase::Baseline => None,
+        Phase::Moved | Phase::Undone => proof.initial.as_ref(),
+        Phase::Redone => proof.moved.as_ref(),
+    };
+    let valid_history = match proof.phase {
+        Phase::Baseline => pose.translation != fixtures.translation,
+        _ => prior.is_some_and(|prior| {
+            let mut expected = prior.pose;
+            if matches!(proof.phase, Phase::Moved) {
+                expected.translation = fixtures.translation;
+            }
+            pose == expected
+        }),
+    };
+    if !valid_history
+        || proof
+            .prior_request
+            .is_some_and(|prior| scene_generation <= prior.source_generation)
+    {
+        error!(phase = ?proof.phase, ?pose, scene_generation, "visual forest editor state differs from pose history");
+        exit.write(AppExit::error());
+        return;
+    }
+
     let Some(source) = editor.current_canopy() else {
         return;
     };
     let request = source.request;
     if proof
-        .prior_sequence
-        .is_some_and(|prior| request.sequence <= prior)
+        .prior_request
+        .is_some_and(|prior| request.sequence <= prior.sequence)
     {
         return;
     }
-    let fixtures = &proof.fixture;
-    let Some(placement) = editor
-        .world
-        .scene(&fixtures.space)
-        .and_then(|scene| scene.placements.iter().find(|p| p.id == fixtures.placement))
-    else {
+    if request.source_generation != scene_generation {
+        error!(phase = ?proof.phase, ?request, scene_generation, "visual forest editor request differs from current scene generation");
+        exit.write(AppExit::error());
         return;
+    }
+
+    // A different ready tier can cover the correct pose while the previously
+    // submitted product is being selected again.
+    let expected_product = match proof.phase {
+        Phase::Undone | Phase::Redone => prior,
+        _ => None,
     };
-    let pose = placement.pose;
+    let record_preferred_product = matches!(proof.phase, Phase::Baseline | Phase::Moved);
     let [x, _, z] = pose.translation;
     let active = runtime.active_cuts().find_map(|cut| {
         let applied = cut.completed_frame()?;
@@ -111,7 +151,13 @@ fn advance(
         cut.cut().models().iter().find_map(|model| {
             let product = model.regional_product()?;
             let node = HlodNode::from_world_xz(model.node.level(), [x, z]).ok()?;
-            if model.node != node || !product.current() {
+            if model.node != node
+                || !product.current()
+                || (record_preferred_product && cut.cut().frontier().is_coarse_fallback(node))
+                || expected_product.is_some_and(|prior| {
+                    prior.node != model.node || prior.product != product.identity
+                })
+            {
                 return None;
             }
             let covered = editor
@@ -135,10 +181,8 @@ fn advance(
                             };
                             let packet = slab.packet();
                             (run.rows.start as usize..run.rows.end as usize).any(|row| {
-                                let actual = packet.poses()[row];
                                 packet.members()[row].id == fixtures.placement
-                                    && actual.translation == pose.translation
-                                    && actual.rotation == pose.rotation
+                                    && packet.poses()[row] == pose
                             })
                         })
                 })
@@ -150,25 +194,8 @@ fn advance(
         return;
     };
     let id = product.identity;
-    let same = |prior: &Receipt| {
-        prior.product == id
-            && prior.pose.translation == pose.translation
-            && prior.pose.rotation == pose.rotation
-            && prior.request.source_generation < request.source_generation
-    };
-    let valid = match proof.phase {
-        Phase::Baseline => pose.translation != proof.fixture.translation,
-        Phase::Moved => proof.initial.as_ref().is_some_and(|initial| {
-            initial.product != id
-                && pose.translation == proof.fixture.translation
-                && pose.rotation == initial.pose.rotation
-                && initial.request.source_generation < request.source_generation
-        }),
-        Phase::Undone => proof.initial.as_ref().is_some_and(same),
-        Phase::Redone => proof.moved.as_ref().is_some_and(same),
-    };
-    if !valid {
-        error!(phase = ?proof.phase, ?pose, ?request, "visual forest editor receipt differs from pose history");
+    if matches!(proof.phase, Phase::Moved) && prior.is_some_and(|prior| prior.product == id) {
+        error!(phase = ?proof.phase, ?pose, ?request, "visual forest editor receipt reused the product at the old pose");
         exit.write(AppExit::error());
         return;
     }
@@ -177,11 +204,11 @@ fn advance(
         product = %blake3::Hash::from_bytes(id).to_hex(), source_rows = product.source_rows,
         indices = %product.index_count, pose = ?pose.translation, "visual forest editor proof",
     );
-    proof.prior_sequence = Some(request.sequence);
+    proof.prior_request = Some(request);
     let receipt = Receipt {
+        node,
         product: id,
         pose,
-        request,
     };
     let changed = match proof.phase {
         Phase::Baseline => {

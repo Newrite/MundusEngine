@@ -35,10 +35,7 @@ use crate::{
     forest_spatial::ForestTierScope,
     forest_tier_startup::CurrentForestTiers,
     geometry::MeshStream,
-    stream::{
-        Stream,
-        forest_source::{ForestSourceDraw, ForestSourceInput},
-    },
+    stream::{Stream, forest_source::ForestSourceDraw},
     texture::TextureStream,
 };
 
@@ -187,34 +184,51 @@ impl ForestRuntime {
 
     /// Stage only an incoming complete CPU/runtime frontier. On pending work
     /// the previous applied cut remains intact in its own independently pinned
-    /// slot. The caller can advance a union of demand one proof at a time.
+    /// slot. Renew installed stock rosters before evaluating their physical handoff.
     pub(super) fn prepare_sources<'a>(
         &mut self,
-        incoming: impl IntoIterator<Item = &'a ForestFrontier<PreparedMember>>,
+        incoming: impl IntoIterator<Item = (&'a ForestFrontier<PreparedMember>, bool)>,
         directional: impl IntoIterator<Item = HlodNode>,
         shadow_leads: BTreeSet<HlodNode>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
     ) -> SourceProgress {
         let mut preferred = BTreeSet::new();
-        for frontier in incoming {
+        let mut packed = BTreeSet::new();
+        let can_prepare_packed = stream.can_prepare_packed_forest_stock(tiers.source);
+        for (frontier, allow_absent) in incoming {
             if !same_tiers(frontier.scope(), tiers) {
                 continue;
             }
             let Some(shape) = SourceShape::current(frontier, tiers) else {
                 continue;
             };
-            preferred.extend(shape.requests());
+            if allow_absent && can_prepare_packed && has_regional_models(frontier) {
+                packed.extend(shape.requests());
+            } else {
+                preferred.extend(shape.requests());
+            }
         }
         let mut requested = preferred.clone();
         requested.extend(directional);
-        if !requested.is_empty() {
-            for cut in self.active.values() {
-                self.source.share(&cut.cut.roster);
-            }
+        let mut installed = BTreeMap::new();
+        for cut in self
+            .active
+            .values()
+            .filter(|cut| same_tiers(cut.cut.scope(), tiers))
+        {
+            self.source.share(&cut.cut.roster);
+            cut.cut.roster.retain_packed(&mut installed);
         }
-        self.source
-            .advance(&requested, &shadow_leads, &preferred, tiers, stream)
+        self.source.advance(
+            &requested,
+            &shadow_leads,
+            &preferred,
+            &packed,
+            &installed,
+            tiers,
+            stream,
+        )
     }
 
     pub(super) fn compose(
@@ -229,12 +243,7 @@ impl ForestRuntime {
             return None;
         }
         let shape = SourceShape::current(&incoming, tiers)?;
-        let has_regional = incoming.entries().iter().any(|entry| {
-            matches!(entry, ForestFrontierEntry::Drawable(draw)
-                if matches!(&*draw.token, PreparedMember::Proxy(models)
-                    if models.iter().any(|model| model.regional_product().is_some())))
-        });
-        let roster = if allow_absent_stock && has_regional {
+        let roster = if allow_absent_stock && has_regional_models(&incoming) {
             self.source.regional_roster(&shape, basis, stream, tiers)?
         } else {
             self.source.roster(&shape, basis, stream, tiers.request)?
@@ -258,17 +267,9 @@ impl ForestRuntime {
         ) {
             return None;
         }
-        let roster = self.source.refresh_packed_roster(
-            &old.roster,
-            basis,
-            stream,
-            ForestSourceInput {
-                source: &source,
-                authority: scope.authority,
-                request: scope.request,
-                bases: old.roster.packed_bases()?,
-            },
-        )?;
+        let roster =
+            self.source
+                .refresh_packed_roster(&old.roster, basis, stream, scope.request)?;
         Some(Arc::new(PreparedCut {
             frontier: old.frontier.clone(),
             source: old.source.clone(),
@@ -279,7 +280,7 @@ impl ForestRuntime {
         }))
     }
 
-    pub(super) fn admit_source(&mut self, completed: CompletedProof, stream: &mut Stream) -> bool {
+    pub(super) fn admit_source(&mut self, completed: CompletedProof, stream: &Stream) -> bool {
         self.source.publish(completed, stream)
     }
 
@@ -351,6 +352,14 @@ impl ForestRuntime {
             self.active.remove(&address);
         }
     }
+}
+
+fn has_regional_models(frontier: &ForestFrontier<PreparedMember>) -> bool {
+    frontier.entries().iter().any(|entry| {
+        matches!(entry, ForestFrontierEntry::Drawable(draw)
+            if matches!(&*draw.token, PreparedMember::Proxy(models)
+                if models.iter().any(|model| model.regional_product().is_some())))
+    })
 }
 
 fn same_tiers(scope: ForestFrontierScope, tiers: &CurrentForestTiers<'_>) -> bool {

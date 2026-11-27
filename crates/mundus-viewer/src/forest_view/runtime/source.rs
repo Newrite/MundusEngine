@@ -8,25 +8,24 @@ use std::{
 };
 
 use bevy::{
-    camera::primitives::{Aabb, Frustum},
+    camera::primitives::Frustum,
     pbr::{StaticMeshCanonicalRows, StaticMeshStockCoverage, StaticMeshStockRoster},
     prelude::*,
 };
 use mundus_world::{
     PlacementPageId,
-    hlod::{
-        HlodLevel, HlodNode, HlodRequest, donors::geometry::GroupPlacementBases,
-        node_packet::tier::NodeTierSlab,
-    },
+    hlod::{HlodLevel, HlodNode, HlodRequest, node_packet::tier::NodeTierSlab},
 };
 
 use crate::{
     forest_tier_startup::CurrentForestTiers,
+    frame_budget::FrameBudget,
     stream::{
         Stream,
         forest_source::{
             ForestSourceCoverage, ForestSourceDraw, ForestSourceDrawAddress, ForestSourceInput,
             ForestSourcePartition, ForestSourcePartitionBuild, ForestSourceStep,
+            outside_stock_view,
         },
     },
 };
@@ -37,6 +36,8 @@ use super::{
 };
 
 const ALL_LEAVES: u8 = 0b1111;
+const SOURCE_PROOF_BUDGET: Duration = Duration::from_micros(400);
+const MAX_SOURCE_STEPS: usize = 16;
 
 pub(super) struct SourceShape {
     slabs: BTreeMap<HlodNode, (ForestSourceCoverage, Vec<Range<u32>>)>,
@@ -194,14 +195,18 @@ fn intersection_rows(draw: &[Range<u32>], selection: &[Range<u32>]) -> u64 {
 #[derive(Default)]
 pub(super) struct SourceProofs {
     ready: BTreeMap<HlodNode, Arc<Proof>>,
-    paused: BTreeMap<HlodNode, Instant>,
-    building: Option<(
-        HlodNode,
-        Arc<NodeTierSlab>,
-        ForestSourcePartitionBuild,
-        Instant,
-    )>,
+    packed: BTreeMap<HlodNode, Arc<Proof>>,
+    paused: BTreeMap<(HlodNode, bool), Instant>,
+    building: [Option<SourceBuild>; 2],
+    prefer_packed: bool,
     trace: Option<Mutex<BTreeMap<HlodNode, SourceGate>>>,
+}
+
+struct SourceBuild {
+    node: HlodNode,
+    slab: Arc<NodeTierSlab>,
+    work: ForestSourcePartitionBuild,
+    last_progress: Instant,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -232,33 +237,6 @@ impl Proof {
     fn current(&self, stream: &Stream, request: HlodRequest) -> bool {
         self.partition.is_current(stream, request)
     }
-
-    fn packed(
-        stream: &Stream,
-        input: ForestSourceInput<'_>,
-        slab: Arc<NodeTierSlab>,
-        max_rows: usize,
-    ) -> Option<Arc<Self>> {
-        let request = input.request;
-        let mut build = stream
-            .begin_packed_forest_stock(input, slab.packet_arc().clone(), max_rows)
-            .ok()?;
-        loop {
-            match build.advance(stream, request, max_rows).ok()? {
-                ForestSourceStep::More => {}
-                ForestSourceStep::Ready => break,
-                _ => return None,
-            }
-        }
-        let report = build.finish(stream, request).ok()?;
-        let partition = Arc::new(report.partition?);
-        let reservation = stream.retain_forest_host(report.census.retained_bytes as u64)?;
-        Some(Arc::new(Self {
-            slab,
-            partition,
-            _reservation: reservation,
-        }))
-    }
 }
 
 pub(in crate::forest_view) enum SourceProgress {
@@ -274,6 +252,7 @@ pub(in crate::forest_view) struct CompletedProof {
     slab: Arc<NodeTierSlab>,
     partition: ForestSourcePartition,
     retained_bytes: u64,
+    packed: bool,
 }
 
 impl CompletedProof {
@@ -306,123 +285,224 @@ impl SourceProofs {
     pub(super) fn share(&mut self, roster: &SourceRoster) {
         for section in &roster.sections {
             let proof = &section.proof;
-            if proof.partition.is_packed_stock() && !proof.partition.packed_stock_complete() {
-                continue;
+            let node = proof.slab.packet().parent();
+            if proof.partition.is_packed_stock() {
+                self.packed.entry(node).or_insert_with(|| proof.clone());
+                if !proof.partition.packed_stock_complete() {
+                    continue;
+                }
             }
-            self.ready
-                .entry(proof.slab.packet().parent())
-                .or_insert_with(|| proof.clone());
+            self.ready.entry(node).or_insert_with(|| proof.clone());
         }
     }
 
-    /// Spend at most one existing bounded source-shard step. Skip a stalled
-    /// candidate for a short retry interval so independent roots can finish.
+    /// Advance all consumers under the same allowance. A published shard is
+    /// indivisible, so its existing row grant still bounds one overrun.
     pub(super) fn advance(
         &mut self,
         requested: &BTreeSet<HlodNode>,
         shadow_leads: &BTreeSet<HlodNode>,
         preferred: &BTreeSet<HlodNode>,
+        packed: &BTreeSet<HlodNode>,
+        installed: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
     ) -> SourceProgress {
-        use SourceProgress::{Complete, MixedOrUnavailable, Waiting};
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.forest.source_proof_step").entered();
         let now = Instant::now();
+        let wanted = |node: &HlodNode| {
+            packed.contains(node) || requested.contains(node) || installed.contains_key(node)
+        };
         if let Some(trace) = &mut self.trace {
-            trace
-                .get_mut()
-                .unwrap()
-                .retain(|node, _| requested.contains(node));
+            trace.get_mut().unwrap().retain(|node, _| wanted(node));
         }
         self.paused
-            .retain(|key, until| requested.contains(key) && *until > now);
+            .retain(|(node, _), until| wanted(node) && *until > now);
         let matches = |node: &HlodNode, old: &NodeTierSlab| {
-            requested.contains(node)
+            wanted(node)
                 && tiers
                     .slabs
                     .get(node)
+                    .or_else(|| installed.get(node))
                     .is_some_and(|current| current.receipt() == old.receipt())
         };
         self.ready.retain(|node, proof| {
             matches(node, &proof.slab) && proof.current(stream, tiers.request)
         });
-        if self
-            .building
-            .as_ref()
-            .is_some_and(|(node, slab, _, _)| !matches(node, slab))
-        {
-            self.building = None;
+        self.packed.retain(|node, proof| {
+            matches(node, &proof.slab) && proof.current(stream, tiers.request)
+        });
+        for build in &mut self.building {
+            if build
+                .as_ref()
+                .is_some_and(|job| !matches(&job.node, &job.slab))
+            {
+                *build = None;
+            }
         }
-        if let Some((key, _, work, since)) = &mut self.building {
-            let node = *key;
-            return match work.advance(stream, tiers.request, tiers.max_rows) {
-                Ok(ForestSourceStep::More) => {
-                    *since = now;
-                    SourceProgress::Advanced(node)
-                }
-                Ok(ForestSourceStep::WaitingForPage(page)) => {
-                    let stalled = now.duration_since(*since) > Duration::from_millis(250);
-                    self.gate(node, SourceGate::PagePending(page));
-                    if stalled {
-                        self.pause(node, now);
-                    }
-                    SourceProgress::PagePending(node, page)
-                }
-                Ok(ForestSourceStep::Ready) => {
-                    let (_, slab, work, _) = self.building.take().expect("advanced source proof");
-                    let finished = work.finish(stream, tiers.request).ok().and_then(|report| {
-                        if report.census.mixed_draws != 0 {
-                            self.gate(
-                                node,
-                                SourceGate::MixedSource {
-                                    draws: report.census.mixed_draws,
-                                    rows: report.census.mixed_rows,
-                                },
-                            );
-                        }
-                        let partition = report.partition?;
-                        (report.census.mixed_draws == 0
-                            && report.census.whole_rows == slab.receipt().rows as usize
-                            && report.census.whole_draws != 0)
-                            .then(|| CompletedProof {
-                                slab,
-                                partition,
-                                retained_bytes: report.census.retained_bytes as u64,
+        let mut budget = FrameBudget::new(SOURCE_PROOF_BUDGET, Instant::now);
+        let mut strict_progress = None;
+        let prefer_packed = self.prefer_packed;
+        self.prefer_packed = !prefer_packed;
+        for _ in 0..MAX_SOURCE_STEPS {
+            let Some((is_packed, progress)) = budget.run(|| {
+                let strict_node = || {
+                    self.building[0].as_ref().map(|job| job.node).or_else(|| {
+                        shadow_leads
+                            .iter()
+                            .chain(preferred)
+                            .chain(requested)
+                            .copied()
+                            .find(|&node| {
+                                !self.ready.contains_key(&node)
+                                    && !self.paused.contains_key(&(node, false))
                             })
-                    });
-                    finished.map_or_else(
-                        || {
-                            self.pause(node, now);
-                            MixedOrUnavailable
-                        },
-                        SourceProgress::Prepared,
-                    )
+                    })
+                };
+                let packed_node = || {
+                    self.building[1].as_ref().map(|job| job.node).or_else(|| {
+                        installed.keys().chain(packed).copied().find(|&node| {
+                            !self.ready.contains_key(&node)
+                                && !self.packed.contains_key(&node)
+                                && !self.paused.contains_key(&(node, true))
+                        })
+                    })
+                };
+                let strict = || {
+                    strict_progress
+                        .is_none()
+                        .then(strict_node)
+                        .flatten()
+                        .map(|node| (node, false))
+                };
+                let packed_job = || packed_node().map(|node| (node, true));
+                let (node, is_packed) = if prefer_packed {
+                    packed_job().or_else(strict)
+                } else {
+                    strict().or_else(packed_job)
+                }?;
+                let lane = usize::from(is_packed);
+                if self.building[lane].is_none() {
+                    let slab = tiers
+                        .slabs
+                        .get(&node)
+                        .or_else(|| is_packed.then(|| installed.get(&node)).flatten());
+                    if !self.begin(node, is_packed, slab, tiers, stream, now) {
+                        return Some((is_packed, SourceProgress::MixedOrUnavailable));
+                    }
                 }
-                Ok(ForestSourceStep::NeedsRows(rows)) => {
-                    self.gate(node, SourceGate::RowGrant(rows));
-                    self.pause(node, now);
-                    MixedOrUnavailable
-                }
-                Err(_) => {
-                    self.gate(node, SourceGate::Invalid);
-                    self.pause(node, now);
-                    MixedOrUnavailable
-                }
+                let progress = match self.step(is_packed, tiers, stream, now) {
+                    SourceProgress::Prepared(proof) if is_packed => {
+                        self.publish(proof, stream);
+                        SourceProgress::Advanced(node)
+                    }
+                    progress => progress,
+                };
+                Some((is_packed, progress))
+            }) else {
+                break;
             };
+            if !is_packed {
+                strict_progress = Some(progress);
+            }
         }
-        let Some(&node) = shadow_leads
-            .iter()
-            .chain(preferred)
-            .chain(requested)
-            .find(|node| !self.ready.contains_key(node) && !self.paused.contains_key(node))
-        else {
-            return if requested.len() == self.ready.len() {
-                Complete
-            } else {
-                Waiting
-            };
-        };
-        let Some(slab) = tiers.slabs.get(&node) else {
-            return MixedOrUnavailable;
+        if let Some(progress) = strict_progress {
+            return progress;
+        }
+        if requested.iter().all(|node| self.ready.contains_key(node))
+            && packed
+                .iter()
+                .all(|node| self.ready.contains_key(node) || self.packed.contains_key(node))
+        {
+            SourceProgress::Complete
+        } else {
+            SourceProgress::Waiting
+        }
+    }
+
+    fn step(
+        &mut self,
+        is_packed: bool,
+        tiers: &CurrentForestTiers<'_>,
+        stream: &Stream,
+        now: Instant,
+    ) -> SourceProgress {
+        use SourceProgress::MixedOrUnavailable;
+        let lane = usize::from(is_packed);
+        let job = self.building[lane].as_mut().expect("selected source proof");
+        let node = job.node;
+        match job.work.advance(stream, tiers.request, tiers.max_rows) {
+            Ok(ForestSourceStep::More) => {
+                job.last_progress = now;
+                SourceProgress::Advanced(node)
+            }
+            Ok(ForestSourceStep::WaitingForPage(page)) => {
+                let stalled = now.duration_since(job.last_progress) > Duration::from_millis(250);
+                self.gate(node, SourceGate::PagePending(page));
+                if stalled {
+                    self.pause(node, is_packed, now);
+                }
+                SourceProgress::PagePending(node, page)
+            }
+            Ok(ForestSourceStep::Ready) => {
+                let SourceBuild { slab, work, .. } =
+                    self.building[lane].take().expect("advanced source proof");
+                let finished = work.finish(stream, tiers.request).ok().and_then(|report| {
+                    if report.census.mixed_draws != 0 {
+                        self.gate(
+                            node,
+                            SourceGate::MixedSource {
+                                draws: report.census.mixed_draws,
+                                rows: report.census.mixed_rows,
+                            },
+                        );
+                    }
+                    let partition = report.partition?;
+                    (report.census.mixed_draws == 0
+                        && (is_packed
+                            || (report.census.whole_rows == slab.receipt().rows as usize
+                                && report.census.whole_draws != 0)))
+                        .then(|| CompletedProof {
+                            slab,
+                            partition,
+                            retained_bytes: report.census.retained_bytes as u64,
+                            packed: is_packed,
+                        })
+                });
+                finished.map_or_else(
+                    || {
+                        self.pause(node, is_packed, now);
+                        MixedOrUnavailable
+                    },
+                    SourceProgress::Prepared,
+                )
+            }
+            Ok(ForestSourceStep::NeedsRows(rows)) => {
+                self.gate(node, SourceGate::RowGrant(rows));
+                self.pause(node, is_packed, now);
+                MixedOrUnavailable
+            }
+            Err(_) => {
+                self.gate(node, SourceGate::Invalid);
+                self.pause(node, is_packed, now);
+                MixedOrUnavailable
+            }
+        }
+    }
+
+    fn begin(
+        &mut self,
+        node: HlodNode,
+        is_packed: bool,
+        slab: Option<&Arc<NodeTierSlab>>,
+        tiers: &CurrentForestTiers<'_>,
+        stream: &Stream,
+        now: Instant,
+    ) -> bool {
+        let Some(slab) = slab else {
+            self.pause(node, is_packed, now);
+            return false;
         };
         let input = ForestSourceInput {
             source: tiers.source,
@@ -430,26 +510,38 @@ impl SourceProofs {
             request: tiers.request,
             bases: tiers.bases,
         };
-        let Ok(build) = stream.begin_forest_source_partition(
-            input,
-            slab.packet_arc().clone(),
-            ForestSourceCoverage::Parent,
-            tiers.max_rows,
-        ) else {
-            self.gate(node, SourceGate::Invalid);
-            self.pause(node, now);
-            return MixedOrUnavailable;
+        let packet = slab.packet_arc().clone();
+        let build = if is_packed {
+            stream.begin_packed_forest_stock(input, packet, tiers.max_rows)
+        } else {
+            stream.begin_forest_source_partition(
+                input,
+                packet,
+                ForestSourceCoverage::Parent,
+                tiers.max_rows,
+            )
         };
-        self.building = Some((node, slab.clone(), build.with_canonical_rows(), now));
-        SourceProgress::Advanced(node)
+        let Ok(build) = build else {
+            self.gate(node, SourceGate::Invalid);
+            self.pause(node, is_packed, now);
+            return false;
+        };
+        self.building[usize::from(is_packed)] = Some(SourceBuild {
+            node,
+            slab: slab.clone(),
+            work: build.with_canonical_rows(),
+            last_progress: now,
+        });
+        true
     }
 
-    fn pause(&mut self, node: HlodNode, now: Instant) {
-        self.building = None;
-        self.paused.insert(node, now + Duration::from_secs(1));
+    fn pause(&mut self, node: HlodNode, packed: bool, now: Instant) {
+        self.building[usize::from(packed)] = None;
+        self.paused
+            .insert((node, packed), now + Duration::from_secs(1));
     }
 
-    pub(super) fn publish(&mut self, completed: CompletedProof, stream: &mut Stream) -> bool {
+    pub(super) fn publish(&mut self, completed: CompletedProof, stream: &Stream) -> bool {
         if !completed
             .partition
             .is_current(stream, completed.slab.packet().request())
@@ -459,17 +551,20 @@ impl SourceProofs {
         let node = completed.slab.packet().parent();
         let Some(reservation) = stream.retain_forest_host(completed.retained_bytes) else {
             self.gate(node, SourceGate::Reservation(completed.retained_bytes));
-            self.pause(node, Instant::now());
+            self.pause(node, completed.packed, Instant::now());
             return false;
         };
-        self.ready.insert(
-            node,
-            Arc::new(Proof {
-                slab: completed.slab,
-                partition: Arc::new(completed.partition),
-                _reservation: reservation,
-            }),
-        );
+        let proof = Arc::new(Proof {
+            slab: completed.slab,
+            partition: Arc::new(completed.partition),
+            _reservation: reservation,
+        });
+        if completed.packed {
+            self.packed.insert(node, proof.clone());
+        }
+        if !completed.packed || proof.partition.packed_stock_complete() {
+            self.ready.insert(node, proof);
+        }
         self.gate(node, SourceGate::Ready);
         true
     }
@@ -494,32 +589,10 @@ impl SourceProofs {
         tiers: &CurrentForestTiers<'_>,
     ) -> Option<SourceRoster> {
         let mut roster = self.roster_inner(shape, basis, stream, tiers.request, |node| {
-            self.ready
-                .get(&node)
-                .filter(|proof| proof.current(stream, tiers.request))
-                .cloned()
-                .or_else(|| {
-                    let slab = tiers.slabs.get(&node)?;
-                    Proof::packed(
-                        stream,
-                        ForestSourceInput {
-                            source: tiers.source,
-                            authority: tiers.authority,
-                            request: tiers.request,
-                            bases: tiers.bases,
-                        },
-                        slab.clone(),
-                        tiers.max_rows,
-                    )
-                })
+            let slab = tiers.slabs.get(&node)?;
+            self.regional_proof(node, slab, stream, tiers.request)
         })?;
-        if roster
-            .sections
-            .iter()
-            .any(|section| section.proof.partition.is_packed_stock())
-        {
-            roster.packed = Some((tiers.bases.clone(), tiers.max_rows));
-        }
+        roster.packed = stream.can_prepare_packed_forest_stock(tiers.source);
         Some(roster)
     }
 
@@ -528,15 +601,14 @@ impl SourceProofs {
         old: &SourceRoster,
         basis: &CanonicalSlabs,
         stream: &Stream,
-        input: ForestSourceInput<'_>,
+        request: HlodRequest,
     ) -> Option<SourceRoster> {
-        let (bases, max_rows) = old.packed.as_ref()?;
-        if !old.sections.iter().all(|section| {
-            section
-                .proof
-                .partition
-                .source_is_current(stream, input.request)
-        }) {
+        if !old.packed
+            || !old
+                .sections
+                .iter()
+                .all(|section| section.proof.partition.source_is_current(stream, request))
+        {
             return None;
         }
         let shape = SourceShape {
@@ -552,28 +624,33 @@ impl SourceProofs {
                 .collect(),
             covered_rows: old.covered_rows,
         };
-        let mut roster = self.roster_inner(&shape, basis, stream, input.request, |node| {
+        let mut roster = self.roster_inner(&shape, basis, stream, request, |node| {
             let section = old
                 .sections
                 .iter()
                 .find(|section| section.proof.slab.packet().parent() == node)?;
-            if section.proof.current(stream, input.request) {
+            if section.proof.current(stream, request) {
                 return Some(section.proof.clone());
             }
-            Proof::packed(
-                stream,
-                ForestSourceInput {
-                    source: input.source,
-                    authority: input.authority,
-                    request: input.request,
-                    bases,
-                },
-                section.proof.slab.clone(),
-                *max_rows,
-            )
+            self.regional_proof(node, &section.proof.slab, stream, request)
         })?;
-        roster.packed = old.packed.clone();
+        roster.packed = true;
         Some(roster)
+    }
+
+    fn regional_proof(
+        &self,
+        node: HlodNode,
+        slab: &NodeTierSlab,
+        stream: &Stream,
+        request: HlodRequest,
+    ) -> Option<Arc<Proof>> {
+        self.ready
+            .get(&node)
+            .into_iter()
+            .chain(self.packed.get(&node))
+            .find(|proof| proof.slab.receipt() == slab.receipt() && proof.current(stream, request))
+            .cloned()
     }
 
     fn roster_inner(
@@ -584,12 +661,18 @@ impl SourceProofs {
         request: HlodRequest,
         mut proof: impl FnMut(HlodNode) -> Option<Arc<Proof>>,
     ) -> Option<SourceRoster> {
+        // A missing slab should leave the candidate pending before any of the
+        // ready slabs' canonical ranges or draw witnesses are assembled.
+        let proofs: Vec<_> = shape
+            .slabs
+            .keys()
+            .map(|&node| proof(node))
+            .collect::<Option<_>>()?;
         let mut sections = Vec::new();
         let mut canonical = Vec::new();
         let mut stock = BTreeSet::new();
         let mut covered = BTreeMap::new();
-        for (node, (coverage, ranges)) in &shape.slabs {
-            let item = proof(*node)?;
+        for ((node, (coverage, ranges)), item) in shape.slabs.iter().zip(proofs) {
             let logical = basis.rows(
                 ranges
                     .iter()
@@ -658,7 +741,7 @@ impl SourceProofs {
             .collect();
         Some(SourceRoster {
             canonical: canonical.into_boxed_slice(),
-            packed: None,
+            packed: false,
             sections: sections.into_boxed_slice(),
             draws: covered.into_values().collect(),
             stock: stock.into_iter().collect(),
@@ -707,7 +790,7 @@ struct SourceSection {
 
 pub(super) struct SourceRoster {
     canonical: Box<[StaticMeshCanonicalRows]>,
-    packed: Option<(GroupPlacementBases, usize)>,
+    packed: bool,
     sections: Box<[SourceSection]>,
     draws: Box<[CoveredDraw]>,
     pub(super) stock: Box<[Entity]>,
@@ -726,25 +809,30 @@ impl SourceRoster {
         let mut visible = BTreeSet::new();
         for section in &self.sections {
             let packet = section.proof.slab.packet();
-            let selected = |ordinal: usize| match section.coverage {
-                ForestSourceCoverage::Parent => true,
-                ForestSourceCoverage::Children(leaves) => leaves[ordinal],
-            };
-            if !packet.buckets().iter().any(|bucket| {
-                bucket.children.iter().enumerate().any(|(ordinal, child)| {
-                    selected(ordinal)
-                        && child.bounds.is_some_and(|bounds| {
-                            frustum.intersects_obb_identity(&Aabb::from_min_max(
-                                Vec3::from_array(bounds.min),
-                                Vec3::from_array(bounds.max),
-                            ))
+            // Whole-page and whole-draw bounds may also contain ordinary
+            // placements unrelated to this cut. Exclude a section only when
+            // its authenticated covered rows provably miss the eye.
+            let outside = packet.buckets().iter().all(|bucket| {
+                bucket.children.iter().enumerate().all(|(ordinal, child)| {
+                    let selected = match section.coverage {
+                        ForestSourceCoverage::Parent => true,
+                        ForestSourceCoverage::Children(leaves) => leaves[ordinal],
+                    };
+                    !selected
+                        || child.rows.is_empty()
+                        || child.bounds.is_some_and(|bounds| {
+                            outside_stock_view([bounds.min.into(), bounds.max.into()], frustum)
                         })
                 })
-            }) {
+            });
+            if outside {
                 continue;
             }
-            let partition = &section.proof.partition;
-            if partition.is_packed_stock() && !partition.packed_stock_complete() {
+            if !section
+                .proof
+                .partition
+                .unpublished_stock_outside_view(stream, request, frustum)
+            {
                 return false;
             }
             visible.insert(packet.parent());
@@ -754,7 +842,7 @@ impl SourceRoster {
             .filter(|draw| visible.contains(&draw.proof.slab.packet().parent()))
             .all(|draw| {
                 draw.live(stream, request)
-                    .is_some_and(|draw| draw.mesh.is_some())
+                    .is_some_and(|draw| draw.stock_ready_for_view(frustum))
             })
     }
 
@@ -772,8 +860,15 @@ impl SourceRoster {
         })
     }
 
-    pub(super) fn packed_bases(&self) -> Option<&GroupPlacementBases> {
-        self.packed.as_ref().map(|(bases, _)| bases)
+    pub(super) fn retain_packed(&self, demanded: &mut BTreeMap<HlodNode, Arc<NodeTierSlab>>) {
+        if self.packed {
+            demanded.extend(self.sections.iter().map(|section| {
+                (
+                    section.proof.slab.packet().parent(),
+                    section.proof.slab.clone(),
+                )
+            }));
+        }
     }
 
     pub(super) fn canonical_rows(&self) -> &[StaticMeshCanonicalRows] {

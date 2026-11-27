@@ -7,7 +7,10 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use bevy::prelude::*;
+use bevy::{
+    camera::primitives::{Aabb, Frustum},
+    prelude::*,
+};
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::hlod::node_packet::NodePacket;
 use mundus_world::hlod::node_packet::codec::{NodePacketIdentity, identity};
@@ -82,10 +85,70 @@ pub(crate) struct ForestSourceDraw {
     pub mesh: Option<AssetId<Mesh>>,
     pub material: AssetId<StandardMaterial>,
     pub instances: u32,
+    bounds: Option<[Vec3; 2]>,
     pub(crate) poses: Option<Weak<[bevy::math::Affine3A]>>,
     pub(crate) mesh_slot: Option<usize>,
     pub(super) bucket: usize,
     pub(crate) surface: Option<(usize, mundus_world::BaseAlpha, super::MaterialTextures)>,
+}
+
+impl ForestSourceDraw {
+    pub(crate) fn stock_ready_for_view(&self, frustum: &Frustum) -> bool {
+        self.mesh.is_some()
+            || self
+                .bounds
+                .is_some_and(|bounds| outside_stock_view(bounds, frustum))
+    }
+}
+
+pub(crate) fn outside_stock_view([min, max]: [Vec3; 2], frustum: &Frustum) -> bool {
+    if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
+        return false;
+    }
+    let bounds = Aabb::from_min_max(min, max);
+    bounds.center.is_finite()
+        && bounds.half_extents.is_finite()
+        && !frustum.intersects_obb_identity(&bounds)
+}
+
+#[cfg(test)]
+#[test]
+fn stock_handover_requires_unbound_draws_with_visible_or_unknown_bounds() {
+    use bevy::shape::{HalfSpace, ViewFrustum};
+
+    let frustum = Frustum(ViewFrustum {
+        half_spaces: [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ]
+        .map(|normal| HalfSpace::new(normal.extend(1.0))),
+    });
+    let mut draw = ForestSourceDraw {
+        entity: Entity::PLACEHOLDER,
+        mesh: None,
+        material: AssetId::default(),
+        instances: 1,
+        bounds: Some([Vec3::splat(2.0), Vec3::splat(3.0)]),
+        poses: None,
+        mesh_slot: None,
+        bucket: 0,
+        surface: None,
+    };
+    assert!(draw.stock_ready_for_view(&frustum));
+    draw.bounds = Some([Vec3::ZERO, Vec3::splat(2.0)]);
+    assert!(!draw.stock_ready_for_view(&frustum));
+    draw.bounds = Some([Vec3::splat(3.0), Vec3::splat(2.0)]);
+    assert!(!draw.stock_ready_for_view(&frustum));
+    draw.bounds = Some([Vec3::NAN, Vec3::splat(2.0)]);
+    assert!(!draw.stock_ready_for_view(&frustum));
+    draw.bounds = None;
+    assert!(!draw.stock_ready_for_view(&frustum));
+    draw.mesh = Some(AssetId::default());
+    assert!(draw.stock_ready_for_view(&frustum));
 }
 
 /// A complete physical stock draw and its exact selected rows in the canonical
@@ -339,6 +402,10 @@ impl Stream {
             Some(bases),
         )
         .map(ForestSourcePartitionBuild::with_canonical_rows)
+    }
+
+    pub(crate) fn can_prepare_packed_forest_stock(&self, source: &Arc<PlacementPages>) -> bool {
+        self.static_mesh_batch_deferred && self.forest_leaf_bases(source).is_some()
     }
 
     fn begin_forest_source_partition_with(
@@ -1149,6 +1216,34 @@ impl ForestSourcePartition {
         self.is_packed_stock() && self.pages.iter().all(|page| page.root.is_some())
     }
 
+    /// An unpublished shard can be absent from stock handover only when the
+    /// authenticated bounds of its entire placement page miss the live eye.
+    pub(crate) fn unpublished_stock_outside_view(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        frustum: &Frustum,
+    ) -> bool {
+        let Some(room) = self.published(stream, request) else {
+            return false;
+        };
+        self.pages
+            .iter()
+            .filter(|page| page.root.is_none())
+            .all(|page| {
+                let Some(descriptors) = room.packed_source().map(|source| source.pages()) else {
+                    return false;
+                };
+                let Ok(index) =
+                    descriptors.binary_search_by_key(&page.id, |descriptor| descriptor.id)
+                else {
+                    return false;
+                };
+                let bounds = descriptors[index].bounds;
+                outside_stock_view([bounds.min.into(), bounds.max.into()], frustum)
+            })
+    }
+
     /// The immutable placement authority survives publication of new stock shards.
     pub(crate) fn source_is_current(&self, stream: &Stream, current: HlodRequest) -> bool {
         self.published_source(stream, current).is_some()
@@ -1287,6 +1382,7 @@ impl ForestSourcePartition {
             material,
             bucket,
             instances: draw_instances(draws, address.draw),
+            bounds: draws.static_draws.lod(address.draw).map(|draw| draw.bounds),
             poses: draws.static_draws.poses(address.draw).cloned(),
             mesh_slot: draws.static_draws.mesh_slot(address.draw),
             surface: draws
@@ -1316,6 +1412,7 @@ impl ForestSourcePartition {
                         mesh,
                         material,
                         instances: draw_instances(draws, draw),
+                        bounds: draws.static_draws.lod(draw).map(|draw| draw.bounds),
                         poses: draws.static_draws.poses(draw).cloned(),
                         mesh_slot: draws.static_draws.mesh_slot(draw),
                         bucket,
@@ -1430,24 +1527,41 @@ impl<'a> CurrentForestSource<'a> {
         stream: &Stream,
         eye: Entity,
     ) -> Option<Vec<(Entity, u64)>> {
+        self.binding_revision_entries(stream, eye)?.collect()
+    }
+
+    pub(super) fn binding_revisions_match(
+        &self,
+        stream: &Stream,
+        eye: Entity,
+        expected: &[(Entity, u64)],
+    ) -> bool {
+        self.binding_revision_entries(stream, eye)
+            .is_some_and(|current| current.eq(expected.iter().copied().map(Some)))
+    }
+
+    fn binding_revision_entries<'b>(
+        &'b self,
+        stream: &'b Stream,
+        eye: Entity,
+    ) -> Option<impl Iterator<Item = Option<(Entity, u64)>> + 'b> {
         if !self.applies(stream) {
             return None;
         }
         let room = stream.resident.get(&self.partition.owner.space)?;
         let pages = room.pages.as_ref()?;
-        self.partition
+        Some(self.partition
             .pages
             .iter()
             .filter(|page| page.partition.is_some())
-            .map(|page| {
+            .map(move |page| {
                 let published = pages.resident.get(&page.id)?;
                 if !matches!(published.preparation, super::Preparation::Ready(view) if view.camera == eye) {
                     return None;
                 }
                 let draws = &published.draws;
                 (Some(draws.root) == page.root).then_some((draws.root, draws.mesh_binding_revision))
-            })
-            .collect()
+            }))
     }
     pub(super) fn applies(&self, stream: &Stream) -> bool {
         self.placement_revision == stream.placement_revision

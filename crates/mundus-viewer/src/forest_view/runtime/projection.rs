@@ -55,7 +55,7 @@ struct Selection<'w, 's> {
     eye: MainView<'w, 's>,
     startup: Res<'w, ForestTierStartup>,
     runtime: Res<'w, ForestRuntime>,
-    stream: ResMut<'w, Stream>,
+    stream: Res<'w, Stream>,
     pilot: Res<'w, Pilot>,
     surface: Res<'w, Surface>,
     index: Res<'w, SceneIndex>,
@@ -65,7 +65,7 @@ struct Selection<'w, 's> {
     frame: Res<'w, FrameCount>,
 }
 
-fn select_main(mut input: Selection, mut cache: ResMut<ForestProjectionCache>) {
+fn select_main(input: Selection, mut cache: ResMut<ForestProjectionCache>) {
     let pass = ForestProjectionPass::Main;
     let space = input.pilot.space.as_str();
     let current = (|| {
@@ -101,7 +101,7 @@ fn select_main(mut input: Selection, mut cache: ResMut<ForestProjectionCache>) {
             max_source_draws: input.startup.source_draw_grant(),
         },
     };
-    let cuts: Vec<_> = input
+    let cuts = input
         .runtime
         .active_cuts()
         .filter(|active| !active.stock_needed)
@@ -113,21 +113,18 @@ fn select_main(mut input: Selection, mut cache: ResMut<ForestProjectionCache>) {
             }
             // Authoritative coverage can stay valid when every alias is culled.
             // Legacy packets still require a positive physical submission.
-            let completed_frame = active.coverage_frame()?;
+            active.coverage_frame()?;
             cut.current(&input.stream).then(|| {
                 (
                     ScopedForestCut {
                         scope,
                         packet: active.packet(),
-                        completed_frame,
                         backing: active.cut_handle(),
                     },
                     cut.source_sections(),
                 )
             })
-        })
-        .take(grant.max_roots_per_view)
-        .collect();
+        });
     cache.scoped.replace_view(
         ScopedForestView {
             pass,
@@ -137,8 +134,8 @@ fn select_main(mut input: Selection, mut cache: ResMut<ForestProjectionCache>) {
             space,
         },
         cuts,
-        &mut ScopedProjectionInputs {
-            stream: &mut input.stream,
+        &ScopedProjectionInputs {
+            stream: &input.stream,
             geometry: &input.geometry,
             textures: &input.textures,
             materials: &input.materials,
