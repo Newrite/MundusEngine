@@ -17,7 +17,10 @@ use bevy_ecs::{
     system::{Res, ResMut},
 };
 use bevy_log::error;
-use bevy_platform::collections::{hash_map::RawEntryMut, HashMap, HashSet};
+use bevy_platform::{
+    collections::{HashMap, HashSet, hash_map::RawEntryMut},
+    time::Instant,
+};
 use bevy_shader::{
     CachedPipelineId, Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ShaderDefVal,
     ValidateShader,
@@ -203,6 +206,72 @@ impl BindGroupLayoutCache {
     }
 }
 
+// Only explicitly marked warmup IDs allocate a timing attempt or read clocks.
+const RENDER_PIPELINE_TIMING: &str = "bevy_render::pipeline_timing";
+
+struct RenderPipelineTiming {
+    id: usize,
+    requested: Instant,
+    finished: Option<Arc<Mutex<Option<Instant>>>>,
+}
+
+#[derive(Clone, Copy)]
+enum RenderPipelineStage {
+    Dispatch,
+    BindGroupLock,
+    Submitted,
+    TaskStarted,
+    ShaderLock,
+    LayoutLock,
+    VertexModule,
+    FragmentModule,
+    LayoutPrepared,
+    DriverStarted,
+    DriverCompleted,
+}
+
+struct RenderPipelineAttempt {
+    id: usize,
+    requested: Instant,
+    marks: [Option<Instant>; RenderPipelineStage::DriverCompleted as usize + 1],
+    finished: Arc<Mutex<Option<Instant>>>,
+}
+
+impl RenderPipelineAttempt {
+    fn mark(attempt: &mut Option<Self>, stage: RenderPipelineStage) {
+        if let Some(attempt) = attempt {
+            attempt.marks[stage as usize] = Some(Instant::now());
+        }
+    }
+}
+
+impl Drop for RenderPipelineAttempt {
+    fn drop(&mut self) {
+        use RenderPipelineStage::*;
+        let finished = Instant::now();
+        *self.finished.lock().unwrap() = Some(finished);
+        let mark = |stage: RenderPipelineStage| self.marks[stage as usize];
+        let duration = |from, to| Some(mark(to)?.checked_duration_since(mark(from)?)?.as_micros());
+        bevy_log::debug!(
+            target: RENDER_PIPELINE_TIMING,
+            id = self.id,
+            dispatch_wait_us = ?mark(Dispatch).map(|at| (at - self.requested).as_micros()),
+            bind_group_lock_wait_us = ?duration(Dispatch, BindGroupLock),
+            bind_group_prepare_us = ?duration(BindGroupLock, Submitted),
+            task_wait_us = ?duration(Submitted, TaskStarted),
+            shader_lock_wait_us = ?duration(TaskStarted, ShaderLock),
+            layout_lock_wait_us = ?duration(ShaderLock, LayoutLock),
+            vertex_module_us = ?duration(LayoutLock, VertexModule),
+            fragment_module_us = ?duration(VertexModule, FragmentModule),
+            pipeline_layout_us = ?duration(FragmentModule, LayoutPrepared),
+            descriptor_prepare_us = ?duration(LayoutPrepared, DriverStarted),
+            driver_create_us = ?duration(DriverStarted, DriverCompleted),
+            attempt_us = (finished - self.requested).as_micros(),
+            "warm render pipeline compilation attempt"
+        );
+    }
+}
+
 /// Cache for render and compute pipelines.
 ///
 /// The cache stores existing render and compute pipelines allocated on the GPU, as well as
@@ -224,6 +293,7 @@ pub struct PipelineCache {
     pipelines: Vec<CachedPipeline>,
     waiting_pipelines: HashSet<CachedPipelineId>,
     new_pipelines: Mutex<Vec<CachedPipeline>>,
+    render_pipeline_timing: Option<RenderPipelineTiming>,
     global_shader_defs: Vec<ShaderDefVal>,
     /// If `true`, disables asynchronous pipeline compilation.
     /// This has no effect on macOS, wasm, or without the `multi_threaded` feature.
@@ -280,6 +350,7 @@ impl PipelineCache {
             bindgroup_layout_cache: default(),
             waiting_pipelines: default(),
             new_pipelines: default(),
+            render_pipeline_timing: None,
             pipelines: default(),
             global_shader_defs,
             synchronous_pipeline_compilation,
@@ -445,6 +516,32 @@ impl PipelineCache {
         id
     }
 
+    /// With the pipeline timing log enabled, trace the next attempt for this
+    /// exact render pipeline. Register directly after requesting specialization.
+    pub fn trace_render_pipeline_timing(&mut self, id: CachedRenderPipelineId) {
+        if !bevy_log::tracing::enabled!(target: RENDER_PIPELINE_TIMING, bevy_log::tracing::Level::DEBUG)
+        {
+            return;
+        }
+        if !matches!(
+            self.get_render_pipeline_state(id),
+            CachedPipelineState::Queued
+        ) {
+            bevy_log::debug!(
+                target: RENDER_PIPELINE_TIMING,
+                id = id.id(),
+                "warm render pipeline already dispatched"
+            );
+            return;
+        }
+        self.render_pipeline_timing = Some(RenderPipelineTiming {
+            id: id.id(),
+            requested: Instant::now(),
+            finished: None,
+        });
+        bevy_log::debug!(target: RENDER_PIPELINE_TIMING, id = id.id(), "warm render pipeline timing registered");
+    }
+
     /// Insert a compute pipeline into the cache, and queue its creation.
     ///
     /// The pipeline is always inserted and queued for creation. There is no attempt to deduplicate it with
@@ -538,10 +635,27 @@ impl PipelineCache {
         id: CachedPipelineId,
         descriptor: RenderPipelineDescriptor,
     ) -> CachedPipelineState {
+        use RenderPipelineStage::*;
+        let mut timing = self
+            .render_pipeline_timing
+            .as_mut()
+            .filter(|timing| timing.id == id)
+            .map(|timing| {
+                let finished = Arc::new(Mutex::new(None));
+                timing.finished = Some(finished.clone());
+                RenderPipelineAttempt {
+                    id,
+                    requested: timing.requested,
+                    marks: [None; DriverCompleted as usize + 1],
+                    finished,
+                }
+            });
+        RenderPipelineAttempt::mark(&mut timing, Dispatch);
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
+        RenderPipelineAttempt::mark(&mut timing, BindGroupLock);
         let bind_group_layout = descriptor
             .layout
             .iter()
@@ -550,10 +664,14 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
+        RenderPipelineAttempt::mark(&mut timing, Submitted);
         create_pipeline_task(
             async move {
+                RenderPipelineAttempt::mark(&mut timing, TaskStarted);
                 let mut shader_cache = shader_cache.lock().unwrap();
+                RenderPipelineAttempt::mark(&mut timing, ShaderLock);
                 let mut layout_cache = layout_cache.lock().unwrap();
+                RenderPipelineAttempt::mark(&mut timing, LayoutLock);
 
                 let vertex_module = match shader_cache.get(
                     id,
@@ -564,6 +682,7 @@ impl PipelineCache {
                     Err(err) => return Err(err),
                 };
 
+                RenderPipelineAttempt::mark(&mut timing, VertexModule);
                 let fragment_module = match &descriptor.fragment {
                     Some(fragment) => {
                         match shader_cache.get(id, fragment.shader.id(), &fragment.shader_defs) {
@@ -574,12 +693,14 @@ impl PipelineCache {
                     None => None,
                 };
 
+                RenderPipelineAttempt::mark(&mut timing, FragmentModule);
                 let layout = if descriptor.layout.is_empty() && descriptor.immediate_size == 0 {
                     None
                 } else {
                     Some(layout_cache.get(&device, &bind_group_layout, descriptor.immediate_size))
                 };
 
+                RenderPipelineAttempt::mark(&mut timing, LayoutPrepared);
                 drop((shader_cache, layout_cache));
 
                 let vertex_buffer_layouts = descriptor
@@ -647,9 +768,11 @@ impl PipelineCache {
                     cache: None,
                 };
 
-                Ok(Pipeline::RenderPipeline(
-                    device.create_render_pipeline(&descriptor),
-                ))
+                RenderPipelineAttempt::mark(&mut timing, DriverStarted);
+                let pipeline = device.create_render_pipeline(&descriptor);
+                RenderPipelineAttempt::mark(&mut timing, DriverCompleted);
+                drop(timing);
+                Ok(Pipeline::RenderPipeline(pipeline))
             },
             self.synchronous_pipeline_compilation,
         )
@@ -881,6 +1004,26 @@ impl PipelineCache {
         }
 
         self.pipelines = pipelines;
+        if let Some(timing) = self.render_pipeline_timing.as_ref()
+            && self
+                .pipelines
+                .get(timing.id)
+                .is_some_and(|pipeline| matches!(pipeline.state, CachedPipelineState::Ok(_)))
+        {
+            let published = Instant::now();
+            let finished = timing
+                .finished
+                .as_ref()
+                .and_then(|stamp| *stamp.lock().unwrap());
+            bevy_log::debug!(
+                target: RENDER_PIPELINE_TIMING,
+                id = timing.id,
+                publication_wait_us = ?finished.map(|at| (published - at).as_micros()),
+                total_us = (published - timing.requested).as_micros(),
+                "warm render pipeline published"
+            );
+            self.render_pipeline_timing = None;
+        }
     }
 
     fn process_pipeline(&mut self, cached_pipeline: &mut CachedPipeline, id: usize) {
