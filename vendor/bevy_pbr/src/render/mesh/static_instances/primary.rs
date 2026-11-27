@@ -48,6 +48,40 @@ pub use lease::{
 #[derive(Clone, Component)]
 pub struct StaticMeshPrimaryPacket(Arc<Membership>);
 
+/// A prepared ordinary donor whose main color is supplied by the indicated
+/// regional packet while its own bindings and independent passes prepare.
+/// Attach this to the new draw before its first extraction. Only a draw whose
+/// exact authored rows belong to that packet's cover may use this marker.
+#[derive(Component, Clone)]
+pub struct StaticMeshRegionalDonor {
+    eye: Entity,
+    incumbent: StaticMeshPrimaryPacket,
+}
+
+impl StaticMeshRegionalDonor {
+    /// The hold applies only while this physical eye leases the exact packet.
+    /// A replacement or backing loss releases the hold automatically.
+    pub fn new(eye: Entity, incumbent: &StaticMeshPrimaryPacket) -> Option<Self> {
+        (incumbent.is_authoritative_regional()
+            && incumbent.scope().is_some()
+            && incumbent.coverage_frame().is_some()
+            && incumbent
+                .0
+                .authority
+                .eye
+                .get()
+                .is_none_or(|&bound| bound == eye))
+        .then(|| Self {
+            eye,
+            incumbent: incumbent.clone(),
+        })
+    }
+
+    fn matches(&self, packet: &StaticMeshPrimaryPacket) -> bool {
+        Arc::ptr_eq(&self.incumbent.0, &packet.0)
+    }
+}
+
 struct Membership {
     generation: NonZeroU64,
     promotion_delta: bool,
@@ -525,6 +559,19 @@ struct Current {
     state: EyeState,
 }
 
+struct PreparedSuccessor {
+    view: RetainedViewEntity,
+    packet: StaticMeshPrimaryPacket,
+    aliases: CpuVisibilitySelection,
+    stock_added: CpuVisibilitySelection,
+    stock_removed: CpuVisibilitySelection,
+}
+
+struct DonorHold {
+    view: RetainedViewEntity,
+    present: bool,
+}
+
 impl Current {
     fn claims_source_draws(&self) -> bool {
         !self.packet.is_authoritative_regional() || self.state.leased.is_some()
@@ -569,16 +616,10 @@ pub(super) struct PrimaryFrame {
     eyes: HashMap<Address, Current>,
     present: std::collections::HashSet<Address>,
     previews: HashMap<Address, (RetainedViewEntity, StaticMeshPromotionCandidate)>,
-    successors: HashMap<
-        Address,
-        (
-            RetainedViewEntity,
-            StaticMeshPrimaryPacket,
-            CpuVisibilitySelection,
-        ),
-    >,
+    successors: HashMap<Address, PreparedSuccessor>,
     preview_members: HashMap<(Entity, MainEntity), Address>,
     successor_members: std::collections::HashSet<(Entity, MainEntity)>,
+    pending_donors: HashMap<(Entity, MainEntity), DonorHold>,
     preview_stock: HashMap<(Entity, MainEntity), Address>,
     promoted: std::collections::HashSet<Address>,
     members: EntityHashMap<MainEntityHashMap<Option<StaticMeshCutScope>>>,
@@ -591,6 +632,9 @@ impl PrimaryFrame {
         self.present.clear();
         self.views.clear();
         self.changed.clear();
+        for hold in self.pending_donors.values_mut() {
+            hold.present = false;
+        }
     }
 
     fn update(&mut self, current: Current) {
@@ -600,18 +644,24 @@ impl PrimaryFrame {
         self.present.insert(address);
         let old = self.eyes.insert(address, current);
         let new = &self.eyes[&address];
-        let regional_swap = old.is_some()
-            && self
-                .successors
-                .get(&address)
-                .is_some_and(|(_, p, _)| Arc::ptr_eq(&p.0, &new.packet.0));
+        let regional_swap = self
+            .successors
+            .get(&address)
+            .filter(|pending| old.is_some() && Arc::ptr_eq(&pending.packet.0, &new.packet.0));
         if old
             .as_ref()
             .is_none_or(|o| !Arc::ptr_eq(&o.packet.0, &new.packet.0))
         {
             let members = self.members.entry(eye).or_default();
             if let Some(o) = &old {
-                if !regional_swap {
+                if let Some(pending) = regional_swap {
+                    for &id in pending.stock_removed.candidates() {
+                        let id = MainEntity::from(id);
+                        if members.get(&id) == Some(&address.1) {
+                            members.remove(&id);
+                        }
+                    }
+                } else {
                     for id in &o.packet.0.sources {
                         if members.get(id) == Some(&address.1) {
                             members.remove(id);
@@ -624,7 +674,15 @@ impl PrimaryFrame {
                     }
                 }
             }
-            if !regional_swap {
+            if let Some(pending) = regional_swap {
+                members.extend(
+                    pending
+                        .stock_added
+                        .candidates()
+                        .iter()
+                        .map(|&id| (id.into(), address.1)),
+                );
+            } else {
                 members.extend(new.packet.0.sources.iter().map(|&id| (id, address.1)));
             }
             members.extend(new.packet.0.aliases.iter().map(|&id| (id, address.1)));
@@ -641,8 +699,18 @@ impl PrimaryFrame {
                 && c.claims_source_draws() == new.claims_source_draws()
         }) {
             let ids = self.changed.entry(view).or_default();
-            if regional_swap && let Some(previous) = previous {
-                // The staged packet has the same stock routing. Only aliases can change.
+            if let Some(pending) = regional_swap
+                && let Some(previous) = previous
+                && previous.claims_source_draws() == new.claims_source_draws()
+            {
+                ids.extend(
+                    pending
+                        .stock_added
+                        .candidates()
+                        .iter()
+                        .chain(pending.stock_removed.candidates())
+                        .map(|&id| MainEntity::from(id)),
+                );
                 for (from, to) in [(previous, new), (new, previous)] {
                     ids.extend(
                         from.packet
@@ -754,13 +822,10 @@ impl PrimaryFrame {
         view: RetainedViewEntity,
         staged: Option<&cut::RegionalSuccessor>,
     ) {
-        if self
-            .successors
-            .get(&address)
-            .is_some_and(|(old_view, old, _)| {
-                *old_view == view && staged.is_some_and(|p| Arc::ptr_eq(&old.0, &p.intent.packet.0))
-            })
-        {
+        if self.successors.get(&address).is_some_and(|old| {
+            old.view == view
+                && staged.is_some_and(|p| Arc::ptr_eq(&old.packet.0, &p.intent.packet.0))
+        }) {
             return;
         }
         self.clear_successor(address);
@@ -771,18 +836,59 @@ impl PrimaryFrame {
             }
             self.successors.insert(
                 address,
-                (view, staged.intent.packet.clone(), staged.added.clone()),
+                PreparedSuccessor {
+                    view,
+                    packet: staged.intent.packet.clone(),
+                    aliases: staged.added.clone(),
+                    stock_added: staged
+                        .routing
+                        .as_ref()
+                        .map(|r| r.covered_added.clone())
+                        .unwrap_or_default(),
+                    stock_removed: staged
+                        .routing
+                        .as_ref()
+                        .map(|r| r.covered_removed.clone())
+                        .unwrap_or_default(),
+                },
             );
         }
     }
 
     fn clear_successor(&mut self, address: Address) {
-        if let Some((view, _, added)) = self.successors.remove(&address) {
-            for &id in added.candidates() {
+        if let Some(pending) = self.successors.remove(&address) {
+            for &id in pending.aliases.candidates() {
                 self.successor_members.remove(&(address.0, id.into()));
-                self.changed.entry(view).or_default().insert(id.into());
+                self.changed
+                    .entry(pending.view)
+                    .or_default()
+                    .insert(id.into());
             }
         }
+    }
+
+    fn stage_donor(&mut self, donor: MainEntity, proposed: &StaticMeshRegionalDonor) {
+        let view = RetainedViewEntity::new(proposed.eye.into(), None, 0);
+        let Some(&eye) = self.views.get(&view) else {
+            return;
+        };
+        let Some(current) = self.eyes.get(&proposed.incumbent.address(eye)) else {
+            return;
+        };
+        if !proposed.matches(&current.packet)
+            || current.state.leased.is_none()
+            || current.packet.coverage_frame().is_none()
+        {
+            return;
+        }
+        let hold = self.pending_donors.entry((eye, donor)).or_insert_with(|| {
+            self.changed.entry(view).or_default().insert(donor);
+            DonorHold {
+                view,
+                present: false,
+            }
+        });
+        hold.present = true;
     }
 
     fn previews_alias(&self, eye: Entity, id: MainEntity) -> bool {
@@ -814,6 +920,12 @@ impl PrimaryFrame {
     }
 
     fn finish(&mut self) {
+        self.pending_donors.retain(|&(_, donor), hold| {
+            if !hold.present {
+                self.changed.entry(hold.view).or_default().insert(donor);
+            }
+            hold.present
+        });
         let stale: Vec<_> = self
             .previews
             .keys()
@@ -881,6 +993,7 @@ pub(in crate::render::mesh) fn extract_primary(
             ),
         >,
     >,
+    staged_donors: Extract<Query<(Entity, &StaticMeshRegionalDonor)>>,
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
     steady: Option<Res<StaticMeshPrimarySteady>>,
 ) {
@@ -935,6 +1048,9 @@ pub(in crate::render::mesh) fn extract_primary(
         } else if let Some(packet) = packet.filter(|p| p.bind_scope(None)) {
             add(packet, None, None, selection);
         }
+    }
+    for (entity, hold) in &staged_donors {
+        frame.stage_donor(entity.into(), hold);
     }
     frame.finish();
 }
@@ -1383,11 +1499,15 @@ impl StaticMeshPacketPhases<'_, '_> {
 impl StaticMeshInstanceBuffers {
     /// Whether a current authoritative cut supplies this source's deferred color.
     pub fn authoritative_source_covered(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
-        self.primary.for_view(view, id).is_some_and(|current| {
-            current.packet.0.sources.contains(&id)
-                && current.state.leased.is_some()
-                && current.packet.coverage_frame().is_some()
-        })
+        self.primary
+            .views
+            .get(&view)
+            .is_some_and(|&eye| self.primary.pending_donors.contains_key(&(eye, id)))
+            || self.primary.for_view(view, id).is_some_and(|current| {
+                current.packet.0.sources.contains(&id)
+                    && current.state.leased.is_some()
+                    && current.packet.coverage_frame().is_some()
+            })
     }
 
     pub(super) fn reserves_primary_ranges(&self, eye: Entity, ids: &[MainEntity]) -> bool {
@@ -1535,7 +1655,16 @@ impl StaticMeshInstanceBuffers {
         true
     }
 
-    pub(in crate::render::mesh) fn primary_blocks<P: PhaseItem>(&self, eye: Option<Entity>, id: MainEntity) -> bool {
+    pub(in crate::render::mesh) fn primary_blocks<P: PhaseItem>(
+        &self,
+        eye: Option<Entity>,
+        id: MainEntity,
+    ) -> bool {
+        if stock_planar_lods::static_color_phase::<P>().is_some()
+            && eye.is_some_and(|eye| self.primary.pending_donors.contains_key(&(eye, id)))
+        {
+            return true;
+        }
         if eye
             .and_then(|e| self.primary.preview_stock.get(&(e, id)))
             .is_some_and(|key| self.primary.promoted.contains(key))
@@ -1576,7 +1705,8 @@ impl StaticMeshInstanceBuffers {
         self.primary.for_member(eye, entity).is_some_and(|current| {
             current.claims_source_draws() && current.packet.0.sources.contains(&entity)
                 || current.packet.0.aliases.binary_search(&entity).is_ok()
-        }) || self.primary.preview_stock.contains_key(&(eye, entity))
+        }) || self.primary.pending_donors.contains_key(&(eye, entity))
+            || self.primary.preview_stock.contains_key(&(eye, entity))
             || self.primary.previews_alias(eye, entity)
     }
 

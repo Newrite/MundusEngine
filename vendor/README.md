@@ -37,6 +37,12 @@ can go to the owning lane and deferred materials can skip the stock surface
 queue. The change-list iterator walks sorted visibility additions directly and
 resolves pending retries against the current render entity. [Bevy pending retry fix](https://github.com/bevyengine/bevy/pull/25816)
 
+An authoritative main-eye regional cut can hold a newly published donor out
+of color submission while its ordinary bindings and independent passes warm.
+The extraction guard rechecks the same logical cover, the new physical
+backing and the current footprint before committing the routing delta. The
+existing ordinary residual and shared aliases retain their draw identities.
+
 Off-frustum directional warmup specializes from the current prepared mesh
 and material and records a shader-only receipt for the exact caster and
 cascade. Visible stock casters still require ordinary extraction and queue
