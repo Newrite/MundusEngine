@@ -119,7 +119,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "       mundus-cook shadow-geometry <private-pack> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook forest-lods <new-pack> <recipe-key> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook forest-canopy [--node <width> <x> <z>] [--hlod-cache] <output> <source-pack> [overlay-pack ...]\n",
-                "       mundus-cook forest-visual [--node <width> <x> <z>] <output-pack> <source-pack> [overlay-pack ...]\n",
+                "       mundus-cook forest-visual [--catalogue-only] [--node <width> <x> <z>] <output-pack> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook hlod [--recipe-root <loose-dir>] <derived-pack> <recipe-key> <source-pack> [overlay-pack ...]",
             )
             .into());

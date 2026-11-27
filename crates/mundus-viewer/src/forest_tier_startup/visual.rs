@@ -46,6 +46,8 @@ use mundus_world::{
     },
 };
 
+mod catalogue;
+
 use super::CurrentForestTiers;
 use crate::{
     forest_spatial::ForestTierScope,
@@ -126,6 +128,7 @@ pub(crate) struct VisualForestProducts {
     selected: HashSet<HlodNode>,
     workers: BTreeMap<HlodNode, Worker>,
     planned_source: Weak<PlacementPages>,
+    early: catalogue::EarlyColors,
     stock_leads: BTreeMap<HlodNode, CoarseColorLead>,
     uploads: BTreeMap<HlodNode, Upload>,
     ready: BTreeMap<HlodNode, Arc<ReadyProduct>>,
@@ -350,6 +353,7 @@ pub(crate) fn install(app: &mut App) {
         selected: HashSet::new(),
         workers: BTreeMap::new(),
         planned_source: Weak::new(),
+        early: catalogue::EarlyColors::default(),
         stock_leads: BTreeMap::new(),
         uploads: BTreeMap::new(),
         ready: BTreeMap::new(),
@@ -369,6 +373,7 @@ pub(crate) fn install(app: &mut App) {
         PostUpdate,
         crate::stream::admit_packed_pages.after(bevy::pbr::RequestStaticMeshPrimary),
     );
+    catalogue::install(app);
     app.sub_app_mut(RenderApp).add_systems(
         ExtractSchedule,
         observe_uploads
@@ -389,6 +394,41 @@ impl VisualForestProducts {
             self.planned_source = Weak::new();
             self.stock_leads.clear();
         }
+    }
+
+    fn enter_scope(
+        &mut self,
+        scope: ForestTierScope,
+        source: &Arc<PlacementPages>,
+        editor_sequence: Option<&Arc<AtomicU64>>,
+    ) {
+        if self.scope == Some(scope) && self.planned_source.as_ptr() == Arc::as_ptr(source) {
+            return;
+        }
+        self.clear_demand();
+        self.scope = Some(scope);
+        self.planned_source = Arc::downgrade(source);
+        self.authority = Authority {
+            live: Arc::new(AtomicBool::new(true)),
+            editor: editor_sequence.map(|sequence| (sequence.clone(), scope.request.sequence)),
+        };
+    }
+
+    pub(crate) fn early_color_stock(
+        &self,
+        room: Entity,
+        source: &PlacementPages,
+        cell: [i128; 2],
+        now: Instant,
+    ) -> Option<&mundus_cook::hlod::forest_visual::catalogue::VisualForestCell> {
+        if !self.authority.current() || self.authority.editor.is_some() {
+            return None;
+        }
+        self.early.cell(room, source, cell, now, |node| {
+            self.workers.contains_key(&node)
+                || self.uploads.contains_key(&node)
+                || self.ready(node).is_some()
+        })
     }
 
     pub(crate) fn ready(&self, node: HlodNode) -> Option<&Arc<ReadyProduct>> {
@@ -432,17 +472,7 @@ impl VisualForestProducts {
             request: tiers.request,
             geometry_manifest: tiers.geometry_manifest,
         };
-        if self.scope != Some(scope) || self.planned_source.as_ptr() != Arc::as_ptr(tiers.source) {
-            self.clear_demand();
-            self.scope = Some(scope);
-            self.planned_source = Arc::downgrade(tiers.source);
-            self.authority = Authority {
-                live: Arc::new(AtomicBool::new(true)),
-                editor: tiers
-                    .editor_sequence
-                    .map(|sequence| (sequence.clone(), tiers.request.sequence)),
-            };
-        }
+        self.enter_scope(scope, tiers.source, tiers.editor_sequence);
         let now = Instant::now();
         let pool = AsyncComputeTaskPool::get();
         let admitted = pool.thread_num().div_ceil(2).max(1);
@@ -616,6 +646,7 @@ impl VisualForestProducts {
         actual_rows: u64,
         stage: ColorLeadStage,
     ) {
+        self.early.advance(node, stage);
         let Some(lead) = self.stock_leads.get_mut(&node) else {
             return;
         };
@@ -634,6 +665,7 @@ impl VisualForestProducts {
     }
 
     fn defer(&mut self, node: HlodNode, cause: RetryCause) {
+        self.early.reject(node);
         if let Some(lead) = self.stock_leads.get_mut(&node) {
             lead.progress.rejected = true;
         }
@@ -838,7 +870,7 @@ impl VisualForestProducts {
             BackingUse::Dormant
         } else if self.selected.contains(&node) {
             BackingUse::Selected
-        } else if self.wanted.contains(&node) {
+        } else if self.wanted.contains(&node) || self.early.selected(node) {
             BackingUse::Wanted
         } else {
             BackingUse::Dormant
