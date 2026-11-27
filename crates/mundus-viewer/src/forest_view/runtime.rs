@@ -19,10 +19,10 @@ use std::{
 };
 
 use bevy::{
+    material::OpaqueRendererMethod,
     pbr::{
         StaticMeshCanonicalRows, StaticMeshInstanceBuffers, StaticMeshPrimaryPacket,
-        StaticMeshPrimarySteady, StaticMeshRangeFrontier, StaticMeshStockRoster,
-        StaticMeshSubmittedCover,
+        StaticMeshPrimarySteady, StaticMeshRangeFrontier, StaticMeshSubmittedCover,
     },
     prelude::*,
 };
@@ -35,7 +35,10 @@ use crate::{
     forest_spatial::ForestTierScope,
     forest_tier_startup::CurrentForestTiers,
     geometry::MeshStream,
-    stream::{Stream, forest_source::ForestSourceDraw},
+    stream::{
+        Stream,
+        forest_source::{ForestSourceDraw, ForestSourceInput},
+    },
     texture::TextureStream,
 };
 
@@ -105,6 +108,7 @@ pub(crate) struct ForestRuntime {
 pub(crate) struct ActiveForestCut {
     cut: Arc<PreparedCut>,
     packet: StaticMeshPrimaryPacket,
+    stock_needed: bool,
 }
 
 impl ActiveForestCut {
@@ -124,13 +128,21 @@ impl ActiveForestCut {
         let (frame, tier) = self.packet.completed_frontier()?;
         (tier == StaticMeshRangeFrontier::Parent).then_some(frame)
     }
+
+    fn coverage_frame(&self) -> Option<u32> {
+        if self.packet.is_authoritative_regional() {
+            self.packet.coverage_frame()
+        } else {
+            self.completed_frame()
+        }
+    }
 }
 
 impl ForestRuntime {
     pub(crate) fn active_cuts(&self) -> impl Iterator<Item = &ActiveForestCut> {
         self.active.values()
     }
-    /// Exact regional nodes whose current physical packet has submitted for this eye.
+    /// Current regional nodes with renderer-validated coverage for this eye.
     pub(crate) fn submitted_regional_nodes(
         &self,
         eye: Entity,
@@ -146,7 +158,7 @@ impl ForestRuntime {
                     && scope.tier.room == room
                     && scope.tier.authority == authority
                     && scope.tier.request == request
-                    && active.completed_frame().is_some()
+                    && active.coverage_frame().is_some()
             })
             .flat_map(|active| {
                 active.cut.models().iter().filter_map(|model| {
@@ -163,6 +175,14 @@ impl ForestRuntime {
             .get(&scope.into())
             .filter(|active| active.cut.scope() == scope)
             .map(|active| &active.cut)
+    }
+
+    pub(super) fn need_stock(&mut self, scope: ForestFrontierScope, needed: bool) {
+        if let Some(active) = self.active.get_mut(&scope.into())
+            && active.cut.scope() == scope
+        {
+            active.stock_needed = needed;
+        }
     }
 
     /// Stage only an incoming complete CPU/runtime frontier. On pending work
@@ -203,14 +223,60 @@ impl ForestRuntime {
         tiers: &CurrentForestTiers<'_>,
         basis: &CanonicalSlabs,
         stream: &Stream,
+        allow_absent_stock: bool,
     ) -> Option<PreparedCut> {
         if !same_tiers(incoming.scope(), tiers) {
             return None;
         }
         let shape = SourceShape::current(&incoming, tiers)?;
-        let roster = self.source.roster(&shape, basis, stream, tiers.request)?;
-        let stock_witness = roster.canonical_stock()?;
-        PreparedCut::compose(incoming, tiers, basis, roster, stock_witness)
+        let has_regional = incoming.entries().iter().any(|entry| {
+            matches!(entry, ForestFrontierEntry::Drawable(draw)
+                if matches!(&*draw.token, PreparedMember::Proxy(models)
+                    if models.iter().any(|model| model.regional_product().is_some())))
+        });
+        let roster = if allow_absent_stock && has_regional {
+            self.source.regional_roster(&shape, basis, stream, tiers)?
+        } else {
+            self.source.roster(&shape, basis, stream, tiers.request)?
+        };
+        PreparedCut::compose(incoming, tiers, basis, roster)
+    }
+
+    pub(super) fn refresh_packed_stock(
+        &self,
+        old: &PreparedCut,
+        basis: &CanonicalSlabs,
+        stream: &Stream,
+    ) -> Option<Arc<PreparedCut>> {
+        let source = old.source.upgrade()?;
+        let scope = old.scope().tier;
+        if !stream.forest_coverage_source_current(
+            scope.room,
+            &source,
+            scope.authority,
+            scope.request,
+        ) {
+            return None;
+        }
+        let roster = self.source.refresh_packed_roster(
+            &old.roster,
+            basis,
+            stream,
+            ForestSourceInput {
+                source: &source,
+                authority: scope.authority,
+                request: scope.request,
+                bases: old.roster.packed_bases()?,
+            },
+        )?;
+        Some(Arc::new(PreparedCut {
+            frontier: old.frontier.clone(),
+            source: old.source.clone(),
+            roster,
+            aliases: old.aliases.clone(),
+            cost: old.cost,
+            regional: old.regional.clone(),
+        }))
     }
 
     pub(super) fn admit_source(&mut self, completed: CompletedProof, stream: &mut Stream) -> bool {
@@ -226,12 +292,34 @@ impl ForestRuntime {
     /// Record the render-world acknowledgement of this exact pending cut.
     /// Readiness alone never becomes applied hysteresis history.
     pub(super) fn apply(&mut self, submitted: SubmittedCut, stream: &Stream) -> bool {
-        let candidate = submitted.cut;
+        self.accept(
+            submitted.cut,
+            submitted.packet,
+            submitted.generation,
+            stream,
+        )
+    }
+
+    pub(super) fn accept_authoritative(&mut self, pending: &PendingCut, stream: &Stream) -> bool {
+        pending.packet.coverage_frame().is_some()
+            && self.accept(
+                pending.cut.clone(),
+                pending.packet.clone(),
+                pending.generation,
+                stream,
+            )
+    }
+
+    fn accept(
+        &mut self,
+        candidate: Arc<PreparedCut>,
+        packet: StaticMeshPrimaryPacket,
+        generation: NonZeroU64,
+        stream: &Stream,
+    ) -> bool {
         let scope = candidate.scope();
         let address = scope.into();
-        if self.pending.get(&address) != Some(&(scope, submitted.generation))
-            || !candidate.current(stream)
-        {
+        if self.pending.get(&address) != Some(&(scope, generation)) || !candidate.current(stream) {
             return false;
         }
         self.pending.remove(&address);
@@ -239,7 +327,8 @@ impl ForestRuntime {
             address,
             ActiveForestCut {
                 cut: candidate,
-                packet: submitted.packet,
+                packet,
+                stock_needed: false,
             },
         );
         true
@@ -278,12 +367,12 @@ pub(crate) struct PreparedCut {
     frontier: Arc<ForestFrontier<PreparedMember>>,
     source: Weak<PlacementPages>,
     roster: SourceRoster,
-    stock_witness: StaticMeshStockRoster,
     aliases: Box<[Arc<Model>]>,
     cost: [PhaseCost; 2],
     regional: Option<RegionalCoverage>,
 }
 
+#[derive(Clone)]
 struct RegionalCoverage {
     identity: [u8; 32],
     rows: Box<[StaticMeshCanonicalRows]>,
@@ -301,7 +390,7 @@ pub(super) struct SubmittedCut {
     packet: StaticMeshPrimaryPacket,
     generation: NonZeroU64,
     pub(super) phase_cost: [PhaseCost; 2],
-    pub(super) canonical: StaticMeshSubmittedCover,
+    pub(super) canonical: Option<StaticMeshSubmittedCover>,
 }
 
 impl PendingCut {
@@ -316,7 +405,11 @@ impl PendingCut {
         steady: &StaticMeshPrimarySteady,
     ) -> Option<SubmittedCut> {
         let phase_cost = self.cut.submitted(&self.packet, render_eye, rows, steady)?;
-        let canonical = steady.submitted_canonical_cover(render_eye, &self.packet, rows)?;
+        let canonical = if self.packet.is_authoritative_regional() {
+            None
+        } else {
+            Some(steady.submitted_canonical_cover(render_eye, &self.packet, rows)?)
+        };
         Some(SubmittedCut {
             cut: self.cut.clone(),
             packet: self.packet.clone(),
@@ -355,7 +448,6 @@ impl PreparedCut {
         tiers: &CurrentForestTiers<'_>,
         basis: &CanonicalSlabs,
         roster: SourceRoster,
-        stock_witness: StaticMeshStockRoster,
     ) -> Option<Self> {
         let mut aliases = Vec::new();
         let mut entities = BTreeSet::new();
@@ -448,7 +540,6 @@ impl PreparedCut {
             frontier,
             source: Arc::downgrade(tiers.source),
             roster,
-            stock_witness,
             aliases: aliases.into_boxed_slice(),
             cost,
             regional,
@@ -516,6 +607,10 @@ impl PreparedCut {
             .map_or(0, |coverage| coverage.source_rows)
     }
 
+    fn stock_rows(&self) -> u64 {
+        self.roster.stock_rows()
+    }
+
     pub(crate) fn current(&self, stream: &Stream) -> bool {
         let Some(source) = self.source.upgrade() else {
             return false;
@@ -553,13 +648,38 @@ impl PreparedCut {
 
     /// Source-only selections return no replacement packet. The stable owner
     /// restores its complete original roster through the renderer's stock path.
-    pub(super) fn packet(self: &Arc<Self>, generation: NonZeroU64) -> Option<PendingCut> {
+    pub(super) fn packet(
+        self: &Arc<Self>,
+        generation: NonZeroU64,
+        authoritative: bool,
+    ) -> Option<PendingCut> {
+        if authoritative {
+            let regional = self.regional.as_ref()?;
+            let bindings = self
+                .aliases
+                .iter()
+                .map(|model| model.regional_binding())
+                .collect::<Option<Vec<_>>>()?;
+            let packet = StaticMeshPrimaryPacket::new_authoritative_regional(
+                generation,
+                self.roster.covered.iter().copied().map(Into::into),
+                regional.identity,
+                self.roster.canonical_rows(),
+                &regional.rows,
+                bindings,
+            )?;
+            return Some(PendingCut {
+                cut: self.clone(),
+                generation,
+                packet,
+            });
+        }
         let packet = StaticMeshPrimaryPacket::new(
             generation,
             self.roster.covered.iter().copied().map(Into::into),
             self.aliases().map(Into::into),
         )?
-        .with_stock_roster(self.stock_witness.clone())?;
+        .with_stock_roster(self.roster.canonical_stock()?)?;
         let packet = if let Some(regional) = &self.regional {
             let bindings = self
                 .aliases
@@ -582,10 +702,28 @@ impl PreparedCut {
         })
     }
 
+    pub(super) fn sources_are_deferred(&self, materials: &Assets<StandardMaterial>) -> bool {
+        self.roster.source_materials().all(|id| {
+            materials.get(id).is_some_and(|material| {
+                material.opaque_render_method == OpaqueRendererMethod::Deferred
+                    && matches!(material.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_))
+            })
+        })
+    }
+
     /// Transition audit only. The accepted path keeps its page tokens and
     /// takes no fresh walk over the root's original draw roster.
     pub(super) fn source_inputs(&self, stream: &Stream) -> Option<Vec<ForestSourceDraw>> {
         self.roster.source_inputs(stream, self.scope().tier.request)
+    }
+
+    fn stock_ready_for_view(
+        &self,
+        stream: &Stream,
+        frustum: &bevy::camera::primitives::Frustum,
+    ) -> bool {
+        self.roster
+            .stock_ready_for_view(stream, self.scope().tier.request, frustum)
     }
 
     fn submitted(
@@ -599,7 +737,7 @@ impl PreparedCut {
         if source.draws != [0; 6] || self.aliases.is_empty() {
             return None;
         }
-        self.alias_receipt(render_eye, steady)
+        self.alias_phase_cost(render_eye, steady, packet.is_authoritative_regional())
     }
 
     fn alias_receipt(
@@ -607,9 +745,21 @@ impl PreparedCut {
         render_eye: Entity,
         steady: &StaticMeshPrimarySteady,
     ) -> Option<[PhaseCost; 2]> {
+        self.alias_phase_cost(render_eye, steady, false)
+    }
+
+    fn alias_phase_cost(
+        &self,
+        render_eye: Entity,
+        steady: &StaticMeshPrimarySteady,
+        allow_culled: bool,
+    ) -> Option<[PhaseCost; 2]> {
         let mut observed = [PhaseCost::default(); 2];
         for model in &self.aliases {
             let proof = steady.receipt(render_eye, model.representative.into())?;
+            if allow_culled && proof.draws == [0; 6] {
+                continue;
+            }
             let phase = model.deferred_phase();
             let expected = u64::from(model.rows) * u64::from(model.indices_per_instance);
             if proof.draws.iter().sum::<u32>() != 1
@@ -621,6 +771,11 @@ impl PreparedCut {
             }
             observed[phase - 2].add(model)?;
         }
-        (observed == self.cost).then_some(observed)
+        (if allow_culled {
+            observed.iter().any(|phase| phase.commands != 0)
+        } else {
+            observed == self.cost
+        })
+        .then_some(observed)
     }
 }

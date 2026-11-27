@@ -52,13 +52,23 @@ The direct view supplies CPU-managed instance ranges and authored LOD
 overrides. Stock GPU indirect preprocessing uses a different instance stream
 and cannot substitute for those owners by changing the camera flag alone.
 
-The main color lease checks a regional product's canonical source cover
-when the packet is built. Its physical bindings carry independent model row counts.
-The renderer stages the handoff only after checking indexed geometry, materials,
-pipelines and the current stock fallback. A physical draw receipt permits
-early source omission on subsequent frames. Invalidation restores the eye's
-stock candidates before extraction. Directional, local-light and reflected
-color retain separate coverage. The G-buffer diagnostic logs active
+The main color lease checks a regional product's canonical source coverage
+when the packet is built. The placement owner can supply authoritative
+coverage and the whole ordinary draws already present in the eye. The
+renderer checks indexed geometry, model storage, materials and the deferred
+pipeline, then revalidates them before extraction. This grants coverage
+independently of visibility. The renderer queues only visible parts of the
+ready cut and reports physical submissions separately. An exact successor
+can reuse the guarded alias backing when a stock page publishes and changes
+the physical roster. Invalidation restores materialized stock candidates
+before extraction, and ordinary stock fallback remains eligible for the
+static GPU scene while an authoritative packet is warming or inactive.
+An unchanged material group, model row slot and deferred phase can adopt a
+rebuilt bind group. An unchanged mesh upload generation and indexed layout can
+adopt relocated allocator slices. The guard checks the existing authored
+snapshot and the remaining draw bindings before reusing coverage.
+Directional, local-light
+and reflected color retain separate coverage. The G-buffer diagnostic logs active
 `jobs` and `dispatched_jobs` for the static GPU scene, including disabled slots
 inside dispatched run spans in the latter count.
 

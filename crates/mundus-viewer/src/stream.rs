@@ -3549,8 +3549,10 @@ pub fn gpu_readiness(
         pipeline_ready(&pipelines, *id)
             .map_err(|err| format!("view {camera:?}, mesh {mesh:?}: {err}"))
     };
-    let render_ready =
-        |view: RoomView, (entity, mesh, material): RenderDrawAsset| -> Result<bool, String> {
+    let render_ready = |view: RoomView,
+                        (entity, mesh, material): RenderDrawAsset,
+                        covered_color: bool|
+     -> Result<bool, String> {
             let Some((mesh, material)) = mesh
                 .filter(|id| meshes.get(*id).is_some())
                 .zip(materials.get(material))
@@ -3559,12 +3561,16 @@ pub fn gpu_readiness(
             };
             if mixed && material.properties.render_method == OpaqueRendererMethod::Deferred {
                 Ok(drawable.contains(&Some(view.camera))
-                    && deferred.draw_ready(view.camera, entity, mesh, material, &pipelines)?)
+                    && (covered_color
+                        || deferred.draw_ready(view.camera, entity, mesh, material, &pipelines)?))
             } else {
                 draw_ready(view.camera, entity)
             }
         };
-    let placement_ready = |view: RoomView, draws: &PlacementDraws| -> Result<bool, String> {
+    let placement_ready = |view: RoomView,
+                           draws: &PlacementDraws,
+                           allow_covered_color: bool|
+     -> Result<bool, String> {
         if draws
             .mesh_groups
             .values()
@@ -3573,8 +3579,16 @@ pub fn gpu_readiness(
             return Ok(false);
         }
         let mut ready = true;
+        let retained = RetainedViewEntity::new(view.camera.into(), None, 0);
         for draw in draws.draws() {
-            ready &= render_ready(view, draw)?;
+            // An authoritative cut can keep this draw out of the main deferred
+            // bin indefinitely. The draw's backing and independent consumers
+            // still use their ordinary readiness checks.
+            let covered_color = allow_covered_color
+                && buffers.as_ref().is_some_and(|buffers| {
+                    buffers.authoritative_source_covered(retained, draw.0.into())
+                });
+            ready &= render_ready(view, draw, covered_color)?;
         }
         for (i, &count) in draws.static_draws.counts.iter().enumerate() {
             let (entity, mesh, _) = draws.assets[draws.static_draws.start + i];
@@ -3636,7 +3650,7 @@ pub fn gpu_readiness(
                         .initial_near_visible(name, room.root)
                     && !room.terrain_draws.is_empty()
                     && room.terrain_draws.values().copied()
-                        .try_fold(true, |ok, draw| Ok::<_, String>(ok & render_ready(view, draw)?))?
+                        .try_fold(true, |ok, draw| Ok::<_, String>(ok & render_ready(view, draw, false)?))?
                 {
                     room.terrain_display = TerrainDisplay::Prepared;
                 }
@@ -3645,9 +3659,9 @@ pub fn gpu_readiness(
                     && (view.camera != main || room.terrain.is_none()
                         || room.terrain_display == TerrainDisplay::Visible)
                     && let Some(shadow_batches) = shadows_for(view)?
-                    && placement_ready(view, &room.placements)?
+                    && placement_ready(view, &room.placements, false)?
                     && room.terrain_draws.values().copied().chain(room.water_draws.iter().copied())
-                        .try_fold(true, |ok, draw| Ok::<_, String>(ok & render_ready(view, draw)?))?
+                        .try_fold(true, |ok, draw| Ok::<_, String>(ok & render_ready(view, draw, false)?))?
                 {
                     if room.placements.pose_bytes != 0 {
                         info!("skin_gpu_ready space={name} pose_reserved_bytes={} staging_bytes={} current_buffer_bytes={} previous_buffer_bytes={}",
@@ -3684,7 +3698,7 @@ pub fn gpu_readiness(
                             } else {
                                 shadows_for(view)?.is_some()
                             })
-                            && placement_ready(view, &page.draws)?
+                            && placement_ready(view, &page.draws, view.camera == main)?
                         {
                             page.preparation = Preparation::Ready(view);
                             pages.spatial.changed(*id);
@@ -3713,7 +3727,7 @@ pub fn gpu_readiness(
                                         id: *id, source, revision: room.revision,
                                     }, &mut page.draws, &mut ray_budget, extracted_mesh);
                                 }
-                            } else if placement_ready(view, &page.draws)? {
+                            } else if placement_ready(view, &page.draws, false)? {
                                 // Only direct mesh pages retain a cooked record for each
                                 // physical draw. Other representations keep their raster proof.
                                 page.confirm_ray(view, extracted_mesh);

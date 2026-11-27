@@ -28,8 +28,11 @@ Regional visual forest meshes use the shared geometry account for construction,
 uploads and resident allocator slices. A content key allows backing reuse
 after a camera change or a verified Undo. Only the current source request and
 a confirmed mesh allocation can authorize a main-view cut. Pressure can revoke
-that backing independently of its cache validity. The stock draw remains the
-fallback while the allocation retires or reloads. [Forest tier preparation](../crates/mundus-viewer/src/forest_tier_startup/README.md)
+that backing independently of its cache validity. The managed owner considers
+selected backing after dormant and wanted backing, and favors coarse coverage
+within each group. Packed placement-page publication can update a cut's stock
+roster while retaining the same regional backing. Confirmed source standby
+continues to provide stock recovery for scoped streaming projections. [Forest tier preparation](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 
 Private placement packs keep independently addressable canonical and effective keys. For identical cold payloads both entries reference one physical packed range. An override can replace the effective entry in a later transaction without rewriting the canonical payload.
 

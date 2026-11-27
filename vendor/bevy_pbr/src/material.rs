@@ -1443,7 +1443,7 @@ pub fn queue_material_meshes(
             };
             if !requeue
                 && (packet_buffers.primary_rebin_contains(view.retained_view_entity, visible_entity)
-                    || packet_buffers.primary_source(view.retained_view_entity, *visible_entity)
+                    || packet_buffers.primary_source_witness(view.retained_view_entity, *visible_entity)
                         && !render_visible_mesh_entities.entity_pair_is_visible(*render_entity, *visible_entity))
             {
                 continue;
@@ -1452,7 +1452,7 @@ pub fn queue_material_meshes(
                 let current_input = |pipeline, kind, asset_id| {
                     let mesh = render_mesh_instances.render_mesh_queue_data(*visible_entity)?;
                     let batchable = mesh.should_batch()
-                        && !packet_buffers.primary_source(view.retained_view_entity, *visible_entity)
+                        && !packet_buffers.primary_source_witness(view.retained_view_entity, *visible_entity)
                         && !(main_lod && mesh.main_view_singleton_lod());
                     (pipeline == pipeline_id
                         && asset_id == mesh.mesh_asset_id().untyped()
@@ -1570,7 +1570,7 @@ pub fn queue_material_meshes(
                         BinnedRenderPhaseType::mesh(
                             mesh_instance.should_batch()
                                 && !packet_buffers
-                                    .primary_source(view.retained_view_entity, *visible_entity)
+                                    .primary_source_witness(view.retained_view_entity, *visible_entity)
                                 && !(main_lod && direct && mesh_instance.main_view_singleton_lod()),
                             &gpu_preprocessing_support,
                         ),
@@ -1601,7 +1601,7 @@ pub fn queue_material_meshes(
                         BinnedRenderPhaseType::mesh(
                             mesh_instance.should_batch()
                                 && !packet_buffers
-                                    .primary_source(view.retained_view_entity, *visible_entity)
+                                    .primary_source_witness(view.retained_view_entity, *visible_entity)
                                 && !(main_lod && direct && mesh_instance.main_view_singleton_lod()),
                             &gpu_preprocessing_support,
                         ),

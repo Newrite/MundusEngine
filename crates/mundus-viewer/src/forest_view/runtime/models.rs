@@ -193,14 +193,12 @@ impl Models {
         node: HlodNode,
         eye: Entity,
         layers: &RenderLayers,
-        frustum: &bevy::camera::primitives::Frustum,
         products: &VisualForestProducts,
         commands: &mut Commands,
     ) -> Option<Box<[Arc<Model>]>> {
         let resident = self.regional.get_mut(&node)?;
         let product = products.ready(node)?;
         if !resident.ready.load(Ordering::Acquire)
-            || !resident.allocation.intersects(frustum)
             || !resident
                 .allocation
                 .regional_product()

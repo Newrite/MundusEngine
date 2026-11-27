@@ -235,6 +235,15 @@ impl ModelAllocation {
         ))
     }
 
+    pub(in crate::forest_view) fn in_reach(
+        &self,
+        position: Vec3,
+        reach: mundus_world::hlod::selection::HlodDistance,
+    ) -> bool {
+        mundus_world::hlod::selection::HlodDistance::to_bounds(position.to_array(), self.bounds)
+            .is_ok_and(|distance| distance <= reach)
+    }
+
     pub(in crate::forest_view) fn despawn(&self, commands: &mut Commands) {
         if let Ok(mut storage) = commands.get_entity(self.storage) {
             storage.despawn();

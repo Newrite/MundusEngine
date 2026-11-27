@@ -120,6 +120,7 @@ pub struct StaticMeshRegionalBinding {
 pub(super) struct RegionalCoverage {
     pub(super) product: [u8; 32],
     pub(super) bindings: Box<[StaticMeshRegionalBinding]>,
+    authority: Option<Cover>,
 }
 
 impl RegionalCoverage {
@@ -130,6 +131,35 @@ impl RegionalCoverage {
         aliases: &[MainEntity],
         bindings: impl IntoIterator<Item = StaticMeshRegionalBinding>,
     ) -> Option<Self> {
+        if !stock.matches_row_coverage(covered) {
+            return None;
+        }
+        Self::bind(product, aliases, bindings, None)
+    }
+
+    pub(super) fn authoritative(
+        product: [u8; 32],
+        authoritative_rows: &[StaticMeshCanonicalRows],
+        product_rows: &[StaticMeshCanonicalRows],
+        aliases: &[MainEntity],
+        bindings: Box<[StaticMeshRegionalBinding]>,
+    ) -> Option<Self> {
+        let basis = authoritative_rows.first()?.basis();
+        let material = AssetId::default();
+        let authority = Cover::collect(basis, authoritative_rows.iter().map(|rows| (material, rows)))?;
+        let covered = Cover::collect(basis, product_rows.iter().map(|rows| (material, rows)))?;
+        if !authority.same(&covered) {
+            return None;
+        }
+        Self::bind(product, aliases, bindings.into_vec(), Some(authority))
+    }
+
+    fn bind(
+        product: [u8; 32],
+        aliases: &[MainEntity],
+        bindings: impl IntoIterator<Item = StaticMeshRegionalBinding>,
+        authority: Option<Cover>,
+    ) -> Option<Self> {
         let mut bindings = bindings
             .into_iter()
             .take(aliases.len().checked_add(1)?)
@@ -139,11 +169,10 @@ impl RegionalCoverage {
             .iter()
             .map(|binding| binding.representative)
             .eq(aliases.iter().copied())
-            || !stock.matches_row_coverage(covered)
         {
             return None;
         }
-        Some(Self { product, bindings })
+        Some(Self { product, bindings, authority })
     }
 }
 
@@ -159,6 +188,11 @@ struct MaterialRun {
 struct Cover {
     basis: StaticMeshCoverageBasis,
     runs: Arc<[MaterialRun]>,
+}
+impl PartialEq for Cover {
+    fn eq(&self, other: &Self) -> bool {
+        self.same(other)
+    }
 }
 impl Cover {
     fn collect<'a>(
@@ -339,14 +373,16 @@ impl StaticMeshSubmittedCover {
         frontier: StaticMeshRangeFrontier,
         packet: &StaticMeshPrimaryPacket,
     ) -> Option<Self> {
-        packet.regional_coverage(frontier)?;
+        let regional = packet.regional_coverage(frontier)?;
         Some(Self {
             proof,
             packet: packet.clone(),
             eye,
             frame,
             frontier,
-            cover: packet.0.canonical_stock.as_ref()?.0.cover.clone(),
+            cover: regional.authority.clone().or_else(|| {
+                packet.0.canonical_stock.as_ref().map(|stock| stock.0.cover.clone())
+            })?,
         })
     }
 }
@@ -528,6 +564,107 @@ pub struct StaticMeshPromotionPreparation {
 mod tests {
     use super::*;
     use bevy_core_pipeline::core_3d::Opaque3d;
+
+    #[test]
+    fn authoritative_regional_coverage_requires_exact_logical_rows_without_stock_draws() {
+        let mut world = World::new();
+        let alias: MainEntity = world.spawn_empty().id().into();
+        let stock: MainEntity = world.spawn_empty().id().into();
+        let basis = StaticMeshCoverageBasis::new(Box::new([StaticMeshCoverageSlab {
+            identity: [1; 32],
+            rows: NonZeroU32::new(20_001).unwrap(),
+        }]))
+        .unwrap();
+        let rows = |range| {
+            StaticMeshCanonicalRows::new(
+                &basis,
+                Box::new([StaticMeshCanonicalRun { slab: 0, rows: range }]),
+            )
+            .unwrap()
+        };
+        let binding = StaticMeshRegionalBinding {
+            representative: alias,
+            mesh: AssetId::default(),
+            material: AssetId::default(),
+            instance_rows: NonZeroU32::MIN,
+        };
+        let authoritative = [rows(0..20_001)];
+        let packet = |product_rows: &[StaticMeshCanonicalRows]| {
+            StaticMeshPrimaryPacket::new_authoritative_regional(
+                NonZeroU64::MIN,
+                [],
+                [2; 32],
+                &authoritative,
+                product_rows,
+                [binding],
+            )
+        };
+
+        assert!(StaticMeshPrimaryPacket::new(NonZeroU64::MIN, [], [alias]).is_none());
+        assert!(packet(&[rows(1..20_001)]).is_none());
+        assert!(packet(&[rows(0..10_001), rows(10_000..20_001)]).is_none());
+        let regional = packet(&[rows(10_000..20_001), rows(0..10_000)]).unwrap();
+        assert!(regional.is_authoritative_regional());
+        assert!(regional.source_ids().is_empty());
+        assert_eq!(regional.coverage_frame(), None);
+
+        let next = |id| {
+            StaticMeshPrimaryPacket::new_authoritative_regional(
+                NonZeroU64::new(id).unwrap(),
+                [stock],
+                [2; 32],
+                &authoritative,
+                &authoritative,
+                [binding],
+            )
+            .unwrap()
+        };
+        assert!(!next(2).continue_authoritative_aliases(&regional));
+        let key = NonZeroU64::MIN;
+        let mut cut = StaticMeshPrimaryCut::default();
+        assert!(cut.install(key, regional.clone()));
+        regional.0.regional_coverage_frame.store(42, Ordering::Release);
+        regional.0.authority.offer_hint.store(2, Ordering::Release);
+        let mut successor = next(2);
+        assert!(successor.continue_authoritative_aliases(&regional));
+        assert!(successor.same_tier(&regional, StaticMeshRangeFrontier::Parent));
+        assert_eq!(successor.coverage_frame(), None);
+        assert!(cut.install(key, successor.clone()));
+        assert_eq!(regional.coverage_frame(), None);
+        assert_eq!(successor.coverage_frame(), None);
+        assert_eq!(successor.0.authority.offer_hint.load(Ordering::Acquire), 2);
+        assert!(!cut.install(key, regional));
+
+        let eye = world.spawn_empty().id();
+        let view = RetainedViewEntity::new(eye.into(), None, 0);
+        let mut buffers = StaticMeshInstanceBuffers::default();
+        let current = |leased: Option<StaticMeshRangeFrontier>| Current {
+            view,
+            eye,
+            packet: successor.clone(),
+            overlap: leased.is_none(),
+            state: EyeState { leased, ..Default::default() },
+        };
+        let snapshots = [
+            (None, false, false),
+            (Some(StaticMeshRangeFrontier::Parent), true, true),
+            (Some(StaticMeshRangeFrontier::Parent), true, false),
+            (None, false, true),
+        ];
+        for (leased, claimed, changed) in snapshots {
+            successor.0.regional_coverage_frame.store(42, Ordering::Release);
+            buffers.primary.begin();
+            buffers.primary.update(current(leased));
+            buffers.primary.finish();
+            assert_eq!(buffers.primary_claims(eye, stock), claimed);
+            assert_eq!(buffers.authoritative_source_covered(view, stock), claimed);
+            assert!(!buffers.authoritative_source_covered(view, alias));
+            assert_eq!(buffers.primary_blocks::<Opaque3d>(Some(eye), stock), claimed);
+            assert_eq!(buffers.primary_rebin_contains(view, &stock), changed);
+            assert!(!buffers.primary_source_witness(view, stock));
+            assert!(buffers.primary_claims(eye, alias));
+        }
+    }
 
     #[test]
     fn regional_bindings_prove_source_coverage_independently_of_physical_rows() {

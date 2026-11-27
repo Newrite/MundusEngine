@@ -16,7 +16,7 @@ use mundus_world::hlod::forest_geometry::ForestGeometry;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
 use mundus_world::hlod::service::HlodProductService;
-use mundus_world::hlod::{HlodNode, HlodRequest};
+use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{PlacementPages, WorldError};
 
 use super::CurrentForestTiers;
@@ -32,6 +32,13 @@ pub(crate) struct Prepared {
     pub(crate) report: ForestTierReport,
     pub(super) slabs: Slabs,
     pub(super) canopies: BTreeMap<HlodNode, Arc<ForestCanopyProxy>>,
+    pub(super) admission: TierAdmission,
+}
+
+#[derive(Debug)]
+pub(super) struct TierAdmission {
+    pub(super) roots: Arc<[HlodNode]>,
+    pub(super) declined: Vec<HlodNode>,
 }
 
 impl Prepared {
@@ -154,6 +161,28 @@ impl Window<'_> {
         current: impl Fn() -> bool,
         verify_source: impl Fn() -> bool,
     ) -> Result<Option<Prepared>, WorldError> {
+        self.prepare(pages, request, shared, current, verify_source, false)
+    }
+
+    pub(super) fn reconcile_runtime(
+        self,
+        pages: &PlacementPages,
+        request: HlodRequest,
+        shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+        current: impl Fn() -> bool,
+    ) -> Result<Option<Prepared>, WorldError> {
+        self.prepare(pages, request, shared, &current, &current, true)
+    }
+
+    fn prepare(
+        self,
+        pages: &PlacementPages,
+        request: HlodRequest,
+        shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+        current: impl Fn() -> bool,
+        verify_source: impl Fn() -> bool,
+        refine_oversized: bool,
+    ) -> Result<Option<Prepared>, WorldError> {
         if !current() {
             return Ok(None);
         }
@@ -182,6 +211,37 @@ impl Window<'_> {
         else {
             return Ok(None);
         };
+        let admission = if refine_oversized {
+            admit_roots(
+                self.roots,
+                slabs
+                    .by_node
+                    .iter()
+                    .map(|(&node, slab)| (node, slab.receipt().rows)),
+                self.policy.max_rows_per_node(),
+            )?
+        } else {
+            TierAdmission {
+                roots: Arc::from(self.roots),
+                declined: Vec::new(),
+            }
+        };
+        if !admission.declined.is_empty() {
+            if !current() {
+                return Ok(None);
+            }
+            // The smaller window only references slabs already authenticated above.
+            let Some(refined) = ForestTierWork::start(
+                self.policy,
+                source,
+                admission.roots.iter().copied(),
+                request,
+            )?
+            else {
+                return Ok(None);
+            };
+            work = refined;
+        }
 
         let open = || {
             HlodProductService::open_node_packets_if_current(
@@ -238,8 +298,48 @@ impl Window<'_> {
             report,
             slabs,
             canopies,
+            admission,
         }))
     }
+}
+
+fn admit_roots(
+    roots: &[HlodNode],
+    slabs: impl IntoIterator<Item = (HlodNode, u32)>,
+    max_rows: u32,
+) -> Result<TierAdmission, WorldError> {
+    let mut rows = BTreeMap::<HlodNode, u64>::new();
+    for (slab, count) in slabs {
+        for node in std::iter::successors(Some(slab), |node| node.parent()) {
+            *rows.entry(node).or_default() += u64::from(count);
+        }
+    }
+    let mut pending = roots.to_vec();
+    let mut accepted = BTreeSet::new();
+    let mut declined = BTreeSet::new();
+    while let Some(node) = pending.pop() {
+        let exact_rows = rows
+            .get(&node)
+            .copied()
+            .ok_or_else(|| invalid(format!("forest tier {node:?} lacks its admitted slabs")))?;
+        if exact_rows <= u64::from(max_rows) {
+            accepted.insert(node);
+        } else if declined.insert(node) {
+            bevy::log::debug!(
+                ?node,
+                exact_rows,
+                max_rows,
+                "forest runtime tier declined for row grant"
+            );
+            if node.level() > HlodLevel::Cell256 {
+                pending.extend(node.children().expect("upper tier has children"));
+            }
+        }
+    }
+    Ok(TierAdmission {
+        roots: accepted.into_iter().collect(),
+        declined: declined.into_iter().collect(),
+    })
 }
 
 pub(super) struct Slabs {
@@ -331,4 +431,40 @@ fn open_slabs(
 
 fn invalid(message: impl Into<String>) -> WorldError {
     WorldError::Invalid(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_oversized_root_keeps_its_siblings_and_admissible_descendants() {
+        let wide = HlodNode::new(HlodLevel::Cell1024, [1, 2]).unwrap();
+        let sibling = HlodNode::new(HlodLevel::Cell256, [6, 7]).unwrap();
+        let [dense, exact, sparse, empty] = wide.children().unwrap();
+        let [oversized_slab, fallback @ ..] = dense.children().unwrap();
+        let slabs = wide
+            .children()
+            .unwrap()
+            .into_iter()
+            .flat_map(|node| node.children().unwrap())
+            .map(|node| {
+                let rows = if node == oversized_slab {
+                    20_001
+                } else if node.parent() == Some(exact) {
+                    5_000
+                } else {
+                    0
+                };
+                (node, rows)
+            })
+            .chain([(sibling, 7_000)]);
+
+        let admitted = admit_roots(&[wide, sibling], slabs, 20_000).unwrap();
+        assert_eq!(
+            admitted.roots.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from_iter([sibling, exact, sparse, empty].into_iter().chain(fallback))
+        );
+        assert_eq!(admitted.declined, [oversized_slab, dense, wide]);
+    }
 }
