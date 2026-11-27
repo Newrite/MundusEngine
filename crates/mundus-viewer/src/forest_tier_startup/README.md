@@ -29,14 +29,22 @@
   access to reclamation. The visual owner can then quote exclusive slabs from
   an inactive mesh and recheck their backing before requesting retirement.
 
-- [visual/retention.rs](visual/retention.rs) can acquire dormant coarse products
-  from the same catalogue and worker pool using spare admission. The wider
+- [visual/retention.rs](visual/retention.rs) acquires dormant coarse products
+  from the same catalogue and worker pool using spare admission after live room
+  coverage. The production
   working set uses the coarse exit distance plus two cells and updates after a
   quarter-cell translation. Whole-worldspace acquisition is an explicit
   experiment mode. Both keep pressure reclamation and view coverage under their
   usual owners. Dormant meshes share the neutral forest material and acquire no
   canonical packet, model page or draw alias solely for retention.
+  Recent main-eye translation and observed regional upload latency can admit one
+  newly eligible coarse mesh before the wider dormant queue. Both use the same
+  spare allowance after current requests. Prediction supplies no canonical
+  request or render coverage. Set `MUNDUS_VISUAL_PREDICTION=0` for a matched
+  nonpredictive control. The `mundus_viewer::forest_visual_prediction=debug`
+  target records admission, readiness, first current demand and withdrawal.
 
+`coarse_visual_retention` enables diagnostics for matched policy controls.
 `mundus_viewer::forest_coarse_retention=info` produces matched sample, dependency,
 and activity records joined by sample number and room. `geometry_bytes` is the
 logical resident lease size. `slot_bytes` is the allocated vertex and index

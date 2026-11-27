@@ -13,7 +13,7 @@ Repeat `--pack DIR` and `--loose DIR` in mounting order. Later mounts win. Use `
 
 `memory.streaming_limit_bytes` sets a streaming cap for controlled runs. Read limits bound work in flight, time budgets bound work started in an update, and render acknowledgments govern when a replacement becomes visible. Include `window.present_mode` and `window.resolution` in frame-time comparisons. [Residency](../docs/residency.md) · [Measurement](../docs/performance.md)
 
-`coarse_visual_retention` enables opt-in receipts for an authenticated cooked visual forest catalogue. Use `local` for the ordinary view-driven acquisition, `wider` to acquire dormant 1024 m products in a heading-independent radius, or `worldspace` to acquire the mounted world's catalogued 1024 m layer under the shared memory budget. The same renderer still selects which cuts to draw. Compare the three modes at the same pose and pressure settings. [Coarse geometry ownership and receipts](../crates/mundus-viewer/src/forest_tier_startup/README.md)
+Authenticated cooked worlds acquire dormant 1024 m forest products in a heading-independent radius after live room coverage, using spare workers and shared memory admission. Set `coarse_visual_retention` explicitly to collect retention receipts. Use `local` for a view-driven control, `wider` for the production policy, or `worldspace` for a whole-catalogue capacity experiment. All three modes use the same residency owner and live cut selection. [Coarse geometry ownership and receipts](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 
 ## Optional builds
 

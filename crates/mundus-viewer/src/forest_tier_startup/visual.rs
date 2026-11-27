@@ -133,7 +133,8 @@ pub(crate) struct VisualForestProducts {
     workers: BTreeMap<HlodNode, Worker>,
     planned_source: Weak<PlacementPages>,
     early: catalogue::EarlyColors,
-    retention: Option<retention::Retention>,
+    predictive_acquisition: bool,
+    retention: retention::Retention,
     stock_leads: BTreeMap<HlodNode, CoarseColorLead>,
     uploads: BTreeMap<HlodNode, Upload>,
     ready: BTreeMap<HlodNode, Arc<ReadyProduct>>,
@@ -374,12 +375,9 @@ pub(crate) fn install(app: &mut App) {
             render.add_systems(ExtractSchedule, extract_pipeline_view);
         }
     }
-    let retention = app
-        .world()
-        .get_resource::<CoarseRetentionMode>()
-        .copied()
-        .map(retention::Retention::new);
-    let observe_retention = retention.is_some();
+    let retention_mode = app.world().get_resource::<CoarseRetentionMode>().copied();
+    let retention =
+        retention::Retention::new(retention_mode.unwrap_or_default(), retention_mode.is_some());
     app.insert_resource(VisualForestProducts {
         scope: None,
         authority: Authority {
@@ -391,6 +389,8 @@ pub(crate) fn install(app: &mut App) {
         workers: BTreeMap::new(),
         planned_source: Weak::new(),
         early: catalogue::EarlyColors::default(),
+        predictive_acquisition: !std::env::var_os("MUNDUS_VISUAL_PREDICTION")
+            .is_some_and(|setting| setting == "0"),
         retention,
         stock_leads: BTreeMap::new(),
         uploads: BTreeMap::new(),
@@ -412,7 +412,7 @@ pub(crate) fn install(app: &mut App) {
         crate::stream::admit_packed_pages.after(bevy::pbr::RequestStaticMeshPrimary),
     );
     catalogue::install(app);
-    if observe_retention {
+    if retention_mode.is_some() {
         retention::install(app);
     }
     app.sub_app_mut(RenderApp).add_systems(
@@ -578,6 +578,9 @@ impl VisualForestProducts {
             let Some(plan) = tiers.plans.get(&node) else {
                 continue;
             };
+            if current {
+                self.early.observe_current_demand(scope, node, now);
+            }
             if let Some(product) = self.ready_for(plan) {
                 let identity = product.identity;
                 if let Some(resident) = self.residents.get_mut(&(node, identity)) {
@@ -833,13 +836,14 @@ impl VisualForestProducts {
                 let (mesh, backing) = (resident.mesh.clone(), resident.backing_live.clone());
                 self.offer(node, coverage, authority, data, mesh, backing);
                 if node.level() == HlodLevel::Cell1024
-                    && let Some(retention) = &self.retention
+                    && let Some(counters) = &self.retention.counters
                 {
-                    retention.counters.reused.fetch_add(1, Ordering::Relaxed);
+                    counters.reused.fetch_add(1, Ordering::Relaxed);
                 }
                 debug!(?node, source_rows, "regional visual mesh backing reused");
             }
             Preparation::Unavailable => {
+                self.early.discard_prediction(node, "unavailable");
                 self.retry.remove(&node);
                 self.unavailable.insert(node);
             }
@@ -858,11 +862,13 @@ impl VisualForestProducts {
             cpu,
             mut gpu,
         } = upload;
+        self.early.observe_upload_ready(data.node, Instant::now());
         let counters = self
             .retention
+            .counters
             .as_ref()
             .filter(|_| data.node.level() == HlodLevel::Cell1024)
-            .map(|retention| retention.counters.clone());
+            .cloned();
         let bytes = gpu.reservation_bytes().0;
         if let Some(counters) = &counters {
             counters.uploads.fetch_add(1, Ordering::Relaxed);
@@ -984,9 +990,9 @@ impl VisualForestProducts {
     fn withdraw_backing(&mut self, (node, identity): ProductKey) -> Option<Resident> {
         let item = self.residents.remove(&(node, identity))?;
         if node.level() == HlodLevel::Cell1024
-            && let Some(retention) = &self.retention
+            && let Some(counters) = &self.retention.counters
         {
-            retention.counters.withdrawn.fetch_add(1, Ordering::Relaxed);
+            counters.withdrawn.fetch_add(1, Ordering::Relaxed);
         }
         item.backing_live.store(false, Ordering::Release);
         if self
@@ -994,6 +1000,7 @@ impl VisualForestProducts {
             .get(&node)
             .is_some_and(|product| product.identity == identity)
         {
+            self.early.discard_prediction(node, "backing withdrawn");
             self.ready.remove(&node);
         }
         self.progress_revision = self.progress_revision.wrapping_add(1);
@@ -1421,6 +1428,7 @@ fn observe_uploads(
             products.progress_revision = products.progress_revision.wrapping_add(1);
             products.backing_revision = products.backing_revision.wrapping_add(1);
             for ((node, _), entry) in std::mem::take(&mut products.residents) {
+                products.early.discard_prediction(node, "device changed");
                 entry.backing_live.store(false, Ordering::Release);
                 products.retire(node, entry.mesh.id(), entry.gpu);
             }
@@ -1460,6 +1468,9 @@ fn observe_uploads(
                         expected_vertices = upload.data.vertices, ?render.buffer_info,
                         "regional visual mesh GPU binding failed validation");
                     products.retire(node, id, upload.gpu);
+                    products
+                        .early
+                        .discard_prediction(node, "invalid uploaded binding");
                     products.unavailable.insert(node);
                 }
             }
@@ -1473,6 +1484,7 @@ fn observe_uploads(
                 debug!(?node, ?id, ?status, "regional visual mesh upload withdrawn");
                 if upload.authority.current() {
                     if status == ManagedMeshUploadStatus::Rejected {
+                        products.early.discard_prediction(node, "upload rejected");
                         products.unavailable.insert(node);
                     } else {
                         products.defer(node, RetryCause::Cooldown);
