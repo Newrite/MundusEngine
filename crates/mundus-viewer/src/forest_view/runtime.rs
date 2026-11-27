@@ -4,6 +4,7 @@ mod canonical;
 mod cpu_receipt;
 mod directional;
 mod driver;
+mod editor_proof;
 mod grazing;
 mod mirror;
 mod models;
@@ -65,6 +66,7 @@ pub(crate) fn install(app: &mut App) {
             projection::install(app);
         }
         cpu_receipt::install(app);
+        editor_proof::install(app);
     }
 }
 

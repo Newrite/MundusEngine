@@ -200,7 +200,7 @@ pub(crate) fn install(app: &mut App) {
         .world_mut()
         .resource_mut::<Assets<StandardMaterial>>()
         .add(StandardMaterial {
-            base_color: Color::WHITE,
+            base_color: Color::srgb(1.0, 1.0, 1.0),
             perceptual_roughness: 1.0,
             opaque_render_method: OpaqueRendererMethod::Deferred,
             ..default()
@@ -789,8 +789,12 @@ fn observe_uploads(
                 gate.clear_request(id);
                 let upload = products.uploads.remove(&node).unwrap();
                 if ready {
+                    debug!(?node, ?id, "regional visual mesh GPU ready");
                     products.promote(upload, &queue);
                 } else {
+                    debug!(?node, ?id, actual_vertices = render.vertex_count,
+                        expected_vertices = upload.data.vertices, ?render.buffer_info,
+                        "regional visual mesh GPU binding failed validation");
                     products.retire(id, upload.gpu);
                     products.unavailable.insert(node);
                 }
@@ -802,6 +806,7 @@ fn observe_uploads(
             ) => {
                 gate.clear_request(id);
                 let upload = products.uploads.remove(&node).unwrap();
+                debug!(?node, ?id, ?status, "regional visual mesh upload withdrawn");
                 if upload.authority.current() {
                     if status == ManagedMeshUploadStatus::Rejected {
                         products.unavailable.insert(node);

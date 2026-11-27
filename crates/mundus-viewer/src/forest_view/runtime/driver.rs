@@ -70,7 +70,7 @@ use super::super::{
     upper::models::ModelAllocation,
 };
 use super::{
-    ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestFrontierScope, ForestRuntime,
+    ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestRuntime,
     PendingCut, PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
     directional, grazing, mirror,
