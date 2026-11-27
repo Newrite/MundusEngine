@@ -735,6 +735,7 @@ fn dispatch(
     canopy: Option<Res<crate::forest_tier_startup::CanopyJobs>>,
     independent_canopy: Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
     products: Option<Res<VisualForestProducts>>,
+    geometry: Res<crate::geometry::MeshStream>,
     cameras: Cameras,
     mut local: Local<Dispatch>,
 ) {
@@ -801,12 +802,10 @@ fn dispatch(
 
     let grant = owner.request_max_nodes();
     let now = Instant::now();
-    // A spatially qualified catalogue product has already begun acquisition.
-    // Bind its ordinary canonical tier without waiting for a fresh scan wave.
-    // The shared worker and every admitted current dependency remain owned by
-    // their existing scheduler. A denied append leaves the current wave intact.
+    // Start the exact immutable packed window independently of the rolling
+    // scheduler. Also feed discovery's ordinary owner for stock fallback and
+    // subsequent refinement when that scheduler can accept the request.
     if runtime.is_some()
-        && !owner.request_worker_pending()
         && let Some(products) = products.as_deref()
         && let Some(early) = products.early_canonical_request(&scope, now, |node, bounds| {
             views.main.visible(bounds)
@@ -815,27 +814,33 @@ fn dispatch(
                     .main_covered
                     .iter()
                     .any(|&root| is_in_tier(node, root))
-                && !state
-                    .submitted
-                    .iter()
-                    .any(|request| is_in_tier(node, request.node))
         })
-        && let Some(requests) = append_early_color(&state.submitted, early, grant, |node| {
-            owner.request_dependencies(node)
-        })
-        && let Some(admitted) = owner.set_requests(&stream, &scope, requests.iter().copied())
     {
-        debug!(room = ?scope.room, node = ?early.node, admitted,
-            "forest discovery joined early color to its canonical tier");
-        state.submitted = requests;
-        let wave = state.main_wave.get_or_insert_with(|| MainWave {
-            candidates: Vec::new(),
-            since: now,
-            prepared: 0,
-            ready: 0,
-        });
-        wave.candidates.push(early);
-        return;
+        if let Some(manifest) = geometry.forest_geometry_manifest() {
+            owner.request_early_window(&stream, &scope, early.node, manifest);
+        }
+        if !owner.request_worker_pending()
+            && !state
+                .submitted
+                .iter()
+                .any(|request| is_in_tier(early.node, request.node))
+            && let Some(requests) = append_early_color(&state.submitted, early, grant, |node| {
+                owner.request_dependencies(node)
+            })
+            && let Some(admitted) = owner.set_requests(&stream, &scope, requests.iter().copied())
+        {
+            debug!(room = ?scope.room, node = ?early.node, admitted,
+                "forest discovery joined early color to its canonical tier");
+            state.submitted = requests;
+            let wave = state.main_wave.get_or_insert_with(|| MainWave {
+                candidates: Vec::new(),
+                since: now,
+                prepared: 0,
+                ready: 0,
+            });
+            wave.candidates.push(early);
+            return;
+        }
     }
 
     if matches!(state.index, Index::Idle) {

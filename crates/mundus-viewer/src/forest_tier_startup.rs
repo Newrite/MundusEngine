@@ -411,26 +411,29 @@ fn prepare_tiers(
     shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     current: impl Fn() -> bool,
 ) -> Result<Option<ReadyTiers>, WorldError> {
-    let Some(cook::Prepared {
-        report,
-        slabs,
-        canopies,
-        admission,
-    }) = (cook::Window {
+    (cook::Window {
         policy: &job.policy,
         lower: &job.lower,
         output: &job.output,
         roots,
     })
     .reconcile_runtime(pages, request, shared, &current)?
-    else {
-        return Ok(None);
-    };
+    .map(|prepared| finish_tiers(job, prepared))
+    .transpose()
+}
+
+fn finish_tiers(job: &TierJob, prepared: cook::Prepared) -> Result<ReadyTiers, WorldError> {
+    let cook::Prepared {
+        report,
+        slabs,
+        canopies,
+        admission,
+    } = prepared;
     let spatial = job
         .bands
         .map(|bands| ForestSpatialIndex::new(bands, report.request, &report.plans, &slabs.by_node))
         .transpose()?;
-    Ok(Some(ReadyTiers {
+    Ok(ReadyTiers {
         request: report.request,
         lower: job.lower.clone(),
         geometry: report.geometry,
@@ -449,7 +452,7 @@ fn prepare_tiers(
             .publication
             .as_ref()
             .map_or(0, |stats| stats.entries.written_bytes),
-    }))
+    })
 }
 
 fn invalid(message: impl Into<String>) -> WorldError {

@@ -11,6 +11,7 @@ pub use batch::{
 };
 
 use std::io;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use mundus_vfs::{DeltaPublishStats, Mount, ResourceFingerprint, Vfs};
@@ -62,6 +63,11 @@ struct Shard {
 /// or losing publication's compare-and-swap. Open authored sources separately.
 pub struct NodePacketStore {
     output: PathBuf,
+    reader: NodePacketReader,
+}
+
+/// Read-only access to canonical packet and tier records in an immutable VFS.
+pub struct NodePacketReader {
     derived: Vfs,
     target: HlodProductTarget,
     prefix: String,
@@ -106,10 +112,56 @@ impl NodePacketStore {
         grant: HlodPublicationGrant,
         open_mount: impl FnOnce(&Path) -> io::Result<Mount>,
     ) -> Result<Self, WorldError> {
-        let prefix = format!("{}/node-packets/256", target.prefix()?);
         let derived = open_derived(output, open_mount)?;
         Ok(Self {
             output: output.into(),
+            reader: NodePacketReader::new(derived, target, grant)?,
+        })
+    }
+
+    /// Stage exactly one current packet and its authority receipt. A source shard edit
+    /// with unchanged selected rows and donors replaces only the receipt.
+    pub fn publish_if_current(
+        &self,
+        source: NodePacketSource<'_>,
+        packet: &NodePacket,
+        request: HlodRequest,
+        select_lod: impl FnMut(&str) -> Option<usize>,
+        current: impl Fn() -> bool,
+    ) -> Result<PublishedNodePacket, WorldError> {
+        let mut batch = self.prepare_batch(source, request, [packet.parent()])?;
+        batch.stage_next(packet, select_lod, &current)?;
+        let mut published = batch.finish()?.publish_if_current(request, current)?;
+        let entry = published
+            .entries
+            .pop()
+            .expect("one requested parent committed");
+        Ok(PublishedNodePacket {
+            request,
+            identity: entry.identity,
+            body: entry.body,
+            reused_body: entry.reused_body,
+            stats: published.stats,
+        })
+    }
+}
+
+impl Deref for NodePacketStore {
+    type Target = NodePacketReader;
+
+    fn deref(&self) -> &Self::Target {
+        &self.reader
+    }
+}
+
+impl NodePacketReader {
+    pub fn new(
+        derived: Vfs,
+        target: HlodProductTarget,
+        grant: HlodPublicationGrant,
+    ) -> Result<Self, WorldError> {
+        let prefix = format!("{}/node-packets/256", target.prefix()?);
+        Ok(Self {
             derived,
             target,
             prefix,
@@ -252,30 +304,45 @@ impl NodePacketStore {
         Ok(Some(plan))
     }
 
-    /// Stage exactly one current packet and its authority receipt. A source shard edit
-    /// with unchanged selected rows and donors replaces only the receipt.
-    pub fn publish_if_current(
+    /// Copy the existing authenticated slab resources into a shipping pack.
+    pub fn export_slab(
         &self,
-        source: NodePacketSource<'_>,
-        packet: &NodePacket,
-        request: HlodRequest,
-        select_lod: impl FnMut(&str) -> Option<usize>,
-        current: impl Fn() -> bool,
-    ) -> Result<PublishedNodePacket, WorldError> {
-        let mut batch = self.prepare_batch(source, request, [packet.parent()])?;
-        batch.stage_next(packet, select_lod, &current)?;
-        let mut published = batch.finish()?.publish_if_current(request, current)?;
-        let entry = published
-            .entries
-            .pop()
-            .expect("one requested parent committed");
-        Ok(PublishedNodePacket {
-            request,
-            identity: entry.identity,
-            body: entry.body,
-            reused_body: entry.reused_body,
-            stats: published.stats,
-        })
+        node: HlodNode,
+        mut write: impl FnMut(&str, &[u8]) -> Result<(), WorldError>,
+    ) -> Result<(), WorldError> {
+        let (marker, product) = self.keys(node)?;
+        let Some((receipt, manifest)) = self.manifest(&marker, node, self.grant.metadata_bytes)?
+        else {
+            return Err(invalid("shipping HLOD slab lacks its current receipt"));
+        };
+        let bytes = read_body(&self.derived, &marker, receipt, self.grant.metadata_bytes)?;
+        write(&marker, &bytes)?;
+        let bytes = read_body(
+            &self.derived,
+            &product,
+            manifest.body,
+            self.grant.product_bytes,
+        )?;
+        write(&product, &bytes)
+    }
+
+    pub fn has_tier(&self, node: HlodNode) -> bool {
+        self.tier_key(node)
+            .is_ok_and(|key| self.derived.resource_len(&key).is_ok())
+    }
+
+    /// Copy a reconciled tier record in the same format used by the runtime.
+    pub fn export_tier(
+        &self,
+        node: HlodNode,
+        write: impl FnOnce(&str, &[u8]) -> Result<(), WorldError>,
+    ) -> Result<(), WorldError> {
+        let key = self.tier_key(node)?;
+        let Some(body) = fingerprint(&self.derived, &key)? else {
+            return Err(invalid("shipping HLOD tier lacks its current receipt"));
+        };
+        let bytes = read_body(&self.derived, &key, body, self.grant.metadata_bytes)?;
+        write(&key, &bytes)
     }
 
     fn require_source(&self, source: NodePacketSource<'_>) -> Result<(), WorldError> {

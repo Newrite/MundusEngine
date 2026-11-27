@@ -16,6 +16,7 @@ use mundus_world::hlod::forest_geometry::ForestGeometry;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
 use mundus_world::hlod::service::HlodProductService;
+use mundus_world::hlod::service::node_packet::NodePacketReader;
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{PlacementPages, WorldError};
 
@@ -172,6 +173,79 @@ impl Window<'_> {
         current: impl Fn() -> bool,
     ) -> Result<Option<Prepared>, WorldError> {
         self.prepare(pages, request, shared, &current, &current, true)
+    }
+
+    pub(super) fn read_mounted(
+        self,
+        pages: &PlacementPages,
+        vfs: &Vfs,
+        request: HlodRequest,
+        current: impl Fn() -> bool,
+    ) -> Result<Option<Prepared>, WorldError> {
+        let reader = NodePacketReader::new(
+            vfs.clone(),
+            self.lower.target().clone(),
+            self.policy
+                .publication_grant(self.lower.publication_grant()),
+        )?;
+        if self.roots.iter().any(|&node| !reader.has_tier(node)) {
+            return Ok(None);
+        }
+        let (assets, world) = pages.source();
+        let resolver = DonorResolver::new(assets, world);
+        let source = NodePacketSource {
+            pages,
+            resolver: &resolver,
+            recipe: self.lower.node_packet_recipe(),
+        };
+        let Some(mut work) =
+            ForestTierWork::start(self.policy, source, self.roots.iter().copied(), request)?
+        else {
+            return Ok(None);
+        };
+        let read = self.lower.node_packet_read_grant();
+        let nodes = work.required_slabs();
+        let Some(working_bytes) = read.working_bytes.checked_mul(nodes.len() as u64) else {
+            return Err(invalid("forest slab working-set accounting overflow"));
+        };
+        let mut by_node = BTreeMap::new();
+        for &node in nodes {
+            if !current() {
+                return Ok(None);
+            }
+            let slab = reader.reopen_tier_slab(source, node, request, read, |_| {
+                Some(source.recipe.donor.tier as usize)
+            })?;
+            let Some(slab) = slab else {
+                return Ok(None);
+            };
+            by_node.insert(node, Arc::new(slab));
+        }
+        loop {
+            match work.advance(&reader, &by_node, &current)? {
+                ForestTierProgress::More => {}
+                ForestTierProgress::Ready => break,
+                _ => return Ok(None),
+            }
+        }
+        let Some(report) = work.finish_mounted() else {
+            return Ok(None);
+        };
+        Ok(Some(Prepared {
+            report,
+            slabs: Slabs {
+                by_node,
+                working_bytes,
+                cold_count: 0,
+                shared_count: 0,
+                source_placement_bytes: 0,
+            },
+            canopies: BTreeMap::new(),
+            admission: TierAdmission {
+                roots: Arc::from(self.roots),
+                declined: Vec::new(),
+            },
+        }))
     }
 
     fn prepare(
