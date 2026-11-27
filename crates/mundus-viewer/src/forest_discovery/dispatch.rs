@@ -45,6 +45,9 @@ use crate::{
 // moving view gets a fresh snapshot after this sweep completes or reaches its cap.
 const UPDATES_PER_SWEEP: usize = 4;
 const VISITS_PER_NODE_PER_UPDATE: usize = 4;
+// A short translation may reuse only the advisory acquisition frontier. Keep
+// the envelope small compared with even the finest represented forest cell.
+const MAIN_DISCOVERY_TRAVEL: f64 = HlodLevel::Cell128.width_meters() as f64 / 16.0;
 const FAR_CASCADES: [usize; 2] = [2, 3];
 const COLOR_VIEWS: usize = 2;
 const VIEW_COUNT: usize = COLOR_VIEWS + COLOR_VIEWS * FAR_CASCADES.len();
@@ -68,6 +71,7 @@ pub(crate) fn install(app: &mut App) {
 struct Dispatch {
     scope: Option<ForestTierRequestScope>,
     index: Index,
+    main_anchor: Option<MainDiscoveryAnchor>,
     sampled: Option<Views>,
     sweep: Option<Sweep>,
     previous: [BTreeSet<HlodNode>; VIEW_COUNT],
@@ -315,7 +319,57 @@ struct View {
     position: [f32; 3],
     frustum: Frustum,
     clip_from_world: Option<[u32; 16]>,
-    reach: Option<HlodDistance>,
+    reach: Option<MainReach>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MainReach {
+    live: HlodDistance,
+    discovery: HlodDistance,
+}
+
+impl MainReach {
+    fn new(meters: f64) -> Option<Self> {
+        Some(Self {
+            live: HlodDistance::from_meters(meters).ok()?,
+            discovery: HlodDistance::from_meters(meters + MAIN_DISCOVERY_TRAVEL).ok()?,
+        })
+    }
+}
+
+struct MainDiscoveryAnchor {
+    view: View,
+    refresh_after: Instant,
+}
+
+fn sample_main_view(anchor: &mut Option<MainDiscoveryAnchor>, live: View, now: Instant) -> View {
+    if live.reach.is_none() {
+        *anchor = None;
+        return live;
+    }
+    if let Some(current) = anchor
+        && current.view.eye == live.eye
+        && current.view.reach == live.reach
+    {
+        let travel_squared: f64 = live
+            .position
+            .into_iter()
+            .zip(current.view.position)
+            .map(|(a, b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum();
+        if travel_squared == 0.0
+            || (travel_squared <= MAIN_DISCOVERY_TRAVEL.powi(2) && now < current.refresh_after)
+        {
+            return current.view;
+        }
+    }
+
+    debug!(eye = ?live.eye, position = ?live.position, "forest discovery sampled main working set");
+    *anchor = Some(MainDiscoveryAnchor {
+        view: live,
+        refresh_after: now + MAIN_PROBE_INTERVAL,
+    });
+    live
 }
 
 impl PartialEq for View {
@@ -371,20 +425,34 @@ impl View {
     fn in_reach(self, bounds: Bounds) -> bool {
         self.reach.map_or_else(
             || self.visible(bounds),
-            |reach| HlodDistance::to_bounds(self.position, bounds).is_ok_and(|d| d <= reach),
+            |reach| HlodDistance::to_bounds(self.position, bounds).is_ok_and(|d| d <= reach.live),
+        )
+    }
+
+    fn in_discovery_reach(self, bounds: Bounds) -> bool {
+        self.reach.map_or_else(
+            || self.visible(bounds),
+            |reach| {
+                HlodDistance::to_bounds(self.position, bounds).is_ok_and(|d| d <= reach.discovery)
+            },
         )
     }
 }
 
 /// A heading-independent envelope of the camera's actual far corners.
 pub(crate) fn camera_reach(projection: &Projection) -> Option<HlodDistance> {
+    HlodDistance::from_meters(far_corner_meters(projection)).ok()
+}
+
+fn far_corner_meters(projection: &Projection) -> f64 {
     let far = projection.far();
-    let reach = projection
-        .get_frustum_corners(-far, -far)
-        .into_iter()
-        .map(|corner| corner.length())
-        .fold(0.0_f32, f32::max);
-    HlodDistance::from_meters(f64::from(reach)).ok()
+    f64::from(
+        projection
+            .get_frustum_corners(-far, -far)
+            .into_iter()
+            .map(|corner| corner.length())
+            .fold(0.0_f32, f32::max),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -541,7 +609,7 @@ impl Cameras<'_, '_> {
             pose,
             frustum,
         );
-        main.reach = camera_reach(projection);
+        main.reach = MainReach::new(far_corner_meters(projection));
         let capture = (|| {
             let (recipe, color) = match mirror?.forest_capture() {
                 Some(recipe) => (recipe, true),
@@ -702,6 +770,7 @@ fn dispatch(
         .flatten();
     let Some(mut views) = views else {
         *directional = DirectionalForestViews::default();
+        state.main_anchor = None;
         state.sampled = None;
         state.sweep = None;
         state.staged = None;
@@ -760,6 +829,11 @@ fn dispatch(
         return;
     };
     let grant = owner.request_max_nodes();
+    let now = Instant::now();
+    let discovery_views = Views {
+        main: sample_main_view(&mut state.main_anchor, views.main, now),
+        ..views
+    };
     let sampled = state.sampled;
     if let Err(error) = advance(
         &mut state.sampled,
@@ -767,12 +841,12 @@ fn dispatch(
         &mut state.previous,
         &mut state.staged,
         index,
-        views,
+        discovery_views,
         grant,
     ) {
         warn!(room = ?scope.room, %error, "forest discovery view rejected");
         state.sweep = None;
-        state.sampled = Some(views);
+        state.sampled = Some(discovery_views);
     }
     if sampled != state.sampled {
         state.shadow_waiting = false;
@@ -802,16 +876,7 @@ fn dispatch(
             .extend(window.declined().iter().copied());
     }
     let declined = &state.declined_tiers;
-    for (scan, view) in staged.scans[..COLOR_VIEWS]
-        .iter_mut()
-        .zip([Some(views.main), views.mirror])
-    {
-        if let Some(view) = view {
-            scan.refine_declined(index, view, declined);
-        }
-    }
     let retained: &[HlodNode] = retained.as_ref().map_or(&[], |window| window.roots());
-    let now = Instant::now();
     let pages = stream.cooked_shadow_pages(
         &pilot.space,
         scope.room,
@@ -862,6 +927,14 @@ fn dispatch(
         state.next_main_probe = Some(now + MAIN_PROBE_INTERVAL);
         state.main_product_revision = product_revision;
     }
+    for (scan, view) in staged.scans[..COLOR_VIEWS]
+        .iter_mut()
+        .zip([Some(staged.views.main), views.mirror])
+    {
+        if let Some(view) = view {
+            scan.refine_declined(index, view, declined);
+        }
+    }
     let covered: BTreeSet<_> = runtime
         .as_ref()
         .into_iter()
@@ -876,7 +949,7 @@ fn dispatch(
         .collect();
     if state
         .sampled
-        .is_some_and(|sampled| sampled.main == views.main)
+        .is_some_and(|sampled| sampled.main == discovery_views.main)
         && state
             .main_covered
             .iter()
@@ -919,17 +992,24 @@ fn dispatch(
         }
     }
     for candidate in &mut staged.scans[0].candidates {
-        candidate.in_view = views.main.visible(candidate.request.bounds);
+        let bounds = candidate.request.bounds;
+        candidate.in_view = views.main.visible(bounds);
+        if let Ok(distance) = HlodDistance::to_bounds(views.main.position, bounds) {
+            candidate.distance = distance;
+        }
     }
     let main_eligible = |candidate: &Candidate| {
         let node = candidate.request.node;
         runtime.is_none()
-            || (!covered.contains(&node)
+            || (views
+                .main
+                .reach
+                .map_or(candidate.in_view, |reach| candidate.distance <= reach.live)
+                && !covered.contains(&node)
                 && !state.deferred_main.contains_key(&node)
                 && (candidate.in_view
                     || (candidate.intent == ForestDiscoveryIntent::Current
                         && node.level() == HlodLevel::Cell1024
-                        && views.main.in_reach(candidate.request.bounds)
                         && !product_ready(products, node))))
     };
     let main_current = runtime.is_some()
@@ -1292,7 +1372,7 @@ impl Scan {
                 pending.extend(children.into_iter().filter_map(|child| {
                     let bounds = index.nodes.get(&child)?.bounds;
                     let distance = HlodDistance::to_bounds(view.position, bounds).ok()?;
-                    view.in_reach(bounds).then_some(Candidate {
+                    view.in_discovery_reach(bounds).then_some(Candidate {
                         request: ForestTierRequest {
                             node: child,
                             bounds,
@@ -1353,7 +1433,7 @@ impl Scan {
                 &mut self.cursor,
                 view.position,
                 budget,
-                |bounds| view.in_reach(bounds),
+                |bounds| view.in_discovery_reach(bounds),
                 |node| {
                     if previous.contains(&node) {
                         HlodCoverage::Proxy
@@ -2014,7 +2094,7 @@ mod tests {
         let view = |pose: Transform| {
             let pose = GlobalTransform::from(pose);
             let mut view = View::new(eye, &pose, &projection.compute_frustum(&pose));
-            view.reach = camera_reach(&projection);
+            view.reach = MainReach::new(far_corner_meters(&projection));
             view
         };
         let forward = view(Transform::IDENTITY);
@@ -2027,6 +2107,140 @@ mod tests {
         assert!(!reverse.visible(bounds));
         assert!(forward.in_reach(bounds) && reverse.in_reach(bounds));
         assert!(forward.same_reach(reverse));
+    }
+
+    fn test_main_view(x: f32, reach: f64) -> View {
+        let pose = GlobalTransform::from(Transform::from_xyz(x, 0.0, 0.0));
+        let mut view = View::new(
+            Eye::Main {
+                camera: Entity::PLACEHOLDER,
+                window: Entity::PLACEHOLDER,
+            },
+            &pose,
+            &Frustum::default(),
+        );
+        view.reach = MainReach::new(reach);
+        view
+    }
+
+    #[test]
+    fn short_motion_reuses_main_scan_until_time_or_distance_expires() {
+        let now = Instant::now();
+        let mut anchor = None;
+        let first = test_main_view(0.0, 1000.0);
+        assert_eq!(
+            sample_main_view(&mut anchor, first, now).position,
+            first.position
+        );
+        let moved = test_main_view(4.0, 1000.0);
+        assert_eq!(
+            sample_main_view(&mut anchor, moved, now).position,
+            first.position
+        );
+        assert_eq!(
+            sample_main_view(&mut anchor, moved, now + MAIN_PROBE_INTERVAL).position,
+            moved.position,
+        );
+        let jumped = test_main_view(100.0, 1000.0);
+        assert_eq!(
+            sample_main_view(&mut anchor, jumped, now + MAIN_PROBE_INTERVAL).position,
+            jumped.position,
+        );
+        let resized = test_main_view(101.0, 1001.0);
+        assert_eq!(
+            sample_main_view(&mut anchor, resized, now + MAIN_PROBE_INTERVAL).reach,
+            resized.reach,
+        );
+    }
+
+    #[test]
+    fn main_discovery_envelope_covers_nearby_motion_without_admitting_out_of_reach_work() {
+        let view = test_main_view(0.0, 1000.0);
+        let bounds = Bounds {
+            min: [1004.0, -1.0, -1.0],
+            max: [1006.0, 1.0, 1.0],
+        };
+        assert!(view.in_discovery_reach(bounds));
+        assert!(!view.in_reach(bounds));
+        assert!(test_main_view(4.0, 1000.0).in_reach(bounds));
+    }
+
+    #[test]
+    fn retained_main_scan_avoids_index_visits_during_local_travel() {
+        let bands = HlodDistanceBands::from_bytes(include_bytes!(
+            "../../../../data/coastal-forest-tiers/settings/forest-spatial-bands.json"
+        ))
+        .unwrap();
+        let index = ForestDiscovery::from_shards(
+            ResourceFingerprint {
+                len: 0,
+                digest: [0; 32],
+            },
+            [1; 32],
+            HlodRequest {
+                source_generation: 1,
+                sequence: 1,
+            },
+            bands,
+            (0..24).map(|x| {
+                let min_x = 256.0 * x as f32;
+                (
+                    PlacementPageId {
+                        cell: [x, 0],
+                        shard: 0,
+                    },
+                    Bounds {
+                        min: [min_x, 0.0, 0.0],
+                        max: [min_x + 20.0, 20.0, 20.0],
+                    },
+                    100,
+                )
+            }),
+        )
+        .unwrap();
+        let now = Instant::now();
+        let count_visits = |retain: bool| {
+            let mut state = Dispatch::default();
+            let mut visits = 0;
+            for step in 0..24 {
+                let live = test_main_view(step as f32 / 4.0, 3500.0);
+                let main = if retain {
+                    sample_main_view(
+                        &mut state.main_anchor,
+                        live,
+                        now + Duration::from_millis(step),
+                    )
+                } else {
+                    live
+                };
+                let previous = state.sampled;
+                advance(
+                    &mut state.sampled,
+                    &mut state.sweep,
+                    &mut state.previous,
+                    &mut state.staged,
+                    &index,
+                    Views {
+                        main,
+                        mirror: None,
+                        directional: [None; VIEW_COUNT - COLOR_VIEWS],
+                    },
+                    256,
+                )
+                .unwrap();
+                if state.sampled != previous {
+                    visits += state.staged.as_ref().unwrap().scans[0].visits;
+                }
+            }
+            visits
+        };
+        let retained = count_visits(true);
+        let exact = count_visits(false);
+        assert!(retained > 0);
+        assert!(
+            exact >= 4 * retained,
+            "{exact} exact versus {retained} retained"
+        );
     }
 
     #[test]
