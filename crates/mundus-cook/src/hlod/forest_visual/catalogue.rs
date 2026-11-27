@@ -61,6 +61,10 @@ pub struct VisualForestCell {
 }
 
 impl VisualForestCell {
+    pub fn xz(&self) -> [i128; 2] {
+        self.xz
+    }
+
     pub fn identity(&self) -> NodePacketIdentity {
         self.identity
     }
@@ -213,6 +217,10 @@ impl VisualForestRegion {
             NodeChildMembership::Empty => 0,
             NodeChildMembership::Members { rows, .. } => rows.get(),
         }
+    }
+
+    pub fn cells(&self) -> &[VisualForestCell] {
+        &self.cells
     }
 
     pub fn cell(&self, xz: [i128; 2]) -> Option<&VisualForestCell> {

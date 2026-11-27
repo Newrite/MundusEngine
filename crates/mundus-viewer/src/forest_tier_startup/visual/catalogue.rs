@@ -42,9 +42,17 @@ pub(super) struct EarlyColors {
     source: Weak<PlacementPages>,
     load: Load,
     leads: BTreeMap<HlodNode, ColorLeadProgress>,
-    candidates: Vec<(HlodNode, HlodDistance)>,
+    candidates: Vec<Candidate>,
     selected: HashSet<HlodNode>,
     view: Option<(Vec3, Mat3A, Mat4, Instant)>,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    node: HlodNode,
+    distance: HlodDistance,
+    avoidable_rows: u64,
+    center_distance: f32,
 }
 
 impl Default for EarlyColors {
@@ -126,7 +134,9 @@ impl EarlyColors {
         };
         self.candidates
             .iter()
-            .filter_map(|&(node, distance)| {
+            .enumerate()
+            .filter_map(|(rank, &candidate)| {
+                let node = candidate.node;
                 let lead = self.leads.get(&node)?;
                 if !lead.current(now) {
                     return None;
@@ -134,8 +144,11 @@ impl EarlyColors {
                 let stage = stage(node)?;
                 let bounds = catalogue.products.region(node)?.source_bounds();
                 needs(node, bounds).then_some((
-                    stage,
-                    distance,
+                    (
+                        candidate.avoidable_rows == 0,
+                        std::cmp::Reverse(stage),
+                        rank,
+                    ),
                     ForestTierRequest {
                         node,
                         bounds,
@@ -143,12 +156,8 @@ impl EarlyColors {
                     },
                 ))
             })
-            .min_by(|(stage_a, a, _), (stage_b, b, _)| {
-                stage_b
-                    .cmp(stage_a)
-                    .then_with(|| a.partial_cmp(b).expect("finite catalogue distance"))
-            })
-            .map(|(_, _, request)| request)
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, request)| request)
     }
 
     fn prepare(
@@ -205,6 +214,7 @@ impl EarlyColors {
         frustum: &Frustum,
         bands: HlodDistanceBands,
         now: Instant,
+        allow_stock_avoidance: impl Fn([i128; 2]) -> bool,
     ) {
         let Load::Ready(catalogue) = &self.load else {
             return;
@@ -233,7 +243,9 @@ impl EarlyColors {
             frustum
                 .intersects_obb_identity(&Aabb::from_min_max(bounds.min.into(), bounds.max.into()))
         };
+        let clip_from_world = projection * Mat4::from(transform.affine().inverse());
         let regions = catalogue.products.regions();
+        let mut avoidable = BTreeMap::new();
         self.candidates.clear();
         catalogue.index.visit_matching(
             visible,
@@ -245,7 +257,22 @@ impl EarlyColors {
                     HlodDistance::to_bounds(pos.to_array(), region.source_bounds())
                     && bands.band(node.level()).wants_proxy(distance, false)
                 {
-                    self.candidates.push((node, distance));
+                    let avoidable_rows = region
+                        .cells()
+                        .iter()
+                        .filter(|cell| {
+                            *avoidable
+                                .entry(cell.xz())
+                                .or_insert_with(|| allow_stock_avoidance(cell.xz()))
+                        })
+                        .map(|cell| u64::from(cell.source_rows()))
+                        .sum();
+                    self.candidates.push(Candidate {
+                        node,
+                        distance,
+                        avoidable_rows,
+                        center_distance: center_distance(clip_from_world, region.source_bounds()),
+                    });
                 }
                 true
             },
@@ -255,26 +282,50 @@ impl EarlyColors {
     }
 }
 
-fn rank_frontier(candidates: &mut Vec<(HlodNode, HlodDistance)>, selected: &mut HashSet<HlodNode>) {
+fn center_distance(clip_from_world: Mat4, bounds: Bounds) -> f32 {
+    let center = (Vec3::from_array(bounds.min) + Vec3::from_array(bounds.max)) * 0.5;
+    let clip = clip_from_world * center.extend(1.0);
+    if !clip.is_finite() || clip.w <= f32::EPSILON {
+        return f32::INFINITY;
+    }
+    let projected = clip.truncate() / clip.w;
+    projected.truncate().length_squared()
+}
+
+fn rank_frontier(candidates: &mut Vec<Candidate>, selected: &mut HashSet<HlodNode>) {
     // Coarseness breaks ownership ties inside one branch. It does not order
     // acquisition of spatially independent regions.
-    candidates.sort_unstable_by_key(|&(node, _)| (std::cmp::Reverse(node.level()), node));
+    candidates.sort_unstable_by_key(|candidate| {
+        (std::cmp::Reverse(candidate.node.level()), candidate.node)
+    });
     selected.clear();
-    candidates.retain(|&(node, _)| {
-        let mut parent = node.parent();
+    candidates.retain(|candidate| {
+        let mut parent = candidate.node.parent();
         while let Some(ancestor) = parent {
             if selected.contains(&ancestor) {
                 return false;
             }
             parent = ancestor.parent();
         }
-        selected.insert(node)
+        selected.insert(candidate.node)
     });
-    candidates.sort_unstable_by(|(left, near), (right, far)| {
-        near.partial_cmp(far)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| right.level().cmp(&left.level()))
-            .then_with(|| left.cmp(right))
+    candidates.sort_unstable_by(|left, right| {
+        (left.avoidable_rows == 0)
+            .cmp(&(right.avoidable_rows == 0))
+            .then_with(|| {
+                if left.avoidable_rows == 0 || right.avoidable_rows == 0 {
+                    return std::cmp::Ordering::Equal;
+                }
+                left.center_distance
+                    .total_cmp(&right.center_distance)
+                    .then_with(|| right.avoidable_rows.cmp(&left.avoidable_rows))
+            })
+            .then_with(|| {
+                left.distance
+                    .partial_cmp(&right.distance)
+                    .expect("finite catalogue distance")
+            })
+            .then_with(|| left.node.cmp(&right.node))
     });
 }
 
@@ -370,9 +421,14 @@ fn acquire(
     // immediately consume this mesh if its canonical membership matches.
     products.enter_scope(scope, &source.source, None);
     let now = Instant::now();
-    products
-        .early
-        .choose(transform, view.clip_from_view(), frustum, bands, now);
+    products.early.choose(
+        transform,
+        view.clip_from_view(),
+        frustum,
+        bands,
+        now,
+        |cell| stream.can_avoid_forest_stock(&pilot.space, scope.room, cell),
+    );
     let pool = AsyncComputeTaskPool::get();
     let limit = pool.thread_num().div_ceil(2).max(1);
     let free = limit.saturating_sub(products.workers.len() + products.uploads.len());
@@ -382,12 +438,13 @@ fn acquire(
     let Load::Ready(catalogue) = &products.early.load else {
         return;
     };
-    for (node, distance) in products
+    for candidate in products
         .early
         .candidates
         .iter()
         .copied()
-        .filter(|(node, _)| {
+        .filter(|candidate| {
+            let node = &candidate.node;
             !products.workers.contains_key(node)
                 && !products.uploads.contains_key(node)
                 && !products.ready.contains_key(node)
@@ -397,6 +454,12 @@ fn acquire(
         .take(free)
         .collect::<Vec<_>>()
     {
+        let Candidate {
+            node,
+            distance,
+            avoidable_rows,
+            center_distance,
+        } = candidate;
         let regions = catalogue.products.clone();
         let Some(region) = regions.region(node) else {
             continue;
@@ -407,6 +470,8 @@ fn acquire(
         debug!(
             ?node,
             ?distance,
+            avoidable_rows,
+            center_distance,
             retained,
             "early visual forest product admitted"
         );
@@ -515,16 +580,55 @@ mod tests {
         let near = HlodNode::new(HlodLevel::Cell512, [2, 1]).unwrap();
         let redundant = near.children().unwrap()[0];
         let mut candidates = vec![
-            (far, HlodDistance::from_meters(4500.0).unwrap()),
-            (redundant, HlodDistance::from_meters(2100.0).unwrap()),
-            (near, HlodDistance::from_meters(2200.0).unwrap()),
+            candidate(far, 4500.0, 0, 0.0),
+            candidate(redundant, 2100.0, 0, 0.0),
+            candidate(near, 2200.0, 0, 0.0),
         ];
         let mut selected = HashSet::new();
         rank_frontier(&mut candidates, &mut selected);
         assert_eq!(
-            candidates.iter().map(|&(node, _)| node).collect::<Vec<_>>(),
+            candidates
+                .iter()
+                .map(|candidate| candidate.node)
+                .collect::<Vec<_>>(),
             vec![near, far]
         );
         assert!(!selected.contains(&redundant));
+    }
+    #[test]
+    fn useful_primary_cohorts_lead_pages_that_still_need_stock() {
+        let near_mandatory = HlodNode::new(HlodLevel::Cell256, [3, 0]).unwrap();
+        let off_center = HlodNode::new(HlodLevel::Cell512, [3, 1]).unwrap();
+        let centered = HlodNode::new(HlodLevel::Cell512, [3, 2]).unwrap();
+        let centered_small = HlodNode::new(HlodLevel::Cell512, [3, 3]).unwrap();
+        let mut candidates = vec![
+            candidate(near_mandatory, 650.0, 0, 0.0),
+            candidate(off_center, 1800.0, 2400, 0.9),
+            candidate(centered, 2200.0, 1200, 0.01),
+            candidate(centered_small, 2100.0, 80, 0.01),
+        ];
+        let mut selected = HashSet::new();
+        rank_frontier(&mut candidates, &mut selected);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.node)
+                .collect::<Vec<_>>(),
+            vec![centered, centered_small, off_center, near_mandatory],
+        );
+    }
+
+    fn candidate(
+        node: HlodNode,
+        distance: f64,
+        avoidable_rows: u64,
+        center_distance: f32,
+    ) -> Candidate {
+        Candidate {
+            node,
+            distance: HlodDistance::from_meters(distance).unwrap(),
+            avoidable_rows,
+            center_distance,
+        }
     }
 }
