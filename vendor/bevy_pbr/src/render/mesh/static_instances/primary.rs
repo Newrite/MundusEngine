@@ -569,7 +569,16 @@ pub(super) struct PrimaryFrame {
     eyes: HashMap<Address, Current>,
     present: std::collections::HashSet<Address>,
     previews: HashMap<Address, (RetainedViewEntity, StaticMeshPromotionCandidate)>,
+    successors: HashMap<
+        Address,
+        (
+            RetainedViewEntity,
+            StaticMeshPrimaryPacket,
+            CpuVisibilitySelection,
+        ),
+    >,
     preview_members: HashMap<(Entity, MainEntity), Address>,
+    successor_members: std::collections::HashSet<(Entity, MainEntity)>,
     preview_stock: HashMap<(Entity, MainEntity), Address>,
     promoted: std::collections::HashSet<Address>,
     members: EntityHashMap<MainEntityHashMap<Option<StaticMeshCutScope>>>,
@@ -591,27 +600,34 @@ impl PrimaryFrame {
         self.present.insert(address);
         let old = self.eyes.insert(address, current);
         let new = &self.eyes[&address];
+        let regional_swap = old.is_some()
+            && self
+                .successors
+                .get(&address)
+                .is_some_and(|(_, p, _)| Arc::ptr_eq(&p.0, &new.packet.0));
         if old
             .as_ref()
             .is_none_or(|o| !Arc::ptr_eq(&o.packet.0, &new.packet.0))
         {
             let members = self.members.entry(eye).or_default();
             if let Some(o) = &old {
-                for id in o.packet.0.overlap.candidates() {
-                    let id = MainEntity::from(*id);
-                    if members.get(&id) == Some(&address.1) {
-                        members.remove(&id);
+                if !regional_swap {
+                    for id in &o.packet.0.sources {
+                        if members.get(id) == Some(&address.1) {
+                            members.remove(id);
+                        }
+                    }
+                }
+                for id in &o.packet.0.aliases {
+                    if members.get(id) == Some(&address.1) {
+                        members.remove(id);
                     }
                 }
             }
-            members.extend(
-                new.packet
-                    .0
-                    .overlap
-                    .candidates()
-                    .iter()
-                    .map(|&id| (id.into(), address.1)),
-            );
+            if !regional_swap {
+                members.extend(new.packet.0.sources.iter().map(|&id| (id, address.1)));
+            }
+            members.extend(new.packet.0.aliases.iter().map(|&id| (id, address.1)));
         }
         self.views.insert(view, eye);
         if let Some(old) = &old
@@ -625,10 +641,24 @@ impl PrimaryFrame {
                 && c.claims_source_draws() == new.claims_source_draws()
         }) {
             let ids = self.changed.entry(view).or_default();
-            if let Some(previous) = previous {
-                Self::changed_members(ids, previous, Some(new));
+            if regional_swap && let Some(previous) = previous {
+                // The staged packet has the same stock routing. Only aliases can change.
+                for (from, to) in [(previous, new), (new, previous)] {
+                    ids.extend(
+                        from.packet
+                            .0
+                            .aliases
+                            .iter()
+                            .copied()
+                            .filter(|id| to.packet.0.aliases.binary_search(id).is_err()),
+                    );
+                }
+            } else {
+                if let Some(previous) = previous {
+                    Self::changed_members(ids, previous, Some(new));
+                }
+                Self::changed_members(ids, new, previous);
             }
-            Self::changed_members(ids, new, previous);
         }
         let before = previous.and_then(|c| c.state.leased);
         let now = new.state.leased;
@@ -718,8 +748,45 @@ impl PrimaryFrame {
                 .extend(old.aliases().iter().copied());
         }
     }
+    fn set_successor(
+        &mut self,
+        address: Address,
+        view: RetainedViewEntity,
+        staged: Option<&cut::RegionalSuccessor>,
+    ) {
+        if self
+            .successors
+            .get(&address)
+            .is_some_and(|(old_view, old, _)| {
+                *old_view == view && staged.is_some_and(|p| Arc::ptr_eq(&old.0, &p.intent.packet.0))
+            })
+        {
+            return;
+        }
+        self.clear_successor(address);
+        if let Some(staged) = staged {
+            for &id in staged.added.candidates() {
+                self.successor_members.insert((address.0, id.into()));
+                self.changed.entry(view).or_default().insert(id.into());
+            }
+            self.successors.insert(
+                address,
+                (view, staged.intent.packet.clone(), staged.added.clone()),
+            );
+        }
+    }
+
+    fn clear_successor(&mut self, address: Address) {
+        if let Some((view, _, added)) = self.successors.remove(&address) {
+            for &id in added.candidates() {
+                self.successor_members.remove(&(address.0, id.into()));
+                self.changed.entry(view).or_default().insert(id.into());
+            }
+        }
+    }
+
     fn previews_alias(&self, eye: Entity, id: MainEntity) -> bool {
-        self.preview_members.contains_key(&(eye, id))
+        self.preview_members.contains_key(&(eye, id)) || self.successor_members.contains(&(eye, id))
     }
     fn changed_members(
         ids: &mut MainEntityHashSet,
@@ -755,6 +822,16 @@ impl PrimaryFrame {
             .collect();
         for key in stale {
             self.clear_preview(key);
+        }
+
+        let stale: Vec<_> = self
+            .successors
+            .keys()
+            .filter(|key| !self.present.contains(*key))
+            .copied()
+            .collect();
+        for key in stale {
+            self.clear_successor(key);
         }
 
         self.eyes.retain(|eye, old| {
@@ -818,8 +895,21 @@ pub(in crate::render::mesh) fn extract_primary(
         }
         let mut add = |packet: &StaticMeshPrimaryPacket,
                        preview: Option<&StaticMeshPromotionCandidate>,
+                       successor: Option<&cut::RegionalSuccessor>,
                        selection: Option<&CpuVisibilitySelection>| {
             let view = RetainedViewEntity::new(main.into(), None, 0);
+            let address = packet.address(eye);
+            frame.update(Current {
+                eye,
+                view,
+                packet: packet.clone(),
+                overlap: selection.is_some_and(|s| s.same_selection(&packet.0.overlap)),
+                state: EyeState {
+                    leased: steady.as_deref().and_then(|s| s.frontier(eye, packet)),
+                    ..default()
+                },
+            });
+            frame.set_successor(address, view, successor);
             frame.set_preview(packet.address(eye), view, preview);
             frame.set_promoted(
                 packet.address(eye),
@@ -832,23 +922,18 @@ pub(in crate::render::mesh) fn extract_primary(
                         .is_some_and(|s| s.emitting)
                 }),
             );
-            frame.update(Current {
-                eye,
-                view: RetainedViewEntity::new(main.into(), None, 0),
-                packet: packet.clone(),
-                overlap: selection.is_some_and(|s| s.same_selection(&packet.0.overlap)),
-                state: EyeState {
-                    leased: steady.as_deref().and_then(|s| s.frontier(eye, packet)),
-                    ..default()
-                },
-            })
         };
         if let (Some(cut), Some(scopes)) = (cut, scopes) {
             for (&key, slot) in &cut.slots {
-                add(&slot.packet, slot.preview.as_ref(), scopes.get(key));
+                add(
+                    &slot.packet,
+                    slot.preview.as_ref(),
+                    slot.successor.as_ref(),
+                    scopes.get(key),
+                );
             }
         } else if let Some(packet) = packet.filter(|p| p.bind_scope(None)) {
-            add(packet, None, selection);
+            add(packet, None, None, selection);
         }
     }
     frame.finish();

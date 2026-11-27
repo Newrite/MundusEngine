@@ -124,6 +124,13 @@ pub(super) struct RegionalCoverage {
 }
 
 impl RegionalCoverage {
+    pub(super) fn same_authority(&self, other: &Self) -> bool {
+        self.authority
+            .as_ref()
+            .zip(other.authority.as_ref())
+            .is_some_and(|(a, b)| a.same(b))
+    }
+
     pub(super) fn new(
         product: [u8; 32],
         stock: &StaticMeshStockRoster,
