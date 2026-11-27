@@ -76,6 +76,10 @@ impl<T> ForestFrontier<T> {
         &self.entries
     }
 
+    pub(in crate::forest_view) fn is_coarse_fallback(&self, node: HlodNode) -> bool {
+        self.coarse_fallbacks.contains(&node)
+    }
+
     pub(crate) fn same_members(&self, other: &Self) -> bool {
         self.scope == other.scope && same_members(&self.entries, &other.entries)
     }
@@ -1159,7 +1163,7 @@ mod tests {
                 && entry.intent == ForestPreparationIntent::Current
         }));
         let coarse = apply(cold);
-        assert!(coarse.coarse_fallbacks.contains(&map.root));
+        assert!(coarse.is_coarse_fallback(map.root));
         assert_eq!(drawn(&coarse).len(), 1);
         let refined = apply(
             map.select_with_ordinary(

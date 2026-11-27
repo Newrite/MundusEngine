@@ -136,6 +136,7 @@ fn advance(
         Phase::Undone | Phase::Redone => prior,
         _ => None,
     };
+    let record_preferred_product = matches!(proof.phase, Phase::Baseline | Phase::Moved);
     let [x, _, z] = pose.translation;
     let active = runtime.active_cuts().find_map(|cut| {
         let applied = cut.completed_frame()?;
@@ -152,6 +153,7 @@ fn advance(
             let node = HlodNode::from_world_xz(model.node.level(), [x, z]).ok()?;
             if model.node != node
                 || !product.current()
+                || (record_preferred_product && cut.cut().frontier().is_coarse_fallback(node))
                 || expected_product.is_some_and(|prior| {
                     prior.node != model.node || prior.product != product.identity
                 })
