@@ -383,7 +383,7 @@ pub struct RegionalCanopyReceipt {
 }
 
 impl RegionalCanopyReceipt {
-    /// The renderer has prepared an allocation and a compatible pipeline.
+    /// The renderer has prepared a current GPU allocation.
     pub fn ready(&self) -> bool {
         self.backing.lock().unwrap().resident.strong_count() != 0
     }
@@ -648,6 +648,7 @@ impl ForestCanopyGeometry {
                     }),
                     ..Default::default()
                 });
+                cache.nominate_startup_render_pipeline(id);
                 self.pipeline = Some(id);
                 id
             }

@@ -28,7 +28,10 @@ use bevy_shader::{
 use bevy_tasks::{Task, TaskPool, TaskPoolBuilder};
 use bevy_utils::default;
 use core::{future::Future, mem};
-use std::sync::{Mutex, PoisonError};
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, PoisonError},
+};
 use wgpu::{PipelineCompilationOptions, VertexBufferLayout as RawVertexBufferLayout};
 
 /// A pipeline defining the data layout and shader logic for a specific GPU task.
@@ -276,11 +279,11 @@ impl Drop for RenderPipelineAttempt {
     }
 }
 
-/// One current startup nomination and at most one task on its private worker.
-/// Pending attempts remain in the ordinary pipeline waiting set.
+/// Startup nominations carry only cache IDs. The ordinary waiting set and
+/// cache entries own pipeline work. The worker runs at most one attempt.
 #[derive(Default)]
 struct StartupRenderPipeline {
-    nominated: Option<usize>,
+    nominations: Mutex<VecDeque<CachedPipelineId>>,
     active: Option<usize>,
     worker: Option<TaskPool>,
 }
@@ -531,9 +534,9 @@ impl PipelineCache {
         id
     }
 
-    /// Prioritize one already queued render pipeline during asynchronous startup.
+    /// Prioritize a queued render pipeline during asynchronous startup.
     /// A compiled pipeline or one already running on the shared pool is reused.
-    pub fn nominate_startup_render_pipeline(&mut self, id: CachedRenderPipelineId) {
+    pub fn nominate_startup_render_pipeline(&self, id: CachedRenderPipelineId) {
         if self.synchronous_pipeline_compilation
             || !cfg!(all(
                 not(target_arch = "wasm32"),
@@ -543,13 +546,16 @@ impl PipelineCache {
         {
             return;
         }
-        self.startup_render_pipeline.nominated = (self.startup_render_pipeline.active
-            == Some(id.id())
-            || matches!(
-                self.get_render_pipeline_state(id),
-                CachedPipelineState::Queued
-            ))
-        .then_some(id.id());
+        if !matches!(
+            self.get_render_pipeline_state(id),
+            CachedPipelineState::Queued
+        ) {
+            return;
+        }
+        let mut nominations = self.startup_render_pipeline.nominations.lock().unwrap();
+        if !nominations.contains(&id.id()) {
+            nominations.push_back(id.id());
+        }
     }
 
     /// With the pipeline timing log enabled, trace the next attempt for this
@@ -670,9 +676,9 @@ impl PipelineCache {
         &mut self,
         id: CachedPipelineId,
         descriptor: RenderPipelineDescriptor,
+        startup_worker: bool,
     ) -> CachedPipelineState {
         use RenderPipelineStage::*;
-        let startup_worker = self.startup_render_pipeline.nominated == Some(id);
         let mut timing = self
             .render_pipeline_timing
             .as_mut()
@@ -1054,7 +1060,7 @@ impl PipelineCache {
 
         self.process_startup_render_pipeline(&mut pipelines, &mut waiting_pipelines);
         for id in waiting_pipelines {
-            self.process_pipeline(&mut pipelines[id], id);
+            self.process_pipeline(&mut pipelines[id], id, false);
         }
 
         self.pipelines = pipelines;
@@ -1085,41 +1091,54 @@ impl PipelineCache {
         pipelines: &mut [CachedPipeline],
         waiting: &mut HashSet<CachedPipelineId>,
     ) {
-        let startup = &self.startup_render_pipeline;
-        for id in [startup.active, startup.nominated].into_iter().flatten() {
-            if !waiting.remove(&id) {
-                continue;
-            }
+        let mut nominations =
+            mem::take(self.startup_render_pipeline.nominations.get_mut().unwrap());
+        if let Some(id) = self.startup_render_pipeline.active {
             let pipeline = &mut pipelines[id];
-            let active = self.startup_render_pipeline.active == Some(id);
-            if active && !matches!(pipeline.state, CachedPipelineState::Creating(_)) {
-                // Shader reload may have replaced the in-flight cache state.
+            if matches!(pipeline.state, CachedPipelineState::Creating(_)) && waiting.remove(&id) {
+                self.process_pipeline(pipeline, id, false);
+            }
+            if !matches!(pipeline.state, CachedPipelineState::Creating(_)) {
                 self.startup_render_pipeline.active = None;
-            }
-            let nominated = self.startup_render_pipeline.nominated == Some(id);
-            if nominated
-                && matches!(pipeline.state, CachedPipelineState::Queued)
-                && self.startup_render_pipeline.active.is_some()
-            {
-                self.waiting_pipelines.insert(id);
-                continue;
-            }
-            self.process_pipeline(pipeline, id);
-            if active && !matches!(pipeline.state, CachedPipelineState::Creating(_)) {
-                self.startup_render_pipeline.active = None;
-            }
-            if nominated && !self.waiting_pipelines.contains(&id) {
-                self.startup_render_pipeline.nominated = None;
             }
         }
+
+        let mut dispatched = None;
+        for _ in 0..nominations.len() {
+            let id = nominations.pop_front().expect("one nominated pipeline");
+            if waiting.remove(&id) {
+                let pipeline = &mut pipelines[id];
+                let queued = matches!(pipeline.state, CachedPipelineState::Queued);
+                if queued && self.startup_render_pipeline.active.is_some() {
+                    self.waiting_pipelines.insert(id);
+                } else {
+                    self.process_pipeline(pipeline, id, queued);
+                    if queued {
+                        dispatched = Some(id);
+                        continue;
+                    }
+                }
+            }
+            if self.waiting_pipelines.contains(&id) {
+                nominations.push_back(id);
+            }
+        }
+        // A missing shader must give the other queued nominations a turn.
+        nominations.extend(dispatched);
+        *self.startup_render_pipeline.nominations.get_mut().unwrap() = nominations;
     }
 
-    fn process_pipeline(&mut self, cached_pipeline: &mut CachedPipeline, id: usize) {
+    fn process_pipeline(
+        &mut self,
+        cached_pipeline: &mut CachedPipeline,
+        id: usize,
+        startup_worker: bool,
+    ) {
         match &mut cached_pipeline.state {
             CachedPipelineState::Queued => {
                 cached_pipeline.state = match &cached_pipeline.descriptor {
                     PipelineDescriptor::RenderPipelineDescriptor(descriptor) => {
-                        self.start_create_render_pipeline(id, *descriptor.clone())
+                        self.start_create_render_pipeline(id, *descriptor.clone(), startup_worker)
                     }
                     PipelineDescriptor::ComputePipelineDescriptor(descriptor) => {
                         self.start_create_compute_pipeline(id, *descriptor.clone())

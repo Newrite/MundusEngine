@@ -288,15 +288,13 @@ impl RegionalView {
             .or_else(|| { unavailable("view_uniform"); None })?.offset;
         let projection = canopy::CanopyProjection::current(world, stamp)
             .or_else(|| { unavailable("projection"); None })?;
-        let (pipeline_id, pipeline) = if let Some(pinned) = pinned {
-            (pinned.pipeline_id, pinned.pipeline.clone())
+        let pipeline = if let Some(pinned) = pinned {
+            Some((pinned.pipeline_id, pinned.pipeline.clone()))
         } else {
-            let Some(pipeline) = geometry.pipeline(world) else {
-                if trace_gate {
-                    geometry.trace_regional_pipeline(world, stamp.frame);
-                }
-                return None;
-            };
+            let pipeline = geometry.pipeline(world);
+            if pipeline.is_none() && trace_gate {
+                geometry.trace_regional_pipeline(world, stamp.frame);
+            }
             pipeline
         };
         let device = world.get_resource::<RenderDevice>()?;
@@ -356,13 +354,15 @@ impl RegionalView {
             accepted.push(offer);
         }
         if trace_gate {
-            tracing::trace!(target: C3_GATE_TRACE, frame = stamp.frame, view = ?stamp.view, ?pipeline_id,
+            let pipeline_ready = pipeline.is_some();
+            tracing::trace!(target: C3_GATE_TRACE, frame = stamp.frame, view = ?stamp.view, pipeline_ready,
                 eligible_offers, waiting_uploads, ?first_upload_gate, prepared_draws = draws.len(),
                 "C3 canopy geometry gate");
         }
         if draws.is_empty() {
             return None;
         }
+        let (pipeline_id, pipeline) = pipeline?;
         Some(Self {
             submission: canopy::RegionalCanopySubmission {
                 view: stamp.retained,
