@@ -101,7 +101,7 @@ impl ForestSourceDraw {
     }
 }
 
-fn outside_stock_view([min, max]: [Vec3; 2], frustum: &Frustum) -> bool {
+pub(crate) fn outside_stock_view([min, max]: [Vec3; 2], frustum: &Frustum) -> bool {
     if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
         return false;
     }

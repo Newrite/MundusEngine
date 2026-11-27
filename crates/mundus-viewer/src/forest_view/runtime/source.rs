@@ -25,6 +25,7 @@ use crate::{
         forest_source::{
             ForestSourceCoverage, ForestSourceDraw, ForestSourceDrawAddress, ForestSourceInput,
             ForestSourcePartition, ForestSourcePartitionBuild, ForestSourceStep,
+            outside_stock_view,
         },
     },
 };
@@ -805,15 +806,44 @@ impl SourceRoster {
         request: HlodRequest,
         frustum: &Frustum,
     ) -> bool {
-        self.sections.iter().all(|section| {
-            section
+        let mut visible = BTreeSet::new();
+        for section in &self.sections {
+            let packet = section.proof.slab.packet();
+            // Whole-page and whole-draw bounds may also contain ordinary
+            // placements unrelated to this cut. Exclude a section only when
+            // its authenticated covered rows provably miss the eye.
+            let outside = packet.buckets().iter().all(|bucket| {
+                bucket.children.iter().enumerate().all(|(ordinal, child)| {
+                    let selected = match section.coverage {
+                        ForestSourceCoverage::Parent => true,
+                        ForestSourceCoverage::Children(leaves) => leaves[ordinal],
+                    };
+                    !selected
+                        || child.rows.is_empty()
+                        || child.bounds.is_some_and(|bounds| {
+                            outside_stock_view([bounds.min.into(), bounds.max.into()], frustum)
+                        })
+                })
+            });
+            if outside {
+                continue;
+            }
+            if !section
                 .proof
                 .partition
                 .unpublished_stock_outside_view(stream, request, frustum)
-        }) && self.draws.iter().all(|draw| {
-            draw.live(stream, request)
-                .is_some_and(|draw| draw.stock_ready_for_view(frustum))
-        })
+            {
+                return false;
+            }
+            visible.insert(packet.parent());
+        }
+        self.draws
+            .iter()
+            .filter(|draw| visible.contains(&draw.proof.slab.packet().parent()))
+            .all(|draw| {
+                draw.live(stream, request)
+                    .is_some_and(|draw| draw.stock_ready_for_view(frustum))
+            })
     }
 
     pub(super) fn stock_rows(&self) -> u64 {

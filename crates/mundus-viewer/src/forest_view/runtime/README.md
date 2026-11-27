@@ -29,6 +29,9 @@ The next finer tier's exit distance limits coarse fallback on approach.
 Refinement requests ordinary stock while the incumbent still covers the view.
 An excessively coarse visible incumbent can release to ready stock while a
 finer regional candidate is pending, including between discovery windows.
+An independently ready subtree can change tier while an unresolved sibling
+retains its current coverage. Stock handover tests covered source bounds
+before checking physical pages and draws for the visible portions of the cut.
 Only main-eye deferred color and its represented prepass phases participate in
 the compact cut. Shadow and reflection views keep their own eligibility.
 

@@ -1117,7 +1117,10 @@ fn refresh_eye(
                             )
                     })
                 });
-        owner.need_stock(prepared.scope(), root.near_stock);
+        let waiting_for_bridge = root.prepared.as_ref().is_some_and(|next| {
+            (prepared.is_regional() || next.is_regional()) && next.current(bindings.stream)
+        });
+        owner.need_stock(prepared.scope(), root.near_stock || waiting_for_bridge);
         if let Some(receipt) = installed.report.lock().unwrap().take() {
             let phase_cost = receipt.phase_cost;
             let canonical = receipt.canonical.clone();
