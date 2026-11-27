@@ -786,7 +786,7 @@ fn update(
             });
             input
                 .visual
-                .set_demand(&tiers, demand[0].iter().map(|&(_, node)| node));
+                .set_demand(&tiers, demand[0].iter().copied());
             let has_regional_product = |node| {
                 tiers
                     .plans

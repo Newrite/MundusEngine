@@ -22,6 +22,13 @@ pages needed by the editor, same-space portals or ray environment retain
 ordinary admission. Withdrawing a grant returns the page to ordinary
 demand if the eye still requires it.
 
+In a packed Game room with no portal or ray demand, the visual product owner
+can lead stock admission. The placement scheduler gives an admitted, current
+regional request up to 250 ms to cover a fully represented cell. The page
+still participates in required coverage during this interval. A deadline,
+independent demand, or loss of product preparation returns it to ordinary
+admission. This uses the existing worker and render owners.
+
 Editor pose edits keep authored page membership and picking ordinals stable.
 The worker reuses the live draw layout for moves within a forest leaf. Moving
 a forest placement across a 128 m leaf boundary rebuilds the affected authored

@@ -640,6 +640,7 @@ pub struct Stream {
     page_apply_debt: Duration,
     pub(crate) require_all_placement_pages: bool,
     placement_step: Option<PlacementEyes>,
+    packed_page_admission: Option<String>,
     placement_assets: PlacementAssets,
     resident: BTreeMap<String, Resident>,
     pub(crate) model_page_budget: Option<Arc<bevy::render::dedicated_memory::DedicatedGpuBudget>>,
@@ -920,6 +921,7 @@ impl Stream {
             placement_page_read_bytes: crate::config::DEFAULT_PLACEMENT_PAGE_READ_BYTES.get(),
             require_all_placement_pages: false,
             placement_step: None,
+            packed_page_admission: None,
             placement_assets: default(),
             resident: BTreeMap::new(),
             model_page_budget: None,
@@ -3924,6 +3926,19 @@ pub fn gpu_readiness(
     }
 }
 
+pub(crate) fn admit_packed_pages(
+    mut stream: ResMut<Stream>,
+    index: Res<SceneIndex>,
+    visual: Res<crate::forest_tier_startup::visual::VisualForestProducts>,
+    device: Option<Res<RenderDevice>>,
+) {
+    if let Some(space) = stream.packed_page_admission.take() {
+        placement_pages::schedule(
+            &mut stream, &index, None, &space, None, device.as_deref(), Some(&visual),
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Scene streaming declares its ECS resource access"
@@ -3956,6 +3971,7 @@ pub fn stream_spaces(
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.room").entered();
     let (window, forest, surface) = cameras;
+    stream.packed_page_admission = None;
     let aspect = portal::aspect(&window);
     let candidate = portal::candidate(&index, &pilot, aspect).filter(|c| c.demand);
     let target = candidate.as_ref().map(|c| c.target.space.as_str());
@@ -4467,12 +4483,20 @@ pub fn stream_spaces(
                     .is_some_and(|r| r.revision == r.requested_revision)
         });
     let Some(name) = next else {
-        if stream.has_placement_pages(&pilot.space)
+        let plan_before_stock = !all
+            && editor.is_none()
+            && target.is_none()
+            && stream.ray_environment.is_none()
+            && forest.is_some()
+            && surface.is_some()
+            && stream.resident.get(&pilot.space).is_some_and(|room| {
+                room.pages.as_ref().and_then(PageRoom::packed_source).is_some()
+            });
+        if plan_before_stock {
+            stream.packed_page_admission = Some(pilot.space.clone());
+        } else if stream.has_placement_pages(&pilot.space)
             || target.is_some_and(|target| stream.has_placement_pages(target))
         {
-            let started = Instant::now();
-            let before = stream.page_work.active_read_pages();
-            let workers_before = stream.page_work.active_reads();
             placement_pages::schedule(
                 &mut stream,
                 &index,
@@ -4480,12 +4504,8 @@ pub fn stream_spaces(
                 &pilot.space,
                 target,
                 device.as_deref(),
+                None,
             );
-            let submitted = stream.page_work.active_read_pages() - before;
-            if submitted != 0 {
-                let workers = stream.page_work.active_reads() - workers_before;
-                debug!(submitted, workers, dispatch_us = %started.elapsed().as_micros(), "placement page dispatch");
-            }
         }
         return;
     };

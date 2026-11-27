@@ -1805,7 +1805,29 @@ pub(super) fn schedule(
     main: &str,
     portal: Option<&str>,
     device: Option<&RenderDevice>,
+    visual: Option<&crate::forest_tier_startup::visual::VisualForestProducts>,
 ) {
+    let started = Instant::now();
+    let before = stream.page_work.active_read_pages();
+    let workers_before = stream.page_work.active_reads();
+    schedule_into_queue(stream, index, editor, main, portal, device, visual);
+    let submitted = stream.page_work.active_read_pages() - before;
+    if submitted != 0 {
+        let workers = stream.page_work.active_reads() - workers_before;
+        debug!(submitted, workers, dispatch_us = %started.elapsed().as_micros(), "placement page dispatch");
+    }
+}
+
+fn schedule_into_queue(
+    stream: &mut Stream,
+    index: &SceneIndex,
+    editor: Option<&Editor>,
+    main: &str,
+    portal: Option<&str>,
+    device: Option<&RenderDevice>,
+    visual: Option<&crate::forest_tier_startup::visual::VisualForestProducts>,
+) {
+    let started = Instant::now();
     let jobs = stream.placement_page_jobs;
     // Bound packed reads and authored row snapshots waiting for publication.
     // A batch plan owns its physical permits separately for admitted groups.
@@ -1901,7 +1923,33 @@ pub(super) fn schedule(
                 return;
             }
         }
-        let mut candidates = pages.candidates(&stream.page_work, generation, false);
+        let coarse_lead = visual
+            .filter(|visual| visual.has_coarse_color_lead(generation, started))
+            .zip(pages.demand.as_ref())
+            .filter(|(_, demand)| {
+                demand.attempted.is_none()
+                    && demand.settings.proposed_sun.is_none()
+                    && pages.local_lights.pending.is_empty()
+            })
+            .map(|(visual, demand)| {
+                (
+                    visual,
+                    coverage::Volume::new(demand.pose, demand.settings, &pages.local_lights.active),
+                )
+            });
+        let mut candidates = pages
+            .candidates(&stream.page_work, generation, false)
+            .filter(|page| {
+                let held = coarse_lead.as_ref().is_some_and(|(visual, volume)| {
+                    visual.leads_color_stock(page.id.cell, started)
+                        && !volume.needs_stock(page.bounds, true)
+                });
+                if held && pages.receipts.is_some() {
+                    debug!(target: "mundus_viewer::placement_page_receipts",
+                        %space, ?generation, page = ?page.id, "stock admission led by a regional color request");
+                }
+                !held
+            });
         let mut foreground = Vec::new();
         let mut background = Vec::new();
         if let Some((current, attempted)) = pages.motion_demand() {

@@ -49,6 +49,7 @@ use mundus_world::{
 use super::CurrentForestTiers;
 use crate::{
     forest_spatial::ForestTierScope,
+    forest_view::frontier::ForestPreparationIntent,
     frame_budget::FrameBudget,
     geometry::{
         MeshStream, NATIVE_RECLAIM_PROBES_PER_EXTRACT, NativeMeshBacking, native_mesh_backing,
@@ -60,6 +61,9 @@ use crate::{
 
 const VERTEX_BYTES: u64 = size_of::<[f32; 10]>() as u64;
 const RETRY_DELAY: Duration = Duration::from_millis(250);
+// Keep the lead below the first retry window. The stock queue may still
+// serve independent coverage and fill otherwise idle admission slots.
+const MAX_COARSE_COLOR_LEAD: Duration = Duration::from_millis(250);
 type ProductKey = (HlodNode, [u8; 32]);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -120,6 +124,7 @@ pub(crate) struct VisualForestProducts {
     wanted: HashSet<HlodNode>,
     selected: HashSet<HlodNode>,
     workers: BTreeMap<HlodNode, Worker>,
+    stock_leads: BTreeMap<HlodNode, CoarseColorLead>,
     uploads: BTreeMap<HlodNode, Upload>,
     ready: BTreeMap<HlodNode, Arc<ReadyProduct>>,
     residents: BTreeMap<ProductKey, Resident>,
@@ -204,6 +209,14 @@ impl Retry {
     }
 }
 
+// An admitted mesh request can influence scheduling while its backing
+// prepares. Only the renderer can remove a page from required coverage.
+struct CoarseColorLead {
+    complete_cells: Box<[[i128; 2]]>,
+    until: Instant,
+    current: bool,
+}
+
 struct Worker {
     authority: Authority,
     task: Task<Result<Preparation, WorldError>>,
@@ -281,6 +294,7 @@ pub(crate) fn install(app: &mut App) {
         wanted: HashSet::new(),
         selected: HashSet::new(),
         workers: BTreeMap::new(),
+        stock_leads: BTreeMap::new(),
         uploads: BTreeMap::new(),
         ready: BTreeMap::new(),
         residents: BTreeMap::new(),
@@ -294,7 +308,11 @@ pub(crate) fn install(app: &mut App) {
         progress_revision: 0,
         native_reclaim: NativeReclaim::default(),
     })
-    .add_systems(PostUpdate, poll.before(AssetEventSystems));
+    .add_systems(PostUpdate, poll.before(AssetEventSystems))
+    .add_systems(
+        PostUpdate,
+        crate::stream::admit_packed_pages.after(bevy::pbr::RequestStaticMeshPrimary),
+    );
     app.sub_app_mut(RenderApp).add_systems(
         ExtractSchedule,
         observe_uploads
@@ -312,6 +330,7 @@ impl VisualForestProducts {
             self.retry.clear();
             self.wanted.clear();
             self.selected.clear();
+            self.stock_leads.clear();
         }
     }
 
@@ -347,7 +366,7 @@ impl VisualForestProducts {
     pub(crate) fn set_demand(
         &mut self,
         tiers: &CurrentForestTiers<'_>,
-        nodes: impl IntoIterator<Item = HlodNode>,
+        nodes: impl IntoIterator<Item = (ForestPreparationIntent, HlodNode)>,
     ) {
         self.wanted.clear();
         let scope = ForestTierScope {
@@ -370,9 +389,13 @@ impl VisualForestProducts {
         let pool = AsyncComputeTaskPool::get();
         let admitted = pool.thread_num().div_ceil(2).max(1);
         let mut growth = None;
-        for node in nodes {
+        for (intent, node) in nodes {
             if node.level() == HlodLevel::Cell128 || !self.wanted.insert(node) {
                 continue;
+            }
+            let current = intent == ForestPreparationIntent::Current;
+            if let Some(lead) = self.stock_leads.get_mut(&node) {
+                lead.current = current;
             }
             let Some(plan) = tiers.plans.get(&node) else {
                 continue;
@@ -414,6 +437,30 @@ impl VisualForestProducts {
                 })
                 .collect();
             let Some(slabs) = slabs else { continue };
+            // The tier plan and slabs already belong to this exact placement
+            // source. Count descriptors only when the product is first admitted.
+            let source = tiers.source.pages();
+            self.stock_leads.entry(node).or_insert_with(|| {
+                let complete_cells = plan
+                    .slabs()
+                    .iter()
+                    .filter(|slab| slab.rows != 0)
+                    .filter_map(|slab| {
+                        let begin = source.partition_point(|page| page.id.cell < slab.cell);
+                        let end = source.partition_point(|page| page.id.cell <= slab.cell);
+                        let rows = source[begin..end]
+                            .iter()
+                            .map(|page| page.placement_count)
+                            .sum::<usize>();
+                        (rows == slab.rows as usize).then_some(slab.cell)
+                    })
+                    .collect();
+                CoarseColorLead {
+                    complete_cells,
+                    until: now + MAX_COARSE_COLOR_LEAD,
+                    current,
+                }
+            });
             let input = Work {
                 plan: plan.clone(),
                 slabs,
@@ -433,6 +480,37 @@ impl VisualForestProducts {
                 },
             );
         }
+        self.stock_leads.retain(|node, _| self.wanted.contains(node));
+    }
+
+    pub(crate) fn has_coarse_color_lead(&self, room: Entity, now: Instant) -> bool {
+        self.scope.is_some_and(|scope| scope.room == room)
+            && self.authority.current()
+            && self.stock_leads.iter().any(|(&node, lead)| self.leads_stock(node, lead, now))
+    }
+
+    pub(crate) fn leads_color_stock(&self, cell: [i128; 2], now: Instant) -> bool {
+        let Ok(leaf) = HlodNode::new(HlodLevel::Cell256, cell) else {
+            return false;
+        };
+        let parent = leaf.parent();
+        [Some(leaf), parent, parent.and_then(HlodNode::parent)]
+            .into_iter()
+            .flatten()
+            .any(|node| {
+                self.stock_leads.get(&node).is_some_and(|lead| {
+                    self.leads_stock(node, lead, now) && lead.complete_cells.contains(&cell)
+                })
+            })
+    }
+
+    fn leads_stock(&self, node: HlodNode, lead: &CoarseColorLead, now: Instant) -> bool {
+        lead.current
+            && now < lead.until
+            && !lead.complete_cells.is_empty()
+            && (self.workers.contains_key(&node)
+                || self.uploads.contains_key(&node)
+                || self.ready(node).is_some())
     }
 
     fn defer(&mut self, node: HlodNode, cause: RetryCause) {
