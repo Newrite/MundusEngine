@@ -14,7 +14,7 @@ use mundus_world::hlod::forest_geometry::FAR_FOREST_LEVELS;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::service::{HlodProductService, HlodPublicationGrant};
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
-use mundus_world::{PackedPlacementSource, PackedPlacementStartup, PlacementPages, WorldError};
+use mundus_world::{PackedPlacementSource, PackedPlacementStartup, PlacementPages};
 
 const USAGE: &str = "usage: mundus-cook forest-canopy [--node <width> <x> <z>] [--hlod-cache] <output> <source-pack> [overlay-pack ...]";
 
@@ -80,7 +80,7 @@ pub(super) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
     };
     let roots = match node {
         Some(node) => BTreeSet::from([node]),
-        None => forest_roots(&pages, &lower)?,
+        None => policy.forest_roots(&pages, &lower)?,
     };
     let open_store = |grant: HlodPublicationGrant| {
         HlodProductService::open_node_packets(&output, lower.target().clone(), grant)
@@ -205,18 +205,6 @@ fn defer_to_children(node: HlodNode, windows: &mut Vec<HlodNode>, reason: &str) 
     {
         windows.extend(children.into_iter().rev());
     }
-}
-
-fn forest_roots(
-    pages: &PlacementPages,
-    lower: &ForestPacketPolicy,
-) -> Result<BTreeSet<HlodNode>, WorldError> {
-    pages
-        .pages()
-        .iter()
-        .filter(|page| page.bases.iter().any(|base| lower.includes_base(base)))
-        .map(|page| ForestTierPolicy::affected_tiers(page.id.cell).map(|[_, _, root]| root))
-        .collect()
 }
 
 fn log_result(node: HlodNode, cooked: canopy::ForestCanopyCooked, started: Instant) {

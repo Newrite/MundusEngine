@@ -369,7 +369,7 @@ fn compact(
     Ok(geometry)
 }
 
-fn write_geometry(output: &mut impl Write, geometry: &MeshGeometry) -> io::Result<()> {
+pub(crate) fn write_geometry(output: &mut impl Write, geometry: &MeshGeometry) -> io::Result<()> {
     for (i, vertex) in geometry.vertices.iter().enumerate() {
         for component in vertex
             .position

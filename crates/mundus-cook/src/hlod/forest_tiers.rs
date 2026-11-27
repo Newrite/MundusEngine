@@ -263,6 +263,19 @@ impl ForestTierPolicy {
         let upper = middle.parent().expect("512 m node has a parent");
         Ok([lower, middle, upper])
     }
+
+    pub fn forest_roots(
+        &self,
+        pages: &PlacementPages,
+        lower: &super::forest_packets::ForestPacketPolicy,
+    ) -> Result<BTreeSet<HlodNode>, WorldError> {
+        pages
+            .pages()
+            .iter()
+            .filter(|page| page.bases.iter().any(|base| lower.includes_base(base)))
+            .map(|page| Self::affected_tiers(page.id.cell).map(|[_, _, root]| root))
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

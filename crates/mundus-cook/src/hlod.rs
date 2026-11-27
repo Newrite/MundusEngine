@@ -2,6 +2,7 @@
 
 pub mod forest_packets;
 pub mod forest_tiers;
+pub mod forest_visual;
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
