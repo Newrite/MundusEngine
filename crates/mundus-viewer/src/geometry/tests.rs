@@ -65,6 +65,27 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
 }
 
 #[test]
+fn binding_wakeups_mark_changed_demand_even_before_backing_changes() {
+    let mut stream = stream();
+    let mut projected = PlacementDemand::default();
+    projected.meshes.entry(0).or_default().main = Some(u32::MAX);
+    stream.collect_if_changed(&projected).unwrap();
+    assert!(stream.binding_changes().is_empty());
+
+    projected.aggregate_revision += 1;
+    projected.spatial_meshes.insert(0);
+    stream.collect_if_changed(&projected).unwrap();
+    assert_eq!(stream.binding_changes(), &HashSet::from([0]));
+    stream.clear_binding_changes();
+
+    projected.aggregate_revision += 1;
+    projected.meshes.clear();
+    projected.spatial_meshes.clear();
+    stream.collect_if_changed(&projected).unwrap();
+    assert_eq!(stream.binding_changes(), &HashSet::from([0]));
+}
+
+#[test]
 fn forest_standby_resolves_fine_and_coarse_and_rejects_retired_meshes() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("loose");
@@ -383,6 +404,7 @@ impl MeshStream {
         level: usize,
     ) {
         let tier = Tier { slot, level };
+        self.binding_changes.insert(slot);
         let bytes = self.mesh_range(tier).bytes;
         let mesh = assets.add(Mesh::from(Cuboid::default()));
         self.live.insert(

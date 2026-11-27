@@ -14,7 +14,7 @@ pub(crate) mod shadow;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::{self, BufWriter, Write},
     num::NonZeroU64,
@@ -51,7 +51,7 @@ use bevy::{
     },
 };
 use mundus_vfs::Vfs;
-use mundus_world::{MeshAsset, MeshGeometry, PreparedSkinRig, WorldIndex};
+use mundus_world::{MeshAsset, MeshGeometry, PlacementPageId, PreparedSkinRig, WorldIndex};
 use pipeline::{Job, Stage};
 #[cfg(test)]
 use pipeline::{UploadDiscard, UploadState};
@@ -267,6 +267,7 @@ pub struct MeshStream {
     slots: HashMap<String, usize>,
     demand: BTreeMap<usize, Demand>,
     placement_demand_revision: Option<u64>,
+    binding_changes: HashSet<usize>,
     // One pinned coarse plus at most one selected detail per demanded asset.
     live: BTreeMap<Tier, Loaded>,
     // The view policy exposes at most one optional detail per slot. Other
@@ -346,6 +347,7 @@ impl MeshStream {
             slots,
             demand: default(),
             placement_demand_revision: None,
+            binding_changes: default(),
             live: default(),
             retained: default(),
             retained_bytes: 0,
@@ -832,7 +834,10 @@ impl MeshStream {
             )
         {
             if loaded.mesh.id() == id {
-                changed |= std::mem::take(&mut loaded.allocation.authored_bytes_current);
+                if std::mem::take(&mut loaded.allocation.authored_bytes_current) {
+                    self.binding_changes.insert(loaded.allocation.tier.slot);
+                    changed = true;
+                }
                 if loaded.allocation.owner == shadow::Owner::MainDetail {
                     self.retained_dirty.insert(loaded.allocation.tier.slot);
                 }
@@ -851,8 +856,24 @@ impl MeshStream {
         self.full_detail_revision
     }
 
-    fn mark_full_detail_change(&mut self, tier: Tier) {
-        if tier.level == 0 && tier.slot < self.index.meshes.len() {
+    pub(crate) fn binding_changes(&self) -> &HashSet<usize> {
+        &self.binding_changes
+    }
+
+    pub(crate) fn has_applied_placement_demand(&self, revision: u64) -> bool {
+        self.placement_demand_revision == Some(revision)
+    }
+
+    pub(crate) fn clear_binding_changes(&mut self) {
+        self.binding_changes.clear();
+    }
+
+    fn note_stock_residency_change(&mut self, tier: Tier) {
+        if tier.slot >= self.index.meshes.len() {
+            return;
+        }
+        self.binding_changes.insert(tier.slot);
+        if tier.level == 0 {
             self.full_detail_revision = self
                 .full_detail_revision
                 .checked_add(1)
@@ -1166,6 +1187,7 @@ impl MeshStream {
             return Ok(());
         }
         for (slot, level) in changes {
+            self.binding_changes.insert(slot);
             if self.retained.contains_key(&slot) {
                 self.retained_dirty.insert(slot);
             }
@@ -1227,7 +1249,7 @@ impl MeshStream {
         if let Some(lease) = self.memory_leases.get_mut(&r.generation) {
             lease.retire();
         }
-        self.mark_full_detail_change(r.tier);
+        self.note_stock_residency_change(r.tier);
         let id = loaded.mesh.id();
         self.revoke_paired_indices(id);
         self.revoke_cooked_bounds(id);
@@ -1993,6 +2015,7 @@ pub fn update(
         &mut projected,
         forest.as_deref_mut(),
         textures.as_deref_mut(),
+        |_, _| {},
     );
     if (revoked.contains(&true) || scoped_revoked)
         && let Err(err) = geometry.collect_if_changed(&projected)
@@ -2013,24 +2036,31 @@ pub fn update(
         exit.write(AppExit::error());
         return;
     }
-    // Shared shadow or secondary-eye bindings can change a certified page
-    // during this pass. Rebind its original main demand before extraction.
+    // Shared bindings can change the standby witness. Restore ordinary
+    // main binding for the pages released by the revoked roots. Repair uses
+    // the same published mesh choices as the first bind. Reconcile the new
+    // aggregate demand afterward so it can drive later acquisition.
+    let mut released_pages = BTreeSet::new();
     if restore_scoped_mesh_demand(
         &stream,
         &geometry,
         &mut projected,
         forest.as_deref_mut(),
         textures.as_deref_mut(),
-    ) && let Err(err) = geometry.collect_if_changed(&projected).and_then(|()| {
-        stream.bind_geometry_with_color(
+        |room, page| {
+            released_pages.insert((room, page));
+        },
+    ) && let Err(err) = stream
+        .restore_main_geometry(
+            &released_pages,
             &mut geometry,
             &projected,
             textures.as_deref(),
             &mut commands,
             color_lods.as_deref_mut(),
-            Instant::now,
         )
-    }) {
+        .and_then(|()| geometry.collect_if_changed(&projected))
+    {
         error!("mesh streaming recovery: {err}");
         exit.write(AppExit::error());
         return;
@@ -2061,11 +2091,12 @@ fn restore_scoped_mesh_demand(
     demand: &mut PlacementDemand,
     cache: Option<&mut crate::stream::forest_projection::ForestProjectionCache>,
     textures: Option<&mut crate::texture::TextureStream>,
+    release_main_page: impl FnMut(Entity, PlacementPageId),
 ) -> bool {
     let Some(cache) = cache else { return false };
     if !cache
         .scoped
-        .revoke_mesh_backing(stream, geometry)
+        .revoke_mesh_backing(stream, geometry, release_main_page)
         .contains(&true)
     {
         return false;

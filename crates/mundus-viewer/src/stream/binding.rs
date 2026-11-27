@@ -10,13 +10,13 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct BindingWakeups {
     slots: HashMap<usize, SlotBinding>,
     changed: HashSet<usize>,
+    demand_revision: Option<u64>,
     material_epoch: u64,
     changed_materials: Vec<AssetId<StandardMaterial>>,
-    pass: u64,
 }
 
+#[derive(Default)]
 struct SlotBinding {
-    visit: u64,
     selected: Option<(Tier, AssetId<Mesh>, Option<DrawLodSelection>)>,
     representations: Vec<AssetId<Mesh>>,
 }
@@ -28,15 +28,15 @@ impl BindingWakeups {
         geometry: &MeshStream,
         materials: LodMaterialReadiness<'_>,
         bindings: &mut HashMap<usize, Option<MeshSlotBinding>>,
-    ) {
+    ) -> usize {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.binding_dependencies").entered();
-        self.pass += 1;
         self.changed.clear();
         self.changed_materials.clear();
         if demand.binding_views().is_none() {
             self.slots.clear();
-            return;
+            self.demand_revision = None;
+            return 0;
         }
         if self.material_epoch != materials.epoch {
             self.changed_materials.extend(
@@ -47,41 +47,64 @@ impl BindingWakeups {
             );
             self.material_epoch = materials.epoch;
         }
-        for &slot in demand.meshes.keys() {
-            let mut binding = MeshSlotBinding::selected(geometry, slot);
-            let has_material_lods = geometry.has_binding_materials(slot);
-            let selected = binding.as_mut().map(|binding| {
-                let has_draw_lods = demand.spatial_meshes.contains(&slot)
-                    || has_material_lods
-                    || binding.forest.is_some();
-                let lods = has_draw_lods.then(|| *binding.lods(geometry, slot));
-                (binding.tier, binding.mesh, lods)
-            });
-            let previous = self.slots.entry(slot).or_insert_with(|| SlotBinding {
-                visit: 0,
-                selected: None,
-                representations: Vec::new(),
-            });
-            previous.visit = self.pass;
-            let representations_changed = has_material_lods
-                && previous.representations.iter().copied().ne(geometry
-                    .representation_handles(slot)
-                    .map(|(_, mesh)| mesh.id()));
-            if representations_changed {
-                previous.representations.clear();
-                previous.representations.extend(
-                    geometry
-                        .representation_handles(slot)
-                        .map(|(_, mesh)| mesh.id()),
-                );
+        let old = self.demand_revision.replace(demand.aggregate_revision);
+        let refresh_all = old.is_none()
+            || (old != Some(demand.aggregate_revision)
+                && !geometry.has_applied_placement_demand(demand.aggregate_revision));
+        if refresh_all {
+            self.slots
+                .retain(|slot, _| demand.meshes.contains_key(slot));
+            for &slot in demand.meshes.keys() {
+                self.refresh_slot(slot, demand, geometry, bindings);
             }
-            if representations_changed || previous.selected != selected {
-                self.changed.insert(slot);
-                previous.selected = selected;
-            }
-            bindings.insert(slot, binding);
+            return demand.meshes.len();
         }
-        self.slots.retain(|_, slot| slot.visit == self.pass);
+        let mut visited = 0;
+        for &slot in geometry.binding_changes() {
+            if demand.meshes.contains_key(&slot) {
+                self.refresh_slot(slot, demand, geometry, bindings);
+                visited += 1;
+            } else {
+                self.slots.remove(&slot);
+            }
+        }
+        visited
+    }
+
+    fn refresh_slot(
+        &mut self,
+        slot: usize,
+        demand: &PlacementDemand,
+        geometry: &MeshStream,
+        bindings: &mut HashMap<usize, Option<MeshSlotBinding>>,
+    ) {
+        let mut binding = MeshSlotBinding::selected(geometry, slot);
+        let has_material_lods = geometry.has_binding_materials(slot);
+        let selected = binding.as_mut().map(|binding| {
+            let has_draw_lods = demand.spatial_meshes.contains(&slot)
+                || has_material_lods
+                || binding.forest.is_some();
+            let lods = has_draw_lods.then(|| *binding.lods(geometry, slot));
+            (binding.tier, binding.mesh, lods)
+        });
+        let previous = self.slots.entry(slot).or_default();
+        let representations_changed = has_material_lods
+            && previous.representations.iter().copied().ne(geometry
+                .representation_handles(slot)
+                .map(|(_, mesh)| mesh.id()));
+        if representations_changed {
+            previous.representations.clear();
+            previous.representations.extend(
+                geometry
+                    .representation_handles(slot)
+                    .map(|(_, mesh)| mesh.id()),
+            );
+        }
+        if representations_changed || previous.selected != selected {
+            self.changed.insert(slot);
+            previous.selected = selected;
+        }
+        bindings.insert(slot, binding);
     }
 
     pub(super) fn changed(&self, draws: &PlacementDraws) -> bool {
@@ -281,8 +304,114 @@ impl PageBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SceneIndex, stream::placement_page_tests::cooked_ray_pages};
+    use bevy::ecs::world::CommandQueue;
     use mundus_vfs::Vfs;
-    use std::{sync::Arc, time::Duration};
+    use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+    #[test]
+    fn stationary_binding_dependencies_refresh_only_changed_slots() {
+        use super::super::{Stream, placement_page_tests::cooked_ray_pages};
+
+        let (_fixture, mut app, space) = cooked_ray_pages();
+        let world = app.world_mut();
+        let index = world.resource::<SceneIndex>().0.clone();
+        assert!(index.meshes.len() >= 2);
+        let vfs = world.resource::<Stream>().vfs.clone();
+        let mut geometry = MeshStream::new(vfs, index, default(), Duration::ZERO, None).unwrap();
+        let mut demand = PlacementDemand::default();
+        world.resource_scope(|_, mut stream: Mut<Stream>| {
+            stream.static_mesh_batch_spatial_lod = true;
+            demand.collect(
+                &stream,
+                &space,
+                &TextureView::main(Transform::IDENTITY, UVec2::new(900, 600)),
+                None,
+                false,
+                None,
+            );
+        });
+        demand.meshes = HashMap::from([(0, Default::default()), (1, Default::default())]);
+        let mut assets = Assets::<Mesh>::default();
+        geometry.publish_test_lod(&mut assets, 0, 0);
+        geometry.publish_test_lod(&mut assets, 1, 0);
+        let mut wakeups = BindingWakeups::default();
+        let mut bindings = HashMap::new();
+        let readiness = super::super::PlacementAssets::default();
+        let materials = LodMaterialReadiness {
+            prepared: &readiness.ready_lod_materials,
+            with_textures: &readiness.ready_textured_lod_materials,
+            revisions: &readiness.lod_material_revisions,
+            epoch: 0,
+        };
+        assert_eq!(
+            wakeups.collect(&demand, &geometry, materials, &mut bindings),
+            2
+        );
+        geometry.clear_binding_changes();
+        bindings.clear();
+        assert_eq!(
+            wakeups.collect(&demand, &geometry, materials, &mut bindings),
+            0
+        );
+        assert!(bindings.is_empty());
+
+        geometry.publish_test_lod(&mut assets, 0, 0);
+        assert_eq!(
+            wakeups.collect(&demand, &geometry, materials, &mut bindings),
+            1
+        );
+        assert_eq!(wakeups.changed, HashSet::from([0]));
+        assert!(bindings.contains_key(&0));
+        assert!(!bindings.contains_key(&1));
+    }
+
+    #[test]
+    fn late_geometry_repair_rebinds_only_released_main_pages() {
+        use super::super::Stream;
+
+        let (_fixture, mut app, space) = cooked_ray_pages();
+        let world = app.world_mut();
+        let index = world.resource::<SceneIndex>().0.clone();
+        let vfs = world.resource::<Stream>().vfs.clone();
+        let mut geometry = MeshStream::new(vfs, index, default(), Duration::ZERO, None).unwrap();
+        let generation = Arc::new(());
+        let mut commands = CommandQueue::default();
+        world.resource_scope(|world, mut stream: Mut<Stream>| {
+            let room = stream.resident.get_mut(&space).unwrap();
+            let owner = room.root;
+            let pages = &mut room.pages.as_mut().unwrap().resident;
+            for page in pages.values_mut() {
+                page.draws.forest_projection = Some(Arc::downgrade(&generation));
+            }
+            let released = *pages.keys().next().unwrap();
+            let stale = *pages.keys().last().unwrap();
+            let count = pages.len();
+            assert!(count > 1);
+            let mut demand = PlacementDemand::default();
+            let main = TextureView::main(Transform::IDENTITY, UVec2::new(900, 600));
+            demand.collect(&stream, &space, &main, None, false, None);
+            stream
+                .restore_main_geometry(
+                    &BTreeSet::from([(owner, released), (Entity::PLACEHOLDER, stale)]),
+                    &mut geometry,
+                    &demand,
+                    None,
+                    &mut Commands::new(&mut commands, world),
+                    None,
+                )
+                .unwrap();
+            let pages = &stream.resident[&space].pages.as_ref().unwrap().resident;
+            assert!(pages[&released].draws.forest_projection.is_none());
+            assert_eq!(
+                pages
+                    .values()
+                    .filter(|page| page.draws.forest_projection.is_some())
+                    .count(),
+                count - 1
+            );
+        });
+    }
 
     #[test]
     fn exact_page_replays_only_projected_groups_after_a_turn() {

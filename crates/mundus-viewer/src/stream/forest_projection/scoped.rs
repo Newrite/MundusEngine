@@ -549,7 +549,7 @@ impl ScopedForestProjectionCache {
         textures: &TextureStream,
         materials: &Assets<StandardMaterial>,
     ) -> [bool; 2] {
-        self.revoke_where(|root| {
+        self.revoke_where(|_, root| {
             !root.backing_is_current(
                 stream,
                 geometry,
@@ -564,24 +564,39 @@ impl ScopedForestProjectionCache {
         &mut self,
         stream: &Stream,
         geometry: &MeshStream,
+        mut release_main_page: impl FnMut(Entity, PlacementPageId),
     ) -> [bool; 2] {
-        self.revoke_where(|root| {
-            !root.backing_is_current(
+        self.revoke_where(|pass, root| {
+            let revoked = !root.backing_is_current(
                 stream,
                 geometry,
                 |cut| cut.proxy_meshes_current(geometry),
                 |standby| standby.meshes_are_current(stream, geometry),
-            )
+            );
+            if revoked && matches!(pass, ForestProjectionPass::Main) {
+                for page in root
+                    .sections
+                    .values()
+                    .flat_map(|section| section.attempt.partition.projected_pages())
+                {
+                    release_main_page(root.scope.tier.room, page);
+                }
+            }
+            revoked
         })
     }
 
-    fn revoke_where(&mut self, revoked: impl Fn(&ProjectedRoot) -> bool) -> [bool; 2] {
-        let changed = self.views.each_mut().map(|view| {
+    fn revoke_where(
+        &mut self,
+        mut revoked: impl FnMut(ForestProjectionPass, &ProjectedRoot) -> bool,
+    ) -> [bool; 2] {
+        let changed = ForestProjectionPass::ALL.map(|pass| {
+            let view = &mut self.views[pass.index()];
             let Some(previous) = view else { return false };
             let invalid: Vec<_> = previous
                 .roots
                 .iter()
-                .filter_map(|(&node, root)| revoked(root).then_some(node))
+                .filter_map(|(&node, root)| revoked(pass, root).then_some(node))
                 .collect();
             if invalid.is_empty() {
                 return false;

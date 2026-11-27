@@ -1499,6 +1499,9 @@ impl Stream {
 
     fn release_room(&mut self, name: &str, room: Resident, commands: &mut Commands) {
         self.skin_installs.release(name);
+        if let Some(pages) = &room.pages {
+            pages.record_room_release(name, room.root);
+        }
         for page in room.draw_sets() {
             self.release_draw_set(name, page, commands);
         }
@@ -1791,12 +1794,14 @@ impl Stream {
         let mut binding_work = BindingWork::default();
         let mut skipped_draw_sets = 0;
         let mut trace_reservations = None;
-        // A recovered forest cut starts a new pass and takes fresh snapshots.
-        // This pass only records LOD offers, leaving current mesh ownership intact.
+        // Store the choices needed for this pass. Pages still own their
+        // installed bindings, and unchanged slots are sampled on demand.
         self.slot_bindings.clear();
         let materials = self.placement_assets.lod_material_readiness(textures);
-        self.binding_wakeups
-            .collect(projected, geometry, materials, &mut self.slot_bindings);
+        let slot_snapshots =
+            self.binding_wakeups
+                .collect(projected, geometry, materials, &mut self.slot_bindings);
+        geometry.clear_binding_changes();
         for (name, room) in &mut self.resident {
             let before = room.placements.mesh_binding_revision;
             let separate_main_color =
@@ -1897,7 +1902,7 @@ impl Stream {
                 component_commands,
             } = binding_work;
             debug!(target: "mundus_viewer::stream::binding_work", frame = projected.application_frame,
-                geometry_frame = geometry.frame(), draw_sets, skipped_draw_sets, groups, heading_groups, hidden_color_groups, radial_color_groups, changed_draw_sets, changed_bindings, changed_color_lods,
+                geometry_frame = geometry.frame(), slot_snapshots, draw_sets, skipped_draw_sets, groups, heading_groups, hidden_color_groups, radial_color_groups, changed_draw_sets, changed_bindings, changed_color_lods,
                 binding_us = started.elapsed().as_micros() as u64, material_draws, spatial_draws, shared_draws, component_commands,
                 shared = visits.shared_binding_draws - before_visits.shared_binding_draws,
                 main_original = visits.main_original_binding_draws - before_visits.main_original_binding_draws,
@@ -1919,6 +1924,100 @@ impl Stream {
                 reflected_sparse,
                 "forest main Update visits"
             );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_main_geometry(
+        &mut self,
+        released: &BTreeSet<(Entity, PlacementPageId)>,
+        geometry: &mut MeshStream,
+        projected: &PlacementDemand,
+        textures: Option<&TextureStream>,
+        commands: &mut Commands,
+        mut color_lods: Option<&mut StaticColorLods>,
+    ) -> io::Result<()> {
+        if released.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.geometry.restore_pages").entered();
+        let forest =
+            projected.forest_for_binding(forest_projection::ForestProjectionPass::Main, self);
+        let Some((name, room)) = self
+            .resident
+            .iter_mut()
+            .find(|(name, _)| projected.is_main_space(name))
+        else {
+            return Ok(());
+        };
+        let Some(pages) = &mut room.pages else {
+            return Ok(());
+        };
+        let separate_main_color = pages.main_ready_once && projected.binding_views().is_some();
+        let materials = self.placement_assets.lod_material_readiness(textures);
+        let trace_visits = demand::trace_forest_visits() || projected.trace_footprint_enabled();
+        let mut visits = projected.visits;
+        let mut work = BindingWork::default();
+        let mut trace_reservations = None;
+        let mut rebound = 0;
+        for &(owner, id) in released {
+            if owner != room.root {
+                continue;
+            }
+            let Some(page) = pages.resident.get_mut(&id) else {
+                continue;
+            };
+            if page.draws.forest_projection.is_none() {
+                continue;
+            }
+            for &(slot, _, savings) in &page.draws.detail_offers {
+                geometry.withdraw_main_detail(slot, savings);
+            }
+            let before = visits;
+            let residual = forest
+                .as_ref()
+                .and_then(|cut| cut.page_binding(id, page.draws.root));
+            rebound += usize::from(bind_draw_geometry(
+                name,
+                &mut page.draws,
+                &mut page.preparation,
+                geometry,
+                &mut self.slot_bindings,
+                projected,
+                materials,
+                commands,
+                &mut self.draw_lod_trace,
+                &mut trace_reservations,
+                residual,
+                Some(&self.binding_wakeups),
+                color_lods.as_deref_mut(),
+                separate_main_color,
+                &mut work,
+                trace_visits,
+                &mut visits,
+            )?);
+            if let Some(receipt) = projected.trace_page(
+                forest_projection::ForestProjectionPass::Main,
+                id,
+                page.draws.root,
+                forest.as_ref().filter(|_| residual.is_some()),
+            ) {
+                let original = page.draws.assets.len();
+                receipt.binding(
+                    original,
+                    residual.map_or(original, |(page, _)| page.draws.len()),
+                    before,
+                    visits,
+                );
+            }
+        }
+        self.slot_bindings.clear();
+        debug!(target: "mundus_viewer::stream::binding_work", frame = projected.application_frame,
+            geometry_frame = geometry.frame(), released = released.len(), rebound, groups = work.groups,
+            component_commands = work.component_commands, "restored main geometry pages");
+        if let Some(trace) = &mut self.draw_lod_trace {
+            trace.flush()?;
         }
         Ok(())
     }
@@ -3553,20 +3652,20 @@ pub fn gpu_readiness(
                         (entity, mesh, material): RenderDrawAsset,
                         covered_color: bool|
      -> Result<bool, String> {
-            let Some((mesh, material)) = mesh
-                .filter(|id| meshes.get(*id).is_some())
-                .zip(materials.get(material))
-            else {
-                return Ok(false);
-            };
-            if mixed && material.properties.render_method == OpaqueRendererMethod::Deferred {
-                Ok(drawable.contains(&Some(view.camera))
-                    && (covered_color
-                        || deferred.draw_ready(view.camera, entity, mesh, material, &pipelines)?))
-            } else {
-                draw_ready(view.camera, entity)
-            }
+        let Some((mesh, material)) = mesh
+            .filter(|id| meshes.get(*id).is_some())
+            .zip(materials.get(material))
+        else {
+            return Ok(false);
         };
+        if mixed && material.properties.render_method == OpaqueRendererMethod::Deferred {
+            Ok(drawable.contains(&Some(view.camera))
+                && (covered_color
+                    || deferred.draw_ready(view.camera, entity, mesh, material, &pipelines)?))
+        } else {
+            draw_ready(view.camera, entity)
+        }
+    };
     let placement_ready = |view: RoomView,
                            draws: &PlacementDraws,
                            allow_covered_color: bool|
@@ -3771,7 +3870,11 @@ pub fn stream_spaces(
     mut commands: Commands,
     index: Res<SceneIndex>,
     pilot: Res<Pilot>,
-    window: Single<&Window, With<PrimaryWindow>>,
+    cameras: (
+        Single<&Window, With<PrimaryWindow>>,
+        Option<Res<crate::forest_view::runtime::ForestRuntime>>,
+        Option<Res<Surface>>,
+    ),
     mut editor: Option<ResMut<Editor>>,
     mut stream: ResMut<Stream>,
     mut water_materials: ResMut<Assets<StandardWaterMaterial>>,
@@ -3790,6 +3893,7 @@ pub fn stream_spaces(
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.room").entered();
+    let (window, forest, surface) = cameras;
     let aspect = portal::aspect(&window);
     let candidate = portal::candidate(&index, &pilot, aspect).filter(|c| c.demand);
     let target = candidate.as_ref().map(|c| c.target.space.as_str());
@@ -3853,6 +3957,18 @@ pub fn stream_spaces(
     let attempt = stream.placement_step.take();
     let shadow_override = controls.as_ref().and_then(|c| c.shadow_override);
     let all = stream.require_all_placement_pages;
+    let regional_color = forest
+        .as_deref()
+        .zip(surface.as_deref())
+        .and_then(|(forest, surface)| {
+            let room = stream.resident.get(&pilot.space)?;
+            (!all
+                && editor.is_none()
+                && room.pages.as_ref()?.packed_source().is_some()
+                && stream.ray_environment.is_none()
+                && target != Some(pilot.space.as_str()))
+            .then(|| forest.complete_regional_cells(surface.main_camera, room.root, &stream))
+        });
     let (shadow_map, cascades) = shadows;
     // The renderer can clamp the authored shadow map size to the device limit.
     let shadow_map_size = shadow_map
@@ -3863,6 +3979,7 @@ pub fn stream_spaces(
                 .as_ref()
                 .map_or(usize::MAX, |d| d.limits().max_texture_dimension_2d as usize),
         );
+    let mut regional_color = regional_color.unwrap_or_default();
     let mut refreshed_catalogs = 0;
     for (name, room) in &mut stream.resident {
         let Some(pages) = &mut room.pages else {
@@ -3933,7 +4050,12 @@ pub fn stream_spaces(
                 .planar_height_meters
                 .filter(|_| !room.water_draws.is_empty())
         });
-        pages.demand(
+        pages.set_regional_color(if main {
+            std::mem::take(&mut regional_color)
+        } else {
+            BTreeSet::new()
+        });
+        let demand_changed = pages.demand(
             name,
             eye,
             attempted,
@@ -3948,6 +4070,7 @@ pub fn stream_spaces(
                 shadow_map_size,
             },
         );
+        pages.record_demand_receipts(name, room.root, main, demand_changed);
     }
     stream.placement_revision += refreshed_catalogs;
     placement_pages::reclaim_model_page(
