@@ -1246,6 +1246,19 @@ impl PageRoom {
         }
     }
 
+    pub(super) fn missing_required_pages(
+        &self,
+    ) -> impl Iterator<Item = (PlacementPageId, &'static str)> + '_ {
+        self.demand.iter().flat_map(|demand| &demand.required).filter_map(|&index| {
+            let status = match self.missing_page(index)? {
+                MissingPage::Absent => "absent",
+                MissingPage::Stale => "stale",
+                MissingPage::Preparing => "preparing",
+            };
+            Some((self.source.descriptor(index).id, status))
+        })
+    }
+
     pub(super) fn ready(&self) -> bool {
         !self.has_pending_edits()
             && self

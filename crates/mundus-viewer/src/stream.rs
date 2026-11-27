@@ -3614,6 +3614,11 @@ pub fn gpu_readiness(
     if let Some(proofs) = ray_proofs.as_deref_mut() {
         proofs.prune(&mut main_world, &mut ray_budget);
     }
+    let readiness_probe = bevy::log::tracing::enabled!(target: "mundus_viewer::placement_readiness", bevy::log::Level::DEBUG)
+        .then(|| main_world.get_resource::<bevy::diagnostic::FrameCount>())
+        .flatten()
+        .map(|frame| frame.0)
+        .filter(|frame| *frame >= 240 && frame.is_multiple_of(120));
     let stream = main_world.resource::<Stream>();
     if stream.aperture_ready
         && stream.resident.values().all(|room| {
@@ -3845,6 +3850,48 @@ pub fn gpu_readiness(
                     }
                     if shadow_became_ready {
                         pages.advance_shadow_revision();
+                    }
+                    if let Some(frame) = readiness_probe
+                        && !pages.ready()
+                    {
+                        for (page, status) in pages.missing_required_pages().take(2) {
+                            debug!(target: "mundus_viewer::placement_readiness",
+                                frame, space = name, ?page, status, "required placement page");
+                            let Some(view) = streaming_main else { continue };
+                            let Some(draws) = pages.resident.get(&page).map(|page| &page.draws) else { continue };
+                            let color_ready = placement_ready(view, draws, true)?;
+                            debug!(target: "mundus_viewer::placement_readiness",
+                                frame, ?page, color_ready, "required placement color");
+                            let Some(cascades) = room.sun.and_then(|sun| sunlight.cascades(sun, view)) else { continue };
+                            for cascade in cascades.flatten() {
+                                for (entity, mesh, material) in draws.draws() {
+                                    let main = entity.into();
+                                    let render = world.get::<RenderEntity>(entity).map(|render| render.id());
+                                    if page_shadow_cascade_ready(
+                                        cascade.queue, std::iter::once((main, render)),
+                                        |id| pipeline_ready(&pipelines, id),
+                                        |main, render| sunlight.shadow_ready_without_bin(&cascade, main, render, world, &pipelines),
+                                    )? {
+                                        continue;
+                                    }
+                                    let warm = world.get::<DirectionalShadowWarmup>(entity).is_some();
+                                    let visible = cascade.visible.is_some_and(|visible| {
+                                        visible.entity_pair_is_visible(render.unwrap_or(Entity::PLACEHOLDER), main)
+                                            || visible.entity_pair_is_visible(Entity::PLACEHOLDER, main)
+                                    });
+                                    let warm_pipeline = mesh.and_then(|mesh| sunlight.warmups.pipeline(
+                                        cascade.retained, main, mesh, material, world.get::<Lightmap>(entity).is_some(),
+                                    ));
+                                    debug!(target: "mundus_viewer::placement_readiness",
+                                        frame, ?page, ?entity, cascade = ?cascade.retained,
+                                        warm, visible, ?mesh, ?material, ?warm_pipeline,
+                                        extracted_mesh = ?sunlight.mesh_instances.mesh_asset_id(main),
+                                        queued = cascade.queue.0.queued_batch(main).is_some(),
+                                        "first blocked directional caster");
+                                    break;
+                                }
+                            }
+                        }
                     }
                     let ready_view = match room.preparation {
                         Preparation::Ready(view) if pages.ready() => Some(view),
