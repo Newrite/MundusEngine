@@ -60,7 +60,7 @@ use bevy::{
     window::PrimaryWindow,
 };
 use bevy_water::water::material::StandardWaterMaterial;
-pub(crate) use demand::{PlacementDemand, update_placement_demand};
+pub(crate) use demand::{PlacementDemand, ViewPixels, update_placement_demand};
 use forest_projection::ForestProjectionVisits;
 use forest_source::ForestPageResidual;
 use mundus_vfs::Vfs;

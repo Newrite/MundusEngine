@@ -337,7 +337,7 @@ impl MeshStream {
     }
 
     pub(crate) fn update_test_demand(&mut self, projected: &PlacementDemand) {
-        self.collect(projected).unwrap();
+        self.collect(projected, None).unwrap();
         self.reconcile();
     }
 
@@ -1478,6 +1478,34 @@ fn unallocated_upload_releases_private_payload_without_retiring_the_incumbent() 
             reason == UploadDiscard::Rejected
         );
     }
+}
+
+#[test]
+fn sampled_mesh_changes_preserve_full_demand_and_binding_wakeups() {
+    let mut incremental = stream();
+    let mut full = stream();
+    for geometry in [&mut incremental, &mut full] {
+        let asset = geometry.index.meshes[0].clone();
+        Arc::make_mut(&mut geometry.index).meshes = vec![asset; 4];
+    }
+    let mut projected = PlacementDemand::default();
+    projected.meshes.entry(0).or_default().main = Some(0);
+    projected.meshes.entry(1).or_default().main = Some(50);
+    projected.meshes.entry(2).or_default().portal = Some(25);
+    for geometry in [&mut incremental, &mut full] {
+        geometry.collect(&projected, None).unwrap();
+        geometry.clear_binding_changes();
+    }
+
+    projected.meshes.remove(&0);
+    projected.spatial_meshes.insert(1);
+    projected.meshes.entry(3).or_default().main = Some(50);
+    incremental.collect(&projected, Some(&[0, 1, 3])).unwrap();
+    full.collect(&projected, None).unwrap();
+
+    assert!(incremental.demand == full.demand);
+    assert_eq!(incremental.binding_changes(), full.binding_changes());
+    assert_eq!(incremental.binding_changes(), &HashSet::from([0, 1, 3]));
 }
 
 #[test]

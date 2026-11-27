@@ -28,7 +28,7 @@ use crate::{
     config::{DEFAULT_MESH_SCHEDULE_BUDGET_US, MeshAttachments},
     frame_budget::FrameBudget,
     memory::staging::{self, StagingCost},
-    stream::{PlacementDemand, Stream},
+    stream::{PlacementDemand, Stream, ViewPixels},
     texture::Budgets,
 };
 use bevy::{
@@ -1130,16 +1130,21 @@ impl MeshStream {
 
     fn collect_if_changed(&mut self, projected: &PlacementDemand) -> io::Result<()> {
         if self.placement_demand_revision != Some(projected.aggregate_revision) {
-            self.collect(projected)?;
+            let changes = projected.mesh_changes_since(self.placement_demand_revision);
+            self.collect(projected, changes)?;
             self.placement_demand_revision = Some(projected.aggregate_revision);
         }
         Ok(())
     }
 
-    fn collect(&mut self, projected: &PlacementDemand) -> io::Result<()> {
+    fn collect(
+        &mut self,
+        projected: &PlacementDemand,
+        changed_slots: Option<&[usize]>,
+    ) -> io::Result<()> {
         let mut changes = Vec::new();
         let mut coverage_changed = false;
-        for (&slot, pixels) in &projected.meshes {
+        let mut apply = |slot: usize, pixels: &ViewPixels| {
             let asset = &self.index.meshes[slot];
             let mut next = Demand {
                 main_projected: pixels.main_room().is_some_and(|size| size > 0),
@@ -1171,18 +1176,44 @@ impl MeshStream {
             {
                 changes.push((slot, level));
             }
+        };
+        if let Some(slots) = changed_slots {
+            for &slot in slots {
+                if let Some(pixels) = projected.meshes.get(&slot) {
+                    apply(slot, pixels);
+                }
+            }
+        } else {
+            for (&slot, pixels) in &projected.meshes {
+                apply(slot, pixels);
+            }
         }
         changes.sort_unstable_by_key(|&(slot, _)| slot);
-        self.demand.retain(|slot, demand| {
-            let keep = projected.meshes.contains_key(slot);
-            if !keep {
-                coverage_changed |= demand.main.is_some();
-                changes.push((*slot, self.index.meshes[*slot].lods.len() - 1));
+        let mut removed = |slot: usize, demand: &Demand| {
+            coverage_changed |= demand.main.is_some();
+            changes.push((slot, self.index.meshes[slot].lods.len() - 1));
+        };
+        if let Some(slots) = changed_slots {
+            for &slot in slots {
+                if !projected.meshes.contains_key(&slot)
+                    && let Some(demand) = self.demand.remove(&slot)
+                {
+                    removed(slot, &demand);
+                }
             }
-            keep
-        });
+        } else {
+            self.demand.retain(|&slot, demand| {
+                let keep = projected.meshes.contains_key(&slot);
+                if !keep {
+                    removed(slot, demand);
+                }
+                keep
+            });
+        }
         debug!(target: "mundus_viewer::stream::binding_work", frame = self.frame,
-            visited = projected.meshes.len(), changed = changes.len(), "mesh demand applied");
+            visited = changed_slots.map_or(projected.meshes.len(), <[usize]>::len),
+            sampled_delta = changed_slots.is_some(), changed = changes.len(),
+            "mesh demand applied");
         if changes.is_empty() {
             return Ok(());
         }

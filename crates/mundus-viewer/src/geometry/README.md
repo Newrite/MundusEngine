@@ -16,8 +16,10 @@ comfortably fits a coarser tier. A shadow view with its own LOD selector also
 sees retained source tiers. Current color demand selects at full speed when the
 draw returns, and a retired tier is removed from eligible bindings. A binding
 pass shares the current tier choices by mesh slot across placement pages.
-Demand changes, mesh publication, withdrawal and authored mesh edits
-refresh only the affected slot signatures. Binding still visits resident
+Sampled demand publishes changed slots when the mesh owner has the preceding
+revision. Initial, exact and skipped revisions rebuild from the full aggregate.
+Demand changes, mesh publication, withdrawal and authored mesh edits refresh
+only the affected slot signatures. Binding still visits resident
 pages to check view compatibility and replay retained detail offers.
 When shared bindings invalidate a scoped forest standby late in the update,
 the released main pages restore ordinary bindings before extraction and

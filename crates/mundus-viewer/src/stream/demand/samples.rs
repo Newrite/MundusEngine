@@ -25,6 +25,7 @@ pub(super) struct DemandSamples {
     coarse_forest: Contributions,
     maxima: HashMap<Slot, BTreeMap<u32, usize>>,
     changed: HashSet<Slot>,
+    changed_meshes: Vec<usize>,
     scratch: HashMap<Slot, u32>,
     staged_slots: Contributions,
     visit: u64,
@@ -117,6 +118,7 @@ impl DemandSamples {
             self.coarse_forest = coarse;
         }
         let mut changed = 0;
+        self.changed_meshes.clear();
         for slot in self.changed.drain() {
             let pixels = self
                 .maxima
@@ -135,7 +137,20 @@ impl DemandSamples {
                     present.then_some(0)
                 }
             };
-            changed += usize::from(old != pixels);
+            if old != pixels {
+                changed += 1;
+                if let Slot::Mesh(_, id) | Slot::Spatial(id) = slot {
+                    self.changed_meshes.push(id);
+                }
+            }
+        }
+        if changed != 0 {
+            self.changed_meshes.sort_unstable();
+            self.changed_meshes.dedup();
+            self.changed_meshes = demand
+                .sampled_mesh_changes
+                .replace(std::mem::take(&mut self.changed_meshes))
+                .unwrap_or_default();
         }
         debug!(target: "mundus_viewer::stream::demand_work", frame = demand.application_frame,
             draw_sets = work.visited, projected_draw_sets = work.projected, removed_draw_sets = work.removed,
