@@ -25,7 +25,7 @@ use bevy_shader::{
     CachedPipelineId, Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ShaderDefVal,
     ValidateShader,
 };
-use bevy_tasks::Task;
+use bevy_tasks::{Task, TaskPool, TaskPoolBuilder};
 use bevy_utils::default;
 use core::{future::Future, mem};
 use std::sync::{Mutex, PoisonError};
@@ -219,6 +219,7 @@ struct RenderPipelineTiming {
 enum RenderPipelineStage {
     Dispatch,
     BindGroupLock,
+    BindGroupsPrepared,
     Submitted,
     TaskStarted,
     ShaderLock,
@@ -233,6 +234,7 @@ enum RenderPipelineStage {
 struct RenderPipelineAttempt {
     id: usize,
     requested: Instant,
+    startup_worker: bool,
     marks: [Option<Instant>; RenderPipelineStage::DriverCompleted as usize + 1],
     finished: Arc<Mutex<Option<Instant>>>,
 }
@@ -255,9 +257,11 @@ impl Drop for RenderPipelineAttempt {
         bevy_log::debug!(
             target: RENDER_PIPELINE_TIMING,
             id = self.id,
+            startup_worker = self.startup_worker,
             dispatch_wait_us = ?mark(Dispatch).map(|at| (at - self.requested).as_micros()),
             bind_group_lock_wait_us = ?duration(Dispatch, BindGroupLock),
-            bind_group_prepare_us = ?duration(BindGroupLock, Submitted),
+            bind_group_prepare_us = ?duration(BindGroupLock, BindGroupsPrepared),
+            executor_prepare_us = ?duration(BindGroupsPrepared, Submitted),
             task_wait_us = ?duration(Submitted, TaskStarted),
             shader_lock_wait_us = ?duration(TaskStarted, ShaderLock),
             layout_lock_wait_us = ?duration(ShaderLock, LayoutLock),
@@ -270,6 +274,15 @@ impl Drop for RenderPipelineAttempt {
             "warm render pipeline compilation attempt"
         );
     }
+}
+
+/// One current startup nomination and at most one task on its private worker.
+/// Pending attempts remain in the ordinary pipeline waiting set.
+#[derive(Default)]
+struct StartupRenderPipeline {
+    nominated: Option<usize>,
+    active: Option<usize>,
+    worker: Option<TaskPool>,
 }
 
 /// Cache for render and compute pipelines.
@@ -294,6 +307,7 @@ pub struct PipelineCache {
     waiting_pipelines: HashSet<CachedPipelineId>,
     new_pipelines: Mutex<Vec<CachedPipeline>>,
     render_pipeline_timing: Option<RenderPipelineTiming>,
+    startup_render_pipeline: StartupRenderPipeline,
     global_shader_defs: Vec<ShaderDefVal>,
     /// If `true`, disables asynchronous pipeline compilation.
     /// This has no effect on macOS, wasm, or without the `multi_threaded` feature.
@@ -351,6 +365,7 @@ impl PipelineCache {
             waiting_pipelines: default(),
             new_pipelines: default(),
             render_pipeline_timing: None,
+            startup_render_pipeline: StartupRenderPipeline::default(),
             pipelines: default(),
             global_shader_defs,
             synchronous_pipeline_compilation,
@@ -516,6 +531,27 @@ impl PipelineCache {
         id
     }
 
+    /// Prioritize one already queued render pipeline during asynchronous startup.
+    /// A compiled pipeline or one already running on the shared pool is reused.
+    pub fn nominate_startup_render_pipeline(&mut self, id: CachedRenderPipelineId) {
+        if self.synchronous_pipeline_compilation
+            || !cfg!(all(
+                not(target_arch = "wasm32"),
+                not(target_os = "macos"),
+                feature = "multi_threaded"
+            ))
+        {
+            return;
+        }
+        self.startup_render_pipeline.nominated = (self.startup_render_pipeline.active
+            == Some(id.id())
+            || matches!(
+                self.get_render_pipeline_state(id),
+                CachedPipelineState::Queued
+            ))
+        .then_some(id.id());
+    }
+
     /// With the pipeline timing log enabled, trace the next attempt for this
     /// exact render pipeline. Register directly after requesting specialization.
     pub fn trace_render_pipeline_timing(&mut self, id: CachedRenderPipelineId) {
@@ -636,6 +672,7 @@ impl PipelineCache {
         descriptor: RenderPipelineDescriptor,
     ) -> CachedPipelineState {
         use RenderPipelineStage::*;
+        let startup_worker = self.startup_render_pipeline.nominated == Some(id);
         let mut timing = self
             .render_pipeline_timing
             .as_mut()
@@ -646,6 +683,7 @@ impl PipelineCache {
                 RenderPipelineAttempt {
                     id,
                     requested: timing.requested,
+                    startup_worker,
                     marks: [None; DriverCompleted as usize + 1],
                     finished,
                 }
@@ -664,6 +702,18 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
+        RenderPipelineAttempt::mark(&mut timing, BindGroupsPrepared);
+        let startup_pool: Option<&TaskPool> = if startup_worker {
+            self.startup_render_pipeline.active = Some(id);
+            Some(self.startup_render_pipeline.worker.get_or_insert_with(|| {
+                TaskPoolBuilder::new()
+                    .num_threads(1)
+                    .thread_name("Startup Render Pipeline".into())
+                    .build()
+            }))
+        } else {
+            None
+        };
         RenderPipelineAttempt::mark(&mut timing, Submitted);
         create_pipeline_task(
             async move {
@@ -775,6 +825,7 @@ impl PipelineCache {
                 Ok(Pipeline::RenderPipeline(pipeline))
             },
             self.synchronous_pipeline_compilation,
+            startup_pool,
         )
     }
 
@@ -837,6 +888,7 @@ impl PipelineCache {
                 ))
             },
             self.synchronous_pipeline_compilation,
+            None,
         )
     }
 
@@ -975,6 +1027,7 @@ impl PipelineCache {
                 ))
             },
             self.synchronous_pipeline_compilation,
+            None,
         )
     }
     /// Process the pipeline queue and create all pending pipelines if possible.
@@ -999,6 +1052,7 @@ impl PipelineCache {
             }
         }
 
+        self.process_startup_render_pipeline(&mut pipelines, &mut waiting_pipelines);
         for id in waiting_pipelines {
             self.process_pipeline(&mut pipelines[id], id);
         }
@@ -1023,6 +1077,40 @@ impl PipelineCache {
                 "warm render pipeline published"
             );
             self.render_pipeline_timing = None;
+        }
+    }
+
+    fn process_startup_render_pipeline(
+        &mut self,
+        pipelines: &mut [CachedPipeline],
+        waiting: &mut HashSet<CachedPipelineId>,
+    ) {
+        let startup = &self.startup_render_pipeline;
+        for id in [startup.active, startup.nominated].into_iter().flatten() {
+            if !waiting.remove(&id) {
+                continue;
+            }
+            let pipeline = &mut pipelines[id];
+            let active = self.startup_render_pipeline.active == Some(id);
+            if active && !matches!(pipeline.state, CachedPipelineState::Creating(_)) {
+                // Shader reload may have replaced the in-flight cache state.
+                self.startup_render_pipeline.active = None;
+            }
+            let nominated = self.startup_render_pipeline.nominated == Some(id);
+            if nominated
+                && matches!(pipeline.state, CachedPipelineState::Queued)
+                && self.startup_render_pipeline.active.is_some()
+            {
+                self.waiting_pipelines.insert(id);
+                continue;
+            }
+            self.process_pipeline(pipeline, id);
+            if active && !matches!(pipeline.state, CachedPipelineState::Creating(_)) {
+                self.startup_render_pipeline.active = None;
+            }
+            if nominated && !self.waiting_pipelines.contains(&id) {
+                self.startup_render_pipeline.nominated = None;
+            }
         }
     }
 
@@ -1206,9 +1294,14 @@ fn pipeline_error_context(cached_pipeline: &CachedPipeline) -> String {
 fn create_pipeline_task(
     task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
     sync: bool,
+    startup_pool: Option<&TaskPool>,
 ) -> CachedPipelineState {
     if !sync {
-        return CachedPipelineState::Creating(bevy_tasks::AsyncComputeTaskPool::get().spawn(task));
+        let pool = match startup_pool {
+            Some(pool) => pool,
+            None => bevy_tasks::AsyncComputeTaskPool::get(),
+        };
+        return CachedPipelineState::Creating(pool.spawn(task));
     }
 
     match bevy_tasks::block_on(task) {
@@ -1225,6 +1318,7 @@ fn create_pipeline_task(
 fn create_pipeline_task(
     task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
     _sync: bool,
+    _startup_pool: Option<&TaskPool>,
 ) -> CachedPipelineState {
     match bevy_tasks::block_on(task) {
         Ok(pipeline) => CachedPipelineState::Ok(pipeline),

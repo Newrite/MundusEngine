@@ -131,9 +131,9 @@ impl DeferredMeshPipelineWarmup {
                         ?mesh_key,
                         "deferred mesh pipeline warmup queued"
                     );
-                    world
-                        .resource_mut::<PipelineCache>()
-                        .trace_render_pipeline_timing(id);
+                    let mut cache = world.resource_mut::<PipelineCache>();
+                    cache.nominate_startup_render_pipeline(id);
+                    cache.trace_render_pipeline_timing(id);
                     self.pipeline = Some(WarmPipeline {
                         key,
                         id,
