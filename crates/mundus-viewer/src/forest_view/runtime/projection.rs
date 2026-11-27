@@ -120,6 +120,7 @@ fn select_main(input: Selection, mut cache: ResMut<ForestProjectionCache>) {
                         scope,
                         packet: active.packet(),
                         backing: active.cut_handle(),
+                        stock_cells: &active.stock_cells,
                     },
                     cut.source_sections(),
                 )
