@@ -447,8 +447,15 @@ fn cancel_regional_successor(
     root: &mut Root,
     cut: &mut StaticMeshPrimaryCut,
     commands: &mut Commands,
+    reason: &'static str,
 ) {
     if let Some(staged) = root.successor.take() {
+        debug!(
+            root = ?staged.pending.cut().scope().root,
+            successor = %staged.pending.packet.generation(),
+            reason,
+            "forest runtime withdrew direct regional successor"
+        );
         cut.cancel_regional_successor(root.key);
         hide_replaced_aliases(&staged, root.installed.as_deref(), commands);
     }
@@ -1139,7 +1146,12 @@ fn refresh_eye(
             if !root.successor.as_ref().is_some_and(|staged| {
                 staged.routing_only && staged.pending.cut().current(bindings.stream)
             }) {
-                cancel_regional_successor(root, view.cut.as_mut().unwrap(), commands);
+                cancel_regional_successor(
+                    root,
+                    view.cut.as_mut().unwrap(),
+                    commands,
+                    "incumbent stock changed",
+                );
                 refresh_stock(root, view, owner, bindings, frame, generation, commands);
             }
         }
@@ -1537,7 +1549,12 @@ fn select_eye(
             visual.is_some(),
         );
         let Ok(choice) = choice else {
-            cancel_regional_successor(root, view.cut.as_mut().unwrap(), commands);
+            cancel_regional_successor(
+                root,
+                view.cut.as_mut().unwrap(),
+                commands,
+                "eye demand changed",
+            );
             continue;
         };
         demand.extend(
@@ -1560,28 +1577,39 @@ fn select_eye(
         );
         if let Some(staged) = &root.successor {
             let cut = view.cut.as_mut().unwrap();
-            if matches!(&choice.decision, ForestFrontierDecision::Apply(next)
-                if staged.pending.cut().same_models(next))
-                && staged.pending.cut().current(bindings.stream)
-                && staged.pending.cut().proxy_bindings_current(
-                    bindings.geometry,
-                    bindings.textures,
-                    bindings.materials,
-                )
-                && cut.request_regional_successor(
-                    root.key,
-                    StaticMeshPrimaryIntent::new(
-                        &staged.pending.packet,
-                        frame,
-                        StaticMeshRangeFrontier::Parent,
-                    ),
-                )
-            {
-                root.near_stock = false;
-                owner.need_stock_cells(staged.pending.cut().scope(), staged.released_cells.clone());
-                continue;
-            }
-            cancel_regional_successor(root, cut, commands);
+            let withdrawal = match &choice.decision {
+                ForestFrontierDecision::Apply(next) if staged.pending.cut().same_models(next) => {
+                    if !staged.pending.cut().current(bindings.stream) {
+                        "successor source changed"
+                    } else if !staged.pending.cut().proxy_bindings_current(
+                        bindings.geometry,
+                        bindings.textures,
+                        bindings.materials,
+                    ) {
+                        "successor model backing changed"
+                    } else if cut.request_regional_successor(
+                        root.key,
+                        StaticMeshPrimaryIntent::new(
+                            &staged.pending.packet,
+                            frame,
+                            StaticMeshRangeFrontier::Parent,
+                        ),
+                    ) {
+                        root.near_stock = false;
+                        owner.need_stock_cells(
+                            staged.pending.cut().scope(),
+                            staged.released_cells.clone(),
+                        );
+                        continue;
+                    } else {
+                        "successor request rejected"
+                    }
+                }
+                ForestFrontierDecision::Apply(_) => "another frontier selected",
+                ForestFrontierDecision::Retain => "incumbent frontier selected",
+                ForestFrontierDecision::Unavailable => "frontier unavailable",
+            };
+            cancel_regional_successor(root, cut, commands, withdrawal);
         }
         if let ForestFrontierDecision::Apply(next) = choice.decision {
             let has_proxy = next.entries().iter().any(|entry| matches!(entry,
@@ -1772,15 +1800,16 @@ fn install_one(
                         .entity(alias)
                         .insert((Visibility::Visible, NoFrustumCulling));
                 }
+                let released_cells = outgoing.pending.cut().released_donor_cells(&prepared);
                 debug!(
                     root = ?prepared.scope().root, eye = ?view.camera,
                     incumbent = %outgoing.pending.packet.generation(),
                     successor = %pending.packet.generation(),
                     models = ?prepared.models().iter().map(|model| model.node).collect::<Vec<_>>(),
                     mixed_stock = routed_stock.is_some(),
+                    ?released_cells,
                     frame, "forest runtime staged direct regional successor"
                 );
-                let released_cells = outgoing.pending.cut().released_donor_cells(&prepared);
                 owner.need_stock_cells(prepared.scope(), released_cells.clone());
                 for model in prepared
                     .models()
@@ -2205,7 +2234,7 @@ fn detach(
     owner: &mut ForestRuntime,
     commands: &mut Commands,
 ) {
-    cancel_regional_successor(root, cut, commands);
+    cancel_regional_successor(root, cut, commands, "scope detached");
     if let Some(preview) = root.preview.take() {
         preview.withdraw(cut, root.key, commands);
     }
