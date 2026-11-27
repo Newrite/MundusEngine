@@ -6,8 +6,15 @@ pub(super) struct StagedLease {
     clock: ScopeClock,
     sample: Option<Arc<PhysicalInputs>>,
     offer: Option<Arc<Published>>,
-    ready_release: MainEntityHashMap<AssetId<Mesh>>,
+    ready_release: MainEntityHashMap<StockBinding>,
     reported_block: Option<(&'static str, Option<Entity>)>,
+}
+
+/// Exact stock binding previously verified in this eye's ordinary phases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StockBinding {
+    mesh: AssetId<Mesh>,
+    material: AssetId<StandardMaterial>,
 }
 
 impl StagedLease {
@@ -264,7 +271,7 @@ fn routing_ready(
     eye: Entity,
     incumbent: &StaticMeshPrimaryPacket,
     delta: &super::super::cut::StockRoutingDelta,
-    ready_release: &MainEntityHashMap<AssetId<Mesh>>,
+    ready_release: &MainEntityHashMap<StockBinding>,
 ) -> Result<(), (&'static str, Option<Entity>)> {
     // A live ordinary draw would re-enter the unclaimed remainder on removal.
     if let Some(&id) = delta
@@ -302,12 +309,12 @@ fn routing_ready(
             .ok_or_else(|| error("stock mesh component"))?;
         let material = main
             .get::<MeshMaterial3d<StandardMaterial>>(entity)
-            .map(|material| material.id().untyped())
+            .map(|material| material.id())
             .ok_or_else(|| error("stock material component"))?;
         if main.get::<ManagedVisibilityCandidate>(entity).is_none() {
             return Err(error("stock unmanaged"));
         }
-        if materials.get(material).is_none() {
+        if materials.get(material.untyped()).is_none() {
             return Err(error("stock material backing"));
         }
         if ShadowDrawGeometry::get(mesh, meshes, allocator).is_none() {
@@ -315,13 +322,13 @@ fn routing_ready(
         }
         let instances = main.get::<StaticMeshInstances>(entity);
         let count = instances.map_or(Some(1), |i| u32::try_from(i.transforms().len()).ok());
-        if expected
-            .is_some_and(|e| e.material.untyped() != material || count != Some(e.rows.row_count()))
-        {
-            return Err(error("stock witness mismatch"));
+        // The transaction certifies authored row identity, which survives a
+        // live stock surface LOD change as release demand is restored.
+        if expected.is_some_and(|e| count != Some(e.rows.row_count())) {
+            return Err(error("stock row count differs from witness"));
         }
         if !instances.is_none_or(|instances| {
-            rows.owns_rigid_rows(id, mesh, material)
+            rows.owns_rigid_rows(id, mesh, material.untyped())
                 && rows.instance_count(id, mesh) == count
                 && rows
                     .groups
@@ -330,7 +337,7 @@ fn routing_ready(
         }) {
             return Err(error("stock model rows"));
         }
-        Ok(())
+        Ok(StockBinding { mesh, material })
     };
     let transfer = delta.transfer.as_ref();
     for &entity in delta.covered_added.candidates() {
@@ -362,13 +369,8 @@ fn routing_ready(
             {
                 return Err(("released stock hidden", Some(id.id())));
             }
-            ready(id, Some(draw))?;
-            if visible.binary_search(&id.id()).is_ok()
-                && !ready_release.get(&id).is_some_and(|&mesh| {
-                    main.get::<Mesh3d>(id.id())
-                        .is_some_and(|current| current.id() == mesh)
-                })
-            {
+            let binding = ready(id, Some(draw))?;
+            if visible.binary_search(&id.id()).is_ok() && ready_release.get(&id) != Some(&binding) {
                 return Err(("released stock phase", Some(id.id())));
             }
         }
@@ -424,6 +426,13 @@ impl StaticMeshPrimarySteady {
         ) else {
             return false;
         };
+        let material = |id| {
+            phases
+                .material_instances
+                .mesh_material(id)?
+                .try_typed::<StandardMaterial>()
+                .ok()
+        };
         if let Some(stock) = pending
             .transfer
             .as_ref()
@@ -438,7 +447,7 @@ impl StaticMeshPrimarySteady {
                         (
                             draw.draw,
                             phases.mesh_instances.mesh_asset_id(draw.draw),
-                            draw.material,
+                            material(draw.draw).unwrap_or(draw.material),
                             draw.rows.row_count(),
                         )
                     }),
@@ -453,7 +462,13 @@ impl StaticMeshPrimarySteady {
                         .entities_cpu_culling
                         .binary_search_by_key(&draw.draw, |(_, main)| *main)
                         .ok()?;
-                    Some((draw.draw, phases.mesh_instances.mesh_asset_id(draw.draw)?))
+                    Some((
+                        draw.draw,
+                        StockBinding {
+                            mesh: phases.mesh_instances.mesh_asset_id(draw.draw)?,
+                            material: material(draw.draw)?,
+                        },
+                    ))
                 }));
         }
         staged.offer = Some(Arc::new(proof));

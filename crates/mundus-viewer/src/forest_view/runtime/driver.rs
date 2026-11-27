@@ -1484,11 +1484,25 @@ fn select_eye(
             root.refused_grazing = None;
         }
         let allow_grazing = view.stationary && root.refused_grazing.is_none();
-        let previous = root
-            .preview
+        // Use the nominated representation for distance hysteresis while the
+        // incumbent still owns physical submission. The solver may retain a
+        // current complete target when a different frontier is still warming.
+        let staged_frontier = root
+            .successor
             .as_ref()
-            .filter(|preview| preview.submitted_frame().is_some())
-            .map(|preview| preview.target.frontier())
+            .filter(|staged| {
+                !staged.routing_only
+                    && staged.routed_stock.is_some()
+                    && staged.pending.cut().current(bindings.stream)
+            })
+            .map(|staged| staged.pending.cut().frontier());
+        let previous = staged_frontier
+            .or_else(|| {
+                root.preview
+                    .as_ref()
+                    .filter(|preview| preview.submitted_frame().is_some())
+                    .map(|preview| preview.target.frontier())
+            })
             // A render binding can be refreshed independently of the selected
             // distance band. Keep its hysteresis while the logical cut is current.
             .or_else(|| {
@@ -1594,37 +1608,38 @@ fn select_eye(
         );
         if let Some(staged) = &root.successor {
             let cut = view.cut.as_mut().unwrap();
-            let withdrawal = match &choice.decision {
-                ForestFrontierDecision::Apply(next) if staged.pending.cut().same_models(next) => {
-                    if !staged.pending.cut().current(bindings.stream) {
-                        "successor source changed"
-                    } else if !staged.pending.cut().proxy_bindings_current(
-                        bindings.geometry,
-                        bindings.textures,
-                        bindings.materials,
-                    ) {
-                        "successor model backing changed"
-                    } else if cut.request_regional_successor(
-                        root.key,
-                        StaticMeshPrimaryIntent::new(
-                            &staged.pending.packet,
-                            frame,
-                            StaticMeshRangeFrontier::Parent,
-                        ),
-                    ) {
-                        root.near_stock = false;
-                        owner.need_stock_cells(
-                            staged.pending.cut().scope(),
-                            staged.released_cells.clone(),
-                        );
-                        continue;
-                    } else {
-                        "successor request rejected"
-                    }
+            let selected = match &choice.decision {
+                ForestFrontierDecision::Apply(next) => staged.pending.cut().same_models(next),
+                ForestFrontierDecision::Retain => staged_frontier.is_some(),
+                ForestFrontierDecision::Unavailable => false,
+            };
+            let withdrawal = if !selected {
+                match &choice.decision {
+                    ForestFrontierDecision::Apply(_) => "another frontier selected",
+                    ForestFrontierDecision::Retain => "incumbent frontier selected",
+                    ForestFrontierDecision::Unavailable => "frontier unavailable",
                 }
-                ForestFrontierDecision::Apply(_) => "another frontier selected",
-                ForestFrontierDecision::Retain => "incumbent frontier selected",
-                ForestFrontierDecision::Unavailable => "frontier unavailable",
+            } else if !staged.pending.cut().current(bindings.stream) {
+                "successor source changed"
+            } else if !staged.pending.cut().proxy_bindings_current(
+                bindings.geometry,
+                bindings.textures,
+                bindings.materials,
+            ) {
+                "successor model backing changed"
+            } else if cut.request_regional_successor(
+                root.key,
+                StaticMeshPrimaryIntent::new(
+                    &staged.pending.packet,
+                    frame,
+                    StaticMeshRangeFrontier::Parent,
+                ),
+            ) {
+                root.near_stock = false;
+                owner.need_stock_cells(staged.pending.cut().scope(), staged.released_cells.clone());
+                continue;
+            } else {
+                "successor request rejected"
             };
             cancel_regional_successor(root, cut, commands, withdrawal);
         }
