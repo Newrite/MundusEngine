@@ -6,6 +6,11 @@ use crate::{geometry::MeshStream, texture::TextureView};
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+mod pages;
+#[cfg(test)]
+use pages::BindingDeadlines;
+pub(super) use pages::BindingPages;
+
 #[cfg(feature = "tracy")]
 pub(super) fn trace_spatial_groups() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -58,8 +63,13 @@ impl BindingWakeups {
             || (old != Some(demand.aggregate_revision)
                 && !geometry.has_applied_placement_demand(demand.aggregate_revision));
         if refresh_all {
-            self.slots
-                .retain(|slot, _| demand.meshes.contains_key(slot));
+            self.slots.retain(|&slot, _| {
+                let keep = demand.meshes.contains_key(&slot);
+                if !keep {
+                    self.changed.insert(slot);
+                }
+                keep
+            });
             for &slot in demand.meshes.keys() {
                 self.refresh_slot(slot, demand, geometry, bindings);
             }
@@ -70,8 +80,8 @@ impl BindingWakeups {
             if demand.meshes.contains_key(&slot) {
                 self.refresh_slot(slot, demand, geometry, bindings);
                 visited += 1;
-            } else {
-                self.slots.remove(&slot);
+            } else if self.slots.remove(&slot).is_some() {
+                self.changed.insert(slot);
             }
         }
         visited
@@ -255,6 +265,20 @@ impl PageBinding {
         })
     }
 
+    fn motion_remaining(&self, main: &TextureView, reflected: Option<&TextureView>) -> (f64, f64) {
+        let (mut distance, mut chord) = main
+            .motion_from(&self.main)
+            .unwrap_or((f64::INFINITY, f64::INFINITY));
+        if let Some((reflected, anchor)) = reflected.zip(self.reflected.as_ref()) {
+            let (other_distance, other_chord) = reflected
+                .motion_from(anchor)
+                .unwrap_or((f64::INFINITY, f64::INFINITY));
+            distance = distance.max(other_distance);
+            chord = chord.max(other_chord);
+        }
+        (self.radius.0 - distance, self.radius.1 - chord)
+    }
+
     fn outside_views(&self, draws: &PlacementDraws, demand: &PlacementDemand) -> bool {
         draws
             .index
@@ -316,6 +340,76 @@ mod tests {
     use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
     #[test]
+    fn camera_motion_wakes_only_pages_that_reach_their_reuse_bound() {
+        use mundus_world::PlacementPageId;
+
+        let near = PlacementPageId {
+            cell: [0, 0],
+            shard: 0,
+        };
+        let far = PlacementPageId {
+            cell: [1, 0],
+            shard: 0,
+        };
+        let mut deadlines = BindingDeadlines::default();
+        deadlines.schedule(near, Some((2.0, 0.1)));
+        deadlines.schedule(far, Some((10.0, 0.1)));
+        let mut due = BTreeSet::new();
+        deadlines.advance(0.5, 0.0, &mut due);
+        assert!(due.is_empty());
+        deadlines.advance(1.75, 0.0, &mut due);
+        assert_eq!(due, BTreeSet::from([near]));
+
+        due.clear();
+        // A page still squarely inside its old sample following reversal
+        // uses the remaining margin without disturbing another page's deadline.
+        deadlines.schedule(near, Some((1.5, 0.05)));
+        deadlines.advance(0.25, 0.02, &mut due);
+        assert!(due.is_empty());
+        deadlines.remove(near);
+        deadlines.advance(0.0, 0.09, &mut due);
+        assert_eq!(due, BTreeSet::from([far]));
+    }
+
+    #[test]
+    fn settled_binding_wakes_the_page_using_a_changed_material() {
+        use super::super::Stream;
+
+        let (_fixture, mut app, space) = cooked_ray_pages();
+        let material = Assets::<StandardMaterial>::default().add(StandardMaterial::default());
+        app.world_mut()
+            .resource_scope(|_, mut stream: Mut<Stream>| {
+                stream.static_mesh_batch_spatial_lod = true;
+                let room = stream.resident.get_mut(&space).unwrap();
+                let pages = room.pages.as_mut().unwrap();
+                pages.main_ready_once = true;
+                assert!(pages.resident.len() > 1);
+                let (&target, page) = pages.resident.iter_mut().next().unwrap();
+                page.draws.binding_materials.insert(material.id());
+
+                let mut demand = PlacementDemand::default();
+                let view = TextureView::main(Transform::IDENTITY, UVec2::new(900, 600));
+                demand.collect(&stream, &space, &view, None, false, None);
+                let room = &stream.resident[&space];
+                let pages = room.pages.as_ref().unwrap();
+                let mut index = BindingPages::default();
+                let mut wakeups = BindingWakeups::default();
+                let mut visit = BTreeSet::new();
+                assert!(index.collect(room.root, pages, &demand, None, &wakeups, true, &mut visit));
+                assert_eq!(visit.len(), pages.resident.len());
+                for id in std::mem::take(&mut visit) {
+                    index.observe(id, &pages.resident[&id]);
+                }
+                index.collect(room.root, pages, &demand, None, &wakeups, true, &mut visit);
+                assert!(visit.is_empty());
+
+                wakeups.changed_materials.push(material.id());
+                index.collect(room.root, pages, &demand, None, &wakeups, true, &mut visit);
+                assert_eq!(visit, BTreeSet::from([target]));
+            });
+    }
+
+    #[test]
     fn stationary_binding_dependencies_refresh_only_changed_slots() {
         use super::super::{Stream, placement_page_tests::cooked_ray_pages};
 
@@ -370,6 +464,16 @@ mod tests {
         assert_eq!(wakeups.changed, HashSet::from([0]));
         assert!(bindings.contains_key(&0));
         assert!(!bindings.contains_key(&1));
+
+        geometry.clear_binding_changes();
+        bindings.clear();
+        geometry.retire_test_lod(0, 0);
+        assert_eq!(
+            wakeups.collect(&demand, &geometry, materials, &mut bindings),
+            1
+        );
+        assert_eq!(wakeups.changed, HashSet::from([0]));
+        assert!(matches!(bindings.get(&0), Some(None)));
     }
 
     #[test]

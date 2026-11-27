@@ -695,6 +695,8 @@ pub struct Stream {
     draw_lod_trace: Option<DrawLodTrace>,
     slot_bindings: HashMap<usize, Option<MeshSlotBinding>>,
     binding_wakeups: binding::BindingWakeups,
+    binding_pages: binding::BindingPages,
+    retired_detail_offers: Vec<(usize, Tier, u64)>,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
     skin_installs: crate::skin::InstallQueue,
@@ -976,6 +978,8 @@ impl Stream {
             draw_lod_trace: None,
             slot_bindings: default(),
             binding_wakeups: default(),
+            binding_pages: default(),
+            retired_detail_offers: Vec::new(),
             skin_settings: default(),
             skin_seconds: 0.0,
             skin_installs: default(),
@@ -1400,6 +1404,8 @@ impl Stream {
         lights: &Query<&DirectionalLight>,
         commands: &mut Commands,
     ) {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.update.view_preparation").entered();
         let Some(room) = self.resident.get_mut(space) else {
             return;
         };
@@ -1429,6 +1435,7 @@ impl Stream {
                 });
                 for draws in residual.into_iter().chain(donor) {
                     pages.spatial.changed(*id);
+                    self.binding_pages.section_changed(room.root, *id);
                     for (entity, _, _) in draws.draws() {
                         commands
                             .entity(entity)
@@ -1596,6 +1603,8 @@ impl Stream {
     }
 
     fn release_draw_set(&mut self, name: &str, page: &PlacementDraws, commands: &mut Commands) {
+        self.binding_pages.release(page);
+        self.retired_detail_offers.extend_from_slice(&page.detail_offers);
         if let Some(trace) = &mut self.draw_lod_trace
             && !page.static_draws.lods.is_empty()
         {
@@ -1619,6 +1628,12 @@ impl Stream {
         }
         if let Some(root) = page.skinned_root {
             commands.entity(root).despawn();
+        }
+    }
+
+    fn withdraw_retired_detail_offers(&mut self, geometry: &mut MeshStream) {
+        for (_, tier, savings) in self.retired_detail_offers.drain(..) {
+            geometry.withdraw_main_detail(tier, savings);
         }
     }
 
@@ -1803,6 +1818,7 @@ impl Stream {
     ) -> io::Result<()> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.bind").entered();
+        self.withdraw_retired_detail_offers(geometry);
         let mut budget = crate::frame_budget::FrameBudget::new(
             Duration::from_micros(self.skin_settings.install_budget_us.get()),
             clock,
@@ -1816,6 +1832,7 @@ impl Stream {
                 .selected_skin(slot)
                 .expect("validated weighted mesh has a prepared rig");
             let resident = self.resident.get_mut(name).expect("admitted skin group");
+            let owner = resident.root;
             let room = match page {
                 Some(id) => {
                     &mut resident
@@ -1845,6 +1862,9 @@ impl Stream {
             *current = Some(mesh.id());
             *cursor += 1;
             if *cursor == group.members.len() {
+                if let Some(id) = page {
+                    self.binding_pages.section_changed(owner, id);
+                }
                 InstallStep::Finished
             } else {
                 InstallStep::More
@@ -1853,7 +1873,6 @@ impl Stream {
         if let Some(trace) = &mut self.draw_lod_trace {
             trace.release(geometry.frame())?;
         }
-        geometry.begin_main_detail_demand();
         let forest =
             projected.forest_for_binding(forest_projection::ForestProjectionPass::Main, self);
         let trace_visits = demand::trace_forest_visits();
@@ -1868,6 +1887,9 @@ impl Stream {
         let mut changed_bindings = 0;
         let mut binding_work = BindingWork::new(report_work);
         let mut skipped_draw_sets = 0;
+        let mut indexed = false;
+        let mut visited_pages = 0;
+        let mut page_work = BTreeSet::new();
         let mut trace_reservations = None;
         // Store the choices needed for this pass. Pages still own their
         // installed bindings, and unchanged slots are sampled on demand.
@@ -1880,6 +1902,13 @@ impl Stream {
         let draw_sets_started = report_work.then(Instant::now);
         #[cfg(feature = "tracy")]
         let draw_sets_span = info_span!("streaming.geometry.binding_draw_sets").entered();
+        let track_pages = self.static_mesh_batch_spatial_lod
+            && self.resident.len() == 1
+            && self.resident.contains_key(projected.binding_space());
+        let index_pages = track_pages && projected.uses_radial_demand();
+        if !track_pages {
+            self.binding_pages.clear();
+        }
         for (name, room) in &mut self.resident {
             let before = room.placements.mesh_binding_revision;
             let separate_main_color =
@@ -1913,7 +1942,18 @@ impl Stream {
                 let separate_main_color = pages.main_ready_once
                     && projected.is_main_space(name)
                     && projected.binding_views().is_some();
-                for (&id, page) in &mut pages.resident {
+                indexed = index_pages
+                    && self.binding_pages.collect(
+                        room.root,
+                        pages,
+                        projected,
+                        forest.as_ref(),
+                        &self.binding_wakeups,
+                        separate_main_color && color_lods.is_some(),
+                        &mut page_work,
+                    );
+                let mut bind_page = |id, page: &mut placement_pages::PageDraws| -> io::Result<()> {
+                    visited_pages += usize::from(report_work);
                     let residual_root = page.draws.root;
                     for (draws, preparation) in page.sections_mut() {
                         // Staged donors prepare their own backing while the regional
@@ -1969,6 +2009,23 @@ impl Stream {
                             );
                         }
                     }
+                    Ok(())
+                };
+                if indexed {
+                    while let Some(id) = page_work.pop_first() {
+                        if let Some(page) = pages.resident.get_mut(&id) {
+                            bind_page(id, page)?;
+                            self.binding_pages.observe(id, page);
+                        }
+                    }
+                } else {
+                    if track_pages {
+                        self.binding_pages.suspend();
+                        self.binding_pages.register_pending(room.root, pages, None);
+                    }
+                    for (&id, page) in &mut pages.resident {
+                        bind_page(id, page)?;
+                    }
                 }
             }
         }
@@ -1996,7 +2053,7 @@ impl Stream {
             } = binding_work;
             let timings = timings.unwrap_or_default();
             debug!(target: "mundus_viewer::stream::binding_work", frame = projected.application_frame,
-                geometry_frame = geometry.frame(), slot_snapshots,
+                geometry_frame = geometry.frame(), slot_snapshots, indexed, visited_pages,
                 candidate_draw_sets = draw_sets + skipped_draw_sets, draw_sets, skipped_draw_sets,
                 groups, heading_groups, hidden_color_groups, radial_color_groups, changed_draw_sets,
                 changed_bindings, changed_color_lods, detail_offers,
@@ -2075,9 +2132,6 @@ impl Stream {
                 if draws.forest_projection.is_none() {
                     continue;
                 }
-                for &(slot, _, savings) in &draws.detail_offers {
-                    geometry.withdraw_main_detail(slot, savings);
-                }
                 let before = visits;
                 let residual = forest
                     .as_ref()
@@ -2116,6 +2170,7 @@ impl Stream {
                     );
                 }
             }
+            self.binding_pages.observe(id, page);
         }
         self.slot_bindings.clear();
         debug!(target: "mundus_viewer::stream::binding_work", frame = projected.application_frame,
@@ -2649,11 +2704,11 @@ fn bind_draw_geometry(
     };
     let selection_started = work.begin_selection(candidate_started);
     if matches!(reuse, Some(binding::PageBindingReuse::Current)) {
-        for &(_, tier, savings) in &room.detail_offers {
-            geometry.request_main_detail(tier, savings);
-        }
-        work.finish_selection(selection_started, room.detail_offers.len());
+        work.finish_selection(selection_started, 0);
         return Ok(false);
+    }
+    for &(_, tier, savings) in &room.detail_offers {
+        geometry.withdraw_main_detail(tier, savings);
     }
     let previous = room.motion_binding.take();
     let had_sample = previous.is_some();
@@ -3862,7 +3917,12 @@ pub fn gpu_readiness(
             if !stream.aperture_ready {
                 stream.aperture_ready = draw_ready(main, aperture)?;
             }
-            for (name, room) in &mut stream.resident {
+            let Stream {
+                resident,
+                binding_pages,
+                ..
+            } = &mut *stream;
+            for (name, room) in resident {
                 let published_main = room.prepared_view().filter(|view| view.camera == main);
                 let mut shadow_preparation = None;
                 let mut shadows_for = |view: RoomView| {
@@ -3942,6 +4002,7 @@ pub fn gpu_readiness(
                             {
                                 *preparation = Preparation::Ready(view);
                                 pages.spatial.changed(*id);
+                                binding_pages.section_changed(room.root, *id);
                                 shadow_became_ready = true;
                                 for (entity, _, _) in draws.draws() {
                                     world.entity_mut(entity).remove::<(NoFrustumCulling, DirectionalShadowWarmup)>();

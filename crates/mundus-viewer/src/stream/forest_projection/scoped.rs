@@ -671,6 +671,33 @@ impl ScopedForestProjection {
             .flat_map(|section| section.attempt.partition.projected_pages())
     }
 
+    pub(in crate::stream) fn projected_changes(
+        &self,
+        previous: &Self,
+        mut add: impl FnMut(PlacementPageId),
+    ) {
+        if std::ptr::eq(self, previous) {
+            return;
+        }
+        for (cut, other) in [(self, previous), (previous, self)] {
+            for (node, root) in &cut.roots {
+                let prior = other.roots.get(node);
+                if prior.is_some_and(|other| Arc::ptr_eq(root, other)) {
+                    continue;
+                }
+                for (cell, section) in &root.sections {
+                    let partition = &section.attempt.partition;
+                    let unchanged = prior
+                        .and_then(|root| root.sections.get(cell))
+                        .is_some_and(|old| Arc::ptr_eq(partition, &old.attempt.partition));
+                    if !unchanged {
+                        partition.projected_pages().for_each(&mut add);
+                    }
+                }
+            }
+        }
+    }
+
     pub(in crate::stream) fn cpu_receipt(&self, id: PlacementPageId) -> Option<receipts::Applied> {
         let slab = HlodNode::new(HlodLevel::Cell256, id.cell).ok()?;
         let root = self.roots.get(&slab.parent()?.parent()?)?;

@@ -47,18 +47,23 @@ confirmed near coverage and the current render bindings.
   and authored detail.
 - [binding.rs](binding.rs) wakes page binding work when the camera leaves its
   neighborhood, an input mesh or material changes, or the source or forest
-  coverage changes. At an unchanged position and lens, a new heading replays
+  coverage changes. The warm single-room path indexes mesh and material
+  dependencies by current section root. Publication, retirement, editing
+  and readiness changes wake the affected pages. Moving views use cumulative
+  translation and turn bounds to find expired samples before checking the
+  original view neighborhood. At an unchanged position and lens, a new heading replays
   only mesh groups whose current selection depends on a projected footprint.
   Geometry-only color batches with a separate stock owner use a centered
   distance footprint. This preserves their authored tier selection across
   turns. Reflection, portal, and authored material choices retain their own
   projection and ownership rules.
-  Each page keeps the detail offers from its other groups. Resource selection
+  Each section owns its detail offers until a later bind or retirement.
+  Resource selection
   uses conservative bounds with a tighter neighborhood than streaming demand.
   Actual visibility uses the live render views.
   Tracy emits one placement draw-set scope per ordinary geometry binding pass.
   The debug target `mundus_viewer::stream::binding_work` adds aggregate
-  candidate eligibility, selection, and offer counts. Its spatial candidate
+  page visitation, candidate eligibility, selection, and offer counts. Its spatial candidate
   and material-check counts show how many draw lookups the published group
   roster avoids. Set `MUNDUS_BINDING_SPATIAL_TRACY=1` in a Tracy build to restore
   individual spatial group zones for detailed captures.

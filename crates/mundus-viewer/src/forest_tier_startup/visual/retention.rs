@@ -1,4 +1,4 @@
-//! Optional acquisition of dormant 1024 m geometry and live cost receipts.
+//! Pressure-driven acquisition of dormant 1024 m geometry and optional receipts.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -14,10 +14,11 @@ use mundus_world::hlod::selection::{HlodDistance, HlodDistanceBands};
 use super::*;
 use crate::stream::CoverageIndex;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Resource, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Resource, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CoarseRetentionMode {
     Local,
+    #[default]
     Wider,
     Worldspace,
 }
@@ -33,11 +34,11 @@ pub(super) struct Retention {
     revisit: bool,
     pub(super) catalogue_nodes: usize,
     pub(super) catalogue_bytes: u64,
-    pub(super) counters: Arc<Counters>,
+    pub(super) counters: Option<Arc<Counters>>,
 }
 
 impl Retention {
-    pub(super) fn new(mode: CoarseRetentionMode) -> Self {
+    pub(super) fn new(mode: CoarseRetentionMode, observe: bool) -> Self {
         Self {
             mode,
             scope: None,
@@ -49,7 +50,7 @@ impl Retention {
             revisit: false,
             catalogue_nodes: 0,
             catalogue_bytes: 0,
-            counters: Arc::default(),
+            counters: observe.then(Arc::default),
         }
     }
 
@@ -75,7 +76,7 @@ impl Retention {
         self.revisit = false;
         self.nodes.clear();
         let regions = catalogue.regions();
-        if new_scope {
+        if new_scope && self.counters.is_some() {
             self.catalogue_nodes = regions
                 .iter()
                 .filter(|region| region.node().level() == HlodLevel::Cell1024)
@@ -199,11 +200,12 @@ pub(super) fn track_worker(
     node: HlodNode,
     retained: bool,
 ) -> Option<Arc<WorkReceipt>> {
-    let retention = products
+    let counters = products
         .retention
+        .counters
         .as_ref()
-        .filter(|_| node.level() == HlodLevel::Cell1024)?;
-    let counters = retention.counters.clone();
+        .filter(|_| node.level() == HlodLevel::Cell1024)?
+        .clone();
     let admitted = if retained {
         &counters.retention_jobs
     } else {
@@ -218,8 +220,15 @@ pub(super) fn track_worker(
 }
 
 pub(super) fn install(app: &mut App) {
-    app.sub_app_mut(RenderApp)
-        .add_systems(ExtractSchedule, observe.after(super::observe_uploads));
+    app.sub_app_mut(RenderApp).add_systems(
+        ExtractSchedule,
+        observe.after(super::observe_uploads).run_if(|| {
+            bevy::log::tracing::enabled!(
+                target: "mundus_viewer::forest_coarse_retention",
+                bevy::log::Level::INFO
+            )
+        }),
+    );
 }
 
 #[derive(Default)]
@@ -248,7 +257,8 @@ fn observe(
     material_assets: Res<ErasedRenderAssets<PreparedMaterial>>,
     mut observer: Local<Observer>,
 ) {
-    let (Some(retention), Some(scope)) = (&products.retention, products.scope) else {
+    let retention = &products.retention;
+    let (Some(counters), Some(scope)) = (&retention.counters, products.scope) else {
         return;
     };
     let now = Instant::now();
@@ -391,7 +401,6 @@ fn observe(
         });
     let (gpu, host) = memory.allocation_snapshots();
     observer.peak_mesh_slots = observer.peak_mesh_slots.max(slot_bytes);
-    let counters = &retention.counters;
     let mode = retention.mode;
     let sample = observer.sample;
     info!(target: "mundus_viewer::forest_coarse_retention",

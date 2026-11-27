@@ -16,6 +16,18 @@ The application memory pool admits GPU backing and host working memory separatel
 
 ## Streaming and presentation
 
+Ready placement pages, mesh jobs, texture reads, and near terrain jobs share
+main-world CPU publication credit across Update and PostUpdate. It uses the
+largest configured mesh, placement, or terrain CPU allowance as the total.
+Owners keep their own dependency, I/O, upload, and memory limits. Measured
+handoff time informs the next admission and an overrun uses future credit.
+The longest-deferred ready owner gets first use of the next available credit.
+Placement publication charges the deferred command that applies the page.
+Required terrain coverage can publish before motion and charges the work it
+performs first. Stale texture and terrain results drain to release reservations.
+The budget does not split a single page or allocation, and render-world
+publication, fence retirement, and non-publication work have separate costs.
+
 The current and attempted camera cuts determine packed placement demand. The cut includes supported secondary views and offscreen shadow casters. Offline export and certified mass restore can explicitly request the complete caster domain. Ordinary placement reads and preparation hold bounded grants. Stale results lose their publication authority even when their worker finishes later.
 
 The ordinary editor uses the same page scheduler and renderer confirmation. The editable scene retains its original placement order and owns the source rows. Workers snapshot only the admitted authored page. An edit refits its page bounds and updates the existing grouped draw. Deferred picks validate the page owner and ordinal. Cooked products and packed shadow and ray certificates still use their authenticated packed sources.

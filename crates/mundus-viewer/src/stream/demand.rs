@@ -68,6 +68,24 @@ impl ForestDemandCut {
         }
     }
 
+    pub(super) fn projected_changes(
+        previous: Option<&Self>,
+        next: Option<&Self>,
+        mut add: impl FnMut(PlacementPageId),
+    ) {
+        match (previous, next) {
+            (Some(Self::Scoped(previous)), Some(Self::Scoped(next))) => {
+                next.projected_changes(previous, add);
+            }
+            (Some(previous), Some(next)) if previous.same_coverage(next) => {}
+            _ => {
+                for cut in previous.into_iter().chain(next) {
+                    cut.projected_pages(&mut add);
+                }
+            }
+        }
+    }
+
     fn cpu_receipt(
         &self,
         id: mundus_world::PlacementPageId,
@@ -103,6 +121,19 @@ enum DemandView {
 }
 
 impl ViewPixels {
+    #[cfg(test)]
+    pub(crate) fn test_channels(
+        main: Option<u32>,
+        portal: Option<u32>,
+        reflected: Option<u32>,
+    ) -> Self {
+        Self {
+            main,
+            portal,
+            reflected,
+        }
+    }
+
     /// Reflection still shares the room's physical allocations and priority.
     pub(crate) fn main_room(&self) -> Option<u32> {
         self.main.max(self.reflected)
@@ -149,12 +180,18 @@ pub(crate) struct PlacementDemand {
     pub(crate) revision: u64,
     pub(crate) aggregate_revision: u64,
     // Only present when the latest aggregate revision is a sampled delta.
-    sampled_mesh_changes: Option<Vec<usize>>,
+    sampled_changes: Option<SampledDemandChanges>,
     pub(super) binding_view_revision: u64,
     pub(super) main_revision: u64,
     main_volume: Option<crate::texture::CullingVolume>,
     mirror_volume: Option<crate::texture::CullingVolume>,
     portal_volume: Option<crate::texture::CullingVolume>,
+}
+
+#[derive(Default)]
+struct SampledDemandChanges {
+    meshes: Vec<usize>,
+    textures: Vec<usize>,
 }
 
 // A stable view's demand outside pages whose coverage can change. Keep those
@@ -208,12 +245,24 @@ impl DemandInputs {
 }
 
 impl PlacementDemand {
-    pub(crate) fn mesh_changes_since(&self, previous: Option<u64>) -> Option<&[usize]> {
-        if previous.and_then(|revision| revision.checked_add(1)) == Some(self.aggregate_revision) {
-            self.sampled_mesh_changes.as_deref()
+    fn sampled_changes_since(&self, previous: u64) -> Option<&SampledDemandChanges> {
+        if previous.checked_add(1) == Some(self.aggregate_revision) {
+            self.sampled_changes.as_ref()
         } else {
             None
         }
+    }
+
+    pub(crate) fn mesh_changes_since(&self, previous: Option<u64>) -> Option<&[usize]> {
+        Some(&self.sampled_changes_since(previous?)?.meshes)
+    }
+
+    pub(crate) fn texture_source_changes_since(
+        &self,
+        previous: u64,
+    ) -> Option<(&[usize], &[usize])> {
+        let changes = self.sampled_changes_since(previous)?;
+        Some((&changes.textures, &changes.meshes))
     }
 
     pub(super) fn trace_footprint_enabled(&self) -> bool {
@@ -273,6 +322,10 @@ impl PlacementDemand {
             Some(ForestDemandCut::Scoped(view)) => Some(view.retained_texture_pixels()),
             _ => cache?.retained_texture_pixels(pass),
         }
+    }
+
+    pub(super) fn binding_space(&self) -> &str {
+        &self.previous.main_space
     }
 
     pub(super) fn is_main_space(&self, space: &str) -> bool {
@@ -685,14 +738,14 @@ impl PlacementDemand {
             self.samples = Some(samples);
             self.aggregate_revision += u64::from(entered || changed);
             if entered {
-                self.sampled_mesh_changes = None;
+                self.sampled_changes = None;
             }
             self.forest = forest;
             return true;
         }
         let left_samples = self.samples.take().is_some();
         self.aggregate_revision += 1;
-        self.sampled_mesh_changes = None;
+        self.sampled_changes = None;
         if left_samples {
             self.reset_aggregate();
         }

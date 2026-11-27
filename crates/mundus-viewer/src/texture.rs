@@ -45,6 +45,7 @@ pub use crate::residency::Budgets;
 use crate::{
     Pilot,
     config::texture_retention::TextureRetention,
+    frame_budget::{PublicationBudget, Publisher},
     memory::{
         Account,
         staging::{self, TextureRowPitch},
@@ -358,43 +359,105 @@ struct AppliedPlacementDemand {
     revision: u64,
     floors: [Option<Arc<BTreeMap<usize, u32>>>; 2],
     refined_pixels: Option<Arc<BTreeMap<usize, u32>>>,
-    refinements: Vec<(usize, TextureRefinement)>,
 }
 
 impl AppliedPlacementDemand {
-    fn matches(&self, revision: u64, floors: [Option<&Arc<BTreeMap<usize, u32>>>; 2]) -> bool {
+    fn matches(
+        &self,
+        revision: u64,
+        floors: [Option<&Arc<BTreeMap<usize, u32>>>; 2],
+        refined_pixels: Option<&Arc<BTreeMap<usize, u32>>>,
+    ) -> bool {
         self.revision == revision
             && self
                 .floors
                 .iter()
                 .zip(floors)
-                .all(|(old, new)| match (old, new) {
-                    (Some(old), Some(new)) => Arc::ptr_eq(old, new) || *old == *new,
-                    (None, None) => true,
-                    _ => false,
-                })
+                .all(|(old, new)| same_pixel_map(old.as_ref(), new))
+            && same_pixel_map(self.refined_pixels.as_ref(), refined_pixels)
+    }
+
+    fn changed_slots(
+        &self,
+        changed_textures: &[usize],
+        changed_meshes: &[usize],
+        lod_material_slots: &BTreeMap<usize, BTreeSet<usize>>,
+        floors: [Option<&Arc<BTreeMap<usize, u32>>>; 2],
+        refined_pixels: Option<&Arc<BTreeMap<usize, u32>>>,
+    ) -> BTreeSet<usize> {
+        let mut slots = BTreeSet::from_iter(changed_textures.iter().copied());
+        for mesh in changed_meshes {
+            if let Some(textures) = lod_material_slots.get(mesh) {
+                slots.extend(textures);
+            }
+        }
+        for (old, new) in self.floors.iter().zip(floors) {
+            extend_pixel_changes(&mut slots, old.as_ref(), new);
+        }
+        extend_pixel_changes(&mut slots, self.refined_pixels.as_ref(), refined_pixels);
+        slots
     }
 }
 
-#[derive(Clone, Copy)]
-struct TextureRefinement {
-    radial: u32,
-    coverage_mip: u32,
-    forest_floor: Option<u32>,
+fn same_pixel_map(
+    old: Option<&Arc<BTreeMap<usize, u32>>>,
+    new: Option<&Arc<BTreeMap<usize, u32>>>,
+) -> bool {
+    match (old, new) {
+        (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
-impl TextureRefinement {
-    fn select(&self, metadata: &Metadata, visible: u32) -> Demand {
-        // One coarser projected mip keeps useful coverage around the eye.
-        // Full projected detail is offered by the current color views.
-        let detail = visible.max(self.forest_floor.unwrap_or(0));
-        Demand {
-            main: Some(self.coverage_mip.min(metadata.mip(detail))),
-            portal: None,
-            pixels: self.radial.div_ceil(2).max(detail),
-            surrounding_coverage: visible == 0 && self.forest_floor.is_none(),
+fn extend_pixel_changes(
+    changed: &mut BTreeSet<usize>,
+    old: Option<&Arc<BTreeMap<usize, u32>>>,
+    new: Option<&Arc<BTreeMap<usize, u32>>>,
+) {
+    if same_pixel_map(old, new) {
+        return;
+    }
+    let mut before = old.into_iter().flat_map(|map| map.iter()).peekable();
+    let mut after = new.into_iter().flat_map(|map| map.iter()).peekable();
+    while let (Some((&old_slot, &old_pixels)), Some((&new_slot, &new_pixels))) =
+        (before.peek().copied(), after.peek().copied())
+    {
+        if old_slot < new_slot {
+            changed.insert(old_slot);
+            before.next();
+        } else if new_slot < old_slot {
+            changed.insert(new_slot);
+            after.next();
+        } else {
+            if old_pixels != new_pixels {
+                changed.insert(new_slot);
+            }
+            before.next();
+            after.next();
         }
     }
+    changed.extend(before.map(|(&slot, _)| slot));
+    changed.extend(after.map(|(&slot, _)| slot));
+}
+
+fn index_lod_texture_sources(
+    material_slots: &BTreeMap<usize, BTreeSet<usize>>,
+) -> BTreeMap<usize, Vec<usize>> {
+    let mut sources = BTreeMap::<_, Vec<_>>::new();
+    for (&mesh, textures) in material_slots {
+        for &slot in textures {
+            sources.entry(slot).or_default().push(mesh);
+        }
+    }
+    sources
+}
+
+#[derive(Default)]
+struct TextureDemandWork {
+    visited: usize,
+    changed_goals: usize,
+    removed: usize,
 }
 
 struct Job<T> {
@@ -579,7 +642,7 @@ pub struct TextureStream {
     pressure_deferred_reuse: BTreeSet<usize>,
     bindings: MaterialBindings,
     lod_material_slots: Arc<BTreeMap<usize, BTreeSet<usize>>>,
-    lod_texture_slots: BTreeSet<usize>,
+    lod_texture_sources: BTreeMap<usize, Vec<usize>>,
     lod_texture_revision: u64,
     authored_shadow_revision: u64,
     pub(crate) shadow_tail_retention: Option<ShadowTailRetention>,
@@ -645,7 +708,7 @@ impl TextureStream {
             pressure_deferred_reuse: default(),
             bindings: default(),
             lod_material_slots: default(),
-            lod_texture_slots: default(),
+            lod_texture_sources: default(),
             lod_texture_revision: 0,
             authored_shadow_revision: 0,
             shadow_tail_retention: None,
@@ -703,8 +766,7 @@ impl TextureStream {
                 mesh_slots.extend(textures.iter().map(|(_, slot)| slot));
             }
         }
-        self.lod_texture_slots
-            .extend(all_slots.values().flatten().copied());
+        self.lod_texture_sources = index_lod_texture_sources(all_slots);
         self.applied_placement_demand = None;
         self
     }
@@ -1097,68 +1159,54 @@ impl TextureStream {
             ForestProjectionPass::ALL.map(|pass| projected.forest_texture_pixels(pass, forest));
         let revision = projected.aggregate_revision;
         let refined_pixels = projected.texture_refinements();
-        if let Some(mut applied) = self.applied_placement_demand.take()
-            && applied.matches(revision, floors)
-        {
-            // The physical forest proof can renew with the same mip floor.
-            applied.floors = floors.map(|floor| floor.cloned());
-            if let Some(pixels) = refined_pixels
-                && applied
-                    .refined_pixels
-                    .as_ref()
-                    .is_none_or(|old| !Arc::ptr_eq(old, pixels))
-            {
-                self.update_refinements(&applied.refinements, pixels);
-                applied.refined_pixels = Some(pixels.clone());
-            }
-            self.applied_placement_demand = Some(applied);
+        let previous = self.applied_placement_demand.as_ref();
+        if previous.is_some_and(|applied| applied.matches(revision, floors, refined_pixels)) {
             return;
         }
-        let refinements = self.update_demand(
-            projected,
-            floors.map(|floor| floor.map(Arc::as_ref)),
-            refined_pixels.map(Arc::as_ref),
-        );
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.update.texture.demand").entered();
+        let full_floors = floors.map(|floor| floor.map(Arc::as_ref));
+        let full_refinement = refined_pixels.map(Arc::as_ref);
+        let dirty = match previous {
+            None => Err("initial"),
+            // Exact and sampled projection differ even where the underlying
+            // numerical pixel maximum for a slot has not changed.
+            Some(old) if old.refined_pixels.is_some() != refined_pixels.is_some() => {
+                Err("projection_mode")
+            }
+            Some(old) if old.revision == revision => {
+                Ok(old.changed_slots(&[], &[], &self.lod_material_slots, floors, refined_pixels))
+            }
+            Some(old) => match projected.texture_source_changes_since(old.revision) {
+                Some((textures, meshes)) => Ok(old.changed_slots(
+                    textures,
+                    meshes,
+                    &self.lod_material_slots,
+                    floors,
+                    refined_pixels,
+                )),
+                _ if old.revision.checked_add(1) == Some(revision) => Err("exact_projection"),
+                _ => Err("skipped_revision"),
+            },
+        };
+        let (source, work) = match dirty {
+            Ok(slots) => (
+                "delta",
+                self.update_changed_demands(projected, full_floors, full_refinement, slots),
+            ),
+            Err(reason) => (
+                reason,
+                self.update_demand(projected, full_floors, full_refinement),
+            ),
+        };
+        debug!(target: "mundus_viewer::stream::demand_work", revision, source,
+            visited = work.visited, changed_goals = work.changed_goals,
+            removed = work.removed, "texture demand goals updated");
         self.applied_placement_demand = Some(AppliedPlacementDemand {
             revision,
             floors: floors.map(|floor| floor.cloned()),
             refined_pixels: refined_pixels.cloned(),
-            refinements,
         });
-    }
-
-    fn update_refinements(
-        &mut self,
-        refinements: &[(usize, TextureRefinement)],
-        refined_pixels: &BTreeMap<usize, u32>,
-    ) {
-        #[cfg(feature = "tracy")]
-        let _zone = info_span!("streaming.update.texture.refine").entered();
-        let mut changes = Vec::new();
-        let mut changed_goals = 0;
-        for (slot, refinement) in refinements {
-            let next = refinement.select(
-                &self.metadata[*slot],
-                refined_pixels.get(slot).copied().unwrap_or(0),
-            );
-            let old = self.demands.get_mut(slot).expect("active refinement");
-            if old.main != next.main {
-                changed_goals += 1;
-                let requested = next.requested();
-                if requested
-                    .is_some_and(|mip| self.resident.get(slot).is_none_or(|a| a.tier.mip > mip))
-                {
-                    changes.push((*slot, requested));
-                }
-            }
-            *old = next;
-        }
-        if changed_goals != 0 && changes.is_empty() {
-            self.pressure_scan.rescan();
-        }
-        debug!(target: "mundus_viewer::stream::demand_work", texture_slots = refinements.len(),
-            changed_goals, admission_slots = changes.len(), "texture refinement goals updated");
-        self.record_demand_changes(changes);
     }
 
     fn update_demand(
@@ -1166,112 +1214,104 @@ impl TextureStream {
         projected: &PlacementDemand,
         forest_floors: [Option<&BTreeMap<usize, u32>>; 2],
         refined_pixels: Option<&BTreeMap<usize, u32>>,
-    ) -> Vec<(usize, TextureRefinement)> {
-        #[cfg(feature = "tracy")]
-        let _zone = info_span!("streaming.update.texture.demand").entered();
-        let mut changes = Vec::new();
-        let mut refinements = Vec::new();
-        let [main_floor, reflected_floor] = forest_floors;
-        let mut lod_pixels = BTreeMap::<usize, (Option<u32>, Option<u32>)>::new();
-        let mut add_lod_pixels =
-            |slots: &BTreeSet<usize>, main: Option<u32>, portal: Option<u32>| {
-                let main = main.filter(|&size| size > 0);
-                let portal = portal.filter(|&size| size > 0);
-                if main.is_none() && portal.is_none() {
-                    return;
-                }
-                for &slot in slots {
-                    let previous = lod_pixels.entry(slot).or_default();
-                    previous.0 = previous.0.max(main);
-                    previous.1 = previous.1.max(portal);
-                }
-            };
+    ) -> TextureDemandWork {
+        let mut slots = BTreeSet::from_iter(projected.textures.keys().copied());
+        slots.extend(self.demands.keys());
+        for floor in forest_floors.into_iter().flatten() {
+            slots.extend(floor.keys());
+        }
         if self.lod_material_slots.len() < projected.meshes.len() {
-            for (mesh, slots) in self.lod_material_slots.iter() {
-                if let Some(pixels) = projected.meshes.get(mesh) {
-                    add_lod_pixels(slots, pixels.main_room(), pixels.portal);
+            for (mesh, textures) in self.lod_material_slots.iter() {
+                if projected.meshes.contains_key(mesh) {
+                    slots.extend(textures);
                 }
             }
         } else {
-            for (mesh, pixels) in &projected.meshes {
-                if let Some(slots) = self.lod_material_slots.get(mesh) {
-                    add_lod_pixels(slots, pixels.main_room(), pixels.portal);
+            for mesh in projected.meshes.keys() {
+                if let Some(textures) = self.lod_material_slots.get(mesh) {
+                    slots.extend(textures);
                 }
             }
         }
-        let floor = |slot: usize| {
-            main_floor
-                .and_then(|floors| floors.get(&slot))
-                .copied()
-                .max(
-                    reflected_floor
-                        .and_then(|floors| floors.get(&slot))
-                        .copied(),
-                )
+        self.update_changed_demands(projected, forest_floors, refined_pixels, slots)
+    }
+
+    fn update_changed_demands(
+        &mut self,
+        projected: &PlacementDemand,
+        forest_floors: [Option<&BTreeMap<usize, u32>>; 2],
+        refined_pixels: Option<&BTreeMap<usize, u32>>,
+        slots: BTreeSet<usize>,
+    ) -> TextureDemandWork {
+        let mut work = TextureDemandWork {
+            visited: slots.len(),
+            ..TextureDemandWork::default()
         };
-        let extra = main_floor
-            .into_iter()
-            .flat_map(|floors| floors.keys())
-            .chain(
-                reflected_floor
-                    .into_iter()
-                    .flat_map(|floors| floors.keys())
-                    .filter(|&slot| main_floor.is_none_or(|floors| !floors.contains_key(slot))),
-            )
-            .chain(lod_pixels.keys().filter(|&&slot| floor(slot).is_none()))
-            .filter(|&slot| !projected.textures.contains_key(slot));
-        for &slot in projected.textures.keys().chain(extra) {
-            let (main_pixels, portal_pixels) = projected
-                .textures
-                .get(&slot)
-                .map_or((None, None), |pixels| (pixels.main_room(), pixels.portal));
-            let (lod_main, lod_portal) = lod_pixels.get(&slot).copied().unwrap_or_default();
-            let meta = &self.metadata[slot];
-            let mut next = Demand::default();
-            let main_pixels = main_pixels.max(lod_main);
-            let portal_pixels = portal_pixels.max(lod_portal);
-            let forest_floor = floor(slot);
-            if let (Some(radial), Some(refined_pixels), None) =
-                (main_pixels, refined_pixels, portal_pixels)
-                && let Some(coverage_mip) = meta.coverage_mip(radial)
-                && forest_floor.is_none_or(|pixels| meta.mip(pixels) >= coverage_mip)
-            {
-                let refinement = TextureRefinement {
-                    radial,
-                    coverage_mip,
-                    forest_floor,
-                };
-                next = refinement.select(meta, refined_pixels.get(&slot).copied().unwrap_or(0));
-                refinements.push((slot, refinement));
-            } else {
-                for (main, size) in [
-                    (true, main_pixels.max(forest_floor)),
-                    (false, portal_pixels),
-                ] {
-                    if let Some(size) = size {
-                        next.add(main, size, meta.mip(size));
-                    }
+        let mut changes = Vec::new();
+        for slot in slots {
+            let floor = forest_floors
+                .into_iter()
+                .flatten()
+                .filter_map(|floor| floor.get(&slot).copied())
+                .max();
+            if let Some(next) = self.projected_demand(slot, projected, floor, refined_pixels) {
+                let old = self.demands.insert(slot, next);
+                if old.is_none_or(|p| (p.main, p.portal) != (next.main, next.portal)) {
+                    work.changed_goals += 1;
+                    changes.push((slot, next.requested()));
                 }
-            }
-            let old = self.demands.insert(slot, next);
-            if old.is_none_or(|p| (p.main, p.portal) != (next.main, next.portal)) {
-                changes.push((slot, next.requested()));
+            } else if self.demands.remove(&slot).is_some() {
+                work.removed += 1;
+                changes.push((slot, None));
             }
         }
-        // Keep the previous deterministic trace order: changed slots, then removed slots.
-        changes.sort_unstable_by_key(|&(slot, _)| slot);
-        self.demands.retain(|slot, _| {
-            let keep = projected.textures.contains_key(slot)
-                || floor(*slot).is_some()
-                || lod_pixels.contains_key(slot);
-            if !keep {
-                changes.push((*slot, None));
-            }
-            keep
-        });
         self.record_demand_changes(changes);
-        refinements.sort_unstable_by_key(|(slot, _)| *slot);
-        refinements
+        work
+    }
+
+    fn projected_demand(
+        &self,
+        slot: usize,
+        projected: &PlacementDemand,
+        forest_floor: Option<u32>,
+        refined_pixels: Option<&BTreeMap<usize, u32>>,
+    ) -> Option<Demand> {
+        let (mut main, mut portal) = projected
+            .textures
+            .get(&slot)
+            .map_or((None, None), |pixels| (pixels.main_room(), pixels.portal));
+        if let Some(meshes) = self.lod_texture_sources.get(&slot) {
+            for pixels in meshes.iter().filter_map(|mesh| projected.meshes.get(mesh)) {
+                // Zero pins a coarse mesh without requesting its alternative textures.
+                main = main.max(pixels.main_room().filter(|&size| size > 0));
+                portal = portal.max(pixels.portal.filter(|&size| size > 0));
+            }
+        }
+        let metadata = &self.metadata[slot];
+        if let (Some(radial), Some(refined), None) = (main, refined_pixels, portal)
+            && let Some(coverage_mip) = metadata.coverage_mip(radial)
+            && forest_floor.is_none_or(|pixels| metadata.mip(pixels) >= coverage_mip)
+        {
+            // A coarser mip keeps useful coverage around the eye.
+            // Full projected detail is offered by the current color views.
+            let visible = refined.get(&slot).copied().unwrap_or(0);
+            let detail = visible.max(forest_floor.unwrap_or(0));
+            return Some(Demand {
+                main: Some(coverage_mip.min(metadata.mip(detail))),
+                portal: None,
+                pixels: radial.div_ceil(2).max(detail),
+                surrounding_coverage: visible == 0 && forest_floor.is_none(),
+            });
+        }
+        let main = main.max(forest_floor);
+        let mut next = Demand::default();
+        if let Some(size) = main {
+            next.add(true, size, metadata.mip(size));
+        }
+        if let Some(size) = portal {
+            next.add(false, size, metadata.mip(size));
+        }
+        next.requested().is_some().then_some(next)
     }
 
     fn record_demand_changes(&mut self, changes: Vec<(usize, Option<u32>)>) {
@@ -1382,7 +1422,7 @@ impl TextureStream {
         if let Some(old) = self.resident.insert(slot, image) {
             self.park_or_retire(old, Retire::Superseded, true);
         } else {
-            self.lod_texture_revision += u64::from(self.lod_texture_slots.contains(&slot));
+            self.lod_texture_revision += u64::from(self.lod_texture_sources.contains_key(&slot));
         }
         self.bindings.dirty.insert(slot);
         self.pressure_scan.rescan();
@@ -1509,7 +1549,7 @@ impl TextureStream {
         self.held_textures = held;
         let can_keep = !gone.is_empty() && self.memory.as_ref().is_some_and(|a| a.pressure() == 0);
         for slot in gone {
-            self.lod_texture_revision += u64::from(self.lod_texture_slots.contains(&slot));
+            self.lod_texture_revision += u64::from(self.lod_texture_sources.contains_key(&slot));
             let old = self.resident.remove(&slot).expect("resident slot");
             self.park_or_retire(old, Retire::Evict, can_keep);
         }
@@ -1561,7 +1601,7 @@ impl TextureStream {
 
     fn release_held_texture(&mut self, index: usize, reason: Retire) -> (u64, usize) {
         let (slot, _) = self.held_textures.slots.remove(index);
-        self.lod_texture_revision += u64::from(self.lod_texture_slots.contains(&slot));
+        self.lod_texture_revision += u64::from(self.lod_texture_sources.contains_key(&slot));
         let old = self.resident.remove(&slot).expect("resident held texture");
         let bytes = old.tier.bytes;
         let nonterminal = usize::from(!old.tier.terminal);
@@ -1611,7 +1651,11 @@ impl TextureStream {
         }
     }
 
-    fn poll_jobs(&mut self, images: &mut Assets<Image>) -> io::Result<()> {
+    fn poll_jobs(
+        &mut self,
+        images: &mut Assets<Image>,
+        publication: Option<&mut PublicationBudget>,
+    ) -> io::Result<()> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.poll").entered();
         let under_pressure = self.memory.as_ref().is_some_and(|a| a.pressure() > 0);
@@ -1658,7 +1702,8 @@ impl TextureStream {
                 let old_tainted = old.as_ref().is_some_and(|old| !old.authored_bytes_current);
                 self.authored_shadow_revision += u64::from(tainted != old_tainted);
                 if old.is_none() {
-                    self.lod_texture_revision += u64::from(self.lod_texture_slots.contains(&slot));
+                    self.lod_texture_revision +=
+                        u64::from(self.lod_texture_sources.contains_key(&slot));
                 }
                 self.bindings.dirty.insert(slot);
                 let event = match &old {
@@ -1691,10 +1736,14 @@ impl TextureStream {
         }
 
         self.staging = TextureStaging::default();
-        self.poll_reads(images)
+        self.poll_reads(images, publication)
     }
 
-    fn poll_reads(&mut self, images: &mut Assets<Image>) -> io::Result<()> {
+    fn poll_reads(
+        &mut self,
+        images: &mut Assets<Image>,
+        mut publication: Option<&mut PublicationBudget>,
+    ) -> io::Result<()> {
         if self.reads.is_empty() {
             return Ok(());
         }
@@ -1722,14 +1771,29 @@ impl TextureStream {
                         && self.staging.elapsed + started.elapsed() < TEXTURE_STAGE_BUDGET));
             // A completed task keeps its lease while waiting for staging. Stale
             // work can drain independently and never consumes an upload slot.
-            if (read.stale || may_stage)
-                && let Some(result) = block_on(poll_once(&mut read.stage))
-            {
-                if !read.stale {
-                    self.staging.bytes += read.tier.bytes;
-                }
-                self.finish_read(slot, result, images)?;
+            if !(read.stale || may_stage) || !read.stage.is_finished() {
+                continue;
             }
+            if !read.stale
+                && publication
+                    .as_deref_mut()
+                    .is_some_and(|budget| !budget.admit(Publisher::Texture))
+            {
+                continue;
+            }
+            let apply_started = Instant::now();
+            let Some(result) = block_on(poll_once(&mut read.stage)) else {
+                continue;
+            };
+            let stale = read.stale;
+            if !stale {
+                self.staging.bytes += read.tier.bytes;
+            }
+            let result = self.finish_read(slot, result, images);
+            if !stale && let Some(budget) = publication.as_deref_mut() {
+                budget.record(Publisher::Texture, apply_started.elapsed());
+            }
+            result?;
         }
         self.staging.elapsed += started.elapsed();
         Ok(())
@@ -2323,6 +2387,7 @@ pub fn update(
     retention: Res<TextureRetention>,
     time: Res<Time<Real>>,
     mut textures: ResMut<TextureStream>,
+    mut publication: Option<ResMut<PublicationBudget>>,
     room_transforms: Query<&GlobalTransform>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -2365,7 +2430,7 @@ pub fn update(
         ordinary,
         Some(&stream),
     );
-    if let Err(error) = textures.poll_jobs(&mut images) {
+    if let Err(error) = textures.poll_jobs(&mut images, publication.as_deref_mut()) {
         error!("texture streaming: {error}");
         exit.write(AppExit::error());
         return;
@@ -2394,6 +2459,7 @@ pub fn update(
 /// handoff allowance before image asset events are released for extraction.
 pub(crate) fn stage_completed_reads(
     mut textures: ResMut<TextureStream>,
+    mut publication: Option<ResMut<PublicationBudget>>,
     mut images: ResMut<Assets<Image>>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -2406,7 +2472,7 @@ pub(crate) fn stage_completed_reads(
     }
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.texture.late_stage").entered();
-    if let Err(error) = textures.poll_reads(&mut images) {
+    if let Err(error) = textures.poll_reads(&mut images, publication.as_deref_mut()) {
         error!("texture streaming: {error}");
         exit.write(AppExit::error());
     }

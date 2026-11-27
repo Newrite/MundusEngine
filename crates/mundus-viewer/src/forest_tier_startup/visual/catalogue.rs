@@ -25,6 +25,8 @@ use crate::{
 
 use super::*;
 
+mod prediction;
+
 struct Catalogue {
     products: Arc<VisualForestCatalogue>,
     index: CoverageIndex,
@@ -46,6 +48,7 @@ pub(super) struct EarlyColors {
     candidates: Vec<Candidate>,
     selected: HashSet<HlodNode>,
     view: Option<(Vec3, Mat3A, Mat4, Instant)>,
+    prediction: prediction::Prediction,
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +69,7 @@ impl Default for EarlyColors {
             candidates: Vec::new(),
             selected: HashSet::new(),
             view: None,
+            prediction: prediction::Prediction::default(),
         }
     }
 }
@@ -92,6 +96,16 @@ impl EarlyColors {
         }
     }
 
+    pub(super) fn observe_upload_ready(&mut self, node: HlodNode, now: Instant) {
+        if node.level() == HlodLevel::Cell1024 {
+            self.prediction.ready(node, now);
+            if let Some(lead) = self.leads.get(&node) {
+                self.prediction
+                    .observe_latency(now.saturating_duration_since(lead.started));
+            }
+        }
+    }
+
     fn awaiting_canonical(&self, now: Instant) -> impl Iterator<Item = HlodNode> + '_ {
         self.leads.iter().filter_map(move |(&node, lead)| {
             (lead.stage == ColorLeadStage::Ready && lead.current(now)).then_some(node)
@@ -99,8 +113,26 @@ impl EarlyColors {
     }
 
     pub(super) fn reject(&mut self, node: HlodNode) {
+        self.discard_prediction(node, "acquisition deferred");
         if let Some(lead) = self.leads.get_mut(&node) {
             lead.rejected = true;
+        }
+    }
+
+    pub(super) fn observe_current_demand(
+        &mut self,
+        scope: ForestTierScope,
+        node: HlodNode,
+        now: Instant,
+    ) {
+        if self.scope == Some(scope) && node.level() == HlodLevel::Cell1024 {
+            self.prediction.demand(node, now);
+        }
+    }
+
+    pub(super) fn discard_prediction(&mut self, node: HlodNode, reason: &'static str) {
+        if node.level() == HlodLevel::Cell1024 {
+            self.prediction.discard(node, reason);
         }
     }
 
@@ -359,6 +391,65 @@ impl EarlyColors {
         rank_frontier(&mut self.candidates, &mut self.selected);
         self.leads.retain(|node, _| self.selected.contains(node));
     }
+
+    fn predicted_node(
+        &mut self,
+        transform: &GlobalTransform,
+        projection: Mat4,
+        frustum: &Frustum,
+        bands: HlodDistanceBands,
+        offset: Vec3,
+        can_admit: impl Fn(&VisualForestRegion) -> bool,
+    ) -> Option<HlodNode> {
+        let Load::Ready(catalogue) = &self.load else {
+            return None;
+        };
+        let at = transform.translation();
+        let predicted = at + offset;
+        let forward = Vec3::from(transform.affine().matrix3.z_axis).normalize_or_zero();
+        if !self
+            .prediction
+            .should_search(predicted, forward, projection)
+        {
+            return None;
+        }
+        let coarse = bands.band(HlodLevel::Cell1024);
+        let regions = catalogue.products.regions();
+        let outside_current = |bounds: Bounds| {
+            let extent = Aabb::from_min_max(bounds.min.into(), bounds.max.into());
+            !frustum.contains_aabb_identity(&extent)
+                || !HlodDistance::to_bounds(at.to_array(), bounds)
+                    .is_ok_and(|distance| coarse.wants_proxy(distance, false))
+        };
+        let enters_next = |bounds: Bounds| {
+            let min = Vec3::from_array(bounds.min) - offset;
+            let max = Vec3::from_array(bounds.max) - offset;
+            frustum.intersects_obb_identity(&Aabb::from_min_max(min, max))
+        };
+        let mut best = None;
+        // A subtree entirely eligible in the current view cannot contain a
+        // newly eligible region. Only evaluate the predicted boundary.
+        catalogue.index.visit_matching(
+            |bounds| enters_next(bounds) && outside_current(bounds),
+            |index| regions[index].source_bounds(),
+            |index| {
+                let region = &regions[index];
+                let node = region.node();
+                if node.level() == HlodLevel::Cell1024
+                    && !self.selected(node)
+                    && let Ok(distance) =
+                        HlodDistance::to_bounds(predicted.to_array(), region.source_bounds())
+                    && coarse.wants_proxy(distance, false)
+                    && best.is_none_or(|previous| (distance, node) < previous)
+                    && can_admit(region)
+                {
+                    best = Some((distance, node));
+                }
+                true
+            },
+        );
+        best.map(|(_, node)| node)
+    }
 }
 
 fn center_distance(clip_from_world: Mat4, bounds: Bounds) -> f32 {
@@ -475,7 +566,7 @@ fn acquire(
     stream: Res<Stream>,
     pilot: Res<Pilot>,
     geometry: Res<MeshStream>,
-    camera: Query<(&Camera, &GlobalTransform, &Frustum), With<MainEye>>,
+    camera: Query<(Entity, &Camera, &GlobalTransform, &Frustum), With<MainEye>>,
     mut products: ResMut<VisualForestProducts>,
 ) {
     let Some(owner) = owner else { return };
@@ -486,7 +577,7 @@ fn acquire(
         products.early = EarlyColors::default();
         return;
     };
-    let (Some(geometry_manifest), Some(bands), Ok((view, transform, frustum))) = (
+    let (Some(geometry_manifest), Some(bands), Ok((eye, view, transform, frustum))) = (
         geometry.forest_geometry_manifest(),
         owner.request_distance_bands(&stream),
         camera.single(),
@@ -555,8 +646,18 @@ fn acquire(
     let Load::Ready(catalogue) = &products.early.load else {
         return;
     };
-    if let Some(retention) = &mut products.retention {
-        retention.demand(
+    // Dormant acquisition uses spare capacity once the live eye has coverage.
+    let retain_coarse = stream.ready_forest_room(&pilot.space, eye) == Some(scope.room);
+    let future_offset = (retain_coarse && products.predictive_acquisition)
+        .then(|| {
+            products
+                .early
+                .prediction
+                .sample(transform.translation(), now)
+        })
+        .flatten();
+    if retain_coarse {
+        products.retention.demand(
             scope,
             &catalogue.products,
             &catalogue.index,
@@ -621,7 +722,7 @@ fn acquire(
             false,
         );
     }
-    if products.retention.is_none() || !products.retiring.is_empty() {
+    if !retain_coarse || !products.retiring.is_empty() {
         return;
     }
     let held = products
@@ -635,25 +736,57 @@ fn acquire(
             .filter(|upload| upload.retained)
             .count();
     // Leave most worker slots available as the camera creates new visible work.
-    let spare = limit
+    let mut spare = limit
         .div_ceil(4)
         .saturating_sub(held)
         .min(limit.saturating_sub(products.workers.len() + products.uploads.len()));
+    if spare > 0
+        && let Some(offset) = future_offset
+        && let Some(node) = products.early.predicted_node(
+            transform,
+            view.clip_from_view(),
+            frustum,
+            bands,
+            offset,
+            |region| {
+                let node = region.node();
+                !products.workers.contains_key(&node)
+                    && !products.uploads.contains_key(&node)
+                    && !products.ready.contains_key(&node)
+                    && !products.unavailable.contains(&node)
+                    && !products.retry.contains_key(&node)
+                    && !products
+                        .residents
+                        .contains_key(&(node, region.fingerprint()))
+            },
+        )
+    {
+        products.early.prediction.issue(node, now, offset.length());
+        spawn_product(
+            products,
+            &regions,
+            &owner.vfs,
+            scope.request,
+            node,
+            false,
+            true,
+        );
+        spare -= 1;
+    }
+    if products.retention.mode == CoarseRetentionMode::Local {
+        return;
+    }
     let mut submitted = 0;
     for _ in 0..spare.saturating_mul(8) {
         if submitted == spare {
             break;
         }
-        let Some(node) = products
-            .retention
-            .as_mut()
-            .and_then(|retention| retention.next(products.backing_revision, now))
-        else {
+        let Some(node) = products.retention.next(products.backing_revision, now) else {
             break;
         };
         if products.workers.contains_key(&node) || products.uploads.contains_key(&node) {
             // The pending request can still fail before the next catalogue walk.
-            products.retention.as_mut().unwrap().revisit_after(now);
+            products.retention.revisit_after(now);
             continue;
         }
         if products.ready.contains_key(&node) || products.unavailable.contains(&node) {
@@ -664,7 +797,7 @@ fn acquire(
             .get_mut(&node)
             .is_some_and(|retry| !retry.allows_work(now, &products.account))
         {
-            products.retention.as_mut().unwrap().revisit_after(now);
+            products.retention.revisit_after(now);
             continue;
         }
         let Some(region) = regions.region(node) else {
@@ -682,7 +815,7 @@ fn acquire(
             retained,
             true,
         );
-        products.retention.as_mut().unwrap().revisit_after(now);
+        products.retention.revisit_after(now);
         submitted += 1;
     }
 }

@@ -2831,11 +2831,21 @@ struct PublishPage {
 }
 
 fn apply_ready(world: &mut World, main: &str, allowance: Duration) {
+    use crate::frame_budget::{PublicationBudget, Publisher};
+
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.apply.placement_pages").entered();
     let mut frame = FrameBudget::new(allowance, Instant::now);
     while frame
         .run(|| {
+            if world.resource::<Stream>().page_work.ready.is_empty()
+                || world
+                    .get_resource_mut::<PublicationBudget>()
+                    .is_some_and(|mut budget| !budget.admit(Publisher::Placement))
+            {
+                return None;
+            }
+            let started = Instant::now();
             let input = {
                 let mut stream = world.resource_mut::<Stream>();
                 let ready = &mut stream.page_work.ready;
@@ -2845,11 +2855,13 @@ fn apply_ready(world: &mut World, main: &str, allowance: Duration) {
                     .unwrap_or(0);
                 ready.remove(slot)?
             };
-            let started = Instant::now();
             let id = input.request.id;
             let generation = input.request.generation;
             let receipt = input.request.receipt;
             let result = world.run_system_cached_with(publish_page, input);
+            if let Some(mut budget) = world.get_resource_mut::<PublicationBudget>() {
+                budget.record(Publisher::Placement, started.elapsed());
+            }
             if let Some(receipt) = receipt {
                 debug!(target: "mundus_viewer::placement_page_receipts",
                     ticket = receipt.ticket, attached = matches!(&result, Ok(true)),
@@ -3075,6 +3087,7 @@ fn publish_page(
             );
         }
         stream.placement_demand_additions.push((space, id));
+        stream.binding_pages.section_changed(generation, id);
         stream.placement_revision += 1;
         return true;
     }
@@ -3148,6 +3161,7 @@ fn publish_page(
         };
         receipts::record_publication(&index, &space, id, receipt, draws, section);
     }
+    stream.binding_pages.section_changed(generation, id);
     stream.placement_revision += 1;
     debug!(space = %space, ?id, ?generation, "placement page published");
     true
@@ -3206,6 +3220,7 @@ fn refresh_authoring_page(
             ticket = receipt.ticket, root = ?page.draws.root, "placement page refreshed in place");
     }
     pages.spatial.changed(request.id);
+    stream.binding_pages.section_changed(request.generation, request.id);
     stream.placement_revision += 1;
     true
 }
