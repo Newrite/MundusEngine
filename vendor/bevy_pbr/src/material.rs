@@ -935,13 +935,49 @@ pub struct SpecializedMaterialPipelineCache {
     map: HashMap<RetainedViewEntity, SpecializedMaterialViewPipelineCache>,
 }
 
-/// Stores the cached render pipeline ID for each entity in a single view, as
-/// well as the last time it was changed.
-#[derive(Deref, DerefMut, Default)]
+/// Stores which entities participate in the stock surface phases of a view.
+#[derive(Default)]
 pub struct SpecializedMaterialViewPipelineCache {
-    // material entity -> (tick, pipeline_id)
-    #[deref]
-    map: MainEntityHashMap<CachedRenderPipelineId>,
+    map: MainEntityHashMap<SurfaceSpecialization>,
+}
+
+impl SpecializedMaterialViewPipelineCache {
+    pub fn get(&self, entity: &MainEntity) -> Option<&CachedRenderPipelineId> {
+        match self.map.get(entity)? {
+            SurfaceSpecialization::Draw { pipeline, .. } => Some(pipeline),
+            SurfaceSpecialization::Deferred => None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SurfaceSpecialization {
+    Deferred,
+    Draw {
+        pipeline: CachedRenderPipelineId,
+        phase: RenderPhaseType,
+    },
+}
+
+fn surface_phase(properties: &MaterialProperties, has_transmission: bool) -> RenderPhaseType {
+    if has_transmission {
+        return properties.render_phase_type;
+    }
+    match properties.alpha_mode {
+        AlphaMode::Blend | AlphaMode::Premultiplied | AlphaMode::Add | AlphaMode::Multiply => {
+            RenderPhaseType::Transparent
+        }
+        AlphaMode::Opaque | AlphaMode::AlphaToCoverage => RenderPhaseType::Opaque,
+        AlphaMode::Mask(_) => RenderPhaseType::AlphaMask,
+    }
 }
 
 /// Finds 3D entities that have changed in such a way as to potentially require
@@ -998,6 +1034,7 @@ pub(crate) struct SpecializationWorkItem {
     layout: MeshVertexBufferLayoutRef,
     properties: Arc<MaterialProperties>,
     material_id: UntypedAssetId,
+    phase: RenderPhaseType,
 }
 
 /// Opts the render world into sharing successful stock [`StandardMaterial`] specializations
@@ -1082,22 +1119,18 @@ pub(crate) fn specialize_material_meshes(
                 continue;
             };
 
-            let mut maybe_specialized_material_pipeline_cache =
-                specialized_material_pipeline_cache.get_mut(&view.retained_view_entity);
+            let specialized = &mut specialized_material_pipeline_cache
+                .entry(view.retained_view_entity)
+                .or_default()
+                .map;
 
             // Remove cached pipeline IDs corresponding to entities that either
             // have been removed or need to be re-specialized.
-            if let Some(ref mut specialized_material_pipeline_cache) =
-                maybe_specialized_material_pipeline_cache
-            {
-                if dirty_specializations
-                    .must_wipe_specializations_for_view(view.retained_view_entity)
-                {
-                    specialized_material_pipeline_cache.clear();
-                } else {
-                    for &renderable_entity in dirty_specializations.iter_to_despecialize() {
-                        specialized_material_pipeline_cache.remove(&renderable_entity);
-                    }
+            if dirty_specializations.must_wipe_specializations_for_view(view.retained_view_entity) {
+                specialized.clear();
+            } else {
+                for renderable_entity in dirty_specializations.iter_to_despecialize() {
+                    specialized.remove(renderable_entity);
                 }
             }
 
@@ -1111,12 +1144,7 @@ pub(crate) fn specialize_material_meshes(
                 render_visible_mesh_entities,
                 &view_pending_mesh_material_queues.prev_frame,
             ) {
-                if maybe_specialized_material_pipeline_cache
-                    .as_ref()
-                    .is_some_and(|specialized_material_pipeline_cache| {
-                        specialized_material_pipeline_cache.contains_key(visible_entity)
-                    })
-                {
+                if specialized.contains_key(visible_entity) {
                     continue;
                 }
 
@@ -1132,6 +1160,22 @@ pub(crate) fn specialize_material_meshes(
                         .insert((*render_entity, *visible_entity));
                     continue;
                 };
+                let Some(material) = render_materials.get(material_instance.asset_id) else {
+                    view_pending_mesh_material_queues
+                        .current_frame
+                        .insert((*render_entity, *visible_entity));
+                    continue;
+                };
+                let phase = surface_phase(
+                    &material.properties,
+                    view_key.contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE),
+                );
+                if material.properties.render_method == OpaqueRendererMethod::Deferred
+                    && matches!(phase, RenderPhaseType::Opaque | RenderPhaseType::AlphaMask)
+                {
+                    specialized.insert(*visible_entity, SurfaceSpecialization::Deferred);
+                    continue;
+                }
                 let Some(mesh_instance) =
                     render_mesh_instances.render_mesh_queue_data(*visible_entity)
                 else {
@@ -1141,9 +1185,6 @@ pub(crate) fn specialize_material_meshes(
                     continue;
                 };
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
-                    continue;
-                };
-                let Some(material) = render_materials.get(material_instance.asset_id) else {
                     view_pending_mesh_material_queues
                         .current_frame
                         .insert((*render_entity, *visible_entity));
@@ -1196,6 +1237,7 @@ pub(crate) fn specialize_material_meshes(
                     layout: mesh.layout.clone(),
                     properties: material.properties.clone(),
                     material_id: material_instance.asset_id,
+                    phase,
                 });
             }
         }
@@ -1253,7 +1295,11 @@ pub(crate) fn specialize_material_meshes(
                     .resource_mut::<SpecializedMaterialPipelineCache>()
                     .entry(item.retained_view_entity)
                     .or_default()
-                    .insert(item.visible_entity, pipeline_id);
+                    .map
+                    .insert(item.visible_entity, SurfaceSpecialization::Draw {
+                        pipeline: pipeline_id,
+                        phase: item.phase,
+                    });
             }
             Some(Err(err)) => error!("{}", err),
             None => (),
@@ -1287,17 +1333,16 @@ pub fn queue_material_meshes(
     views: Query<(
         &ExtractedView,
         &RenderVisibleEntities,
-        Has<ScreenSpaceTransmission>,
         Has<crate::MainViewMeshLodCamera>,
         Has<bevy_render::view::NoIndirectDrawing>,
     )>,
-    specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
+    specialized_material_pipeline_cache: Res<SpecializedMaterialPipelineCache>,
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
     let started = tracing::enabled!(target: "bevy_render::frame_preparation", tracing::Level::DEBUG)
         .then(bevy_platform::time::Instant::now);
-    for (view, visible_entities, has_transmission, main_lod, direct) in &views {
+    for (view, visible_entities, main_lod, direct) in &views {
         let (
             Some(opaque_phase),
             Some(alpha_mask_phase),
@@ -1323,9 +1368,45 @@ pub fn queue_material_meshes(
             continue;
         };
 
-        // First, remove meshes that need to be respecialized, and those that were removed, from the bins.
+        let specialized = &view_specialized_material_pipeline_cache.map;
+        let wipe = dirty_specializations.must_wipe_specializations_for_view(view.retained_view_entity);
+        let mut removed = 0;
+        for &(_, entity) in &render_visible_mesh_entities.removed_entities {
+            if wipe {
+                opaque_phase.remove(entity);
+                alpha_mask_phase.remove(entity);
+                transmissive_phase.remove(Entity::PLACEHOLDER, entity);
+                transparent_phase.remove(Entity::PLACEHOLDER, entity);
+                continue;
+            }
+            // A visibility exit keeps its specialization. Dirty inputs are removed below
+            // because they may have changed phase between specialization and queueing.
+            let Some(&SurfaceSpecialization::Draw { phase, .. }) = specialized.get(&entity) else {
+                continue;
+            };
+            removed += usize::from(started.is_some());
+            match phase {
+                RenderPhaseType::Opaque => {
+                    if !(direct && opaque_phase.hide_mesh(entity)) {
+                        opaque_phase.remove(entity);
+                    }
+                }
+                RenderPhaseType::AlphaMask => {
+                    if !(direct && alpha_mask_phase.hide_mesh(entity)) {
+                        alpha_mask_phase.remove(entity);
+                    }
+                }
+                RenderPhaseType::Transmissive => transmissive_phase.remove(Entity::PLACEHOLDER, entity),
+                RenderPhaseType::Transparent => transparent_phase.remove(Entity::PLACEHOLDER, entity),
+            }
+        }
+        if wipe {
+            opaque_phase.clear_hidden_meshes();
+            alpha_mask_phase.clear_hidden_meshes();
+        }
         for &main_entity in dirty_specializations
-            .iter_to_dequeue(view.retained_view_entity, render_visible_mesh_entities).chain(packet_buffers.primary_rebin(view.retained_view_entity))
+            .iter_to_invalidate_bins(view.retained_view_entity, render_visible_mesh_entities)
+            .chain(packet_buffers.primary_rebin(view.retained_view_entity))
         {
             opaque_phase.remove(main_entity);
             alpha_mask_phase.remove(main_entity);
@@ -1341,25 +1422,58 @@ pub fn queue_material_meshes(
                  `specialize_material_meshes`",
             );
 
-        // Now iterate through all newly-visible entities and those needing respecialization.
-        for (render_entity, visible_entity) in dirty_specializations.iter_to_queue(
+        let mut absent = 0;
+        let mut classified = 0;
+        let mut reactivated = 0;
+        // Deferred opaque and masked materials have no stock surface item.
+        for ((render_entity, visible_entity), requeue) in dirty_specializations.iter_to_queue(
             view.retained_view_entity,
             render_visible_mesh_entities,
             &view_pending_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         )
-        .filter(|(render, id)| {
-            !packet_buffers.primary_rebin_contains(view.retained_view_entity, id)
-                && (!packet_buffers.primary_source(view.retained_view_entity, **id)
-                    || render_visible_mesh_entities.entity_pair_is_visible(**render, **id))
-        })
-        .chain(packet_buffers.primary_requeue(view.retained_view_entity, render_visible_mesh_entities)) {
-            let Some(pipeline_id) = view_specialized_material_pipeline_cache
-                .get(visible_entity)
-                .copied()
-            else {
+        .map(|pair| (pair, false))
+        .chain(packet_buffers.primary_requeue(view.retained_view_entity, render_visible_mesh_entities).map(|pair| (pair, true))) {
+            let Some(&SurfaceSpecialization::Draw { pipeline: pipeline_id, phase }) = specialized.get(visible_entity) else {
+                absent += usize::from(started.is_some());
                 continue;
             };
+            if !requeue
+                && (packet_buffers.primary_rebin_contains(view.retained_view_entity, visible_entity)
+                    || packet_buffers.primary_source(view.retained_view_entity, *visible_entity)
+                        && !render_visible_mesh_entities.entity_pair_is_visible(*render_entity, *visible_entity))
+            {
+                continue;
+            }
+            if direct {
+                let current_input = |pipeline, kind, asset_id| {
+                    let mesh = render_mesh_instances.render_mesh_queue_data(*visible_entity)?;
+                    let batchable = mesh.should_batch()
+                        && !packet_buffers.primary_source(view.retained_view_entity, *visible_entity)
+                        && !(main_lod && mesh.main_view_singleton_lod());
+                    (pipeline == pipeline_id
+                        && asset_id == mesh.mesh_asset_id().untyped()
+                        && batchable == (kind != BinnedRenderPhaseType::UnbatchableMesh))
+                        .then_some(mesh)
+                };
+                let revealed = match phase {
+                    RenderPhaseType::Opaque => opaque_phase.reveal_mesh(*visible_entity, Entity::PLACEHOLDER, |key| {
+                        let mesh = current_input(key.batch_set_key.pipeline, key.phase_type, key.bin_key.asset_id)?;
+                        (key.batch_set_key.lightmap_slab == mesh.shared.lightmap_slab_index().map(|index| *index))
+                            .then_some(mesh.current_uniform_index)
+                    }),
+                    RenderPhaseType::AlphaMask => alpha_mask_phase.reveal_mesh(*visible_entity, Entity::PLACEHOLDER, |key| {
+                        current_input(key.batch_set_key.pipeline, key.phase_type, key.bin_key.asset_id)
+                            .map(|mesh| mesh.current_uniform_index)
+                    }),
+                    _ => false,
+                };
+                if revealed {
+                    reactivated += usize::from(started.is_some());
+                    continue;
+                }
+            }
+            classified += usize::from(started.is_some());
 
             // Check for material instance, mesh, and material. If any of these
             // fail, it's probably because the relevant asset hasn't loaded yet.
@@ -1391,21 +1505,7 @@ pub fn queue_material_meshes(
                 continue;
             };
 
-            let render_phase_type = if !has_transmission {
-                // Fall back to rendering based on alpha mode when `ScreenSpaceTransmission` is disabled
-                match material.properties.alpha_mode {
-                    AlphaMode::Blend
-                    | AlphaMode::Premultiplied
-                    | AlphaMode::Add
-                    | AlphaMode::Multiply => RenderPhaseType::Transparent,
-                    AlphaMode::Opaque | AlphaMode::AlphaToCoverage => RenderPhaseType::Opaque,
-                    AlphaMode::Mask(_) => RenderPhaseType::AlphaMask,
-                }
-            } else {
-                material.properties.render_phase_type
-            };
-
-            match render_phase_type {
+            match phase {
                 RenderPhaseType::Transmissive => {
                     let Some(draw_function) = material
                         .properties
@@ -1440,14 +1540,6 @@ pub fn queue_material_meshes(
                     });
                 }
                 RenderPhaseType::Opaque => {
-                    if material.properties.render_method == OpaqueRendererMethod::Deferred {
-                        // Even though we aren't going to insert the entity into
-                        // a bin, we still want to update its cache entry. That
-                        // way, we know we don't need to re-examine it in future
-                        // frames.
-                        opaque_phase.update_cache(*visible_entity, None);
-                        continue;
-                    }
                     let Some(draw_function) = material
                         .properties
                         .get_draw_function(MainPassOpaqueDrawFunction)
@@ -1483,14 +1575,6 @@ pub fn queue_material_meshes(
                 }
                 // Alpha mask
                 RenderPhaseType::AlphaMask => {
-                    if material.properties.render_method == OpaqueRendererMethod::Deferred {
-                        // Even though we aren't going to insert the entity into
-                        // a bin, we still want to update its cache entry. That
-                        // way, we know we don't need to re-examine it in future
-                        // frames.
-                        alpha_mask_phase.update_cache(*visible_entity, None);
-                        continue;
-                    }
                     let Some(draw_function) = material
                         .properties
                         .get_draw_function(MainPassAlphaMaskDrawFunction)
@@ -1554,6 +1638,13 @@ pub fn queue_material_meshes(
                     });
                 }
             }
+        }
+        if started.is_some() {
+            tracing::debug!(target: "bevy_render::surface_queue", frame = frame.0,
+                view = ?view.retained_view_entity, main_lod,
+                added = render_visible_mesh_entities.added_entities().len(),
+                exits = render_visible_mesh_entities.removed_entities.len(),
+                removed, absent, reactivated, classified, "surface phase participation");
         }
     }
     if let Some(started) = started {

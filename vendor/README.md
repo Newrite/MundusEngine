@@ -30,6 +30,13 @@ arbitration. The PBR fork reuses persistent model bindings and selected
 geometry for the cascade's indirect arguments. Separate native early
 cascade encoders preserve graph submission order.
 
+Ordinary direct mesh phases can deactivate a bin while retaining its prepared
+key. Reactivation uses the current instance input from the existing mesh owner.
+The surface and prepass specializations record phase participation so an exit
+can go to the owning lane and deferred materials can skip the stock surface
+queue. The change-list iterator walks sorted visibility additions directly and
+resolves pending retries against the current render entity. [Bevy pending retry fix](https://github.com/bevyengine/bevy/pull/25816)
+
 Light visibility defers exact covered C3 page members. The render extraction handoff pins the matching physical pipeline and backing or restores their stock visibility before extraction. The PBR directional pass draws independently streamed regional geometry and preserves ordinary casters outside the cut. [Regional depth contract](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 
 The direct main G-buffer borrows the current prepared phase and resolves view

@@ -78,7 +78,10 @@ retaining counted indirect submission and the same placement and LOD policy.
 Enable `bevy_light::directional_shadow_candidates=debug` and
 `bevy_pbr::directional_work=debug` to attribute cascade visibility, shadow
 queueing, forest coverage and argument preparation.
+`bevy_render::surface_queue=debug` and `bevy_render::prepass_queue=debug`
+report per-view additions, exits, reactivations and fresh classifications.
 `MUNDUS_STATIC_SHADOW_QUEUE=stock` repeats stock shadow admission.
+The `external` setting retains only model-owned shadow bins.
 `MUNDUS_STATIC_COLOR_LOD=projected` restores the heading-dependent footprint
 for the main geometry-only color batches.
 

@@ -1215,7 +1215,6 @@ where
         input_uniform_index: InputUniformIndex,
         mut phase_type: BinnedRenderPhaseType,
     ) {
-        self.invalidate_direct_capture();
         // If the user has overridden indirect drawing for this view, we need to
         // force the phase type to be batchable instead.
         if self.gpu_preprocessing_mode == GpuPreprocessingMode::PreprocessingOnly
@@ -1224,6 +1223,27 @@ where
             phase_type = BinnedRenderPhaseType::BatchableMesh;
         }
 
+        let key = CachedBinKey {
+            batch_set_key,
+            bin_key,
+            phase_type,
+        };
+        self.insert_member(&key, (entity, main_entity), input_uniform_index);
+        self.update_cache(main_entity, Some(key));
+    }
+
+    fn insert_member(
+        &mut self,
+        key: &CachedBinKey<BPI>,
+        (entity, main_entity): (Entity, MainEntity),
+        input_uniform_index: InputUniformIndex,
+    ) {
+        self.invalidate_direct_capture();
+        let CachedBinKey {
+            batch_set_key,
+            bin_key,
+            phase_type,
+        } = key;
         match phase_type {
             BinnedRenderPhaseType::MultidrawableMesh => {
                 match self.multidrawable_meshes.entry(batch_set_key.clone()) {
@@ -1243,7 +1263,7 @@ where
             BinnedRenderPhaseType::BatchableMesh => {
                 match self
                     .batchable_meshes
-                    .entry((batch_set_key.clone(), bin_key.clone()).clone())
+                    .entry((batch_set_key.clone(), bin_key.clone()))
                 {
                     indexmap::map::Entry::Occupied(mut entry) => {
                         entry.get_mut().insert(main_entity, input_uniform_index);
@@ -1282,7 +1302,7 @@ where
                 // We don't process these items further.
                 match self
                     .non_mesh_items
-                    .entry((batch_set_key.clone(), bin_key.clone()).clone())
+                    .entry((batch_set_key.clone(), bin_key.clone()))
                 {
                     indexmap::map::Entry::Occupied(mut entry) => {
                         entry.get_mut().entities.insert(main_entity, entity);
@@ -1295,16 +1315,6 @@ where
                 }
             }
         }
-
-        // Update the cache.
-        self.update_cache(
-            main_entity,
-            Some(CachedBinKey {
-                batch_set_key,
-                bin_key,
-                phase_type,
-            }),
-        );
     }
 
     /// Inserts an entity into the cache with the given change tick.
@@ -2199,19 +2209,48 @@ where
     /// Withdraws this entity from the visible external lane. An unchanged
     /// bin key can be reused when the view admits the entity again.
     pub fn hide_external(&mut self, main: MainEntity) -> bool {
+        self.hide_mesh_matching(main, |kind| kind == BinnedRenderPhaseType::ExternalMesh)
+    }
+
+    /// Withdraws a mesh while retaining its prepared bin descriptor. The phase
+    /// no longer batches or draws it. Source and view changes still invalidate it.
+    pub fn hide_mesh(&mut self, main: MainEntity) -> bool {
+        self.hide_mesh_matching(main, |kind| kind != BinnedRenderPhaseType::NonMesh)
+    }
+
+    fn hide_mesh_matching(
+        &mut self,
+        main: MainEntity,
+        matches: impl FnOnce(BinnedRenderPhaseType) -> bool,
+    ) -> bool {
         let Some(cached) = self.cached_entity_bin_keys.get_mut(&main) else {
             return false;
         };
-        if cached.cached_bin_key.as_ref().is_none_or(|key| {
-            key.phase_type != BinnedRenderPhaseType::ExternalMesh
-        }) {
+        let Some(key) = &cached.cached_bin_key else {
+            return false;
+        };
+        if !matches(key.phase_type) {
             return false;
         }
-        cached.active = false;
-        self.invalidate_direct_capture();
-        if self.external_meshes.remove(&main).is_some() {
-            self.external_changes.insert(main);
+        if !cached.active {
+            return true;
         }
+        cached.active = false;
+        if key.phase_type == BinnedRenderPhaseType::ExternalMesh {
+            self.external_meshes.remove(&main);
+            self.external_changes.insert(main);
+        } else {
+            remove_entity_from_bin(
+                main,
+                key,
+                &mut self.multidrawable_meshes,
+                &mut self.batchable_meshes,
+                &mut self.unbatchable_meshes,
+                &mut self.non_mesh_items,
+            );
+            self.clear_model_owned_direct_member(main);
+        }
+        self.invalidate_direct_capture();
         true
     }
 
@@ -2221,23 +2260,58 @@ where
         &mut self, main: MainEntity, render: Entity,
         valid: impl FnOnce(&BPI::BatchSetKey) -> bool,
     ) -> bool {
+        self.reveal_mesh(main, render, |key| {
+            (key.phase_type == BinnedRenderPhaseType::ExternalMesh && valid(&key.batch_set_key))
+                .then(InputUniformIndex::default)
+        })
+    }
+
+    /// Reactivates an inactive prepared bin using the caller's current input row.
+    /// The callback runs only for retained descriptors. Return `None` to rebuild
+    /// a descriptor that is no longer compatible with the current view or input.
+    pub fn reveal_mesh(
+        &mut self,
+        main: MainEntity,
+        render: Entity,
+        input: impl FnOnce(&CachedBinKey<BPI>) -> Option<InputUniformIndex>,
+    ) -> bool {
         let Some(cached) = self.cached_entity_bin_keys.get_mut(&main) else {
             return false;
         };
-        if cached.active || cached.cached_bin_key.as_ref().is_none_or(|key| {
-            key.phase_type != BinnedRenderPhaseType::ExternalMesh || !valid(&key.batch_set_key)
-        }) {
+        if cached.active {
             return false;
         }
+        let Some(key) = &cached.cached_bin_key else {
+            return false;
+        };
+        let Some(input) = input(key) else {
+            return false;
+        };
         cached.active = true;
-        self.invalidate_direct_capture();
-        self.external_meshes.insert(main, render);
-        self.external_changes.insert(main);
+        if key.phase_type == BinnedRenderPhaseType::ExternalMesh {
+            self.invalidate_direct_capture();
+            self.external_meshes.insert(main, render);
+            self.external_changes.insert(main);
+        } else {
+            let key = key.clone();
+            self.insert_member(&key, (render, main), input);
+        }
         true
     }
 
     /// Clears inactive external keys when a view changes its pipeline policy.
     pub fn clear_hidden_external(&mut self) {
+        self.cached_entity_bin_keys.retain(|_, entry| {
+            entry.active
+                || entry
+                    .cached_bin_key
+                    .as_ref()
+                    .is_some_and(|key| key.phase_type != BinnedRenderPhaseType::ExternalMesh)
+        });
+    }
+
+    /// Clears inactive mesh keys when a view changes its pipeline policy.
+    pub fn clear_hidden_meshes(&mut self) {
         self.cached_entity_bin_keys.retain(|_, entry| entry.active);
     }
 
@@ -2255,6 +2329,9 @@ where
             if cached_bin_key.phase_type == BinnedRenderPhaseType::ExternalMesh {
                 self.external_meshes.remove(&main_entity);
                 self.external_changes.insert(main_entity);
+                return;
+            }
+            if !cached_binned_entity.active {
                 return;
             }
             remove_entity_from_bin(

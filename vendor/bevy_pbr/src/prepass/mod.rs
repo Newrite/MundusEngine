@@ -938,11 +938,29 @@ pub struct SpecializedPrepassMaterialPipelineCache {
 
 /// Stores the cached render pipeline ID for each entity in a single view, as
 /// well as the last time it was changed.
-#[derive(Deref, DerefMut, Default)]
+#[derive(Default)]
 pub struct SpecializedPrepassMaterialViewPipelineCache {
-    // material entity -> (tick, pipeline_id, draw_function)
-    #[deref]
-    map: MainEntityHashMap<(Tick, CachedRenderPipelineId, DrawFunctionId)>,
+    map: MainEntityHashMap<PrepassSpecialization>,
+}
+
+impl SpecializedPrepassMaterialViewPipelineCache {
+    pub fn get(&self, entity: &MainEntity) -> Option<&(Tick, CachedRenderPipelineId, DrawFunctionId)> {
+        self.map.get(entity).map(|entry| &entry.pipeline)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrepassSpecialization {
+    pipeline: (Tick, CachedRenderPipelineId, DrawFunctionId),
+    phase: PrepassPhase,
+}
+
+#[derive(Clone, Copy)]
+enum PrepassPhase {
+    Opaque,
+    Masked,
+    DeferredOpaque,
+    DeferredMasked,
 }
 
 #[derive(Resource, Deref, DerefMut, Default, Clone)]
@@ -1138,10 +1156,10 @@ pub(crate) fn specialize_prepass_material_meshes(
                 if dirty_specializations
                     .must_wipe_specializations_for_view(extracted_view.retained_view_entity)
                 {
-                    specialized_prepass_material_pipeline_cache.clear();
+                    specialized_prepass_material_pipeline_cache.map.clear();
                 } else {
                     for &renderable_entity in dirty_specializations.iter_to_despecialize() {
-                        specialized_prepass_material_pipeline_cache.remove(&renderable_entity);
+                        specialized_prepass_material_pipeline_cache.map.remove(&renderable_entity);
                     }
                 }
             }
@@ -1155,7 +1173,7 @@ pub(crate) fn specialize_prepass_material_meshes(
                 if maybe_specialized_prepass_material_pipeline_cache
                     .as_ref()
                     .is_some_and(|specialized_prepass_material_pipeline_cache| {
-                        specialized_prepass_material_pipeline_cache.contains_key(visible_entity)
+                        specialized_prepass_material_pipeline_cache.map.contains_key(visible_entity)
                     })
                 {
                     continue;
@@ -1193,6 +1211,9 @@ pub(crate) fn specialize_prepass_material_meshes(
                     continue;
                 }
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
+                    view_pending_prepass_mesh_material_queues
+                        .current_frame
+                        .insert((*render_entity, *visible_entity));
                     continue;
                 };
 
@@ -1227,8 +1248,11 @@ pub(crate) fn specialize_prepass_material_meshes(
                     OpaqueRendererMethod::Deferred => false,
                     OpaqueRendererMethod::Auto => unreachable!(),
                 };
+                if !forward && deferred_prepass.is_none() {
+                    continue;
+                }
 
-                let deferred = deferred_prepass.is_some() && !forward;
+                let deferred = !forward;
 
                 if deferred {
                     mesh_key |= MeshPipelineKey::DEFERRED_PREPASS;
@@ -1313,11 +1337,23 @@ pub(crate) fn specialize_prepass_material_meshes(
 
         match prepass_specialize(world, &key, &item.layout, &item.properties) {
             Ok(pipeline_id) => {
+                let deferred = item.mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS);
+                let phase = match (item.properties.render_phase_type, deferred) {
+                    (RenderPhaseType::Opaque, false) => PrepassPhase::Opaque,
+                    (RenderPhaseType::AlphaMask, false) => PrepassPhase::Masked,
+                    (RenderPhaseType::Opaque, true) => PrepassPhase::DeferredOpaque,
+                    (RenderPhaseType::AlphaMask, true) => PrepassPhase::DeferredMasked,
+                    _ => continue,
+                };
                 world
                     .resource_mut::<SpecializedPrepassMaterialPipelineCache>()
                     .entry(item.retained_view_entity)
                     .or_default()
-                    .insert(item.visible_entity, (this_run, pipeline_id, draw_function));
+                    .map
+                    .insert(item.visible_entity, PrepassSpecialization {
+                        phase,
+                        pipeline: (this_run, pipeline_id, draw_function),
+                    });
                 if time_normals && item.mesh_key.contains(MeshPipelineKey::NORMAL_PREPASS) {
                     let off_mesh_key = item.mesh_key.difference(MeshPipelineKey::NORMAL_PREPASS);
                     let Some((off_draw, depth_only)) = prepass_draw_function(
@@ -1355,7 +1391,7 @@ pub(crate) fn specialize_prepass_material_meshes(
         let mut cache = world.resource_mut::<SpecializedPrepassMaterialPipelineCache>();
         for (view, entity) in removals.drain(..) {
             if let Some(view_cache) = cache.get_mut(&view) {
-                view_cache.remove(&entity);
+                view_cache.map.remove(&entity);
             }
         }
     }
@@ -1439,32 +1475,47 @@ pub fn queue_prepass_material_meshes(
                  `specialize_prepass_material_meshes`",
             );
 
-        // Visibility only changes the active roster of the resident lanes.
+        let view = extracted_view.retained_view_entity;
+        let wipe = dirty_specializations.must_wipe_specializations_for_view(view);
+        let specialized = &view_specialized_material_pipeline_cache.map;
+        // The old lane survives an ordinary visibility exit. A view policy
+        // change has already cleared the previous specialization records.
         for &(_, main) in &render_visible_mesh_entities.removed_entities {
+            if !wipe {
+                match specialized.get(&main).map(|entry| entry.phase) {
+                    Some(PrepassPhase::Opaque) => withdraw_prepass(opaque_phase.as_deref_mut(), main, direct),
+                    Some(PrepassPhase::Masked) => withdraw_prepass(alpha_mask_phase.as_deref_mut(), main, direct),
+                    Some(PrepassPhase::DeferredOpaque) => withdraw_prepass(opaque_deferred_phase.as_deref_mut(), main, direct),
+                    Some(PrepassPhase::DeferredMasked) => withdraw_prepass(alpha_mask_deferred_phase.as_deref_mut(), main, direct),
+                    None => (),
+                }
+                continue;
+            }
             if let Some(phase) = &mut opaque_phase {
                 phase.remove(main);
             }
             if let Some(phase) = &mut alpha_mask_phase {
                 phase.remove(main);
             }
-            if let Some(phase) = &mut opaque_deferred_phase
-                && !(external && phase.hide_external(main))
-            {
+            if let Some(phase) = &mut opaque_deferred_phase {
                 phase.remove(main);
             }
-            if let Some(phase) = &mut alpha_mask_deferred_phase
-                && !(external && phase.hide_external(main))
-            {
+            if let Some(phase) = &mut alpha_mask_deferred_phase {
                 phase.remove(main);
             }
         }
-        let view = extracted_view.retained_view_entity;
-        if external && dirty_specializations.must_wipe_specializations_for_view(view) {
+        if wipe {
+            if let Some(phase) = &mut opaque_phase {
+                phase.clear_hidden_meshes();
+            }
+            if let Some(phase) = &mut alpha_mask_phase {
+                phase.clear_hidden_meshes();
+            }
             if let Some(phase) = &mut opaque_deferred_phase {
-                phase.clear_hidden_external();
+                phase.clear_hidden_meshes();
             }
             if let Some(phase) = &mut alpha_mask_deferred_phase {
-                phase.clear_hidden_external();
+                phase.clear_hidden_meshes();
             }
         }
 
@@ -1489,6 +1540,9 @@ pub fn queue_prepass_material_meshes(
             }
         }
 
+        let mut absent = 0;
+        let mut reactivated = 0;
+        let mut classified = 0;
         // Now iterate through all newly-visible entities and those needing respecialization.
         for (render_entity, visible_entity) in dirty_specializations.iter_to_queue(
             extracted_view.retained_view_entity,
@@ -1508,33 +1562,44 @@ pub fn queue_prepass_material_meshes(
                 && render_visible_mesh_entities.entity_pair_is_visible(*render, *id))
                 .then_some((render, id))
         })) {
-            let Some(&(_, pipeline_id, draw_function)) =
-                view_specialized_material_pipeline_cache.get(visible_entity)
+            let Some(&PrepassSpecialization { phase, pipeline: (_, pipeline_id, draw_function) }) =
+                specialized.get(visible_entity)
             else {
+                absent += usize::from(started.is_some());
                 continue;
             };
 
-            if external
-                && !packet_buffers.primary_source(view, *visible_entity)
-                && !packet_buffers.primary_alias(view, *visible_entity)
-            {
-                if stock_opaque == Some(draw_function)
-                    && let Some(phase) = &mut opaque_deferred_phase
-                    && phase.reveal_external(*visible_entity, *render_entity, |batch| {
-                        batch.pipeline == pipeline_id && batch.draw_function == draw_function
-                    })
-                {
-                    continue;
-                }
-                if stock_mask == Some(draw_function)
-                    && let Some(phase) = &mut alpha_mask_deferred_phase
-                    && phase.reveal_external(*visible_entity, *render_entity, |batch| {
-                        batch.pipeline == pipeline_id && batch.draw_function == draw_function
-                    })
-                {
+            if direct {
+                let input = |key: &OpaqueNoLightmap3dBatchSetKey, kind, asset_id| {
+                    if key.pipeline != pipeline_id || key.draw_function != draw_function {
+                        return None;
+                    }
+                    if kind == BinnedRenderPhaseType::ExternalMesh {
+                        // Primary source and alias transitions invalidate the
+                        // saved lane via primary_rebin before any reveal.
+                        return external.then(InputUniformIndex::default);
+                    }
+                    let mesh = render_mesh_instances.render_mesh_queue_data(*visible_entity)?;
+                    let batchable = mesh.should_batch()
+                        && !packet_buffers.primary_source(view, *visible_entity)
+                        && !(main_lod && mesh.main_view_singleton_lod());
+                    (asset_id == mesh.mesh_asset_id().untyped()
+                        && batchable == (kind != BinnedRenderPhaseType::UnbatchableMesh))
+                        .then_some(mesh.current_uniform_index)
+                };
+                let (main, render) = (*visible_entity, *render_entity);
+                let revealed = match phase {
+                    PrepassPhase::Opaque => reveal_prepass(opaque_phase.as_deref_mut(), main, render, input),
+                    PrepassPhase::Masked => reveal_prepass(alpha_mask_phase.as_deref_mut(), main, render, input),
+                    PrepassPhase::DeferredOpaque => reveal_prepass(opaque_deferred_phase.as_deref_mut(), main, render, input),
+                    PrepassPhase::DeferredMasked => reveal_prepass(alpha_mask_deferred_phase.as_deref_mut(), main, render, input),
+                };
+                if revealed {
+                    reactivated += usize::from(started.is_some());
                     continue;
                 }
             }
+            classified += usize::from(started.is_some());
 
             // Check for material instance, mesh, and material. If any of these
             // fail, it's probably because the relevant asset hasn't loaded yet.
@@ -1564,11 +1629,7 @@ pub fn queue_prepass_material_meshes(
                 continue;
             };
 
-            let deferred = match material.properties.render_method {
-                OpaqueRendererMethod::Forward => false,
-                OpaqueRendererMethod::Deferred => true,
-                OpaqueRendererMethod::Auto => unreachable!(),
-            };
+            let deferred = matches!(phase, PrepassPhase::DeferredOpaque | PrepassPhase::DeferredMasked);
 
             let view = extracted_view.retained_view_entity;
             let phase_type = if deferred && packet_buffers.primary_alias(view, *visible_entity) {
@@ -1596,7 +1657,8 @@ pub fn queue_prepass_material_meshes(
             match material.properties.render_phase_type {
                 RenderPhaseType::Opaque => {
                     if deferred {
-                        opaque_deferred_phase.as_mut().unwrap().add(
+                        let Some(phase) = &mut opaque_deferred_phase else { continue; };
+                        phase.add(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
                                 pipeline: pipeline_id,
@@ -1638,7 +1700,8 @@ pub fn queue_prepass_material_meshes(
                 }
                 RenderPhaseType::AlphaMask => {
                     if deferred {
-                        alpha_mask_deferred_phase.as_mut().unwrap().add(
+                        let Some(phase) = &mut alpha_mask_deferred_phase else { continue; };
+                        phase.add(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
                                 pipeline: pipeline_id,
@@ -1672,11 +1735,36 @@ pub fn queue_prepass_material_meshes(
                 _ => {}
             }
         }
+        if started.is_some() {
+            tracing::debug!(target: "bevy_render::prepass_queue", frame = frame.0, view = ?view, main_lod,
+                added = render_visible_mesh_entities.added_entities().len(),
+                exits = render_visible_mesh_entities.removed_entities.len(),
+                absent, reactivated, classified, "prepass phase participation");
+        }
     }
     if let Some(started) = started {
         tracing::debug!(target: "bevy_render::frame_preparation",
             frame = frame.0, cpu_us = started.elapsed().as_micros() as u64, "queue prepass materials");
     }
+}
+
+fn withdraw_prepass<P: BinnedPhaseItem>(phase: Option<&mut BinnedRenderPhase<P>>, main: MainEntity, retain: bool) {
+    if let Some(phase) = phase
+        && !(retain && phase.hide_mesh(main))
+    {
+        phase.remove(main);
+    }
+}
+
+fn reveal_prepass<P: BinnedPhaseItem<BatchSetKey = OpaqueNoLightmap3dBatchSetKey, BinKey = OpaqueNoLightmap3dBinKey>>(
+    phase: Option<&mut BinnedRenderPhase<P>>,
+    main: MainEntity,
+    render: Entity,
+    input: impl FnOnce(&OpaqueNoLightmap3dBatchSetKey, BinnedRenderPhaseType, bevy_asset::UntypedAssetId) -> Option<InputUniformIndex>,
+) -> bool {
+    phase.is_some_and(|phase| phase.reveal_mesh(main, render, |key| {
+        input(&key.batch_set_key, key.phase_type, key.bin_key.asset_id)
+    }))
 }
 
 pub struct SetPrepassViewBindGroup<const I: usize>;

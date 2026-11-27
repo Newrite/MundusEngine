@@ -948,15 +948,9 @@ impl DirtySpecializations {
                     })),
             )
         })
-        .chain(last_frame_view_pending_queues.iter().filter_map(
-            |(entity, main_entity)| {
-                if render_view_visible_mesh_entities.entity_pair_is_visible(*entity, *main_entity) {
-                    Some((entity, main_entity))
-                } else {
-                    None
-                }
-            },
-        ))
+        .chain(last_frame_view_pending_queues.iter().filter_map(|(_, main_entity)| {
+            self.entity_pair_from_visible_main_entity(render_view_visible_mesh_entities, main_entity)
+        }))
     }
 
     /// Iterates over all renderables that should be removed from the phase.
@@ -1011,34 +1005,36 @@ impl DirtySpecializations {
     ) -> impl Iterator<Item = (&'a Entity, &'a MainEntity)> {
         mesh_instances_queued_this_iteration_scratch_space.clear();
 
-        // Use `mesh_instances_queued_this_iteration_scratch_space` to avoid
-        // yielding the same mesh instance twice.
-        // Yielding a mesh instance twice would result in binning it twice,
-        // which is illegal.
-        (if self.must_wipe_specializations_for_view(view) {
-            Either::Left(render_visible_mesh_entities.iter_visible())
-        } else {
-            Either::Right(
-                render_visible_mesh_entities
-                    .added_entities()
-                    .iter()
-                    .map(|(entity, main_entity)| (entity, main_entity))
-                    .chain(self.changed_renderables.iter().filter_map(|main_entity| {
-                        self.entity_pair_from_visible_main_entity(
-                            render_visible_mesh_entities,
-                            main_entity,
-                        )
-                    })),
-            )
-        })
-        .chain(
-            last_frame_view_pending_queues
-                .iter()
-                .map(|(entity, main_entity)| (entity, main_entity)),
-        )
-        .filter(|(_, main_entity)| {
-            mesh_instances_queued_this_iteration_scratch_space.insert(**main_entity)
-        })
+        if self.must_wipe_specializations_for_view(view) {
+            // A complete roster already includes every visible change and retry.
+            return Either::Left(render_visible_mesh_entities.iter_visible().filter(
+                |(_, main)| mesh_instances_queued_this_iteration_scratch_space.insert(**main),
+            ));
+        }
+
+        // Visibility collection sorts the shared additions by main entity. Walk
+        // that list directly in each consumer and probe only for changes and retries.
+        let additions = render_visible_mesh_entities.added_entities();
+        let was_added = move |main: &MainEntity| {
+            additions.binary_search_by_key(main, |(_, main)| *main).is_ok()
+        };
+        let added = additions.iter().enumerate().filter_map(|(index, (render, main))| {
+            (index == 0 || additions[index - 1].1 != *main).then_some((render, main))
+        });
+        let changed = self.changed_renderables.iter().filter_map(move |main| {
+            if was_added(main) {
+                return None;
+            }
+            self.entity_pair_from_visible_main_entity(render_visible_mesh_entities, main)
+        });
+        let pending = last_frame_view_pending_queues.iter().filter_map(move |(_, main)| {
+            if was_added(main) || self.changed_renderables.contains(main) {
+                return None;
+            }
+            self.entity_pair_from_visible_main_entity(render_visible_mesh_entities, main)
+                .filter(|(_, main)| mesh_instances_queued_this_iteration_scratch_space.insert(**main))
+        });
+        Either::Right(added.chain(changed).chain(pending))
     }
 }
 
@@ -1191,6 +1187,42 @@ mod tests {
     use super::*;
     use bevy_app::Main;
     use bevy_ecs::{system::RunSystemOnce, world::World};
+
+    #[test]
+    fn queue_merges_visibility_changes_and_resolves_pending_rows() {
+        let mut world = World::new();
+        let [added, changed, pending, hidden] = core::array::from_fn(|_| {
+            MainEntity::from(world.spawn_empty().id())
+        });
+        let [added_render, changed_render, pending_render, stale_render] =
+            core::array::from_fn(|_| world.spawn_empty().id());
+        let view = RetainedViewEntity::new(added, None, 0);
+        let mut visible = RenderVisibleEntitiesClass::default();
+        visible.entities_cpu_culling = vec![(added_render, added), (changed_render, changed)];
+        visible.entities_cpu_culling.sort_by_key(|(_, main)| *main);
+        visible.added_entities = vec![(added_render, added), (added_render, added)];
+        visible.entities_gpu_culling.insert(pending, pending_render);
+        let mut dirty = DirtySpecializations::default();
+        dirty.changed_renderables.extend([added, changed]);
+        let retries = HashSet::from_iter([
+            (stale_render, added),
+            (stale_render, changed),
+            (stale_render, pending),
+            (pending_render, pending),
+            (stale_render, hidden),
+        ]);
+        let expected = vec![(added_render, added), (changed_render, changed), (pending_render, pending)];
+        let mut scratch = MainEntityHashSet::default();
+        let queue = dirty.iter_to_queue(view, &visible, &retries, &mut scratch)
+            .map(|(&render, &main)| (render, main))
+            .collect::<Vec<_>>();
+        assert_eq!(queue, expected);
+        dirty.views.insert(view);
+        let queue = dirty.iter_to_queue(view, &visible, &retries, &mut scratch)
+            .map(|(&render, &main)| (render, main))
+            .collect::<HashSet<_>>();
+        assert_eq!(queue, expected.into_iter().collect());
+    }
 
     fn extracted_camera(
         order: isize,

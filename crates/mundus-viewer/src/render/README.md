@@ -76,6 +76,18 @@ their own color queues. Set `MUNDUS_STATIC_GPU_SCENE=cpu-visibility` to use
 the CPU frustum with counted indirect submission. Set it to `direct` for the
 pooled-direct G-buffer and directional shadow control.
 
+### Material phase preparation
+
+The surface specialization records whether a mesh has a stock surface draw.
+Deferred opaque and masked meshes stop there, before resolving surface mesh
+slabs or creating placeholder bin entries. Prepass specialization identifies
+the opaque or masked lane for the view. A direct view reuses the lane's prepared
+bin on visibility re-entry and supplies the current instance input. The bin
+holds resource IDs. The mesh and material owners control allocation lifetimes.
+Material, mesh, view policy and primary coverage changes follow the existing
+invalidation and retry paths.
+Sorted surfaces still use their stock sorting and queueing.
+
 ### Directional submission
 
 Each physical cascade queues eligible rigid casters using its own fitted
@@ -86,12 +98,15 @@ arguments address the selected mesh allocation and original model range.
 The stream identity includes the pipeline, material and model bindings,
 and vertex and index backing. Mesh slab growth preserves element offsets.
 Authored LODs, compact products and paired-card indices use the same
-geometry selector as the direct command. The fitted CPU crop activates
-admitted external bins again when casters return. Source, model-role and
-pipeline changes invalidate the saved bin. The argument cache updates from
-queue, model, mesh and representation changes. Compatible contiguous
-ranges can share an argument. The renderer issues groups through counted
-multidraw and uses a direct indexed command for a single range.
+geometry selector as the direct command. The fitted CPU crop reactivates
+prepared external and ordinary mesh bins when casters return. Source,
+model-role and pipeline changes invalidate the saved bin. Ordinary casters
+use the current Bevy input row on re-entry because it can be recycled while
+the source is invisible. They still use stock per-view instance preparation.
+The argument cache updates from queue, model, mesh and representation changes.
+Compatible contiguous ranges can share an argument. The renderer issues
+groups through counted multidraw and uses a direct indexed command for a
+single range.
 
 Regional canopy, prepared forest carriers and terrain retain their existing
 ownership. Shared eyes address the same physical cascade. The direct fallback
@@ -100,7 +115,8 @@ per-item receipts, pending resources and memory pressure. The native encoder con
 cascade encoders for parallel finalization in graph order.
 
 Set `MUNDUS_STATIC_SHADOW_QUEUE=stock` to measure stock queue admission with
-the same CPU shadow crop and indirect submission.
+the same CPU shadow crop and indirect submission, or `external` to retain
+only the model-owned bins for comparison.
 
 When placement admission uses the radial estimate, an ordinary opaque
 single-instance draw can select coarser resident geometry for C3. The stock

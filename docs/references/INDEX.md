@@ -14,6 +14,7 @@ These optional checkouts are under `examples/` in the primary checkout. The entr
 | --- | --- | --- | --- |
 | `AnvilLOD` | Exterior LOD generation and asset-tool integration. | [Source](https://github.com/CageTV/AnvilLOD) | `LICENSE.txt` |
 | `bevy_awesome_prod` | Locate Bevy projects with relevant production workloads. | [Source](https://github.com/ThierryBerger/bevy_awesome_prod) | `LICENSE` |
+| `bevy-upstream` | Compare the vendored renderer with the Bevy source revision in `vendor/README.md`. `examples/large_scenes/bevy_city` and `examples/stress_tests/many_cubes.rs` exercise stock scene submission. | [Source](https://github.com/bevyengine/bevy) | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `bevytiles` | Tile addressing and visibility at chunk boundaries. | [Source](https://github.com/ziv/bevytiles) | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `big_space` | Coordinate precision and hierarchical floating origins. | [Source](https://github.com/aevyrie/big_space) | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `binary_greedy_mesher_demo` | Greedy meshing and its attribute boundaries. | [Source](https://github.com/TanTanDev/binary_greedy_mesher_demo) | `LICENSE` |
