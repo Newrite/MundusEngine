@@ -13,7 +13,11 @@ use bevy_render::{
     },
     renderer::RenderQueue,
 };
-use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, atomic::AtomicBool},
+    time::Duration,
+};
 
 /// The current stock binding for a cooked authored-alpha canopy cohort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,31 +352,87 @@ impl RegionalCanopyMesh {
     }
 }
 
-/// A prior frame's GPU readiness and actual submission for an independent
-/// region. A weak backing reference lets pressure revoke idle readiness.
+/// The actual C3 submission for one regional mesh allocation.
+#[derive(Clone, Copy)]
+pub(super) struct RegionalCanopySubmission {
+    pub(super) view: RetainedViewEntity,
+    pub(super) clip: [u32; 16],
+    pub(super) frame: u32,
+    pub(super) stock_independent: bool,
+}
+
+impl RegionalCanopySubmission {
+    fn matches(self, eye: MainEntity, sun: MainEntity, clip: [u32; 16]) -> bool {
+        self.stock_independent
+            && self.view == RetainedViewEntity::new(sun, Some(eye), 3)
+            && self.clip == clip
+    }
+}
+
+#[derive(Default)]
+struct RegionalCanopyBacking {
+    resident: Weak<Resident>,
+    submission: Option<RegionalCanopySubmission>,
+}
+
+/// A regional mesh's GPU readiness and most recent physical submission.
 #[derive(Default)]
 pub struct RegionalCanopyReceipt {
-    backing: Mutex<Weak<Resident>>,
-    issued: ForestDirectionalReceipt,
+    backing: Mutex<RegionalCanopyBacking>,
+    stock_depends_on_coverage: AtomicBool,
 }
 
 impl RegionalCanopyReceipt {
     /// The renderer has prepared an allocation and a compatible pipeline.
     pub fn ready(&self) -> bool {
-        self.backing.lock().unwrap().strong_count() != 0
+        self.backing.lock().unwrap().resident.strong_count() != 0
     }
 
-    /// Most recent completed frame that physically drew this region.
+    /// Most recent frame that physically drew the current allocation.
     pub fn frame(&self) -> Option<u32> {
-        self.issued.frame()
+        let backing = self.backing.lock().unwrap();
+        if backing.resident.strong_count() == 0 {
+            return None;
+        }
+        Some(backing.submission?.frame)
     }
 
-    pub(super) fn prepare(&self, backing: &Arc<Resident>) {
-        *self.backing.lock().unwrap() = Arc::downgrade(backing);
+    /// Most recent physical submission of the current allocation to this C3 projection.
+    pub fn submitted_to(&self, eye: MainEntity, sun: MainEntity, clip: [u32; 16]) -> Option<u32> {
+        let backing = self.backing.lock().unwrap();
+        let submission = backing.submission?;
+        (backing.resident.strong_count() != 0 && submission.matches(eye, sun, clip))
+            .then_some(submission.frame)
     }
 
-    pub(super) fn record(&self, frame: u32) {
-        self.issued.record(frame);
+    /// Preserve this draw during pressure while the current offer still qualifies.
+    pub fn retain_for_stock_coverage(&self) {
+        self.stock_depends_on_coverage
+            .store(true, Ordering::Release);
+    }
+
+    fn retains_stock_coverage(&self) -> bool {
+        self.stock_depends_on_coverage.load(Ordering::Acquire)
+    }
+
+    pub(super) fn prepare(&self, resident: &Arc<Resident>) {
+        let mut backing = self.backing.lock().unwrap();
+        let prepared = Arc::downgrade(resident);
+        if !Weak::ptr_eq(&backing.resident, &prepared) {
+            backing.resident = prepared;
+            backing.submission = None;
+        }
+    }
+
+    pub(super) fn record(&self, submission: RegionalCanopySubmission, resident: Weak<Resident>) {
+        let mut backing = self.backing.lock().unwrap();
+        if Weak::ptr_eq(&backing.resident, &resident)
+            && backing.submission.is_none_or(|previous| {
+                submission.frame.wrapping_sub(previous.frame) <= i32::MAX as u32
+            })
+        {
+            backing.submission = Some(submission);
+        }
     }
 }
 
@@ -391,6 +451,10 @@ pub struct RegionalCanopyOffer {
 }
 
 impl RegionalCanopyOffer {
+    pub(super) fn retains_stock_coverage(&self) -> bool {
+        self.receipt.retains_stock_coverage()
+    }
+
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         (0..2).all(|axis| {
             self.cell[0][axis] < other.cell[1][axis]
@@ -454,6 +518,7 @@ impl ForestCanopyGeometry {
     pub(super) fn reclaim(
         &mut self,
         requested: impl DoubleEndedIterator<Item = [u8; 32]> + Clone,
+        protected: impl Fn(&[u8; 32]) -> bool,
     ) {
         let mut shortage = self.budget.pressure();
         if shortage == 0 {
@@ -462,7 +527,7 @@ impl ForestCanopyGeometry {
 
         let mut reclaimed = 0;
         self.resident.retain(|key, resident| {
-            if shortage == 0 || requested.clone().any(|request| &request == key) {
+            if shortage == 0 || protected(key) || requested.clone().any(|request| &request == key) {
                 return true;
             }
             let bytes = resident._reservation.bytes();
@@ -474,7 +539,9 @@ impl ForestCanopyGeometry {
             if shortage == 0 {
                 break;
             }
-            if let Some(resident) = self.resident.remove(&key) {
+            if !protected(&key)
+                && let Some(resident) = self.resident.remove(&key)
+            {
                 let bytes = resident._reservation.bytes();
                 reclaimed += bytes;
                 shortage = shortage.saturating_sub(bytes);
@@ -491,8 +558,8 @@ impl ForestCanopyGeometry {
 
     pub(super) fn ready_regional(&self, offer: &RegionalCanopyOffer) -> Option<Arc<Resident>> {
         let resident = self.resident.get(&offer.mesh.fingerprint)?;
-        let published = offer.receipt.backing.lock().unwrap().upgrade()?;
-        (Arc::ptr_eq(resident, &published) && offer.receipt.frame().is_some())
+        let receipt = offer.receipt.backing.lock().unwrap();
+        (receipt.submission.is_some() && Weak::ptr_eq(&Arc::downgrade(resident), &receipt.resident))
             .then(|| resident.clone())
     }
 
@@ -637,6 +704,39 @@ impl ForestDirectionalCanopyOffer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn regional_submission_is_specific_to_the_eye_light_and_projection() {
+        let mut world = World::new();
+        let eye: MainEntity = world.spawn_empty().id().into();
+        let sun: MainEntity = world.spawn_empty().id().into();
+        let other: MainEntity = world.spawn_empty().id().into();
+        let clip = [1; 16];
+        let stamp = RegionalCanopySubmission {
+            view: RetainedViewEntity::new(sun, Some(eye), 3),
+            clip,
+            frame: 17,
+            stock_independent: true,
+        };
+        assert!(stamp.matches(eye, sun, clip));
+        assert!(!stamp.matches(other, sun, clip));
+        assert!(!stamp.matches(eye, other, clip));
+        assert!(!stamp.matches(eye, sun, [0; 16]));
+        assert!(
+            !RegionalCanopySubmission {
+                stock_independent: false,
+                ..stamp
+            }
+            .matches(eye, sun, clip)
+        );
+        assert!(
+            !RegionalCanopySubmission {
+                view: RetainedViewEntity::new(sun, Some(eye), 2),
+                ..stamp
+            }
+            .matches(eye, sun, clip)
+        );
+    }
+
     use super::*;
     use crate::{
         StaticMeshCanonicalRun, StaticMeshCoverageBasis, StaticMeshCoverageSlab,

@@ -71,7 +71,21 @@ impl DemandSamples {
                 self.sample(&room.placements, None, projection, sources, &mut work);
                 if let Some(pages) = &room.pages {
                     for (&id, page) in &pages.resident {
-                        self.sample(&page.draws, Some(id), projection, sources, &mut work);
+                        for (draws, preparation) in page.sections() {
+                            let forest = projection
+                                .forest
+                                .filter(|_| draws.root == page.draws.root || preparation.ready());
+                            self.sample(
+                                draws,
+                                Some(id),
+                                Projection {
+                                    forest,
+                                    ..projection
+                                },
+                                sources,
+                                &mut work,
+                            );
+                        }
                     }
                 }
             }
@@ -154,13 +168,25 @@ impl DemandSamples {
                     .pages
                     .as_ref()
                     .and_then(|pages| pages.resident.get(&page))
-                    .map(|page| &page.draws),
+                    .and_then(|page| page.sections().find(|(draws, _)| draws.root == root))
+                    .map(|(draws, _)| draws),
             };
             let Some(draws) = draws.filter(|draws| draws.root == root) else {
                 continue;
             };
-            let residual = sample.page.and_then(|id| projection.forest?.page(id, root));
-            let index = residual.map_or(&draws.index, |page| &page.index);
+            let index = if let Some(expected) = &sample.residual {
+                let binding = sample
+                    .page
+                    .and_then(|id| projection.forest?.page_binding(id, root));
+                let Some((residual, _)) =
+                    binding.filter(|(_, generation)| expected.as_ptr() == Arc::as_ptr(generation))
+                else {
+                    continue;
+                };
+                &residual.index
+            } else {
+                &draws.index
+            };
             for (group, slots) in &sample.refinement_groups {
                 groups += 1;
                 let slots = &sample.refinement_slots[slots.clone()];

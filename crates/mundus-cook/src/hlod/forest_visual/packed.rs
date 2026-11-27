@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
-use mundus_vfs::Vfs;
+use mundus_vfs::{ResourceFingerprint, Vfs};
 use mundus_world::hlod::donors::DonorResolver;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::service::HlodProductService;
@@ -13,11 +13,16 @@ use mundus_world::{PackedPlacementSource, PackedPlacementStartup, WorldError};
 use crate::hlod::forest_packets::{self, ForestPacketPolicy};
 use crate::hlod::forest_tiers::{ForestTierPolicy, ForestTierProgress, ForestTierWork};
 
-use super::{VisualForestInput, encode_product, invalid, io};
+use super::{
+    VisualForestInput,
+    catalogue::{VisualForestCatalogue, VisualForestRegion},
+    encode_product, invalid, io,
+};
 
 #[derive(Debug, Default)]
 pub struct VisualForestCookStats {
     pub ready: usize,
+    pub catalogue_regions: usize,
     pub reused: usize,
     pub declined: usize,
     pub grant_limited: usize,
@@ -33,6 +38,27 @@ pub fn cook_packed(
     stage: &Path,
     cache: &Path,
     selected: Option<HlodNode>,
+) -> Result<VisualForestCookStats, WorldError> {
+    cook(vfs, stage, cache, selected, true)
+}
+
+/// Reconcile current tiers and index only existing immutable visual bodies.
+/// Mount this sidecar alongside the packs containing those products.
+pub fn cook_catalogue(
+    vfs: &Vfs,
+    stage: &Path,
+    cache: &Path,
+    selected: Option<HlodNode>,
+) -> Result<VisualForestCookStats, WorldError> {
+    cook(vfs, stage, cache, selected, false)
+}
+
+fn cook(
+    vfs: &Vfs,
+    stage: &Path,
+    cache: &Path,
+    selected: Option<HlodNode>,
+    write_bodies: bool,
 ) -> Result<VisualForestCookStats, WorldError> {
     let lower = ForestPacketPolicy::read_optional(vfs)?
         .ok_or_else(|| invalid("visual forest requires the current forest packet policy"))?;
@@ -76,6 +102,8 @@ pub fn cook_packed(
     let open_upper =
         || HlodProductService::open_node_packets(&packets, lower.target().clone(), upper_grant);
     let mut stats = VisualForestCookStats::default();
+    let mut regions = BTreeMap::new();
+    let mut geometry = None;
     let mut windows: Vec<_> = roots.into_iter().rev().collect();
     while let Some(root) = windows.pop() {
         if let Err(error) = upper.dependency_window([root]) {
@@ -127,6 +155,15 @@ pub fn cook_packed(
         }
         drop(store);
         let report = work.publish(open_upper, || true, || true)?;
+        let manifest = report.geometry.fingerprint();
+        if geometry
+            .replace(manifest)
+            .is_some_and(|old| old != manifest)
+        {
+            return Err(invalid(
+                "visual forest catalogue geometry changed during cooking",
+            ));
+        }
         for (&node, plan) in report.plans.iter().rev() {
             if selected.is_some_and(|selected| node != selected) {
                 continue;
@@ -135,6 +172,22 @@ pub fn cook_packed(
             let Some(input) = VisualForestInput::new(plan, &slabs, &report.geometry)? else {
                 continue;
             };
+            if !write_bodies {
+                let key = input.key();
+                let body = match vfs.resource_fingerprint(&key, 0) {
+                    Ok(read) => read.fingerprint,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        stats.declined += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(io(&key, error)),
+                };
+                if let Some(entry) = VisualForestRegion::from_input(&pages, plan, &input, body) {
+                    regions.insert(node, entry);
+                }
+                stats.reused += 1;
+                continue;
+            }
             let working_bytes = input.working_bytes()?;
             let cached = input.read_cached(&products, working_bytes)?;
             let warm = cached.is_some();
@@ -175,6 +228,13 @@ pub fn cook_packed(
             crate::staged_file(stage, &key)
                 .and_then(|mut file| file.write_all(&bytes))
                 .map_err(|error| io(&key, error))?;
+            let body = ResourceFingerprint {
+                len: bytes.len() as u64,
+                digest: *blake3::hash(&bytes).as_bytes(),
+            };
+            if let Some(entry) = VisualForestRegion::from_input(&pages, plan, &input, body) {
+                regions.insert(node, entry);
+            }
             stats.ready += 1;
             stats.reused += usize::from(warm);
             stats.body_bytes += bytes.len() as u64;
@@ -191,6 +251,10 @@ pub fn cook_packed(
                 start.elapsed().as_secs_f64() * 1000.0
             );
         }
+    }
+    if let Some(geometry) = geometry {
+        stats.catalogue_regions = regions.len();
+        VisualForestCatalogue::write(stage, &pages, geometry, regions)?;
     }
     Ok(stats)
 }

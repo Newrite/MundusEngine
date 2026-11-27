@@ -6,18 +6,30 @@ the accepted page identity and its prepared draw owners.
 The page queue serves the direct camera's geometry before pages required only
 by a secondary view or by shadows. All consumers retain their coverage demand.
 After the main room prepares its view, each page leaves pipeline warmup when
-its own draws and shadow casters are ready.
+its own draws and shadow casters are ready. An off-frustum rigid caster
+warms the directional pipeline from its current mesh and material assets.
+Its receipt carries the cascade and exact asset identities. Visible casters
+still use the ordinary extraction and shadow queue acknowledgements.
 For source draws currently covered by an authoritative regional cut, the main
 view accepts the cut's color readiness alongside the ordinary backing and
 independent shadow checks.
 
-A renderer-granted regional model can satisfy the primary eye before page
-reads when the authenticated packet accounts for every authored record in
-the packed cell. This uses the existing packet and shard identities. Pages
-with unaccounted records, independent shadow or reflected demand, and
-pages needed by the editor, same-space portals or ray environment retain
-ordinary admission. Withdrawing a grant returns the page to ordinary
-demand if the eye still requires it.
+A packed Game page may publish ordinary residual draws under its page root
+while an authenticated regional acquisition prepares. The v1 packed body is
+still read and validated in full. The worker uses canonical donor membership
+to omit donor indexing, batch preparation, and rendering resources. Planned
+coverage leads admission while work progresses. A current renderer grant
+authorizes readiness for the omitted section.
+
+When independent demand or a failed regional acquisition needs stock again,
+the same page owner prepares a donor-only section beneath the residual root.
+The old regional packet can hold the new draws out of main color while their
+mesh, material, model rows, and independent shadow passes prepare. A guarded
+routing successor adopts those draws with the same canonical coverage. The
+residual root and draw entities stay live throughout. Independent shadow,
+secondary view, Editor, and ray requirements can still require stock work.
+Pressure can retire a ready supplemental donor without moving the residual
+when the current cut covers the omitted cohort and ordinary demand permits it.
 
 Editor pose edits keep authored page membership and picking ordinals stable.
 The worker reuses the live draw layout for moves within a forest leaf. Moving

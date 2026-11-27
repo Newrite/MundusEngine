@@ -17,6 +17,8 @@ use mundus_world::hlod::node_packet::codec::{NodePacketIdentity, identity};
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{Placement, PlacementPage, PlacementPageId, PlacementPages, Pose};
 
+use crate::forest_tier_startup::regional::CanopyDonorPage;
+
 use super::{PageRoom, PlacementDraws, PlacementIndex, Stream};
 
 #[cfg(test)]
@@ -236,20 +238,22 @@ impl ForestSourceOwner {
 }
 
 fn current_packet_shards<'a>(
-    input: &ForestSourceInput<'a>,
+    source: &'a PlacementPages,
+    request: HlodRequest,
+    bases: &GroupPlacementBases,
     packet: &NodePacket,
 ) -> Result<&'a [PlacementPage], String> {
-    if packet.parent().level() != HlodLevel::Cell256 || !packet.matches_request(input.request) {
+    if packet.parent().level() != HlodLevel::Cell256 || !packet.matches_request(request) {
         return Err("forest node packet has a foreign level or stale request".into());
     }
     if packet
         .bases()
         .iter()
-        .any(|base| !input.bases.contains(&base.id))
+        .any(|base| !bases.contains(&base.id))
     {
         return Err("forest node packet has an unauthorized base".into());
     }
-    let all = input.source.pages();
+    let all = source.pages();
     let cell = packet.parent().xz();
     let start = all.partition_point(|page| page.id.cell < cell);
     let end = all.partition_point(|page| page.id.cell <= cell);
@@ -272,6 +276,109 @@ fn current_packet_shards<'a>(
         }
     }
     Ok(descriptors)
+}
+
+/// Exact donor membership under the effective packed placement snapshot.
+#[derive(Clone)]
+pub(crate) struct PackedForestCoverage {
+    membership: DonorMembership,
+    visual_identity: Option<NodePacketIdentity>,
+}
+
+#[derive(Clone)]
+enum DonorMembership {
+    Packet {
+        packet: Arc<NodePacket>,
+        bases: Arc<GroupPlacementBases>,
+    },
+    Catalogue {
+        source: Weak<PlacementPages>,
+        bases: Arc<[String]>,
+    },
+    Canopy(CanopyDonorPage),
+}
+
+impl PackedForestCoverage {
+    pub(super) fn from_packet(packet: Arc<NodePacket>, bases: Arc<GroupPlacementBases>) -> Self {
+        Self { visual_identity: Some(identity(&packet)), membership: DonorMembership::Packet { packet, bases } }
+    }
+
+    pub(super) fn from_catalogue(
+        source: &Arc<PlacementPages>,
+        cell: &mundus_cook::hlod::forest_visual::catalogue::VisualForestCell,
+    ) -> Self {
+        Self {
+            visual_identity: Some(cell.identity()),
+            membership: DonorMembership::Catalogue {
+                source: Arc::downgrade(source),
+                bases: Arc::from(cell.donor_bases()),
+            },
+        }
+    }
+
+    pub(super) fn from_canopy(page: CanopyDonorPage) -> Self {
+        Self { membership: DonorMembership::Canopy(page), visual_identity: None }
+    }
+
+    pub(super) fn visual_identity(&self) -> Option<NodePacketIdentity> {
+        self.visual_identity
+    }
+
+    pub(super) fn same_membership(&self, other: &Self) -> bool {
+        match (&self.membership, &other.membership) {
+            (DonorMembership::Canopy(a), DonorMembership::Canopy(b)) => a.same_membership(b),
+            _ => self.visual_identity.is_some() && self.visual_identity == other.visual_identity,
+        }
+    }
+
+    pub(super) fn donor_bases(&self) -> impl Iterator<Item = &str> + Clone {
+        let (packet, catalogue, canopy) = match &self.membership {
+            DonorMembership::Packet { packet, .. } => (packet.bases(), &[][..], &[][..]),
+            DonorMembership::Catalogue { bases, .. } => (&[][..], bases.as_ref(), &[][..]),
+            DonorMembership::Canopy(page) => (&[][..], &[][..], page.bases()),
+        };
+        packet.iter().map(|base| base.id.as_str())
+            .chain(catalogue.iter().map(String::as_str))
+            .chain(canopy.iter().map(|base| base.id.as_str()))
+    }
+
+    pub(super) fn membership(
+        &self,
+        placements: &[Placement],
+        source: &PlacementPages,
+        id: PlacementPageId,
+    ) -> Result<Vec<bool>, String> {
+        match &self.membership {
+            DonorMembership::Packet { packet, bases } => {
+                current_packet_shards(source, packet.request(), bases, packet)?;
+                let rows = packet_rows(packet)?;
+                let mut seen = vec![false; rows.len()];
+                let mut matched = 0;
+                placements.iter().map(|placement| {
+                    match_member(packet, &rows, &mut seen, bases, placement, &mut matched)
+                        .map(|member| member.is_some())
+                }).collect()
+            }
+            DonorMembership::Catalogue { source: current, bases } => {
+                if !std::ptr::eq(current.as_ptr(), source) {
+                    return Err("forest visual catalogue source changed".into());
+                }
+                Ok(placements.iter().map(|placement| {
+                    placement.marker.is_none() && bases.binary_search(&placement.base).is_ok()
+                }).collect())
+            }
+            DonorMembership::Canopy(page) => {
+                if !page.matches_source(source, id) {
+                    return Err("forest canopy packed page source changed".into());
+                }
+                let bases = page.bases();
+                Ok(placements.iter().map(|placement| {
+                    placement.marker.is_none()
+                        && bases.binary_search_by(|base| base.id.cmp(&placement.base)).is_ok()
+                }).collect())
+            }
+        }
+    }
 }
 
 struct PacketRow {
@@ -422,7 +529,7 @@ impl Stream {
         let pages = owner
             .published(self, input.request)
             .ok_or("forest placement source is stale")?;
-        let descriptors = current_packet_shards(&input, &packet)?;
+        let descriptors = current_packet_shards(input.source, input.request, input.bases, &packet)?;
         if packet.members().len() > row_limit {
             return Err("forest packet exceeds the source row grant".into());
         }
@@ -522,18 +629,37 @@ impl ForestSourcePartitionBuild {
             .owner
             .published(stream, current)
             .ok_or("forest source was revoked")?;
-        let (shard, page) = loop {
+        let (shard, draws, ordinary_rows, ordinary_draws) = loop {
             let Some(shard) = self.shards.get(self.pages.len()) else {
                 return Ok(ForestSourceStep::Ready);
             };
-            if let Some(page) = pages.current_forest_page(shard.id) {
-                break (shard, page);
-            }
-            if self.packed_bases.is_none() {
+            let page = pages.current_forest_page(shard.id);
+            if page.and_then(|page| page.omission.as_ref()).is_some_and(|coverage| {
+                coverage.visual_identity().is_none()
+            }) {
+                // A canopy section can select a different whole-base cohort.
+                // Its donor and residual roots together provide ordinary stock.
                 return Ok(ForestSourceStep::WaitingForPage(shard.id));
             }
+            let (ordinary_rows, ordinary_draws) = page
+                .filter(|page| page.omission.is_some())
+                .map_or((0, 0), |page| (page.draws.index.len(), page.draws.assets.len()));
+            if let Some((draws, _)) = page.and_then(|page| page.forest_section()) {
+                break (shard, draws, ordinary_rows, ordinary_draws);
+            }
+            if self.packed_bases.is_none()
+                || page.is_some_and(|page| page.omission.as_ref().is_none_or(|coverage| {
+                    coverage.visual_identity() != Some(identity(&self.packet))
+                }))
+            {
+                return Ok(ForestSourceStep::WaitingForPage(shard.id));
+            }
+            let unpublished = shard.rows.checked_sub(ordinary_rows)
+                .ok_or("forest residual contains more rows than its packed shard")?;
             self.census.unpublished_pages += 1;
-            self.census.unpublished_rows += shard.rows;
+            self.census.unpublished_rows += unpublished;
+            self.census.uncovered_rows += ordinary_rows;
+            self.census.uncovered_draws += ordinary_draws;
             self.pages.push(ForestSourcePage {
                 id: shard.id,
                 root: None,
@@ -541,11 +667,17 @@ impl ForestSourcePartitionBuild {
             });
         };
         let started = Instant::now();
+        if draws.index.len().checked_add(ordinary_rows) != Some(shard.rows) {
+            return Err(format!(
+                "forest actual source row count differs in {:?}",
+                shard.id
+            ));
+        }
         let previous = self
             .previous
             .as_ref()
             .and_then(|previous| previous.pages.get(self.pages.len()))
-            .filter(|old| old.id == shard.id && old.root == Some(page.draws.root));
+            .filter(|old| old.id == shard.id && old.root == Some(draws.root));
         if let Some(previous) = previous {
             self.seen.resize(self.packet.members().len(), false);
             let mut whole_rows = 0;
@@ -573,7 +705,7 @@ impl ForestSourcePartitionBuild {
             self.census.whole_rows += whole_rows;
             self.census.whole_draws += whole_draws;
             self.census.uncovered_rows += shard.rows - whole_rows;
-            self.census.uncovered_draws += page.draws.assets.len() - whole_draws;
+            self.census.uncovered_draws += draws.assets.len() - whole_draws + ordinary_draws;
             self.pages.push(previous.clone());
             self.census.pages += 1;
             self.census.build_time += started.elapsed();
@@ -590,14 +722,7 @@ impl ForestSourcePartitionBuild {
             .rows
             .as_ref()
             .expect("classified packet has a row index");
-        let draws = &page.draws;
-        if draws.index.len() != shard.rows {
-            return Err(format!(
-                "forest actual source row count differs in {:?}",
-                shard.id
-            ));
-        }
-        let mut selected = vec![false; shard.rows];
+        let mut selected = vec![false; draws.index.len()];
         let mut by_draw = vec![0u32; draws.assets.len()];
         let mut buckets = vec![None; draws.assets.len()];
         let mut canonical = self.retain_canonical_rows.then(Vec::new);
@@ -640,6 +765,8 @@ impl ForestSourcePartitionBuild {
             |draw| draw_instances(draws, draw),
             &mut self.census,
         )?;
+        self.census.uncovered_rows += ordinary_rows;
+        self.census.uncovered_draws += ordinary_draws;
         let partition = if !replaced.is_empty() && self.census.mixed_draws == 0 {
             let canonical = canonical
                 .map(|rows| canonical_draw_ranges(rows, &replaced, &by_draw))
@@ -1199,7 +1326,7 @@ impl ForestSourcePartition {
             .iter()
             .filter(|page| page.partition.is_some())
             .try_fold(base, |bytes, page| {
-                let draws = &published.resident.get(&page.id)?.draws;
+                let (draws, _) = published.resident.get(&page.id)?.forest_section()?;
                 bytes
                     .checked_add(page_projection_peak(draws)?)?
                     .checked_add(size_of::<PagePartition>() + 2 * size_of::<usize>())
@@ -1218,7 +1345,7 @@ impl ForestSourcePartition {
         for page in self.pages.iter() {
             let partition = match &page.partition {
                 Some(proof) => {
-                    let draws = &published.resident.get(&page.id)?.draws;
+                    let (draws, _) = published.resident.get(&page.id)?.forest_section()?;
                     project_page(draws, packet, proof, coverage)?.map(Arc::new)
                 }
                 None => None,
@@ -1322,6 +1449,52 @@ impl ForestSourcePartition {
         self.complete_packed_cell
     }
 
+    pub(crate) fn packed_coverage(&self) -> Option<PackedForestCoverage> {
+        (self.coverage == ForestSourceCoverage::Parent).then_some(())?;
+        Some(PackedForestCoverage {
+            membership: DonorMembership::Packet {
+                packet: self.packet.upgrade()?,
+                bases: self.packed_bases.clone()?,
+            },
+            visual_identity: Some(self.identity),
+        })
+    }
+
+    /// Validate that all changed roots remain covered by the incumbent while the
+    /// renderer checks the new physical routing. Ordinary residual roots stay fixed.
+    pub(crate) fn retains_routed_stock(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        incumbent: std::num::NonZeroU64,
+    ) -> bool {
+        self.published_source(stream, request).is_some_and(|room| {
+            self.pages.iter().all(|page| match (page.root, room.current_forest_page(page.id)) {
+                (None, Some(resident)) => {
+                    resident.omission.as_ref().is_some_and(|grant| grant.visual_identity() == Some(self.identity))
+                        && resident.donor.as_ref().is_none_or(|donor| donor.protected_by == Some(incumbent))
+                }
+                (None, None) => true,
+                (Some(root), Some(resident)) => match resident.forest_section() {
+                    Some((draws, _)) => draws.root == root,
+                    None => self.coverage == ForestSourceCoverage::Parent
+                        && resident.omission.as_ref().is_some_and(|omission| {
+                            omission.visual_identity() == Some(self.identity)
+                                && room.retired_donor_was_covered(page.id, omission, incumbent)
+                        }),
+                },
+                (Some(_), None) => false,
+            })
+        })
+    }
+
+    pub(crate) fn routed_packed_roots(&self) -> impl Iterator<Item = (PlacementPageId, Entity)> + '_ {
+        self.pages.iter().filter_map(|page| {
+            (self.packed_bases.is_some() && self.coverage == ForestSourceCoverage::Parent)
+                .then_some((page.id, page.root?))
+        })
+    }
+
     pub(crate) fn packed_stock_complete(&self) -> bool {
         self.is_packed_stock() && self.pages.iter().all(|page| page.root.is_some())
     }
@@ -1404,11 +1577,13 @@ impl ForestSourcePartition {
             .all(
                 |page| match (page.root, room.current_forest_page(page.id)) {
                     (None, None) => true,
-                    (Some(root), Some(resident)) => {
-                        resident.draws.root == root
-                            && (page.partition.is_none()
-                                || visit(root, resident.draws.mesh_binding_revision))
+                    (None, Some(resident)) => {
+                        self.is_packed_stock() && resident.donor.is_none()
+                            && resident.omission.as_ref().is_some_and(|coverage| coverage.visual_identity() == Some(self.identity))
                     }
+                    (Some(root), Some(resident)) => resident.forest_section().is_some_and(|(draws, _)| {
+                        draws.root == root && (page.partition.is_none() || visit(root, draws.mesh_binding_revision))
+                    }),
                     _ => false,
                 },
             )
@@ -1442,7 +1617,7 @@ impl ForestSourcePartition {
                 .iter()
                 .filter_map(|page| {
                     let subset = page.partition.as_ref()?.canonical.as_ref()?;
-                    let draws = &published.resident.get(&page.id)?.draws;
+                    let (draws, _) = published.resident.get(&page.id)?.forest_section()?;
                     Some((draws, subset, page.id))
                 })
                 .flat_map(|(draws, subset, page)| {
@@ -1484,7 +1659,7 @@ impl ForestSourcePartition {
             .binary_search_by_key(&address.draw, |&(draw, _)| draw)
             .ok()?;
         let (_, bucket) = partition.replaced[index];
-        let draws = &published.resident.get(&address.page)?.draws;
+        let (draws, _) = published.resident.get(&address.page)?.forest_section()?;
         let &(entity, mesh, material) = draws.assets.get(address.draw)?;
         Some(ForestSourceDraw {
             entity,
@@ -1510,7 +1685,7 @@ impl ForestSourcePartition {
             .iter()
             .filter_map(|page| {
                 Some((
-                    &published.resident.get(&page.id)?.draws,
+                    published.resident.get(&page.id)?.forest_section()?.0,
                     page.partition.as_ref()?,
                 ))
             })
@@ -1659,10 +1834,10 @@ impl<'a> CurrentForestSource<'a> {
             .filter(|page| page.partition.is_some())
             .map(move |page| {
                 let published = pages.resident.get(&page.id)?;
-                if !matches!(published.preparation, super::Preparation::Ready(view) if view.camera == eye) {
+                let (draws, preparation) = published.forest_section()?;
+                if !matches!(preparation, super::Preparation::Ready(view) if view.camera == eye) {
                     return None;
                 }
-                let draws = &published.draws;
                 (Some(draws.root) == page.root).then_some((draws.root, draws.mesh_binding_revision))
             }))
     }

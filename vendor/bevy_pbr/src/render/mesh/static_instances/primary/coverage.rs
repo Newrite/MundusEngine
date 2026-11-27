@@ -131,6 +131,23 @@ impl RegionalCoverage {
             .is_some_and(|(a, b)| a.same(b))
     }
 
+    pub(super) fn transfers(
+        &self,
+        other: &Self,
+        release: &[StaticMeshStockCoverage],
+        absorb: &[StaticMeshStockCoverage],
+    ) -> bool {
+        self.authority
+            .as_ref()
+            .zip(other.authority.as_ref())
+            .is_some_and(|(old, new)| {
+                old.basis.same_basis(&new.basis)
+                    && (!release.is_empty() || !absorb.is_empty())
+                    && old.difference_matches(new, release)
+                    && new.difference_matches(old, absorb)
+            })
+    }
+
     pub(super) fn new(
         product: [u8; 32],
         stock: &StaticMeshStockRoster,
@@ -245,6 +262,48 @@ impl Cover {
             runs: normalized.into(),
         })
     }
+    fn difference_matches(&self, other: &Self, draws: &[StaticMeshStockCoverage]) -> bool {
+        let mut difference = Vec::new();
+        let mut candidates = other.runs.iter().peekable();
+        for run in self.runs.iter() {
+            let StaticMeshCanonicalRun { slab, rows } = &run.run;
+            let mut start = rows.start;
+            while let Some(candidate) = candidates.peek() {
+                let next = &candidate.run;
+                if next.slab > *slab || (next.slab == *slab && next.rows.start >= rows.end) {
+                    break;
+                }
+                if next.slab < *slab || next.rows.end <= start {
+                    candidates.next();
+                    continue;
+                }
+                if next.rows.start > start {
+                    difference.push(StaticMeshCanonicalRun {
+                        slab: *slab,
+                        rows: start..next.rows.start,
+                    });
+                }
+                start = next.rows.end;
+                if start >= rows.end {
+                    break;
+                }
+                candidates.next();
+            }
+            if start < rows.end {
+                difference.push(StaticMeshCanonicalRun {
+                    slab: *slab,
+                    rows: start..rows.end,
+                });
+            }
+        }
+        if draws.is_empty() {
+            return difference.is_empty();
+        }
+        let material = AssetId::default();
+        Cover::collect(&self.basis, draws.iter().map(|draw| (material, &draw.rows)))
+            .is_some_and(|cover| cover.runs.iter().map(|run| &run.run).eq(&difference))
+    }
+
     fn union(&self, other: &Self) -> Option<Self> {
         if !self.basis.same_basis(&other.basis) {
             return None;

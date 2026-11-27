@@ -30,7 +30,7 @@ use super::{PageRoom, Stream};
 #[derive(Default)]
 pub(in crate::stream) struct PageCasters {
     dirty: BTreeSet<PlacementPageId>,
-    roots: BTreeMap<PlacementPageId, Entity>,
+    roots: BTreeMap<PlacementPageId, [Option<Entity>; 2]>,
     generation: u64,
 }
 
@@ -186,54 +186,68 @@ pub(super) fn register(
             continue;
         }
         for id in std::mem::take(&mut pages.spatial.dirty) {
-            let previous = pages.spatial.roots.remove(&id);
-            let Some(page) = pages.resident.get(&id) else {
-                continue;
-            };
-            let range = page.draws.static_draws.start
-                ..page.draws.static_draws.start + page.draws.static_draws.counts.len();
-            let descriptor = pages
-                .source
-                .index_of(id)
-                .map(|i| pages.source.descriptor(i));
-            // update_authoring refits the BVH *before* replacing the active
-            // instances. The old raster remains stock until this revision is ready.
-            let allowed = descriptor
-                .filter(|d| d.revision == page.revision && page.preparation.ready())
-                .and_then(|d| envelope(d.bounds));
-            let root = page.draws.root;
-            let mut any = false;
-            for &(entity, _, _) in &page.draws.assets[range] {
-                let Ok((bounds, transform, fixed, instances, owner, standard, skinned, morphed)) =
-                    draws.get(entity)
-                else {
-                    continue;
-                };
-                let eligible = standard
-                    && !skinned
-                    && !morphed
-                    && fixed
-                    && instances
-                    && transform.is_some_and(|t| t.affine() == Affine3A::IDENTITY)
-                    && bounds
-                        .zip(allowed)
-                        .is_some_and(|(b, limit)| contains(limit, b));
-                if eligible {
-                    any = true;
-                    if owner.is_none_or(|o| o.0 != root) {
-                        commands.entity(entity).insert(ShadowCasterPage(root));
+            let previous = pages.spatial.roots.remove(&id).unwrap_or_default();
+            let mut current = [None; 2];
+            if let Some(page) = pages.resident.get(&id) {
+                // update_authoring refits the BVH before replacing the active draws.
+                // The old raster remains stock until this revision is ready.
+                let page_bounds = pages
+                    .source
+                    .index_of(id)
+                    .map(|i| pages.source.descriptor(i))
+                    .filter(|descriptor| descriptor.revision == page.revision)
+                    .and_then(|descriptor| envelope(descriptor.bounds));
+                for (slot, (section, preparation)) in current.iter_mut().zip(page.sections()) {
+                    let allowed = page_bounds.filter(|_| preparation.ready());
+                    let root = section.root;
+                    let first = section.static_draws.start;
+                    let count = section.static_draws.counts.len();
+                    for &(entity, _, _) in &section.assets[first..first + count] {
+                        let Ok((
+                            bounds,
+                            transform,
+                            fixed,
+                            instances,
+                            owner,
+                            standard,
+                            skinned,
+                            morphed,
+                        )) = draws.get(entity)
+                        else {
+                            continue;
+                        };
+                        let eligible = standard
+                            && !skinned
+                            && !morphed
+                            && fixed
+                            && instances
+                            && transform.is_some_and(|t| t.affine() == Affine3A::IDENTITY)
+                            && bounds
+                                .zip(allowed)
+                                .is_some_and(|(b, limit)| contains(limit, b));
+                        if eligible {
+                            *slot = Some(root);
+                            if owner.is_none_or(|o| o.0 != root) {
+                                commands.entity(entity).insert(ShadowCasterPage(root));
+                            }
+                        } else if owner.is_some_and(|o| o.0 == root) {
+                            commands.entity(entity).remove::<ShadowCasterPage>();
+                        }
                     }
-                } else if owner.is_some_and(|o| o.0 == root) {
-                    commands.entity(entity).remove::<ShadowCasterPage>();
+                    if slot.is_some() && !previous.contains(slot) {
+                        commands.entity(root).insert(ShadowPageDomain(room.root));
+                    }
                 }
             }
-            if any {
-                pages.spatial.roots.insert(id, root);
-                if previous != Some(root) {
-                    commands.entity(root).insert(ShadowPageDomain(room.root));
+            for root in previous.into_iter().flatten() {
+                if !current.contains(&Some(root))
+                    && let Ok(mut entity) = commands.get_entity(root)
+                {
+                    entity.try_remove::<ShadowPageDomain>();
                 }
-            } else if previous == Some(root) {
-                commands.entity(root).remove::<ShadowPageDomain>();
+            }
+            if current.iter().any(Option::is_some) {
+                pages.spatial.roots.insert(id, current);
             }
         }
         pages.spatial.generation = pages
@@ -294,11 +308,11 @@ impl PageRoom {
             },
             |i| self.source.descriptor(i).bounds,
             |i, mask| {
-                if let Some(&page) = self.spatial.roots.get(&self.source.descriptor(i).id) {
-                    if receivers.is_some() && mask & INSIDE_C3 != 0 {
-                        visit(page, mask & !INSIDE_C3, true);
-                    } else {
-                        visit(page, mask, false);
+                if let Some(sections) = self.spatial.roots.get(&self.source.descriptor(i).id) {
+                    let interior = receivers.is_some() && mask & INSIDE_C3 != 0;
+                    let lanes = if interior { mask & !INSIDE_C3 } else { mask };
+                    for &root in sections.iter().flatten() {
+                        visit(root, lanes, interior);
                     }
                 }
                 true
@@ -627,6 +641,150 @@ mod tests {
         );
         assert_eq!(hits, [(1, 1), (31, 2)]);
         assert!(reads.borrow().iter().all(|i| !(8..24).contains(i)));
+    }
+
+    #[test]
+    fn retiring_a_donor_section_preserves_the_residual_caster_domain() {
+        use super::super::{ModelReclaimSection, ModelReclaimTarget, detach_model_target};
+        use crate::stream::{PlacementDraws, placement_pages::DonorSection};
+        use std::{num::NonZeroU64, sync::Arc};
+
+        let (_fixture, mut app, space) =
+            cooked_viewer_placements("sculpture-east", None, |_, template| {
+                [100., 101.]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, x)| Placement {
+                        id: format!("section-sculpture-{i}"),
+                        pose: Pose {
+                            translation: [x, 1., 3.],
+                            ..Pose::IDENTITY
+                        },
+                        ..template.clone()
+                    })
+                    .collect()
+            });
+        app.add_plugins((bevy::app::TaskPoolPlugin::default(), TransformPlugin));
+        app.world_mut().resource_mut::<Stream>().static_mesh_batch = true;
+        until(&mut app, |world| {
+            world
+                .resource::<Stream>()
+                .placement_page_source(&space)
+                .is_some()
+        });
+        let id = app
+            .world()
+            .resource::<Stream>()
+            .placement_page_source(&space)
+            .unwrap()
+            .1
+            .pages()[0]
+            .id;
+        assert!(publish_test_page(app.world_mut(), &space, id, 8));
+
+        let (room_root, residual, residual_draw, preparation) = {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            stream.mark_test_view_ready(&space);
+            let room = stream.resident.get_mut(&space).unwrap();
+            let pages = room.pages.as_mut().unwrap();
+            let page = pages.resident.get_mut(&id).unwrap();
+            page.preparation = room.preparation;
+            assert_eq!(page.draws.static_draws.counts, [2]);
+            (
+                room.root,
+                page.draws.root,
+                page.draws.assets[page.draws.static_draws.start].0,
+                page.preparation,
+            )
+        };
+        app.world_mut().run_schedule(PostUpdate);
+        let bounds = *app.world().get::<Aabb>(residual_draw).unwrap();
+        let donor = app.world_mut().spawn_empty().id();
+        let incumbent = NonZeroU64::new(1).unwrap();
+        let donor_draw = app
+            .world_mut()
+            .spawn((
+                bounds,
+                GlobalTransform::IDENTITY,
+                MeshMaterial3d::<StandardMaterial>::default(),
+                StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY])).unwrap(),
+                ChildOf(donor),
+            ))
+            .id();
+        {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            let pages = stream
+                .resident
+                .get_mut(&space)
+                .unwrap()
+                .pages
+                .as_mut()
+                .unwrap();
+            let page = pages.resident.get_mut(&id).unwrap();
+            let mut draws = PlacementDraws::empty(donor);
+            draws.static_draws.counts.push(1);
+            draws
+                .assets
+                .push((donor_draw, None, Handle::default().id()));
+            page.donor = Some(DonorSection {
+                draws,
+                preparation,
+                protected_by: Some(incumbent),
+            });
+            pages.spatial.changed(id);
+        }
+        app.world_mut().run_system_once(register).unwrap();
+        let roots = |world: &World| {
+            world.resource::<Stream>().resident[&space]
+                .pages
+                .as_ref()
+                .unwrap()
+                .spatial
+                .roots[&id]
+        };
+        assert_eq!(roots(app.world()), [Some(residual), Some(donor)]);
+        assert_eq!(
+            app.world().get::<ShadowCasterPage>(donor_draw).unwrap().0,
+            donor
+        );
+
+        {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            let other = NonZeroU64::new(2).unwrap();
+            stream.acknowledge_packed_donors(room_root, other, [(id, donor)]);
+            stream.acknowledge_packed_donors(room_root, incumbent, [(id, residual)]);
+            let marker = |stream: &Stream| {
+                stream.resident[&space].pages.as_ref().unwrap().resident[&id]
+                    .donor
+                    .as_ref()
+                    .unwrap()
+                    .protected_by
+            };
+            assert_eq!(marker(&stream), Some(incumbent));
+            stream.acknowledge_packed_donors(room_root, incumbent, [(id, donor)]);
+            assert_eq!(marker(&stream), None);
+        }
+        let detach_space = space.clone();
+        app.world_mut()
+            .run_system_once(move |mut stream: ResMut<Stream>, mut commands: Commands| {
+                let target = ModelReclaimTarget {
+                    id,
+                    section: ModelReclaimSection::Donor,
+                };
+                detach_model_target(&mut stream, &detach_space, target, 1, 1, &mut commands);
+            })
+            .unwrap();
+        app.world_mut().run_system_once(register).unwrap();
+        assert_eq!(roots(app.world()), [Some(residual), None]);
+        assert_eq!(
+            app.world()
+                .get::<ShadowCasterPage>(residual_draw)
+                .unwrap()
+                .0,
+            residual
+        );
+        assert!(app.world().get_entity(donor).is_err());
+        assert!(app.world().get_entity(donor_draw).is_err());
     }
 
     #[test]

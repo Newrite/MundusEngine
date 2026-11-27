@@ -27,7 +27,7 @@ use bevy::{
     prelude::*,
 };
 use mundus_world::{
-    PlacementPages,
+    PlacementPageId, PlacementPages,
     hlod::{HlodNode, HlodRequest},
 };
 
@@ -106,6 +106,7 @@ pub(crate) struct ActiveForestCut {
     cut: Arc<PreparedCut>,
     packet: StaticMeshPrimaryPacket,
     stock_needed: bool,
+    stock_cells: BTreeSet<HlodNode>,
 }
 
 impl ActiveForestCut {
@@ -135,52 +136,81 @@ impl ActiveForestCut {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct RegionalDonorCoverage {
+    pub(crate) coverage: crate::stream::forest_source::PackedForestCoverage,
+    pub(crate) packet: StaticMeshPrimaryPacket,
+    pub(crate) eye: Entity,
+    pub(crate) complete: bool,
+    pub(crate) stock_needed: bool,
+}
+
+impl PartialEq for RegionalDonorCoverage {
+    fn eq(&self, other: &Self) -> bool {
+        self.eye == other.eye
+            && self.packet.generation() == other.packet.generation()
+            && self.stock_needed == other.stock_needed
+    }
+}
+
 impl ForestRuntime {
     pub(crate) fn active_cuts(&self) -> impl Iterator<Item = &ActiveForestCut> {
         self.active.values()
     }
 
-    /// A view can omit ordinary page work only where a current renderer grant
-    /// covers every packed source row with a regional model.
-    pub(crate) fn complete_regional_cells(
+    /// Exact main-eye donor membership independently of current physical placement draws.
+    pub(crate) fn regional_donor_cells(
         &self,
         eye: Entity,
         room: Entity,
         stream: &Stream,
-    ) -> BTreeSet<[i128; 2]> {
+    ) -> BTreeMap<[i128; 2], RegionalDonorCoverage> {
         self.active
             .values()
             .filter(|active| {
                 let scope = active.cut.scope();
                 scope.eye == eye
                     && scope.tier.room == room
-                    && !active.stock_needed
                     && active.packet.is_authoritative_regional()
                     && active.coverage_frame().is_some()
-                    && active.cut.roster.complete_packed_cells().next().is_some()
                     && active.cut.current_source(stream)
             })
             .flat_map(|active| {
-                active
-                    .cut
-                    .roster
-                    .complete_packed_cells()
-                    .filter(|&cell| {
+                active.cut.roster.packed_donor_coverage().filter_map(
+                    |(cell, complete, coverage)| {
                         let parent = cell.parent();
                         let root = parent.and_then(HlodNode::parent);
-                        active.cut.aliases.iter().any(|model| {
-                            (model.node == cell
-                                || Some(model.node) == parent
-                                || Some(model.node) == root)
-                                && model
-                                    .regional_product()
-                                    .is_some_and(|product| product.current())
-                        })
-                    })
-                    .map(HlodNode::xz)
+                        active
+                            .cut
+                            .aliases
+                            .iter()
+                            .any(|model| {
+                                (model.node == cell
+                                    || Some(model.node) == parent
+                                    || Some(model.node) == root)
+                                    && model
+                                        .regional_product()
+                                        .is_some_and(|product| product.current())
+                            })
+                            .then(|| {
+                                (
+                                    cell.xz(),
+                                    RegionalDonorCoverage {
+                                        coverage,
+                                        packet: active.packet.clone(),
+                                        eye,
+                                        complete,
+                                        stock_needed: active.stock_needed
+                                            || active.stock_cells.contains(&cell),
+                                    },
+                                )
+                            })
+                    },
+                )
             })
             .collect()
     }
+
     /// Current regional nodes with renderer-validated coverage for this eye.
     pub(crate) fn submitted_regional_nodes(
         &self,
@@ -221,6 +251,20 @@ impl ForestRuntime {
             && active.cut.scope() == scope
         {
             active.stock_needed = needed;
+            active.stock_cells.clear();
+        }
+    }
+
+    pub(super) fn need_stock_cells(
+        &mut self,
+        scope: ForestFrontierScope,
+        cells: BTreeSet<HlodNode>,
+    ) {
+        if let Some(active) = self.active.get_mut(&scope.into())
+            && active.cut.scope() == scope
+        {
+            active.stock_needed = false;
+            active.stock_cells = cells;
         }
     }
 
@@ -372,6 +416,7 @@ impl ForestRuntime {
                 cut: candidate,
                 packet,
                 stock_needed: false,
+                stock_cells: BTreeSet::new(),
             },
         );
         true
@@ -620,6 +665,33 @@ impl PreparedCut {
         self.roster.delta(&outgoing.roster)
     }
 
+    pub(super) fn regional_stock_delta(
+        &self,
+        outgoing: &Self,
+    ) -> Option<source::RegionalStockDelta> {
+        if self.scope() != outgoing.scope() || !Weak::ptr_eq(&self.source, &outgoing.source) {
+            return None;
+        }
+        self.roster.regional_delta(&outgoing.roster)
+    }
+
+    pub(super) fn same_regional_routing(&self, other: &Self) -> bool {
+        self.scope() == other.scope()
+            && Weak::ptr_eq(&self.source, &other.source)
+            && self.stock() == other.stock()
+            && self.roster.same_canonical_cover(&other.roster)
+    }
+
+    pub(super) fn released_donor_cells(&self, next: &Self) -> BTreeSet<HlodNode> {
+        self.roster.released_cells(&next.roster)
+    }
+
+    pub(super) fn routed_packed_roots(
+        &self,
+    ) -> impl Iterator<Item = (PlacementPageId, Entity)> + '_ {
+        self.roster.routed_packed_roots()
+    }
+
     pub(super) fn aliases(&self) -> impl Iterator<Item = Entity> + '_ {
         self.aliases.iter().map(|model| model.representative)
     }
@@ -664,6 +736,13 @@ impl PreparedCut {
 
     pub(crate) fn current(&self, stream: &Stream) -> bool {
         self.current_source(stream) && self.roster.current(stream, self.scope().tier.request)
+    }
+
+    fn retains_routed_stock(&self, stream: &Stream, incumbent: NonZeroU64) -> bool {
+        self.current_source(stream)
+            && self
+                .roster
+                .retains_routed_stock(stream, self.scope().tier.request, incumbent)
     }
 
     fn current_source(&self, stream: &Stream) -> bool {

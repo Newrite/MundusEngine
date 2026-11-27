@@ -19,6 +19,8 @@ impl Reasons {
     const PENDING_LOCAL_LIGHT: u16 = 1 << 11;
     const ALL_PAGES: u16 = 1 << 12;
     const EDITOR_REFRESH: u16 = 1 << 13;
+    const CURRENT_MAIN_C3_ONLY: u16 = 1 << 14;
+    const CURRENT_MAIN_C3_COVERED_DONORS: u16 = 1 << 15;
 
     fn set(&mut self, bit: u16, included: bool) {
         self.0 |= bit * u16::from(included);
@@ -179,7 +181,16 @@ impl PageRoom {
             .map(|&index| {
                 let page = self.source.descriptor(index);
                 let regional_color = self.regional_color.contains(&page.id.cell);
-                (page.id, volumes.reasons(page.bounds, main, regional_color))
+                let mut reasons = volumes.reasons(page.bounds, main, regional_color);
+                let c3_only = demand.donors[index].main_c3 && !demand.donors[index].independent;
+                reasons.set(Reasons::CURRENT_MAIN_C3_ONLY, c3_only);
+                let omission = self.resident.get(&page.id).and_then(|page| page.omission.as_ref())
+                    .or_else(|| self.regional_donors.get(&page.id.cell).map(|grant| &grant.coverage));
+                reasons.set(Reasons::CURRENT_MAIN_C3_COVERED_DONORS, c3_only && omission.is_some_and(|omission| {
+                    demand.canopy.as_ref().and_then(|canopy| canopy.coverage.as_ref())
+                        .is_some_and(|coverage| coverage.matches_bases(page.id, omission.donor_bases()))
+                }));
+                (page.id, reasons)
             })
             .collect();
         if let PageSource::Authoring(catalog) = &self.source {
@@ -278,6 +289,7 @@ pub(super) fn record_publication(
     id: PlacementPageId,
     receipt: Request,
     draws: &PlacementDraws,
+    section: &str,
 ) {
     let mesh_ids: Vec<_> = draws
         .mesh_groups
@@ -290,7 +302,7 @@ pub(super) fn record_publication(
         .map(|&slot| &index.0.textures[slot].id)
         .collect();
     debug!(target: "mundus_viewer::placement_page_receipts",
-        ticket = receipt.ticket, %space, ?id, root = ?draws.root,
+        ticket = receipt.ticket, %space, ?id, root = ?draws.root, section,
         mesh_placements = draws.mesh_placements.len(), render_entities = draws.assets.len(),
         batches = draws.static_draws.counts.len(),
         model_rows = draws.static_draws.counts.iter().copied().map(u64::from).sum::<u64>(),

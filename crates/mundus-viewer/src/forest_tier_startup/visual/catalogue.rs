@@ -1,0 +1,723 @@
+//! Early primary color requests from the immutable cooked visual catalogue.
+
+use bevy::{
+    camera::{
+        CameraUpdateSystems,
+        primitives::{Aabb, Frustum},
+        visibility::VisibilitySystems,
+    },
+    math::Mat3A,
+    tasks::IoTaskPool,
+};
+use mundus_cook::hlod::forest_visual::catalogue::{
+    VisualForestCatalogue, VisualForestCell, VisualForestRegion,
+};
+use mundus_world::hlod::selection::{HlodDistance, HlodDistanceBands};
+
+use crate::{
+    Pilot,
+    forest_tier_startup::{
+        ForestTierIntent, ForestTierRequest, ForestTierRequestScope, ForestTierStartup,
+    },
+    render::MainEye,
+    stream::{CoverageIndex, Stream},
+};
+
+use super::*;
+
+struct Catalogue {
+    products: Arc<VisualForestCatalogue>,
+    index: CoverageIndex,
+    _lease: Lease,
+}
+
+enum Load {
+    Empty,
+    Reading(Task<Result<Option<Catalogue>, WorldError>>),
+    Ready(Catalogue),
+    Unavailable,
+}
+
+pub(super) struct EarlyColors {
+    scope: Option<ForestTierScope>,
+    source: Weak<PlacementPages>,
+    load: Load,
+    leads: BTreeMap<HlodNode, ColorLeadProgress>,
+    candidates: Vec<Candidate>,
+    selected: HashSet<HlodNode>,
+    view: Option<(Vec3, Mat3A, Mat4, Instant)>,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    node: HlodNode,
+    distance: HlodDistance,
+    avoidable_rows: u64,
+    center_distance: f32,
+}
+
+impl Default for EarlyColors {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            source: Weak::new(),
+            load: Load::Empty,
+            leads: BTreeMap::new(),
+            candidates: Vec::new(),
+            selected: HashSet::new(),
+            view: None,
+        }
+    }
+}
+
+impl EarlyColors {
+    pub(super) fn selected(&self, node: HlodNode) -> bool {
+        self.selected.contains(&node)
+    }
+
+    pub(super) fn advance(&mut self, node: HlodNode, stage: ColorLeadStage) {
+        if let Some(lead) = self.leads.get_mut(&node) {
+            let previous = lead.stage;
+            lead.advance(stage, Instant::now());
+            if lead.stage != previous {
+                debug!(?node, ?stage, "early visual forest stock lead advanced");
+            }
+        }
+    }
+
+    fn awaiting_canonical(&self, now: Instant) -> impl Iterator<Item = HlodNode> + '_ {
+        self.leads.iter().filter_map(move |(&node, lead)| {
+            (lead.stage == ColorLeadStage::Ready && lead.current(now)).then_some(node)
+        })
+    }
+
+    pub(super) fn reject(&mut self, node: HlodNode) {
+        if let Some(lead) = self.leads.get_mut(&node) {
+            lead.rejected = true;
+        }
+    }
+
+    pub(super) fn cell(
+        &self,
+        room: Entity,
+        source: &PlacementPages,
+        cell: [i128; 2],
+        now: Instant,
+        mut physically_preparing: impl FnMut(HlodNode) -> bool,
+    ) -> Option<&VisualForestCell> {
+        if self.scope.is_none_or(|scope| scope.room != room)
+            || !std::ptr::eq(source, self.source.as_ptr())
+        {
+            return None;
+        }
+        let Load::Ready(catalogue) = &self.load else {
+            return None;
+        };
+        let node = HlodNode::new(HlodLevel::Cell256, cell).ok()?;
+        let parent = node.parent();
+        [parent.and_then(HlodNode::parent), parent, Some(node)]
+            .into_iter()
+            .flatten()
+            .find_map(|node| {
+                let lead = self.leads.get(&node)?;
+                (lead.current(now) && physically_preparing(node)).then_some(())?;
+                catalogue.products.region(node)?.cell(cell)
+            })
+    }
+
+    pub(super) fn canonical_request(
+        &self,
+        scope: &ForestTierRequestScope,
+        now: Instant,
+        needs: impl Fn(HlodNode, Bounds) -> bool,
+        stage: impl Fn(HlodNode) -> Option<ColorLeadStage>,
+    ) -> Option<ForestTierRequest> {
+        let active = self.scope?;
+        if active.room != scope.room
+            || active.authority != scope.authority
+            || active.request != scope.request
+            || self.source.as_ptr() != Arc::as_ptr(&scope.source)
+        {
+            return None;
+        }
+        let Load::Ready(catalogue) = &self.load else {
+            return None;
+        };
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(rank, &candidate)| {
+                let node = candidate.node;
+                let lead = self.leads.get(&node)?;
+                if !lead.current(now) {
+                    return None;
+                }
+                let stage = stage(node)?;
+                let bounds = catalogue.products.region(node)?.source_bounds();
+                needs(node, bounds).then_some((
+                    (
+                        candidate.avoidable_rows == 0,
+                        std::cmp::Reverse(stage),
+                        rank,
+                    ),
+                    ForestTierRequest {
+                        node,
+                        bounds,
+                        intent: ForestTierIntent::Current,
+                    },
+                ))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, request)| request)
+    }
+
+    fn prepare(
+        &mut self,
+        source: &Arc<PlacementPages>,
+        vfs: &Arc<Vfs>,
+        scope: ForestTierScope,
+        account: &Account,
+    ) -> Option<&Catalogue> {
+        if self.scope != Some(scope) || self.source.as_ptr() != Arc::as_ptr(source) {
+            *self = Self {
+                scope: Some(scope),
+                source: Arc::downgrade(source),
+                ..default()
+            };
+        }
+        if let Load::Reading(task) = &mut self.load
+            && let Some(result) = block_on(poll_once(task))
+        {
+            self.load = match result {
+                Ok(Some(catalogue)) => {
+                    debug!(
+                        regions = catalogue.products.regions().len(),
+                        "authenticated visual forest catalogue ready"
+                    );
+                    Load::Ready(catalogue)
+                }
+                Ok(None) => Load::Unavailable,
+                Err(error) => {
+                    debug!(%error, "visual forest catalogue unavailable");
+                    Load::Unavailable
+                }
+            };
+        }
+        if matches!(self.load, Load::Empty) && account.allows_growth() {
+            let source = source.clone();
+            let vfs = vfs.clone();
+            let account = account.clone();
+            self.load = Load::Reading(
+                AsyncComputeTaskPool::get()
+                    .spawn(async move { load(&vfs, &source, scope.geometry_manifest, &account) }),
+            );
+        }
+        let Load::Ready(catalogue) = &self.load else {
+            return None;
+        };
+        Some(catalogue)
+    }
+
+    fn choose(
+        &mut self,
+        transform: &GlobalTransform,
+        projection: Mat4,
+        frustum: &Frustum,
+        bands: HlodDistanceBands,
+        now: Instant,
+        allow_stock_avoidance: impl Fn([i128; 2]) -> bool,
+    ) {
+        let Load::Ready(catalogue) = &self.load else {
+            return;
+        };
+        let pos = transform.translation();
+        let orientation = transform.affine().matrix3;
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|(old_pos, old_orientation, old_projection, next)| {
+                now < *next
+                    && old_pos.distance_squared(pos) < 64.0
+                    && orientation == *old_orientation
+                    && projection == *old_projection
+            })
+        {
+            return;
+        }
+        self.view = Some((
+            pos,
+            orientation,
+            projection,
+            now + Duration::from_millis(50),
+        ));
+        let visible = |bounds: Bounds| {
+            frustum
+                .intersects_obb_identity(&Aabb::from_min_max(bounds.min.into(), bounds.max.into()))
+        };
+        let clip_from_world = projection * Mat4::from(transform.affine().inverse());
+        let regions = catalogue.products.regions();
+        let mut avoidable = BTreeMap::new();
+        self.candidates.clear();
+        catalogue.index.visit_matching(
+            visible,
+            |i| regions[i].source_bounds(),
+            |i| {
+                let region = &regions[i];
+                let node = region.node();
+                if let Ok(distance) =
+                    HlodDistance::to_bounds(pos.to_array(), region.source_bounds())
+                    && bands.band(node.level()).wants_proxy(distance, false)
+                {
+                    let avoidable_rows = region
+                        .cells()
+                        .iter()
+                        .filter(|cell| {
+                            *avoidable
+                                .entry(cell.xz())
+                                .or_insert_with(|| allow_stock_avoidance(cell.xz()))
+                        })
+                        .map(|cell| u64::from(cell.source_rows()))
+                        .sum();
+                    self.candidates.push(Candidate {
+                        node,
+                        distance,
+                        avoidable_rows,
+                        center_distance: if avoidable_rows == 0 {
+                            0.0
+                        } else {
+                            center_distance(clip_from_world, region.source_bounds())
+                        },
+                    });
+                }
+                true
+            },
+        );
+        rank_frontier(&mut self.candidates, &mut self.selected);
+        self.leads.retain(|node, _| self.selected.contains(node));
+    }
+}
+
+fn center_distance(clip_from_world: Mat4, bounds: Bounds) -> f32 {
+    // Use the projected footprint instead of the centroid. Two products
+    // covering the center should compete on avoidable source work.
+    let mut minimum = Vec2::splat(f32::INFINITY);
+    let mut maximum = Vec2::splat(f32::NEG_INFINITY);
+    for corner in 0..8 {
+        let point = Vec3::from_array(std::array::from_fn(|axis| {
+            if corner & (1 << axis) == 0 {
+                bounds.min[axis]
+            } else {
+                bounds.max[axis]
+            }
+        }));
+        let clip = clip_from_world * point.extend(1.0);
+        if !clip.is_finite() || clip.w <= f32::EPSILON {
+            return f32::INFINITY;
+        }
+        let projected = clip.truncate().truncate() / clip.w;
+        minimum = minimum.min(projected);
+        maximum = maximum.max(projected);
+    }
+    Vec2::ZERO.clamp(minimum, maximum).length_squared()
+}
+
+fn rank_frontier(candidates: &mut Vec<Candidate>, selected: &mut HashSet<HlodNode>) {
+    // Coarseness breaks ownership ties inside one branch. It does not order
+    // acquisition of spatially independent regions.
+    candidates.sort_unstable_by_key(|candidate| {
+        (std::cmp::Reverse(candidate.node.level()), candidate.node)
+    });
+    selected.clear();
+    candidates.retain(|candidate| {
+        let mut parent = candidate.node.parent();
+        while let Some(ancestor) = parent {
+            if selected.contains(&ancestor) {
+                return false;
+            }
+            parent = ancestor.parent();
+        }
+        selected.insert(candidate.node)
+    });
+    candidates.sort_unstable_by(|left, right| {
+        (left.avoidable_rows == 0)
+            .cmp(&(right.avoidable_rows == 0))
+            .then_with(|| {
+                if left.avoidable_rows == 0 || right.avoidable_rows == 0 {
+                    return std::cmp::Ordering::Equal;
+                }
+                left.center_distance
+                    .total_cmp(&right.center_distance)
+                    .then_with(|| right.avoidable_rows.cmp(&left.avoidable_rows))
+            })
+            .then_with(|| {
+                left.distance
+                    .partial_cmp(&right.distance)
+                    .expect("finite catalogue distance")
+            })
+            .then_with(|| left.node.cmp(&right.node))
+    });
+}
+
+fn load(
+    vfs: &Vfs,
+    source: &PlacementPages,
+    geometry: mundus_vfs::ResourceFingerprint,
+    account: &Account,
+) -> Result<Option<Catalogue>, WorldError> {
+    let Some(bytes) = VisualForestCatalogue::bytes(vfs)? else {
+        return Ok(None);
+    };
+    // The JSON and compact decoded catalogue can coexist until publication.
+    let peak = bytes.saturating_mul(8);
+    let Some(mut lease) = account.reserve_staged(0, peak, 0) else {
+        return Ok(None);
+    };
+    let Some(products) = VisualForestCatalogue::read(vfs, source, geometry, bytes)? else {
+        return Ok(None);
+    };
+    let index = CoverageIndex::new(products.regions().len(), |i| {
+        products.regions()[i].source_bounds()
+    });
+    let retained = products
+        .retained_bytes()
+        .saturating_add(index.retained_bytes());
+    if retained > peak {
+        return Err(WorldError::Invalid(
+            "visual forest catalogue exceeded its staging reservation".into(),
+        ));
+    }
+    lease.confirm_upload(retained, 0);
+    Ok(Some(Catalogue {
+        products: Arc::new(products),
+        index,
+        _lease: lease,
+    }))
+}
+
+pub(super) fn install(app: &mut App) {
+    app.add_systems(
+        PostUpdate,
+        acquire
+            .after(CameraUpdateSystems)
+            .after(VisibilitySystems::UpdateFrusta)
+            .before(crate::forest_discovery::dispatch::DispatchForestDiscovery)
+            .before(bevy::pbr::RequestStaticMeshPrimary)
+            .before(crate::stream::admit_packed_pages),
+    );
+}
+
+fn acquire(
+    owner: Option<Res<ForestTierStartup>>,
+    stream: Res<Stream>,
+    pilot: Res<Pilot>,
+    geometry: Res<MeshStream>,
+    camera: Query<(&Camera, &GlobalTransform, &Frustum), With<MainEye>>,
+    mut products: ResMut<VisualForestProducts>,
+) {
+    let Some(owner) = owner else { return };
+    let Some(source) = owner
+        .request_scope(&stream)
+        .filter(|scope| scope.source.space().id == pilot.space)
+    else {
+        products.early = EarlyColors::default();
+        return;
+    };
+    let (Some(geometry_manifest), Some(bands), Ok((view, transform, frustum))) = (
+        geometry.forest_geometry_manifest(),
+        owner.request_distance_bands(&stream),
+        camera.single(),
+    ) else {
+        return;
+    };
+    if !view.is_active {
+        return;
+    }
+    let scope = ForestTierScope {
+        room: source.room,
+        authority: source.authority,
+        request: source.request,
+        geometry_manifest,
+    };
+    let products = &mut *products;
+    if products
+        .early
+        .prepare(&source.source, &owner.vfs, scope, &products.account)
+        .is_none()
+    {
+        return;
+    }
+    // Enter the same scope used by ordinary plans. A later tier plan can
+    // immediately consume this mesh if its canonical membership matches.
+    products.enter_scope(scope, &source.source, None);
+    let now = Instant::now();
+    products.early.choose(
+        transform,
+        view.clip_from_view(),
+        frustum,
+        bands,
+        now,
+        |cell| stream.can_avoid_forest_stock(&pilot.space, scope.room, cell),
+    );
+    let canonical = {
+        let mut awaiting = products.early.awaiting_canonical(now).peekable();
+        awaiting
+            .peek()
+            .and_then(|_| owner.current_window(&stream))
+            .and_then(|window| {
+                window.with_current(&stream, |tiers| {
+                    awaiting
+                        .filter(|node| {
+                            tiers
+                                .plans
+                                .get(node)
+                                .is_some_and(|plan| products.ready_for(plan).is_some())
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default()
+    };
+    for node in canonical {
+        products.early.advance(node, ColorLeadStage::Canonical);
+    }
+    let limit = AsyncComputeTaskPool::get().thread_num().div_ceil(2).max(1);
+    let free = limit.saturating_sub(products.workers.len() + products.uploads.len());
+    if free == 0 || !products.account.allows_growth() {
+        return;
+    }
+    let Load::Ready(catalogue) = &products.early.load else {
+        return;
+    };
+    let pool = IoTaskPool::get();
+    for candidate in products
+        .early
+        .candidates
+        .iter()
+        .copied()
+        .filter(|candidate| {
+            let node = &candidate.node;
+            !products.workers.contains_key(node)
+                && !products.uploads.contains_key(node)
+                && !products.ready.contains_key(node)
+                && !products.unavailable.contains(node)
+                && !products.retry.contains_key(node)
+        })
+        .take(free)
+        .collect::<Vec<_>>()
+    {
+        let Candidate {
+            node,
+            distance,
+            avoidable_rows,
+            center_distance,
+        } = candidate;
+        let regions = catalogue.products.clone();
+        let Some(region) = regions.region(node) else {
+            continue;
+        };
+        let retained = products
+            .residents
+            .contains_key(&(node, region.fingerprint()));
+        debug!(
+            ?node,
+            ?distance,
+            avoidable_rows,
+            center_distance,
+            retained,
+            "early visual forest product admitted"
+        );
+        let vfs = owner.vfs.clone();
+        let account = products.account.clone();
+        let authority = products.authority.clone();
+        products
+            .early
+            .leads
+            .entry(node)
+            .or_insert_with(|| ColorLeadProgress::new(now));
+        products.workers.insert(
+            node,
+            Worker {
+                authority: authority.clone(),
+                task: pool.spawn(async move {
+                    if !authority.current() {
+                        return Ok(Preparation::Deferred(RetryCause::Cooldown));
+                    }
+                    let region = regions.region(node).expect("selected catalogue region");
+                    prepare(region, &vfs, scope.request, &account, retained)
+                }),
+            },
+        );
+    }
+}
+
+fn prepare(
+    region: &VisualForestRegion,
+    vfs: &Vfs,
+    request: HlodRequest,
+    account: &Account,
+    retained: bool,
+) -> Result<Preparation, WorldError> {
+    let identity = region.fingerprint();
+    let coverage = Coverage {
+        request,
+        membership: region.membership(),
+    };
+    let draws: Arc<[usize]> = region.draws().into();
+    let source_rows = region.source_rows();
+    if retained {
+        return Ok(Preparation::Resident {
+            coverage,
+            identity,
+            draws,
+            source_rows,
+        });
+    }
+    let bytes = region.byte_len();
+    let host_peak = bytes.saturating_mul(4);
+    let Some(mut cpu) = account.reserve_staged(0, host_peak, 0) else {
+        return Ok(Preparation::Deferred(RetryCause::Capacity(WorkCharge {
+            gpu_bytes: 0,
+            host_peak,
+        })));
+    };
+    let started = Instant::now();
+    let mesh = region.read_mesh(vfs, bytes)?;
+    debug!(node = ?region.node(), bytes, elapsed = ?started.elapsed(), "early visual forest mesh read");
+    let vertices = u32::try_from(mesh.geometry.vertices.len())
+        .map_err(|_| WorldError::Invalid("visual forest vertex count exceeds u32".into()))?;
+    let index_count = u32::try_from(mesh.geometry.indices.len())
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or_else(|| WorldError::Invalid("invalid visual forest index count".into()))?;
+    let bytes = mesh_bytes(vertices, index_count);
+    if bytes > host_peak {
+        return Err(WorldError::Invalid(
+            "visual forest mesh exceeded its CPU lease".into(),
+        ));
+    }
+    let upload_peak = bytes.saturating_mul(2);
+    let Some(gpu) = account.reserve_staged(bytes, upload_peak, bytes) else {
+        return Ok(Preparation::Deferred(RetryCause::Capacity(WorkCharge {
+            gpu_bytes: bytes,
+            host_peak: host_peak.saturating_add(upload_peak),
+        })));
+    };
+    let data = Metadata {
+        node: region.node(),
+        origin: mesh.origin,
+        bounds: mesh.bounds,
+        identity,
+        draws,
+        source_rows,
+        index_count,
+        vertices,
+    };
+    let mesh = render_mesh(mesh);
+    cpu.confirm_upload(bytes, 0);
+    Ok(Preparation::Ready {
+        coverage,
+        data,
+        mesh,
+        cpu,
+        gpu,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearby_eligible_product_leads_unrelated_coarser_work() {
+        let far = HlodNode::new(HlodLevel::Cell1024, [3, 0]).unwrap();
+        let near = HlodNode::new(HlodLevel::Cell512, [2, 1]).unwrap();
+        let redundant = near.children().unwrap()[0];
+        let mut candidates = vec![
+            candidate(far, 4500.0, 0, 0.0),
+            candidate(redundant, 2100.0, 0, 0.0),
+            candidate(near, 2200.0, 0, 0.0),
+        ];
+        let mut selected = HashSet::new();
+        rank_frontier(&mut candidates, &mut selected);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.node)
+                .collect::<Vec<_>>(),
+            vec![near, far]
+        );
+        assert!(!selected.contains(&redundant));
+    }
+    #[test]
+    fn useful_primary_cohorts_lead_pages_that_still_need_stock() {
+        let near_mandatory = HlodNode::new(HlodLevel::Cell256, [3, 0]).unwrap();
+        let off_center = HlodNode::new(HlodLevel::Cell512, [3, 1]).unwrap();
+        let centered = HlodNode::new(HlodLevel::Cell512, [3, 2]).unwrap();
+        let centered_small = HlodNode::new(HlodLevel::Cell512, [3, 3]).unwrap();
+        let mut candidates = vec![
+            candidate(near_mandatory, 650.0, 0, 0.0),
+            candidate(off_center, 1800.0, 2400, 0.9),
+            candidate(centered, 2200.0, 1200, 0.01),
+            candidate(centered_small, 2100.0, 80, 0.01),
+        ];
+        let mut selected = HashSet::new();
+        rank_frontier(&mut candidates, &mut selected);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.node)
+                .collect::<Vec<_>>(),
+            vec![centered, centered_small, off_center, near_mandatory],
+        );
+    }
+
+    #[test]
+    fn regions_that_both_cover_the_view_center_rank_by_avoidable_rows() {
+        let small = HlodNode::new(HlodLevel::Cell256, [1, 0]).unwrap();
+        let useful = HlodNode::new(HlodLevel::Cell512, [2, 0]).unwrap();
+        let small_distance = center_distance(
+            Mat4::IDENTITY,
+            Bounds {
+                min: [-0.03, -0.03, 0.0],
+                max: [0.03, 0.03, 0.5],
+            },
+        );
+        let useful_distance = center_distance(
+            Mat4::IDENTITY,
+            Bounds {
+                min: [-0.02, -0.10, 0.0],
+                max: [0.40, 0.40, 0.5],
+            },
+        );
+        let mut candidates = vec![
+            candidate(small, 1600.0, 4, small_distance),
+            candidate(useful, 2100.0, 4900, useful_distance),
+        ];
+        rank_frontier(&mut candidates, &mut HashSet::new());
+        assert_eq!(candidates[0].node, useful);
+        assert_eq!(
+            center_distance(
+                Mat4::IDENTITY,
+                Bounds {
+                    min: [0.5, -0.1, 0.0],
+                    max: [0.7, 0.1, 0.5],
+                }
+            ),
+            0.25
+        );
+    }
+
+    fn candidate(
+        node: HlodNode,
+        distance: f64,
+        avoidable_rows: u64,
+        center_distance: f32,
+    ) -> Candidate {
+        Candidate {
+            node,
+            distance: HlodDistance::from_meters(distance).unwrap(),
+            avoidable_rows,
+            center_distance,
+        }
+    }
+}

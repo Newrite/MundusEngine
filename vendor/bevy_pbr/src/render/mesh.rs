@@ -43,7 +43,7 @@ pub use static_instances::{
     StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
     StaticMeshBacking, StaticMeshPagePool, StaticMeshPageRef,
     StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
-    StaticMeshCutScope, StaticMeshPrimaryCut,
+    StaticMeshCutScope, StaticMeshPrimaryCut, StaticMeshRegionalDonor,
     StaticMeshCoverageSlab, StaticMeshCoverageBasis, StaticMeshCanonicalRun, StaticMeshCanonicalRows,
     StaticMeshRegionalBinding,
     StaticMeshStockRoster, StaticMeshStockCoverage, StaticMeshSubmittedCover, StaticMeshPromotionCoverage, StaticMeshPromotionCandidate, StaticMeshPromotionPreparation, StaticMeshPrimarySteady, StaticMeshPrimaryWork,

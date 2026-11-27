@@ -394,7 +394,7 @@ impl Plugin for PbrPlugin {
                 ExtractSchedule,
                 (
                     extract_lights,
-                    extract_directional_shadow_warmups,
+                    clear_directional_shadow_warmups.before(MaterialExtractionSystems),
                     extract_ambient_light_resource,
                     extract_ambient_light,
                     extract_shadow_filtering_method,

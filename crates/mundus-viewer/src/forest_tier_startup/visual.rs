@@ -6,7 +6,7 @@ use std::{
     ops::Bound::{Excluded, Unbounded},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -34,7 +34,7 @@ use bevy::{
 use mundus_cook::hlod::forest_visual::{VisualForestInput, encode_product};
 use mundus_vfs::Vfs;
 use mundus_world::{
-    Bounds, WorldError,
+    Bounds, PlacementPages, WorldError,
     hlod::{
         HlodLevel, HlodNode, HlodRequest,
         forest_geometry::ForestGeometry,
@@ -46,9 +46,12 @@ use mundus_world::{
     },
 };
 
+mod catalogue;
+
 use super::CurrentForestTiers;
 use crate::{
     forest_spatial::ForestTierScope,
+    forest_view::frontier::ForestPreparationIntent,
     frame_budget::FrameBudget,
     geometry::{
         MeshStream, NATIVE_RECLAIM_PROBES_PER_EXTRACT, NativeMeshBacking, native_mesh_backing,
@@ -60,6 +63,10 @@ use crate::{
 
 const VERTEX_BYTES: u64 = size_of::<[f32; 10]>() as u64;
 const RETRY_DELAY: Duration = Duration::from_millis(250);
+// Leave the existing hard fallback unchanged. Pending work must report
+// forward progress within a shorter interval to continue deferring stock.
+const MAX_COARSE_COLOR_LEAD: Duration = Duration::from_millis(250);
+const COLOR_LEAD_PROGRESS_WINDOW: Duration = Duration::from_millis(100);
 type ProductKey = (HlodNode, [u8; 32]);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -120,6 +127,9 @@ pub(crate) struct VisualForestProducts {
     wanted: HashSet<HlodNode>,
     selected: HashSet<HlodNode>,
     workers: BTreeMap<HlodNode, Worker>,
+    planned_source: Weak<PlacementPages>,
+    early: catalogue::EarlyColors,
+    stock_leads: BTreeMap<HlodNode, CoarseColorLead>,
     uploads: BTreeMap<HlodNode, Upload>,
     ready: BTreeMap<HlodNode, Arc<ReadyProduct>>,
     residents: BTreeMap<ProductKey, Resident>,
@@ -204,6 +214,64 @@ impl Retry {
     }
 }
 
+/// Authenticated donor membership available before ordinary render preparation.
+/// This is a planning input. It cannot satisfy any rendering pass's readiness.
+pub(crate) struct PlannedForestColor {
+    slab: Arc<NodeTierSlab>,
+}
+
+impl PlannedForestColor {
+    pub(crate) fn slab(&self) -> &Arc<NodeTierSlab> {
+        &self.slab
+    }
+}
+
+struct CoarseColorLead {
+    cells: BTreeMap<[i128; 2], PlannedForestColor>,
+    progress: ColorLeadProgress,
+    current: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ColorLeadStage {
+    Preparing,
+    Uploading,
+    Ready,
+    Canonical,
+    Nominated,
+}
+
+struct ColorLeadProgress {
+    started: Instant,
+    advanced: Instant,
+    stage: ColorLeadStage,
+    rejected: bool,
+}
+
+impl ColorLeadProgress {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            advanced: now,
+            stage: ColorLeadStage::Preparing,
+            rejected: false,
+        }
+    }
+
+    fn current(&self, now: Instant) -> bool {
+        !self.rejected
+            && now.duration_since(self.started) < MAX_COARSE_COLOR_LEAD
+            && now.duration_since(self.advanced) < COLOR_LEAD_PROGRESS_WINDOW
+    }
+
+    fn advance(&mut self, stage: ColorLeadStage, now: Instant) {
+        if stage > self.stage && self.current(now) {
+            self.stage = stage;
+            self.advanced = now;
+        }
+    }
+}
+
 struct Worker {
     authority: Authority,
     task: Task<Result<Preparation, WorldError>>,
@@ -281,6 +349,9 @@ pub(crate) fn install(app: &mut App) {
         wanted: HashSet::new(),
         selected: HashSet::new(),
         workers: BTreeMap::new(),
+        planned_source: Weak::new(),
+        early: catalogue::EarlyColors::default(),
+        stock_leads: BTreeMap::new(),
         uploads: BTreeMap::new(),
         ready: BTreeMap::new(),
         residents: BTreeMap::new(),
@@ -294,7 +365,12 @@ pub(crate) fn install(app: &mut App) {
         progress_revision: 0,
         native_reclaim: NativeReclaim::default(),
     })
-    .add_systems(PostUpdate, poll.before(AssetEventSystems));
+    .add_systems(PostUpdate, poll.before(AssetEventSystems))
+    .add_systems(
+        PostUpdate,
+        crate::stream::admit_packed_pages.after(bevy::pbr::RequestStaticMeshPrimary),
+    );
+    catalogue::install(app);
     app.sub_app_mut(RenderApp).add_systems(
         ExtractSchedule,
         observe_uploads
@@ -304,7 +380,13 @@ pub(crate) fn install(app: &mut App) {
 }
 
 impl VisualForestProducts {
-    pub(crate) fn clear_demand(&mut self) {
+    pub(crate) fn retain_scope(&mut self, scope: Option<ForestTierScope>) {
+        if self.scope != scope {
+            self.clear_demand();
+        }
+    }
+
+    fn clear_demand(&mut self) {
         if self.scope.take().is_some() {
             self.authority.live.store(false, Ordering::Release);
             self.ready.clear();
@@ -312,7 +394,75 @@ impl VisualForestProducts {
             self.retry.clear();
             self.wanted.clear();
             self.selected.clear();
+            self.planned_source = Weak::new();
+            self.stock_leads.clear();
         }
+    }
+
+    fn enter_scope(
+        &mut self,
+        scope: ForestTierScope,
+        source: &Arc<PlacementPages>,
+        editor_sequence: Option<&Arc<AtomicU64>>,
+    ) {
+        if self.scope == Some(scope) && self.planned_source.as_ptr() == Arc::as_ptr(source) {
+            return;
+        }
+        self.clear_demand();
+        self.scope = Some(scope);
+        self.planned_source = Arc::downgrade(source);
+        self.authority = Authority {
+            live: Arc::new(AtomicBool::new(true)),
+            editor: editor_sequence.map(|sequence| (sequence.clone(), scope.request.sequence)),
+        };
+    }
+
+    pub(crate) fn early_canonical_request(
+        &self,
+        scope: &super::ForestTierRequestScope,
+        now: Instant,
+        needs: impl Fn(HlodNode, Bounds) -> bool,
+    ) -> Option<super::ForestTierRequest> {
+        if !self.authority.current() || self.authority.editor.is_some() {
+            return None;
+        }
+        self.early.canonical_request(scope, now, needs, |node| {
+            if self.ready(node).is_some() {
+                Some(ColorLeadStage::Ready)
+            } else if self.uploads.contains_key(&node) {
+                Some(ColorLeadStage::Uploading)
+            } else if self.workers.contains_key(&node) {
+                Some(ColorLeadStage::Preparing)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// A current stock-independent application cut has installed this model.
+    /// Publication has its own physical receipt. Nomination only extends the
+    /// existing planning lead while the extraction transaction progresses.
+    pub(crate) fn nominate_early_color(&mut self, node: HlodNode) {
+        if let Some(rows) = self.ready(node).map(|product| product.source_rows) {
+            self.note_color_lead_progress(node, u64::from(rows), ColorLeadStage::Nominated);
+        }
+    }
+
+    pub(crate) fn early_color_stock(
+        &self,
+        room: Entity,
+        source: &PlacementPages,
+        cell: [i128; 2],
+        now: Instant,
+    ) -> Option<&mundus_cook::hlod::forest_visual::catalogue::VisualForestCell> {
+        if !self.authority.current() || self.authority.editor.is_some() {
+            return None;
+        }
+        self.early.cell(room, source, cell, now, |node| {
+            self.workers.contains_key(&node)
+                || self.uploads.contains_key(&node)
+                || self.ready(node).is_some()
+        })
     }
 
     pub(crate) fn ready(&self, node: HlodNode) -> Option<&Arc<ReadyProduct>> {
@@ -347,7 +497,7 @@ impl VisualForestProducts {
     pub(crate) fn set_demand(
         &mut self,
         tiers: &CurrentForestTiers<'_>,
-        nodes: impl IntoIterator<Item = HlodNode>,
+        nodes: impl IntoIterator<Item = (ForestPreparationIntent, HlodNode)>,
     ) {
         self.wanted.clear();
         let scope = ForestTierScope {
@@ -356,23 +506,18 @@ impl VisualForestProducts {
             request: tiers.request,
             geometry_manifest: tiers.geometry_manifest,
         };
-        if self.scope != Some(scope) {
-            self.clear_demand();
-            self.scope = Some(scope);
-            self.authority = Authority {
-                live: Arc::new(AtomicBool::new(true)),
-                editor: tiers
-                    .editor_sequence
-                    .map(|sequence| (sequence.clone(), tiers.request.sequence)),
-            };
-        }
+        self.enter_scope(scope, tiers.source, tiers.editor_sequence);
         let now = Instant::now();
         let pool = AsyncComputeTaskPool::get();
         let admitted = pool.thread_num().div_ceil(2).max(1);
         let mut growth = None;
-        for node in nodes {
+        for (intent, node) in nodes {
             if node.level() == HlodLevel::Cell128 || !self.wanted.insert(node) {
                 continue;
+            }
+            let current = intent == ForestPreparationIntent::Current;
+            if let Some(lead) = self.stock_leads.get_mut(&node) {
+                lead.current = current;
             }
             let Some(plan) = tiers.plans.get(&node) else {
                 continue;
@@ -414,6 +559,26 @@ impl VisualForestProducts {
                 })
                 .collect();
             let Some(slabs) = slabs else { continue };
+            // The tier closure was authenticated against this exact packed source.
+            // Each slab retains the canonical donor population for a mixed cell.
+            // The v1 page payload determines its own shard/ordinal split.
+            self.stock_leads.entry(node).or_insert_with(|| {
+                let cells = slabs
+                    .values()
+                    .filter(|slab| slab.receipt().rows != 0)
+                    .map(|slab| {
+                        (
+                            slab.receipt().cell,
+                            PlannedForestColor { slab: slab.clone() },
+                        )
+                    })
+                    .collect();
+                CoarseColorLead {
+                    cells,
+                    progress: ColorLeadProgress::new(now),
+                    current,
+                }
+            });
             let input = Work {
                 plan: plan.clone(),
                 slabs,
@@ -433,9 +598,80 @@ impl VisualForestProducts {
                 },
             );
         }
+        self.stock_leads
+            .retain(|node, _| self.wanted.contains(node));
+    }
+
+    pub(crate) fn planned_color_stock(
+        &self,
+        room: Entity,
+        source: &PlacementPages,
+        cell: [i128; 2],
+        now: Instant,
+    ) -> Option<&PlannedForestColor> {
+        if self.scope.is_none_or(|scope| scope.room != room)
+            || !std::ptr::eq(source, self.planned_source.as_ptr())
+            || self.authority.editor.is_some()
+            || !self.authority.current()
+        {
+            return None;
+        }
+        self.color_lead_for_cell(cell, now)
+    }
+
+    fn color_lead_for_cell(&self, cell: [i128; 2], now: Instant) -> Option<&PlannedForestColor> {
+        let leaf = HlodNode::new(HlodLevel::Cell256, cell).ok()?;
+        let parent = leaf.parent();
+        [parent.and_then(HlodNode::parent), parent, Some(leaf)]
+            .into_iter()
+            .flatten()
+            .filter_map(|node| {
+                let lead = self.stock_leads.get(&node)?;
+                self.leads_stock(node, lead, now).then_some(())?;
+                Some((lead.progress.stage, lead.cells.get(&cell)?))
+            })
+            .max_by_key(|(stage, _)| *stage)
+            .map(|(_, plan)| plan)
+    }
+
+    fn leads_stock(&self, node: HlodNode, lead: &CoarseColorLead, now: Instant) -> bool {
+        lead.current
+            && lead.progress.current(now)
+            && !lead.cells.is_empty()
+            && (self.workers.contains_key(&node)
+                || self.uploads.contains_key(&node)
+                || self.ready(node).is_some())
+    }
+
+    fn note_color_lead_progress(
+        &mut self,
+        node: HlodNode,
+        actual_rows: u64,
+        stage: ColorLeadStage,
+    ) {
+        self.early.advance(node, stage);
+        let Some(lead) = self.stock_leads.get_mut(&node) else {
+            return;
+        };
+        let planned_rows: u64 = lead
+            .cells
+            .values()
+            .map(|plan| u64::from(plan.slab().receipt().rows))
+            .sum();
+        // A product can opt out of drawing an ineligible donor. Such a product
+        // can continue preparing, but cannot delay this full-slab donor group.
+        if actual_rows != planned_rows {
+            lead.progress.rejected = true;
+        } else {
+            lead.progress.advance(stage, Instant::now());
+        }
     }
 
     fn defer(&mut self, node: HlodNode, cause: RetryCause) {
+        self.early.reject(node);
+        if let Some(lead) = self.stock_leads.get_mut(&node) {
+            lead.progress.rejected = true;
+        }
         let now = Instant::now();
         let retry = self.retry.entry(node).or_insert(Retry {
             after: now,
@@ -490,6 +726,11 @@ impl VisualForestProducts {
                     let (mesh, backing) = (resident.mesh.clone(), resident.backing_live.clone());
                     self.offer(node, coverage, authority, data, mesh, backing);
                 } else {
+                    self.note_color_lead_progress(
+                        node,
+                        u64::from(data.source_rows),
+                        ColorLeadStage::Uploading,
+                    );
                     let mesh = meshes.add(mesh);
                     self.uploads.insert(
                         node,
@@ -583,6 +824,7 @@ impl VisualForestProducts {
         mesh: Handle<Mesh>,
         backing_live: Arc<AtomicBool>,
     ) {
+        self.note_color_lead_progress(node, u64::from(data.source_rows), ColorLeadStage::Ready);
         self.ready.insert(
             node,
             Arc::new(ReadyProduct {
@@ -631,7 +873,7 @@ impl VisualForestProducts {
             BackingUse::Dormant
         } else if self.selected.contains(&node) {
             BackingUse::Selected
-        } else if self.wanted.contains(&node) {
+        } else if self.wanted.contains(&node) || self.early.selected(node) {
             BackingUse::Wanted
         } else {
             BackingUse::Dormant
@@ -1141,6 +1383,71 @@ fn observe_uploads(
 mod tests {
     use super::*;
     use bevy::render::{mesh::allocator::MeshBacking, render_resource::BufferId};
+
+    #[test]
+    fn regional_plan_lead_expires_without_forward_progress() {
+        let start = Instant::now();
+        let mut lead = ColorLeadProgress::new(start);
+        let halfway = COLOR_LEAD_PROGRESS_WINDOW / 2;
+        assert!(lead.current(start + halfway));
+        lead.advance(ColorLeadStage::Preparing, start + halfway);
+        assert!(!lead.current(start + COLOR_LEAD_PROGRESS_WINDOW));
+    }
+
+    #[test]
+    fn a_regional_plan_extends_only_on_forward_progress_and_has_a_hard_deadline() {
+        let start = Instant::now();
+        let mut lead = ColorLeadProgress::new(start);
+        let step = COLOR_LEAD_PROGRESS_WINDOW / 2;
+        lead.advance(ColorLeadStage::Uploading, start + step);
+        assert!(lead.current(start + COLOR_LEAD_PROGRESS_WINDOW));
+        lead.advance(ColorLeadStage::Ready, start + COLOR_LEAD_PROGRESS_WINDOW);
+        assert!(lead.current(start + COLOR_LEAD_PROGRESS_WINDOW + step));
+        lead.advance(
+            ColorLeadStage::Preparing,
+            start + COLOR_LEAD_PROGRESS_WINDOW + step,
+        );
+        assert!(!lead.current(start + COLOR_LEAD_PROGRESS_WINDOW * 2));
+
+        let mut lead = ColorLeadProgress::new(start);
+        let before_stall = COLOR_LEAD_PROGRESS_WINDOW - Duration::from_millis(5);
+        lead.advance(ColorLeadStage::Uploading, start + before_stall);
+        lead.advance(ColorLeadStage::Ready, start + before_stall * 2);
+        assert!(lead.current(start + MAX_COARSE_COLOR_LEAD - Duration::from_millis(1)));
+        assert!(!lead.current(start + MAX_COARSE_COLOR_LEAD));
+    }
+
+    #[test]
+    fn an_authenticated_tier_and_cut_nomination_continue_the_existing_hold() {
+        let start = Instant::now();
+        let mut lead = ColorLeadProgress::new(start);
+        let at = |ms| start + Duration::from_millis(ms);
+        lead.advance(ColorLeadStage::Ready, at(14));
+        lead.advance(ColorLeadStage::Canonical, at(82));
+        lead.advance(ColorLeadStage::Nominated, at(105));
+        assert!(lead.current(at(130)));
+        lead.advance(ColorLeadStage::Nominated, at(180));
+        assert!(!lead.current(at(205)));
+        lead.advance(ColorLeadStage::Nominated, at(220));
+        assert!(!lead.current(at(221)));
+    }
+
+    #[test]
+    fn rejected_or_late_regional_work_cannot_restart_a_stock_hold() {
+        let start = Instant::now();
+        let mut lead = ColorLeadProgress::new(start);
+        let late = start + COLOR_LEAD_PROGRESS_WINDOW;
+        lead.advance(ColorLeadStage::Uploading, late);
+        assert!(!lead.current(late));
+        assert!(lead.stage == ColorLeadStage::Preparing);
+
+        let mut lead = ColorLeadProgress::new(start);
+        lead.rejected = true;
+        let halfway = start + COLOR_LEAD_PROGRESS_WINDOW / 2;
+        lead.advance(ColorLeadStage::Ready, halfway);
+        assert!(!lead.current(halfway));
+        assert!(lead.stage == ColorLeadStage::Preparing);
+    }
 
     #[test]
     fn denied_visual_work_waits_for_both_geometry_and_peak_host_capacity() {

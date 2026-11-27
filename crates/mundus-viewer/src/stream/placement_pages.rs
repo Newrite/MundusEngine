@@ -16,7 +16,12 @@ use std::{
     },
 };
 
-use crate::frame_budget::FrameBudget;
+use super::forest_source::PackedForestCoverage;
+use crate::{
+    forest_tier_startup::{regional::{CanopyStockCoverage, RegionalCanopies}, visual::VisualForestProducts},
+    forest_view::runtime::RegionalDonorCoverage,
+    frame_budget::FrameBudget,
+};
 use bevy::tasks::{AsyncComputeTaskPool, TaskPool};
 use mundus_world::Bounds;
 
@@ -534,6 +539,7 @@ pub(super) struct PageRoom {
     pub(super) main_ready_once: bool,
     shadow_revision: Arc<AtomicU64>,
     regional_color: BTreeSet<[i128; 2]>,
+    regional_donors: BTreeMap<[i128; 2], RegionalDonorCoverage>,
     demand: Option<PageDemand>,
     receipts: Option<Box<receipts::Cut>>,
     logged_coverage: bool,
@@ -555,6 +561,33 @@ struct PageDemand {
     pending_sun: Vec<usize>,
     pending_lights: Vec<usize>,
     ranked: Vec<usize>,
+    donors: Vec<DonorDemand>,
+    canopy: Option<PrimaryCanopyDemand>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DonorDemand {
+    main_color: bool,
+    main_c3: bool,
+    independent: bool,
+}
+
+pub(super) struct PrimaryCanopyDemand {
+    pub(super) before_c3_far: f32,
+    pub(super) coverage: Option<CanopyStockCoverage>,
+}
+
+impl PageDemand {
+    fn donor_stock_needed(
+        &self,
+        index: usize,
+        id: PlacementPageId,
+        omission: &PackedForestCoverage,
+    ) -> bool {
+        let need = self.donors[index];
+        need.independent || need.main_c3 && self.canopy.as_ref().and_then(|canopy| canopy.coverage.as_ref())
+            .is_none_or(|coverage| !coverage.covers_bases(id, omission.donor_bases()))
+    }
 }
 
 #[derive(Default)]
@@ -580,8 +613,10 @@ impl<'a> RegionalStock<'a> {
         self.0.shadow_revision.load(Ordering::Acquire)
     }
 
-    pub(crate) fn page(&self, id: PlacementPageId) -> Option<Entity> {
-        Some(self.0.current_forest_page(id)?.draws.root)
+    pub(crate) fn roots(&self, id: PlacementPageId) -> [Option<Entity>; 2] {
+        self.0.current_forest_page(id).map_or([None, None], |page| {
+            [Some(page.draws.root), page.donor.as_ref().map(|donor| donor.draws.root)]
+        })
     }
 
     pub(crate) fn authored_roots(&self) -> BTreeMap<HlodNode, Bounds> {
@@ -603,13 +638,15 @@ impl<'a> RegionalStock<'a> {
     pub(crate) fn collect(
         &self,
         id: PlacementPageId,
+        root: Entity,
         includes_base: impl Fn(&str) -> bool,
         out: &mut Vec<Entity>,
     ) {
-        let Some(page) = self.0.resident.get(&id) else {
+        let Some(draws) = self.0.current_forest_page(id).and_then(|page| {
+            page.sections().find_map(|(draws, _)| (draws.root == root).then_some(draws))
+        }) else {
             return;
         };
-        let draws = &page.draws;
         let mut ownership = vec![(false, false); draws.assets.len()];
         for placement in &draws.mesh_placements {
             let flags = &mut ownership[placement.draw];
@@ -653,6 +690,8 @@ impl Stream {
 pub(super) struct PageDraws {
     pub draws: PlacementDraws,
     pub preparation: Preparation,
+    pub(super) donor: Option<DonorSection>,
+    pub(super) omission: Option<PackedForestCoverage>,
     authored_ordinals: Option<Arc<[usize]>>,
     revision: u64,
     shadow_lease: OnceLock<Arc<CookedShadowLease>>,
@@ -661,7 +700,35 @@ pub(super) struct PageDraws {
     _shadow_owner: Option<CookedShadowLease>,
 }
 
+pub(super) struct DonorSection {
+    pub(super) draws: PlacementDraws,
+    pub(super) preparation: Preparation,
+    pub(super) protected_by: Option<std::num::NonZeroU64>,
+}
+
 impl PageDraws {
+    pub(super) fn sections(&self) -> impl Iterator<Item = (&PlacementDraws, Preparation)> {
+        std::iter::once((&self.draws, self.preparation)).chain(
+            self.donor.iter().map(|donor| (&donor.draws, donor.preparation)),
+        )
+    }
+
+    pub(super) fn sections_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&mut PlacementDraws, &mut Preparation)> {
+        std::iter::once((&mut self.draws, &mut self.preparation)).chain(
+            self.donor.iter_mut().map(|donor| (&mut donor.draws, &mut donor.preparation)),
+        )
+    }
+
+    pub(super) fn forest_section(&self) -> Option<(&PlacementDraws, Preparation)> {
+        if self.omission.is_some() {
+            self.donor.as_ref().map(|donor| (&donor.draws, donor.preparation))
+        } else {
+            Some((&self.draws, self.preparation))
+        }
+    }
+
     pub(super) fn assign(&mut self, view: RoomView, reactivated: bool) -> bool {
         let changed = self.preparation.assign(view, reactivated);
         if changed {
@@ -703,8 +770,23 @@ enum PreparedPage {
 }
 
 enum PageOwner {
-    Packed(Weak<PlacementPages>),
+    Packed {
+        source: Weak<PlacementPages>,
+        section: PackedPublication,
+    },
     Authoring(Arc<[usize]>),
+}
+
+enum PackedPublication {
+    Whole,
+    Residual(PackedForestCoverage),
+    Donors,
+}
+
+enum PackedPreparation {
+    Whole,
+    Residual(PackedForestCoverage),
+    Donors(PackedForestCoverage),
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -721,7 +803,11 @@ struct PageRequest {
 }
 
 enum PageInput {
-    Packed(Arc<PlacementPages>),
+    Packed {
+        source: Arc<PlacementPages>,
+        section: PackedPreparation,
+        anchor: Option<Entity>,
+    },
     Authoring {
         rows: Vec<Placement>,
         ordinals: Arc<[usize]>,
@@ -961,6 +1047,7 @@ impl PageRoom {
             main_ready_once: false,
             shadow_revision: Arc::new(AtomicU64::new(0)),
             regional_color: BTreeSet::new(),
+            regional_donors: BTreeMap::new(),
             demand: None,
             receipts: None,
             logged_coverage: false,
@@ -988,6 +1075,8 @@ impl PageRoom {
                     let descriptor = self.source.descriptor(index);
                     self.resident.get(&descriptor.id).is_some_and(|page| {
                         page.revision == descriptor.revision
+                            && (page.omission.is_none()
+                                || page.donor.as_ref().is_some_and(|donor| donor.preparation.ready()))
                             && matches!(page.preparation, Preparation::Ready(view) if Some(view) == room.view())
                     })
                 },
@@ -995,7 +1084,7 @@ impl PageRoom {
     }
 
     pub(super) fn draws(&self) -> impl Iterator<Item = &PlacementDraws> {
-        self.resident.values().map(|page| &page.draws)
+        self.resident.values().flat_map(|page| page.sections().map(|(draws, _)| draws))
     }
 
     pub(super) fn set_regional_color(&mut self, cells: BTreeSet<[i128; 2]>) {
@@ -1005,6 +1094,64 @@ impl PageRoom {
         }
     }
 
+    pub(super) fn set_regional_donors(
+        &mut self,
+        grants: BTreeMap<[i128; 2], RegionalDonorCoverage>,
+    ) {
+        if self.regional_donors != grants {
+            self.regional_donors = grants;
+            self.demand = None;
+        }
+    }
+
+    fn published_grant(
+        &self,
+        id: PlacementPageId,
+        omission: &PackedForestCoverage,
+    ) -> Option<&RegionalDonorCoverage> {
+        let identity = omission.visual_identity()?;
+        self.regional_donors.get(&id.cell).filter(|grant| {
+            grant.coverage.visual_identity() == Some(identity) && grant.packet.coverage_frame().is_some()
+        })
+    }
+
+    fn covers_donors(&self, index: usize, page: &PageDraws) -> bool {
+        let Some(omission) = &page.omission else { return true };
+        if page.donor.as_ref().is_some_and(|donor| donor.preparation.ready()) {
+            return true;
+        }
+        self.can_omit_donors(index, omission)
+    }
+
+    fn can_omit_donors(&self, index: usize, omission: &PackedForestCoverage) -> bool {
+        let Some(demand) = &self.demand else { return false };
+        let id = self.source.descriptor(index).id;
+        let need = demand.donors[index];
+        !demand.donor_stock_needed(index, id, omission)
+            && if need.main_color || !need.main_c3 {
+                self.published_grant(id, omission).is_some_and(|grant| !grant.stock_needed)
+            } else {
+                true
+            }
+    }
+
+    pub(super) fn can_avoid_forest_stock(&self, cell: [i128; 2]) -> bool {
+        let (Some(source), Some(demand)) = (self.packed_source(), self.demand.as_ref()) else {
+            return false;
+        };
+        let pages = source.pages();
+        let first = pages.partition_point(|page| page.id.cell < cell);
+        pages[first..].iter().take_while(|page| page.id.cell == cell)
+            .enumerate().any(|(offset, page)| {
+                let need = demand.donors[first + offset];
+                need.main_color && !need.independent
+                    && self.resident.get(&page.id).is_none_or(|resident| {
+                        resident.omission.is_some() && resident.donor.is_none()
+                    })
+            })
+    }
+
+    #[cfg(test)]
     pub(super) fn demand(
         &mut self,
         space: &str,
@@ -1012,10 +1159,30 @@ impl PageRoom {
         attempted: Option<Pose>,
         settings: ViewSettings,
     ) -> bool {
+        self.demand_with_canopy(space, pose, attempted, settings, None)
+    }
+
+    pub(super) fn demand_with_canopy(
+        &mut self,
+        space: &str,
+        pose: Pose,
+        attempted: Option<Pose>,
+        settings: ViewSettings,
+        canopy: Option<PrimaryCanopyDemand>,
+    ) -> bool {
         let attempted = attempted.filter(|p| *p != pose);
         if !self.local_lights_changed
             && self.demand.as_ref().is_some_and(|d| {
                 d.pose == pose && d.attempted == attempted && d.settings == settings
+                    && match (&d.canopy, &canopy) {
+                        (Some(a), Some(b)) => a.before_c3_far == b.before_c3_far && match (&a.coverage, &b.coverage) {
+                            (Some(a), Some(b)) => a.same(b),
+                            (None, None) => true,
+                            _ => false,
+                        },
+                        (None, None) => true,
+                        _ => false,
+                    }
             })
         {
             return false;
@@ -1024,7 +1191,21 @@ impl PageRoom {
             proposed_sun: None,
             ..settings
         };
-        let select = |volume: &coverage::Volume| {
+        let mut donors = vec![DonorDemand::default(); self.source.len()];
+        let current_volume = coverage::Volume::new(pose, current, &self.local_lights.active);
+        let before_c3 = canopy.as_ref().map(|canopy| {
+            coverage::Volume::with_receiver_limit(
+                pose,
+                ViewSettings { mirror_height: None, ..current },
+                &[],
+                Some(MotionSunCoverage {
+                    receiver_far: canopy.before_c3_far,
+                    sample_cascade_far: canopy.before_c3_far,
+                }),
+            )
+        });
+        let packed = self.packed_source().is_some();
+        let mut select = |volume: &coverage::Volume, near: Option<&coverage::Volume>| {
             let mut indices = Vec::new();
             self.index.visit(
                 volume,
@@ -1032,22 +1213,27 @@ impl PageRoom {
                 |i| {
                     if self.needs_stock(i, volume) {
                         indices.push(i);
+                        if packed {
+                            let page = self.source.descriptor(i);
+                            let demand = &mut donors[i];
+                            demand.main_color |= volume.sees_main(page.bounds);
+                            if volume.needs_stock(page.bounds, true) {
+                                if near.is_some_and(|near| volume.main_c3_only(page.bounds, near)) {
+                                    demand.main_c3 = true;
+                                } else {
+                                    demand.independent = true;
+                                }
+                            }
+                        }
                     }
                     true
                 },
             );
             indices
         };
-        let current_volume = coverage::Volume::new(pose, current, &self.local_lights.active);
-        let required = select(&current_volume);
+        let required = select(&current_volume, before_c3.as_ref());
         let approaching = attempted
-            .map(|pose| {
-                select(&coverage::Volume::new(
-                    pose,
-                    current,
-                    &self.local_lights.active,
-                ))
-            })
+            .map(|pose| select(&coverage::Volume::new(pose, current, &self.local_lights.active), None))
             .unwrap_or_default();
         let mut pending_sun = Vec::new();
         if !settings.all
@@ -1061,6 +1247,9 @@ impl PageRoom {
                 &volume,
                 |index| self.source.descriptor(index).bounds,
                 |i| {
+                    if volume.needs_stock(self.source.descriptor(i).bounds, true) {
+                        donors[i].independent = true;
+                    }
                     if required.binary_search(&i).is_err() && self.needs_stock(i, &volume) {
                         pending_sun.push(i);
                     }
@@ -1088,6 +1277,7 @@ impl PageRoom {
                 &pending,
                 |i| self.source.descriptor(i).bounds,
                 |i| {
+                    donors[i].independent = true;
                     if required.binary_search(&i).is_err()
                         && approaching.binary_search(&i).is_err()
                         && pending_sun.binary_search(&i).is_err()
@@ -1157,12 +1347,14 @@ impl PageRoom {
             pending_sun,
             pending_lights,
             ranked,
+            donors,
+            canopy,
         });
         self.local_lights_changed = false;
         true
     }
 
-    fn model_reclaim_candidate(&mut self, pressure: u64) -> Option<(PlacementPageId, u64)> {
+    fn model_reclaim_candidate(&mut self, pressure: u64) -> Option<(ModelReclaimTarget, u64)> {
         let demand = self.demand.as_ref()?;
         if demand.settings.all {
             return None;
@@ -1174,13 +1366,28 @@ impl PageRoom {
                 .and_then(|id| self.resident.range((Excluded(id), Unbounded)).next())
                 .or_else(|| self.resident.first_key_value())?;
             self.reclaim_cursor = Some(id);
-            let bytes = page.draws.static_draws.reserved_bytes;
-            if bytes == 0 || !self.can_reclaim_models(id, page, demand) {
-                continue;
-            }
-            if best.is_none_or(|(_, old)| reclaim_fit(bytes, pressure) > reclaim_fit(old, pressure))
-            {
-                best = Some((id, bytes));
+            let donor = self.reclaimable_donor(id, page, demand);
+            let whole = self.can_reclaim_models(id, page, demand);
+            let donor_bytes = donor.map(|draws| draws.static_draws.reserved_bytes);
+            let whole_bytes = whole.then(|| {
+                page.sections()
+                    .map(|(draws, _)| draws.static_draws.reserved_bytes)
+                    .sum()
+            });
+            for (section, bytes) in [
+                (ModelReclaimSection::Donor, donor_bytes),
+                (ModelReclaimSection::Whole, whole_bytes),
+            ] {
+                let Some(bytes) = bytes.filter(|&bytes| bytes != 0) else {
+                    continue;
+                };
+                let target = ModelReclaimTarget { id, section };
+                let fit = model_reclaim_fit(target, bytes, pressure);
+                if best.is_none_or(|(old_target, old)| {
+                    fit > model_reclaim_fit(old_target, old, pressure)
+                }) {
+                    best = Some((target, bytes));
+                }
             }
         }
         best
@@ -1193,14 +1400,62 @@ impl PageRoom {
         demand: &PageDemand,
     ) -> bool {
         !demand.settings.all
-            && page.preparation.ready()
-            && !page.draws.ray_watch.pending()
+            && page
+                .donor
+                .as_ref()
+                .is_none_or(|donor| !self.donor_has_current_hold(id, donor))
+            && page
+                .sections()
+                .all(|(draws, preparation)| preparation.ready() && !draws.ray_watch.pending())
             && self.source.index_of(id).is_some_and(|index| {
                 demand.required.binary_search(&index).is_err()
                     && demand.approaching.binary_search(&index).is_err()
                     && demand.pending_sun.binary_search(&index).is_err()
                     && demand.pending_lights.binary_search(&index).is_err()
             })
+    }
+
+    fn donor_has_current_hold(&self, id: PlacementPageId, donor: &DonorSection) -> bool {
+        donor.protected_by.is_some_and(|generation| {
+            self.regional_donors.get(&id.cell).is_some_and(|grant| {
+                grant.packet.generation() == generation && grant.packet.coverage_frame().is_some()
+            })
+        })
+    }
+
+    fn reclaimable_donor<'a>(
+        &self,
+        id: PlacementPageId,
+        page: &'a PageDraws,
+        demand: &PageDemand,
+    ) -> Option<&'a PlacementDraws> {
+        let donor = page.donor.as_ref()?;
+        let omission = page.omission.as_ref()?;
+        let index = self.source.index_of(id)?;
+        let Preparation::Ready(view) = page.preparation else {
+            return None;
+        };
+        if demand.settings.all
+            || self.donor_has_current_hold(id, donor)
+            || !matches!(donor.preparation, Preparation::Ready(bound) if bound == view)
+            || donor.draws.ray_watch.pending()
+            || page.revision != self.source.descriptor(index).revision
+            || !self.can_omit_donors(index, omission)
+        {
+            return None;
+        }
+        let grant = self.published_grant(id, omission)?;
+        (!grant.stock_needed && grant.eye == view.camera).then_some(&donor.draws)
+    }
+
+    pub(super) fn retired_donor_was_covered(
+        &self,
+        id: PlacementPageId,
+        omission: &PackedForestCoverage,
+        incumbent: std::num::NonZeroU64,
+    ) -> bool {
+        self.published_grant(id, omission)
+            .is_some_and(|grant| grant.packet.generation() == incumbent)
     }
 
     fn prepared(&self, index: usize) -> bool {
@@ -1241,9 +1496,24 @@ impl PageRoom {
         match self.resident.get(&descriptor.id) {
             None => Some(MissingPage::Absent),
             Some(page) if page.revision != descriptor.revision => Some(MissingPage::Stale),
-            Some(page) if !page.preparation.ready() => Some(MissingPage::Preparing),
+            Some(page) if !page.preparation.ready() || !self.covers_donors(index, page) => {
+                Some(MissingPage::Preparing)
+            }
             Some(_) => None,
         }
+    }
+
+    pub(super) fn missing_required_pages(
+        &self,
+    ) -> impl Iterator<Item = (PlacementPageId, &'static str)> + '_ {
+        self.demand.iter().flat_map(|demand| &demand.required).filter_map(|&index| {
+            let status = match self.missing_page(index)? {
+                MissingPage::Absent => "absent",
+                MissingPage::Stale => "stale",
+                MissingPage::Preparing => "preparing",
+            };
+            Some((self.source.descriptor(index).id, status))
+        })
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -1267,7 +1537,9 @@ impl PageRoom {
                     || self
                         .resident
                         .get(&page.id)
-                        .is_some_and(|resident| resident.revision == page.revision)
+                        .is_some_and(|resident| {
+                            resident.revision == page.revision && self.covers_donors(index, resident)
+                        })
             })
     }
 
@@ -1360,7 +1632,20 @@ impl PageRoom {
         self.index.visit(
             &volume,
             |index| self.source.descriptor(index).bounds,
-            |i| !self.needs_stock(i, &volume) || self.prepared(i),
+            |i| {
+                if !self.needs_stock(i, &volume) {
+                    return true;
+                }
+                let descriptor = self.source.descriptor(i);
+                self.prepared(i) && self.resident.get(&descriptor.id).is_some_and(|page| {
+                    let Some(omission) = &page.omission else { return true };
+                    page.donor.as_ref().is_some_and(|donor| donor.preparation.ready())
+                        || !volume.needs_stock(descriptor.bounds, true)
+                            && (!volume.sees_main(descriptor.bounds)
+                                || self.published_grant(descriptor.id, omission)
+                                    .is_some_and(|grant| !grant.stock_needed))
+                })
+            },
         )
     }
 
@@ -1494,7 +1779,14 @@ impl PageRoom {
                     && self
                         .resident
                         .get(&page.id)
-                        .is_none_or(|draws| draws.revision != page.revision)
+                        .is_none_or(|draws| {
+                            draws.revision != page.revision
+                                || (draws.donor.is_none()
+                                    && draws.omission.as_ref().is_some_and(|omission| {
+                                        self.source.index_of(page.id)
+                                            .is_some_and(|index| !self.can_omit_donors(index, omission))
+                                    }))
+                        })
             })
     }
 
@@ -1505,10 +1797,25 @@ impl PageRoom {
         generation: Entity,
         scene: Option<&SpaceScene>,
         forest_leaves: Option<&GroupPlacementBases>,
+        planned: Option<PackedForestCoverage>,
     ) -> Option<PageJob> {
         let receipt = self.receipts.as_ref().map(|cut| cut.request(page.id));
         let input = match &self.source {
-            PageSource::Packed(source) => PageInput::Packed(source.clone()),
+            PageSource::Packed(source) => {
+                let incumbent = self.resident.get(&page.id);
+                let section = if let Some(omission) = incumbent.and_then(|page| page.omission.as_ref()) {
+                    PackedPreparation::Donors(omission.clone())
+                } else if let Some(coverage) = planned {
+                    PackedPreparation::Residual(coverage)
+                } else {
+                    PackedPreparation::Whole
+                };
+                PageInput::Packed {
+                    source: source.clone(),
+                    section,
+                    anchor: incumbent.map(|page| page.draws.root),
+                }
+            },
             PageSource::Authoring(catalog) => {
                 let scene = scene?;
                 let selected = catalog.page(page.id).expect("current authored page");
@@ -1553,8 +1860,28 @@ impl PageRoom {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ModelReclaimSection {
+    Whole,
+    Donor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ModelReclaimTarget {
+    id: PlacementPageId,
+    section: ModelReclaimSection,
+}
+
 fn reclaim_fit(bytes: u64, pressure: u64) -> (u64, Reverse<u64>) {
     (bytes.min(pressure), Reverse(bytes))
+}
+
+fn model_reclaim_fit(
+    target: ModelReclaimTarget,
+    bytes: u64,
+    pressure: u64,
+) -> ((u64, Reverse<u64>), ModelReclaimSection) {
+    (reclaim_fit(bytes, pressure), target.section)
 }
 
 /// Cut evaluation runs first. Only the current main room and the portal
@@ -1592,22 +1919,24 @@ pub(super) fn reclaim_model_page(
         else {
             continue;
         };
-        if let Some((id, bytes)) = pages.model_reclaim_candidate(pressure)
-            && best
-                .is_none_or(|(_, _, old)| reclaim_fit(bytes, pressure) > reclaim_fit(old, pressure))
+        if let Some((target, bytes)) = pages.model_reclaim_candidate(pressure)
+            && best.is_none_or(|(_, old_target, old)| {
+                model_reclaim_fit(target, bytes, pressure)
+                    > model_reclaim_fit(old_target, old, pressure)
+            })
         {
-            best = Some((space, id, bytes));
+            best = Some((space, target, bytes));
         }
     }
-    let Some((space, id, bytes)) = best else {
+    let Some((space, target, bytes)) = best else {
         return;
     };
-    detach_model_page(stream, space, id, pressure, bytes, commands);
+    detach_model_target(stream, space, target, pressure, bytes, commands);
 }
 
 struct ReclaimableModelSlab<'a> {
     backing: bevy::pbr::StaticMeshBacking,
-    pages: Vec<(&'a str, PlacementPageId)>,
+    targets: Vec<(&'a str, ModelReclaimTarget)>,
 }
 
 fn reclaim_model_slab<'a>(
@@ -1631,39 +1960,85 @@ fn reclaim_model_slab<'a>(
             continue;
         };
         for (&id, page) in &pages.resident {
-            if !pages.can_reclaim_models(id, page, demand) {
-                continue;
+            let whole = pages.can_reclaim_models(id, page, demand);
+            let mut add = |draws: &PlacementDraws, section| {
+                let target = ModelReclaimTarget { id, section };
+                for backing in draws
+                    .static_draws
+                    .model_pages
+                    .iter()
+                    .filter_map(bevy::pbr::StaticMeshPageRef::backing)
+                {
+                    slabs
+                        .entry(backing.identity)
+                        .or_insert_with(|| ReclaimableModelSlab {
+                            backing,
+                            targets: Vec::new(),
+                        })
+                        .targets
+                        .push((space, target));
+                }
+            };
+            if whole {
+                add(&page.draws, ModelReclaimSection::Whole);
             }
-            for backing in page
-                .draws
-                .static_draws
-                .model_pages
-                .iter()
-                .filter_map(bevy::pbr::StaticMeshPageRef::backing)
-            {
-                let slab = slabs
-                    .entry(backing.identity)
-                    .or_insert_with(|| ReclaimableModelSlab {
-                        backing,
-                        pages: Vec::new(),
-                    });
-                slab.pages.push((space, id));
+            if let Some(donor) = pages.reclaimable_donor(id, page, demand) {
+                add(donor, ModelReclaimSection::Donor);
+            } else if whole && let Some(donor) = &page.donor {
+                add(&donor.draws, ModelReclaimSection::Whole);
             }
         }
     }
     let Some(mut slab) = slabs
         .into_values()
-        .filter(|slab| slab.pages.len() == slab.backing.live_pages)
+        .filter(|slab| slab.targets.len() == slab.backing.live_pages)
         .max_by_key(|slab| reclaim_fit(slab.backing.bytes, pressure))
     else {
         return;
     };
-    slab.pages.sort_unstable();
-    slab.pages.dedup();
-    for (index, (space, id)) in slab.pages.into_iter().enumerate() {
+    // A whole-page victim already includes its donor section if both share the slab.
+    slab.targets.sort_unstable();
+    slab.targets.dedup_by_key(|(space, target)| (*space, target.id));
+    for (index, (space, target)) in slab.targets.into_iter().enumerate() {
         let bytes = if index == 0 { slab.backing.bytes } else { 0 };
-        detach_model_page(stream, space, id, pressure, bytes, commands);
+        detach_model_target(stream, space, target, pressure, bytes, commands);
     }
+}
+
+fn detach_model_target(
+    stream: &mut Stream,
+    space: &str,
+    target: ModelReclaimTarget,
+    pressure: u64,
+    projected_bytes: u64,
+    commands: &mut Commands,
+) {
+    let id = target.id;
+    if target.section == ModelReclaimSection::Whole {
+        detach_model_page(stream, space, id, pressure, projected_bytes, commands);
+        return;
+    }
+    let room = stream
+        .resident
+        .get_mut(space)
+        .expect("evaluated resident room");
+    let generation = room.root;
+    let pages = room.pages.as_mut().expect("evaluated packed page room");
+    let page = pages.resident.get_mut(&id).expect("selected donor page");
+    let residual_root = page.draws.root;
+    let donor = page.donor.take().expect("selected donor section");
+    let donor_root = donor.draws.root;
+    pages.spatial.changed(id);
+    pages.advance_shadow_revision();
+    stream.release_draw_set(space, &donor.draws, commands);
+    commands.entity(donor_root).despawn();
+    stream.placement_revision += 1;
+    info!(
+        %space, ?id, ?generation, ?residual_root, ?donor_root,
+        model_bytes = donor.draws.static_draws.reserved_bytes, projected_bytes,
+        pressure_bytes = pressure, reason = "shared_model_pressure",
+        "placement donor section detached"
+    );
 }
 
 fn detach_model_page(
@@ -1689,6 +2064,9 @@ fn detach_model_page(
     }
     pages.advance_shadow_revision();
     receipts::record_release(space, generation, id, &page, "shared_model_pressure");
+    if let Some(donor) = &page.donor {
+        stream.release_draw_set(space, &donor.draws, commands);
+    }
     stream.release_placement_page(space, id, &page.draws, commands);
     stream.placement_revision += 1;
     info!(
@@ -1792,7 +2170,30 @@ pub(super) fn schedule(
     main: &str,
     portal: Option<&str>,
     device: Option<&RenderDevice>,
+    products: (Option<&VisualForestProducts>, Option<&RegionalCanopies>),
 ) {
+    let started = Instant::now();
+    let before = stream.page_work.active_read_pages();
+    let workers_before = stream.page_work.active_reads();
+    schedule_into_queue(stream, index, editor, main, portal, device, products);
+    let submitted = stream.page_work.active_read_pages() - before;
+    if submitted != 0 {
+        let workers = stream.page_work.active_reads() - workers_before;
+        debug!(submitted, workers, dispatch_us = %started.elapsed().as_micros(), "placement page dispatch");
+    }
+}
+
+fn schedule_into_queue(
+    stream: &mut Stream,
+    index: &SceneIndex,
+    editor: Option<&Editor>,
+    main: &str,
+    portal: Option<&str>,
+    device: Option<&RenderDevice>,
+    products: (Option<&VisualForestProducts>, Option<&RegionalCanopies>),
+) {
+    let (visual, canopies) = products;
+    let started = Instant::now();
     let jobs = stream.placement_page_jobs;
     // Bound packed reads and authored row snapshots waiting for publication.
     // A batch plan owns its physical permits separately for admitted groups.
@@ -1813,10 +2214,10 @@ pub(super) fn schedule(
         {
             continue;
         }
-        let Some((generation, pages)) = stream
+        let Some((generation, sun_revision, pages)) = stream
             .resident
             .get(space)
-            .and_then(|room| Some((room.root, room.pages.as_ref()?)))
+            .and_then(|room| Some((room.root, room.sun_revision, room.pages.as_ref()?)))
         else {
             continue;
         };
@@ -1871,6 +2272,7 @@ pub(super) fn schedule(
                             generation,
                             Some(scene),
                             settings.forest_leaves.as_deref(),
+                            None,
                         )?;
                         reserved.read_bytes += job.reserved.read_bytes;
                         Some(job)
@@ -1888,6 +2290,50 @@ pub(super) fn schedule(
                 return;
             }
         }
+        let planned_canopy = (space == main).then(|| {
+            let demand = pages.demand.as_ref()?;
+            demand.canopy.as_ref()?;
+            canopies?.planned_stock(generation, pages.packed_source()?, demand.pose, sun_revision, started)
+        }).flatten();
+        let defer_donors = |page: PageDescriptor| {
+            let source = pages.packed_source()?;
+            let index = pages.source.index_of(page.id)?;
+            let demand = pages.demand.as_ref()?;
+            let need = demand.donors[index];
+            if need.independent {
+                return None;
+            }
+            let may_defer = |coverage: &PackedForestCoverage| {
+                !demand.donor_stock_needed(index, page.id, coverage)
+                    || need.main_c3 && planned_canopy.as_ref().is_some_and(|canopy| {
+                        canopy.can_wait_for_bases(page.id, coverage.donor_bases())
+                    })
+            };
+            if let Some(grant) = pages.regional_donors.get(&page.id.cell)
+                && ((!need.main_color && need.main_c3)
+                    || !grant.stock_needed && grant.packet.coverage_frame().is_some())
+                && may_defer(&grant.coverage)
+            {
+                return Some(grant.coverage.clone());
+            }
+            if need.main_c3 && !need.main_color {
+                let canopy = demand.canopy.as_ref().and_then(|canopy| canopy.coverage.as_ref());
+                let donor = canopy.and_then(|coverage| coverage.donor_page(page.id))
+                    .or_else(|| planned_canopy.as_ref()?.donor_page(page.id));
+                if let Some(donor) = donor {
+                    return Some(PackedForestCoverage::from_canopy(donor));
+                }
+            }
+            let visual = visual?;
+            let coverage = if let Some(plan) = visual.planned_color_stock(generation, source, page.id.cell, started) {
+                let bases = settings.forest_leaves.as_ref()?.clone();
+                PackedForestCoverage::from_packet(plan.slab().packet_arc().clone(), bases)
+            } else {
+                let catalogue = visual.early_color_stock(generation, source, page.id.cell, started)?;
+                PackedForestCoverage::from_catalogue(source, catalogue)
+            };
+            may_defer(&coverage).then_some(coverage)
+        };
         let mut candidates = pages.candidates(&stream.page_work, generation, false);
         let mut foreground = Vec::new();
         let mut background = Vec::new();
@@ -1916,12 +2362,42 @@ pub(super) fn schedule(
                 // Retain the oldest distance priority until it can be funded.
                 return;
             }
+            let planned = defer_donors(page);
+            if planned.is_none()
+                && planned_canopy.as_ref().is_some_and(|canopy| canopy.reading_catalogue())
+                && pages.source.index_of(page.id).is_some_and(|index| {
+                    pages.demand.as_ref().is_some_and(|demand| {
+                        let need = demand.donors[index];
+                        need.main_c3 && !need.main_color && !need.independent
+                    })
+                })
+            {
+                // This has no immediate color or near caster requirement. Let
+                // the live, bounded catalogue read decide its donor membership.
+                continue;
+            }
+            if receipts::enabled() && planned.is_some()
+                && pages.source.index_of(page.id).is_some_and(|i| {
+                    pages.demand.as_ref().is_some_and(|demand| demand.donors[i].main_c3)
+                })
+            {
+                let canopy_only = planned.as_ref().is_some_and(|plan| plan.visual_identity().is_none());
+                debug!(target: "mundus_viewer::placement_page_receipts",
+                    %space, ?generation, id = ?page.id, canopy_only,
+                    "placement donor deferral uses main C3 representation demand");
+            }
+            if let Some(omission) = pages.resident.get(&page.id).and_then(|page| page.omission.as_ref())
+                && planned.as_ref().is_some_and(|coverage| coverage.same_membership(omission))
+            {
+                continue;
+            }
             let Some(job) = pages.job(
                 page,
                 space,
                 generation,
                 scene,
                 settings.forest_leaves.as_deref(),
+                planned,
             ) else {
                 continue;
             };
@@ -2011,27 +2487,31 @@ fn prepare_page(
         return None;
     }
     let read_started = Instant::now();
-    let (records, owner, previous, replaces) = {
+    let (records, mut owner, previous, replaces, packed_input) = {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.placement_page.read").entered();
         match input {
-            PageInput::Packed(source) => (
+            PageInput::Packed { source, section, anchor } => (
                 source.read_page(id).map_err(|error| error.to_string()),
-                PageOwner::Packed(Arc::downgrade(&source)),
+                PageOwner::Packed {
+                    source: Arc::downgrade(&source),
+                    section: PackedPublication::Whole,
+                },
                 None,
-                None,
+                anchor,
+                Some((source, section)),
             ),
             PageInput::Authoring {
                 rows,
                 ordinals,
                 previous,
                 replaces,
-            } => (Ok(rows), PageOwner::Authoring(ordinals), previous, replaces),
+            } => (Ok(rows), PageOwner::Authoring(ordinals), previous, replaces, None),
         }
     };
     let read = read_started.elapsed();
     if let Some(receipt) = receipt {
-        let packed = matches!(owner, PageOwner::Packed(_));
+        let packed = matches!(owner, PageOwner::Packed { .. });
         let consumed = records.is_ok();
         debug!(target: "mundus_viewer::placement_page_receipts",
             ticket = receipt.ticket, packed, consumed, payload_bytes = if packed && consumed { input_bytes } else { 0 },
@@ -2043,7 +2523,38 @@ fn prepare_page(
         return None;
     }
     let prepare_started = Instant::now();
-    let placements = records.and_then(|records| {
+    let mut skipped_donors = 0;
+    let placements = records.and_then(|mut records| {
+        if let Some((source, work)) = packed_input
+            && let PageOwner::Packed { section, .. } = &mut owner
+        {
+            match work {
+                PackedPreparation::Whole => {}
+                PackedPreparation::Residual(coverage) => {
+                    if let Ok(members) = coverage.membership(&records, &source, id)
+                        && records.iter().zip(&members).all(|(placement, &donor)| {
+                            !donor || !matches!(
+                                &world.base_objects[slots.bases[&placement.base]].geometry,
+                                BaseGeometry::Mesh { mesh } if world.meshes[slots.meshes[mesh]].skin.is_some()
+                            )
+                        })
+                    {
+                        let mut members = members.into_iter();
+                        let before = records.len();
+                        records.retain(|_| members.next() == Some(false));
+                        skipped_donors = before - records.len();
+                        if skipped_donors != 0 {
+                            *section = PackedPublication::Residual(coverage);
+                        }
+                    }
+                }
+                PackedPreparation::Donors(coverage) => {
+                    let mut members = coverage.membership(&records, &source, id)?.into_iter();
+                    records.retain(|_| members.next() == Some(true));
+                    *section = PackedPublication::Donors;
+                }
+            }
+        }
         PreparedPlacements::new(
             records,
             world,
@@ -2057,6 +2568,7 @@ fn prepare_page(
     }
     Some(placements.map(|placements| {
         let batch_started = Instant::now();
+        let render_rows = placements.records.len();
         let prepared = if let Some((draw_root, previous)) = previous {
             PreparedPage::AuthoringRefresh {
                 draw_root,
@@ -2078,6 +2590,7 @@ fn prepare_page(
             debug!(target: "mundus_viewer::placement_page_receipts",
                 ticket = receipt.ticket, elapsed_us = %receipt.admitted.elapsed().as_micros(),
                 prepare_us = %prepare.as_micros(), batch_plan_us = %batch_started.elapsed().as_micros(),
+                omitted_rows = skipped_donors, render_rows,
                 "placement page cpu ready");
         }
         prepared
@@ -2257,20 +2770,20 @@ fn publish_page(
     if pages.resident.get(&id).map(|page| page.draws.root) != replaces {
         return false;
     }
-    let (packed, authored_ordinals) = match owner {
-        PageOwner::Packed(source)
+    let (packed, authored_ordinals, section) = match owner {
+        PageOwner::Packed { source, section }
             if room
                 .pages
                 .as_ref()
                 .and_then(PageRoom::packed_source)
                 .is_some_and(|current| Arc::as_ptr(current) == source.as_ptr()) =>
         {
-            (Some(source), None)
+            (Some(source), None, section)
         }
         PageOwner::Authoring(ordinals)
             if room.pages.as_ref().is_some_and(PageRoom::is_authoring) =>
         {
-            (None, Some(ordinals))
+            (None, Some(ordinals), PackedPublication::Whole)
         }
         _ => return false,
     };
@@ -2296,15 +2809,26 @@ fn publish_page(
             });
         return false;
     }
+    let supplemental = matches!(section, PackedPublication::Donors);
+    let donor_grant = if supplemental {
+        let Some(incumbent) = pages.resident.get(&id) else { return false };
+        let Some(omission) = &incumbent.omission else { return false };
+        if incumbent.donor.is_some() { return false };
+        pages.published_grant(id, omission).cloned()
+    } else {
+        None
+    };
     let layers = RenderLayers::layer(room.layer);
+    let parent = if supplemental { replaces.expect("checked page anchor") } else { room.root };
     let layer_root = commands
         .spawn((
             Transform::IDENTITY,
             Visibility::default(),
-            ChildOf(room.root),
+            ChildOf(parent),
         ))
         .id();
-    let proof_budget = proof_budget.filter(|_| packed.is_some());
+    let proof_budget = proof_budget.filter(|_| packed.is_some()
+        && matches!(section, PackedPublication::Whole));
     let proof = proof_budget.as_ref().and_then(|budget| {
         // The batch reservation is exactly the admitted poses times stride.
         let grouped = batches.reserved_bytes / StaticMeshInstances::instance_stride();
@@ -2360,6 +2884,29 @@ fn publish_page(
     }
     // The current source must see a new owner before its stock draws are ready.
     pages.advance_shadow_revision();
+    if supplemental {
+        let protected_by = donor_grant.as_ref().and_then(|grant| {
+            let hold = bevy::pbr::StaticMeshRegionalDonor::new(grant.eye, &grant.packet)?;
+            for (entity, _, _) in draws.draws() {
+                commands.entity(entity).insert(hold.clone()).insert_if_new(
+                    bevy::camera::visibility::ManagedVisibilityCandidate,
+                );
+            }
+            Some(grant.packet.generation())
+        });
+        if let Some(receipt) = receipt {
+            receipts::record_publication(&index, &space, id, receipt, &draws, "donors");
+        }
+        let page = pages.resident.get_mut(&id).expect("checked page anchor");
+        page.donor = Some(DonorSection { draws, preparation: Preparation::default(), protected_by });
+        stream.placement_demand_additions.push((space, id));
+        stream.placement_revision += 1;
+        return true;
+    }
+    let omission = match section {
+        PackedPublication::Residual(coverage) => Some(coverage),
+        _ => None,
+    };
     let shadow_owner = proof_budget
         .is_some()
         .then(|| CookedShadowLease(pages.shadow_revision.clone()));
@@ -2368,6 +2915,8 @@ fn publish_page(
         PageDraws {
             draws,
             preparation: Preparation::default(),
+            donor: None,
+            omission,
             authored_ordinals,
             revision,
             shadow_lease: OnceLock::new(),
@@ -2376,6 +2925,9 @@ fn publish_page(
     );
     if let Some(previous) = previous {
         receipts::record_release(&space, generation, id, &previous, "replaced");
+        if let Some(donor) = &previous.donor {
+            stream.release_draw_set(&space, &donor.draws, &mut commands);
+        }
         stream.release_placement_page(&space, id, &previous.draws, &mut commands);
     } else {
         stream.placement_demand_additions.push((space.clone(), id));
@@ -2395,7 +2947,12 @@ fn publish_page(
             .filter_map(|(&slot, group)| group.installed_skins.map(|_| slot)),
     );
     if let Some(receipt) = receipt {
-        receipts::record_publication(&index, &space, id, receipt, draws);
+        let section = if resident[&space].pages.as_ref().unwrap().resident[&id].omission.is_some() {
+            "residual"
+        } else {
+            "whole"
+        };
+        receipts::record_publication(&index, &space, id, receipt, draws, section);
     }
     stream.placement_revision += 1;
     debug!(space = %space, ?id, ?generation, "placement page published");
@@ -2467,16 +3024,33 @@ pub(super) fn publish_test_page(
     id: PlacementPageId,
     capacity: u32,
 ) -> bool {
-    let input = prepare_test_page(world, space, id, capacity);
+    publish_test_section(world, space, id, capacity, None)
+}
+
+#[cfg(test)]
+pub(super) fn publish_test_section(
+    world: &mut World,
+    space: &str,
+    id: PlacementPageId,
+    capacity: u32,
+    planned: Option<PackedForestCoverage>,
+) -> bool {
+    let input = prepare_test_page_with_plan(world, space, id, capacity, planned);
     world.run_system_cached_with(publish_page, input).unwrap()
 }
 
 #[cfg(test)]
-fn prepare_test_page(
+fn prepare_test_page(world: &World, space: &str, id: PlacementPageId, capacity: u32) -> PublishPage {
+    prepare_test_page_with_plan(world, space, id, capacity, None)
+}
+
+#[cfg(test)]
+fn prepare_test_page_with_plan(
     world: &World,
     space: &str,
     id: PlacementPageId,
     capacity: u32,
+    planned: Option<PackedForestCoverage>,
 ) -> PublishPage {
     let stream = world.resource::<Stream>();
     let room = &stream.resident[space];
@@ -2501,6 +3075,7 @@ fn prepare_test_page(
             room.root,
             scene,
             forest_leaves.as_deref(),
+            planned,
         )
         .unwrap();
     let prepared = prepare_page(
@@ -3437,7 +4012,16 @@ mod tests {
             pages.reclaim_cursor,
             Some(ids[MODEL_RECLAIM_PROBES_PER_ROOM - 1])
         );
-        assert_eq!(pages.model_reclaim_candidate(1), Some((victim, 1)));
+        assert_eq!(
+            pages.model_reclaim_candidate(1),
+            Some((
+                ModelReclaimTarget {
+                    id: victim,
+                    section: ModelReclaimSection::Whole,
+                },
+                1,
+            ))
+        );
     }
 
     #[test]
@@ -3450,6 +4034,8 @@ mod tests {
         let mut page = PageDraws {
             draws: PlacementDraws::empty(Entity::PLACEHOLDER),
             preparation: Preparation::default(),
+            donor: None,
+            omission: None,
             authored_ordinals: None,
             revision: 0,
             shadow_lease: OnceLock::new(),
@@ -3482,6 +4068,8 @@ mod tests {
         let mut page = PageDraws {
             draws: PlacementDraws::empty(Entity::PLACEHOLDER),
             preparation: Preparation::Ready(view),
+            donor: None,
+            omission: None,
             authored_ordinals: None,
             revision: 0,
             shadow_lease: OnceLock::new(),
@@ -3543,7 +4131,7 @@ mod tests {
             task: pool.spawn(async {
                 vec![
                     Some(Ok(PreparedPage::Admission {
-                        owner: PageOwner::Packed(Weak::new()),
+                        owner: PageOwner::Packed { source: Weak::new(), section: PackedPublication::Whole },
                         placements: PreparedPlacements {
                             ray: None,
                             records: Vec::new(),

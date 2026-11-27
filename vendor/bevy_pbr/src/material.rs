@@ -487,7 +487,10 @@ where
                 .add_systems(
                     ExtractSchedule,
                     (
-                        extract_mesh_materials::<M>.in_set(MaterialExtractionSystems),
+                        (
+                            extract_mesh_materials::<M>,
+                            extract_directional_shadow_warmups::<M>,
+                        ).in_set(MaterialExtractionSystems),
                         early_sweep_material_instances::<M>
                             .after(MaterialExtractionSystems)
                             .before(late_sweep_material_instances),

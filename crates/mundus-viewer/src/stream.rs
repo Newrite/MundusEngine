@@ -36,7 +36,7 @@ use bevy::{
     },
     material::OpaqueRendererMethod,
     pbr::{
-        ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
+        DirectionalShadowPipelineWarmups, ExtractedDirectionalLight, Lightmap, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
         PreprocessPipelines, RenderMaterialInstances, RenderMeshInstances, Shadow,
         SpecializedMaterialPipelineCache, SpecializedShadowMaterialPipelineCache, StaticColorLod,
         StaticColorLods, StaticColorRequirement, StaticMeshInstanceBuffers, StaticMeshInstances,
@@ -640,6 +640,7 @@ pub struct Stream {
     page_apply_debt: Duration,
     pub(crate) require_all_placement_pages: bool,
     placement_step: Option<PlacementEyes>,
+    packed_page_admission: Option<String>,
     placement_assets: PlacementAssets,
     resident: BTreeMap<String, Resident>,
     pub(crate) model_page_budget: Option<Arc<bevy::render::dedicated_memory::DedicatedGpuBudget>>,
@@ -920,6 +921,7 @@ impl Stream {
             placement_page_read_bytes: crate::config::DEFAULT_PLACEMENT_PAGE_READ_BYTES.get(),
             require_all_placement_pages: false,
             placement_step: None,
+            packed_page_admission: None,
             placement_assets: default(),
             resident: BTreeMap::new(),
             model_page_budget: None,
@@ -1230,12 +1232,10 @@ impl Stream {
         let room = self.resident.get(space);
         let mut slots = BTreeMap::<usize, crate::geometry::StartupMeshSlot>::new();
         if let Some(room) = room {
-            let pages = room.pages.iter().flat_map(|pages| {
-                pages
-                    .resident
-                    .values()
-                    .map(|page| (&page.draws, page.preparation))
-            });
+            let pages = room
+                .pages
+                .iter()
+                .flat_map(|pages| pages.resident.values().flat_map(|page| page.sections()));
             for (draws, preparation) in
                 std::iter::once((&room.placements, room.preparation)).chain(pages)
             {
@@ -1382,19 +1382,26 @@ impl Stream {
         if let Some(pages) = &mut room.pages {
             let warmup = room.sun.filter(|_| published_main);
             for (id, page) in &mut pages.resident {
-                if page.assign(view, reactivated) {
+                let residual = page.assign(view, reactivated).then_some(&page.draws);
+                let donor = page.donor.as_mut().and_then(|section| {
+                    section
+                        .preparation
+                        .assign(view, reactivated)
+                        .then_some(&section.draws)
+                });
+                for draws in residual.into_iter().chain(donor) {
                     pages.spatial.changed(*id);
-                    for (entity, _, _) in page.draws.draws() {
+                    for (entity, _, _) in draws.draws() {
                         commands
                             .entity(entity)
                             .insert(NoFrustumCulling)
                             .remove::<DirectionalShadowWarmup>();
                     }
                     if let Some(light) = warmup {
-                        let first = page.draws.static_draws.start;
-                        let count = page.draws.static_draws.counts.len();
+                        let first = draws.static_draws.start;
+                        let count = draws.static_draws.counts.len();
                         // Each rigid batch owns a conservative aggregate at its identity transform.
-                        for &(entity, _, _) in &page.draws.assets[first..first + count] {
+                        for &(entity, _, _) in &draws.assets[first..first + count] {
                             commands.entity(entity).insert(DirectionalShadowWarmup(
                                 DirectionalShadowView { camera, light },
                             ));
@@ -1518,6 +1525,36 @@ impl Stream {
         self.skin_installs.release_page(name, id);
         self.release_draw_set(name, draws, commands);
         commands.entity(draws.root).despawn();
+    }
+
+    pub(crate) fn can_avoid_forest_stock(&self, space: &str, room: Entity, cell: [i128; 2]) -> bool {
+        self.resident.get(space).is_some_and(|current| {
+            current.root == room && current.pages.as_ref().is_some_and(|pages| pages.can_avoid_forest_stock(cell))
+        })
+    }
+
+    pub(crate) fn acknowledge_packed_donors(
+        &mut self,
+        room: Entity,
+        incumbent: std::num::NonZeroU64,
+        roots: impl IntoIterator<Item = (PlacementPageId, Entity)>,
+    ) {
+        let Some(pages) = self
+            .resident
+            .values_mut()
+            .find(|resident| resident.root == room)
+            .and_then(|resident| resident.pages.as_mut())
+        else {
+            return;
+        };
+        for (id, root) in roots {
+            if let Some(donor) = pages.resident.get_mut(&id).and_then(|page| page.donor.as_mut())
+                && donor.draws.root == root
+                && donor.protected_by == Some(incumbent)
+            {
+                donor.protected_by = None;
+            }
+        }
     }
 
     fn release_draw_set(&mut self, name: &str, page: &PlacementDraws, commands: &mut Commands) {
@@ -1836,54 +1873,60 @@ impl Stream {
                     && projected.is_main_space(name)
                     && projected.binding_views().is_some();
                 for (&id, page) in &mut pages.resident {
-                    let residual = forest
-                        .as_ref()
-                        .filter(|_| projected.is_main_space(name))
-                        .and_then(|cut| cut.page_binding(id, page.draws.root));
-                    let before = footprint_trace.then(|| visits);
-                    let before_bindings = page.draws.mesh_binding_revision;
-                    let visited = bind_draw_geometry(
-                        name,
-                        &mut page.draws,
-                        &mut page.preparation,
-                        geometry,
-                        &mut self.slot_bindings,
-                        projected,
-                        materials,
-                        commands,
-                        &mut self.draw_lod_trace,
-                        &mut trace_reservations,
-                        residual,
-                        Some(&self.binding_wakeups),
-                        color_lods.as_deref_mut(),
-                        separate_main_color,
-                        &mut binding_work,
-                        trace_counts,
-                        &mut visits,
-                    )?;
-                    if report_work {
-                        let changed = page.draws.mesh_binding_revision - before_bindings;
-                        draw_sets += usize::from(visited);
-                        skipped_draw_sets += usize::from(!visited);
-                        changed_draw_sets += usize::from(changed != 0);
-                        changed_bindings += changed;
-                    }
-                    if let Some(before) = before
-                        && projected.is_main_space(name)
-                        && let Some(receipt) = projected.trace_page(
-                            forest_projection::ForestProjectionPass::Main,
-                            id,
-                            page.draws.root,
-                            forest.as_ref().filter(|_| residual.is_some()),
-                        )
-                    {
-                        let original = page.draws.assets.len();
-                        receipt.binding(
-                            original,
-                            residual.map_or(original, |(page, _)| page.draws.len()),
-                            before,
-                            visits,
-                        );
+                    let residual_root = page.draws.root;
+                    for (draws, preparation) in page.sections_mut() {
+                        // Staged donors prepare their own backing while the regional
+                        // representation continues supplying main color.
+                        let can_project = draws.root == residual_root || preparation.ready();
+                        let residual = forest
+                            .as_ref()
+                            .filter(|_| can_project && projected.is_main_space(name))
+                            .and_then(|cut| cut.page_binding(id, draws.root));
+                        let before = footprint_trace.then(|| visits);
+                        let before_bindings = draws.mesh_binding_revision;
+                        let visited = bind_draw_geometry(
+                            name,
+                            draws,
+                            preparation,
+                            geometry,
+                            &mut self.slot_bindings,
+                            projected,
+                            materials,
+                            commands,
+                            &mut self.draw_lod_trace,
+                            &mut trace_reservations,
+                            residual,
+                            Some(&self.binding_wakeups),
+                            color_lods.as_deref_mut(),
+                            separate_main_color,
+                            &mut binding_work,
+                            trace_counts,
+                            &mut visits,
+                        )?;
+                        if report_work {
+                            let changed = draws.mesh_binding_revision - before_bindings;
+                            draw_sets += usize::from(visited);
+                            skipped_draw_sets += usize::from(!visited);
+                            changed_draw_sets += usize::from(changed != 0);
+                            changed_bindings += changed;
+                        }
+                        if let Some(before) = before
+                            && projected.is_main_space(name)
+                            && let Some(receipt) = projected.trace_page(
+                                forest_projection::ForestProjectionPass::Main,
+                                id,
+                                draws.root,
+                                forest.as_ref().filter(|_| residual.is_some()),
+                            )
+                        {
+                            let original = draws.assets.len();
+                            receipt.binding(
+                                original,
+                                residual.map_or(original, |(page, _)| page.draws.len()),
+                                before,
+                                visits,
+                            );
+                        }
                     }
                 }
             }
@@ -1968,48 +2011,50 @@ impl Stream {
             let Some(page) = pages.resident.get_mut(&id) else {
                 continue;
             };
-            if page.draws.forest_projection.is_none() {
-                continue;
-            }
-            for &(slot, _, savings) in &page.draws.detail_offers {
-                geometry.withdraw_main_detail(slot, savings);
-            }
-            let before = visits;
-            let residual = forest
-                .as_ref()
-                .and_then(|cut| cut.page_binding(id, page.draws.root));
-            rebound += usize::from(bind_draw_geometry(
-                name,
-                &mut page.draws,
-                &mut page.preparation,
-                geometry,
-                &mut self.slot_bindings,
-                projected,
-                materials,
-                commands,
-                &mut self.draw_lod_trace,
-                &mut trace_reservations,
-                residual,
-                Some(&self.binding_wakeups),
-                color_lods.as_deref_mut(),
-                separate_main_color,
-                &mut work,
-                trace_visits,
-                &mut visits,
-            )?);
-            if let Some(receipt) = projected.trace_page(
-                forest_projection::ForestProjectionPass::Main,
-                id,
-                page.draws.root,
-                forest.as_ref().filter(|_| residual.is_some()),
-            ) {
-                let original = page.draws.assets.len();
-                receipt.binding(
-                    original,
-                    residual.map_or(original, |(page, _)| page.draws.len()),
-                    before,
-                    visits,
-                );
+            for (draws, preparation) in page.sections_mut() {
+                if draws.forest_projection.is_none() {
+                    continue;
+                }
+                for &(slot, _, savings) in &draws.detail_offers {
+                    geometry.withdraw_main_detail(slot, savings);
+                }
+                let before = visits;
+                let residual = forest
+                    .as_ref()
+                    .and_then(|cut| cut.page_binding(id, draws.root));
+                rebound += usize::from(bind_draw_geometry(
+                    name,
+                    draws,
+                    preparation,
+                    geometry,
+                    &mut self.slot_bindings,
+                    projected,
+                    materials,
+                    commands,
+                    &mut self.draw_lod_trace,
+                    &mut trace_reservations,
+                    residual,
+                    Some(&self.binding_wakeups),
+                    color_lods.as_deref_mut(),
+                    separate_main_color,
+                    &mut work,
+                    trace_visits,
+                    &mut visits,
+                )?);
+                if let Some(receipt) = projected.trace_page(
+                    forest_projection::ForestProjectionPass::Main,
+                    id,
+                    draws.root,
+                    forest.as_ref().filter(|_| residual.is_some()),
+                ) {
+                    let original = draws.assets.len();
+                    receipt.binding(
+                        original,
+                        residual.map_or(original, |(page, _)| page.draws.len()),
+                        before,
+                        visits,
+                    );
+                }
             }
         }
         self.slot_bindings.clear();
@@ -3341,6 +3386,7 @@ pub struct SunReadiness<'w, 's> {
     phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
     pending: Res<'w, PendingShadowQueues>,
     specialized: Res<'w, SpecializedShadowMaterialPipelineCache>,
+    warmups: Res<'w, DirectionalShadowPipelineWarmups>,
     mesh_instances: Res<'w, RenderMeshInstances>,
     material_instances: Res<'w, RenderMaterialInstances>,
     materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
@@ -3492,33 +3538,44 @@ impl SunReadiness<'_, '_> {
         else {
             return Ok(false);
         };
-        let material = material.id().untyped();
-        if self.mesh_instances.mesh_asset_id(main) != Some(mesh.id())
-            || self
-                .material_instances
-                .instances
-                .get(&main)
-                .map(|instance| instance.asset_id)
-                != Some(material)
-        {
-            return Ok(false);
-        }
-        let Some(material) = self.materials.get(material) else {
+        let material_id = material.id().untyped();
+        let Some(material) = self.materials.get(material_id) else {
             return Ok(false);
         };
         if !material.properties.shadows_enabled {
             return Ok(true);
         }
-        // A real caster needs a successful specialization even when the current
-        // frustum excludes it or a selected cut owns its physical contribution.
-        let Some(&(id, _, _)) = self
-            .specialized
-            .get(&cascade.retained)
-            .and_then(|view| view.get(&main))
-        else {
+        let extracted_matches = self.mesh_instances.mesh_asset_id(main) == Some(mesh.id())
+            && self
+                .material_instances
+                .instances
+                .get(&main)
+                .is_some_and(|instance| instance.asset_id == material_id);
+        if extracted_matches
+            && let Some(&(pipeline, _, _)) = self
+                .specialized
+                .get(&cascade.retained)
+                .and_then(|view| view.get(&main))
+            && pipeline_ready(pipelines, pipeline)?
+        {
+            // A later visibility change can leave a current stock pipeline
+            // without a bin. It still warms this exact caster variant.
+            return Ok(true);
+        }
+        if visible {
             return Ok(false);
-        };
-        pipeline_ready(pipelines, id)
+        }
+        // A genuinely hidden caster has only the shader warmup receipt.
+        match self.warmups.pipeline(
+            cascade.retained,
+            main,
+            mesh.id(),
+            material_id,
+            world.get::<Lightmap>(entity).is_some(),
+        ) {
+            Some(pipeline) => pipeline_ready(pipelines, pipeline),
+            None => Ok(false),
+        }
     }
 }
 
@@ -3604,13 +3661,18 @@ pub fn gpu_readiness(
     if let Some(proofs) = ray_proofs.as_deref_mut() {
         proofs.prune(&mut main_world, &mut ray_budget);
     }
+    let readiness_probe = bevy::log::tracing::enabled!(target: "mundus_viewer::placement_readiness", bevy::log::Level::DEBUG)
+        .then(|| main_world.get_resource::<bevy::diagnostic::FrameCount>())
+        .flatten()
+        .map(|frame| frame.0)
+        .filter(|frame| *frame >= 240 && frame.is_multiple_of(120));
     let stream = main_world.resource::<Stream>();
     if stream.aperture_ready
         && stream.resident.values().all(|room| {
             room.preparation.ready()
                 && room.pages.as_ref().is_none_or(|pages| {
                     pages.resident.values().all(|page| {
-                        page.preparation.ready()
+                        page.sections().all(|(_, preparation)| preparation.ready())
                             && (!trace_placement_draws || !page.draws.ray_watch.pending())
                     })
                 })
@@ -3787,31 +3849,36 @@ pub fn gpu_readiness(
                         .then(|| pages.packed_source().cloned())
                         .flatten();
                     for (id, page) in &mut pages.resident {
-                        if let Some(view) = page.preparation.check()
-                            && (if streaming_main == Some(view) {
-                                view_ready(view)?
-                                    && match room.sun {
-                                        Some(sun) => sunlight.page_ready(sun, view, world, &page.draws, &pipelines)?,
-                                        None => true,
-                                    }
-                            } else {
-                                shadows_for(view)?.is_some()
-                            })
-                            && placement_ready(view, &page.draws, view.camera == main)?
-                        {
-                            page.preparation = Preparation::Ready(view);
-                            pages.spatial.changed(*id);
-                            shadow_became_ready = true;
-                            if trace_placement_draws
-                                && !page.draws.independent_rigid_draws()
-                                && shadows_for(view)?.is_some()
+                        let previous = page.preparation;
+                        for (draws, preparation) in page.sections_mut() {
+                            if let Some(view) = preparation.check()
+                                && (if streaming_main == Some(view) {
+                                    view_ready(view)?
+                                        && match room.sun {
+                                            Some(sun) => sunlight.page_ready(sun, view, world, draws, &pipelines)?,
+                                            None => true,
+                                        }
+                                } else {
+                                    shadows_for(view)?.is_some()
+                                })
+                                && placement_ready(view, draws, view.camera == main)?
                             {
-                                page.confirm_ray(view, extracted_mesh);
+                                *preparation = Preparation::Ready(view);
+                                pages.spatial.changed(*id);
+                                shadow_became_ready = true;
+                                for (entity, _, _) in draws.draws() {
+                                    world.entity_mut(entity).remove::<(NoFrustumCulling, DirectionalShadowWarmup)>();
+                                }
+                                debug!(space = name, ?id, generation = ?room.root, section = ?draws.root, "placement page GPU ready");
                             }
-                            for (entity, _, _) in page.draws.draws() {
-                                world.entity_mut(entity).remove::<(NoFrustumCulling, DirectionalShadowWarmup)>();
-                            }
-                            debug!(space = name, ?id, generation = ?room.root, "placement page GPU ready");
+                        }
+                        if trace_placement_draws
+                            && !previous.ready()
+                            && let Preparation::Ready(view) = page.preparation
+                            && !page.draws.independent_rigid_draws()
+                            && shadows_for(view)?.is_some()
+                        {
+                            page.confirm_ray(view, extracted_mesh);
                         }
                         if let Some(source) = &packed_source
                             && page.draws.ray_watch.pending()
@@ -3835,6 +3902,51 @@ pub fn gpu_readiness(
                     }
                     if shadow_became_ready {
                         pages.advance_shadow_revision();
+                    }
+                    if let Some(frame) = readiness_probe
+                        && !pages.ready()
+                    {
+                        for (page, status) in pages.missing_required_pages().take(2) {
+                            debug!(target: "mundus_viewer::placement_readiness",
+                                frame, space = name, ?page, status, "required placement page");
+                            let Some(view) = streaming_main else { continue };
+                            let Some(draws) = pages.resident.get(&page).map(|page| &page.draws) else { continue };
+                            let color_ready = placement_ready(view, draws, true)?;
+                            debug!(target: "mundus_viewer::placement_readiness",
+                                frame, ?page, color_ready, "required placement color");
+                            let Some(cascades) = room.sun.and_then(|sun| sunlight.cascades(sun, view)) else { continue };
+                            for cascade in cascades.flatten() {
+                                for (entity, mesh, material) in draws.draws() {
+                                    let main = entity.into();
+                                    let render = world.get::<RenderEntity>(entity).map(|render| render.id());
+                                    if page_shadow_cascade_ready(
+                                        cascade.queue, std::iter::once((main, render)),
+                                        |id| pipeline_ready(&pipelines, id),
+                                        |main, render| sunlight.shadow_ready_without_bin(&cascade, main, render, world, &pipelines),
+                                    )? {
+                                        continue;
+                                    }
+                                    let warm = world.get::<DirectionalShadowWarmup>(entity).is_some();
+                                    let visible = cascade.visible.is_some_and(|visible| {
+                                        visible.entity_pair_is_visible(render.unwrap_or(Entity::PLACEHOLDER), main)
+                                            || visible.entity_pair_is_visible(Entity::PLACEHOLDER, main)
+                                    });
+                                    let warm_pipeline = mesh.and_then(|mesh| sunlight.warmups.pipeline(
+                                        cascade.retained, main, mesh, material, world.get::<Lightmap>(entity).is_some(),
+                                    ));
+                                    debug!(target: "mundus_viewer::placement_readiness",
+                                        frame, ?page, ?entity, cascade = ?cascade.retained,
+                                        warm, visible, ?mesh, ?material, ?warm_pipeline,
+                                        extracted_mesh = ?sunlight.mesh_instances.mesh_asset_id(main),
+                                        stock_pipeline = ?sunlight.specialized.get(&cascade.retained)
+                                            .and_then(|view| view.get(&main)).map(|entry| entry.0),
+                                        no_frustum_culling = world.get::<NoFrustumCulling>(entity).is_some(),
+                                        queued = cascade.queue.0.queued_batch(main).is_some(),
+                                        "first blocked directional caster");
+                                    break;
+                                }
+                            }
+                        }
                     }
                     let ready_view = match room.preparation {
                         Preparation::Ready(view) if pages.ready() => Some(view),
@@ -3862,6 +3974,20 @@ pub fn gpu_readiness(
     }
 }
 
+pub(crate) fn admit_packed_pages(
+    mut stream: ResMut<Stream>,
+    index: Res<SceneIndex>,
+    visual: Res<crate::forest_tier_startup::visual::VisualForestProducts>,
+    canopies: Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
+    device: Option<Res<RenderDevice>>,
+) {
+    if let Some(space) = stream.packed_page_admission.take() {
+        placement_pages::schedule(
+            &mut stream, &index, None, &space, None, device.as_deref(), (Some(&visual), canopies.as_deref()),
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Scene streaming declares its ECS resource access"
@@ -3883,6 +4009,7 @@ pub fn stream_spaces(
     shadows: (
         Option<Res<DirectionalLightShadowMap>>,
         Query<&CascadeShadowConfig>,
+        Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
     ),
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -3894,6 +4021,7 @@ pub fn stream_spaces(
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.room").entered();
     let (window, forest, surface) = cameras;
+    stream.packed_page_admission = None;
     let aspect = portal::aspect(&window);
     let candidate = portal::candidate(&index, &pilot, aspect).filter(|c| c.demand);
     let target = candidate.as_ref().map(|c| c.target.space.as_str());
@@ -3957,19 +4085,22 @@ pub fn stream_spaces(
     let attempt = stream.placement_step.take();
     let shadow_override = controls.as_ref().and_then(|c| c.shadow_override);
     let all = stream.require_all_placement_pages;
-    let regional_color = forest
+    let regional_coverage = forest
         .as_deref()
         .zip(surface.as_deref())
         .and_then(|(forest, surface)| {
             let room = stream.resident.get(&pilot.space)?;
-            (!all
-                && editor.is_none()
-                && room.pages.as_ref()?.packed_source().is_some()
-                && stream.ray_environment.is_none()
-                && target != Some(pilot.space.as_str()))
-            .then(|| forest.complete_regional_cells(surface.main_camera, room.root, &stream))
+            if all
+                || editor.is_some()
+                || room.pages.as_ref()?.packed_source().is_none()
+                || stream.ray_environment.is_some()
+                || target == Some(pilot.space.as_str())
+            {
+                return None;
+            }
+            Some(forest.regional_donor_cells(surface.main_camera, room.root, &stream))
         });
-    let (shadow_map, cascades) = shadows;
+    let (shadow_map, cascades, canopies) = shadows;
     // The renderer can clamp the authored shadow map size to the device limit.
     let shadow_map_size = shadow_map
         .as_ref()
@@ -3979,7 +4110,13 @@ pub fn stream_spaces(
                 .as_ref()
                 .map_or(usize::MAX, |d| d.limits().max_texture_dimension_2d as usize),
         );
-    let mut regional_color = regional_color.unwrap_or_default();
+    let mut regional_donors = regional_coverage.unwrap_or_default();
+    let mut regional_color = regional_donors
+        .iter()
+        .filter_map(|(&cell, grant)| (grant.complete && !grant.stock_needed).then_some(cell))
+        .collect();
+    let can_use_canopy = !all && editor.is_none() && stream.ray_environment.is_none()
+        && target != Some(pilot.space.as_str());
     let mut refreshed_catalogs = 0;
     for (name, room) in &mut stream.resident {
         let Some(pages) = &mut room.pages else {
@@ -4055,7 +4192,32 @@ pub fn stream_spaces(
         } else {
             BTreeSet::new()
         });
-        let demand_changed = pages.demand(
+        pages.set_regional_donors(if main {
+            std::mem::take(&mut regional_donors)
+        } else {
+            BTreeMap::new()
+        });
+        let primary_canopy = (main && can_use_canopy).then(|| {
+            let light = sun.and(room.sun)?;
+            let [_, _, before_c3_far, c3_far] = cascades.get(light).ok()?.bounds.as_slice() else {
+                return None;
+            };
+            if !before_c3_far.is_finite() || *before_c3_far <= 0. || !c3_far.is_finite()
+                || c3_far <= before_c3_far
+            {
+                return None;
+            }
+            let coverage = canopies.as_deref()?.stock_coverage(
+                room.root,
+                pages.packed_source()?,
+                surface.as_deref()?.main_camera,
+                light,
+                eye,
+                room.sun_revision,
+            );
+            Some(placement_pages::PrimaryCanopyDemand { before_c3_far: *before_c3_far, coverage })
+        }).flatten();
+        let demand_changed = pages.demand_with_canopy(
             name,
             eye,
             attempted,
@@ -4069,6 +4231,7 @@ pub fn stream_spaces(
                 motion_sun,
                 shadow_map_size,
             },
+            primary_canopy,
         );
         pages.record_demand_receipts(name, room.root, main, demand_changed);
     }
@@ -4405,12 +4568,20 @@ pub fn stream_spaces(
                     .is_some_and(|r| r.revision == r.requested_revision)
         });
     let Some(name) = next else {
-        if stream.has_placement_pages(&pilot.space)
+        let plan_before_stock = !all
+            && editor.is_none()
+            && target.is_none()
+            && stream.ray_environment.is_none()
+            && forest.is_some()
+            && surface.is_some()
+            && stream.resident.get(&pilot.space).is_some_and(|room| {
+                room.pages.as_ref().and_then(PageRoom::packed_source).is_some()
+            });
+        if plan_before_stock {
+            stream.packed_page_admission = Some(pilot.space.clone());
+        } else if stream.has_placement_pages(&pilot.space)
             || target.is_some_and(|target| stream.has_placement_pages(target))
         {
-            let started = Instant::now();
-            let before = stream.page_work.active_read_pages();
-            let workers_before = stream.page_work.active_reads();
             placement_pages::schedule(
                 &mut stream,
                 &index,
@@ -4418,12 +4589,8 @@ pub fn stream_spaces(
                 &pilot.space,
                 target,
                 device.as_deref(),
+                (None, None),
             );
-            let submitted = stream.page_work.active_read_pages() - before;
-            if submitted != 0 {
-                let workers = stream.page_work.active_reads() - workers_before;
-                debug!(submitted, workers, dispatch_us = %started.elapsed().as_micros(), "placement page dispatch");
-            }
         }
         return;
     };

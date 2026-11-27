@@ -19,6 +19,8 @@ pub(crate) struct ScopedForestCut<'a> {
     pub scope: ForestFrontierScope,
     pub packet: &'a StaticMeshPrimaryPacket,
     pub backing: &'a Arc<PreparedCut>,
+    /// These slabs prepare ordinary stock while the renderer keeps the cut.
+    pub stock_cells: &'a BTreeSet<HlodNode>,
 }
 
 /// Common source and room identity for one physical view's replacement set.
@@ -105,6 +107,7 @@ struct ProjectedRoot {
     source_eye: Entity,
     space: String,
     sections: BTreeMap<HlodNode, ProjectedSection>,
+    stock_cells: BTreeSet<HlodNode>,
     complete: bool,
 }
 
@@ -292,6 +295,7 @@ impl ScopedForestProjectionCache {
                 && old.space == view.space
                 && old.packet.generation() == cut.packet.generation()
                 && old.backing.as_ptr() == Arc::as_ptr(cut.backing)
+                && &old.stock_cells == cut.stock_cells
         });
         if let Some(previous) = previous.filter(|root| root.complete)
             && previous.sections.values().all(|section| {
@@ -319,7 +323,7 @@ impl ScopedForestProjectionCache {
         }
         let _zone = info_span!("forest.projection.prepare_root").entered();
         // Reject malformed root membership before recording any standby usage.
-        let sections: Vec<_> = sections.into_iter().collect();
+        let mut sections: Vec<_> = sections.into_iter().collect();
         let mut seen = BTreeSet::new();
         for &(packet, proof, _) in &sections {
             let slab = packet.parent();
@@ -333,6 +337,7 @@ impl ScopedForestProjectionCache {
             }
         }
 
+        sections.retain(|(packet, _, _)| !cut.stock_cells.contains(&packet.parent()));
         let mut retained = BTreeMap::new();
         let sections_len = sections.len();
         for (packet, proof, coverage) in sections {
@@ -398,6 +403,7 @@ impl ScopedForestProjectionCache {
                 source_eye: view.source_eye,
                 space: view.space.to_owned(),
                 sections: retained,
+                stock_cells: cut.stock_cells.clone(),
                 complete,
             })
         })

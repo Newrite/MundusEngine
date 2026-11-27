@@ -9,9 +9,13 @@ use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::hlod::HlodNode;
 use mundus_world::hlod::forest_geometry::FAR_FOREST_LEVELS;
 
-const USAGE: &str = "usage: mundus-cook forest-visual [--node <width> <x> <z>] <output-pack> <source-pack> [overlay-pack ...]";
+const USAGE: &str = "usage: mundus-cook forest-visual [--catalogue-only] [--node <width> <x> <z>] <output-pack> <source-pack> [overlay-pack ...]";
 
 pub(super) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
+    let catalogue_only = args
+        .first()
+        .is_some_and(|arg| arg == Path::new("--catalogue-only"));
+    let args = if catalogue_only { &args[1..] } else { args };
     let (selected, args) = match args {
         [flag, width, x, z, rest @ ..] if flag == Path::new("--node") => {
             let width = width.to_str().ok_or(USAGE)?.parse::<u32>()?;
@@ -56,7 +60,12 @@ pub(super) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
         record_bytes,
         || true,
     )?;
-    let stats = forest_visual::cook_packed(&geometry.vfs, stage.path(), &cache, selected)?;
+    let cook = if catalogue_only {
+        forest_visual::cook_catalogue
+    } else {
+        forest_visual::cook_packed
+    };
+    let stats = cook(&geometry.vfs, stage.path(), &cache, selected)?;
     let packed = publish(&Vfs::new(vec![Mount::loose(stage.path())?]), &output)?;
     println!(
         "Visual forest cook {stats:?} {packed:?} seconds={:.2}",

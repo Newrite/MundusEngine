@@ -721,8 +721,12 @@ impl PlacementDemand {
                     if space == main_space && scope.contains(id) {
                         continue;
                     }
-                    let draws = &stream.resident[space].pages.as_ref().unwrap().resident[id].draws;
-                    collect(self, space, Some(*id), draws);
+                    let page = &stream.resident[space].pages.as_ref().unwrap().resident[id];
+                    for (draws, preparation) in page.sections() {
+                        let projection_page =
+                            (draws.root == page.draws.root || preparation.ready()).then_some(*id);
+                        collect(self, space, projection_page, draws);
+                    }
                 }
             }
         } else {
@@ -736,7 +740,12 @@ impl PlacementDemand {
                 if let Some(pages) = &room.pages {
                     for (&id, page) in &pages.resident {
                         if space != main_space || !scope.contains(&id) {
-                            collect(self, space, Some(id), &page.draws);
+                            for (draws, preparation) in page.sections() {
+                                let projection_page = (draws.root == page.draws.root
+                                    || preparation.ready())
+                                .then_some(id);
+                                collect(self, space, projection_page, draws);
+                            }
                         }
                     }
                 }
@@ -760,7 +769,11 @@ impl PlacementDemand {
                 let Some(page) = pages.and_then(|pages| pages.resident.get(&id)) else {
                     return false;
                 };
-                collect(self, main_space, Some(id), &page.draws);
+                for (draws, preparation) in page.sections() {
+                    let projection_page =
+                        (draws.root == page.draws.root || preparation.ready()).then_some(id);
+                    collect(self, main_space, projection_page, draws);
+                }
                 true
             });
             self.visits.main_sparse_projection_rebuilds = usize::from(forest[0].is_some());

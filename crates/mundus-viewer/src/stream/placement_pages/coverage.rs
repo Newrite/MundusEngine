@@ -217,6 +217,17 @@ impl Volume {
             || self.reaches_local_light(bounds)
     }
 
+    /// Foreground stock keeps every earlier cascade and secondary view. The
+    /// upstream caster may lie well outside the nearer receiver's eye frustum.
+    pub(super) fn main_c3_only(&self, bounds: Bounds, near: &Self) -> bool {
+        let (main, mirrors) = self.eyes.split_first().expect("main coverage eye");
+        !self.all
+            && main.needs_caster(bounds)
+            && !near.eyes[0].needs_caster(bounds)
+            && !mirrors.iter().any(|eye| eye.sees(bounds) || eye.needs_caster(bounds))
+            && !self.reaches_local_light(bounds)
+    }
+
     pub(super) fn page_coverage(&self, bounds: Bounds) -> PageCoverage {
         let (main, mirrors) = self.eyes.split_first().expect("main coverage eye");
         PageCoverage {
@@ -451,6 +462,30 @@ mod tests {
         assert!(!motion.includes(behind_eye));
         let full = Volume::new(Pose::IDENTITY, settings, &[]);
         assert!(full.includes(behind_eye));
+    }
+
+    #[test]
+    fn main_c3_partition_preserves_upstream_near_and_independent_casters() {
+        let settings = ViewSettings {
+            far: 1000.,
+            sun: Some(([1., 0., 0.], 1000.)),
+            ..settings()
+        };
+        let near = Volume::with_receiver_limit(
+            Pose::IDENTITY,
+            settings,
+            &[],
+            Some(MotionSunCoverage { receiver_far: 200., sample_cascade_far: 200. }),
+        );
+        let full = Volume::new(Pose::IDENTITY, settings, &[]);
+        let distant_caster = cube([-600., 0., -400.]);
+        assert!(full.main_c3_only(distant_caster, &near));
+        assert!(!full.main_c3_only(cube([-600., 0., -40.]), &near));
+        let spot = Bounds { min: [-650., -2., -410.], max: [1., 2., -390.] };
+        let local = Volume::new(Pose::IDENTITY, settings, &[spot]);
+        assert!(!local.main_c3_only(distant_caster, &near));
+        let mirror = Volume::new(Pose::IDENTITY, ViewSettings { mirror_height: Some(-1.), ..settings }, &[]);
+        assert!(!mirror.main_c3_only(distant_caster, &near));
     }
 
     fn cube(center: [f32; 3]) -> Bounds {

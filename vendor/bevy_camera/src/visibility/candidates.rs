@@ -109,6 +109,36 @@ impl CpuVisibilityScopes {
             self.changed.insert(id);
         }
     }
+
+    /// Commit a prepared replacement of this footprint using its exact changed
+    /// members. The owner validates the complete roster and its delta before
+    /// staging it. This check prevents a stale transaction from replacing a newer
+    /// footprint without walking the common membership.
+    pub fn replace_footprint(
+        &mut self,
+        key: NonZeroU64,
+        expected: &CpuVisibilitySelection,
+        complete: &CpuVisibilitySelection,
+        added: &CpuVisibilitySelection,
+        removed: &CpuVisibilitySelection,
+    ) -> bool {
+        let Some(old) = self.footprints.get_mut(&key) else {
+            return false;
+        };
+        if !old.same_selection(expected) {
+            return false;
+        }
+        *old = complete.clone();
+        for &id in removed.candidates() {
+            self.claimed.remove(&id);
+            self.changed.insert(id);
+        }
+        for &id in added.candidates() {
+            self.claimed.insert(id);
+            self.changed.insert(id);
+        }
+        true
+    }
     /// Grow or replace only an independently ordinary extension of an existing
     /// footprint. Its established covered source array is never read.
     pub fn set_additional_footprint(

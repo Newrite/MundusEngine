@@ -692,6 +692,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     .as_ref()
                     .map(route::LargeTerrainEditRoute::camera)
             })
+            .or_else(|| fixture.as_ref().and_then(spawn_capture::Fixture::initial_pose))
             .unwrap_or(index.spawn.pose),
         open: edit_route.is_none()
             && flight_route.is_none()

@@ -813,14 +813,144 @@ pub(super) struct SourceRoster {
     pub(super) covered_rows: u64,
 }
 
+pub(super) struct RegionalStockDelta {
+    pub(super) release: Box<[StaticMeshStockCoverage]>,
+    pub(super) absorb: Box<[StaticMeshStockCoverage]>,
+}
+
 impl SourceRoster {
-    pub(super) fn complete_packed_cells(&self) -> impl Iterator<Item = HlodNode> + '_ {
+    pub(super) fn same_canonical_cover(&self, other: &Self) -> bool {
+        self.sections.len() == other.sections.len()
+            && self
+                .sections
+                .iter()
+                .zip(&other.sections)
+                .all(|(left, right)| {
+                    left.proof.slab.receipt() == right.proof.slab.receipt()
+                        && left.ranges == right.ranges
+                })
+    }
+
+    pub(super) fn routed_packed_roots(
+        &self,
+    ) -> impl Iterator<Item = (PlacementPageId, Entity)> + '_ {
+        self.sections
+            .iter()
+            .flat_map(|section| section.proof.partition.routed_packed_roots())
+    }
+
+    pub(super) fn released_cells(&self, next: &Self) -> BTreeSet<HlodNode> {
+        self.sections
+            .iter()
+            .filter_map(|section| {
+                let node = section.proof.slab.packet().parent();
+                (section.coverage == ForestSourceCoverage::Parent
+                    && !next.sections.iter().any(|candidate| {
+                        candidate.proof.slab.packet().parent() == node
+                            && candidate.coverage == ForestSourceCoverage::Parent
+                    }))
+                .then_some(node)
+            })
+            .collect()
+    }
+
+    pub(super) fn regional_delta(&self, outgoing: &Self) -> Option<RegionalStockDelta> {
+        if !self.packed
+            || !outgoing.packed
+            || !self
+                .canonical
+                .first()?
+                .basis()
+                .same_basis(outgoing.canonical.first()?.basis())
+        {
+            return None;
+        }
+        let release = outgoing.residual_witness(self)?;
+        let absorb = self.residual_witness(outgoing)?;
+        (!release.is_empty() || !absorb.is_empty())
+            .then_some(RegionalStockDelta { release, absorb })
+    }
+
+    /// Supply whole draws whose authored intervals leave this regional cover.
+    /// The renderer checks their exact union and current physical bindings.
+    fn residual_witness(&self, other: &Self) -> Option<Box<[StaticMeshStockCoverage]>> {
+        let mut retained = BTreeMap::<u32, Vec<Range<u32>>>::new();
+        for run in other
+            .canonical
+            .iter()
+            .flat_map(StaticMeshCanonicalRows::runs)
+        {
+            retained.entry(run.slab).or_default().push(run.rows.clone());
+        }
+        for ranges in retained.values_mut() {
+            ranges.sort_unstable_by_key(|range| range.start);
+        }
+        let retained_rows = |rows: &StaticMeshCanonicalRows| {
+            rows.runs()
+                .iter()
+                .map(|run| {
+                    retained.get(&run.slab).map_or(0, |ranges| {
+                        intersection_rows(std::slice::from_ref(&run.rows), ranges)
+                    })
+                })
+                .sum::<u64>()
+        };
+        let remaining = self
+            .canonical
+            .iter()
+            .map(|rows| u64::from(rows.row_count()) - retained_rows(rows))
+            .sum::<u64>();
+        if remaining == 0 {
+            return Some(Box::new([]));
+        }
+        let mut draws = Vec::new();
+        let mut witnessed = 0;
+        for draw in &self.draws {
+            if other.covered.binary_search(&draw.entity).is_ok() {
+                continue;
+            }
+            let kept = retained_rows(&draw.rows);
+            if kept == 0 {
+                witnessed += u64::from(draw.rows.row_count());
+                draws.push(draw.witness());
+            }
+        }
+        (witnessed == remaining).then(|| draws.into_boxed_slice())
+    }
+
+    pub(super) fn packed_donor_coverage(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            HlodNode,
+            bool,
+            crate::stream::forest_source::PackedForestCoverage,
+        ),
+    > + '_ {
         self.sections.iter().filter_map(|section| {
+            (section.coverage == ForestSourceCoverage::Parent).then_some(())?;
             let partition = &section.proof.partition;
-            (section.coverage == ForestSourceCoverage::Parent
-                && partition.covers_complete_packed_cell())
-            .then_some(partition.parent)
+            Some((
+                partition.parent,
+                partition.covers_complete_packed_cell(),
+                partition.packed_coverage()?,
+            ))
         })
+    }
+
+    pub(super) fn retains_routed_stock(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        incumbent: std::num::NonZeroU64,
+    ) -> bool {
+        self.packed
+            && self.sections.iter().all(|section| {
+                section
+                    .proof
+                    .partition
+                    .retains_routed_stock(stream, request, incumbent)
+            })
     }
 
     pub(super) fn stock_ready_for_view(

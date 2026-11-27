@@ -11,7 +11,7 @@ The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e47
 | [Camera](bevy_camera) | Per-view candidates feed visibility for managed placements. An opted-in view keeps tagged resident batches in its roster across frustum changes while respecting layers, inherited visibility and coverage scopes. Standby candidates can return through stock culling. | Exercise main, portal and planar views with changing placement, coverage and camera visibility. |
 | [Light](bevy_light) | Spatial pages supply eligible point, spot and directional candidates. Fitted directional cascades can share work across compatible eyes. Held candidates still depend on current stock eligibility and scoped scene changes. | Compare fitted and fallback cascade coverage and local-light caster lists during motion, publication and invalidation. |
 | [Core Pipeline](bevy_core_pipeline/UPSTREAM.md) | Forward and deferred prepasses expose timing at their attachment boundaries. AO replay records normal-on and normal-off variants on scratch attachments before the stock pass. | Check paired attachment, draw and submission receipts in a [contact trace](../tools/verify_contact_trace_probe.py). |
-| [PBR](bevy_pbr) | Exact shader/layout keys reuse stock material and prepass pipelines. Direct rigid instance groups retain their render sources across camera-only changes and refresh them on source component changes or removal. A masked directional caster can switch to a certified position-only alternative after its allocation and fragment-free depth pipeline are ready. Direct directional passes defer stock pipeline binding when compact variants can replace it. Prepared forest and compact shadow geometry and retained local or directional depth extend stock passes. Effects include contact shadows, full and half VBAO, atmosphere/probe reuse, opaque exports, SSR history and fog. A main-eye regional successor can prepare beside an active packet and transfer equal canonical coverage at extraction while preserving stock routing. | Check indexed and non-indexed instance draws, LOD replacement, shadows and reflection readbacks. Match optical and GPU checks to the pass affected. |
+| [PBR](bevy_pbr) | Exact shader/layout keys reuse stock material and prepass pipelines. Direct rigid instance groups retain their render sources across camera-only changes and refresh them on source component changes or removal. A masked directional caster can switch to a certified position-only alternative after its allocation and fragment-free depth pipeline are ready. Direct directional passes defer stock pipeline binding when compact variants can replace it. Prepared forest and compact shadow geometry and retained local or directional depth extend stock passes. Effects include contact shadows, full and half VBAO, atmosphere/probe reuse, opaque exports, SSR history and fog. A main-eye regional successor can prepare beside an active packet and transfer canonical coverage at extraction while preserving unchanged stock routing. | Check indexed and non-indexed instance draws, LOD replacement, shadows and reflection readbacks. Match optical and GPU checks to the pass affected. |
 | [Render](bevy_render) | Managed mesh preparation and dedicated GPU backing pass through physical memory admission. Prepared draw ranges, capture receipts and render timestamps preserve exact asset, view and submission identity. Bindless material slabs retain descriptors while their resource arrays and backing buffers remain valid. The trailing queue submit flushes writes and advances callbacks even on frames with no readback commands. | Confirm admission, reuse, rejection and fenced retirement under shared pressure. Validate screenshots, readbacks, ordinary and Tracy timestamp joins, and phase coverage. |
 
 The [static GPU scene](../crates/mundus-viewer/src/render/README.md#static-gpu-scene)
@@ -36,6 +36,19 @@ The surface and prepass specializations record phase participation so an exit
 can go to the owning lane and deferred materials can skip the stock surface
 queue. The change-list iterator walks sorted visibility additions directly and
 resolves pending retries against the current render entity. [Bevy pending retry fix](https://github.com/bevyengine/bevy/pull/25816)
+
+An authoritative main-eye regional cut can hold a newly published donor out
+of color submission while its ordinary bindings and independent passes warm.
+The extraction guard checks the new physical backing and current footprint
+before committing the routing delta. A change in logical coverage requires
+whole stock draws that account for the exact rows released and absorbed.
+Released stock warms its visible phases while the incumbent still covers it.
+Unchanged ordinary residuals and shared aliases retain their draw identities.
+
+Off-frustum directional warmup specializes from the current prepared mesh
+and material and records a shader-only receipt for the exact caster and
+cascade. Visible stock casters still require ordinary extraction and queue
+readiness. A missing prepared mesh keeps visible specialization pending.
 
 Light visibility defers exact covered C3 page members. The render extraction handoff pins the matching physical pipeline and backing or restores their stock visibility before extraction. The PBR directional pass draws independently streamed regional geometry and preserves ordinary casters outside the cut. [Regional depth contract](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 
