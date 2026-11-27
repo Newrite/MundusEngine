@@ -1,6 +1,7 @@
 mod alpha_mask_coverage;
 mod normal_timing;
 mod prepass_bindings;
+mod pipeline_warmup;
 
 use crate::{
     alpha_mode_pipeline_key, binding_arrays_are_usable, buffer_layout,
@@ -53,6 +54,7 @@ use core::any::TypeId;
 pub(crate) use alpha_mask_coverage::{MASK_COVERAGE_SHADER_DEF, deferred_mask_coverage_requested};
 pub use alpha_mask_coverage::{DeferredMaskCoverageCohort, deferred_mask_coverage_cohort};
 pub use normal_timing::{install_normal_prepass_timing, NormalPrepassTimingVariants};
+pub use pipeline_warmup::DeferredMeshPipelineWarmup;
 pub use prepass_bindings::*;
 use tracing::{error, warn};
 
@@ -1014,6 +1016,35 @@ pub(crate) struct PrepassSpecializationWorkItem {
     material_type_id: TypeId,
 }
 
+fn prepass_material_mesh_key(
+    view: MeshPipelineKey,
+    mesh: MeshPipelineKey,
+    msaa: &Msaa,
+    properties: &MaterialProperties,
+    deferred: bool,
+) -> MeshPipelineKey {
+    let mut key = view | mesh | alpha_mode_pipeline_key(properties.alpha_mode, msaa);
+    if deferred {
+        key |= MeshPipelineKey::DEFERRED_PREPASS;
+    }
+    if properties.prepass_reads_material() {
+        key |= MeshPipelineKey::PREPASS_READS_MATERIAL;
+    }
+    key
+}
+
+fn prepass_specialization_key(
+    material_type_id: TypeId,
+    mesh_key: MeshPipelineKey,
+    properties: &MaterialProperties,
+) -> ErasedMaterialPipelineKey {
+    ErasedMaterialPipelineKey {
+        type_id: material_type_id,
+        mesh_key: ErasedMeshPipelineKey::new(mesh_key),
+        material_key: properties.material_key.clone(),
+    }
+}
+
 fn prepass_draw_function(
     properties: &MaterialProperties,
     mesh_key: MeshPipelineKey,
@@ -1217,23 +1248,14 @@ pub(crate) fn specialize_prepass_material_meshes(
                     continue;
                 };
 
-                let mut mesh_key =
-                    *view_key | MeshPipelineKey::from_bits_retain(mesh.key_bits.bits());
-
-                let alpha_mode = material.properties.alpha_mode;
-                match alpha_mode {
-                    AlphaMode::Opaque | AlphaMode::AlphaToCoverage | AlphaMode::Mask(_) => {
-                        mesh_key |= alpha_mode_pipeline_key(alpha_mode, msaa);
-                    }
-                    AlphaMode::Blend
-                    | AlphaMode::Premultiplied
-                    | AlphaMode::Add
-                    | AlphaMode::Multiply => {
-                        // In case this material was previously in a valid alpha_mode, remove it to
-                        // stop the queue system from assuming its retained cache to be valid.
-                        removals.push((extracted_view.retained_view_entity, *visible_entity));
-                        continue;
-                    }
+                if !matches!(
+                    material.properties.alpha_mode,
+                    AlphaMode::Opaque | AlphaMode::AlphaToCoverage | AlphaMode::Mask(_)
+                ) {
+                    // In case this material was previously in a valid alpha_mode, remove it to
+                    // stop the queue system from assuming its retained cache to be valid.
+                    removals.push((extracted_view.retained_view_entity, *visible_entity));
+                    continue;
                 }
 
                 if material.properties.reads_view_transmission_texture {
@@ -1254,9 +1276,13 @@ pub(crate) fn specialize_prepass_material_meshes(
 
                 let deferred = !forward;
 
-                if deferred {
-                    mesh_key |= MeshPipelineKey::DEFERRED_PREPASS;
-                }
+                let mut mesh_key = prepass_material_mesh_key(
+                    *view_key,
+                    MeshPipelineKey::from_bits_retain(mesh.key_bits.bits()),
+                    msaa,
+                    &material.properties,
+                    deferred,
+                );
 
                 if let Some(lightmap) = render_lightmaps.render_lightmaps.get(visible_entity) {
                     // Even though we don't use the lightmap in the forward prepass, the
@@ -1275,10 +1301,6 @@ pub(crate) fn specialize_prepass_material_meshes(
                     .entity_has_crossfading_visibility_ranges(*visible_entity)
                 {
                     mesh_key |= MeshPipelineKey::VISIBILITY_RANGE_DITHER;
-                }
-
-                if material.properties.prepass_reads_material() {
-                    mesh_key |= MeshPipelineKey::PREPASS_READS_MATERIAL;
                 }
 
                 // If the previous frame has skins or morph targets, note that.
@@ -1321,11 +1343,8 @@ pub(crate) fn specialize_prepass_material_meshes(
             continue;
         };
 
-        let key = ErasedMaterialPipelineKey {
-            type_id: item.material_type_id,
-            mesh_key: ErasedMeshPipelineKey::new(item.mesh_key),
-            material_key: item.properties.material_key.clone(),
-        };
+        let key =
+            prepass_specialization_key(item.material_type_id, item.mesh_key, &item.properties);
 
         let Some((draw_function, _)) = prepass_draw_function(
             &item.properties,

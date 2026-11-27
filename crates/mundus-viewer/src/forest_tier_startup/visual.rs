@@ -16,9 +16,10 @@ use bevy::{
     asset::{AssetEventSystems, RenderAssetUsages},
     material::OpaqueRendererMethod,
     mesh::{Indices, Mesh},
+    pbr::DeferredMeshPipelineWarmup,
     prelude::*,
     render::{
-        ExtractSchedule, MainWorld, RenderApp,
+        Extract, ExtractSchedule, MainWorld, RenderApp,
         mesh::{
             RenderMesh, RenderMeshBufferInfo,
             allocator::{
@@ -28,6 +29,7 @@ use bevy::{
         render_asset::{AssetExtractionSystems, ExtractedAssets, RenderAssets},
         render_resource::{IndexFormat, PrimitiveTopology},
         renderer::{RenderDevice, RenderQueue},
+        sync_world::RenderEntity,
     },
     tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
 };
@@ -365,6 +367,13 @@ pub(crate) fn install(app: &mut App) {
             opaque_render_method: OpaqueRendererMethod::Deferred,
             ..default()
         });
+    if app.world().contains_resource::<super::ForestTierStartup>() {
+        let layout = regional_mesh(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        DeferredMeshPipelineWarmup::install(app, material.id(), layout);
+        if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            render.add_systems(ExtractSchedule, extract_pipeline_view);
+        }
+    }
     let retention = app
         .world()
         .get_resource::<CoarseRetentionMode>()
@@ -1325,6 +1334,15 @@ fn render_mesh(product: VisualForestMesh) -> Mesh {
         positions.push(vertex.position);
         normals.push(vertex.normal);
     }
+    regional_mesh(positions, normals, color, product.geometry.indices)
+}
+
+fn regional_mesh(
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    color: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+) -> Mesh {
     Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD,
@@ -1332,7 +1350,14 @@ fn render_mesh(product: VisualForestMesh) -> Mesh {
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
     .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, color)
-    .with_inserted_indices(Indices::U32(product.geometry.indices))
+    .with_inserted_indices(Indices::U32(indices))
+}
+
+fn extract_pipeline_view(
+    mut warmup: ResMut<DeferredMeshPipelineWarmup>,
+    camera: Extract<Query<&RenderEntity, With<crate::render::MainEye>>>,
+) {
+    warmup.set_view(camera.single().ok().map(|view| view.id()));
 }
 
 fn poll(mut products: ResMut<VisualForestProducts>, mut meshes: ResMut<Assets<Mesh>>) {
