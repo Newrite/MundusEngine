@@ -33,14 +33,23 @@ struct DrawIndexed {
 }
 
 struct Dispatch {
-    first_job: u32,
+    first_active_job: u32,
+}
+
+struct DrawCounts {
+    draws: atomic<u32>,
+    observed_draws: atomic<u32>,
+    observed_rows: atomic<u32>,
+    observed_indices_low: atomic<u32>,
+    observed_indices_high: atomic<u32>,
+    active_jobs: array<u32>,
 }
 
 @group(0) @binding(0) var<storage> models: array<Mesh>;
 @group(0) @binding(1) var<storage> jobs: array<CullJob>;
 @group(0) @binding(2) var<storage, read_write> args: array<DrawIndexed>;
 @group(0) @binding(3) var<storage, read_write> visible_rows: array<VisibleRow>;
-@group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> counts: DrawCounts;
 @group(0) @binding(5) var<uniform> view: View;
 var<immediate> dispatch: Dispatch;
 
@@ -91,9 +100,8 @@ fn intersects_frustum(job: CullJob, model: mat3x4<f32>) -> bool {
 
 @if(STATIC_SCENE_STATISTICS)
 fn observe_draw(index_count: u32, count: u32) {
-    let start = 1u;
-    atomicAdd(&counts[start], 1u);
-    atomicAdd(&counts[start + 1u], count);
+    atomicAdd(&counts.observed_draws, 1u);
+    atomicAdd(&counts.observed_rows, count);
     // Accumulate a 64-bit product with 32-bit storage atomics.
     let mask = 0xffffu;
     let low_product = (index_count & mask) * (count & mask);
@@ -101,17 +109,16 @@ fn observe_draw(index_count: u32, count: u32) {
     let cross_b = (index_count & mask) * (count >> 16u) + (cross_a & mask);
     let low = (cross_b << 16u) | (low_product & mask);
     let high = (index_count >> 16u) * (count >> 16u) + (cross_a >> 16u) + (cross_b >> 16u);
-    let previous = atomicAdd(&counts[start + 2u], low);
-    atomicAdd(&counts[start + 3u], high + select(0u, 1u, previous > 0xffffffffu - low));
+    let previous = atomicAdd(&counts.observed_indices_low, low);
+    atomicAdd(&counts.observed_indices_high, high + select(0u, 1u, previous > 0xffffffffu - low));
 }
 
 @compute @workgroup_size(64)
 fn cull(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let job_index = dispatch.first_job + workgroup.x;
+    let job_index = counts.active_jobs[dispatch.first_active_job + workgroup.x];
     let job = jobs[job_index];
     if lane == 0u {
-        let visible = atomicLoad(&counts[5u + job_index / 32u]) & (1u << (job_index % 32u));
-        eligible = select(0u, 1u, visible != 0u && (job.test_group == 0u || intersects_group(job)));
+        eligible = select(0u, 1u, job.test_group == 0u || intersects_group(job));
     }
     if workgroupUniformLoad(&eligible) == 0u {
         return;
@@ -127,7 +134,7 @@ fn cull(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_i
     if lane == 0u {
         let count = atomicLoad(&visible_count);
         if count != 0u {
-            let arg = atomicAdd(&counts[0], 1u);
+            let arg = atomicAdd(&counts.draws, 1u);
             args[arg] = DrawIndexed(job.index_count, count, job.first_index, job.base_vertex, job.first_row);
             @if(STATIC_SCENE_STATISTICS)
             observe_draw(job.index_count, count);

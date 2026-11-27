@@ -58,9 +58,10 @@ commands into runs that share the pipeline, material group, model and metadata
 binding, vertex slab, index slab and index format. Each run uses one counted
 multidraw call. Jobs keep their slots while their model and geometry
 dependencies stay valid.
-A per-view bitset enables jobs for culling independently of their geometry
-and instance ranges. Hidden slots can be released when a dependency changes
-or the shared memory budget needs space. Buffer growth preserves mesh slab
+Each view keeps a dense dispatch list of active job slots. Hiding or revealing
+a job updates the list without moving persistent job or model rows. Compute
+dispatches only listed jobs. Hidden slots can be released when a dependency
+changes or the shared memory budget needs space. Buffer growth preserves mesh slab
 identity and element offsets. Draw groups resolve the current backing at
 recording time. Model-row changes and mesh publication update affected
 members. Main-color LOD changes use the view's submission state and reuse
