@@ -72,7 +72,7 @@ impl Regions {
                         .wants_proxy(distance, retained)
                 })
         };
-        for (&node, tier) in input.tiers.plans {
+        for (&node, tier) in input.tiers.plans.iter() {
             if self.plans.contains_key(&node) {
                 continue;
             }

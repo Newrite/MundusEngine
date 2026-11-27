@@ -148,6 +148,8 @@ pub(crate) struct PlacementDemand {
     // original projection during a mirror-color cut-only transition.
     pub(crate) revision: u64,
     pub(crate) aggregate_revision: u64,
+    // Only present when the latest aggregate revision is a sampled delta.
+    sampled_mesh_changes: Option<Vec<usize>>,
     pub(super) binding_view_revision: u64,
     pub(super) main_revision: u64,
     main_volume: Option<crate::texture::CullingVolume>,
@@ -206,6 +208,14 @@ impl DemandInputs {
 }
 
 impl PlacementDemand {
+    pub(crate) fn mesh_changes_since(&self, previous: Option<u64>) -> Option<&[usize]> {
+        if previous.and_then(|revision| revision.checked_add(1)) == Some(self.aggregate_revision) {
+            self.sampled_mesh_changes.as_deref()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn trace_footprint_enabled(&self) -> bool {
         self.trace_eyes[ForestProjectionPass::Main.index()].is_some()
     }
@@ -674,11 +684,15 @@ impl PlacementDemand {
             }
             self.samples = Some(samples);
             self.aggregate_revision += u64::from(entered || changed);
+            if entered {
+                self.sampled_mesh_changes = None;
+            }
             self.forest = forest;
             return true;
         }
         let left_samples = self.samples.take().is_some();
         self.aggregate_revision += 1;
+        self.sampled_mesh_changes = None;
         if left_samples {
             self.reset_aggregate();
         }

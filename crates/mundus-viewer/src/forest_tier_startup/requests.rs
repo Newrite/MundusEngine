@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::time::Duration;
 
+use mundus_vfs::ResourceFingerprint;
 use mundus_world::Bounds;
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::hlod::selection::HlodDistanceBands;
@@ -11,7 +12,8 @@ use mundus_world::hlod::selection::HlodDistanceBands;
 use super::{
     Arc, AsyncComputeTaskPool, AtomicBool, CurrentForestTiers, Entity, ForestStartup,
     ForestTierPolicy, ForestTierStartup, HlodNode, HlodRequest, Instant, Ordering, PlacementPages,
-    ReadyTiers, Stream, Task, TierState, Vfs, WorldError, block_on, poll_once, prepare_tiers,
+    ReadyTiers, Stream, Task, TierState, Vfs, WorldError, block_on, cook, finish_tiers, poll_once,
+    prepare_tiers,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -82,8 +84,31 @@ impl ForestTierWindow {
         stream: &Stream,
         visit: impl FnOnce(CurrentForestTiers<'_>) -> T,
     ) -> Option<T> {
-        (self.scope.is_current(stream) && self.ready.request == self.scope.request)
-            .then(|| visit(self.ready.view(&self.scope, &self.vfs, &self.cache)))
+        self.with_companion(stream, None, |_, tiers| visit(tiers))
+    }
+
+    pub(crate) fn with_companion<'a, T>(
+        &'a self,
+        stream: &Stream,
+        companion: Option<&'a Self>,
+        visit: impl FnOnce(&'a [HlodNode], CurrentForestTiers<'a>) -> T,
+    ) -> Option<T> {
+        if !self.scope.is_current(stream) || self.ready.request != self.scope.request {
+            return None;
+        }
+        let mut tiers = self.ready.view(&self.scope, &self.vfs, &self.cache);
+        let mut roots = &[][..];
+        if let Some(companion) = companion.filter(|window| {
+            window.scope.same(&self.scope)
+                && Arc::ptr_eq(&window.vfs, &self.vfs)
+                && window.ready.request == tiers.request
+                && window.ready.geometry.fingerprint() == tiers.geometry_manifest
+        }) {
+            tiers.plans.additional = Some(&companion.ready.plans);
+            tiers.slabs.additional = Some(&companion.ready.slabs);
+            roots = companion.roots();
+        }
+        Some(visit(roots, tiers))
     }
 }
 
@@ -93,6 +118,14 @@ pub(super) struct Requests {
     worker: Option<Worker>,
     published: Option<ForestTierWindow>,
     retry: Retry,
+    early: Early,
+}
+
+#[derive(Default)]
+struct Early {
+    attempted: Option<(ForestTierRequestScope, HlodNode)>,
+    worker: Option<Worker>,
+    published: Option<ForestTierWindow>,
 }
 
 struct Desired {
@@ -226,9 +259,76 @@ impl ForestTierStartup {
             .then(|| published.clone())
     }
 
+    /// Start one exact read-only packed window without waiting on the private store writer.
+    /// The rolling scheduler remains responsible for its ordinary discovery window.
+    pub(crate) fn request_early_window(
+        &mut self,
+        stream: &Stream,
+        scope: &ForestTierRequestScope,
+        node: HlodNode,
+        geometry: ResourceFingerprint,
+    ) {
+        if !self.vfs.is_packed_snapshot() || !scope.is_current(stream) {
+            return;
+        }
+        let requests = &mut self.requests;
+        if requests.early.worker.is_some()
+            || requests.early.published.is_some()
+            || requests.ordinary_covers(scope, node)
+            || requests
+                .early
+                .attempted
+                .as_ref()
+                .is_some_and(|(prior, attempted)| prior.same(scope) && *attempted == node)
+        {
+            return;
+        }
+        let roots: Arc<[HlodNode]> = Arc::from([node]);
+        let live = Arc::new(AtomicBool::new(true));
+        let task = AsyncComputeTaskPool::get().spawn({
+            let job = self.job.clone();
+            let vfs = self.vfs.clone();
+            let scope = scope.clone();
+            let roots = roots.clone();
+            let live = live.clone();
+            async move {
+                let prepared = (cook::Window {
+                    policy: &job.policy,
+                    lower: &job.lower,
+                    output: &job.output,
+                    roots: &roots,
+                })
+                .read_mounted(&scope.source, &vfs, scope.request, || {
+                    scope.owner_live.load(Ordering::Acquire) && live.load(Ordering::Acquire)
+                })?;
+                prepared
+                    .filter(|prepared| prepared.report.geometry.fingerprint() == geometry)
+                    .map(|prepared| finish_tiers(&job, prepared))
+                    .transpose()
+            }
+        });
+        requests.early.attempted = Some((scope.clone(), node));
+        requests.early.worker = Some(Worker {
+            scope: scope.clone(),
+            roots,
+            live,
+            task,
+        });
+    }
+
+    /// The early closure is valid until the ordinary window has the same root
+    /// or the source's mounted authority changes.
+    pub(crate) fn early_window(&self, stream: &Stream) -> Option<ForestTierWindow> {
+        let window = self.requests.early.published.as_ref()?;
+        let node = window.requested[0];
+        (window.scope.is_current(stream) && !self.requests.ordinary_covers(&window.scope, node))
+            .then(|| window.clone())
+    }
+
     pub(super) fn poll_requests(&mut self, stream: &Stream, lower: Option<&ForestStartup>) {
         let requests = &mut self.requests;
         requests.collect(stream, &self.vfs, &self.job.output, Instant::now());
+        requests.collect_early(stream, &self.vfs, &self.job.output);
         if requests.worker.is_some() || lower.is_some_and(ForestStartup::worker_pending) {
             return;
         }
@@ -299,6 +399,61 @@ impl ForestTierStartup {
 }
 
 impl Requests {
+    fn ordinary_covers(&self, scope: &ForestTierRequestScope, node: HlodNode) -> bool {
+        self.published.as_ref().is_some_and(|window| {
+            window.scope.same(scope) && window.ready.plans.contains_key(&node)
+        })
+    }
+
+    fn collect_early(&mut self, stream: &Stream, vfs: &Arc<Vfs>, cache: &std::path::Path) {
+        if self.early.published.as_ref().is_some_and(|window| {
+            !window.scope.is_current(stream)
+                || self.ordinary_covers(&window.scope, window.requested[0])
+        }) {
+            self.early.published = None;
+        }
+        let Some(worker) = &mut self.early.worker else {
+            return;
+        };
+        if !worker.scope.is_current(stream) {
+            worker.live.store(false, Ordering::Release);
+        }
+        let Some(result) = block_on(poll_once(&mut worker.task)) else {
+            return;
+        };
+        let worker = self
+            .early
+            .worker
+            .take()
+            .expect("polled early worker exists");
+        let node = worker.roots[0];
+        if !worker.live.load(Ordering::Acquire) || self.ordinary_covers(&worker.scope, node) {
+            return;
+        }
+        match result {
+            Ok(Some(ready)) => {
+                bevy::log::debug!(room = ?worker.scope.room, ?node,
+                    tiers = ready.plans.len(), slabs = ready.slabs.len(),
+                    "forest mounted early CPU window ready");
+                self.early.published = Some(ForestTierWindow {
+                    scope: worker.scope.clone(),
+                    requested: worker.roots.clone(),
+                    vfs: vfs.clone(),
+                    ready: Arc::new(ready),
+                    cache: Arc::new(cache.to_owned()),
+                });
+            }
+            Ok(None) => {
+                bevy::log::debug!(room = ?worker.scope.room, ?node,
+                    "forest mounted early CPU window unavailable");
+            }
+            Err(error) => {
+                bevy::log::debug!(room = ?worker.scope.room, ?node, %error,
+                    "forest mounted early CPU window rejected");
+            }
+        }
+    }
+
     fn set(&mut self, next: Desired) {
         if self.desired.as_ref().is_some_and(|active| {
             active.scope.same(&next.scope) && active.window.roots == next.window.roots

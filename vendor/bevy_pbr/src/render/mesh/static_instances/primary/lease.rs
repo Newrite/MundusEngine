@@ -186,7 +186,16 @@ struct PhysicalInputs {
     scope: AssetScope,
     assets: [usize; 5],
     source_epoch: u64,
-    representatives: Box<[(Entity, Entity, [Option<Tick>; 16], [Option<Tick>; 16])]>,
+    representatives: Box<[RepresentativeInputs]>,
+}
+
+#[derive(PartialEq)]
+struct RepresentativeInputs {
+    entity: Entity,
+    owner: Entity,
+    entity_bindings: [Option<Tick>; 16],
+    owner_bindings: [Option<Tick>; 16],
+    camera_layer_visible: Option<bool>,
 }
 
 fn tick<T: Component>(e: &EntityRef) -> Option<Tick> {
@@ -257,6 +266,7 @@ impl PhysicalInputs {
         }
 
         let mut forced_clip = false;
+        let camera_layers = authoritative.then(|| eye.get::<RenderLayers>().unwrap_or_default());
         let representatives = aliases
             .iter()
             .map(|id| {
@@ -285,12 +295,15 @@ impl PhysicalInputs {
                         return None;
                     }
                 }
-                Some((
-                    id.id(),
-                    owner_id,
-                    binding_ticks(&alias),
-                    binding_ticks(&owner),
-                ))
+                Some(RepresentativeInputs {
+                    entity: id.id(),
+                    owner: owner_id,
+                    entity_bindings: binding_ticks(&alias),
+                    owner_bindings: binding_ticks(&owner),
+                    camera_layer_visible: camera_layers.map(|layers| {
+                        layers.intersects(alias.get::<RenderLayers>().unwrap_or_default())
+                    }),
+                })
             })
             .collect::<Option<_>>()?;
         scope.finish(world)?;
@@ -333,7 +346,9 @@ impl PhysicalInputs {
                 tick::<NormalPrepass>(&eye),
                 tick::<MotionVectorPrepass>(&eye),
                 tick::<DeferredPrepass>(&eye),
-                tick::<RenderLayers>(&eye),
+                // A regional cut tracks its own effective layer membership.
+                // An unrelated layer change cannot alter its physical inputs.
+                (!authoritative).then(|| tick::<RenderLayers>(&eye)).flatten(),
             ],
             clip_from_view,
             // Regional geometry uses bounded, independently selected footprints.
@@ -353,6 +368,85 @@ impl PhysicalInputs {
             representatives,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn regional_layer_sample_tracks_alias_membership_without_unrelated_layers() {
+    use bevy_asset::Assets;
+    use bevy_camera::RenderTargetInfo;
+    use bevy_math::Affine3A;
+    use bevy_render::storage::ShaderBuffer;
+
+    let mut world = World::new();
+    world.init_resource::<Messages<AssetEvent<Mesh>>>();
+    world.init_resource::<Messages<AssetEvent<bevy_image::Image>>>();
+    world.init_resource::<Messages<AssetEvent<StandardMaterial>>>();
+    world.init_resource::<Messages<AssetEvent<Shader>>>();
+    world.init_resource::<Messages<AssetEvent<ShaderBuffer>>>();
+    let mut materials = Assets::<StandardMaterial>::default();
+    let material = materials.add(StandardMaterial::default());
+    world.insert_resource(materials);
+    let mut camera = Camera::default();
+    camera.computed.target_info = Some(RenderTargetInfo {
+        physical_size: UVec2::splat(16),
+        ..default()
+    });
+    let eye = world
+        .spawn((
+            camera,
+            NoIndirectDrawing,
+            DeferredPrepass,
+            Msaa::Off,
+            RenderLayers::layer(2).with(9),
+            VisibleEntities::default(),
+        ))
+        .id();
+    let owner = world.spawn_empty().id();
+    let storage = StaticMeshInstances::new(Arc::new([Affine3A::IDENTITY])).unwrap();
+    let mesh = Mesh3d::default();
+    let range = StaticMeshInstanceRange::new(owner, eye, &storage, mesh.id(), material.id(), 0..1)
+        .unwrap();
+    let alias = world
+        .spawn((
+            mesh,
+            MeshMaterial3d(material),
+            range,
+            RenderLayers::layer(2),
+            ManagedVisibilityCandidate,
+            ListedVisibilityCandidate,
+        ))
+        .id();
+    world
+        .get_mut::<VisibleEntities>(eye)
+        .unwrap()
+        .get_mut(TypeId::of::<Mesh3d>())
+        .push(alias);
+    let source = SourceRoster {
+        world_bounds: None,
+        draws: MainEntityHashMap::default(),
+        meshes: Box::new([]),
+        materials: Box::new([]),
+    };
+    let sample = |world: &World, clock: &mut ScopeClock, authoritative| {
+        PhysicalInputs::sample(
+            world, eye, &[alias.into()], 0, &source, clock, None, None, true, authoritative,
+        )
+        .unwrap()
+    };
+    let mut regional_clock = ScopeClock::default();
+    let mut ordinary_clock = ScopeClock::default();
+    let initial = sample(&world, &mut regional_clock, true);
+    let ordinary = sample(&world, &mut ordinary_clock, false);
+
+    world.increment_change_tick();
+    world.entity_mut(eye).insert(RenderLayers::layer(2));
+    assert!(sample(&world, &mut regional_clock, true) == initial);
+    assert!(sample(&world, &mut ordinary_clock, false) != ordinary);
+
+    world.increment_change_tick();
+    world.entity_mut(eye).insert(RenderLayers::layer(9));
+    assert!(sample(&world, &mut regional_clock, true) != initial);
 }
 
 #[derive(Resource, Default)]
@@ -697,6 +791,8 @@ fn completed(
 }
 
 fn guard(main: &mut World, render: &mut World) {
+    #[cfg(feature = "trace")]
+    let _zone = tracing::info_span!("streaming.primary.guard").entered();
     let trial = main.resource::<Trial>();
     let trials = trial.eyes.clone();
     let promotions = trial.promotions.clone();
@@ -1124,44 +1220,75 @@ impl StaticMeshPacketPhases<'_, '_> {
         current: &Current,
         rows: &StaticMeshInstanceBuffers,
         id: MainEntity,
-    ) -> Option<Bucket> {
-        self.prepared_alias(current, rows, id).then_some(())?;
-        let c = rows.ranges.get(&id)?.as_ref()?;
-        let group = rows.groups.get(&c.owner)?;
-        let prepared = group.prepared.as_ref().ok()?;
-        let mesh_id = c.source.mesh?;
-        let geometry = ShadowDrawGeometry::get(mesh_id, &self.meshes, &self.allocator)?;
-        let (mesh, vertex, index) = geometry.stock_indexed()?;
+    ) -> Result<Bucket, &'static str> {
+        self.prepared_alias(current, rows, id)?;
+        let c = rows
+            .ranges
+            .get(&id)
+            .and_then(Option::as_ref)
+            .ok_or("alias model range unavailable")?;
+        let group = rows
+            .groups
+            .get(&c.owner)
+            .ok_or("alias model owner unavailable")?;
+        let prepared = group
+            .prepared
+            .as_ref()
+            .map_err(|_| "alias model binding preparing")?;
+        let mesh_id = c.source.mesh.ok_or("alias range mesh unavailable")?;
+        let geometry = ShadowDrawGeometry::get(mesh_id, &self.meshes, &self.allocator)
+            .ok_or("alias mesh backing unavailable")?;
+        let (mesh, vertex, index) = geometry
+            .stock_indexed()
+            .ok_or("alias index backing unavailable")?;
         if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
-            return None;
+            return Err("alias geometry is not a triangle list");
         }
         let RenderMeshBufferInfo::Indexed {
             count,
             index_format,
         } = mesh.buffer_info
         else {
-            return None;
+            return Err("alias mesh is not indexed");
         };
-        let end = index.range.start.checked_add(count)?;
+        let end = index
+            .range
+            .start
+            .checked_add(count)
+            .ok_or("alias index offsets overflow")?;
         if count == 0 || end > index.range.end {
-            return None;
+            return Err("alias index range does not fit allocation");
         }
         let (vertex_offset, verts) = super::super::local_vertex_stream(
             vertex.range.clone(),
             mesh.layout.0.layout().array_stride,
         );
         let (material_id, material_group) = (
-            c.source.material?.untyped(),
+            c.source
+                .material
+                .ok_or("alias range material unavailable")?
+                .untyped(),
             self.material_instances
-                .bind_group(id, &self.materials, &self.bindings)?,
+                .bind_group(id, &self.materials, &self.bindings)
+                .ok_or("alias material binding unavailable")?,
         );
-        let material = self.materials.get(material_id)?;
-        let (_, cached, draw_function) = *self.specialized.get(&current.view)?.get(&id)?;
+        let material = self
+            .materials
+            .get(material_id)
+            .ok_or("alias prepared material unavailable")?;
+        let (_, cached, draw_function) = *self
+            .specialized
+            .get(&current.view)
+            .and_then(|view| view.get(&id))
+            .ok_or("alias specialization unavailable")?;
         let batch = OpaqueNoLightmap3dBatchSetKey {
             pipeline: cached,
             draw_function,
             material_bind_group_index: Some(material.binding.group.0),
-            slabs: self.allocator.mesh_slabs(&mesh_id)?,
+            slabs: self
+                .allocator
+                .mesh_slabs(&mesh_id)
+                .ok_or("alias mesh allocation unavailable")?,
         };
         let bin = OpaqueNoLightmap3dBinKey {
             asset_id: mesh_id.untyped(),
@@ -1172,50 +1299,69 @@ impl StaticMeshPacketPhases<'_, '_> {
         );
         let render = if masked {
             self.masked
-                .get(&current.view)?
-                .non_mesh_items
-                .get(&(batch.clone(), bin.clone()))?
-                .entities
-                .get(&id)?
+                .get(&current.view)
+                .and_then(|view| view.non_mesh_items.get(&(batch.clone(), bin.clone())))
+                .and_then(|items| items.entities.get(&id))
+                .ok_or("alias phase item unavailable")?
         } else {
             self.opaque
-                .get(&current.view)?
-                .non_mesh_items
-                .get(&(batch.clone(), bin.clone()))?
-                .entities
-                .get(&id)?
+                .get(&current.view)
+                .and_then(|view| view.non_mesh_items.get(&(batch.clone(), bin.clone())))
+                .and_then(|items| items.entities.get(&id))
+                .ok_or("alias phase item unavailable")?
         };
-        let (model_buffer, model_writes, model_bytes_written) =
-            rows.range_model_binding(id, current.eye)?;
-        let parent = c.ready.clone()?;
-        let relative = parent.start.checked_sub(group.range.start)?
-            ..parent.end.checked_sub(group.range.start)?;
-        Some(Bucket {
+        let (model_buffer, model_writes, model_bytes_written) = rows
+            .range_model_binding(id, current.eye)
+            .ok_or("alias range model binding unavailable")?;
+        let parent = c.ready.clone().ok_or("alias instance range preparing")?;
+        let relative = parent
+            .start
+            .checked_sub(group.range.start)
+            .ok_or("alias range starts before its owner")?
+            ..parent
+                .end
+                .checked_sub(group.range.start)
+                .ok_or("alias range starts before its owner")?;
+        Ok(Bucket {
             canonical: c.canonical.clone(),
             model_space: c.source.model,
             main: id,
             poses: group.poses.clone(),
             relative,
             owner: c.owner,
-            model_generation: rows.depth_generation(c.owner)?,
+            model_generation: rows
+                .depth_generation(c.owner)
+                .ok_or("alias model storage generation unavailable")?,
             mesh_id,
             mesh_upload_generation: self.allocator.mesh_content_generation(mesh_id),
-            material_id: c.source.material?,
+            material_id: c
+                .source
+                .material
+                .ok_or("alias range material unavailable")?,
             render: *render,
             masked,
             batch,
             bin,
-            pipeline: self.pipelines.get_render_pipeline(cached)?.clone(),
+            pipeline: self
+                .pipelines
+                .get_render_pipeline(cached)
+                .ok_or("alias pipeline compiling")?
+                .clone(),
             model: prepared.bind_group.clone(),
             material: material_group.clone(),
             vertex: vertex.buffer.clone(),
             vertex_offset,
-            base_vertex: verts.start.try_into().ok()?,
+            base_vertex: verts
+                .start
+                .try_into()
+                .map_err(|_| "alias base vertex does not fit")?,
             index: index.buffer.clone(),
             index_format,
             indices: index.range.start..end,
-            parent: c.ready.clone()?,
-            children: c.partition_rows()?,
+            parent: c.ready.clone().ok_or("alias instance range preparing")?,
+            children: c
+                .partition_rows()
+                .ok_or("alias partition rows unavailable")?,
             model_buffer,
             model_writes,
             model_bytes_written,
@@ -1254,12 +1400,24 @@ impl Published {
         if current.eye != eye || !Arc::ptr_eq(&current.packet.0, &packet.0) {
             return None;
         }
-        phases.allocator.content_generation()?;
+        if phases.allocator.content_generation().is_none() {
+            tracing::trace!(target: "bevy_pbr::regional_successor",
+                ?eye, generation = %packet.generation(),
+                "primary mesh upload generation unavailable");
+            return None;
+        }
         let buckets = packet
             .frontier_aliases(tier)?
             .iter()
-            .map(|id| phases.lease_bucket(current, rows, *id))
-            .collect::<Option<Box<[_]>>>()?;
+            .map(|&alias| {
+                phases.lease_bucket(current, rows, alias).map_err(|reason| {
+                    tracing::trace!(target: "bevy_pbr::regional_successor",
+                    ?eye, generation = %packet.generation(), ?alias, reason,
+                    "primary alias capture pending");
+                })
+            })
+            .collect::<Result<Box<[_]>, _>>()
+            .ok()?;
         let proof = Self {
             tier,
             packet: packet.clone(),
@@ -1269,14 +1427,28 @@ impl Published {
             buckets,
         };
         if let Some(coverage) = packet.regional_coverage(tier) {
-            if coverage.bindings.len() != proof.buckets.len()
-                || coverage.bindings.iter().zip(&proof.buckets).any(|(binding, bucket)| {
-                    binding.representative != bucket.main
-                        || binding.mesh != bucket.mesh_id
-                        || binding.material != bucket.material_id
-                        || binding.instance_rows.get() != bucket.parent.end - bucket.parent.start
-                })
+            if coverage.bindings.len() != proof.buckets.len() {
+                tracing::trace!(target: "bevy_pbr::regional_successor",
+                    ?eye, generation = %packet.generation(),
+                    "primary alias count differs from regional certificate");
+                return None;
+            }
+            if let Some((binding, _)) =
+                coverage
+                    .bindings
+                    .iter()
+                    .zip(&proof.buckets)
+                    .find(|(binding, bucket)| {
+                        binding.representative != bucket.main
+                            || binding.mesh != bucket.mesh_id
+                            || binding.material != bucket.material_id
+                            || binding.instance_rows.get()
+                                != bucket.parent.end - bucket.parent.start
+                    })
             {
+                tracing::trace!(target: "bevy_pbr::regional_successor",
+                    ?eye, generation = %packet.generation(), alias = ?binding.representative,
+                    "primary alias binding differs from regional certificate");
                 return None;
             }
         }
@@ -1899,7 +2071,7 @@ impl StaticMeshPrimarySteady {
         let buckets = candidate
             .aliases()
             .iter()
-            .map(|&id| phases.lease_bucket(current, rows, id))
+            .map(|&id| phases.lease_bucket(current, rows, id).ok())
             .collect::<Option<Vec<_>>>()?;
         if buckets.iter().any(|b| b.model_space != model) {
             return None;

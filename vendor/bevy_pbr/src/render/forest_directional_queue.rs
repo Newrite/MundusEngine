@@ -1,6 +1,6 @@
 //! Frame-local ownership of spatial shadow draws. QueueMeshes commits a whole
 //! selection or leaves its current visible sources with the ordinary phase.
-use super::*;
+use super::{*, canopy::C3_GATE_TRACE};
 use crate::render::directional_shadow_source::{RegionalShadowQueueCoverage, StaticShadowPlans};
 use bevy_app::App;
 use bevy_camera::Camera;
@@ -243,6 +243,7 @@ impl RegionalView {
         stamp: &ShadowOverlayView,
         geometry: &mut ForestCanopyGeometry,
         pinned: Option<&PinnedView>,
+        trace_gate: bool,
     ) -> Option<Self> {
         #[cfg(feature = "trace")]
         let _span = tracing::info_span!("regional_canopy.prepare").entered();
@@ -250,13 +251,22 @@ impl RegionalView {
         if pinned.is_none() {
             offers.peek()?;
         }
-        let prepass = world.get_resource::<PrepassViewBindGroup>()?;
-        let LightEntity::Directional { light_entity, .. } = world.get::<LightEntity>(stamp.view)?
-        else {
+        let unavailable = |gate| {
+            if trace_gate {
+                tracing::trace!(target: C3_GATE_TRACE, frame = stamp.frame, view = ?stamp.view, gate,
+                    "C3 canopy view unavailable");
+            }
+        };
+        let prepass = world.get_resource::<PrepassViewBindGroup>()
+            .or_else(|| { unavailable("prepass_resource"); None })?;
+        let Some(LightEntity::Directional { light_entity, .. }) = world.get::<LightEntity>(stamp.view) else {
+            unavailable("directional_light_entity");
             return None;
         };
-        let light = world.get::<ExtractedDirectionalLight>(*light_entity)?;
-        let eye = stamp.retained.auxiliary_entity?.id();
+        let light = world.get::<ExtractedDirectionalLight>(*light_entity)
+            .or_else(|| { unavailable("extracted_light"); None })?;
+        let eye = stamp.retained.auxiliary_entity
+            .or_else(|| { unavailable("camera_entity"); None })?.id();
         if prepass.no_motion_frame != Some(stamp.frame)
             || light.cascades.values().any(|maps| maps.get(3)
                 .is_some_and(|map| map.shared_with == Some(eye)))
@@ -265,19 +275,34 @@ impl RegionalView {
                 .is_some_and(|probe| probe.matches(stamp))
             || world.contains_resource::<LateDirectionalShadowRefinement>()
         {
+            unavailable(if prepass.no_motion_frame != Some(stamp.frame) {
+                "prepass_frame"
+            } else {
+                "view_compatibility"
+            });
             return None;
         }
-        let view_group = prepass.no_motion_vectors.as_ref()?.clone();
-        let view_offset = world.get::<ViewUniformOffset>(stamp.view)?.offset;
-        let projection = canopy::CanopyProjection::current(world, stamp)?;
-        let (pipeline_id, pipeline) = if let Some(pinned) = pinned {
-            (pinned.pipeline_id, pinned.pipeline.clone())
+        let view_group = prepass.no_motion_vectors.as_ref()
+            .or_else(|| { unavailable("prepass_binding"); None })?.clone();
+        let view_offset = world.get::<ViewUniformOffset>(stamp.view)
+            .or_else(|| { unavailable("view_uniform"); None })?.offset;
+        let projection = canopy::CanopyProjection::current(world, stamp)
+            .or_else(|| { unavailable("projection"); None })?;
+        let pipeline = if let Some(pinned) = pinned {
+            Some((pinned.pipeline_id, pinned.pipeline.clone()))
         } else {
-            geometry.pipeline(world)?
+            let pipeline = geometry.pipeline(world);
+            if pipeline.is_none() && trace_gate {
+                geometry.trace_regional_pipeline(world, stamp.frame);
+            }
+            pipeline
         };
         let device = world.get_resource::<RenderDevice>()?;
         let mut accepted: Vec<&RegionalCanopyOffer> = Vec::new();
         let mut draws = Vec::new();
+        let mut eligible_offers = 0;
+        let mut waiting_uploads = 0;
+        let mut first_upload_gate = None;
         if let Some(pinned) = pinned {
             for (offer, resident) in &pinned.draws {
                 draws.push(RegionalDraw {
@@ -296,6 +321,9 @@ impl RegionalView {
             if !offer.mesh.eligible(projection) {
                 continue;
             }
+            if trace_gate {
+                eligible_offers += 1;
+            }
             if accepted.iter().any(|prior| prior.overlaps(offer)) {
                 // An overlapping parent can finish uploading while its ready
                 // children own today's pass.
@@ -307,6 +335,12 @@ impl RegionalView {
                 continue;
             }
             let Some(resident) = geometry.regional(device, &offer.mesh) else {
+                if trace_gate {
+                    waiting_uploads += 1;
+                    first_upload_gate.get_or_insert_with(|| {
+                        geometry.regional_upload_gate(device, &offer.mesh)
+                    });
+                }
                 continue;
             };
             offer.receipt.prepare(&resident);
@@ -319,9 +353,16 @@ impl RegionalView {
             });
             accepted.push(offer);
         }
+        if trace_gate {
+            let pipeline_ready = pipeline.is_some();
+            tracing::trace!(target: C3_GATE_TRACE, frame = stamp.frame, view = ?stamp.view, pipeline_ready,
+                eligible_offers, waiting_uploads, ?first_upload_gate, prepared_draws = draws.len(),
+                "C3 canopy geometry gate");
+        }
         if draws.is_empty() {
             return None;
         }
+        let (pipeline_id, pipeline) = pipeline?;
         Some(Self {
             submission: canopy::RegionalCanopySubmission {
                 view: stamp.retained,
@@ -584,6 +625,9 @@ impl QueuedDirectionalForest {
             world.query_filtered::<&MainEntity, With<crate::PlanarDepthRetention>>();
         let retained_eyes: MainEntityHashSet = retained_eyes.iter(world).copied().collect();
         let cuts = world.resource::<ForestDirectionalCuts>();
+        let trace_c3 = !cuts.regional.is_empty()
+            && tracing::enabled!(target: C3_GATE_TRACE, tracing::Level::TRACE);
+        let mut matched_c3 = false;
         if let Some(geometry) = canopy_geometry.as_mut() {
             geometry.begin(
                 world,
@@ -627,7 +671,10 @@ impl QueuedDirectionalForest {
                             camera: eye.id(),
                             light: stamp.retained.main_entity.id(),
                         }));
-                    RegionalView::prepare(world, cuts, &stamp, geometry, handoff)
+                    let trace_gate = trace_c3 && (handoff.is_some()
+                        || cuts.regional_for(stamp.retained, stamp.clip_from_world).next().is_some());
+                    matched_c3 |= trace_gate;
+                    RegionalView::prepare(world, cuts, &stamp, geometry, handoff, trace_gate)
                 });
                 if let Some(regional_started) = regional_started {
                     regional_work += regional_started.elapsed();
@@ -650,6 +697,11 @@ impl QueuedDirectionalForest {
                     queued.1.insert(entity, regional);
                 }
             }
+        }
+        if trace_c3 && !matched_c3 {
+            tracing::trace!(target: C3_GATE_TRACE, frame = world.resource::<FrameCount>().0,
+                offers = cuts.regional.len(), geometry = canopy_geometry.is_some(),
+                "C3 canopy offers have no matching render view");
         }
         drop(previous);
         if let Some(geometry) = canopy_geometry {

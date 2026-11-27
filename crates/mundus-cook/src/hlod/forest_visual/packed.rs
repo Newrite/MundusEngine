@@ -103,6 +103,7 @@ fn cook(
         || HlodProductService::open_node_packets(&packets, lower.target().clone(), upper_grant);
     let mut stats = VisualForestCookStats::default();
     let mut regions = BTreeMap::new();
+    let mut shipped = BTreeSet::new();
     let mut geometry = None;
     let mut windows: Vec<_> = roots.into_iter().rev().collect();
     while let Some(root) = windows.pop() {
@@ -164,6 +165,7 @@ fn cook(
                 "visual forest catalogue geometry changed during cooking",
             ));
         }
+        let mut prepared_regions = Vec::new();
         for (&node, plan) in report.plans.iter().rev() {
             if selected.is_some_and(|selected| node != selected) {
                 continue;
@@ -184,6 +186,7 @@ fn cook(
                 };
                 if let Some(entry) = VisualForestRegion::from_input(&pages, plan, &input, body) {
                     regions.insert(node, entry);
+                    prepared_regions.push(node);
                 }
                 stats.reused += 1;
                 continue;
@@ -234,6 +237,7 @@ fn cook(
             };
             if let Some(entry) = VisualForestRegion::from_input(&pages, plan, &input, body) {
                 regions.insert(node, entry);
+                prepared_regions.push(node);
             }
             stats.ready += 1;
             stats.reused += usize::from(warm);
@@ -250,6 +254,22 @@ fn cook(
                 bytes.len(),
                 start.elapsed().as_secs_f64() * 1000.0
             );
+        }
+        if !prepared_regions.is_empty() {
+            let store = open_upper()?;
+            let write = |key: &str, bytes: &[u8]| {
+                crate::staged_file(stage, key)
+                    .and_then(|mut file| file.write_all(bytes))
+                    .map_err(|error| io(key, error))
+            };
+            for node in upper.dependency_window(prepared_regions)? {
+                if shipped.insert(node) {
+                    if node.level() == HlodLevel::Cell256 {
+                        store.export_slab(node, write)?;
+                    }
+                    store.export_tier(node, write)?;
+                }
+            }
         }
     }
     if let Some(geometry) = geometry {

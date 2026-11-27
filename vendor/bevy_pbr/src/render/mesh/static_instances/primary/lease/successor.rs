@@ -6,7 +6,27 @@ pub(super) struct StagedLease {
     clock: ScopeClock,
     sample: Option<Arc<PhysicalInputs>>,
     offer: Option<Arc<Published>>,
-    ready_release: MainEntityHashMap<AssetId<Mesh>>,
+    ready_release: MainEntityHashMap<StockBinding>,
+    reported_block: Option<(&'static str, Option<Entity>)>,
+}
+
+/// Exact stock binding previously verified in this eye's ordinary phases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StockBinding {
+    mesh: AssetId<Mesh>,
+    material: AssetId<StandardMaterial>,
+}
+
+impl StagedLease {
+    fn blocked(&mut self, frame: u32, reason: &'static str, draw: Option<Entity>) {
+        let state = (reason, draw);
+        if self.reported_block != Some(state) {
+            self.reported_block = Some(state);
+            tracing::debug!(target: "bevy_pbr::regional_successor",
+                frame, successor = %self.packet.generation(), reason, ?draw,
+                "regional successor waiting");
+        }
+    }
 }
 
 pub(super) fn guard(
@@ -58,6 +78,7 @@ pub(super) fn guard(
             sample: None,
             offer: None,
             ready_release: MainEntityHashMap::default(),
+            reported_block: None,
         });
     }
     let staged = state.successor.as_mut().unwrap();
@@ -87,20 +108,30 @@ pub(super) fn guard(
         .load(Ordering::Acquire)
         || (!recovery && incumbent_receipt.is_none())
     {
+        staged.blocked(incumbent.frame, "incumbent submission", None);
         return;
     }
     let previous_submission = incumbent_receipt.flatten();
-    let Some(offer) = &staged.offer else { return };
+    let Some(offer) = &staged.offer else {
+        let reason = if staged.sample.is_some() {
+            "successor alias phase"
+        } else {
+            "successor alias inputs"
+        };
+        staged.blocked(incumbent.frame, reason, None);
+        return;
+    };
     let proof = match offer.refresh_regional_bindings(render, next, staged.sample.as_ref()) {
         Ok(rebound) => rebound.unwrap_or_else(|| offer.clone()),
-        Err(_) => {
+        Err(reason) => {
             staged.offer = None;
+            staged.blocked(incumbent.frame, reason, None);
             return;
         }
     };
 
-    if successor.routing.as_ref().is_some_and(|delta| {
-        !routing_ready(
+    if let Some(delta) = &successor.routing
+        && let Err((reason, draw)) = routing_ready(
             main,
             render,
             eye,
@@ -108,7 +139,8 @@ pub(super) fn guard(
             delta,
             &staged.ready_release,
         )
-    }) {
+    {
+        staged.blocked(incumbent.frame, reason, draw);
         return;
     }
 
@@ -151,13 +183,16 @@ pub(super) fn guard(
         removed
     };
     let Some(mut scopes) = main.get_mut::<CpuVisibilityScopes>(eye) else {
+        staged.blocked(incumbent.frame, "visibility scopes unavailable", None);
         return;
     };
     let Some(previous_selection) = scopes.get(key).cloned() else {
+        staged.blocked(incumbent.frame, "incumbent visibility selection unavailable", None);
         return;
     };
     if let Some((before, _, delta)) = &routing {
         if !scopes.replace_footprint(key, before, &delta.complete, &delta.added, &delta.removed) {
+            staged.blocked(incumbent.frame, "incumbent visibility footprint changed", None);
             return;
         }
         scopes.set_residual(key, delta.residual.clone());
@@ -168,6 +203,7 @@ pub(super) fn guard(
         && bevy_camera::visibility::CpuVisibilityRecovery::repair_members(main, eye, affected)
             .is_none()
     {
+        staged.blocked(incumbent.frame, "stock visibility repair unavailable", None);
         if let Some(mut scopes) = main.get_mut::<CpuVisibilityScopes>(eye) {
             scopes.set(key, previous_selection);
             scopes.set_staged(key, Some(&staged_selection));
@@ -235,98 +271,111 @@ fn routing_ready(
     eye: Entity,
     incumbent: &StaticMeshPrimaryPacket,
     delta: &super::super::cut::StockRoutingDelta,
-    ready_release: &MainEntityHashMap<AssetId<Mesh>>,
-) -> bool {
+    ready_release: &MainEntityHashMap<StockBinding>,
+) -> Result<(), (&'static str, Option<Entity>)> {
     // A live ordinary draw would re-enter the unclaimed remainder on removal.
-    // Retire the physical draw while the incumbent still covers its source.
-    if delta
+    if let Some(&id) = delta
         .removed
         .candidates()
         .iter()
-        .any(|&id| main.entities().contains(id))
+        .find(|&&id| main.entities().contains(id))
     {
-        return false;
+        return Err(("stock still live", Some(id)));
     }
     if delta.covered_added.candidates().is_empty() && delta.transfer.is_none() {
-        return true;
+        return Ok(());
     }
-    let Some(rows) = render.get_resource::<StaticMeshInstanceBuffers>() else {
-        return false;
-    };
-    let Some(meshes) = render.get_resource::<RenderAssets<RenderMesh>>() else {
-        return false;
-    };
-    let Some(allocator) = render.get_resource::<MeshAllocator>() else {
-        return false;
-    };
-    let Some(materials) = render.get_resource::<ErasedRenderAssets<PreparedMaterial>>() else {
-        return false;
-    };
+    let resource = ("stock render resources", None);
+    let rows = render
+        .get_resource::<StaticMeshInstanceBuffers>()
+        .ok_or(resource)?;
+    let meshes = render
+        .get_resource::<RenderAssets<RenderMesh>>()
+        .ok_or(resource)?;
+    let allocator = render.get_resource::<MeshAllocator>().ok_or(resource)?;
+    let materials = render
+        .get_resource::<ErasedRenderAssets<PreparedMaterial>>()
+        .ok_or(resource)?;
     let held = |entity| {
         main.get::<StaticMeshRegionalDonor>(entity)
             .is_some_and(|hold| hold.eye == eye && hold.matches(incumbent))
     };
     let ready = |id: MainEntity, expected: Option<&StaticMeshStockCoverage>| {
         let entity = id.id();
-        let Some(mesh) = main.get::<Mesh3d>(entity).map(|mesh| mesh.id()) else {
-            return false;
-        };
-        let Some(material) = main
+        let error = |reason| (reason, Some(entity));
+        let mesh = main
+            .get::<Mesh3d>(entity)
+            .map(|mesh| mesh.id())
+            .ok_or_else(|| error("stock mesh component"))?;
+        let material = main
             .get::<MeshMaterial3d<StandardMaterial>>(entity)
-            .map(|material| material.id().untyped())
-        else {
-            return false;
-        };
-        if main.get::<ManagedVisibilityCandidate>(entity).is_none()
-            || materials.get(material).is_none()
-            || ShadowDrawGeometry::get(mesh, meshes, allocator).is_none()
-        {
-            return false;
+            .map(|material| material.id())
+            .ok_or_else(|| error("stock material component"))?;
+        if main.get::<ManagedVisibilityCandidate>(entity).is_none() {
+            return Err(error("stock unmanaged"));
+        }
+        if materials.get(material.untyped()).is_none() {
+            return Err(error("stock material backing"));
+        }
+        if ShadowDrawGeometry::get(mesh, meshes, allocator).is_none() {
+            return Err(error("stock mesh backing"));
         }
         let instances = main.get::<StaticMeshInstances>(entity);
         let count = instances.map_or(Some(1), |i| u32::try_from(i.transforms().len()).ok());
-        if expected
-            .is_some_and(|e| e.material.untyped() != material || count != Some(e.rows.row_count()))
-        {
-            return false;
+        // The transaction certifies authored row identity, which survives a
+        // live stock surface LOD change as release demand is restored.
+        if expected.is_some_and(|e| count != Some(e.rows.row_count())) {
+            return Err(error("stock row count differs from witness"));
         }
-        instances.is_none_or(|instances| {
-            rows.owns_rigid_rows(id, mesh, material)
+        if !instances.is_none_or(|instances| {
+            rows.owns_rigid_rows(id, mesh, material.untyped())
                 && rows.instance_count(id, mesh) == count
                 && rows
                     .groups
                     .get(&id)
                     .is_some_and(|group| group.poses.as_ptr() == instances.transforms().as_ptr())
-        })
+        }) {
+            return Err(error("stock model rows"));
+        }
+        Ok(StockBinding { mesh, material })
     };
     let transfer = delta.transfer.as_ref();
-    if !delta.covered_added.candidates().iter().all(|&entity| {
+    for &entity in delta.covered_added.candidates() {
         let id = MainEntity::from(entity);
-        transfer.is_some_and(|stock| stock.absorb_ids.contains(&id))
-            || held(entity) && ready(id, None)
-    }) {
-        return false;
+        if transfer.is_some_and(|stock| stock.absorb_ids.contains(&id)) {
+            continue;
+        }
+        if !held(entity) {
+            return Err(("new covered stock has no incumbent hold", Some(entity)));
+        }
+        ready(id, None)?;
     }
-    transfer.is_none_or(|stock| {
-        let Some(visible) = main.get::<VisibleEntities>(eye) else {
-            return false;
-        };
-        let visible = visible.get(TypeId::of::<Mesh3d>());
-        stock.absorb.iter().all(|draw| ready(draw.draw, Some(draw)))
-            && stock.release.iter().all(|draw| {
-                let id = draw.draw;
-                (incumbent.0.sources.contains(&id) || held(id.id()))
-                    && main
-                        .get::<bevy_camera::visibility::InheritedVisibility>(id.id())
-                        .is_some_and(|visibility| visibility.get())
-                    && ready(id, Some(draw))
-                    && (visible.binary_search(&id.id()).is_err()
-                        || ready_release.get(&id).is_some_and(|&mesh| {
-                            main.get::<Mesh3d>(id.id())
-                                .is_some_and(|current| current.id() == mesh)
-                        }))
-            })
-    })
+    if let Some(stock) = transfer {
+        let visible = main
+            .get::<VisibleEntities>(eye)
+            .ok_or(("stock visibility unavailable", None))?
+            .get(TypeId::of::<Mesh3d>());
+        for draw in &stock.absorb {
+            ready(draw.draw, Some(draw))?;
+        }
+        for draw in &stock.release {
+            let id = draw.draw;
+            if !incumbent.0.sources.contains(&id) && !held(id.id()) {
+                return Err(("released stock has no incumbent hold", Some(id.id())));
+            }
+            if !main
+                .get::<bevy_camera::visibility::InheritedVisibility>(id.id())
+                .is_some_and(|visibility| visibility.get())
+            {
+                return Err(("released stock hidden", Some(id.id())));
+            }
+            let binding = ready(id, Some(draw))?;
+            if visible.binary_search(&id.id()).is_ok() && ready_release.get(&id) != Some(&binding) {
+                return Err(("released stock phase", Some(id.id())));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl StaticMeshPrimarySteady {
@@ -377,6 +426,13 @@ impl StaticMeshPrimarySteady {
         ) else {
             return false;
         };
+        let material = |id| {
+            phases
+                .material_instances
+                .mesh_material(id)?
+                .try_typed::<StandardMaterial>()
+                .ok()
+        };
         if let Some(stock) = pending
             .transfer
             .as_ref()
@@ -391,7 +447,7 @@ impl StaticMeshPrimarySteady {
                         (
                             draw.draw,
                             phases.mesh_instances.mesh_asset_id(draw.draw),
-                            draw.material,
+                            material(draw.draw).unwrap_or(draw.material),
                             draw.rows.row_count(),
                         )
                     }),
@@ -406,7 +462,13 @@ impl StaticMeshPrimarySteady {
                         .entities_cpu_culling
                         .binary_search_by_key(&draw.draw, |(_, main)| *main)
                         .ok()?;
-                    Some((draw.draw, phases.mesh_instances.mesh_asset_id(draw.draw)?))
+                    Some((
+                        draw.draw,
+                        StockBinding {
+                            mesh: phases.mesh_instances.mesh_asset_id(draw.draw)?,
+                            material: material(draw.draw)?,
+                        },
+                    ))
                 }));
         }
         staged.offer = Some(Arc::new(proof));
@@ -477,9 +539,9 @@ mod tests {
         let ready = |main: &World| {
             routing_ready(main, &render, eye, &incumbent, delta, &MainEntityHashMap::default())
         };
-        assert!(!ready(&main));
+        assert_eq!(ready(&main), Err(("stock still live", Some(retiring))));
         assert!(main.despawn(retiring));
-        assert!(ready(&main));
+        assert_eq!(ready(&main), Ok(()));
 
         cut.commit_regional_successor(key);
         assert_eq!(cut.slots[&key].residual.candidates(), complete.candidates());

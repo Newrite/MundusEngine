@@ -1090,7 +1090,17 @@ fn member_pose_requires_the_exact_packet_bits() {
 
 #[test]
 fn donor_recovery_keeps_the_residual_root_and_draw_identity() {
-    use super::super::placement_pages::publish_test_section;
+    donor_recovery(false);
+}
+
+#[test]
+fn retained_donor_rows_yield_to_shared_host_pressure() {
+    donor_recovery(true);
+}
+
+fn donor_recovery(pressure: bool) {
+    use super::super::placement_pages::{publish_test_section, retained_donor_input, schedule};
+    use crate::memory::{BackingKind, Consumer, Memory};
 
     let mut fixture = Fixture::new();
     let space = fixture.source.space().id.clone();
@@ -1102,23 +1112,105 @@ fn donor_recovery_keeps_the_residual_root_and_draw_identity() {
         stream.configure_forest_leaf_batches(&fixture.source, fixture.bases.clone());
     }
 
-    assert!(publish_test_section(fixture.app.world_mut(), &space, fixture.page, 32, Some(plan)));
-    let page = fixture.stream().resident[&space].pages.as_ref().unwrap()
-        .current_forest_page(fixture.page).unwrap();
+    let generation = fixture.stream().resident[&space].root;
+    let available = fixture.stream().forest_host_headroom();
+    assert!(publish_test_section(
+        fixture.app.world_mut(),
+        &space,
+        fixture.page,
+        32,
+        Some(plan)
+    ));
+    let page = fixture.stream().resident[&space]
+        .pages
+        .as_ref()
+        .unwrap()
+        .current_forest_page(fixture.page)
+        .unwrap();
     assert_eq!(page.draws.index.len(), 1);
     assert_eq!(page.draws.mesh_placements[0].record.id, "uncovered");
     assert!(page.forest_section().is_none());
     let residual = (page.draws.root, page.draws.assets[0].0);
 
-    assert!(publish_test_section(fixture.app.world_mut(), &space, fixture.page, 32, None));
-    let page = fixture.stream().resident[&space].pages.as_ref().unwrap()
-        .current_forest_page(fixture.page).unwrap();
+    let (donors, decoded, retained) =
+        retained_donor_input(fixture.stream(), &space, fixture.page, generation).unwrap();
+    assert_eq!((donors, decoded), (3, 4));
+    assert!(retained > 0);
+    assert_eq!(
+        fixture.stream().forest_host_headroom(),
+        available - retained
+    );
+    assert_eq!(
+        retained_donor_input(fixture.stream(), &space, fixture.page, Entity::PLACEHOLDER),
+        None
+    );
+
+    if pressure {
+        let texture = fixture
+            .app
+            .world()
+            .resource::<Memory>()
+            .account(Consumer::Texture, BackingKind::Dedicated);
+        texture.set_staged_coverage_need(Some((1, available - retained + 1)));
+        assert_eq!(texture.host_reclaim_pressure(), 1);
+        fixture
+            .app
+            .world_mut()
+            .resource_scope(|world, mut stream: Mut<Stream>| {
+                schedule(
+                    &mut stream,
+                    world.resource::<SceneIndex>(),
+                    None,
+                    &space,
+                    None,
+                    None,
+                    (None, None),
+                );
+            });
+        assert_eq!(
+            retained_donor_input(fixture.stream(), &space, fixture.page, generation),
+            None
+        );
+        assert_eq!(texture.host_reclaim_pressure(), 0);
+        texture.set_staged_coverage_need(None);
+        assert_eq!(fixture.stream().forest_host_headroom(), available);
+    }
+
+    assert!(publish_test_section(
+        fixture.app.world_mut(),
+        &space,
+        fixture.page,
+        32,
+        None
+    ));
+    let page = fixture.stream().resident[&space]
+        .pages
+        .as_ref()
+        .unwrap()
+        .current_forest_page(fixture.page)
+        .unwrap();
     assert_eq!((page.draws.root, page.draws.assets[0].0), residual);
     let (donor, _) = page.forest_section().unwrap();
     assert_eq!(donor.index.len(), 3);
     assert_ne!(donor.root, residual.0);
-    assert!(donor.mesh_placements.iter().all(|row| row.record.id != "uncovered"));
-    assert_eq!(fixture.app.world().get::<ChildOf>(donor.root).unwrap().parent(), residual.0);
+    assert!(
+        donor
+            .mesh_placements
+            .iter()
+            .all(|row| row.record.id != "uncovered")
+    );
+    assert_eq!(
+        fixture
+            .app
+            .world()
+            .get::<ChildOf>(donor.root)
+            .unwrap()
+            .parent(),
+        residual.0
+    );
+    let (donors, decoded, _) =
+        retained_donor_input(fixture.stream(), &space, fixture.page, generation).unwrap();
+    assert_eq!((donors, decoded), (3, 4));
 
     let mut proof = fixture.stream().begin_packed_forest_stock(
         ForestSourceInput {

@@ -24,8 +24,8 @@ use bevy::{
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
-pub(crate) use ledger::{Account, BackingKind, Consumer, Lease};
-use ledger::{MeshGrowth, NativeSampleBasis, Pool, PoolSnapshot};
+pub(crate) use ledger::{Account, BackingKind, Consumer, HostSnapshot, Lease, PoolSnapshot};
+use ledger::{MeshGrowth, NativeSampleBasis, Pool};
 use physical::{Headroom, NativeLimits, SampleTicket};
 use serde::Deserialize;
 use std::{
@@ -142,6 +142,10 @@ impl Memory {
 
     fn snapshot(&self) -> PoolSnapshot {
         self.pool.snapshot()
+    }
+
+    pub(crate) fn allocation_snapshots(&self) -> (PoolSnapshot, HostSnapshot) {
+        self.pool.snapshots()
     }
 
     pub(crate) fn account(&self, consumer: Consumer, backing: BackingKind) -> Account {

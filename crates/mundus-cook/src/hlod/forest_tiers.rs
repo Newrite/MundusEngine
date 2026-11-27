@@ -16,7 +16,7 @@ use mundus_world::hlod::node_packet::tier::{
     NodeTierBinding, NodeTierGrant, NodeTierInputs, NodeTierPlan, NodeTierSlab, NodeTierVariant,
 };
 use mundus_world::hlod::service::HlodPublicationGrant;
-use mundus_world::hlod::service::node_packet::NodePacketStore;
+use mundus_world::hlod::service::node_packet::{NodePacketReader, NodePacketStore};
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{LodCategories, PlacementPages, WorldError};
 use serde::Deserialize;
@@ -345,11 +345,23 @@ impl<'source> ForestTierWork<'source> {
         &self.ordered[..self.lower_count]
     }
 
+    /// Accept a complete closure read from shipped immutable resources.
+    pub fn finish_mounted(self) -> Option<ForestTierReport> {
+        (!self.cancelled && self.warm == self.ordered.len()).then_some(ForestTierReport {
+            request: self.request,
+            plans: self.plans,
+            geometry: self.geometry,
+            warm: self.warm,
+            planned_rows: self.planned_rows,
+            publication: None,
+        })
+    }
+
     /// Compile one authored work window. Previously compiled nodes are retained
     /// so a missing slab or an exhausted row window does not restart the job.
     pub fn advance(
         &mut self,
-        store: &NodePacketStore,
+        store: &NodePacketReader,
         available: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
         current: impl Fn() -> bool,
     ) -> Result<ForestTierProgress, WorldError> {

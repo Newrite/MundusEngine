@@ -10,6 +10,7 @@ use crate::hlod::node_packet::tier::{
 use crate::hlod::node_packet::{
     NodeChildMembership, NodePacket, NodePacketGrant, NodePacketRecipe,
 };
+use crate::hlod::service::node_packet::NodePacketReader;
 use crate::hlod::service::{HlodProductService, HlodProductTarget, HlodPublicationGrant};
 
 const TIER_GRANT: NodeTierGrant = NodeTierGrant {
@@ -83,18 +84,14 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
         profile: "tiers".into(),
         recipe: [7; 32],
     };
+    let publication_grant = HlodPublicationGrant {
+        metadata_bytes: 192 << 10,
+        product_bytes: 16 << 10,
+        staged_product_bytes: 64 << 10,
+        write_bytes: 384 << 10,
+    };
     let open = || {
-        HlodProductService::open_node_packets(
-            &output,
-            target.clone(),
-            HlodPublicationGrant {
-                metadata_bytes: 192 << 10,
-                product_bytes: 16 << 10,
-                staged_product_bytes: 64 << 10,
-                write_bytes: 384 << 10,
-            },
-        )
-        .unwrap()
+        HlodProductService::open_node_packets(&output, target.clone(), publication_grant).unwrap()
     };
     let current = request(2);
     let root = HlodNode::new(HlodLevel::Cell1024, [-1, -1]).unwrap();
@@ -325,6 +322,39 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
         0
     );
 
+    let mut shipped = std::collections::BTreeMap::new();
+    let mut export = |key: &str, bytes: &[u8]| {
+        assert!(shipped.insert(key.to_owned(), bytes.to_vec()).is_none());
+        Ok(())
+    };
+    for slab in &slabs {
+        warm.export_slab(slab.packet().parent(), &mut export)
+            .unwrap();
+    }
+    for tier in plans() {
+        warm.export_tier(tier.node(), &mut export).unwrap();
+    }
+    let mounted = NodePacketReader::new(
+        Vfs::new(vec![pack(directory.path(), "shipped-tiers", &shipped)]),
+        target.clone(),
+        publication_grant,
+    )
+    .unwrap();
+    assert!(mounted.has_tier(root));
+    for expected in &slabs {
+        let slab = mounted
+            .reopen_tier_slab(source, expected.packet().parent(), current, ROW_GRANT, lod)
+            .unwrap()
+            .unwrap();
+        assert_eq!(slab.receipt(), expected.receipt());
+    }
+    assert!(
+        mounted
+            .reopen_tier(source, &plan, TIER_GRANT)
+            .unwrap()
+            .is_some()
+    );
+
     let replaced_mesh = snapshot(directory.path(), "mesh-edit", rows.clone(), &world, 0.4);
     let edited_resolver = DonorResolver::new(replaced_mesh.source().0, &world);
     let edited_source = NodePacketSource {
@@ -333,7 +363,8 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
         recipe,
     };
     assert!(
-        warm.reopen_tier(edited_source, &plan, TIER_GRANT)
+        mounted
+            .reopen_tier(edited_source, &plan, TIER_GRANT)
             .unwrap()
             .is_none()
     );
@@ -352,7 +383,8 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
         recipe,
     };
     assert!(
-        warm.reopen_tier(changed_source, &plan, TIER_GRANT)
+        mounted
+            .reopen_tier(changed_source, &plan, TIER_GRANT)
             .unwrap()
             .is_none()
     );

@@ -1458,57 +1458,71 @@ impl StaticMeshPacketPhases<'_, '_> {
         current: &Current,
         buffers: &StaticMeshInstanceBuffers,
         id: MainEntity,
-    ) -> bool {
-        (|| {
-            let candidate = buffers.ranges.get(&id)?.as_ref()?;
-            if candidate.eye != current.eye || !candidate.is_partition() {
-                return None;
-            }
-            let mesh = candidate.source.mesh?;
-            if self.mesh_instances.mesh_asset_id(id) != Some(mesh) {
-                return None;
-            }
-            let material_id = candidate.source.material?.untyped();
-            if self.material_instances.mesh_material(id)? != material_id {
-                return None;
-            }
-            let mat = self.materials.get(material_id)?;
-            if mat.properties.render_method != OpaqueRendererMethod::Deferred {
-                return None;
-            }
-            let (_, pipeline, draw_function) = *self.specialized.get(&current.view)?.get(&id)?;
-            self.pipelines.get_render_pipeline(pipeline)?;
-            let batch = OpaqueNoLightmap3dBatchSetKey {
-                draw_function,
-                pipeline,
-                material_bind_group_index: Some(mat.binding.group.0),
-                slabs: self.allocator.mesh_slabs(&mesh)?,
-            };
-            let bin = OpaqueNoLightmap3dBinKey {
-                asset_id: mesh.untyped(),
-            };
-            match mat.properties.render_phase_type {
-                RenderPhaseType::Opaque => {
-                    self.opaque
-                        .get(&current.view)?
-                        .non_mesh_items
-                        .get(&(batch, bin))?
-                        .entities
-                        .get(&id)?;
-                }
-                RenderPhaseType::AlphaMask => {
-                    self.masked
-                        .get(&current.view)?
-                        .non_mesh_items
-                        .get(&(batch, bin))?
-                        .entities
-                        .get(&id)?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })()
-        .is_some()
+    ) -> Result<(), &'static str> {
+        let candidate = buffers
+            .ranges
+            .get(&id)
+            .and_then(Option::as_ref)
+            .ok_or("alias model range unavailable")?;
+        if candidate.eye != current.eye || !candidate.is_partition() {
+            return Err("alias model range has a different owner");
+        }
+        let mesh = candidate
+            .source
+            .mesh
+            .ok_or("alias range mesh unavailable")?;
+        if self.mesh_instances.mesh_asset_id(id) != Some(mesh) {
+            return Err("alias extracted mesh differs from range");
+        }
+        let material_id = candidate
+            .source
+            .material
+            .ok_or("alias range material unavailable")?
+            .untyped();
+        if self.material_instances.mesh_material(id) != Some(material_id) {
+            return Err("alias extracted material differs from range");
+        }
+        let mat = self
+            .materials
+            .get(material_id)
+            .ok_or("alias material backing unavailable")?;
+        if mat.properties.render_method != OpaqueRendererMethod::Deferred {
+            return Err("alias material is not deferred");
+        }
+        let (_, pipeline, draw_function) = *self
+            .specialized
+            .get(&current.view)
+            .and_then(|view| view.get(&id))
+            .ok_or("alias specialization unavailable")?;
+        self.pipelines
+            .get_render_pipeline(pipeline)
+            .ok_or("alias pipeline compiling")?;
+        let batch = OpaqueNoLightmap3dBatchSetKey {
+            draw_function,
+            pipeline,
+            material_bind_group_index: Some(mat.binding.group.0),
+            slabs: self
+                .allocator
+                .mesh_slabs(&mesh)
+                .ok_or("alias mesh allocation unavailable")?,
+        };
+        let bin = OpaqueNoLightmap3dBinKey {
+            asset_id: mesh.untyped(),
+        };
+        let queued = match mat.properties.render_phase_type {
+            RenderPhaseType::Opaque => self
+                .opaque
+                .get(&current.view)
+                .and_then(|view| view.non_mesh_items.get(&(batch, bin)))
+                .is_some_and(|item| item.entities.contains_key(&id)),
+            RenderPhaseType::AlphaMask => self
+                .masked
+                .get(&current.view)
+                .and_then(|view| view.non_mesh_items.get(&(batch, bin)))
+                .is_some_and(|item| item.entities.contains_key(&id)),
+            _ => return Err("alias material phase unsupported"),
+        };
+        queued.then_some(()).ok_or("alias phase item unavailable")
     }
 }
 
@@ -1650,7 +1664,9 @@ impl StaticMeshInstanceBuffers {
                 s.state.selected.is_none()
                     && s.overlap
                     && Arc::ptr_eq(&s.packet.0, &packet.0)
-                    && aliases.iter().all(|id| phases.prepared_alias(s, self, *id))
+                    && aliases
+                        .iter()
+                        .all(|id| phases.prepared_alias(s, self, *id).is_ok())
             })
         {
             return false;

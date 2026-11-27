@@ -84,6 +84,8 @@ pub struct Overrides {
     main_spatial_middle_lod: Option<bool>,
     #[serde(deserialize_with = "specified")]
     main_spatial_visual_projection: Option<bool>,
+    #[serde(deserialize_with = "specified")]
+    coarse_visual_retention: Option<crate::forest_tier_startup::visual::CoarseRetentionMode>,
     #[serde(deserialize_with = "optional_object")]
     main_forest_distance_lod: Option<MainForestDistanceLod>,
     static_mesh_batch_deferred: Option<bool>,
@@ -986,6 +988,8 @@ pub struct Settings {
     pub static_mesh_batch_spatial_lod: bool,
     pub main_spatial_middle_lod: bool,
     pub main_spatial_visual_projection: bool,
+    pub(crate) coarse_visual_retention:
+        Option<crate::forest_tier_startup::visual::CoarseRetentionMode>,
     pub(crate) main_forest_distance_lod: Option<MainForestDistanceLod>,
     pub static_mesh_batch_deferred: bool,
     pub mesh_schedule_budget_us: NonZeroU64,
@@ -1087,6 +1091,7 @@ impl Overrides {
             static_mesh_batch_spatial_lod: file.static_mesh_batch_spatial_lod.unwrap_or(false),
             main_spatial_middle_lod: file.main_spatial_middle_lod.unwrap_or(false),
             main_spatial_visual_projection: file.main_spatial_visual_projection.unwrap_or(false),
+            coarse_visual_retention: file.coarse_visual_retention,
             main_forest_distance_lod: self
                 .main_forest_distance_lod
                 .or(file.main_forest_distance_lod),

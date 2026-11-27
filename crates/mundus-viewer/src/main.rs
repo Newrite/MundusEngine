@@ -835,6 +835,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             forest_view::shadow::install(&mut app, packet.clone())?;
         }
     }
+    if let Some(mode) = settings.coarse_visual_retention {
+        app.insert_resource(mode);
+    }
     if let Some((policy, lower, output)) = forest_tiers {
         forest_tier_startup::install(&mut app, &vfs, policy, lower, output)?;
         forest_discovery::dispatch::install(&mut app);

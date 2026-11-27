@@ -323,6 +323,8 @@ fn extract_row(
     timing.observe_extract(route.recorded_rows(), game.snapshot, at);
     if let Some(frame) = &mut timing.timeline.frame {
         frame.first_return = route.first_return_row() == Some(frame.row());
+        #[cfg(feature = "tracy")]
+        timeline::trace_anchor("extract", frame.row(), at);
     }
     // A partial or repeated render epoch cannot reuse the preceding prepare.
     uploads.prepare_cpu = None;
@@ -332,6 +334,8 @@ fn render_before_extract_commands(mut timing: ResMut<Timing>) {
     let at = timing.timeline.clock.now();
     if let Some(frame) = &mut timing.timeline.frame {
         frame.render_before_extract_commands = Some(at);
+        #[cfg(feature = "tracy")]
+        timeline::trace_anchor("render_begin", frame.row(), at);
     }
 }
 
@@ -340,6 +344,8 @@ fn render_after_post_cleanup(mut timing: ResMut<Timing>, uploads: Res<StaticMesh
     if let Some(mut frame) = timing.timeline.frame.take() {
         frame.render_after_post_cleanup = Some(at);
         frame.static_uploads = *uploads;
+        #[cfg(feature = "tracy")]
+        timeline::trace_anchor("render_end", frame.row(), at);
         timing.offer_frame(frame);
     }
 }

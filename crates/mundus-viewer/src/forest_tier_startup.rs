@@ -100,12 +100,47 @@ pub(crate) struct CurrentForestTiers<'a> {
     pub(crate) geometry_manifest: ResourceFingerprint,
     pub(crate) geometry: &'a Arc<ForestGeometry>,
     pub(crate) spatial: Option<ForestSpatialTiers<'a>>,
-    pub(crate) plans: &'a BTreeMap<HlodNode, NodeTierPlan>,
-    pub(crate) slabs: &'a BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+    pub(crate) plans: TierRecords<'a, NodeTierPlan>,
+    pub(crate) slabs: TierRecords<'a, Arc<NodeTierSlab>>,
     pub(crate) canopies: &'a BTreeMap<HlodNode, Arc<ForestCanopyProxy>>,
     pub(crate) slab_working_bytes: u64,
     pub(crate) cache: &'a Path,
     pub(crate) editor_sequence: Option<&'a Arc<AtomicU64>>,
+}
+
+/// The rolling window owns overlapping records. A disjoint cooked closure is
+/// visible immediately without copying either window's records.
+pub(crate) struct TierRecords<'a, T> {
+    primary: &'a BTreeMap<HlodNode, T>,
+    additional: Option<&'a BTreeMap<HlodNode, T>>,
+}
+
+impl<'a, T> TierRecords<'a, T> {
+    fn new(primary: &'a BTreeMap<HlodNode, T>) -> Self {
+        Self {
+            primary,
+            additional: None,
+        }
+    }
+
+    pub(crate) fn get(&self, node: &HlodNode) -> Option<&'a T> {
+        self.primary
+            .get(node)
+            .or_else(|| self.additional?.get(node))
+    }
+
+    pub(crate) fn contains_key(&self, node: &HlodNode) -> bool {
+        self.get(node).is_some()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&'a HlodNode, &'a T)> {
+        self.primary.iter().chain(
+            self.additional
+                .into_iter()
+                .flat_map(|records| records.iter())
+                .filter(|(node, _)| !self.primary.contains_key(node)),
+        )
+    }
 }
 
 pub(crate) struct ForestCanopyReader {
@@ -196,8 +231,8 @@ impl ReadyTiers {
                     &self.plans,
                 )
             }),
-            plans: &self.plans,
-            slabs: &self.slabs,
+            plans: TierRecords::new(&self.plans),
+            slabs: TierRecords::new(&self.slabs),
             canopies: &self.canopies,
             slab_working_bytes: self.slab_working_bytes,
             cache,
@@ -385,9 +420,9 @@ fn poll(
                 authored_packed = current.vfs.is_packed_snapshot(),
                 placement_space = %current.source.space().id,
                 geometry_manifest = ?current.geometry_manifest,
-                tiers = current.plans.len(),
+                tiers = current.plans.primary.len(),
                 spatial_bands = current.spatial.is_some(),
-                slabs = current.slabs.len(),
+                slabs = current.slabs.primary.len(),
                 slab_working_bytes = current.slab_working_bytes,
                 warm_tiers = ready.warm_tiers,
                 cold_slabs = ready.cold_slabs,
@@ -411,26 +446,29 @@ fn prepare_tiers(
     shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     current: impl Fn() -> bool,
 ) -> Result<Option<ReadyTiers>, WorldError> {
-    let Some(cook::Prepared {
-        report,
-        slabs,
-        canopies,
-        admission,
-    }) = (cook::Window {
+    (cook::Window {
         policy: &job.policy,
         lower: &job.lower,
         output: &job.output,
         roots,
     })
     .reconcile_runtime(pages, request, shared, &current)?
-    else {
-        return Ok(None);
-    };
+    .map(|prepared| finish_tiers(job, prepared))
+    .transpose()
+}
+
+fn finish_tiers(job: &TierJob, prepared: cook::Prepared) -> Result<ReadyTiers, WorldError> {
+    let cook::Prepared {
+        report,
+        slabs,
+        canopies,
+        admission,
+    } = prepared;
     let spatial = job
         .bands
         .map(|bands| ForestSpatialIndex::new(bands, report.request, &report.plans, &slabs.by_node))
         .transpose()?;
-    Ok(Some(ReadyTiers {
+    Ok(ReadyTiers {
         request: report.request,
         lower: job.lower.clone(),
         geometry: report.geometry,
@@ -449,7 +487,7 @@ fn prepare_tiers(
             .publication
             .as_ref()
             .map_or(0, |stats| stats.entries.written_bytes),
-    }))
+    })
 }
 
 fn invalid(message: impl Into<String>) -> WorldError {

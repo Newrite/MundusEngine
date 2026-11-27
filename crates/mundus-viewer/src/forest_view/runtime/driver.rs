@@ -373,6 +373,8 @@ fn adopt_regional_successors(
     mut stream: ResMut<Stream>,
     mut commands: Commands,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.adopt_successors").entered();
     for root in driver
         .eyes
         .iter_mut()
@@ -447,8 +449,15 @@ fn cancel_regional_successor(
     root: &mut Root,
     cut: &mut StaticMeshPrimaryCut,
     commands: &mut Commands,
+    reason: &'static str,
 ) {
     if let Some(staged) = root.successor.take() {
+        debug!(
+            root = ?staged.pending.cut().scope().root,
+            successor = %staged.pending.packet.generation(),
+            reason,
+            "forest runtime withdrew direct regional successor"
+        );
         cut.cancel_regional_successor(root.key);
         hide_replaced_aliases(&staged, root.installed.as_deref(), commands);
     }
@@ -465,6 +474,8 @@ fn update(
     mut driver: ResMut<Driver>,
     mut commands: Commands,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.update").entered();
     let driver = &mut *driver;
     if let Some(jobs) = input.canopy_jobs.as_deref_mut() {
         jobs.set_wanted(Vec::new());
@@ -641,6 +652,11 @@ fn update(
         .startup
         .as_ref()
         .and_then(|startup| startup.current_window(&input.stream));
+    let early_window = input
+        .startup
+        .as_ref()
+        .and_then(|startup| startup.early_window(&input.stream));
+    let has_game_window = next_window.is_some() || early_window.is_some();
     let Some(bands) = input
         .startup
         .as_ref()
@@ -650,7 +666,7 @@ fn update(
         driver.directional = directional::Directional::default();
         return;
     };
-    if next_window.is_none() {
+    if !has_game_window {
         driver.directional = directional::Directional::default();
         driver.directional_source_slabs.clear();
     }
@@ -660,7 +676,7 @@ fn update(
     for (eye, view) in driver.eyes.iter().zip(&mut views) {
         let Some(current) = view else { continue };
         if eye.current.is_none()
-            || (next_window.is_none() && editor_scope.is_none() && eye.roots.is_empty())
+            || (!has_game_window && editor_scope.is_none() && eye.roots.is_empty())
         {
             *view = None;
             continue;
@@ -678,9 +694,10 @@ fn update(
     let mut completed = None;
     with_window(
         next_window.as_ref(),
+        early_window.as_ref(),
         input.editor.as_deref().zip(editor_room),
         &input.stream,
-        |_, tiers| {
+        |_, _, tiers| {
             if tiers.space != space {
                 return;
             }
@@ -765,10 +782,16 @@ fn update(
     let mut shadow_roots = BTreeSet::new();
     with_window(
         next_window.as_ref(),
+        early_window.as_ref(),
         input.editor.as_deref().zip(editor_room),
         &input.stream,
-        |roots, tiers| {
-            let visible: BTreeSet<_> = roots.iter().copied().map(stable_root).collect();
+        |roots, early_roots, tiers| {
+            let visible: BTreeSet<_> = roots
+                .iter()
+                .chain(early_roots)
+                .copied()
+                .map(stable_root)
+                .collect();
             if tiers.space != space {
                 return;
             }
@@ -1032,14 +1055,19 @@ fn update(
 
 fn with_window(
     game: Option<&ForestTierWindow>,
+    early: Option<&ForestTierWindow>,
     editor: Option<(&Editor, Entity)>,
     stream: &Stream,
-    visit: impl FnOnce(&[HlodNode], CurrentForestTiers<'_>),
+    visit: impl FnOnce(&[HlodNode], &[HlodNode], CurrentForestTiers<'_>),
 ) {
     if let Some(game) = game {
-        game.with_current(stream, |tiers| visit(game.roots(), tiers));
+        game.with_companion(stream, early, |early_roots, tiers| {
+            visit(game.roots(), early_roots, tiers);
+        });
+    } else if let Some(early) = early {
+        early.with_current(stream, |tiers| visit(early.roots(), &[], tiers));
     } else if let Some((editor, room)) = editor {
-        editor.with_current_visual_forest(room, |roots, tiers, _| visit(roots, tiers));
+        editor.with_current_visual_forest(room, |roots, tiers, _| visit(roots, &[], tiers));
     }
 }
 
@@ -1139,7 +1167,12 @@ fn refresh_eye(
             if !root.successor.as_ref().is_some_and(|staged| {
                 staged.routing_only && staged.pending.cut().current(bindings.stream)
             }) {
-                cancel_regional_successor(root, view.cut.as_mut().unwrap(), commands);
+                cancel_regional_successor(
+                    root,
+                    view.cut.as_mut().unwrap(),
+                    commands,
+                    "incumbent stock changed",
+                );
                 refresh_stock(root, view, owner, bindings, frame, generation, commands);
             }
         }
@@ -1455,11 +1488,25 @@ fn select_eye(
             root.refused_grazing = None;
         }
         let allow_grazing = view.stationary && root.refused_grazing.is_none();
-        let previous = root
-            .preview
+        // Use the nominated representation for distance hysteresis while the
+        // incumbent still owns physical submission. The solver may retain a
+        // current complete target when a different frontier is still warming.
+        let staged_frontier = root
+            .successor
             .as_ref()
-            .filter(|preview| preview.submitted_frame().is_some())
-            .map(|preview| preview.target.frontier())
+            .filter(|staged| {
+                !staged.routing_only
+                    && staged.routed_stock.is_some()
+                    && staged.pending.cut().current(bindings.stream)
+            })
+            .map(|staged| staged.pending.cut().frontier());
+        let previous = staged_frontier
+            .or_else(|| {
+                root.preview
+                    .as_ref()
+                    .filter(|preview| preview.submitted_frame().is_some())
+                    .map(|preview| preview.target.frontier())
+            })
             // A render binding can be refreshed independently of the selected
             // distance band. Keep its hysteresis while the logical cut is current.
             .or_else(|| {
@@ -1537,7 +1584,12 @@ fn select_eye(
             visual.is_some(),
         );
         let Ok(choice) = choice else {
-            cancel_regional_successor(root, view.cut.as_mut().unwrap(), commands);
+            cancel_regional_successor(
+                root,
+                view.cut.as_mut().unwrap(),
+                commands,
+                "eye demand changed",
+            );
             continue;
         };
         demand.extend(
@@ -1560,28 +1612,40 @@ fn select_eye(
         );
         if let Some(staged) = &root.successor {
             let cut = view.cut.as_mut().unwrap();
-            if matches!(&choice.decision, ForestFrontierDecision::Apply(next)
-                if staged.pending.cut().same_models(next))
-                && staged.pending.cut().current(bindings.stream)
-                && staged.pending.cut().proxy_bindings_current(
-                    bindings.geometry,
-                    bindings.textures,
-                    bindings.materials,
-                )
-                && cut.request_regional_successor(
-                    root.key,
-                    StaticMeshPrimaryIntent::new(
-                        &staged.pending.packet,
-                        frame,
-                        StaticMeshRangeFrontier::Parent,
-                    ),
-                )
-            {
+            let selected = match &choice.decision {
+                ForestFrontierDecision::Apply(next) => staged.pending.cut().same_models(next),
+                ForestFrontierDecision::Retain => staged_frontier.is_some(),
+                ForestFrontierDecision::Unavailable => false,
+            };
+            let withdrawal = if !selected {
+                match &choice.decision {
+                    ForestFrontierDecision::Apply(_) => "another frontier selected",
+                    ForestFrontierDecision::Retain => "incumbent frontier selected",
+                    ForestFrontierDecision::Unavailable => "frontier unavailable",
+                }
+            } else if !staged.pending.cut().current(bindings.stream) {
+                "successor source changed"
+            } else if !staged.pending.cut().proxy_bindings_current(
+                bindings.geometry,
+                bindings.textures,
+                bindings.materials,
+            ) {
+                "successor model backing changed"
+            } else if cut.request_regional_successor(
+                root.key,
+                StaticMeshPrimaryIntent::new(
+                    &staged.pending.packet,
+                    frame,
+                    StaticMeshRangeFrontier::Parent,
+                ),
+            ) {
                 root.near_stock = false;
                 owner.need_stock_cells(staged.pending.cut().scope(), staged.released_cells.clone());
                 continue;
-            }
-            cancel_regional_successor(root, cut, commands);
+            } else {
+                "successor request rejected"
+            };
+            cancel_regional_successor(root, cut, commands, withdrawal);
         }
         if let ForestFrontierDecision::Apply(next) = choice.decision {
             let has_proxy = next.entries().iter().any(|entry| matches!(entry,
@@ -1772,15 +1836,16 @@ fn install_one(
                         .entity(alias)
                         .insert((Visibility::Visible, NoFrustumCulling));
                 }
+                let released_cells = outgoing.pending.cut().released_donor_cells(&prepared);
                 debug!(
                     root = ?prepared.scope().root, eye = ?view.camera,
                     incumbent = %outgoing.pending.packet.generation(),
                     successor = %pending.packet.generation(),
                     models = ?prepared.models().iter().map(|model| model.node).collect::<Vec<_>>(),
                     mixed_stock = routed_stock.is_some(),
+                    ?released_cells,
                     frame, "forest runtime staged direct regional successor"
                 );
-                let released_cells = outgoing.pending.cut().released_donor_cells(&prepared);
                 owner.need_stock_cells(prepared.scope(), released_cells.clone());
                 for model in prepared
                     .models()
@@ -2205,7 +2270,7 @@ fn detach(
     owner: &mut ForestRuntime,
     commands: &mut Commands,
 ) {
-    cancel_regional_successor(root, cut, commands);
+    cancel_regional_successor(root, cut, commands, "scope detached");
     if let Some(preview) = root.preview.take() {
         preview.withdraw(cut, root.key, commands);
     }
@@ -2303,6 +2368,8 @@ fn extract(
     demand: Extract<Option<Res<crate::stream::PlacementDemand>>>,
     queue: Res<RenderQueue>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.extract").entered();
     frame.probes = driver.models.probes(&geometry, &textures, &materials);
     frame.targets.clear();
     frame.previews.clear();
@@ -2430,6 +2497,9 @@ fn prepare_previews(
     allocator: Res<MeshAllocator>,
     images: Res<RenderAssets<GpuImage>>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = (!frame.successors.is_empty() || !frame.previews.is_empty())
+        .then(|| bevy::log::info_span!("streaming.forest.prepare_successors").entered());
     for (eye, next) in &frame.successors {
         if steady.stage_regional_successor(*eye, &next.pending.packet, &rows, &phases) {
             next.report_stock_gate(StockGate::Offered);
@@ -2451,6 +2521,9 @@ fn probe_models(
     allocator: Res<MeshAllocator>,
     images: Res<RenderAssets<GpuImage>>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = (!frame.probes.is_empty())
+        .then(|| bevy::log::info_span!("streaming.forest.prepare_models").entered());
     for probe in &frame.probes {
         let ready = probe.owners.iter().all(|(owner, image)| {
             owner
@@ -2472,6 +2545,8 @@ fn publish(
     receivers: Query<(&PlanarWaterReceiver, &ExtractedView, &PlanarBinding)>,
     mut steady: ResMut<StaticMeshPrimarySteady>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.publish").entered();
     let mirror = frame.mirror.as_ref().and_then(|current| {
         let camera = current.optics.link.mirror;
         if !deferred.geometry_view_ready(current.eye, camera)
@@ -2654,6 +2729,8 @@ fn observe(
     steady: Res<StaticMeshPrimarySteady>,
     rows: Res<StaticMeshInstanceBuffers>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = bevy::log::info_span!("streaming.forest.observe_submission").entered();
     for entry in &frame.previews {
         if entry.view_current() {
             entry.preview.observe(&steady, &rows);
