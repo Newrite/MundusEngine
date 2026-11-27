@@ -225,6 +225,7 @@ impl PhysicalInputs {
         planar: Option<PlanarRequest>,
         motion_support: Option<&Arc<StaticMeshStockMotionSupport>>,
         regional: bool,
+        authoritative: bool,
     ) -> Option<Self> {
         let eye = world.get_entity(main).ok()?;
         let camera = eye.get::<Camera>()?;
@@ -254,7 +255,7 @@ impl PhysicalInputs {
         let representatives = aliases
             .iter()
             .map(|id| {
-                if selected.binary_search(&id.id()).is_err() {
+                if !authoritative && selected.binary_search(&id.id()).is_err() {
                     return None;
                 }
                 let alias = world.get_entity(id.id()).ok()?;
@@ -645,7 +646,13 @@ fn completed(
         };
         old
     };
-    offer.buckets.iter().all(|b| {
+    if previous.is_some_and(|active| !active.has_visible_bucket()) {
+        return false;
+    }
+    offer.buckets.iter().enumerate().all(|(index, b)| {
+        if previous.is_some_and(|active| !active.visible(index)) {
+            return true;
+        }
         let receipt = if let Some(f) = previous {
             f.receipt(b.main)
         } else {
@@ -711,6 +718,7 @@ fn guard(main: &mut World, render: &mut World) {
             if !keep {
                 if let Some(active) = state.effective() {
                     removed.push((render_eye, active.proof.clone()));
+                    active.packet.clear_receipts();
                 }
                 if let Some(eye) = state.main_eye {
                     source_watch::current_at(main, (eye, scope), None);
@@ -726,12 +734,7 @@ fn guard(main: &mut World, render: &mut World) {
                         .authority
                         .offer_hint
                         .store(0, Ordering::Release);
-                    proof
-                        .packet
-                        .0
-                        .authority
-                        .completed
-                        .store(0, Ordering::Release);
+                    proof.packet.clear_receipts();
                 }
             }
             keep
@@ -873,11 +876,13 @@ fn guard_eye(
                     intent.planar,
                     intent.motion_support.as_ref(),
                     packet.regional_coverage(tier).is_some(),
+                    packet.is_authoritative_regional(),
                 )
                 .map(Arc::new);
             }
         }
     }
+    let mut rebound = None;
     let reason = if !current || packet.0.authority.withdrawn.load(Ordering::Acquire) {
         Some("changed source request")
     } else if roster.is_none() {
@@ -890,20 +895,30 @@ fn guard_eye(
     {
         Some("previous reciprocal mirror binding unconfirmed")
     } else if let Some(proof) = &old {
-        proof
-            .rejection(render, packet, inputs[proof.tier.slot()].as_ref())
-            .or_else(|| {
-                (!substituted
+        let input = inputs[proof.tier.slot()].as_ref();
+        if packet.is_authoritative_regional() {
+            match proof.refresh_regional_bindings(render, packet, input) {
+                Ok(replacement) => {
+                    rebound = replacement;
+                    None
+                }
+                Err(reason) => Some(reason),
+            }
+        } else {
+            proof.rejection(render, packet, input).or_else(|| {
+                (!proof.packet.is_authoritative_regional()
+                    && !substituted
                     && !render
                         .get_resource::<StaticMeshInstanceBuffers>()
                         .is_some_and(|rows| completed(prior.as_ref(), proof, rows)))
                 .then_some("prior physical output incomplete")
             })
+        }
     } else {
         Some("warming deferred bindings")
     };
     if let Some(reason) = reason {
-        packet.0.authority.completed.store(0, Ordering::Release);
+        packet.clear_receipts();
         state.last_reason = reason;
         if reason != "overlap warmup" {
             packet.0.authority.offer_hint.store(0, Ordering::Release);
@@ -930,6 +945,7 @@ fn guard_eye(
                     && p.rejection(render, packet, inputs[p.tier.slot()].as_ref())
                         .is_none()
             })
+            .or(rebound)
             .unwrap_or(old);
         let frontier = if packet.0.tier_aliases.is_some() {
             proof.tier
@@ -939,6 +955,9 @@ fn guard_eye(
         let receipts = (0..proof.buckets.len())
             .map(|_| DrawCount::default())
             .collect();
+        let visible = packet
+            .is_authoritative_regional()
+            .then(|| regional_visibility(main, eye, &proof));
         packet
             .0
             .authority
@@ -946,11 +965,17 @@ fn guard_eye(
             .store(frontier.hint(), Ordering::Release);
         state.active = Some(FrameDraws {
             application_frame: intent.frame,
+            packet: packet.clone(),
             proof: proof.clone(),
             frontier,
             receipts,
+            visible,
         });
         state.offer = Some(proof);
+        if packet.is_authoritative_regional() {
+            packet.0.regional_coverage_frame
+                .store(u64::from(intent.frame) + 1, Ordering::Release);
+        }
         state.last_reason = if frontier == intent.frontier {
             "exclusive deferred"
         } else {
@@ -960,6 +985,27 @@ fn guard_eye(
     if current && let Some((_, roster)) = roster {
         state.sample = Some((eye, packet.clone(), inputs, roster));
     }
+}
+
+fn regional_visibility(world: &World, eye: Entity, proof: &Published) -> Box<[bool]> {
+    let selected = world
+        .get::<VisibleEntities>(eye)
+        .map(|visible| visible.get(TypeId::of::<Mesh3d>()));
+    let frustum = world.get::<bevy_camera::primitives::Frustum>(eye);
+    proof
+        .buckets
+        .iter()
+        .map(|bucket| {
+            let entity = bucket.main.id();
+            selected.is_some_and(|selected| selected.binary_search(&entity).is_ok())
+                && frustum
+                    .zip(world.get::<Aabb>(entity))
+                    .zip(world.get::<GlobalTransform>(entity))
+                    .is_some_and(|((clip, bounds), transform)| {
+                        clip.intersects_obb(bounds, &transform.affine(), true, true)
+                    })
+        })
+        .collect()
 }
 
 // Equal local pose storage and row intervals only imply equal world-space
@@ -1003,6 +1049,7 @@ struct Bucket {
     owner: MainEntity,
     model_generation: Arc<()>,
     mesh_id: AssetId<Mesh>,
+    mesh_upload_generation: Option<u64>,
     material_id: AssetId<StandardMaterial>,
     render: Entity,
     masked: bool,
@@ -1105,6 +1152,7 @@ impl StaticMeshPacketPhases<'_, '_> {
             owner: c.owner,
             model_generation: rows.depth_generation(c.owner)?,
             mesh_id,
+            mesh_upload_generation: self.allocator.mesh_content_generation(mesh_id),
             material_id: c.source.material?,
             render: *render,
             masked,
@@ -1139,9 +1187,11 @@ pub(super) struct Published {
 
 struct FrameDraws {
     application_frame: u32,
+    packet: StaticMeshPrimaryPacket,
     proof: Arc<Published>,
     frontier: StaticMeshRangeFrontier,
     receipts: Box<[DrawCount]>,
+    visible: Option<Box<[bool]>>,
 }
 
 impl Published {
@@ -1293,6 +1343,37 @@ impl Published {
         packet: &StaticMeshPrimaryPacket,
         input: Option<&Arc<PhysicalInputs>>,
     ) -> Option<&'static str> {
+        self.sample_rejection(render, packet, input)
+            .or_else(|| self.check_bindings(render, false).err())
+    }
+
+    fn refresh_regional_bindings(
+        &self,
+        render: &World,
+        packet: &StaticMeshPrimaryPacket,
+        input: Option<&Arc<PhysicalInputs>>,
+    ) -> Result<Option<Arc<Self>>, &'static str> {
+        if let Some(reason) = self.sample_rejection(render, packet, input) {
+            return Err(reason);
+        }
+        Ok(self.check_bindings(render, true)?.map(|buckets| {
+            Arc::new(Self {
+                tier: self.tier,
+                packet: packet.clone(),
+                view: self.view,
+                eye: self.eye,
+                sample: self.sample.clone(),
+                buckets,
+            })
+        }))
+    }
+
+    fn sample_rejection(
+        &self,
+        render: &World,
+        packet: &StaticMeshPrimaryPacket,
+        input: Option<&Arc<PhysicalInputs>>,
+    ) -> Option<&'static str> {
         let Some(input) = input else {
             return Some("view or selected aliases incomplete");
         };
@@ -1336,55 +1417,119 @@ impl Published {
         {
             return Some("mesh allocator cannot certify immutable bytes");
         }
-        if self.bindings_current(render).is_none() {
-            return Some("current GPU bindings changed");
-        }
         None
     }
 
-    fn bindings_current(&self, world: &World) -> Option<()> {
-        let rows = world.get_resource::<StaticMeshInstanceBuffers>()?;
-        let allocator = world.get_resource::<MeshAllocator>()?;
-        let meshes = world.get_resource::<RenderAssets<RenderMesh>>()?;
-        let materials = world.get_resource::<ErasedRenderAssets<PreparedMaterial>>()?;
-        let instances = world.get_resource::<RenderMaterialInstances>()?;
+    fn check_bindings(
+        &self,
+        world: &World,
+        refresh_regional: bool,
+    ) -> Result<Option<Box<[Bucket]>>, &'static str> {
+        let unavailable = "render binding resources unavailable";
+        let rows = world.get_resource::<StaticMeshInstanceBuffers>().ok_or(unavailable)?;
+        let allocator = world.get_resource::<MeshAllocator>().ok_or(unavailable)?;
+        let meshes = world.get_resource::<RenderAssets<RenderMesh>>().ok_or(unavailable)?;
+        let materials = world.get_resource::<ErasedRenderAssets<PreparedMaterial>>().ok_or(unavailable)?;
+        let instances = world.get_resource::<RenderMaterialInstances>().ok_or(unavailable)?;
         let bindings = world
-            .get_resource::<bevy_render::material_bind_groups::MaterialBindGroupAllocators>()?;
-        let pipelines = world.get_resource::<PipelineCache>()?;
-        for b in &self.buckets {
-            let g = rows.groups.get(&b.owner)?;
-            let geometry = ShadowDrawGeometry::get(b.mesh_id, meshes, allocator)?;
-            let (mesh, v, i) = geometry.stock_indexed()?;
+            .get_resource::<bevy_render::material_bind_groups::MaterialBindGroupAllocators>()
+            .ok_or(unavailable)?;
+        let pipelines = world.get_resource::<PipelineCache>().ok_or(unavailable)?;
+        let mut rebound: Option<Box<[Bucket]>> = None;
+        for (index, b) in self.buckets.iter().enumerate() {
+            let model_changed = "model buffer or bind group changed";
+            let material_changed = "prepared material bind group changed";
+            let mesh_changed = "indexed mesh allocation changed";
+            let g = rows.groups.get(&b.owner).ok_or(model_changed)?;
+            let prepared_model = g.prepared.as_ref().map_err(|_| model_changed)?;
+            let geometry = ShadowDrawGeometry::get(b.mesh_id, meshes, allocator).ok_or(mesh_changed)?;
+            let (mesh, v, i) = geometry.stock_indexed().ok_or(mesh_changed)?;
+            let material = if self.packet.is_authoritative_regional() {
+                RenderMaterialInstances::bind_group_for_asset(b.material_id.untyped(), materials, bindings)
+            } else {
+                if instances.mesh_material(b.main) != Some(b.material_id.untyped()) {
+                    return Err("representative material changed");
+                }
+                instances.bind_group(b.main, materials, bindings)
+            }.ok_or(material_changed)?;
             let RenderMeshBufferInfo::Indexed {
                 count,
                 index_format,
             } = mesh.buffer_info
             else {
-                return None;
+                return Err(mesh_changed);
             };
             let (offset, verts) = super::super::local_vertex_stream(
                 v.range.clone(),
                 geometry.mesh.layout.0.layout().array_stride,
             );
-            if !Arc::ptr_eq(&rows.depth_generation(b.owner)?, &b.model_generation)
-                || !Arc::ptr_eq(&g.prepared.as_ref().ok()?.bind_group, &b.model)
-                || rows.pages.get(&g.page)?.buffer.as_ref()?.id() != b.model_buffer
-                || instances.mesh_material(b.main)? != b.material_id.untyped()
-                || instances.bind_group(b.main, materials, bindings)?.id() != b.material.id()
-                || pipelines.get_render_pipeline(b.batch.pipeline)?.id() != b.pipeline.id()
-                || v.buffer.id() != b.vertex.id()
+            if !Arc::ptr_eq(&rows.depth_generation(b.owner).ok_or(model_changed)?, &b.model_generation)
+                || !Arc::ptr_eq(&prepared_model.bind_group, &b.model)
+                || rows.pages.get(&g.page).and_then(|page| page.buffer.as_ref()).map(|buffer| buffer.id()) != Some(b.model_buffer)
+            {
+                return Err(model_changed);
+            }
+            if material.id() != b.material.id() {
+                if !refresh_regional {
+                    return Err(material_changed);
+                }
+                let current = materials.get(b.material_id.untyped()).ok_or(material_changed)?;
+                let same_phase = match current.properties.render_phase_type {
+                    RenderPhaseType::Opaque => !b.masked,
+                    RenderPhaseType::AlphaMask => b.masked,
+                    _ => false,
+                };
+                if !same_phase
+                    || current.properties.render_method != OpaqueRendererMethod::Deferred
+                    || b.batch.material_bind_group_index != Some(current.binding.group.0)
+                    || prepared_model.key.material_group != current.binding.group
+                    || prepared_model.key.rows.material_slot != current.binding.slot
+                {
+                    return Err(material_changed);
+                }
+                // The same material and model slot can survive a rebuild of
+                // the descriptor array shared by this bindless slab.
+                let buckets = rebound.get_or_insert_with(|| self.buckets.clone());
+                buckets[index].material = material.clone();
+            }
+            if pipelines.get_render_pipeline(b.batch.pipeline).map(|p| p.id()) != Some(b.pipeline.id()) {
+                return Err("deferred pipeline changed");
+            }
+            let base_vertex = i32::try_from(verts.start).map_err(|_| mesh_changed)?;
+            if v.buffer.id() != b.vertex.id()
                 || offset != b.vertex_offset
                 || i.buffer.id() != b.index.id()
-                || i32::try_from(verts.start).ok()? != b.base_vertex
+                || base_vertex != b.base_vertex
                 || count != b.indices.end - b.indices.start
                 || index_format != b.index_format
                 || i.range.start != b.indices.start
                 || b.indices.end > i.range.end
             {
-                return None;
+                if !refresh_regional
+                    || b.mesh_upload_generation.is_none()
+                    || allocator.mesh_content_generation(b.mesh_id) != b.mesh_upload_generation
+                    || mesh.primitive_topology() != PrimitiveTopology::TriangleList
+                    || count != b.indices.end - b.indices.start
+                    || index_format != b.index_format
+                {
+                    return Err(mesh_changed);
+                }
+                let end = i.range.start.checked_add(count).ok_or(mesh_changed)?;
+                if end > i.range.end {
+                    return Err(mesh_changed);
+                }
+                let slabs = allocator.mesh_slabs(&b.mesh_id).ok_or(mesh_changed)?;
+                let buckets = rebound.get_or_insert_with(|| self.buckets.clone());
+                let moved = &mut buckets[index];
+                moved.batch.slabs = slabs;
+                moved.vertex = v.buffer.clone();
+                moved.vertex_offset = offset;
+                moved.base_vertex = base_vertex;
+                moved.index = i.buffer.clone();
+                moved.indices = i.range.start..end;
             }
         }
-        Some(())
+        Ok(rebound)
     }
 }
 
@@ -1396,6 +1541,14 @@ struct DrawCount {
 }
 
 impl FrameDraws {
+    fn visible(&self, index: usize) -> bool {
+        self.visible.as_ref().is_none_or(|visible| visible[index])
+    }
+
+    fn has_visible_bucket(&self) -> bool {
+        self.visible.as_ref().is_none_or(|visible| visible.iter().any(|v| *v))
+    }
+
     fn receipt(&self, id: MainEntity) -> Option<StaticMeshRangeReceipt> {
         let i = self
             .proof
@@ -1427,7 +1580,7 @@ impl FrameDraws {
             .buckets
             .binary_search_by_key(&id, |b| b.main)
             .ok()?;
-        Some((&self.proof.buckets[i], &self.receipts[i]))
+        self.visible(i).then(|| (&self.proof.buckets[i], &self.receipts[i]))
     }
 }
 
@@ -1553,7 +1706,7 @@ impl StaticMeshPrimarySteady {
                 eye,
                 f.application_frame,
                 f.frontier,
-                &f.proof.packet,
+                &f.packet,
             );
         }
         let basis = f.proof.buckets.first()?.canonical.as_ref()?.basis();
@@ -1870,7 +2023,7 @@ impl StaticMeshPrimarySteady {
             ),
         >,
     ) -> bool {
-        if packet.regional_coverage(tier).is_none() {
+        if packet.regional_coverage(tier).is_none() || packet.is_authoritative_regional() {
             return false;
         }
         let Some(state) = self.eyes.get_mut(&packet.address(eye)) else {
@@ -1890,6 +2043,43 @@ impl StaticMeshPrimarySteady {
         state.set_offer(proof);
         state.target_reason = "regional draw staged";
         true
+    }
+
+    /// Warm the verified backing of an authoritative regional packet. This
+    /// does not change the current frame's owner. The next extraction guard
+    /// rechecks the offer before granting coverage, and restores affected stock
+    /// visibility before extraction if the offer no longer matches.
+    pub fn stage_authoritative_regional(
+        &mut self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        rows: &StaticMeshInstanceBuffers,
+        phases: &StaticMeshPacketPhases,
+    ) -> bool {
+        if !packet.is_authoritative_regional() {
+            return false;
+        }
+        let Some(state) = self.eyes.get_mut(&packet.address(eye)) else {
+            return false;
+        };
+        let tier = StaticMeshRangeFrontier::Parent;
+        let proof = state
+            .offer_inputs(eye, packet, tier, rows)
+            .and_then(|(current, input, _)| {
+                Published::capture(eye, packet, tier, input, current, rows, phases)
+                    .ok_or("draw ranges, geometry, pipeline or material pending")
+            });
+        match proof {
+            Ok(proof) => {
+                state.set_offer(proof);
+                state.target_reason = "regional backing ready";
+                true
+            }
+            Err(reason) => {
+                state.target_reason = reason;
+                false
+            }
+        }
     }
 }
 
@@ -1980,6 +2170,7 @@ impl EyeLease {
     ) -> bool {
         self.active.as_ref().is_some_and(|active| {
             self.is_exclusive(eye, packet)
+                && (!packet.is_authoritative_regional() || Arc::ptr_eq(&active.packet.0, &packet.0))
                 && active
                     .proof
                     .sample
@@ -1990,22 +2181,13 @@ impl EyeLease {
         })
     }
 
-    fn capture_offer(
-        &mut self,
+    fn offer_inputs<'a, 'b>(
+        &'a self,
         eye: Entity,
         packet: &StaticMeshPrimaryPacket,
         tier: StaticMeshRangeFrontier,
-        rows: &StaticMeshInstanceBuffers,
-        phases: &StaticMeshPacketPhases,
-        sources: impl IntoIterator<
-            Item = (
-                MainEntity,
-                Option<AssetId<Mesh>>,
-                AssetId<StandardMaterial>,
-                u32,
-            ),
-        >,
-    ) -> Result<Published, &'static str> {
+        rows: &'b StaticMeshInstanceBuffers,
+    ) -> Result<(&'b Current, &'a Arc<PhysicalInputs>, &'a SourceRoster), &'static str> {
         let (main, sampled, inputs, roster) =
             self.sample.as_ref().ok_or("no current source and view sample")?;
         let current = rows.primary.eyes.get(&packet.address(eye)).ok_or("no extracted cut")?;
@@ -2025,6 +2207,26 @@ impl EyeLease {
         {
             return Err("reciprocal mirror binding unconfirmed");
         }
+        Ok((current, input, roster))
+    }
+
+    fn capture_offer(
+        &mut self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        tier: StaticMeshRangeFrontier,
+        rows: &StaticMeshInstanceBuffers,
+        phases: &StaticMeshPacketPhases,
+        sources: impl IntoIterator<
+            Item = (
+                MainEntity,
+                Option<AssetId<Mesh>>,
+                AssetId<StandardMaterial>,
+                u32,
+            ),
+        >,
+    ) -> Result<Published, &'static str> {
+        let (current, input, roster) = self.offer_inputs(eye, packet, tier, rows)?;
         let proof = Published::capture(eye, packet, tier, input, current, rows, phases)
             .ok_or("draw ranges, geometry, pipeline or material pending")?;
         let sources: Vec<_> = sources
@@ -2041,7 +2243,6 @@ impl EyeLease {
                 return Err("instanced source and draw row counts differ");
             }
         }
-        self.work.stage_source_inputs += sources.len();
         if sources.len() != roster.draws.len()
             || sources.iter().any(|&(id, mesh, mat, count)| {
                 packet
@@ -2057,6 +2258,7 @@ impl EyeLease {
         {
             return Err("source bindings differ from the covered roster");
         }
+        self.work.stage_source_inputs += sources.len();
         if !phases
             .source_recipes(eye, packet, rows, sources.iter().copied())
             .is_some_and(|r| r.all_deferred())
@@ -2070,9 +2272,9 @@ impl EyeLease {
             && (!regional || packet.frontier_aliases(StaticMeshRangeFrontier::Children).is_some())
         {
             let children = StaticMeshRangeFrontier::Children;
-            let child = inputs[children.slot()]
-                .as_ref()
-                .and_then(|i| Published::capture(eye, packet, children, i, current, rows, phases))
+            let child = self.offer_inputs(eye, packet, children, rows)
+                .ok()
+                .and_then(|(current, i, _)| Published::capture(eye, packet, children, i, current, rows, phases))
                 .ok_or("child draw ranges or resources pending")?;
             if !child.valid_successor(&proof) {
                 return Err("parent does not improve the same cover");
@@ -2182,19 +2384,14 @@ fn record_submitted_frontier(
             .planar
             .as_ref()
             .is_none_or(|p| s.confirmed == Some(p.request.link))
-            && !f.proof.packet.0.authority.withdrawn.load(Ordering::Acquire)
+            && !f.packet.0.authority.withdrawn.load(Ordering::Acquire)
             && completed(Some(f), &f.proof, &rows);
         let value = if valid {
             (u64::from(f.application_frame) << 2) | u64::from(f.frontier.hint())
         } else {
             0
         };
-        f.proof
-            .packet
-            .0
-            .authority
-            .completed
-            .store(value, Ordering::Release);
+        f.packet.completed_slot().store(value, Ordering::Release);
     }
 }
 
@@ -2260,7 +2457,16 @@ fn queue_lease(
         };
         let od = opaque_draw.read().id::<DrawLease>();
         let md = masked_draw.read().id::<DrawLease>();
-        for b in &active.proof.buckets {
+        for (index, b) in active.proof.buckets.iter().enumerate() {
+            if !active.visible(index) {
+                if opaque.queued_batch(b.main).is_some() {
+                    opaque.remove(b.main);
+                }
+                if masked.queued_batch(b.main).is_some() {
+                    masked.remove(b.main);
+                }
+                continue;
+            }
             let mut batch = b.batch.clone();
             batch.draw_function = if b.masked { md } else { od };
             let key = (batch.clone(), b.bin.clone());

@@ -117,6 +117,7 @@ pub(crate) struct VisualForestProducts {
     scope: Option<ForestTierScope>,
     authority: Authority,
     wanted: HashSet<HlodNode>,
+    selected: HashSet<HlodNode>,
     workers: BTreeMap<HlodNode, Worker>,
     uploads: BTreeMap<HlodNode, Upload>,
     ready: BTreeMap<HlodNode, Arc<ReadyProduct>>,
@@ -128,6 +129,7 @@ pub(crate) struct VisualForestProducts {
     account: Account,
     observed_device: bool,
     backing_revision: u64,
+    progress_revision: u64,
     native_reclaim: NativeReclaim,
 }
 
@@ -242,6 +244,7 @@ pub(crate) fn install(app: &mut App) {
             editor: None,
         },
         wanted: HashSet::new(),
+        selected: HashSet::new(),
         workers: BTreeMap::new(),
         uploads: BTreeMap::new(),
         ready: BTreeMap::new(),
@@ -253,6 +256,7 @@ pub(crate) fn install(app: &mut App) {
         account,
         observed_device: false,
         backing_revision: 0,
+        progress_revision: 0,
         native_reclaim: NativeReclaim::default(),
     })
     .add_systems(PostUpdate, poll.before(AssetEventSystems));
@@ -272,6 +276,7 @@ impl VisualForestProducts {
             self.unavailable.clear();
             self.retry.clear();
             self.wanted.clear();
+            self.selected.clear();
         }
     }
 
@@ -282,6 +287,16 @@ impl VisualForestProducts {
     /// Changes only when an offered mesh allocation loses physical authority.
     pub(crate) fn backing_revision(&self) -> u64 {
         self.backing_revision
+    }
+
+    /// Advances when a product becomes ready or its backing is revoked.
+    pub(crate) fn progress_revision(&self) -> u64 {
+        self.progress_revision
+    }
+
+    pub(crate) fn set_selected(&mut self, nodes: impl IntoIterator<Item = HlodNode>) {
+        self.selected.clear();
+        self.selected.extend(nodes);
     }
 
     pub(crate) fn ready_for(&self, plan: &NodeTierPlan) -> Option<&Arc<ReadyProduct>> {
@@ -338,7 +353,16 @@ impl VisualForestProducts {
                         || (retry.scratch_min != 0
                             && retry.scratch_min > self.account.host_headroom(0, false))
                 })
-                || !*growth.get_or_insert_with(|| self.account.allows_growth())
+            {
+                continue;
+            }
+            let resident_identities: Vec<_> = self
+                .residents
+                .range((node, [0; 32])..=(node, [u8::MAX; 32]))
+                .map(|((_, identity), _)| *identity)
+                .collect();
+            if resident_identities.is_empty()
+                && !*growth.get_or_insert_with(|| self.account.allows_growth())
             {
                 continue;
             }
@@ -358,11 +382,7 @@ impl VisualForestProducts {
                 vfs: tiers.vfs.clone(),
                 cache: tiers.cache.join("visual"),
                 scratch_min: self.retry.get(&node).map_or(0, |retry| retry.scratch_min),
-                resident_identities: self
-                    .residents
-                    .range((node, [0; 32])..=(node, [u8::MAX; 32]))
-                    .map(|((_, identity), _)| *identity)
-                    .collect(),
+                resident_identities,
                 authority: self.authority.clone(),
                 account: self.account.clone(),
             };
@@ -377,7 +397,14 @@ impl VisualForestProducts {
     }
 
     fn defer(&mut self, node: HlodNode, scratch_min: u64) {
-        let after = Instant::now() + Duration::from_millis(250);
+        // Scratch growth has a concrete readiness condition. Only failures
+        // without such a condition need a timed retry.
+        let after = Instant::now()
+            + if scratch_min == 0 {
+                Duration::from_millis(250)
+            } else {
+                Duration::ZERO
+            };
         let retry = self
             .retry
             .entry(node)
@@ -456,6 +483,7 @@ impl VisualForestProducts {
             }),
         );
         self.retry.remove(&node);
+        self.progress_revision = self.progress_revision.wrapping_add(1);
     }
 
     fn retire(&mut self, id: AssetId<Mesh>, gpu: Lease) {
@@ -477,12 +505,20 @@ impl VisualForestProducts {
         });
     }
 
-    fn is_wanted(&self, (node, identity): ProductKey) -> bool {
-        self.wanted.contains(&node)
-            && self
-                .ready
-                .get(&node)
-                .is_some_and(|current| current.identity == identity && current.current())
+    fn backing_use(&self, (node, identity): ProductKey) -> BackingUse {
+        if !self
+            .ready
+            .get(&node)
+            .is_some_and(|current| current.identity == identity && current.current())
+        {
+            BackingUse::Dormant
+        } else if self.selected.contains(&node) {
+            BackingUse::Selected
+        } else if self.wanted.contains(&node) {
+            BackingUse::Wanted
+        } else {
+            BackingUse::Dormant
+        }
     }
 
     fn withdraw_backing(&mut self, (node, identity): ProductKey) -> Option<Resident> {
@@ -495,6 +531,7 @@ impl VisualForestProducts {
         {
             self.ready.remove(&node);
         }
+        self.progress_revision = self.progress_revision.wrapping_add(1);
         Some(item)
     }
 
@@ -502,6 +539,9 @@ impl VisualForestProducts {
         let Some(victim) = self.native_reclaim.granted.take() else {
             return;
         };
+        if self.backing_use(victim.key) != BackingUse::Dormant {
+            return;
+        }
         let Some(item) = self.withdraw_backing(victim.key) else {
             return;
         };
@@ -531,7 +571,9 @@ impl VisualForestProducts {
         }
         let inspect = |products: &Self, key| {
             let mesh = products.residents.get(&key)?.mesh.id();
-            if products.is_wanted(key) || !native_mesh_ready(mesh, meshes, allocator, extracted) {
+            if products.backing_use(key) != BackingUse::Dormant
+                || !native_mesh_ready(mesh, meshes, allocator, extracted)
+            {
                 return None;
             }
             let backing = native_mesh_backing(mesh, allocator);
@@ -575,15 +617,29 @@ impl VisualForestProducts {
             .residents
             .iter()
             .map(|(&(node, identity), item)| {
-                (self.is_wanted((node, identity)), item.used, node, identity)
+                let coarse = node.level() == HlodLevel::Cell1024;
+                (
+                    self.backing_use((node, identity)),
+                    coarse,
+                    item.used,
+                    std::cmp::Reverse(item.bytes),
+                    node,
+                    identity,
+                )
             })
             .collect();
         candidates.sort_unstable();
         let mut released = 0u64;
-        for (_, _, node, identity) in candidates {
+        for (backing_use, _, _, _, node, identity) in candidates {
             let Some(item) = self.withdraw_backing((node, identity)) else {
                 continue;
             };
+            debug!(
+                ?node,
+                ?backing_use,
+                bytes = item.bytes,
+                "regional visual mesh withdrawn for managed pressure"
+            );
             self.retire(item.mesh.id(), item.gpu);
             released = released.saturating_add(item.bytes);
             if released >= pressure {
@@ -595,6 +651,13 @@ impl VisualForestProducts {
             debug!(released, pressure, "regional visual mesh reclaim scheduled");
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum BackingUse {
+    Dormant,
+    Wanted,
+    Selected,
 }
 
 struct Work {
@@ -630,6 +693,9 @@ impl Work {
                 draws: input.draws().collect(),
                 source_rows,
             });
+        }
+        if !self.account.allows_growth() {
+            return Ok(Preparation::Deferred);
         }
         let start = Instant::now();
         let cache_bytes = match input.packed_bytes(&self.vfs).unwrap_or_else(|error| {
@@ -877,6 +943,7 @@ fn observe_uploads(
         products.native_reclaim = NativeReclaim::default();
         if !products.residents.is_empty() {
             products.ready.clear();
+            products.progress_revision = products.progress_revision.wrapping_add(1);
             products.backing_revision = products.backing_revision.wrapping_add(1);
             for (_, entry) in std::mem::take(&mut products.residents) {
                 entry.backing_live.store(false, Ordering::Release);

@@ -1,4 +1,4 @@
-//! Select the normal main eye's Update residuals from physically submitted cuts.
+//! Select the normal main eye's Update residuals from renderer-validated cuts.
 
 use bevy::{
     camera::RenderTarget, core_pipeline::prepass::DeferredPrepass, diagnostic::FrameCount,
@@ -104,15 +104,16 @@ fn select_main(mut input: Selection, mut cache: ResMut<ForestProjectionCache>) {
     let cuts: Vec<_> = input
         .runtime
         .active_cuts()
+        .filter(|active| !active.stock_needed)
         .filter_map(|active| {
             let cut = active.cut();
             let scope = cut.scope();
             if scope.eye != eye || scope.tier != tier {
                 return None;
             }
-            // The renderer writes this receipt in Cleanup, after its opaque and
-            // masked commands really emitted.
-            let completed_frame = active.completed_frame()?;
+            // Authoritative coverage can stay valid when every alias is culled.
+            // Legacy packets still require a positive physical submission.
+            let completed_frame = active.coverage_frame()?;
             cut.current(&input.stream).then(|| {
                 (
                     ScopedForestCut {

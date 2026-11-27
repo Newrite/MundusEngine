@@ -694,6 +694,7 @@ enum PreparedPage {
         owner: PageOwner,
         placements: PreparedPlacements,
         batches: batches::BatchPlan,
+        replaces: Option<Entity>,
     },
     AuthoringRefresh {
         draw_root: Entity,
@@ -724,6 +725,7 @@ enum PageInput {
         rows: Vec<Placement>,
         ordinals: Arc<[usize]>,
         previous: Option<(Entity, authoring::DrawSnapshot)>,
+        replaces: Option<Entity>,
     },
 }
 
@@ -1449,25 +1451,35 @@ impl PageRoom {
         space: &str,
         generation: Entity,
         scene: Option<&SpaceScene>,
+        forest_leaves: Option<&GroupPlacementBases>,
     ) -> Option<PageJob> {
         let input = match &self.source {
             PageSource::Packed(source) => PageInput::Packed(source.clone()),
             PageSource::Authoring(catalog) => {
                 let scene = scene?;
                 let selected = catalog.page(page.id).expect("current authored page");
-                let rows = selected
+                let rows: Vec<_> = selected
                     .ordinals
                     .iter()
                     .map(|&ordinal| scene.placements[ordinal].clone())
                     .collect();
-                let previous = self
+                let incumbent = self
                     .resident
                     .get(&page.id)
-                    .map(|published| (published.draws.root, published.draws.authoring_snapshot()));
+                    .map(|published| &published.draws);
+                let replaces = incumbent
+                    .filter(|draws| {
+                        forest_leaves.is_some_and(|bases| draws.forest_leaf_changed(&rows, bases))
+                    })
+                    .map(|draws| draws.root);
+                let previous = incumbent
+                    .filter(|_| replaces.is_none())
+                    .map(|draws| (draws.root, draws.authoring_snapshot()));
                 PageInput::Authoring {
                     rows,
                     ordinals: selected.ordinals.clone(),
                     previous,
+                    replaces,
                 }
             }
         };
@@ -1776,7 +1788,13 @@ pub(super) fn schedule(
                         if !can_read(reserved.read_bytes, page.input_bytes, read_budget) {
                             return None;
                         }
-                        let job = pages.job(page, space, generation, Some(scene))?;
+                        let job = pages.job(
+                            page,
+                            space,
+                            generation,
+                            Some(scene),
+                            settings.forest_leaves.as_deref(),
+                        )?;
                         reserved.read_bytes += job.reserved.read_bytes;
                         Some(job)
                     }) {
@@ -1821,7 +1839,13 @@ pub(super) fn schedule(
                 // Retain the oldest distance priority until it can be funded.
                 return;
             }
-            let Some(job) = pages.job(page, space, generation, scene) else {
+            let Some(job) = pages.job(
+                page,
+                space,
+                generation,
+                scene,
+                settings.forest_leaves.as_deref(),
+            ) else {
                 continue;
             };
             stream.page_work.loads.push(start_pages(
@@ -1898,7 +1922,7 @@ fn prepare_page(
         return None;
     }
     let read_started = Instant::now();
-    let (records, owner, previous) = {
+    let (records, owner, previous, replaces) = {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.placement_page.read").entered();
         match input {
@@ -1906,12 +1930,14 @@ fn prepare_page(
                 source.read_page(id).map_err(|error| error.to_string()),
                 PageOwner::Packed(Arc::downgrade(&source)),
                 None,
+                None,
             ),
             PageInput::Authoring {
                 rows,
                 ordinals,
                 previous,
-            } => (Ok(rows), PageOwner::Authoring(ordinals), previous),
+                replaces,
+            } => (Ok(rows), PageOwner::Authoring(ordinals), previous, replaces),
         }
     };
     let read = read_started.elapsed();
@@ -1944,6 +1970,7 @@ fn prepare_page(
                 owner,
                 placements,
                 batches,
+                replaces,
             }
         };
         debug!(?id, ?generation, read_validate_us = %read.as_micros(),
@@ -2088,12 +2115,13 @@ fn publish_page(
     if !owns(&stream.resident, &stream.failed, &request) {
         return false;
     }
-    let (owner, placements, batches) = match prepared {
+    let (owner, placements, batches, replaces) = match prepared {
         PreparedPage::Admission {
             owner,
             placements,
             batches,
-        } => (owner, placements, batches),
+            replaces,
+        } => (owner, placements, batches, replaces),
         PreparedPage::AuthoringRefresh { draw_root, poses } => {
             return refresh_authoring_page(&mut stream, &request, draw_root, poses, &mut commands);
         }
@@ -2105,6 +2133,10 @@ fn publish_page(
         revision,
     } = request;
     let room = &stream.resident[&space];
+    let pages = room.pages.as_ref().expect("current placement page room");
+    if pages.resident.get(&id).map(|page| page.draws.root) != replaces {
+        return false;
+    }
     let (packed, authored_ordinals) = match owner {
         PageOwner::Packed(source)
             if room
@@ -2192,14 +2224,6 @@ fn publish_page(
     {
         stream.held_skins.remove(&space);
     }
-    stream.skin_installs.admit(
-        &Arc::from(space.as_str()),
-        Some(id),
-        draws
-            .mesh_groups
-            .iter()
-            .filter_map(|(&slot, group)| group.installed_skins.map(|_| slot)),
-    );
     let Some(pages) = stream
         .resident
         .get_mut(&space)
@@ -2208,6 +2232,9 @@ fn publish_page(
         return false;
     };
     pages.spatial.changed(id);
+    if let PageSource::Authoring(catalog) = &mut pages.source {
+        catalog.refresh_resident.remove(&id);
+    }
     // The current source must see a new owner before its stock draws are ready.
     pages.advance_shadow_revision();
     let shadow_owner = proof_budget
@@ -2224,10 +2251,27 @@ fn publish_page(
             _shadow_owner: shadow_owner,
         },
     );
-    assert!(previous.is_none(), "one reader and publisher per page");
+    if let Some(previous) = previous {
+        stream.release_placement_page(&space, id, &previous.draws, &mut commands);
+    } else {
+        stream.placement_demand_additions.push((space.clone(), id));
+    }
+    let Stream {
+        resident,
+        skin_installs,
+        ..
+    } = &mut *stream;
+    let draws = &resident[&space].pages.as_ref().unwrap().resident[&id].draws;
+    skin_installs.admit(
+        &Arc::from(space.as_str()),
+        Some(id),
+        draws
+            .mesh_groups
+            .iter()
+            .filter_map(|(&slot, group)| group.installed_skins.map(|_| slot)),
+    );
     stream.placement_revision += 1;
     debug!(space = %space, ?id, ?generation, "placement page published");
-    stream.placement_demand_additions.push((space, id));
     true
 }
 
@@ -2289,41 +2333,49 @@ pub(super) fn publish_test_page(
     id: PlacementPageId,
     capacity: u32,
 ) -> bool {
+    let input = prepare_test_page(world, space, id, capacity);
+    world.run_system_cached_with(publish_page, input).unwrap()
+}
+
+#[cfg(test)]
+fn prepare_test_page(
+    world: &World,
+    space: &str,
+    id: PlacementPageId,
+    capacity: u32,
+) -> PublishPage {
     let stream = world.resource::<Stream>();
     let room = &stream.resident[space];
     let pages = room.pages.as_ref().unwrap();
     let descriptor = pages.source.descriptor(pages.source.index_of(id).unwrap());
     let index = world.resource::<SceneIndex>();
-    let (rows, owner, forest_leaves) = match &pages.source {
-        PageSource::Packed(source) => (
-            source.read_page(id).unwrap(),
-            PageOwner::Packed(Arc::downgrade(source)),
-            stream.forest_leaf_bases(source),
-        ),
-        PageSource::Authoring(catalog) => {
-            let scene = world.resource::<Editor>().world.scene(space).unwrap();
-            let page = catalog.page(id).unwrap();
-            let rows = page
-                .ordinals
-                .iter()
-                .map(|&ordinal| scene.placements[ordinal].clone())
-                .collect();
-            (
-                rows,
-                PageOwner::Authoring(page.ordinals.clone()),
-                stream.editor_forest_leaf_bases(space),
-            )
-        }
+    let forest_leaves = match pages.packed_source() {
+        Some(source) => stream.forest_leaf_bases(source),
+        None => stream.editor_forest_leaf_bases(space),
     };
-    let placements = PreparedPlacements::new(
-        rows,
-        &index.0,
-        &index.2,
-        matches!(owner, PageOwner::Authoring(_)),
-    )
-    .unwrap();
-    let batches = batches::BatchPlan::build(
-        &placements,
+    let scene = world
+        .get_resource::<Editor>()
+        .and_then(|editor| editor.world.scene(space));
+    let PageJob {
+        request,
+        reserved,
+        input,
+    } = pages
+        .job(
+            descriptor,
+            space,
+            room.root,
+            scene,
+            forest_leaves.as_deref(),
+        )
+        .unwrap();
+    let prepared = prepare_page(
+        WorkerPage {
+            id,
+            generation: room.root,
+            input,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        },
         &index.0,
         &index.2,
         batches::BatchSettings {
@@ -2338,22 +2390,15 @@ pub(super) fn publish_test_page(
             model_page_budget: stream.model_page_budget.clone(),
             model_page_pool: stream.model_page_pool.clone(),
         },
-    );
-    let input = PublishPage {
-        request: PageRequest {
-            space: space.into(),
-            generation: room.root,
-            id,
-            revision: descriptor.revision,
-        },
-        reserved: Reservation::default(),
-        prepared: PreparedPage::Admission {
-            owner,
-            placements,
-            batches,
-        },
-    };
-    world.run_system_cached_with(publish_page, input).unwrap()
+        Duration::ZERO,
+    )
+    .unwrap()
+    .unwrap();
+    PublishPage {
+        request,
+        reserved,
+        prepared,
+    }
 }
 
 #[cfg(test)]
@@ -2708,7 +2753,7 @@ mod tests {
     }
 
     #[test]
-    fn loose_editor_shares_page_cuts_and_reuses_grouped_draws_across_pose_history() {
+    fn loose_editor_rebatches_cross_leaf_moves_and_rejects_stale_replacements() {
         use super::super::authoring::tests::{test_app, until};
         use bevy::{
             light::shadow_spatial::ShadowCasterPage,
@@ -2772,7 +2817,10 @@ mod tests {
             stream.delay = Duration::ZERO;
             stream.configure_editor_forest_leaf_batches(
                 &space,
-                Arc::new(GroupPlacementBases::try_from(BTreeSet::from(["sculpture".to_owned()])).unwrap()),
+                Arc::new(
+                    GroupPlacementBases::try_from(BTreeSet::from(["sculpture".to_owned()]))
+                        .unwrap(),
+                ),
             );
             stream.placement_page_jobs = 1;
             stream.placement_page_read_bytes = 512;
@@ -2864,43 +2912,81 @@ mod tests {
                 .resident
                 .contains_key(&far)
         });
-        let mut moved = scene.placements[2].pose;
-        moved.translation[0] = 520.;
-        for command in 0..3 {
+        // Run the ordinary worker and publisher with a deterministic capacity
+        // for the edited page. The headless app has no render device.
+        app.world_mut().resource_mut::<Stream>().placement_page_jobs = 0;
+        let mut previous_root = root;
+        let mut stale = None;
+        for (command, expected) in [
+            (0, 24.),
+            (1, 520.),
+            (2, 24.),
+            (3, 520.),
+            (2, 24.),
+            (3, 520.),
+        ] {
             app.world_mut()
                 .resource_scope(|world, mut stream: Mut<Stream>| {
                     world.resource_scope(|world, mut index: Mut<SceneIndex>| {
                         let mut editor = world.resource_mut::<Editor>();
                         let changed = match command {
-                            0 => {
+                            0 | 1 => {
+                                let mut moved = scene.placements[2].pose;
+                                moved.translation[0] = expected;
                                 let result =
                                     editor
                                         .world
                                         .set_placement_pose(&space, "near-second", moved);
                                 editor.feedback(result, &mut index, &mut stream)
                             }
-                            1 => editor.undo(&mut index, &mut stream),
+                            2 => editor.undo(&mut index, &mut stream),
                             _ => editor.redo(&mut index, &mut stream),
                         };
                         assert!(changed);
                     });
                 });
+            app.update();
             let revision = app.world().resource::<Stream>().room_revision(&space);
-            until(&mut app, &|stream| {
-                let pages = stream.resident[&space].pages.as_ref().unwrap();
-                pages.resident[&near].revision == revision
-            });
+            if command == 1 {
+                // An undo supersedes this prepared page before it can attach.
+                let replacement = prepare_test_page(app.world(), &space, near, 8);
+                assert!(matches!(
+                    replacement.prepared,
+                    PreparedPage::Admission {
+                        replaces: Some(_),
+                        ..
+                    }
+                ));
+                stale = Some(replacement);
+                continue;
+            }
+            let superseded = stale.is_some();
+            if let Some(replacement) = stale.take() {
+                assert!(
+                    !app.world_mut()
+                        .run_system_cached_with(publish_page, replacement)
+                        .unwrap()
+                );
+            }
+            assert!(publish_test_page(app.world_mut(), &space, near, 8));
             let stream = app.world().resource::<Stream>();
             let pages = stream.resident[&space].pages.as_ref().unwrap();
-            assert_eq!(pages.resident[&near].draws.root, root);
-            assert_eq!(pages.resident[&near].draws.assets[0].0, group);
+            let page = &pages.resident[&near];
+            assert_eq!(page.revision, revision);
+            let root = page.draws.root;
+            if command == 0 || superseded {
+                assert_eq!(root, previous_root);
+                assert_eq!(page.draws.assets[0].0, group);
+            } else {
+                assert_ne!(root, previous_root);
+                assert!(app.world().get_entity(previous_root).is_err());
+            }
             assert!(!stream.placement_pick_is_current(
                 &space,
                 old_context,
                 old_pick.ordinal,
                 old_pick.draw_page
             ));
-            let expected = if command == 1 { 16. } else { 520. };
             let descriptor = pages
                 .source
                 .descriptor(pages.source.index_of(near).unwrap());
@@ -2911,17 +2997,27 @@ mod tests {
             );
             let (_, authored) = stream.regional_editor_stock(&space).unwrap();
             assert_eq!(authored.authored_root_revision(), Some(revision));
-            let root_node = HlodNode::from_world_xz(
-                mundus_world::hlod::HlodLevel::Cell1024,
-                [expected, -72.],
-            ).unwrap();
+            let root_node =
+                HlodNode::from_world_xz(mundus_world::hlod::HlodLevel::Cell1024, [expected, -72.])
+                    .unwrap();
             assert!(authored.authored_roots()[&root_node].contains([expected, 0., -72.]));
-            let instances = app.world().get::<StaticMeshInstances>(group).unwrap();
-            assert_eq!(instances.transforms()[1].translation.x, expected);
-            assert!(app.world().get::<ShadowCasterPage>(group).is_none());
+            let [first, second] = &page.draws.mesh_placements[..] else {
+                panic!("forest fixture rows")
+            };
+            assert_eq!(second.ordinal, 1);
+            assert_eq!(second.record.pose.translation[0], expected);
+            assert_eq!(first.draw == second.draw, expected == 24.);
+            let draw = page.draws.assets[second.draw].0;
+            let instances = app.world().get::<StaticMeshInstances>(draw).unwrap();
+            assert_eq!(
+                instances.transforms().last().unwrap().translation.x,
+                expected
+            );
+            assert!(app.world().get::<ShadowCasterPage>(draw).is_none());
             pages_shadow_ready(&mut app.world_mut().resource_mut::<Stream>(), &space, near);
             app.world_mut().run_schedule(PostUpdate);
-            assert_eq!(app.world().get::<ShadowCasterPage>(group).unwrap().0, root);
+            assert_eq!(app.world().get::<ShadowCasterPage>(draw).unwrap().0, root);
+            previous_root = root;
         }
 
         // Simulate the render receipt that the native viewer supplies to check_prepared.
@@ -3319,6 +3415,7 @@ mod tests {
                             skinned_bounds: Vec::new(),
                         },
                         batches: batches::BatchPlan::default(),
+                        replaces: None,
                     })),
                     Some(Err("stale input".into())),
                 ]

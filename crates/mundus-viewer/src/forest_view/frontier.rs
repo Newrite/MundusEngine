@@ -1,6 +1,6 @@
 //! Pure coverage selection for one stable 1024 m forest scope and one eye.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bevy::prelude::Entity;
@@ -55,6 +55,7 @@ pub(crate) enum ForestFrontierEntry<T> {
 pub(crate) struct ForestFrontier<T> {
     scope: ForestFrontierScope,
     entries: Box<[ForestFrontierEntry<T>]>,
+    coarse_fallbacks: BTreeSet<HlodNode>,
 }
 
 impl<T> ForestFrontier<T> {
@@ -159,6 +160,18 @@ impl ForestFrontierFootprints {
             eye,
             root: self.root,
             tier: self.tier,
+        }
+    }
+
+    pub(super) fn allows_coarse_fallback(
+        &self,
+        node: HlodNode,
+        position: [f32; 3],
+        bands: HlodDistanceBands,
+    ) -> bool {
+        match self.footprint(node) {
+            Footprint::Occupied(bounds) => allows_coarse_fallback(node, position, bounds, bands),
+            Footprint::Empty | Footprint::Unknown => true,
         }
     }
 
@@ -283,6 +296,7 @@ impl ForestFrontierFootprints {
             prepare,
             false,
             None,
+            false,
             |_| true,
         )
     }
@@ -297,6 +311,7 @@ impl ForestFrontierFootprints {
         previous: Option<&ForestFrontier<T>>,
         current: impl FnMut(&ForestFrontierReady<T>) -> bool,
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
+        coarse_first: bool,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
         self.select_inner(
             self.scope_for(eye),
@@ -307,6 +322,7 @@ impl ForestFrontierFootprints {
             prepare,
             true,
             None,
+            coarse_first,
             |_| true,
         )
     }
@@ -334,6 +350,7 @@ impl ForestFrontierFootprints {
             prepare,
             true,
             Some(max_proxy),
+            false,
             visible,
         )
     }
@@ -348,6 +365,7 @@ impl ForestFrontierFootprints {
         prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
         allow_ordinary: bool,
         directional_max: Option<HlodLevel>,
+        coarse_first: bool,
         visible: impl FnMut(Bounds) -> bool,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
         if !eye_position.into_iter().all(f32::is_finite) {
@@ -373,23 +391,29 @@ impl ForestFrontierFootprints {
             has_outgoing: retain,
             allow_ordinary,
             directional_max,
+            coarse_first,
+            previous_fallbacks: previous.map(|cut| &cut.coarse_fallbacks),
             previous_draws,
             prepare,
             visible,
             entries: Vec::new(),
+            coarse_fallbacks: BTreeSet::new(),
             demand: BTreeMap::new(),
         };
         let result = solver.cover(scope.root)?;
         let decision = if retain
             && (!result.complete
                 || (directional_max.is_none() && !result.preferred)
-                || previous.is_some_and(|prior| same_members(&prior.entries, &solver.entries)))
-        {
+                || previous.is_some_and(|prior| {
+                    prior.coarse_fallbacks == solver.coarse_fallbacks
+                        && same_members(&prior.entries, &solver.entries)
+                })) {
             ForestFrontierDecision::Retain
         } else if result.complete {
             ForestFrontierDecision::Apply(ForestFrontier {
                 scope,
                 entries: solver.entries.into_boxed_slice(),
+                coarse_fallbacks: solver.coarse_fallbacks,
             })
         } else {
             ForestFrontierDecision::Unavailable
@@ -451,10 +475,13 @@ struct Solver<'a, T, F, V> {
     has_outgoing: bool,
     allow_ordinary: bool,
     directional_max: Option<HlodLevel>,
+    coarse_first: bool,
+    previous_fallbacks: Option<&'a BTreeSet<HlodNode>>,
     previous_draws: BTreeMap<ForestFrontierMember, &'a ForestFrontierReady<T>>,
     prepare: F,
     visible: V,
     entries: Vec<ForestFrontierEntry<T>>,
+    coarse_fallbacks: BTreeSet<HlodNode>,
     demand: BTreeMap<(HlodNode, ForestPreparation), ForestFrontierDemand>,
 }
 
@@ -509,13 +536,14 @@ where
                 }
                 return Ok(Coverage::READY);
             }
-            if self.has_outgoing && self.directional_max.is_none() {
+            if self.has_outgoing && self.directional_max.is_none() && !self.coarse_first {
                 return Ok(self.ordinary(node));
             }
         } else if adjacent == Some(HlodCoverage::Proxy) {
             self.demand(node, ForestPreparation::Proxy, Prefetch, Some(bounds));
         }
 
+        let start = self.entries.len();
         let mut finer = if let Some(children) = node.children() {
             self.cover_children(children)?
         } else if !self.drawable(node, bounds, ForestFrontierKind::Source) {
@@ -523,6 +551,43 @@ where
         } else {
             Coverage::READY
         };
+        if self.coarse_first
+            && !proxy
+            && allows_coarse_fallback(node, self.eye_position, bounds, self.bands)
+            && (!finer.complete || !finer.preferred)
+        {
+            // Keep desired detail in demand while a cheaper ready ancestor
+            // takes over only the branch that would otherwise fall back to stock.
+            let member = ForestFrontierMember {
+                node,
+                kind: ForestFrontierKind::Proxy,
+            };
+            self.demand(node, ForestPreparation::Proxy, Prefetch, Some(bounds));
+            let ready = self
+                .previous_draws
+                .get(&member)
+                .filter(|_| self.has_outgoing)
+                .map(|previous| ForestFrontierReady {
+                    scope: self.scope,
+                    member,
+                    token: previous.token.clone(),
+                })
+                .or_else(|| (self.prepare)(self.scope, member))
+                .filter(|ready| ready.scope == self.scope && ready.member == member);
+            if let Some(ready) = ready {
+                for entry in self.entries.drain(start..) {
+                    if let ForestFrontierEntry::Drawable(draw) = entry {
+                        self.coarse_fallbacks.remove(&draw.member.node);
+                    }
+                }
+                self.entries.push(ForestFrontierEntry::Drawable(ready));
+                self.coarse_fallbacks.insert(node);
+                return Ok(Coverage {
+                    complete: true,
+                    preferred: false,
+                });
+            }
+        }
         finer.preferred &= !proxy;
         Ok(finer)
     }
@@ -598,7 +663,9 @@ where
         let was_proxy = self.previous_draws.contains_key(&ForestFrontierMember {
             node,
             kind: ForestFrontierKind::Proxy,
-        });
+        }) && self
+            .previous_fallbacks
+            .is_none_or(|fallbacks| !fallbacks.contains(&node));
         let distance = HlodDistance::to_bounds(self.eye_position, bounds)?;
         let proxy = self
             .bands
@@ -677,6 +744,19 @@ where
             entry.intent = intent;
         }
     }
+}
+
+fn allows_coarse_fallback(
+    node: HlodNode,
+    position: [f32; 3],
+    bounds: Bounds,
+    bands: HlodDistanceBands,
+) -> bool {
+    let Some(finer) = node.children().map(|children| children[0].level()) else {
+        return false;
+    };
+    HlodDistance::to_bounds(position, bounds)
+        .is_ok_and(|distance| bands.band(finer).wants_proxy(distance, true))
 }
 
 #[cfg(test)]
@@ -995,6 +1075,80 @@ mod tests {
     }
 
     #[test]
+    fn visual_coverage_uses_a_ready_ancestor_while_requesting_the_desired_children() {
+        let map = snapshot(None);
+        let position = [0.0, 3850.0, 0.0];
+        assert!(!map.allows_coarse_fallback(map.root, [0.0; 3], bands()));
+        let cold = map
+            .select_with_ordinary(
+                Entity::PLACEHOLDER,
+                position,
+                bands(),
+                None,
+                |_| true,
+                |scope, member| {
+                    (member.node == map.root || member.kind == ForestFrontierKind::Source)
+                        .then(|| ready(scope, member).unwrap())
+                },
+                true,
+            )
+            .unwrap();
+        assert!(cold.demand.iter().any(|entry| {
+            entry.node.level() == HlodLevel::Cell512
+                && entry.preparation == ForestPreparation::Proxy
+                && entry.intent == ForestPreparationIntent::Current
+        }));
+        let coarse = apply(cold);
+        assert!(coarse.coarse_fallbacks.contains(&map.root));
+        assert_eq!(drawn(&coarse).len(), 1);
+        let refined = apply(
+            map.select_with_ordinary(
+                Entity::PLACEHOLDER,
+                position,
+                bands(),
+                Some(&coarse),
+                |_| true,
+                ready,
+                true,
+            )
+            .unwrap(),
+        );
+        assert!(
+            drawn(&refined)
+                .iter()
+                .all(|entry| entry.node.level() == HlodLevel::Cell512)
+        );
+        assert!(refined.coarse_fallbacks.is_empty());
+
+        let preferred = apply(
+            map.select_with_ordinary(
+                Entity::PLACEHOLDER,
+                [0.0, 4000.0, 0.0],
+                bands(),
+                Some(&coarse),
+                |_| true,
+                ready,
+                true,
+            )
+            .unwrap(),
+        );
+        assert!(preferred.same_proxies(&coarse));
+        assert!(preferred.coarse_fallbacks.is_empty());
+        let reversal = map
+            .select_with_ordinary(
+                Entity::PLACEHOLDER,
+                position,
+                bands(),
+                Some(&preferred),
+                |_| true,
+                ready,
+                true,
+            )
+            .unwrap();
+        assert!(matches!(reversal.decision, ForestFrontierDecision::Retain));
+    }
+
+    #[test]
     fn absent_slabs_and_foreign_receipts_never_prove_empty_or_drawable() {
         let missing = node(HlodLevel::Cell256, 3, 3);
         let map = snapshot(Some(missing));
@@ -1064,6 +1218,7 @@ mod tests {
                 None,
                 |_| true,
                 ready,
+                false,
             )
             .unwrap();
         assert!(
@@ -1103,6 +1258,7 @@ mod tests {
                 Some(&previous),
                 |_| true,
                 ready,
+                false,
             )
             .unwrap();
         assert!(matches!(selection.decision, ForestFrontierDecision::Retain));

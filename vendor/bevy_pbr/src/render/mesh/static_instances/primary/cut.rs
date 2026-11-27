@@ -62,7 +62,16 @@ impl StaticMeshPrimaryCut {
             return false;
         }
         let old = self.slots.get(&key);
-        if let Some(slot) = old {
+        let reauthorized = old.is_some_and(|slot| {
+            packet.is_authoritative_regional()
+                && slot.packet.is_authoritative_regional()
+                && packet.same_source(&slot.packet)
+                && !Arc::ptr_eq(&slot.packet.0, &packet.0)
+        });
+        if reauthorized && old.is_some_and(|slot| packet.generation() <= slot.packet.generation()) {
+            return false;
+        }
+        if let Some(slot) = old.filter(|_| !reauthorized) {
             if let Some(extra) = &slot.added {
                 if complete.candidates().len()
                     != slot.complete.candidates().len() + extra.candidates().len()
@@ -124,6 +133,17 @@ impl StaticMeshPrimaryCut {
             }
             if !packet.same_source(&old.packet) {
                 old.packet.withdraw_steady();
+            }
+            if reauthorized {
+                old.packet.clear_receipts();
+                for source in old.complete.candidates()
+                    .iter()
+                    .chain(old.added.iter().flat_map(|added| added.candidates()))
+                {
+                    self.claimed.remove(&MainEntity::from(*source));
+                }
+                self.claimed
+                    .extend(complete.candidates().iter().map(|&e| (e.into(), key)));
             }
         } else {
             self.claimed

@@ -64,13 +64,17 @@ pub(crate) struct ForestTierWindow {
     scope: ForestTierRequestScope,
     vfs: Arc<Vfs>,
     ready: Arc<ReadyTiers>,
-    roots: Arc<[HlodNode]>,
+    requested: Arc<[HlodNode]>,
     cache: Arc<std::path::PathBuf>,
 }
 
 impl ForestTierWindow {
     pub(crate) fn roots(&self) -> &[HlodNode] {
-        &self.roots
+        &self.ready.admission.roots
+    }
+
+    pub(crate) fn declined(&self) -> &[HlodNode] {
+        &self.ready.admission.declined
     }
 
     pub(crate) fn with_current<T>(
@@ -234,7 +238,9 @@ impl ForestTierStartup {
         if desired.window.roots.is_empty()
             || !requests.retry.allows_work(Instant::now())
             || requests.published.as_ref().is_some_and(|published| {
-                published.scope.same(&desired.scope) && published.roots() == &*desired.window.roots
+                published.scope.same(&desired.scope)
+                    && (published.requested == desired.window.roots
+                        || published.roots() == desired.window.roots.as_ref())
             })
         {
             return;
@@ -338,9 +344,20 @@ impl Requests {
         }
         match result {
             Ok(Some(ready)) => {
+                if !ready.admission.declined.is_empty() {
+                    bevy::log::info!(
+                        room = ?worker.scope.room,
+                        declined = ?ready.admission.declined,
+                        requested_roots = worker.roots.len(),
+                        admitted_roots = ready.admission.roots.len(),
+                        "forest CPU window subdivided over-grant tiers"
+                    );
+                }
                 bevy::log::debug!(
                     room = ?worker.scope.room,
-                    roots = ?worker.roots,
+                    requested = ?worker.roots,
+                    roots = ?ready.admission.roots,
+                    declined = ?ready.admission.declined,
                     tiers = ready.plans.len(),
                     slabs = ready.slabs.len(),
                     slab_working_bytes = ready.slab_working_bytes,
@@ -349,7 +366,7 @@ impl Requests {
                 );
                 self.published = Some(ForestTierWindow {
                     scope: worker.scope.clone(),
-                    roots: worker.roots.clone(),
+                    requested: worker.roots.clone(),
                     vfs: vfs.clone(),
                     ready: Arc::new(ready),
                     cache: Arc::new(cache.to_owned()),

@@ -74,6 +74,7 @@ struct ReadyTiers {
     plans: BTreeMap<HlodNode, NodeTierPlan>,
     slabs: BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     canopies: BTreeMap<HlodNode, Arc<ForestCanopyProxy>>,
+    admission: cook::TierAdmission,
     slab_working_bytes: u64,
     warm_tiers: usize,
     planned_rows: u64,
@@ -414,13 +415,14 @@ fn prepare_tiers(
         report,
         slabs,
         canopies,
+        admission,
     }) = (cook::Window {
         policy: &job.policy,
         lower: &job.lower,
         output: &job.output,
         roots,
     })
-    .reconcile(pages, request, shared, &current, &current)?
+    .reconcile_runtime(pages, request, shared, &current)?
     else {
         return Ok(None);
     };
@@ -436,6 +438,7 @@ fn prepare_tiers(
         plans: report.plans,
         slabs: slabs.by_node,
         canopies,
+        admission,
         slab_working_bytes: slabs.working_bytes,
         warm_tiers: report.warm,
         planned_rows: report.planned_rows,

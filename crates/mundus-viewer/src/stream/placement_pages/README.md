@@ -7,6 +7,16 @@ The page queue serves the direct camera's geometry before pages required only
 by a secondary view or by shadows. All consumers retain their coverage demand.
 After the main room prepares its view, each page leaves pipeline warmup when
 its own draws and shadow casters are ready.
+For source draws currently covered by an authoritative regional cut, the main
+view accepts the cut's color readiness alongside the ordinary backing and
+independent shadow checks.
+
+Editor pose edits keep authored page membership and picking ordinals stable.
+The worker reuses the live draw layout for moves within a forest leaf. Moving
+a forest placement across a 128 m leaf boundary rebuilds the affected authored
+page's render batches so each stock draw fits one canonical leaf. Publication
+checks both the current page revision and the incumbent draw root before
+replacing that page's draw set.
 
 - [authored.rs](authored.rs) builds the page catalog from effective authored
   placement records.

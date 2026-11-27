@@ -178,6 +178,7 @@ fn current_lane(
 ) -> (usize, Option<(u64, SourceBindings)>) {
     let eye = address.0;
     let address = (address, delta);
+    let authoritative = packet.is_some_and(StaticMeshPrimaryPacket::is_authoritative_regional);
     world.resource_scope(|world, mut watchers: Mut<SourceWatch>| {
         let mut watch = watchers.0.remove(&address).unwrap_or_default();
         watch.1 = 0;
@@ -198,6 +199,15 @@ fn current_lane(
                 }
             }
             let packet = packet?;
+            if authoritative {
+                // Logical membership belongs to the placement owner. Stock mesh and
+                // material events do not invalidate an independently cooked product.
+                static EMPTY: std::sync::OnceLock<SourceBindings> = std::sync::OnceLock::new();
+                let source = EMPTY.get_or_init(|| {
+                    Arc::new(SourceRoster::new(MainEntityHashMap::default(), Vec::new()))
+                });
+                return Some((0, source.clone()));
+            }
             let WatchSlot(slot, visits) = &mut watch;
             if slot.is_none()
                 && packet.0.sources.iter().any(|id| {
@@ -302,7 +312,7 @@ fn current_lane(
             Some((epoch, w.source.clone()?))
         })();
         let visits = watch.1;
-        if packet.is_some() {
+        if packet.is_some() && !authoritative {
             watchers.0.insert(address, watch);
         }
         (visits, result)

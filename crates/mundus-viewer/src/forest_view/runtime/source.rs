@@ -8,12 +8,16 @@ use std::{
 };
 
 use bevy::{
+    camera::primitives::{Aabb, Frustum},
     pbr::{StaticMeshCanonicalRows, StaticMeshStockCoverage, StaticMeshStockRoster},
     prelude::*,
 };
 use mundus_world::{
     PlacementPageId,
-    hlod::{HlodLevel, HlodNode, HlodRequest, node_packet::tier::NodeTierSlab},
+    hlod::{
+        HlodLevel, HlodNode, HlodRequest, donors::geometry::GroupPlacementBases,
+        node_packet::tier::NodeTierSlab,
+    },
 };
 
 use crate::{
@@ -228,6 +232,33 @@ impl Proof {
     fn current(&self, stream: &Stream, request: HlodRequest) -> bool {
         self.partition.is_current(stream, request)
     }
+
+    fn packed(
+        stream: &Stream,
+        input: ForestSourceInput<'_>,
+        slab: Arc<NodeTierSlab>,
+        max_rows: usize,
+    ) -> Option<Arc<Self>> {
+        let request = input.request;
+        let mut build = stream
+            .begin_packed_forest_stock(input, slab.packet_arc().clone(), max_rows)
+            .ok()?;
+        loop {
+            match build.advance(stream, request, max_rows).ok()? {
+                ForestSourceStep::More => {}
+                ForestSourceStep::Ready => break,
+                _ => return None,
+            }
+        }
+        let report = build.finish(stream, request).ok()?;
+        let partition = Arc::new(report.partition?);
+        let reservation = stream.retain_forest_host(report.census.retained_bytes as u64)?;
+        Some(Arc::new(Self {
+            slab,
+            partition,
+            _reservation: reservation,
+        }))
+    }
 }
 
 pub(in crate::forest_view) enum SourceProgress {
@@ -275,6 +306,9 @@ impl SourceProofs {
     pub(super) fn share(&mut self, roster: &SourceRoster) {
         for section in &roster.sections {
             let proof = &section.proof;
+            if proof.partition.is_packed_stock() && !proof.partition.packed_stock_complete() {
+                continue;
+            }
             self.ready
                 .entry(proof.slab.packet().parent())
                 .or_insert_with(|| proof.clone());
@@ -447,15 +481,122 @@ impl SourceProofs {
         stream: &Stream,
         request: HlodRequest,
     ) -> Option<SourceRoster> {
-        if !shape.requests().all(|node| self.ready.contains_key(&node)) {
+        self.roster_inner(shape, basis, stream, request, |node| {
+            self.ready.get(&node).cloned()
+        })
+    }
+
+    pub(super) fn regional_roster(
+        &self,
+        shape: &SourceShape,
+        basis: &CanonicalSlabs,
+        stream: &Stream,
+        tiers: &CurrentForestTiers<'_>,
+    ) -> Option<SourceRoster> {
+        let mut roster = self.roster_inner(shape, basis, stream, tiers.request, |node| {
+            self.ready
+                .get(&node)
+                .filter(|proof| proof.current(stream, tiers.request))
+                .cloned()
+                .or_else(|| {
+                    let slab = tiers.slabs.get(&node)?;
+                    Proof::packed(
+                        stream,
+                        ForestSourceInput {
+                            source: tiers.source,
+                            authority: tiers.authority,
+                            request: tiers.request,
+                            bases: tiers.bases,
+                        },
+                        slab.clone(),
+                        tiers.max_rows,
+                    )
+                })
+        })?;
+        if roster
+            .sections
+            .iter()
+            .any(|section| section.proof.partition.is_packed_stock())
+        {
+            roster.packed = Some((tiers.bases.clone(), tiers.max_rows));
+        }
+        Some(roster)
+    }
+
+    pub(super) fn refresh_packed_roster(
+        &self,
+        old: &SourceRoster,
+        basis: &CanonicalSlabs,
+        stream: &Stream,
+        input: ForestSourceInput<'_>,
+    ) -> Option<SourceRoster> {
+        let (bases, max_rows) = old.packed.as_ref()?;
+        if !old.sections.iter().all(|section| {
+            section
+                .proof
+                .partition
+                .source_is_current(stream, input.request)
+        }) {
             return None;
         }
+        let shape = SourceShape {
+            slabs: old
+                .sections
+                .iter()
+                .map(|section| {
+                    (
+                        section.proof.slab.packet().parent(),
+                        (section.coverage, section.ranges.to_vec()),
+                    )
+                })
+                .collect(),
+            covered_rows: old.covered_rows,
+        };
+        let mut roster = self.roster_inner(&shape, basis, stream, input.request, |node| {
+            let section = old
+                .sections
+                .iter()
+                .find(|section| section.proof.slab.packet().parent() == node)?;
+            if section.proof.current(stream, input.request) {
+                return Some(section.proof.clone());
+            }
+            Proof::packed(
+                stream,
+                ForestSourceInput {
+                    source: input.source,
+                    authority: input.authority,
+                    request: input.request,
+                    bases,
+                },
+                section.proof.slab.clone(),
+                *max_rows,
+            )
+        })?;
+        roster.packed = old.packed.clone();
+        Some(roster)
+    }
+
+    fn roster_inner(
+        &self,
+        shape: &SourceShape,
+        basis: &CanonicalSlabs,
+        stream: &Stream,
+        request: HlodRequest,
+        mut proof: impl FnMut(HlodNode) -> Option<Arc<Proof>>,
+    ) -> Option<SourceRoster> {
         let mut sections = Vec::new();
+        let mut canonical = Vec::new();
         let mut stock = BTreeSet::new();
         let mut covered = BTreeMap::new();
-        let mut selected_rows = 0u64;
         for (node, (coverage, ranges)) in &shape.slabs {
-            let item = self.ready.get(node)?;
+            let item = proof(*node)?;
+            let logical = basis.rows(
+                ranges
+                    .iter()
+                    .cloned()
+                    .map(|rows| (item.slab.receipt(), rows)),
+            )?;
+            let mut selected_rows = 0u64;
             for draw in item.partition.canonical_draws(stream, request)? {
                 if !stock.insert(draw.entity) {
                     return None;
@@ -499,10 +640,15 @@ impl SourceProofs {
             sections.push(SourceSection {
                 proof: item.clone(),
                 coverage: *coverage,
+                ranges: ranges.clone().into_boxed_slice(),
             });
-        }
-        if selected_rows != shape.covered_rows {
-            return None;
+            if selected_rows > u64::from(logical.row_count())
+                || ((!item.partition.is_packed_stock() || item.partition.packed_stock_complete())
+                    && selected_rows != u64::from(logical.row_count()))
+            {
+                return None;
+            }
+            canonical.push(logical);
         }
         let ids = covered.keys().copied().collect();
         let residual = stock
@@ -511,12 +657,14 @@ impl SourceProofs {
             .filter(|draw| !covered.contains_key(draw))
             .collect();
         Some(SourceRoster {
+            canonical: canonical.into_boxed_slice(),
+            packed: None,
             sections: sections.into_boxed_slice(),
             draws: covered.into_values().collect(),
             stock: stock.into_iter().collect(),
             covered: ids,
             residual,
-            covered_rows: selected_rows,
+            covered_rows: shape.covered_rows,
         })
     }
 }
@@ -554,9 +702,12 @@ impl CoveredDraw {
 struct SourceSection {
     proof: Arc<Proof>,
     coverage: ForestSourceCoverage,
+    ranges: Box<[Range<u32>]>,
 }
 
 pub(super) struct SourceRoster {
+    canonical: Box<[StaticMeshCanonicalRows]>,
+    packed: Option<(GroupPlacementBases, usize)>,
     sections: Box<[SourceSection]>,
     draws: Box<[CoveredDraw]>,
     pub(super) stock: Box<[Entity]>,
@@ -566,6 +717,73 @@ pub(super) struct SourceRoster {
 }
 
 impl SourceRoster {
+    pub(super) fn stock_ready_for_view(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+        frustum: &Frustum,
+    ) -> bool {
+        let mut visible = BTreeSet::new();
+        for section in &self.sections {
+            let packet = section.proof.slab.packet();
+            let selected = |ordinal: usize| match section.coverage {
+                ForestSourceCoverage::Parent => true,
+                ForestSourceCoverage::Children(leaves) => leaves[ordinal],
+            };
+            if !packet.buckets().iter().any(|bucket| {
+                bucket.children.iter().enumerate().any(|(ordinal, child)| {
+                    selected(ordinal)
+                        && child.bounds.is_some_and(|bounds| {
+                            frustum.intersects_obb_identity(&Aabb::from_min_max(
+                                Vec3::from_array(bounds.min),
+                                Vec3::from_array(bounds.max),
+                            ))
+                        })
+                })
+            }) {
+                continue;
+            }
+            let partition = &section.proof.partition;
+            if partition.is_packed_stock() && !partition.packed_stock_complete() {
+                return false;
+            }
+            visible.insert(packet.parent());
+        }
+        self.draws
+            .iter()
+            .filter(|draw| visible.contains(&draw.proof.slab.packet().parent()))
+            .all(|draw| {
+                draw.live(stream, request)
+                    .is_some_and(|draw| draw.mesh.is_some())
+            })
+    }
+
+    pub(super) fn stock_rows(&self) -> u64 {
+        self.draws
+            .iter()
+            .map(|draw| u64::from(draw.rows.row_count()))
+            .sum()
+    }
+
+    pub(super) fn full_stock(&self) -> bool {
+        self.sections.iter().all(|section| {
+            let partition = &section.proof.partition;
+            !partition.is_packed_stock() || partition.packed_stock_complete()
+        })
+    }
+
+    pub(super) fn packed_bases(&self) -> Option<&GroupPlacementBases> {
+        self.packed.as_ref().map(|(bases, _)| bases)
+    }
+
+    pub(super) fn canonical_rows(&self) -> &[StaticMeshCanonicalRows] {
+        &self.canonical
+    }
+
+    pub(super) fn source_materials(&self) -> impl Iterator<Item = AssetId<StandardMaterial>> + '_ {
+        self.draws.iter().map(|draw| draw.material)
+    }
+
     /// A rolling window can omit an incumbent's slab. When it supplies that
     /// cell again, an incompatible receipt revokes the old roster.
     pub(super) fn matches_window(&self, tiers: &CurrentForestTiers<'_>) -> bool {
@@ -604,10 +822,16 @@ impl SourceRoster {
         stream: &Stream,
         request: HlodRequest,
     ) -> Option<Vec<ForestSourceDraw>> {
+        if !self.full_stock() {
+            return None;
+        }
         self.source_inputs_where(stream, request, |_| true)
     }
 
     pub(super) fn canonical_stock(&self) -> Option<StaticMeshStockRoster> {
+        if !self.full_stock() {
+            return None;
+        }
         self.canonical_stock_where(|_| true)
     }
 

@@ -53,6 +53,9 @@ struct Membership {
     promotion_delta: bool,
     sources: MainEntityHashSet,
     canonical_stock: Option<StaticMeshStockRoster>,
+    authoritative_regional: bool,
+    regional_coverage_frame: AtomicU64,
+    regional_submitted_frame: AtomicU64,
     regional: [Option<coverage::RegionalCoverage>; 2],
     overlap: CpuVisibilitySelection,
     proxy_only: CpuVisibilitySelection,
@@ -116,7 +119,7 @@ impl StaticMeshPrimaryPacket {
         sources: impl IntoIterator<Item = MainEntity>,
         aliases: impl IntoIterator<Item = MainEntity>,
     ) -> Option<Self> {
-        Self::new_inner(generation, sources, Vec::from_iter(aliases), None)
+        Self::new_inner(generation, sources, Vec::from_iter(aliases), None, false)
     }
 
     /// Distinct material/model bindings for the two frontiers of one exact source.
@@ -141,6 +144,7 @@ impl StaticMeshPrimaryPacket {
                 children: children.into_boxed_slice(),
                 parent: parent.into_boxed_slice(),
             }),
+            false,
         )
     }
 
@@ -149,6 +153,7 @@ impl StaticMeshPrimaryPacket {
         sources: impl IntoIterator<Item = MainEntity>,
         mut aliases: Vec<MainEntity>,
         tier_aliases: Option<TierAliases>,
+        authoritative_regional: bool,
     ) -> Option<Self> {
         let mut members = MainEntityHashSet::default();
         for entity in sources {
@@ -157,7 +162,7 @@ impl StaticMeshPrimaryPacket {
             }
         }
         aliases.sort_unstable();
-        if members.is_empty()
+        if (members.is_empty() && !authoritative_regional)
             || aliases.is_empty()
             || aliases.windows(2).any(|p| p[0] == p[1])
             || aliases.iter().any(|id| members.contains(id))
@@ -193,11 +198,62 @@ impl StaticMeshPrimaryPacket {
             authority: Arc::default(),
             sources: members,
             canonical_stock: None,
+            authoritative_regional,
+            regional_coverage_frame: AtomicU64::new(0),
+            regional_submitted_frame: AtomicU64::new(0),
             regional: [None, None],
             aliases: aliases.into_boxed_slice(),
             tier_aliases,
             tier_visibility,
         })))
+    }
+
+    /// Construct a regional packet from the caller's authenticated current placement
+    /// coverage. Ordinary entity IDs list only materialized draws wholly covered
+    /// by the product in this eye. The caller revalidates placement and asset
+    /// authority before requesting the packet on each frame.
+    pub fn new_authoritative_regional(
+        generation: NonZeroU64,
+        sources: impl IntoIterator<Item = MainEntity>,
+        product: [u8; 32],
+        authoritative_rows: &[StaticMeshCanonicalRows],
+        product_rows: &[StaticMeshCanonicalRows],
+        bindings: impl IntoIterator<Item = StaticMeshRegionalBinding>,
+    ) -> Option<Self> {
+        let bindings = bindings.into_iter().collect::<Box<[_]>>();
+        let aliases = bindings.iter().map(|b| b.representative).collect();
+        let mut packet = Self::new_inner(generation, sources, aliases, None, true)?;
+        let proof = coverage::RegionalCoverage::authoritative(
+            product,
+            authoritative_rows,
+            product_rows,
+            &packet.0.aliases,
+            bindings,
+        )?;
+        Arc::get_mut(&mut packet.0)?.regional[0] = Some(proof);
+        Some(packet)
+    }
+
+    pub fn is_authoritative_regional(&self) -> bool {
+        self.0.authoritative_regional
+    }
+
+    /// Reuse the same verified alias backing when only the independently
+    /// authenticated physical stock roster changed. The continuation still
+    /// needs a current intent and its own extraction-guard grant.
+    pub fn continue_authoritative_aliases(&mut self, old: &Self) -> bool {
+        if !self.is_authoritative_regional()
+            || old.coverage_frame().is_none()
+            || self.generation() <= old.generation()
+            || self.0.regional != old.0.regional
+        {
+            return false;
+        }
+        let Some(next) = Arc::get_mut(&mut self.0) else {
+            return false;
+        };
+        next.authority = old.0.authority.clone();
+        true
     }
 
     /// Attach the original physical-draw to canonical-row mapping at initial
@@ -316,10 +372,11 @@ impl StaticMeshPrimaryPacket {
     fn same_tier(&self, other: &Self, tier: StaticMeshRangeFrontier) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
             || self.same_source(other)
-                && self.regional_coverage(tier) == other.regional_coverage(tier)
-                && self
-                    .frontier_aliases(tier)
-                    .is_some_and(|ids| other.frontier_aliases(tier) == Some(ids))
+                && (self.is_authoritative_regional() && other.is_authoritative_regional()
+                    || self.regional_coverage(tier) == other.regional_coverage(tier)
+                        && self
+                            .frontier_aliases(tier)
+                            .is_some_and(|ids| other.frontier_aliases(tier) == Some(ids)))
     }
 
     fn frontier_aliases(&self, frontier: StaticMeshRangeFrontier) -> Option<&[MainEntity]> {
@@ -376,7 +433,34 @@ impl StaticMeshPrimaryPacket {
     pub fn withdraw_steady(&self) {
         self.0.authority.withdrawn.store(true, Ordering::Release);
         self.0.authority.offer_hint.store(0, Ordering::Release);
-        self.0.authority.completed.store(0, Ordering::Release);
+        self.clear_receipts();
+    }
+
+    fn clear_receipts(&self) {
+        self.completed_slot().store(0, Ordering::Release);
+        if self.is_authoritative_regional() {
+            self.0.regional_coverage_frame.store(0, Ordering::Release);
+        }
+    }
+
+    fn completed_slot(&self) -> &AtomicU64 {
+        if self.is_authoritative_regional() {
+            &self.0.regional_submitted_frame
+        } else {
+            &self.0.authority.completed
+        }
+    }
+
+    /// Latest frame on which the extraction guard granted this authoritative
+    /// regional packet coverage. An offscreen packet can own coverage without
+    /// issuing a draw. The caller still validates its current world authority.
+    pub fn coverage_frame(&self) -> Option<u32> {
+        if !self.is_authoritative_regional() || self.0.authority.withdrawn.load(Ordering::Acquire) {
+            return None;
+        }
+        self.0.regional_coverage_frame.load(Ordering::Acquire)
+            .checked_sub(1)
+            .map(|frame| frame as u32)
     }
 
     /// Advisory submitted frame for this exact packet, encoded only after all
@@ -386,7 +470,7 @@ impl StaticMeshPrimaryPacket {
         if self.0.authority.withdrawn.load(Ordering::Acquire) {
             return None;
         }
-        let v = self.0.authority.completed.load(Ordering::Acquire);
+        let v = self.completed_slot().load(Ordering::Acquire);
         let tier = StaticMeshRangeFrontier::from_hint((v & 3) as u8)?;
         self.frontier_aliases(tier)?;
         Some(((v >> 2) as u32, tier))
@@ -439,6 +523,12 @@ struct Current {
     packet: StaticMeshPrimaryPacket,
     overlap: bool,
     state: EyeState,
+}
+
+impl Current {
+    fn claims_source_draws(&self) -> bool {
+        !self.packet.is_authoritative_regional() || self.state.leased.is_some()
+    }
 }
 
 #[derive(Default)]
@@ -527,15 +617,18 @@ impl PrimaryFrame {
         if let Some(old) = &old
             && old.view != view
         {
-            Self::changed_members(self.changed.entry(old.view).or_default(), &old.packet, None);
+            Self::changed_members(self.changed.entry(old.view).or_default(), old, None);
         }
         let previous = old.as_ref().filter(|c| c.view == view);
-        if !previous.is_some_and(|c| Arc::ptr_eq(&c.packet.0, &new.packet.0)) {
+        if !previous.is_some_and(|c| {
+            Arc::ptr_eq(&c.packet.0, &new.packet.0)
+                && c.claims_source_draws() == new.claims_source_draws()
+        }) {
             let ids = self.changed.entry(view).or_default();
             if let Some(previous) = previous {
-                Self::changed_members(ids, &previous.packet, Some(&new.packet));
+                Self::changed_members(ids, previous, Some(new));
             }
-            Self::changed_members(ids, &new.packet, previous.map(|old| &old.packet));
+            Self::changed_members(ids, new, previous);
         }
         let before = previous.and_then(|c| c.state.leased);
         let now = new.state.leased;
@@ -630,21 +723,25 @@ impl PrimaryFrame {
     }
     fn changed_members(
         ids: &mut MainEntityHashSet,
-        from: &StaticMeshPrimaryPacket,
-        other: Option<&StaticMeshPrimaryPacket>,
+        from: &Current,
+        other: Option<&Current>,
     ) {
+        if from.claims_source_draws() {
+            ids.extend(
+                from.packet.0.sources.iter().copied().filter(|id| {
+                    other.is_none_or(|p| {
+                        !p.claims_source_draws()
+                            || !p.packet.0.sources.contains(id)
+                            || p.packet.is_authoritative_regional() != from.packet.is_authoritative_regional()
+                    })
+                }),
+            );
+        }
         ids.extend(
-            from.0
-                .sources
-                .iter()
-                .filter(|id| other.is_none_or(|p| !p.0.sources.contains(*id)))
-                .copied(),
-        );
-        ids.extend(
-            from.0
+            from.packet.0
                 .aliases
                 .iter()
-                .filter(|id| other.is_none_or(|p| p.0.aliases.binary_search(id).is_err()))
+                .filter(|id| other.is_none_or(|p| p.packet.0.aliases.binary_search(id).is_err()))
                 .copied(),
         );
     }
@@ -674,7 +771,7 @@ impl PrimaryFrame {
                         self.members.remove(&eye.0);
                     }
                 }
-                Self::changed_members(self.changed.entry(old.view).or_default(), &old.packet, None);
+                Self::changed_members(self.changed.entry(old.view).or_default(), old, None);
             }
             present
         });
@@ -1199,6 +1296,15 @@ impl StaticMeshPacketPhases<'_, '_> {
 }
 
 impl StaticMeshInstanceBuffers {
+    /// Whether a current authoritative cut supplies this source's deferred color.
+    pub fn authoritative_source_covered(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
+        self.primary.for_view(view, id).is_some_and(|current| {
+            current.packet.0.sources.contains(&id)
+                && current.state.leased.is_some()
+                && current.packet.coverage_frame().is_some()
+        })
+    }
+
     pub(super) fn reserves_primary_ranges(&self, eye: Entity, ids: &[MainEntity]) -> bool {
         ids.iter().any(|&id| self.primary.previews_alias(eye, id))
             || ids.iter().any(|id| {
@@ -1208,7 +1314,9 @@ impl StaticMeshInstanceBuffers {
             })
     }
 
-    pub(crate) fn primary_source(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
+    /// Whether the primary transaction requires an individually recorded stock draw.
+    /// An authoritative product can acquire coverage without a stock draw witness.
+    pub(crate) fn primary_source_witness(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
         self.primary
             .views
             .get(&view)
@@ -1216,7 +1324,9 @@ impl StaticMeshInstanceBuffers {
             || self
                 .primary
                 .for_view(view, id)
-                .is_some_and(|s| s.packet.0.sources.contains(&id))
+                .is_some_and(|s| {
+                    !s.packet.is_authoritative_regional() && s.packet.0.sources.contains(&id)
+                })
     }
 
     /// A named deferred alias supplies all model rows itself. Its phase item
@@ -1379,7 +1489,7 @@ impl StaticMeshInstanceBuffers {
 
     pub(in crate::render::mesh) fn primary_claims(&self, eye: Entity, entity: MainEntity) -> bool {
         self.primary.for_member(eye, entity).is_some_and(|current| {
-            current.packet.0.sources.contains(&entity)
+            current.claims_source_draws() && current.packet.0.sources.contains(&entity)
                 || current.packet.0.aliases.binary_search(&entity).is_ok()
         }) || self.primary.preview_stock.contains_key(&(eye, entity))
             || self.primary.previews_alias(eye, entity)
@@ -1638,8 +1748,8 @@ mod tests {
         rows.primary.begin();
         rows.primary.update(current(main, &m));
         rows.primary.finish();
-        assert!(rows.primary_source(main_view, source));
-        assert!(!rows.primary_source(mirror_view, source));
+        assert!(rows.primary_source_witness(main_view, source));
+        assert!(!rows.primary_source_witness(mirror_view, source));
         assert!(rows.primary_rebin_contains(mirror_view, &source));
         assert!(!rows.primary_rebin_contains(main_view, &source));
     }

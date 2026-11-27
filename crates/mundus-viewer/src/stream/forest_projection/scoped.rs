@@ -114,7 +114,7 @@ struct ProjectedSection {
     attempt: Arc<StandbyAttempt>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct StandbyUsage {
     sections: HashSet<usize>,
     draws: usize,
@@ -122,13 +122,16 @@ struct StandbyUsage {
 
 impl StandbyUsage {
     fn add(&mut self, standby: &Arc<ForestSourceStandby>, limit: ForestStandbyGrant) -> Option<()> {
-        if !self.sections.insert(Arc::as_ptr(standby) as usize) {
+        let address = Arc::as_ptr(standby) as usize;
+        if self.sections.contains(&address) {
             return Some(());
         }
-        self.draws = self.draws.checked_add(standby.source_draws)?;
-        if self.draws > limit.max_source_draws {
+        let draws = self.draws.checked_add(standby.source_draws)?;
+        if draws > limit.max_source_draws {
             return None;
         }
+        self.sections.insert(address);
+        self.draws = draws;
         Some(())
     }
 }
@@ -201,17 +204,15 @@ impl ScopedForestProjectionCache {
             if duplicates.contains(&root) {
                 continue;
             }
-            let mut candidate_usage = usage.clone();
             if let Some(cut) = self.prepare_root(
                 &view,
                 cut,
                 sections,
                 inputs,
                 grant.standby,
-                &mut candidate_usage,
+                &mut usage,
                 &mut preparation,
             ) {
-                usage = candidate_usage;
                 roots.insert(root, Arc::new(cut));
             }
         }
@@ -236,8 +237,7 @@ impl ScopedForestProjectionCache {
             || inputs.geometry.forest_geometry_manifest() != Some(scope.tier.geometry_manifest)
             || !valid_room(inputs.stream, view.space, scope, view.source_eye)
             || !recent_submission(inputs.frame, cut.completed_frame)
-            || cut.packet.completed_frontier()
-                != Some((cut.completed_frame, StaticMeshRangeFrontier::Parent))
+            || coverage_frame(cut.packet) != Some(cut.completed_frame)
             || !cut.backing.proxy_bindings_current(
                 inputs.geometry,
                 inputs.textures,
@@ -246,9 +246,10 @@ impl ScopedForestProjectionCache {
         {
             return None;
         }
-        let mut retained = BTreeMap::new();
+        // Reject malformed root membership before recording any standby usage.
+        let sections: Vec<_> = sections.into_iter().collect();
         let mut seen = BTreeSet::new();
-        for (packet, proof, coverage) in sections {
+        for &(packet, proof, _) in &sections {
             let slab = packet.parent();
             if proof.coverage != ForestSourceCoverage::Parent
                 || packet.request() != scope.tier.request
@@ -258,6 +259,11 @@ impl ScopedForestProjectionCache {
             {
                 return None;
             }
+        }
+
+        let mut retained = BTreeMap::new();
+        for (packet, proof, coverage) in sections {
+            let slab = packet.parent();
             let address = SectionAddress {
                 room: view.room,
                 source_eye: view.source_eye,
@@ -392,9 +398,7 @@ impl ScopedForestProjectionCache {
             Some((ScopedStandbyAttempt::Ready(_), standby)) => {
                 let ready = standby.reusable.as_ref()?;
                 if is_current(ready) {
-                    let mut next = usage.clone();
-                    next.add(ready, grant)?;
-                    *usage = next;
+                    usage.add(ready, grant)?;
                     return Some(standby);
                 } else {
                     None
@@ -432,9 +436,7 @@ impl ScopedForestProjectionCache {
             reusable,
         };
         if let Some(ready) = &attempt.reusable {
-            let mut next = usage.clone();
-            next.add(ready, grant)?;
-            *usage = next;
+            usage.add(ready, grant)?;
             let attempt = Arc::new(attempt);
             self.attempted.insert(
                 address,
@@ -628,10 +630,7 @@ impl ProjectedRoot {
     fn current(&self, stream: &Stream) -> bool {
         valid_room(stream, &self.space, self.scope, self.source_eye)
             && self.backing.strong_count() != 0
-            && self
-                .packet
-                .completed_frontier()
-                .is_some_and(|(_, frontier)| frontier == StaticMeshRangeFrontier::Parent)
+            && coverage_frame(&self.packet).is_some()
             && self.sections.values().all(|section| {
                 section
                     .attempt
@@ -672,6 +671,15 @@ fn recent_submission(frame: u32, completed: u32) -> bool {
     // Update can overlap one render invocation. Allow its latest finished
     // receipt, while requiring an earlier application frame.
     matches!(frame.wrapping_sub(completed), 1 | 2)
+}
+
+fn coverage_frame(packet: &StaticMeshPrimaryPacket) -> Option<u32> {
+    if packet.is_authoritative_regional() {
+        packet.coverage_frame()
+    } else {
+        let (frame, frontier) = packet.completed_frontier()?;
+        (frontier == StaticMeshRangeFrontier::Parent).then_some(frame)
+    }
 }
 
 fn valid_room(
@@ -756,7 +764,10 @@ mod tests {
         };
         let mut usage = StandbyUsage::default();
         assert!(usage.add(&one, smaller).is_some());
-        assert!(usage.clone().add(&two, smaller).is_none());
+        assert!(usage.add(&two, smaller).is_none());
+        assert!(usage.add(&two, smaller).is_none());
         assert_eq!(usage.draws, 2);
+        assert!(usage.add(&two, grant).is_some());
+        assert_eq!(usage.draws, 4);
     }
 }

@@ -1553,7 +1553,7 @@ pub fn queue_prepass_material_meshes(
         .filter(|(render, id)| {
             !role_changes.is_some_and(|roles| roles.contains_key(*id))
                 && !packet_buffers.primary_rebin_contains(extracted_view.retained_view_entity, id)
-                && (!packet_buffers.primary_source(extracted_view.retained_view_entity, **id)
+                && (!packet_buffers.primary_source_witness(extracted_view.retained_view_entity, **id)
                     || render_visible_mesh_entities.entity_pair_is_visible(**render, **id))
         })
         .chain(packet_buffers.primary_requeue(extracted_view.retained_view_entity, render_visible_mesh_entities))
@@ -1581,7 +1581,7 @@ pub fn queue_prepass_material_meshes(
                     }
                     let mesh = render_mesh_instances.render_mesh_queue_data(*visible_entity)?;
                     let batchable = mesh.should_batch()
-                        && !packet_buffers.primary_source(view, *visible_entity)
+                        && !packet_buffers.primary_source_witness(view, *visible_entity)
                         && !(main_lod && mesh.main_view_singleton_lod());
                     (asset_id == mesh.mesh_asset_id().untyped()
                         && batchable == (kind != BinnedRenderPhaseType::UnbatchableMesh))
@@ -1636,7 +1636,7 @@ pub fn queue_prepass_material_meshes(
                 BinnedRenderPhaseType::NonMesh
             } else if deferred
                 && external
-                && !packet_buffers.primary_source(view, *visible_entity)
+                && !packet_buffers.primary_source_witness(view, *visible_entity)
                 && match material.properties.render_phase_type {
                     RenderPhaseType::Opaque => stock_opaque,
                     RenderPhaseType::AlphaMask => stock_mask,
@@ -1648,7 +1648,7 @@ pub fn queue_prepass_material_meshes(
             } else {
                 BinnedRenderPhaseType::mesh(
                     mesh_instance.should_batch()
-                        && !packet_buffers.primary_source(view, *visible_entity)
+                        && !packet_buffers.primary_source_witness(view, *visible_entity)
                         && !(main_lod && direct && mesh_instance.main_view_singleton_lod()),
                     &gpu_preprocessing_support,
                 )

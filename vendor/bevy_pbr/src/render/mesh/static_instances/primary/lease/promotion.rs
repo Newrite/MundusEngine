@@ -245,6 +245,7 @@ pub(super) fn guard(
                 intent.planar,
                 None,
                 false,
+                false,
             )
             .ok_or("new assets or target unavailable")?,
         );
@@ -288,9 +289,11 @@ pub(super) fn guard(
             .collect();
         promotion.draw = Some(FrameDraws {
             application_frame: intent.frame,
+            packet: proof.packet.clone(),
             proof,
             frontier: StaticMeshRangeFrontier::Parent,
             receipts,
+            visible: None,
         });
         Ok(())
     })();

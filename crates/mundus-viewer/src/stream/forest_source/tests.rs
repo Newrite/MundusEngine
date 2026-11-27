@@ -177,6 +177,85 @@ fn bases(base: &str) -> GroupPlacementBases {
 }
 
 #[test]
+fn packed_stock_reconciles_before_mesh_binding_and_keeps_logical_authority() {
+    let mut fixture = Fixture::new();
+    let packet = fixture.packet(&fixture.bases);
+    let build = |fixture: &Fixture, authority, bases: &GroupPlacementBases| {
+        fixture.stream().begin_packed_forest_stock(
+            ForestSourceInput {
+                source: &fixture.source,
+                authority,
+                request: REQUEST,
+                bases,
+            },
+            packet.clone(),
+            4,
+        )
+    };
+    assert!(build(&fixture, AUTHORITY, &fixture.bases).is_err());
+    {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        stream.static_mesh_batch_deferred = true;
+        stream.configure_forest_leaf_batches(&fixture.source, fixture.bases.clone());
+    }
+    assert!(build(&fixture, [0; 32], &fixture.bases).is_err());
+    assert!(build(&fixture, AUTHORITY, &bases("obelisk")).is_err());
+    let reconcile = |fixture: &Fixture| {
+        let mut builder = build(fixture, AUTHORITY, &fixture.bases).unwrap();
+        assert_eq!(
+            builder.advance(fixture.stream(), REQUEST, 4).unwrap(),
+            ForestSourceStep::Ready
+        );
+        builder.finish(fixture.stream(), REQUEST).unwrap()
+    };
+    let absent = reconcile(&fixture);
+    assert_eq!(absent.census.unpublished_pages, 1);
+    assert_eq!(absent.census.unpublished_rows, 4);
+    assert_eq!(absent.census.selected_rows, 3);
+    let absent = absent.partition.unwrap();
+    assert!(absent.is_packed_stock());
+    assert!(!absent.packed_stock_complete());
+    assert!(absent.stock_is_current(fixture.stream(), REQUEST));
+    assert_eq!(
+        absent
+            .canonical_draws(fixture.stream(), REQUEST)
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!absent.source_is_current(
+        fixture.stream(),
+        HlodRequest {
+            sequence: REQUEST.sequence + 1,
+            ..REQUEST
+        }
+    ));
+
+    fixture.publish();
+
+    assert!(absent.source_is_current(fixture.stream(), REQUEST));
+    assert!(!absent.stock_is_current(fixture.stream(), REQUEST));
+    let stock = reconcile(&fixture);
+    assert_eq!(stock.census.whole_rows, 3);
+    assert_eq!(stock.census.unpublished_rows, 0);
+    let stock = stock.partition.unwrap();
+    assert!(stock.packed_stock_complete());
+    assert_eq!(
+        stock
+            .canonical_draws(fixture.stream(), REQUEST)
+            .unwrap()
+            .count(),
+        2
+    );
+    assert!(
+        stock
+            .replaced_draws(fixture.stream(), REQUEST)
+            .unwrap()
+            .all(|draw| draw.mesh.is_none())
+    );
+}
+
+#[test]
 fn editor_uses_verified_packet_rows_with_live_page_ownership_until_sequence_changes() {
     use crate::stream::placement_pages::prepare_authoring;
 

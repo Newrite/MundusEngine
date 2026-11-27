@@ -44,7 +44,9 @@ use bevy::{
 };
 use mundus_world::Bounds;
 use mundus_world::hlod::{
-    HlodNode, node_packet::tier::NodeTierSlabReceipt, selection::HlodDistanceBands,
+    HlodNode,
+    node_packet::tier::NodeTierSlabReceipt,
+    selection::{HlodDistance, HlodDistanceBands},
 };
 
 use crate::{
@@ -87,6 +89,7 @@ type MainCutQuery<'w, 's> = Query<
         &'static RenderTarget,
         &'static GlobalTransform,
         &'static Frustum,
+        &'static Projection,
         Option<&'static mut StaticMeshPrimaryCut>,
         Option<&'static mut CpuVisibilityScopes>,
     ),
@@ -184,6 +187,7 @@ struct CameraView<'w> {
     optics: Option<mirror::Optics>,
     position: Vec3,
     frustum: Frustum,
+    reach: Option<HlodDistance>,
     raster: Option<grazing::CameraStamp>,
     stationary: bool,
     stock_floor_required: bool,
@@ -211,16 +215,19 @@ struct Root {
     key: StaticMeshCutScope,
     canonical: Option<Arc<CanonicalRoot>>,
     incoming: Option<Arc<ForestFrontier<PreparedMember>>>,
+    distance_frontier: Option<Arc<ForestFrontier<PreparedMember>>>,
     installed: Option<Arc<Attachment>>,
     submitted: Option<StaticMeshSubmittedCover>,
     preview: Option<Arc<Preview>>,
     geometry_gates: BTreeMap<HlodNode, GeometryGate>,
     declared_stock: BTreeSet<Entity>,
     refused_grazing: Option<grazing::CameraStamp>,
+    clipped_aliases: bool,
 }
 
 struct Attachment {
     pending: PendingCut,
+    authoritative: bool,
     exclusive: AtomicBool,
     acknowledged: AtomicBool,
     report: Mutex<Option<SubmittedCut>>,
@@ -364,26 +371,34 @@ fn update(
             driver.editor_roots.roster = Some(stamp);
             driver.editor_roots.nodes = stock.authored_roots().into_iter().collect();
         }
-        let (_, camera, _, pose, frustum, _, _) = input.eye.single_mut().ok()?;
+        let (_, camera, _, pose, frustum, projection, _, _) = input.eye.single_mut().ok()?;
         if !camera.is_active {
             return None;
         }
+        let reach = crate::forest_discovery::dispatch::camera_reach(projection);
         let mut wanted = driver
             .editor_roots
             .nodes
             .iter()
-            .filter(|(_, bounds)| frustum.intersects_obb_identity(&aabb(*bounds)))
-            .map(|&(node, bounds)| {
-                let distance = aabb(bounds)
-                    .center
-                    .distance_squared(pose.translation().into());
-                (node, distance)
+            .filter_map(|&(node, bounds)| {
+                let distance =
+                    HlodDistance::to_bounds(pose.translation().to_array(), bounds).ok()?;
+                let visible = frustum.intersects_obb_identity(&aabb(bounds));
+                (visible || reach.is_some_and(|reach| distance <= reach))
+                    .then_some((node, !visible, distance))
             })
             .collect::<Vec<_>>();
-        wanted.sort_by(|(a, distance_a), (b, distance_b)| {
-            distance_a.total_cmp(distance_b).then_with(|| a.cmp(b))
+        wanted.sort_by(|(a, hidden_a, distance_a), (b, hidden_b, distance_b)| {
+            hidden_a
+                .cmp(hidden_b)
+                .then_with(|| {
+                    distance_a
+                        .partial_cmp(distance_b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.cmp(b))
         });
-        editor.request_visual_forest_roots(wanted.into_iter().map(|(node, _)| node));
+        editor.request_visual_forest_roots(wanted.into_iter().map(|(node, _, _)| node));
         Some(room)
     });
     let editor_scope = input
@@ -423,13 +438,14 @@ fn update(
         materials: &input.materials,
     };
     let main = input.eye.single_mut().ok().and_then(
-        |(camera, view, target, pose, frustum, cut, selections)| {
+        |(camera, view, target, pose, frustum, projection, cut, selections)| {
             (view.is_active && matches!(target, RenderTarget::Window(WindowRef::Primary)))
                 .then_some(CameraView {
                     camera,
                     optics: None,
                     position: pose.translation(),
                     frustum: *frustum,
+                    reach: crate::forest_discovery::dispatch::camera_reach(projection),
                     raster: grazing::CameraStamp::current(view, pose.to_matrix()),
                     stationary: false,
                     stock_floor_required: false,
@@ -447,6 +463,7 @@ fn update(
         optics: Some(view.optics),
         position: view.position,
         frustum: view.frustum,
+        reach: None,
         raster: view.raster,
         stationary: false,
         stock_floor_required: exterior
@@ -528,7 +545,15 @@ fn update(
             *view = None;
             continue;
         }
-        refresh_eye(eye, current, &mut owner, &bindings, frame, &mut commands);
+        refresh_eye(
+            eye,
+            current,
+            &mut owner,
+            &bindings,
+            frame,
+            &mut driver.generation,
+            &mut commands,
+        );
     }
     let backing_revision = input.visual.backing_revision();
     if driver.regional_backing_revision != backing_revision {
@@ -614,6 +639,9 @@ fn update(
                     driver.trace_frames,
                 );
             }
+            demand[0].sort_unstable_by_key(|&(intent, node)| {
+                (intent, std::cmp::Reverse(node.level()), node)
+            });
             input
                 .visual
                 .set_demand(&tiers, demand[0].iter().map(|&(_, node)| node));
@@ -746,6 +774,8 @@ fn update(
                     &tiers,
                     &mut owner,
                     &input.stream,
+                    &input.materials,
+                    driver.stock_control,
                     frame,
                     &mut driver.generation,
                     &mut commands,
@@ -832,6 +862,17 @@ fn update(
             progress.texture_work(node);
         }
     }
+    input
+        .visual
+        .set_selected(driver.eyes[0].roots.values().flat_map(|root| {
+            root.installed.iter().flat_map(|cut| {
+                cut.pending
+                    .cut()
+                    .models()
+                    .iter()
+                    .filter_map(|model| model.regional_product().is_some().then_some(model.node))
+            })
+        }));
 }
 
 fn with_window(
@@ -886,12 +927,14 @@ impl EyeRoots {
                         key,
                         canonical: None,
                         incoming: None,
+                        distance_frontier: None,
                         installed: None,
                         submitted: None,
                         preview: None,
                         geometry_gates: BTreeMap::new(),
                         declared_stock: BTreeSet::new(),
                         refused_grazing: None,
+                        clipped_aliases: false,
                     })
                 }
             };
@@ -926,9 +969,15 @@ fn refresh_eye(
     owner: &mut ForestRuntime,
     bindings: &ResidentBindings<'_>,
     frame: u32,
+    generation: &mut u64,
     commands: &mut Commands,
 ) {
     for root in eye.roots.values_mut() {
+        if root.installed.as_ref().is_some_and(|installed| {
+            installed.authoritative && !installed.pending.cut().current(bindings.stream)
+        }) {
+            refresh_stock(root, view, owner, bindings, frame, generation, commands);
+        }
         let Some(installed) = root.installed.as_ref() else {
             continue;
         };
@@ -948,15 +997,25 @@ fn refresh_eye(
             motion.is_some() || grazing.is_none_or(|proof| view.raster == Some(proof.view));
         let regional = installed.pending.cut().is_regional();
         let any_visible = !regional
+            || installed.authoritative
             || installed
                 .pending
                 .cut()
                 .models()
                 .iter()
                 .any(|model| model.intersects(&view.frustum));
+        let in_reach = view.reach.is_none_or(|reach| {
+            installed
+                .pending
+                .cut()
+                .models()
+                .iter()
+                .any(|model| model.in_reach(view.position, reach))
+        });
         if refused.is_some()
             || !clip_is_current
             || !any_visible
+            || !in_reach
             || !installed.pending.cut().current(bindings.stream)
             || !installed.pending.cut().models().iter().all(|model| {
                 let clip = grazing.is_none() && !regional;
@@ -975,6 +1034,20 @@ fn refresh_eye(
             }
             continue;
         }
+        if installed.authoritative {
+            let clip = installed.exclusive.load(Ordering::Acquire);
+            if root.clipped_aliases != clip {
+                for alias in installed.pending.cut().aliases() {
+                    let mut alias = commands.entity(alias);
+                    if clip {
+                        alias.remove::<NoFrustumCulling>();
+                    } else {
+                        alias.insert(NoFrustumCulling);
+                    }
+                }
+                root.clipped_aliases = clip;
+            }
+        }
         if owner.applied(installed.pending.cut().scope()).is_some()
             && !installed.exclusive.load(Ordering::Acquire)
         {
@@ -986,11 +1059,21 @@ fn refresh_eye(
                 preview.withdraw(view.cut.as_mut().unwrap(), root.key, commands);
             }
         }
+        if installed.authoritative
+            && owner.accept_authoritative(&installed.pending, bindings.stream)
+        {
+            debug!(camera = ?view.camera, root = ?installed.pending.cut().scope().root,
+                covered_rows = installed.pending.cut().covered_rows(),
+                regional_rows = installed.pending.cut().regional_rows(),
+                stock_rows = installed.pending.cut().stock_rows(),
+                frame, coverage_frame = ?installed.pending.packet.coverage_frame(),
+                "forest runtime authoritative regional coverage acquired");
+        }
         if let Some(receipt) = installed.report.lock().unwrap().take() {
             let phase_cost = receipt.phase_cost;
             let canonical = receipt.canonical.clone();
-            if owner.apply(receipt, bindings.stream) {
-                root.submitted = Some(canonical);
+            if installed.authoritative || owner.apply(receipt, bindings.stream) {
+                root.submitted = canonical;
                 info!(camera = ?view.camera, root = ?installed.pending.cut().scope().root, ?phase_cost,
                     covered_rows = installed.pending.cut().covered_rows(),
                     regional_rows = installed.pending.cut().regional_rows(),
@@ -1020,6 +1103,59 @@ fn refresh_eye(
             }
         }
     }
+}
+
+fn refresh_stock(
+    root: &mut Root,
+    view: &mut CameraView,
+    owner: &mut ForestRuntime,
+    bindings: &ResidentBindings<'_>,
+    frame: u32,
+    generation: &mut u64,
+    commands: &mut Commands,
+) -> Option<()> {
+    let old = root.installed.as_ref()?;
+    let basis = root.canonical.as_ref()?.basis()?;
+    let prepared = owner.refresh_packed_stock(old.pending.cut(), basis, bindings.stream)?;
+    if !prepared.sources_are_deferred(bindings.materials) {
+        return None;
+    }
+    let mut pending = prepared.packet(next_serial(generation)?, true)?;
+    if !pending
+        .packet
+        .continue_authoritative_aliases(&old.pending.packet)
+    {
+        return None;
+    }
+    let request = view.intent(&pending.packet, frame);
+    let cut = view.cut.as_mut()?;
+    if !cut.install_partial(
+        root.key,
+        CpuVisibilitySelection::new(prepared.stock().iter().copied()),
+        pending.packet.clone(),
+    ) {
+        return None;
+    }
+    for &source in prepared.stock() {
+        commands
+            .entity(source)
+            .insert_if_new(ManagedVisibilityCandidate);
+    }
+    cut.request(root.key, Some(request));
+    owner.retire(old.pending.cut().scope());
+    owner.nominate(&pending);
+    root.declared_stock = prepared.stock().iter().copied().collect();
+    root.submitted = None;
+    root.installed = Some(Arc::new(Attachment {
+        pending,
+        authoritative: true,
+        exclusive: AtomicBool::new(true),
+        acknowledged: AtomicBool::new(false),
+        report: Mutex::new(None),
+        stock_gate: old.stock_gate.as_ref().map(|_| Mutex::default()),
+        grazing: None,
+    }));
+    Some(())
 }
 
 #[expect(
@@ -1058,11 +1194,24 @@ fn select_eye(
             .as_ref()
             .filter(|preview| preview.submitted_frame().is_some())
             .map(|preview| preview.target.frontier())
+            // A render binding can be refreshed independently of the selected
+            // distance band. Keep its hysteresis while the logical cut is current.
+            .or_else(|| {
+                root.installed
+                    .as_ref()
+                    .filter(|cut| cut.authoritative)
+                    .map(|cut| {
+                        root.distance_frontier
+                            .as_deref()
+                            .unwrap_or_else(|| cut.pending.cut().frontier())
+                    })
+            })
             .or_else(|| {
                 owner
                     .applied(footprint.scope_for(view.camera))
                     .map(|cut| cut.frontier())
             });
+        let scope = footprint.scope_for(view.camera);
         let staged_regional = |node| {
             let (products, tiers) = visual?;
             let plan = tiers.plans.get(&node)?;
@@ -1092,7 +1241,7 @@ fn select_eye(
                             && let Some(plan) = tiers.plans.get(&member.node)
                             && products.ready_for(plan).is_some()
                             && let Some(regional) = models.regional_for(
-                                member.node, view.camera, layers, &view.frustum, products, commands,
+                                member.node, view.camera, layers, products, commands,
                             )
                         {
                             return Some(ForestFrontierReady {
@@ -1119,6 +1268,7 @@ fn select_eye(
                     token: Arc::new(token),
                 })
             },
+            visual.is_some(),
         );
         let Ok(choice) = choice else { continue };
         demand.extend(
@@ -1139,6 +1289,40 @@ fn select_eye(
                 })
                 .map(|item| (item.intent, item.node)),
         );
+        let too_coarse = root
+            .installed
+            .as_ref()
+            .filter(|cut| cut.authoritative)
+            .is_some_and(|cut| {
+                cut.pending.cut().models().iter().any(|model| {
+                    model.regional_product().is_some()
+                        && !footprint.allows_coarse_fallback(
+                            model.node,
+                            view.position.to_array(),
+                            *bands,
+                        )
+                })
+            });
+        owner.need_stock(scope, too_coarse);
+        if too_coarse
+            && !matches!(choice.decision, ForestFrontierDecision::Apply(_))
+            && let Some(incumbent) = &root.installed
+            && incumbent
+                .pending
+                .cut()
+                .stock_ready_for_view(bindings.stream, &view.frustum)
+        {
+            debug!(root = ?scope.root, camera = ?view.camera, position = ?view.position,
+                "forest runtime restored near stock while regional refinement prepares");
+            detach(
+                root,
+                view.cut.as_mut().unwrap(),
+                view.selections.as_mut().unwrap(),
+                owner,
+                commands,
+            );
+            continue;
+        }
         if let ForestFrontierDecision::Apply(next) = choice.decision {
             let has_proxy = next.entries().iter().any(|entry| matches!(entry,
                 ForestFrontierEntry::Drawable(draw) if draw.member.kind == ForestFrontierKind::Proxy
@@ -1157,19 +1341,20 @@ fn select_eye(
                     if let Some(preview) = root.preview.take() {
                         preview.withdraw(view.cut.as_mut().unwrap(), root.key, commands);
                     }
-                    let incumbent = root
+                    match root
                         .installed
                         .as_ref()
-                        .is_some_and(|old| old.pending.cut().same_models(&next));
-                    root.incoming = (!incumbent).then(|| Arc::new(next));
+                        .filter(|old| old.pending.cut().same_models(&next))
+                    {
+                        Some(old) if old.authoritative => {
+                            root.distance_frontier = Some(Arc::new(next))
+                        }
+                        Some(_) => {}
+                        None => root.incoming = Some(Arc::new(next)),
+                    }
                 }
             } else if let Some(old) = &root.installed {
-                if old
-                    .pending
-                    .cut()
-                    .source_inputs(bindings.stream)
-                    .is_some_and(|draws| draws.iter().all(|draw| draw.mesh.is_some()))
-                {
+                if stock_ready(old, bindings.stream, &view.frustum) {
                     detach(
                         root,
                         view.cut.as_mut().unwrap(),
@@ -1177,6 +1362,8 @@ fn select_eye(
                         owner,
                         commands,
                     );
+                } else {
+                    owner.need_stock(scope, true);
                 }
             }
         } else if root
@@ -1190,6 +1377,17 @@ fn select_eye(
     }
 }
 
+fn stock_ready(cut: &Attachment, stream: &Stream, frustum: &Frustum) -> bool {
+    let prepared = cut.pending.cut();
+    if cut.authoritative {
+        prepared.stock_ready_for_view(stream, frustum)
+    } else {
+        prepared
+            .source_inputs(stream)
+            .is_some_and(|draws| draws.iter().all(|draw| draw.mesh.is_some()))
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one newly eligible scope under the existing total installation budget"
@@ -1200,6 +1398,8 @@ fn install_one(
     tiers: &CurrentForestTiers<'_>,
     owner: &mut ForestRuntime,
     stream: &Stream,
+    materials: &Assets<StandardMaterial>,
+    stock_control: Option<super::cpu_receipt::StockControl>,
     frame: u32,
     generation: &mut u64,
     commands: &mut Commands,
@@ -1212,7 +1412,11 @@ fn install_one(
         let Some(basis) = root.canonical.as_ref().and_then(|root| root.basis()) else {
             continue;
         };
-        let Some(prepared) = owner.compose(incoming, tiers, basis, stream).map(Arc::new) else {
+        let allow_absent = view.optics.is_none() && stock_control.is_none();
+        let Some(prepared) = owner
+            .compose(incoming, tiers, basis, stream, allow_absent)
+            .map(Arc::new)
+        else {
             continue;
         };
         let grazing = if !prepared.is_regional()
@@ -1232,27 +1436,16 @@ fn install_one(
         } else {
             None
         };
+        let mut replace_regional = false;
         if let Some(outgoing) = &root.installed {
             if prepared.is_regional() || outgoing.pending.cut().is_regional() {
                 // The ordinary stock path is the transition bridge while the
                 // incoming packet establishes independent physical readiness.
-                if !outgoing
-                    .pending
-                    .cut()
-                    .source_inputs(stream)
-                    .is_some_and(|draws| draws.iter().all(|draw| draw.mesh.is_some()))
-                {
+                if !stock_ready(outgoing, stream, &view.frustum) {
+                    owner.need_stock(outgoing.pending.cut().scope(), true);
                     continue;
                 }
-                let canonical = root.canonical.clone();
-                detach(
-                    root,
-                    view.cut.as_mut().unwrap(),
-                    view.selections.as_mut().unwrap(),
-                    owner,
-                    commands,
-                );
-                root.canonical = canonical;
+                replace_regional = true;
             } else {
                 // Promotion compares separately verified incumbent and stock-delta
                 // work. The stock-only witness is for initial acquisition.
@@ -1282,9 +1475,24 @@ fn install_one(
         let Some(generation) = next_serial(generation) else {
             return false;
         };
-        let Some(pending) = prepared.packet(generation) else {
+        let authoritative = prepared.is_regional()
+            && view.optics.is_none()
+            && !stock_control.is_some_and(|control| control.covers(&prepared, false))
+            && prepared.sources_are_deferred(materials);
+        let Some(pending) = prepared.packet(generation, authoritative) else {
             continue;
         };
+        if replace_regional {
+            let canonical = root.canonical.clone();
+            detach(
+                root,
+                view.cut.as_mut().unwrap(),
+                view.selections.as_mut().unwrap(),
+                owner,
+                commands,
+            );
+            root.canonical = canonical;
+        }
         let request = view.intent(&pending.packet, frame);
         let cut = view.cut.as_mut().unwrap();
         if !cut.install_partial(
@@ -1313,8 +1521,15 @@ fn install_one(
         owner.nominate(&pending);
         root.declared_stock = prepared.stock().iter().copied().collect();
         root.incoming = None;
+        root.clipped_aliases = false;
+        if authoritative {
+            debug!(root = ?prepared.scope().root, camera = ?view.camera, position = ?view.position,
+                models = ?prepared.models().iter().map(|model| model.node).collect::<Vec<_>>(),
+                "forest runtime nominated authoritative regional representation");
+        }
         root.installed = Some(Arc::new(Attachment {
             pending,
+            authoritative,
             exclusive: AtomicBool::new(false),
             acknowledged: AtomicBool::new(false),
             report: Mutex::new(None),
@@ -1561,6 +1776,7 @@ fn detach(
         }
     }
     root.incoming = None;
+    root.distance_frontier = None;
     root.canonical = None;
     root.declared_stock.clear();
 }
@@ -1686,7 +1902,8 @@ fn extract(
                     mirror_owner: reflected.then(|| attachment.clone()),
                 });
             }
-            let source = if attachment.exclusive.load(Ordering::Acquire) {
+            let source = if attachment.authoritative || attachment.exclusive.load(Ordering::Acquire)
+            {
                 Vec::new()
             } else {
                 candidate.source_inputs(&stream).unwrap_or_default()
@@ -1818,6 +2035,12 @@ fn publish(
                 }));
         let exclusive = ready && steady.is_exclusive(eye, packet);
         let was_exclusive = attachment.exclusive.swap(exclusive, Ordering::AcqRel);
+        if was_exclusive && !exclusive && attachment.authoritative {
+            debug!(app_frame = frame.application_frame, camera = ?target.camera,
+                root = ?attachment.pending.cut().scope().root,
+                reason = steady.reason_for(eye, packet), view_ready,
+                "forest runtime authoritative regional coverage withdrawn");
+        }
         if !exclusive
             && was_exclusive
             && let Some(proof) = &attachment.grazing
@@ -1833,6 +2056,15 @@ fn publish(
                 StockGate::MirrorBindingPending
             } else {
                 StockGate::ViewPending
+            });
+            continue;
+        }
+        if attachment.authoritative {
+            let offered = steady.stage_authoritative_regional(eye, packet, &rows, &phases);
+            attachment.report_stock_gate(if offered {
+                StockGate::Offered
+            } else {
+                StockGate::RegionalPending(steady.target_reason_for(eye, packet))
             });
             continue;
         }

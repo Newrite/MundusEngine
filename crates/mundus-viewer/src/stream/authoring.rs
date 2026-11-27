@@ -10,7 +10,7 @@ use bevy::{
     prelude::{AppExit, Commands, EntityWorldMut, MessageWriter, Vec3, error},
 };
 use mundus_vfs::Vfs;
-use mundus_world::hlod::donors::geometry::GroupPlacementBases;
+use mundus_world::hlod::{HlodLevel, HlodNode, donors::geometry::GroupPlacementBases};
 use mundus_world::{AuthoringSceneRequest, Placement, SpaceScene, WorldIndex};
 use std::{
     fs::File,
@@ -65,6 +65,20 @@ impl PlacementDraws {
             poses: self.static_draws.poses.clone(),
             ray: self.authored_ray.as_ref().map(|ray| ray.context.clone()),
         }
+    }
+
+    pub(super) fn forest_leaf_changed(
+        &self,
+        records: &[Placement],
+        bases: &GroupPlacementBases,
+    ) -> bool {
+        let leaf = |[x, _, z]: [f32; 3]| HlodNode::from_world_xz(HlodLevel::Cell128, [x, z]).ok();
+        self.mesh_placements.iter().any(|previous| {
+            previous.record.marker.is_none()
+                && bases.contains(&previous.record.base)
+                && leaf(previous.record.pose.translation)
+                    != leaf(records[previous.ordinal].pose.translation)
+        })
     }
 }
 

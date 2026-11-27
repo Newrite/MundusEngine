@@ -3,11 +3,26 @@
 [runtime.rs](../runtime.rs) combines model and source-range proofs for one eye. The shared model bank supplies geometry across consumers. The main eye, mirror, and each directional group independently own their coverage selection and submission receipts.
 
 The main eye can replace 256, 512 and 1024 m forest regions with one indexed
-opaque model row per ready regional mesh. The cut certifies the product's
-canonical donor runs against the exact stock ranges independently of the row
-count and material of the replacement. The renderer offers ownership only
-after it verifies current mesh slices, model storage, deferred material and
-stock fallback. An unready or withdrawn cut restores ordinary view visibility.
+opaque model row per ready regional mesh. Distance policy selects the desired
+frontier. A ready ancestor can cover a pending finer branch while the finer
+request continues. Packed placement authority certifies the product's canonical
+donor runs and reconciles whole draws for whichever stock pages have published.
+An unpublished page contributes logical coverage with no render entities. When
+its stock roster changes, a successor can reuse the same verified alias backing.
+
+The renderer grants coverage after checking the current mesh slices, model
+storage, deferred material and pipeline. It records physical submission
+separately. Leaving the frustum culls the alias while a valid cut can keep its
+spatial ownership and allocation. A withdrawn binding restores ordinary view
+visibility. Intentional switches that still need stock request it before
+releasing a ready regional cut.
+
+The selected distance band keeps its hysteresis through transient renderer
+revalidation. A prepared regional draw can refresh unchanged material and
+mesh data after shared GPU storage is rebuilt, preserving coverage in that frame.
+The next finer tier's exit distance limits coarse fallback on approach.
+Refinement requests ordinary stock while the incumbent still covers the view.
+The switch checks fallback readiness for source sections in the current frustum.
 Only main-eye deferred color and its represented prepass phases participate in
 the compact cut. Shadow and reflection views keep their own eligibility.
 
@@ -16,7 +31,7 @@ the compact cut. Shadow and reflection views keep their own eligibility.
 - [source.rs](source.rs) derives whole-slab stock ranges for source coverage and cut recovery.
 - [models.rs](models.rs) owns shared resident forest model allocations and checks prepared draw viability.
 - [promotion.rs](promotion.rs) stages wider cuts while incumbent and new stock coverage remain drawable.
-- [projection.rs](projection.rs) projects only positively submitted main-eye cuts into ordinary streaming residuals.
+- [projection.rs](projection.rs) projects guarded main-eye coverage into ordinary streaming residuals when stock recovery is available.
 - [mirror.rs](mirror.rs) applies scoped reflected choices and optics checks to the linked water mirror.
 - [directional.rs](directional.rs) selects whole caster groups per directional recipient. [Directional consumers](directional/README.md).
 - [cpu_receipt.rs](cpu_receipt.rs) observes CPU culling and rendering work for admitted cuts.
