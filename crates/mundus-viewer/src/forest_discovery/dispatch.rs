@@ -82,6 +82,7 @@ struct Dispatch {
     main_wave: Option<MainWave>,
     deferred_main: BTreeMap<HlodNode, DeferredMain>,
     next_main_probe: Option<Instant>,
+    main_covered: BTreeSet<HlodNode>,
 }
 
 // A refused or cold optional wave must leave room for another visible root.
@@ -625,6 +626,7 @@ fn dispatch(
         state.main_wave = None;
         state.deferred_main.clear();
         state.next_main_probe = None;
+        state.main_covered.clear();
         state.tried_shadow_tiers.clear();
         state.deferred_shadow_tiers.clear();
         state.shadow_waiting = false;
@@ -759,13 +761,22 @@ fn dispatch(
             )
         })
         .collect();
+    if state.sampled.is_some_and(|sampled| sampled.main == views.main)
+        && state.main_covered.iter().any(|node| !covered.contains(node))
+    {
+        // An earlier cursor segment may contain a newly withdrawn node.
+        // Rediscover it without restarting either directional scan.
+        staged.scans[0] = Scan::default();
+    }
+    state.main_covered = covered;
+    let covered = &state.main_covered;
     state.deferred_main.retain(|node, deferred| {
         deferred.retry > now && !covered.contains(node) && views.main.visible(deferred.bounds)
     });
     let mut hold_main = false;
     if let Some(mut wave) = state.main_wave.take() {
         hold_main =
-            wave.retain_pending(&covered, retained, views.main, now) && !owner.request_rejected();
+            wave.retain_pending(covered, retained, views.main, now) && !owner.request_rejected();
         if hold_main {
             state.main_wave = Some(wave);
         } else {
