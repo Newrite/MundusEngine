@@ -486,8 +486,10 @@ mod tests {
         let request = |p| StaticMeshPrimaryIntent::new(p, 1, Parent);
         assert!(!cut.request_regional_successor(key, request(&target)));
         old.0.regional_coverage_frame.store(1, Ordering::Release);
-        assert!(!cut.request_regional_successor(key, request(&packet(3, &[c], 3, &[]))));
-        assert!(!cut.request_regional_successor(key, request(&packet(4, &[c], 4, &[stock]))));
+        let different_coverage = packet(3, &[c], 3, &[]);
+        let different_routing = packet(4, &[c], 4, &[stock]);
+        assert!(!cut.request_regional_successor(key, request(&different_coverage)));
+        assert!(!cut.request_regional_successor(key, request(&different_routing)));
         assert!(cut.request_regional_successor(key, request(&target)));
         let slot = &cut.slots[&key];
         let staged = slot.successor.as_ref().unwrap();

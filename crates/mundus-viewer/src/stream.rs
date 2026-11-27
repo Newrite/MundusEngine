@@ -36,7 +36,7 @@ use bevy::{
     },
     material::OpaqueRendererMethod,
     pbr::{
-        ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
+        DirectionalShadowPipelineWarmups, ExtractedDirectionalLight, Lightmap, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
         PreprocessPipelines, RenderMaterialInstances, RenderMeshInstances, Shadow,
         SpecializedMaterialPipelineCache, SpecializedShadowMaterialPipelineCache, StaticColorLod,
         StaticColorLods, StaticColorRequirement, StaticMeshInstanceBuffers, StaticMeshInstances,
@@ -3341,6 +3341,7 @@ pub struct SunReadiness<'w, 's> {
     phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
     pending: Res<'w, PendingShadowQueues>,
     specialized: Res<'w, SpecializedShadowMaterialPipelineCache>,
+    warmups: Res<'w, DirectionalShadowPipelineWarmups>,
     mesh_instances: Res<'w, RenderMeshInstances>,
     material_instances: Res<'w, RenderMaterialInstances>,
     materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
@@ -3492,25 +3493,34 @@ impl SunReadiness<'_, '_> {
         else {
             return Ok(false);
         };
-        let material = material.id().untyped();
-        if self.mesh_instances.mesh_asset_id(main) != Some(mesh.id())
-            || self
-                .material_instances
-                .instances
-                .get(&main)
-                .map(|instance| instance.asset_id)
-                != Some(material)
-        {
-            return Ok(false);
-        }
-        let Some(material) = self.materials.get(material) else {
+        let material_id = material.id().untyped();
+        let Some(material) = self.materials.get(material_id) else {
             return Ok(false);
         };
         if !material.properties.shadows_enabled {
             return Ok(true);
         }
-        // A real caster needs a successful specialization even when the current
-        // frustum excludes it or a selected cut owns its physical contribution.
+        if !visible {
+            // The shader-only request has no physical draw to acknowledge.
+            return match self.warmups.pipeline(
+                cascade.retained,
+                main,
+                mesh.id(),
+                material_id,
+                world.get::<Lightmap>(entity).is_some(),
+            ) {
+                Some(id) => pipeline_ready(pipelines, id),
+                None => Ok(false),
+            };
+        }
+        if self.mesh_instances.mesh_asset_id(main) != Some(mesh.id())
+            || self.material_instances.instances.get(&main)
+                .map(|instance| instance.asset_id) != Some(material_id)
+        {
+            return Ok(false);
+        }
+        // A visible caster can have no ordinary bin when a selected cut owns
+        // its physical contribution. Require the live stock specialization.
         let Some(&(id, _, _)) = self
             .specialized
             .get(&cascade.retained)

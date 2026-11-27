@@ -3,7 +3,7 @@ use super::directional_cadence;
 use super::directional_shadow_source::{self, RegionalShadowQueueCoverage, RegionalWithdrawal, ShadowQueueCoverage, StaticShadowPlans};
 use crate::*;
 use alloc::sync::Arc;
-use bevy_asset::UntypedAssetId;
+use bevy_asset::{AssetId, UntypedAssetId};
 use bevy_camera::primitives::{
     face_index_to_name, CascadesFrusta, CubeMapFace, CubemapFrusta, Frustum, CUBE_MAP_FACES,
 };
@@ -38,7 +38,7 @@ use bevy_material::{
     MaterialProperties,
 };
 use bevy_math::{ops, proj, Mat4, UVec4, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
-use bevy_mesh::{Mesh3d, MeshVertexBufferLayoutRef};
+use bevy_mesh::{Mesh, Mesh3d, MeshVertexBufferLayoutRef};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_platform::hash::FixedHasher;
 use bevy_render::batching::gpu_preprocessing::{
@@ -2803,6 +2803,7 @@ pub(crate) struct ShadowSpecializationWorkItem {
     layout: MeshVertexBufferLayoutRef,
     properties: Arc<MaterialProperties>,
     material_type_id: TypeId,
+    warmup: Option<ShadowWarmupAssets>,
 }
 
 /// Holds all entities with mesh materials for which the shadow pass couldn't be
@@ -2812,48 +2813,104 @@ pub(crate) struct ShadowSpecializationWorkItem {
 #[derive(Default, Deref, DerefMut, Resource)]
 pub struct PendingShadowQueues(pub PendingQueues);
 
-/// Draws warming directional shader variants without becoming visible casters.
-#[derive(Default, Resource)]
-pub(crate) struct DirectionalShadowPipelineWarmups(
-    HashMap<(MainEntity, MainEntity), Vec<(Entity, MainEntity)>>,
-);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShadowWarmupAssets {
+    mesh: AssetId<Mesh>,
+    material: UntypedAssetId,
+    lightmapped: bool,
+}
 
-pub(crate) fn extract_directional_shadow_warmups(
+struct ShadowWarmupRequest {
+    render: Entity,
+    main: MainEntity,
+    assets: ShadowWarmupAssets,
+}
+
+struct ShadowWarmupPipeline {
+    assets: ShadowWarmupAssets,
+    pipeline: CachedRenderPipelineId,
+    requested_frame: u32,
+}
+
+/// Directional pipeline requests and receipts for draws outside the current
+/// cascade visibility lists.
+#[derive(Default, Resource)]
+pub struct DirectionalShadowPipelineWarmups {
+    requests: HashMap<(MainEntity, MainEntity), Vec<ShadowWarmupRequest>>,
+    specialized: HashMap<RetainedViewEntity, MainEntityHashMap<ShadowWarmupPipeline>>,
+}
+
+impl DirectionalShadowPipelineWarmups {
+    /// Returns the shader-only pipeline for the exact assets of an off-frustum draw.
+    pub fn pipeline(
+        &self,
+        view: RetainedViewEntity,
+        main: MainEntity,
+        mesh: AssetId<Mesh>,
+        material: UntypedAssetId,
+        lightmapped: bool,
+    ) -> Option<CachedRenderPipelineId> {
+        let receipt = self.specialized.get(&view)?.get(&main)?;
+        let assets = ShadowWarmupAssets {
+            mesh,
+            material,
+            lightmapped,
+        };
+        (receipt.assets == assets).then_some(receipt.pipeline)
+    }
+}
+
+pub(crate) fn clear_directional_shadow_warmups(mut warmups: ResMut<DirectionalShadowPipelineWarmups>) {
+    warmups.requests.values_mut().for_each(Vec::clear);
+}
+
+pub(crate) fn extract_directional_shadow_warmups<M: Material>(
     mut warmups: ResMut<DirectionalShadowPipelineWarmups>,
     draws: Extract<
         Query<
-            (Entity, Option<&RenderEntity>, &DirectionalShadowWarmup),
-            (With<Mesh3d>, With<NoFrustumCulling>),
+            (
+                Entity,
+                Option<&RenderEntity>,
+                &DirectionalShadowWarmup,
+                &Mesh3d,
+                &MeshMaterial3d<M>,
+                Has<Lightmap>,
+            ),
+            (With<NoFrustumCulling>, Without<bevy_light::NotShadowCaster>),
         >,
     >,
 ) {
-    warmups.0.values_mut().for_each(Vec::clear);
-    for (main, render, warmup) in &draws {
+    for (main, render, warmup, mesh, material, lightmapped) in &draws {
         warmups
-            .0
+            .requests
             .entry((warmup.0.light.into(), warmup.0.camera.into()))
             .or_default()
-            .push((
-                render.map_or(Entity::PLACEHOLDER, |render| render.id()),
-                main.into(),
-            ));
+            .push(ShadowWarmupRequest {
+                render: render.map_or(Entity::PLACEHOLDER, |render| render.id()),
+                main: main.into(),
+                assets: ShadowWarmupAssets {
+                    mesh: mesh.id(),
+                    material: material.id().untyped(),
+                    lightmapped,
+                },
+            });
     }
-    warmups.0.retain(|_, draws| !draws.is_empty());
 }
 
 fn off_frustum_warmups<'a>(
-    requested: &'a [(Entity, MainEntity)],
+    requested: &'a [ShadowWarmupRequest],
     visible: &'a RenderVisibleEntitiesClass,
-) -> impl Iterator<Item = &'a (Entity, MainEntity)> + Clone {
-    requested
-        .iter()
-        .filter(|&&(render, main)| !visible.entity_pair_is_visible(render, main))
+) -> impl Iterator<Item = &'a ShadowWarmupRequest> + Clone {
+    requested.iter().filter(|request| {
+        !visible.entity_pair_is_visible(request.render, request.main)
+            && !visible.entity_pair_is_visible(Entity::PLACEHOLDER, request.main)
+    })
 }
 
 #[derive(SystemParam)]
 pub(crate) struct SpecializeShadowsSystemParam<'w, 's> {
     mask_bypass: Option<Res<'w, ShadowMaskBypass>>,
-    warmups: Res<'w, DirectionalShadowPipelineWarmups>,
+    warmups: ResMut<'w, DirectionalShadowPipelineWarmups>,
     frame: Res<'w, FrameCount>,
     render_meshes: Res<'w, RenderAssets<RenderMesh>>,
     render_mesh_instances: Res<'w, RenderMeshInstances>,
@@ -2883,7 +2940,7 @@ pub(crate) fn specialize_shadows(
     {
         let SpecializeShadowsSystemParam {
             mask_bypass,
-            warmups,
+            mut warmups,
             frame,
             render_meshes,
             render_mesh_instances,
@@ -2899,6 +2956,11 @@ pub(crate) fn specialize_shadows(
             dirty_specializations,
         } = state.get_mut(world).unwrap();
 
+        let DirectionalShadowPipelineWarmups {
+            requests,
+            specialized: warmup_pipelines,
+        } = &mut *warmups;
+        requests.retain(|_, requests| !requests.is_empty());
         for (light_entity, extracted_view_light) in &view_light_entities {
             all_shadow_views.insert(extracted_view_light.retained_view_entity);
             let bypass_mask = matches!(light_entity, LightEntity::Directional { .. })
@@ -2949,8 +3011,18 @@ pub(crate) fn specialize_shadows(
             let retained = extracted_view_light.retained_view_entity;
             let requested = retained
                 .auxiliary_entity
-                .and_then(|camera| warmups.0.get(&(retained.main_entity, camera)))
+                .and_then(|camera| requests.get(&(retained.main_entity, camera)))
                 .map_or(&[][..], Vec::as_slice);
+            let mut warmed = warmup_pipelines.get_mut(&retained);
+            if let Some(warmed) = warmed.as_deref_mut() {
+                if dirty_specializations.must_wipe_specializations_for_view(retained) {
+                    warmed.clear();
+                } else {
+                    for &entity in dirty_specializations.iter_to_despecialize() {
+                        warmed.remove(&entity);
+                    }
+                }
+            }
             let empty = default();
             let visible_entities = match visible_entities.get::<Mesh3d>() {
                 Some(visible) => visible,
@@ -2975,58 +3047,60 @@ pub(crate) fn specialize_shadows(
                     visible_entities,
                     &view_pending_shadow_queues.prev_frame,
                 )
-                .map(|pair| (pair, true));
-            let warm_only = warm_only.map(|(render, main)| ((render, main), false));
+                .map(|(&render, &main)| (render, main, None));
+            let warm_only = warm_only
+                .map(|request| (request.render, request.main, Some(request.assets)));
             let pending = &mut view_pending_shadow_queues.current_frame;
-            for ((render_entity, visible_entity), physical) in physical.chain(warm_only) {
-                if maybe_specialized_shadow_material_pipeline_cache
-                    .as_ref()
-                    .is_some_and(|specialized_shadow_material_pipeline_cache| {
-                        specialized_shadow_material_pipeline_cache.contains_key(visible_entity)
-                    })
-                {
-                    continue;
-                }
+            for (render_entity, visible_entity, warmup) in physical.chain(warm_only) {
                 let mut defer = || {
-                    if physical {
-                        pending.insert((*render_entity, *visible_entity));
+                    if warmup.is_none() {
+                        pending.insert((render_entity, visible_entity));
                     }
                 };
-
-                // Check for material instance, mesh, and material. If any of
-                // these fail, it's probably because the relevant asset hasn't
-                // loaded yet. In that case, add the entity to the list of
-                // pending mesh materials and bail.
-                let Some(material_instance) =
-                    render_material_instances.instances.get(visible_entity)
-                else {
+                let assets = if let Some(assets) = warmup {
+                    assets
+                } else {
+                    if maybe_specialized_shadow_material_pipeline_cache
+                        .as_ref()
+                        .is_some_and(|cache| cache.contains_key(&visible_entity))
+                    {
+                        continue;
+                    }
+                    let Some(material) = render_material_instances.instances.get(&visible_entity) else {
+                        defer();
+                        continue;
+                    };
+                    let Some(mesh) = render_mesh_instances.render_mesh_queue_data(visible_entity) else {
+                        defer();
+                        continue;
+                    };
+                    if !mesh.flags().contains(RenderMeshInstanceFlags::SHADOW_CASTER) {
+                        continue;
+                    }
+                    ShadowWarmupAssets {
+                        mesh: mesh.mesh_asset_id(),
+                        material: material.asset_id,
+                        lightmapped: render_lightmaps.render_lightmaps.contains_key(&visible_entity),
+                    }
+                };
+                let Some(material) = render_materials.get(assets.material) else {
                     defer();
                     continue;
                 };
-                let Some(mesh_instance) =
-                    render_mesh_instances.render_mesh_queue_data(*visible_entity)
-                else {
-                    defer();
-                    continue;
-                };
-                let Some(material) = render_materials.get(material_instance.asset_id) else {
-                    defer();
-                    continue;
-                };
-
                 if !material.properties.shadows_enabled {
-                    // If the material is not a shadow caster, we don't need to specialize it.
                     continue;
                 }
-                if !mesh_instance
-                    .flags()
-                    .contains(RenderMeshInstanceFlags::SHADOW_CASTER)
-                {
-                    continue;
-                }
-                let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
+                let Some(mesh) = render_meshes.get(assets.mesh) else {
+                    defer();
                     continue;
                 };
+                if warmup.is_some()
+                    && let Some(receipt) = warmed.as_deref_mut().and_then(|warmed| warmed.get_mut(&visible_entity))
+                    && receipt.assets == assets
+                {
+                    receipt.requested_frame = frame.0;
+                    continue;
+                }
 
                 let mut mesh_key =
                     *light_key | MeshPipelineKey::from_bits_retain(mesh.key_bits.bits());
@@ -3036,10 +3110,7 @@ pub(crate) fn specialize_shadows(
                 // we need to include the appropriate flag in the mesh pipeline key
                 // to ensure that the necessary bind group layout entries are
                 // present.
-                if render_lightmaps
-                    .render_lightmaps
-                    .contains_key(visible_entity)
-                {
+                if assets.lightmapped {
                     mesh_key |= MeshPipelineKey::LIGHTMAPPED;
                 }
 
@@ -3047,7 +3118,7 @@ pub(crate) fn specialize_shadows(
                     alpha
                         if bypass_mask
                             && ShadowMaskBypass::eligible_material(
-                                material_instance.asset_id.type_id(),
+                                assets.material.type_id(),
                                 alpha,
                             ) =>
                     {
@@ -3066,21 +3137,27 @@ pub(crate) fn specialize_shadows(
                 }
 
                 work_items.push(ShadowSpecializationWorkItem {
-                    visible_entity: *visible_entity,
-                    retained_view_entity: extracted_view_light.retained_view_entity,
+                    visible_entity,
+                    retained_view_entity: retained,
                     mesh_key,
                     layout: mesh.layout.clone(),
                     properties: material.properties.clone(),
-                    material_type_id: material_instance.asset_id.type_id(),
+                    material_type_id: assets.material.type_id(),
+                    warmup,
                 });
             }
         }
 
         pending_shadow_queues.expire_stale_views(&all_shadow_views);
+        warmup_pipelines.retain(|_, receipts| {
+            receipts.retain(|_, receipt| receipt.requested_frame == frame.0);
+            !receipts.is_empty()
+        });
     }
 
     let gathered = started.map(|_| std::time::Instant::now());
     let requested = work_items.len();
+    let frame = world.resource::<FrameCount>().0;
     let depth_clip_control_supported = world
         .resource::<PrepassPipeline>()
         .depth_clip_control_supported;
@@ -3117,6 +3194,22 @@ pub(crate) fn specialize_shadows(
 
         match prepass_specialize(world, &key, &item.layout, &item.properties) {
             Ok(pipeline_id) => {
+                if let Some(assets) = item.warmup {
+                    world
+                        .resource_mut::<DirectionalShadowPipelineWarmups>()
+                        .specialized
+                        .entry(item.retained_view_entity)
+                        .or_default()
+                        .insert(
+                            item.visible_entity,
+                            ShadowWarmupPipeline {
+                                assets,
+                                pipeline: pipeline_id,
+                                requested_frame: frame,
+                            },
+                        );
+                    continue;
+                }
                 world
                     .resource_mut::<SpecializedShadowMaterialPipelineCache>()
                     .entry(item.retained_view_entity)
@@ -4904,11 +4997,67 @@ mod stock_shadow_tests {
         let warm_pair = (Entity::PLACEHOLDER, world.spawn_empty().id().into());
         let mut visibility = RenderVisibleEntitiesClass::default();
         visibility.update_cpu_culled_entities(&[visible_pair]);
-        let requested = [visible_pair, warm_pair];
+        let mesh = AssetId::<Mesh>::default();
+        let material = AssetId::<StandardMaterial>::default().untyped();
+        let assets = ShadowWarmupAssets {
+            mesh,
+            material,
+            lightmapped: false,
+        };
+        let requested = [visible_pair, warm_pair]
+            .map(|(render, main)| ShadowWarmupRequest { render, main, assets });
         let mut warm_only = off_frustum_warmups(&requested, &visibility);
-        assert_eq!(warm_only.next(), Some(&warm_pair));
-        assert_eq!(warm_only.next(), None);
+        assert_eq!(
+            warm_only.next().map(|request| (request.render, request.main)),
+            Some(warm_pair)
+        );
+        assert!(warm_only.next().is_none());
         assert!(!visibility.entity_pair_is_visible(warm_pair.0, warm_pair.1));
+    }
+
+    #[test]
+    fn hidden_directional_warmup_extracts_current_assets() {
+        let mut main = bevy_render::MainWorld::default();
+        let light = main.spawn_empty().id();
+        let camera = main.spawn_empty().id();
+        let mesh = Handle::<Mesh>::default();
+        let material = Handle::<StandardMaterial>::default();
+        let entity = main
+            .spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(material.clone()),
+                ViewVisibility::default(),
+                DirectionalShadowWarmup(
+                    bevy_light::directional_shadow_candidates::DirectionalShadowView {
+                        camera,
+                        light,
+                    },
+                ),
+                NoFrustumCulling,
+            ))
+            .id();
+        assert!(!main.get::<ViewVisibility>(entity).unwrap().get());
+
+        let mut render = World::new();
+        render.insert_resource(main);
+        render.init_resource::<DirectionalShadowPipelineWarmups>();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                clear_directional_shadow_warmups,
+                extract_directional_shadow_warmups::<StandardMaterial>,
+            )
+                .chain(),
+        );
+        schedule.run(&mut render);
+
+        let warmups = render.resource::<DirectionalShadowPipelineWarmups>();
+        let [request] = warmups.requests[&(light.into(), camera.into())].as_slice() else {
+            panic!("expected one warmup request for the hidden caster");
+        };
+        assert_eq!(request.main, entity.into());
+        assert_eq!(request.assets.mesh, mesh.id());
+        assert_eq!(request.assets.material, material.id().untyped());
     }
 
     #[test]

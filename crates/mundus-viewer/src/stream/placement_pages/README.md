@@ -6,7 +6,10 @@ the accepted page identity and its prepared draw owners.
 The page queue serves the direct camera's geometry before pages required only
 by a secondary view or by shadows. All consumers retain their coverage demand.
 After the main room prepares its view, each page leaves pipeline warmup when
-its own draws and shadow casters are ready.
+its own draws and shadow casters are ready. An off-frustum rigid caster
+warms the directional pipeline from its current mesh and material assets.
+Its receipt carries the cascade and exact asset identities. Visible casters
+still use the ordinary extraction and shadow queue acknowledgements.
 For source draws currently covered by an authoritative regional cut, the main
 view accepts the cut's color readiness alongside the ordinary backing and
 independent shadow checks.
