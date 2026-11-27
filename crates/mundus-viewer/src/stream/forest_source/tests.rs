@@ -1128,5 +1128,8 @@ fn donor_recovery_keeps_the_residual_root_and_draw_identity() {
         4,
     ).unwrap();
     assert_eq!(proof.advance(fixture.stream(), REQUEST, 4).unwrap(), ForestSourceStep::Ready);
-    assert!(proof.finish(fixture.stream(), REQUEST).unwrap().partition.is_some());
+    let report = proof.finish(fixture.stream(), REQUEST).unwrap();
+    assert_eq!(report.census.whole_rows, 3);
+    assert_eq!(report.census.uncovered_rows, 1);
+    assert!(report.partition.is_some());
 }

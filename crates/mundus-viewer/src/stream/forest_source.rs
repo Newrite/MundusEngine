@@ -629,7 +629,7 @@ impl ForestSourcePartitionBuild {
             .owner
             .published(stream, current)
             .ok_or("forest source was revoked")?;
-        let (shard, draws) = loop {
+        let (shard, draws, ordinary_rows, ordinary_draws) = loop {
             let Some(shard) = self.shards.get(self.pages.len()) else {
                 return Ok(ForestSourceStep::Ready);
             };
@@ -641,8 +641,11 @@ impl ForestSourcePartitionBuild {
                 // Its donor and residual roots together provide ordinary stock.
                 return Ok(ForestSourceStep::WaitingForPage(shard.id));
             }
+            let (ordinary_rows, ordinary_draws) = page
+                .filter(|page| page.omission.is_some())
+                .map_or((0, 0), |page| (page.draws.index.len(), page.draws.assets.len()));
             if let Some((draws, _)) = page.and_then(|page| page.forest_section()) {
-                break (shard, draws);
+                break (shard, draws, ordinary_rows, ordinary_draws);
             }
             if self.packed_bases.is_none()
                 || page.is_some_and(|page| page.omission.as_ref().is_none_or(|coverage| {
@@ -651,8 +654,12 @@ impl ForestSourcePartitionBuild {
             {
                 return Ok(ForestSourceStep::WaitingForPage(shard.id));
             }
+            let unpublished = shard.rows.checked_sub(ordinary_rows)
+                .ok_or("forest residual contains more rows than its packed shard")?;
             self.census.unpublished_pages += 1;
-            self.census.unpublished_rows += shard.rows;
+            self.census.unpublished_rows += unpublished;
+            self.census.uncovered_rows += ordinary_rows;
+            self.census.uncovered_draws += ordinary_draws;
             self.pages.push(ForestSourcePage {
                 id: shard.id,
                 root: None,
@@ -660,6 +667,12 @@ impl ForestSourcePartitionBuild {
             });
         };
         let started = Instant::now();
+        if draws.index.len().checked_add(ordinary_rows) != Some(shard.rows) {
+            return Err(format!(
+                "forest actual source row count differs in {:?}",
+                shard.id
+            ));
+        }
         let previous = self
             .previous
             .as_ref()
@@ -692,7 +705,7 @@ impl ForestSourcePartitionBuild {
             self.census.whole_rows += whole_rows;
             self.census.whole_draws += whole_draws;
             self.census.uncovered_rows += shard.rows - whole_rows;
-            self.census.uncovered_draws += draws.assets.len() - whole_draws;
+            self.census.uncovered_draws += draws.assets.len() - whole_draws + ordinary_draws;
             self.pages.push(previous.clone());
             self.census.pages += 1;
             self.census.build_time += started.elapsed();
@@ -709,13 +722,6 @@ impl ForestSourcePartitionBuild {
             .rows
             .as_ref()
             .expect("classified packet has a row index");
-        let split = pages.current_forest_page(shard.id).is_some_and(|page| page.omission.is_some());
-        if (!split && draws.index.len() != shard.rows) || draws.index.len() > shard.rows {
-            return Err(format!(
-                "forest actual source row count differs in {:?}",
-                shard.id
-            ));
-        }
         let mut selected = vec![false; draws.index.len()];
         let mut by_draw = vec![0u32; draws.assets.len()];
         let mut buckets = vec![None; draws.assets.len()];
@@ -759,6 +765,8 @@ impl ForestSourcePartitionBuild {
             |draw| draw_instances(draws, draw),
             &mut self.census,
         )?;
+        self.census.uncovered_rows += ordinary_rows;
+        self.census.uncovered_draws += ordinary_draws;
         let partition = if !replaced.is_empty() && self.census.mixed_draws == 0 {
             let canonical = canonical
                 .map(|rows| canonical_draw_ranges(rows, &replaced, &by_draw))
