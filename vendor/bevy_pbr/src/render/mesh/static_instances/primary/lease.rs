@@ -186,7 +186,16 @@ struct PhysicalInputs {
     scope: AssetScope,
     assets: [usize; 5],
     source_epoch: u64,
-    representatives: Box<[(Entity, Entity, [Option<Tick>; 16], [Option<Tick>; 16])]>,
+    representatives: Box<[RepresentativeInputs]>,
+}
+
+#[derive(PartialEq)]
+struct RepresentativeInputs {
+    entity: Entity,
+    owner: Entity,
+    entity_bindings: [Option<Tick>; 16],
+    owner_bindings: [Option<Tick>; 16],
+    camera_layer_visible: Option<bool>,
 }
 
 fn tick<T: Component>(e: &EntityRef) -> Option<Tick> {
@@ -257,6 +266,7 @@ impl PhysicalInputs {
         }
 
         let mut forced_clip = false;
+        let camera_layers = authoritative.then(|| eye.get::<RenderLayers>().unwrap_or_default());
         let representatives = aliases
             .iter()
             .map(|id| {
@@ -285,12 +295,15 @@ impl PhysicalInputs {
                         return None;
                     }
                 }
-                Some((
-                    id.id(),
-                    owner_id,
-                    binding_ticks(&alias),
-                    binding_ticks(&owner),
-                ))
+                Some(RepresentativeInputs {
+                    entity: id.id(),
+                    owner: owner_id,
+                    entity_bindings: binding_ticks(&alias),
+                    owner_bindings: binding_ticks(&owner),
+                    camera_layer_visible: camera_layers.map(|layers| {
+                        layers.intersects(alias.get::<RenderLayers>().unwrap_or_default())
+                    }),
+                })
             })
             .collect::<Option<_>>()?;
         scope.finish(world)?;
@@ -333,7 +346,9 @@ impl PhysicalInputs {
                 tick::<NormalPrepass>(&eye),
                 tick::<MotionVectorPrepass>(&eye),
                 tick::<DeferredPrepass>(&eye),
-                tick::<RenderLayers>(&eye),
+                // A regional cut tracks its own effective layer membership.
+                // An unrelated layer change cannot alter its physical inputs.
+                (!authoritative).then(|| tick::<RenderLayers>(&eye)).flatten(),
             ],
             clip_from_view,
             // Regional geometry uses bounded, independently selected footprints.
@@ -353,6 +368,85 @@ impl PhysicalInputs {
             representatives,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn regional_layer_sample_tracks_alias_membership_without_unrelated_layers() {
+    use bevy_asset::Assets;
+    use bevy_camera::RenderTargetInfo;
+    use bevy_math::Affine3A;
+    use bevy_render::storage::ShaderBuffer;
+
+    let mut world = World::new();
+    world.init_resource::<Messages<AssetEvent<Mesh>>>();
+    world.init_resource::<Messages<AssetEvent<bevy_image::Image>>>();
+    world.init_resource::<Messages<AssetEvent<StandardMaterial>>>();
+    world.init_resource::<Messages<AssetEvent<Shader>>>();
+    world.init_resource::<Messages<AssetEvent<ShaderBuffer>>>();
+    let mut materials = Assets::<StandardMaterial>::default();
+    let material = materials.add(StandardMaterial::default());
+    world.insert_resource(materials);
+    let mut camera = Camera::default();
+    camera.computed.target_info = Some(RenderTargetInfo {
+        physical_size: UVec2::splat(16),
+        ..default()
+    });
+    let eye = world
+        .spawn((
+            camera,
+            NoIndirectDrawing,
+            DeferredPrepass,
+            Msaa::Off,
+            RenderLayers::layer(2).with(9),
+            VisibleEntities::default(),
+        ))
+        .id();
+    let owner = world.spawn_empty().id();
+    let storage = StaticMeshInstances::new(Arc::new([Affine3A::IDENTITY])).unwrap();
+    let mesh = Mesh3d::default();
+    let range = StaticMeshInstanceRange::new(owner, eye, &storage, mesh.id(), material.id(), 0..1)
+        .unwrap();
+    let alias = world
+        .spawn((
+            mesh,
+            MeshMaterial3d(material),
+            range,
+            RenderLayers::layer(2),
+            ManagedVisibilityCandidate,
+            ListedVisibilityCandidate,
+        ))
+        .id();
+    world
+        .get_mut::<VisibleEntities>(eye)
+        .unwrap()
+        .get_mut(TypeId::of::<Mesh3d>())
+        .push(alias);
+    let source = SourceRoster {
+        world_bounds: None,
+        draws: MainEntityHashMap::default(),
+        meshes: Box::new([]),
+        materials: Box::new([]),
+    };
+    let sample = |world: &World, clock: &mut ScopeClock, authoritative| {
+        PhysicalInputs::sample(
+            world, eye, &[alias.into()], 0, &source, clock, None, None, true, authoritative,
+        )
+        .unwrap()
+    };
+    let mut regional_clock = ScopeClock::default();
+    let mut ordinary_clock = ScopeClock::default();
+    let initial = sample(&world, &mut regional_clock, true);
+    let ordinary = sample(&world, &mut ordinary_clock, false);
+
+    world.increment_change_tick();
+    world.entity_mut(eye).insert(RenderLayers::layer(2));
+    assert!(sample(&world, &mut regional_clock, true) == initial);
+    assert!(sample(&world, &mut ordinary_clock, false) != ordinary);
+
+    world.increment_change_tick();
+    world.entity_mut(eye).insert(RenderLayers::layer(9));
+    assert!(sample(&world, &mut regional_clock, true) != initial);
 }
 
 #[derive(Resource, Default)]
