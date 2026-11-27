@@ -618,7 +618,7 @@ fn update(
         eye.raster = view.as_ref().and_then(|view| view.raster);
     }
     if driver.scope != scope {
-        input.visual.clear_demand();
+        input.visual.retain_scope(scope);
         driver.directional = directional::Directional::default();
         driver.canonical.clear();
         driver.models.retain(

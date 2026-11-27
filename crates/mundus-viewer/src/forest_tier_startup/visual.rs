@@ -380,7 +380,13 @@ pub(crate) fn install(app: &mut App) {
 }
 
 impl VisualForestProducts {
-    pub(crate) fn clear_demand(&mut self) {
+    pub(crate) fn retain_scope(&mut self, scope: Option<ForestTierScope>) {
+        if self.scope != scope {
+            self.clear_demand();
+        }
+    }
+
+    fn clear_demand(&mut self) {
         if self.scope.take().is_some() {
             self.authority.live.store(false, Ordering::Release);
             self.ready.clear();

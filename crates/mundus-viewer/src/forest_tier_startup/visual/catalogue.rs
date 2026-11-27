@@ -7,6 +7,7 @@ use bevy::{
         visibility::VisibilitySystems,
     },
     math::Mat3A,
+    tasks::IoTaskPool,
 };
 use mundus_cook::hlod::forest_visual::catalogue::{
     VisualForestCatalogue, VisualForestCell, VisualForestRegion,
@@ -479,8 +480,7 @@ fn acquire(
     for node in canonical {
         products.early.advance(node, ColorLeadStage::Canonical);
     }
-    let pool = AsyncComputeTaskPool::get();
-    let limit = pool.thread_num().div_ceil(2).max(1);
+    let limit = AsyncComputeTaskPool::get().thread_num().div_ceil(2).max(1);
     let free = limit.saturating_sub(products.workers.len() + products.uploads.len());
     if free == 0 || !products.account.allows_growth() {
         return;
@@ -488,6 +488,7 @@ fn acquire(
     let Load::Ready(catalogue) = &products.early.load else {
         return;
     };
+    let pool = IoTaskPool::get();
     for candidate in products
         .early
         .candidates
@@ -579,7 +580,9 @@ fn prepare(
             host_peak,
         })));
     };
+    let started = Instant::now();
     let mesh = region.read_mesh(vfs, bytes)?;
+    debug!(node = ?region.node(), bytes, elapsed = ?started.elapsed(), "early visual forest mesh read");
     let vertices = u32::try_from(mesh.geometry.vertices.len())
         .map_err(|_| WorldError::Invalid("visual forest vertex count exceeds u32".into()))?;
     let index_count = u32::try_from(mesh.geometry.indices.len())
