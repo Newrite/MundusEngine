@@ -18,7 +18,6 @@ use super::*;
 pub(crate) struct ScopedForestCut<'a> {
     pub scope: ForestFrontierScope,
     pub packet: &'a StaticMeshPrimaryPacket,
-    pub completed_frame: u32,
     pub backing: &'a Arc<PreparedCut>,
 }
 
@@ -32,7 +31,7 @@ pub(crate) struct ScopedForestView<'a> {
 }
 
 pub(crate) struct ScopedProjectionInputs<'a> {
-    pub stream: &'a mut Stream,
+    pub stream: &'a Stream,
     pub geometry: &'a MeshStream,
     pub textures: &'a TextureStream,
     pub materials: &'a Assets<StandardMaterial>,
@@ -102,11 +101,11 @@ pub(crate) struct ScopedForestProjection {
 struct ProjectedRoot {
     scope: ForestFrontierScope,
     packet: StaticMeshPrimaryPacket,
-    completed_frame: u32,
     backing: Weak<PreparedCut>,
     source_eye: Entity,
     space: String,
     sections: BTreeMap<HlodNode, ProjectedSection>,
+    complete: bool,
 }
 
 struct ProjectedSection {
@@ -134,6 +133,29 @@ impl StandbyUsage {
         self.draws = draws;
         Some(())
     }
+
+    /// Each slab of a projected root has a distinct standby, which can already
+    /// be counted for the other view. Commit only when the whole root fits.
+    fn add_distinct<'a>(
+        &mut self,
+        standbys: impl Iterator<Item = &'a Arc<ForestSourceStandby>> + Clone,
+        limit: ForestStandbyGrant,
+    ) -> Option<()> {
+        let draws = standbys.clone().try_fold(self.draws, |draws, standby| {
+            if self.sections.contains(&(Arc::as_ptr(standby) as usize)) {
+                Some(draws)
+            } else {
+                draws.checked_add(standby.source_draws)
+            }
+        })?;
+        if draws > limit.max_source_draws {
+            return None;
+        }
+        self.sections
+            .extend(standbys.map(|standby| Arc::as_ptr(standby) as usize));
+        self.draws = draws;
+        Some(())
+    }
 }
 
 impl ScopedForestProjectionCache {
@@ -157,7 +179,7 @@ impl ScopedForestProjectionCache {
         &mut self,
         view: ScopedForestView<'_>,
         cuts: impl IntoIterator<Item = (ScopedForestCut<'a>, Sections)>,
-        inputs: &mut ScopedProjectionInputs<'_>,
+        inputs: &ScopedProjectionInputs<'_>,
         grant: ScopedForestGrant,
     ) where
         Sections: IntoIterator<Item = ScopedForestSection<'a>>,
@@ -184,6 +206,7 @@ impl ScopedForestProjectionCache {
             self.requested[1 - index].clear();
             usage = StandbyUsage::default();
         }
+        let previous = self.views[index].clone();
         let candidates: Vec<_> = cuts.into_iter().take(grant.max_roots_per_view).collect();
         let mut seen = BTreeSet::new();
         let duplicates: BTreeSet<_> = candidates
@@ -208,36 +231,53 @@ impl ScopedForestProjectionCache {
                 &view,
                 cut,
                 sections,
+                previous.as_ref().and_then(|p| p.roots.get(&root)),
                 inputs,
                 grant.standby,
                 &mut usage,
                 &mut preparation,
             ) {
-                roots.insert(root, Arc::new(cut));
+                roots.insert(root, cut);
             }
         }
-        self.views[index] = ScopedForestProjection::new(roots);
+        if !previous.as_ref().is_some_and(|previous| {
+            roots.len() == previous.roots.len()
+                && roots.iter().all(|(node, root)| {
+                    previous
+                        .roots
+                        .get(node)
+                        .is_some_and(|old| Arc::ptr_eq(old, root))
+                })
+        }) {
+            self.views[index] = ScopedForestProjection::new(roots);
+        }
         self.prune();
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Root selection shares preparation and standby budgets across candidates"
+    )]
     fn prepare_root<'a>(
         &mut self,
         view: &ScopedForestView<'_>,
         cut: ScopedForestCut<'_>,
         sections: impl IntoIterator<Item = ScopedForestSection<'a>>,
-        inputs: &mut ScopedProjectionInputs<'_>,
+        previous: Option<&Arc<ProjectedRoot>>,
+        inputs: &ScopedProjectionInputs<'_>,
         grant: ForestStandbyGrant,
         usage: &mut StandbyUsage,
         preparation: &mut PreparationBudget,
-    ) -> Option<ProjectedRoot> {
+    ) -> Option<Arc<ProjectedRoot>> {
         let scope = cut.scope;
+        let completed_frame = coverage_frame(cut.packet)?;
         if scope.eye != view.eye
             || scope.tier.room != view.room
             || scope.root.level() != HlodLevel::Cell1024
             || inputs.geometry.forest_geometry_manifest() != Some(scope.tier.geometry_manifest)
             || !valid_room(inputs.stream, view.space, scope, view.source_eye)
-            || !recent_submission(inputs.frame, cut.completed_frame)
-            || coverage_frame(cut.packet) != Some(cut.completed_frame)
+            || (!cut.packet.is_authoritative_regional()
+                && !recent_submission(inputs.frame, completed_frame))
             || !cut.backing.proxy_bindings_current(
                 inputs.geometry,
                 inputs.textures,
@@ -246,6 +286,38 @@ impl ScopedForestProjectionCache {
         {
             return None;
         }
+        let previous = previous.filter(|old| {
+            old.scope == scope
+                && old.source_eye == view.source_eye
+                && old.space == view.space
+                && old.packet.generation() == cut.packet.generation()
+                && old.backing.as_ptr() == Arc::as_ptr(cut.backing)
+        });
+        if let Some(previous) = previous.filter(|root| root.complete)
+            && previous.sections.values().all(|section| {
+                section.attempt.grant == grant
+                    && section.backing_is_current(inputs.stream, &previous.space, |standby| {
+                        standby.is_current(
+                            inputs.stream,
+                            inputs.geometry,
+                            inputs.textures,
+                            inputs.materials,
+                        )
+                    })
+            })
+            && usage.add_distinct(previous.standby(), grant).is_some()
+        {
+            self.requested[view.pass.index()].extend(previous.sections.iter().map(
+                |(&slab, section)| SectionAddress {
+                    room: view.room,
+                    source_eye: view.source_eye,
+                    slab,
+                    coverage: section.attempt.coverage,
+                },
+            ));
+            return Some(previous.clone());
+        }
+        let _zone = info_span!("forest.projection.prepare_root").entered();
         // Reject malformed root membership before recording any standby usage.
         let sections: Vec<_> = sections.into_iter().collect();
         let mut seen = BTreeSet::new();
@@ -262,6 +334,7 @@ impl ScopedForestProjectionCache {
         }
 
         let mut retained = BTreeMap::new();
+        let sections_len = sections.len();
         for (packet, proof, coverage) in sections {
             let slab = packet.parent();
             let address = SectionAddress {
@@ -304,14 +377,29 @@ impl ScopedForestProjectionCache {
                 },
             );
         }
-        (!retained.is_empty()).then(|| ProjectedRoot {
-            scope,
-            packet: cut.packet.clone(),
-            completed_frame: cut.completed_frame,
-            backing: Arc::downgrade(cut.backing),
-            source_eye: view.source_eye,
-            space: view.space.to_owned(),
-            sections: retained,
+        let complete = retained.len() == sections_len;
+        if let Some(previous) = previous
+            && previous.complete == complete
+            && previous.sections.len() == retained.len()
+            && retained.iter().all(|(slab, section)| {
+                previous
+                    .sections
+                    .get(slab)
+                    .is_some_and(|old| Arc::ptr_eq(&old.attempt, &section.attempt))
+            })
+        {
+            return Some(previous.clone());
+        }
+        (!retained.is_empty()).then(|| {
+            Arc::new(ProjectedRoot {
+                scope,
+                packet: cut.packet.clone(),
+                backing: Arc::downgrade(cut.backing),
+                source_eye: view.source_eye,
+                space: view.space.to_owned(),
+                sections: retained,
+                complete,
+            })
         })
     }
 
@@ -320,7 +408,7 @@ impl ScopedForestProjectionCache {
         address: SectionAddress,
         packet: &Arc<NodePacket>,
         proof: &Arc<ForestSourcePartition>,
-        inputs: &mut ScopedProjectionInputs<'_>,
+        inputs: &ScopedProjectionInputs<'_>,
         preparation: &mut PreparationBudget,
     ) -> Option<Arc<ForestSourcePartition>> {
         if let Some(previous) = self
@@ -348,6 +436,7 @@ impl ScopedForestProjectionCache {
         }
         // Free the old structural reservation before preparing a new proof.
         self.partial.remove(&address);
+        let _zone = info_span!("forest.projection.prepare_partial").entered();
         let partition = proof.project_children(inputs.stream, packet, address.coverage);
         self.partial.insert(
             address,
@@ -374,18 +463,11 @@ impl ScopedForestProjectionCache {
         usage: &mut StandbyUsage,
         prepare: &mut bool,
     ) -> Option<Arc<StandbyAttempt>> {
-        let bindings = source.binding_revisions(inputs.stream, address.source_eye)?;
-        let assets = asset_stamps(packet, inputs.geometry, inputs.textures, inputs.slots)?;
         let cached = self
             .attempted
             .get(&address)
-            .and_then(|entry| Some((entry, entry.get()?)))
-            .filter(|(_, standby)| {
-                Arc::ptr_eq(&standby.partition, partition)
-                    && standby.bindings == bindings
-                    && standby.assets == assets
-                    && standby.grant == grant
-            });
+            .and_then(ScopedStandbyAttempt::get)
+            .filter(|standby| Arc::ptr_eq(&standby.partition, partition) && standby.grant == grant);
         let is_current = |ready: &ForestSourceStandby| {
             ready.is_current(
                 inputs.stream,
@@ -394,36 +476,44 @@ impl ScopedForestProjectionCache {
                 inputs.materials,
             )
         };
-        let reusable = match cached {
-            Some((ScopedStandbyAttempt::Ready(_), standby)) => {
-                let ready = standby.reusable.as_ref()?;
-                if is_current(ready) {
-                    usage.add(ready, grant)?;
-                    return Some(standby);
-                } else {
-                    None
-                }
-            }
-            Some((ScopedStandbyAttempt::Rejected(_), _)) => return None,
-            _ => {
-                if usage.draws.checked_add(source.replaced_draw_count()?)? > grant.max_source_draws
-                    || !std::mem::take(prepare)
-                {
-                    return None;
-                }
-                ForestSourceStandby::prepare(
-                    packet,
-                    source,
-                    inputs.stream,
-                    inputs.geometry,
-                    inputs.textures,
-                    inputs.materials,
-                    inputs.slots,
-                    grant,
-                )
-                .filter(is_current)
-                .map(Arc::new)
-            }
+        if let Some(standby) = cached.as_ref()
+            && let Some(ready) = standby.reusable.as_ref()
+            && source.binding_revisions_match(inputs.stream, address.source_eye, &standby.bindings)
+            && is_current(ready)
+        {
+            usage.add(ready, grant)?;
+            return Some(standby.clone());
+        }
+        if !*prepare
+            || usage.draws.checked_add(source.replaced_draw_count()?)? > grant.max_source_draws
+        {
+            return None;
+        }
+        let bindings = source.binding_revisions(inputs.stream, address.source_eye)?;
+        let assets = asset_stamps(packet, inputs.geometry, inputs.textures, inputs.slots)?;
+        let reusable = if let Some(standby) = cached
+            && standby.bindings == bindings
+            && standby.assets == assets
+        {
+            // Reject loss without a new generation until the binding or asset
+            // which previously allowed preparation has changed.
+            standby.reusable.as_ref()?;
+            None
+        } else {
+            *prepare = false;
+            let _zone = info_span!("forest.projection.prepare_standby").entered();
+            ForestSourceStandby::prepare(
+                packet,
+                source,
+                inputs.stream,
+                inputs.geometry,
+                inputs.textures,
+                inputs.materials,
+                inputs.slots,
+                grant,
+            )
+            .filter(is_current)
+            .map(Arc::new)
         };
         let attempt = StandbyAttempt {
             partition: partition.clone(),
@@ -568,7 +658,7 @@ impl ScopedForestProjection {
             root.scope.root,
             root.scope.eye,
             root.packet.generation().get(),
-            root.completed_frame,
+            coverage_frame(&root.packet)?,
             section.attempt.partition.coverage,
         ))
     }
@@ -607,16 +697,20 @@ impl ScopedForestProjection {
 
     pub(in crate::stream) fn same_coverage(&self, other: &Self) -> bool {
         // A renewed standby receipt can certify the same immutable page partition.
+        if std::ptr::eq(self, other) {
+            return true;
+        }
         self.roots.len() == other.roots.len()
             && self.roots.iter().all(|(node, root)| {
                 other.roots.get(node).is_some_and(|other| {
-                    root.scope == other.scope
-                        && root.sections.len() == other.sections.len()
-                        && root.sections.iter().all(|(slab, section)| {
-                            other.sections.get(slab).is_some_and(|old| {
-                                Arc::ptr_eq(&old.attempt.partition, &section.attempt.partition)
+                    Arc::ptr_eq(root, other)
+                        || root.scope == other.scope
+                            && root.sections.len() == other.sections.len()
+                            && root.sections.iter().all(|(slab, section)| {
+                                other.sections.get(slab).is_some_and(|old| {
+                                    Arc::ptr_eq(&old.attempt.partition, &section.attempt.partition)
+                                })
                             })
-                        })
                 })
             })
     }
@@ -627,10 +721,14 @@ impl ScopedForestProjection {
 }
 
 impl ProjectedRoot {
-    fn current(&self, stream: &Stream) -> bool {
+    fn ownership_is_current(&self, stream: &Stream) -> bool {
         valid_room(stream, &self.space, self.scope, self.source_eye)
             && self.backing.strong_count() != 0
             && coverage_frame(&self.packet).is_some()
+    }
+
+    fn current(&self, stream: &Stream) -> bool {
+        self.ownership_is_current(stream)
             && self.sections.values().all(|section| {
                 section
                     .attempt
@@ -646,24 +744,37 @@ impl ProjectedRoot {
         proxy: impl Fn(&PreparedCut) -> bool,
         backing: impl Fn(&ForestSourceStandby) -> bool,
     ) -> bool {
-        self.current(stream)
+        self.ownership_is_current(stream)
             && geometry.forest_geometry_manifest() == Some(self.scope.tier.geometry_manifest)
             && self.backing.upgrade().is_some_and(|cut| proxy(&cut))
-            && self.sections.values().all(|section| {
-                let attempt = &section.attempt;
-                attempt
-                    .partition
-                    .current(stream, &section.packet, attempt.room, &self.space)
-                    .and_then(|source| source.binding_revisions(stream, attempt.eye))
-                    .is_some_and(|bindings| bindings == attempt.bindings)
-                    && attempt.reusable.as_deref().is_some_and(&backing)
-            })
+            && self
+                .sections
+                .values()
+                .all(|section| section.backing_is_current(stream, &self.space, &backing))
     }
 
-    fn standby(&self) -> impl Iterator<Item = &Arc<ForestSourceStandby>> {
+    fn standby(&self) -> impl Iterator<Item = &Arc<ForestSourceStandby>> + Clone {
         self.sections
             .values()
             .filter_map(|section| section.attempt.reusable.as_ref())
+    }
+}
+
+impl ProjectedSection {
+    fn backing_is_current(
+        &self,
+        stream: &Stream,
+        space: &str,
+        backing: impl Fn(&ForestSourceStandby) -> bool,
+    ) -> bool {
+        let attempt = &self.attempt;
+        attempt
+            .partition
+            .current(stream, &self.packet, attempt.room, space)
+            .is_some_and(|source| {
+                source.binding_revisions_match(stream, attempt.eye, &attempt.bindings)
+            })
+            && attempt.reusable.as_deref().is_some_and(backing)
     }
 }
 
@@ -769,5 +880,34 @@ mod tests {
         assert_eq!(usage.draws, 2);
         assert!(usage.add(&two, grant).is_some());
         assert_eq!(usage.draws, 4);
+    }
+
+    #[test]
+    fn rejected_complete_root_does_not_spend_any_shared_standby() {
+        let meshes = Assets::<Mesh>::default();
+        let images = Assets::<Image>::default();
+        let mesh = meshes.reserve_handle();
+        let texture = images.reserve_handle();
+        let one = standby(mesh.clone(), texture.clone(), TextureId::new());
+        let two = standby(mesh.clone(), texture.clone(), TextureId::new());
+        let three = standby(mesh, texture, TextureId::new());
+        let grant = ForestStandbyGrant {
+            max_source_draws: 4,
+        };
+        let mut usage = StandbyUsage::default();
+        assert!(usage.add(&one, grant).is_some());
+        assert!(
+            usage
+                .add_distinct([&one, &two, &three].into_iter(), grant)
+                .is_none()
+        );
+        assert_eq!(usage.draws, 2);
+        assert!(
+            usage
+                .add_distinct([&one, &three].into_iter(), grant)
+                .is_some()
+        );
+        assert_eq!(usage.draws, 4);
+        assert!(usage.add(&two, grant).is_none());
     }
 }

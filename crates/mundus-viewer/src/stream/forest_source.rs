@@ -1434,24 +1434,41 @@ impl<'a> CurrentForestSource<'a> {
         stream: &Stream,
         eye: Entity,
     ) -> Option<Vec<(Entity, u64)>> {
+        self.binding_revision_entries(stream, eye)?.collect()
+    }
+
+    pub(super) fn binding_revisions_match(
+        &self,
+        stream: &Stream,
+        eye: Entity,
+        expected: &[(Entity, u64)],
+    ) -> bool {
+        self.binding_revision_entries(stream, eye)
+            .is_some_and(|current| current.eq(expected.iter().copied().map(Some)))
+    }
+
+    fn binding_revision_entries<'b>(
+        &'b self,
+        stream: &'b Stream,
+        eye: Entity,
+    ) -> Option<impl Iterator<Item = Option<(Entity, u64)>> + 'b> {
         if !self.applies(stream) {
             return None;
         }
         let room = stream.resident.get(&self.partition.owner.space)?;
         let pages = room.pages.as_ref()?;
-        self.partition
+        Some(self.partition
             .pages
             .iter()
             .filter(|page| page.partition.is_some())
-            .map(|page| {
+            .map(move |page| {
                 let published = pages.resident.get(&page.id)?;
                 if !matches!(published.preparation, super::Preparation::Ready(view) if view.camera == eye) {
                     return None;
                 }
                 let draws = &published.draws;
                 (Some(draws.root) == page.root).then_some((draws.root, draws.mesh_binding_revision))
-            })
-            .collect()
+            }))
     }
     pub(super) fn applies(&self, stream: &Stream) -> bool {
         self.placement_revision == stream.placement_revision
