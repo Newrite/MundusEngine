@@ -15,7 +15,7 @@ pub(super) struct MainDetail {
     visual_projection: bool,
     forest: Option<ForestDistancePolicy>,
     material_slots: HashSet<usize>,
-    wanted: HashMap<usize, (Tier, u128)>,
+    wanted: HashMap<Tier, u128>,
     pub(super) failed: BTreeMap<usize, usize>,
 }
 
@@ -405,27 +405,18 @@ impl MeshStream {
         .saturating_mul(instances as u64)
     }
 
-    pub(crate) fn begin_main_detail_demand(&mut self) {
-        self.main_detail.wanted.clear();
-    }
-
     pub(crate) fn request_main_detail(&mut self, tier: Tier, savings: u64) {
         if savings > 0 {
-            let (_, total) = self
-                .main_detail
-                .wanted
-                .entry(tier.slot)
-                .or_insert((tier, 0));
-            *total += u128::from(savings);
+            *self.main_detail.wanted.entry(tier).or_default() += u128::from(savings);
         }
     }
 
-    pub(crate) fn withdraw_main_detail(&mut self, slot: usize, savings: u64) {
+    pub(crate) fn withdraw_main_detail(&mut self, tier: Tier, savings: u64) {
         if savings > 0
             && let std::collections::hash_map::Entry::Occupied(mut entry) =
-                self.main_detail.wanted.entry(slot)
+                self.main_detail.wanted.entry(tier)
         {
-            let (_, total) = entry.get_mut();
+            let total = entry.get_mut();
             *total -= u128::from(savings);
             if *total == 0 {
                 entry.remove();
@@ -434,10 +425,7 @@ impl MeshStream {
     }
 
     pub(super) fn wants_main_detail(&self, tier: Tier) -> bool {
-        self.main_detail
-            .wanted
-            .get(&tier.slot)
-            .is_some_and(|&(wanted, _)| wanted == tier)
+        self.main_detail.wanted.contains_key(&tier)
             && self.demand.get(&tier.slot).is_some_and(|d| {
                 d.main.is_some() && (d.spatial || self.forest_distance_bands(tier.slot).is_some())
             })
@@ -532,8 +520,8 @@ impl MeshStream {
         let next = self
             .main_detail
             .wanted
-            .values()
-            .filter_map(|&(tier, savings)| {
+            .iter()
+            .filter_map(|(&tier, &savings)| {
                 if self.main_detail.failed.get(&tier.slot) == Some(&tier.level)
                     || self.jobs.contains_key(&tier)
                     || self.live.contains_key(&tier)
@@ -554,7 +542,7 @@ impl MeshStream {
                     && self.wants_main_detail(tier))
                 .then_some((tier, savings, range))
             })
-            .max_by_key(|&(tier, savings, _)| (savings, std::cmp::Reverse(tier.slot)));
+            .max_by_key(|&(tier, savings, _)| (savings, std::cmp::Reverse(tier)));
         if let Some((tier, _, range)) = next {
             let admitted = budget.run(|| {
                 if let Some(loaded) = self.take_standby(tier) {
@@ -619,14 +607,27 @@ mod tests {
         let (mut stream, _, tier, ..) = visible();
         stream.request_main_detail(tier, u64::MAX);
         stream.request_main_detail(tier, 9);
-        stream.withdraw_main_detail(tier.slot, u64::MAX);
-        assert_eq!(stream.main_detail.wanted[&tier.slot], (tier, 9));
+        stream.withdraw_main_detail(tier, u64::MAX);
+        assert_eq!(stream.main_detail.wanted[&tier], 9);
 
         stream.request_main_detail(tier, 4);
-        stream.withdraw_main_detail(tier.slot, 9);
-        assert_eq!(stream.main_detail.wanted[&tier.slot], (tier, 4));
-        stream.withdraw_main_detail(tier.slot, 4);
-        assert!(!stream.main_detail.wanted.contains_key(&tier.slot));
+        stream.withdraw_main_detail(tier, 9);
+        assert_eq!(stream.main_detail.wanted[&tier], 4);
+        stream.withdraw_main_detail(tier, 4);
+        assert!(!stream.main_detail.wanted.contains_key(&tier));
+    }
+
+    #[test]
+    fn replacing_a_sections_tier_keeps_the_other_sections_offer() {
+        let (mut stream, _, near, ..) = visible();
+        let far = Tier { level: 2, ..near };
+        stream.request_main_detail(near, 11);
+        stream.request_main_detail(near, 17);
+
+        stream.withdraw_main_detail(near, 11);
+        stream.request_main_detail(far, 23);
+        stream.withdraw_main_detail(near, 17);
+        assert_eq!(stream.main_detail.wanted, HashMap::from([(far, 23)]));
     }
 
     #[test]

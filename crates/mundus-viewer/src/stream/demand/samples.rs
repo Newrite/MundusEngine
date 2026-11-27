@@ -1,4 +1,6 @@
-use super::{DemandView, ForestDemandCut, PlacementDemand, PlacementDraws, ViewPixels};
+use super::{
+    DemandView, ForestDemandCut, PlacementDemand, PlacementDraws, SampledDemandChanges, ViewPixels,
+};
 use crate::stream::Resident;
 use crate::texture::{CullingVolume, RadialDemand, TextureRefinementSources, TextureView};
 use bevy::prelude::*;
@@ -25,7 +27,7 @@ pub(super) struct DemandSamples {
     coarse_forest: Contributions,
     maxima: HashMap<Slot, BTreeMap<u32, usize>>,
     changed: HashSet<Slot>,
-    changed_meshes: Vec<usize>,
+    published: SampledDemandChanges,
     scratch: HashMap<Slot, u32>,
     staged_slots: Contributions,
     visit: u64,
@@ -118,7 +120,8 @@ impl DemandSamples {
             self.coarse_forest = coarse;
         }
         let mut changed = 0;
-        self.changed_meshes.clear();
+        self.published.meshes.clear();
+        self.published.textures.clear();
         for slot in self.changed.drain() {
             let pixels = self
                 .maxima
@@ -139,17 +142,20 @@ impl DemandSamples {
             };
             if old != pixels {
                 changed += 1;
-                if let Slot::Mesh(_, id) | Slot::Spatial(id) = slot {
-                    self.changed_meshes.push(id);
+                match slot {
+                    Slot::Mesh(_, id) | Slot::Spatial(id) => self.published.meshes.push(id),
+                    Slot::Texture(_, id) => self.published.textures.push(id),
                 }
             }
         }
         if changed != 0 {
-            self.changed_meshes.sort_unstable();
-            self.changed_meshes.dedup();
-            self.changed_meshes = demand
-                .sampled_mesh_changes
-                .replace(std::mem::take(&mut self.changed_meshes))
+            self.published.meshes.sort_unstable();
+            self.published.meshes.dedup();
+            self.published.textures.sort_unstable();
+            self.published.textures.dedup();
+            self.published = demand
+                .sampled_changes
+                .replace(std::mem::take(&mut self.published))
                 .unwrap_or_default();
         }
         debug!(target: "mundus_viewer::stream::demand_work", frame = demand.application_frame,

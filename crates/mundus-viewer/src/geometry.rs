@@ -26,7 +26,7 @@ use std::{
 
 use crate::{
     config::{DEFAULT_MESH_SCHEDULE_BUDGET_US, MeshAttachments},
-    frame_budget::FrameBudget,
+    frame_budget::{FrameBudget, PublicationBudget, Publisher},
     memory::staging::{self, StagingCost},
     stream::{PlacementDemand, Stream, ViewPixels},
     texture::Budgets,
@@ -82,7 +82,7 @@ impl Demand {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tier {
     slot: usize,
     pub(crate) level: usize,
@@ -1211,6 +1211,21 @@ impl MeshStream {
             });
         }
         debug!(target: "mundus_viewer::stream::binding_work", frame = self.frame,
+            previous_revision = ?self.placement_demand_revision,
+            revision = projected.aggregate_revision,
+            refresh_reason = if changed_slots.is_some() {
+                "sampled"
+            } else if self.placement_demand_revision.is_none() {
+                "initial"
+            } else if projected.aggregate_revision.checked_sub(1)
+                .is_some_and(|revision| projected.mesh_changes_since(Some(revision)).is_some())
+            {
+                "skipped_sampled"
+            } else if projected.uses_radial_demand() {
+                "entered_sampled"
+            } else {
+                "exact"
+            },
             visited = changed_slots.map_or(projected.meshes.len(), <[usize]>::len),
             sampled_delta = changed_slots.is_some(), changed = changes.len(),
             "mesh demand applied");
@@ -1997,6 +2012,7 @@ pub fn update(
     mut color_lods: Option<ResMut<bevy::pbr::StaticColorLods>>,
     device: Option<Res<RenderDevice>>,
     mut geometry: ResMut<MeshStream>,
+    mut publication: Option<ResMut<PublicationBudget>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     mut commands: Commands,
@@ -2016,7 +2032,13 @@ pub fn update(
     let mut budget = FrameBudget::new(geometry.schedule_budget, Instant::now);
     if let Err(err) = geometry.collect_if_changed(&projected).and_then(|()| {
         geometry.reconcile_with_budget(&mut budget);
-        geometry.poll_with_budget(&mut meshes, &mut inverse_bindposes, &mut budget, None)
+        geometry.poll_with_budget(
+            &mut meshes,
+            &mut inverse_bindposes,
+            &mut budget,
+            publication.as_deref_mut(),
+            None,
+        )
     }) {
         error!("mesh streaming: {err}");
         exit.write(AppExit::error());
@@ -2104,6 +2126,7 @@ pub fn update(
         &mut meshes,
         &mut inverse_bindposes,
         &mut budget,
+        publication.as_deref_mut(),
         Some(previous_generation),
     ) {
         error!("mesh streaming: {err}");

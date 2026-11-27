@@ -767,6 +767,16 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     })
     .add_plugins(bevy_water::water::material::WaterMaterialPlugin)
     .init_resource::<stream::PlacementDemand>()
+    .insert_resource(frame_budget::PublicationBudget::new(
+        std::time::Duration::from_micros(
+            settings
+                .mesh_schedule_budget_us
+                .max(settings.placement_page_apply_budget_us)
+                .max(settings.terrain_residency_budget_us)
+                .get(),
+        ),
+    ))
+    .add_systems(First, frame_budget::begin_publication_frame)
     .add_plugins(render::PortalRenderer)
     .add_systems(
         Update,

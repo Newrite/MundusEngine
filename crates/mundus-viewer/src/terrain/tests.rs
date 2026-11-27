@@ -294,6 +294,7 @@ impl Fixture {
                     materials: &mut self.materials,
                 },
                 &mut self.world.commands(),
+                None,
             )
             .unwrap();
     }

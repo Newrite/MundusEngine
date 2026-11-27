@@ -202,14 +202,14 @@ fn typed_tails_bind_their_own_roles_and_revert_under_release() {
     ] {
         textures.schedule();
         await_read(&textures);
-        textures.poll_jobs(&mut images).unwrap();
+        textures.poll_jobs(&mut images, None).unwrap();
         let upload = textures.uploads.values_mut().next().unwrap();
         assert_eq!((upload.tier.slot, upload.tier.bytes), (slot, bytes));
         let image = images.get(&upload.stage.image).unwrap();
         assert_eq!(image.texture_descriptor.format, format);
         assert_eq!(image.data, Some(vec![slot as u8; bytes as usize]));
         upload.stage.confirmed = Some(TextureId::new());
-        textures.poll_jobs(&mut images).unwrap();
+        textures.poll_jobs(&mut images, None).unwrap();
     }
     assert_eq!(textures.reserved(), 114);
     assert_eq!(textures.shadow_tails().count(), 1);
@@ -285,7 +285,7 @@ fn authored_shadow_mask_recognizes_only_its_streamed_base_color_binding() {
     );
     textures.schedule();
     await_read(&textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     let staging = textures.uploads[&0].stage.image.id();
     assert_eq!(
         textures.shadow_mask_binding(0, staging, white),
@@ -296,7 +296,7 @@ fn authored_shadow_mask_recognizes_only_its_streamed_base_color_binding() {
         Ok(ForestCanopyMaskBinding::WhitePlaceholder)
     );
     textures.uploads.get_mut(&0).unwrap().stage.confirmed = Some(TextureId::new());
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     let (image, texture, _) = textures.confirmed_tail(0).unwrap();
     textures.bind_forest_material(recipe, material.id(), &mut materials);
     assert_eq!(
@@ -383,7 +383,7 @@ fn forest_tail_demand_survives_stock_overlap_and_releases_on_handoff() {
     let mut images = Assets::default();
     textures.schedule();
     await_read(&textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     textures
         .uploads
         .values_mut()
@@ -391,7 +391,7 @@ fn forest_tail_demand_survives_stock_overlap_and_releases_on_handoff() {
         .unwrap()
         .stage
         .confirmed = Some(TextureId::new());
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     let current = textures.confirmed_tail(0);
     let floors = BTreeMap::from([(0, 2)]); // A 4-pixel-wide texture's current mip 1.
     let mut projected = PlacementDemand::default();
@@ -423,6 +423,82 @@ fn forest_tail_demand_survives_stock_overlap_and_releases_on_handoff() {
 }
 
 #[test]
+fn texture_demand_deltas_preserve_mip_goals_across_source_handoffs() {
+    let (_delta_dir, mut delta) = scheduler_with_size(
+        false,
+        2 * 1024 * 1024,
+        &[(TextureFormat::BaseColorSrgb, 1); 7],
+        256,
+    );
+    let (_full_dir, mut full) = scheduler_with_size(
+        false,
+        2 * 1024 * 1024,
+        &[(TextureFormat::BaseColorSrgb, 1); 7],
+        256,
+    );
+    let source_slots = BTreeMap::from([(7, BTreeSet::from([1])), (8, BTreeSet::from([1]))]);
+    for stream in [&mut delta, &mut full] {
+        stream.lod_texture_sources = index_lod_texture_sources(&source_slots);
+        stream.lod_material_slots = Arc::new(source_slots.clone());
+    }
+
+    let pixels = crate::stream::ViewPixels::test_channels;
+    let mut projected = PlacementDemand::default();
+    projected.textures.insert(0, pixels(Some(256), None, None));
+    projected
+        .textures
+        .insert(2, pixels(None, Some(64), Some(128)));
+    projected.textures.insert(6, pixels(Some(16), None, None));
+    projected.meshes.insert(7, pixels(Some(256), None, None));
+    projected.meshes.insert(8, pixels(None, None, Some(64)));
+    let first_floor = Arc::new(BTreeMap::from([(3, 256)]));
+    let reflected_floor = Arc::new(BTreeMap::from([(4, 128)]));
+    let first_refined = Arc::new(BTreeMap::from([(0, 256)]));
+    let first_floors = [Some(first_floor), Some(reflected_floor.clone())];
+    delta.update_demand(
+        &projected,
+        first_floors.each_ref().map(Option::as_deref),
+        Some(&first_refined),
+    );
+    assert_eq!(delta.demands[&1].main, Some(1));
+    assert_eq!(delta.demands[&2].portal, Some(2));
+    assert_eq!(delta.demands[&0].main, Some(0));
+
+    // The first mesh stops contributing. Keep the second mesh's reflected maximum.
+    // Drop a direct slot and a forest floor, and add a replacement refinement/floor.
+    projected.meshes.remove(&7);
+    projected.textures.remove(&2);
+    let main_floor = Arc::new(BTreeMap::from([(5, 128)]));
+    let floors = [Some(&main_floor), Some(&reflected_floor)];
+    let refined = Arc::new(BTreeMap::from([(5, 256)]));
+    let old = AppliedPlacementDemand {
+        revision: 1,
+        floors: first_floors,
+        refined_pixels: Some(first_refined),
+    };
+    let affected = old.changed_slots(&[2], &[7], &source_slots, floors, Some(&refined));
+    assert_eq!(affected, BTreeSet::from([0, 1, 2, 3, 5]));
+    delta.update_changed_demands(
+        &projected,
+        floors.map(|map| map.map(Arc::as_ref)),
+        Some(&refined),
+        affected,
+    );
+    full.update_demand(
+        &projected,
+        floors.map(|map| map.map(Arc::as_ref)),
+        Some(&refined),
+    );
+    assert!(delta.demands == full.demands);
+    assert_eq!(delta.demands[&0].main, Some(1));
+    assert_eq!(delta.demands[&1].main, Some(2));
+    assert_eq!(delta.demands[&4].main, Some(1));
+    assert_eq!(delta.demands[&5].main, Some(1));
+    assert!(!delta.demands.contains_key(&2));
+    assert!(!delta.demands.contains_key(&3));
+}
+
+#[test]
 fn directional_refinement_reuses_coverage_and_tracks_derived_textures() {
     let (_dir, mut textures) = scheduler_with_size(
         false,
@@ -433,6 +509,7 @@ fn directional_refinement_reuses_coverage_and_tracks_derived_textures() {
     assert_eq!(textures.metadata[0].coverage_mip(4), None);
     assert_eq!(textures.metadata[0].coverage_mip(1024), Some(1));
     Arc::make_mut(&mut textures.lod_material_slots).insert(7, BTreeSet::from([1]));
+    textures.lod_texture_sources = index_lod_texture_sources(&textures.lod_material_slots);
     let sources = textures.refinement_sources();
     assert_eq!(sources.mesh_textures(7, 256).collect::<Vec<_>>(), [1]);
     assert_eq!(sources.mesh_textures(7, 4).next(), None);
@@ -443,7 +520,7 @@ fn directional_refinement_reuses_coverage_and_tracks_derived_textures() {
     projected.textures.entry(2).or_default().main = Some(256);
     projected.meshes.entry(7).or_default().main = Some(256);
     let floors = BTreeMap::from([(2, 256)]);
-    let refinements = textures.update_demand(&projected, [Some(&floors), None], Some(&forward));
+    textures.update_demand(&projected, [Some(&floors), None], Some(&forward));
     assert_eq!(
         textures
             .demands
@@ -462,7 +539,7 @@ fn directional_refinement_reuses_coverage_and_tracks_derived_textures() {
     confirm_next_texture(&mut textures, &mut images);
     let current = textures.confirmed_tail(0).unwrap();
     assert_eq!(current.2, 0);
-    textures.update_refinements(&refinements, &reverse);
+    textures.update_demand(&projected, [Some(&floors), None], Some(&reverse));
     assert_eq!(
         textures
             .demands
@@ -482,7 +559,7 @@ fn dormant_alpha_edit_survives_confirmation_and_a_new_tail_restores_proof() {
     let mut images = Assets::default();
     textures.schedule();
     await_read(&textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     let old = textures.uploads.values().next().unwrap().stage.image.id();
 
     let mut app = App::new();
@@ -500,14 +577,14 @@ fn dormant_alpha_edit_survives_confirmation_and_a_new_tail_restores_proof() {
         .unwrap()
         .stage
         .confirmed = Some(TextureId::new());
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     assert_eq!(textures.confirmed_tail(0).unwrap().0, old);
     assert!(textures.shadow_tail_bytes_tainted(0));
 
     textures.demands.get_mut(&0).unwrap().main = Some(0);
     textures.schedule();
     await_read(&textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     assert!(textures.shadow_tail_bytes_tainted(0));
     textures
         .uploads
@@ -516,7 +593,7 @@ fn dormant_alpha_edit_survives_confirmation_and_a_new_tail_restores_proof() {
         .unwrap()
         .stage
         .confirmed = Some(TextureId::new());
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     let (current, _, mip) = textures.confirmed_tail(0).unwrap();
     assert_ne!(current, old);
     assert_eq!(mip, 0);
@@ -529,7 +606,7 @@ fn restored_mask_hold_preserves_only_a_granted_current_tail_and_yields_to_the_ca
     let mut images = Assets::default();
     textures.schedule();
     await_read(&textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     textures
         .uploads
         .values_mut()
@@ -537,7 +614,7 @@ fn restored_mask_hold_preserves_only_a_granted_current_tail_and_yields_to_the_ca
         .unwrap()
         .stage
         .confirmed = Some(TextureId::new());
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     let current = textures.confirmed_tail(0).unwrap();
     let slots = BTreeSet::from([0]);
     let cap = |bytes| NonZeroU64::new(bytes).unwrap();
@@ -573,7 +650,7 @@ fn restored_mask_hold_rejects_a_missing_role_small_grant_revoked_source_or_taint
         let mut images = Assets::default();
         textures.schedule();
         await_read(&textures);
-        textures.poll_jobs(&mut images).unwrap();
+        textures.poll_jobs(&mut images, None).unwrap();
         textures
             .uploads
             .values_mut()
@@ -581,7 +658,7 @@ fn restored_mask_hold_rejects_a_missing_role_small_grant_revoked_source_or_taint
             .unwrap()
             .stage
             .confirmed = Some(TextureId::new());
-        textures.poll_jobs(&mut images).unwrap();
+        textures.poll_jobs(&mut images, None).unwrap();
         let image = textures.confirmed_tail(0).unwrap().0;
         if taint {
             textures.taint_authored_image(image);
@@ -602,9 +679,9 @@ fn restored_mask_hold_rejects_a_missing_role_small_grant_revoked_source_or_taint
 fn confirm_next_texture(textures: &mut TextureStream, images: &mut Assets<Image>) {
     textures.schedule();
     await_read(textures);
-    textures.poll_jobs(images).unwrap();
+    textures.poll_jobs(images, None).unwrap();
     observe_upload(textures);
-    textures.poll_jobs(images).unwrap();
+    textures.poll_jobs(images, None).unwrap();
 }
 
 fn observe_upload(textures: &mut TextureStream) {
@@ -654,10 +731,10 @@ fn managed_standby_rebinds_sufficient_typed_tails_without_new_io_or_memory() {
     textures.apply_placement_demand(&projected, None);
     textures.schedule();
     await_read(&textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     assert_eq!(textures.confirmed_tail(1), Some(normal));
     observe_upload(&mut textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     let fine = textures.confirmed_tail(1).unwrap();
     assert_eq!(fine.2, 0);
     assert_ne!(fine.0, normal.0);
@@ -948,7 +1025,7 @@ fn host_staging_limits_the_selected_tail_until_the_upload_fence() {
     // rows of 256 bytes. Startup's combined fallback counts both domains.
     assert_eq!(account.host_headroom(0, false), 1000 - 788 - 20);
     await_read(&textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     assert_eq!(account.host_headroom(0, false), 1000 - 788 - 20);
     let upload = textures.uploads.values_mut().next().unwrap();
     upload.stage.confirmed = Some(TextureId::new());
@@ -959,7 +1036,7 @@ fn host_staging_limits_the_selected_tail_until_the_upload_fence() {
         .confirm_upload(0, 0)
         .unwrap();
     assert_eq!(account.host_headroom(0, false), 1000 - 768 - 20);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
 
     textures.schedule();
     assert!(textures.reads.is_empty()); // Even the terminal tail needs 260 bytes.
@@ -1013,18 +1090,18 @@ fn active_pressure_replacement_preserves_the_incumbent_until_current_authored_up
     assert_eq!(textures.reserved(), 272);
     textures.demand_room = Some((Entity::PLACEHOLDER, 1));
     await_read(&textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     assert!(textures.uploads.is_empty());
     assert_eq!(textures.confirmed_tail(2), Some(original));
     assert_eq!(textures.reserved(), 252);
 
     textures.schedule();
     await_read(&textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     let modified = textures.uploads.values().next().unwrap().stage.image.id();
     textures.taint_authored_image(modified);
     observe_upload(&mut textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     assert_eq!(textures.confirmed_tail(2), Some(original));
     assert_eq!(textures.retired[0].image, modified);
     assert_eq!(textures.reserved(), 272);
@@ -1032,10 +1109,10 @@ fn active_pressure_replacement_preserves_the_incumbent_until_current_authored_up
 
     textures.schedule();
     await_read(&textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     assert_eq!(textures.confirmed_tail(2), Some(original));
     observe_upload(&mut textures);
-    textures.poll_jobs(&mut images).unwrap();
+    textures.poll_jobs(&mut images, None).unwrap();
     let current = textures.confirmed_tail(2).unwrap();
     assert_ne!(current.0, original.0);
     assert_eq!(current.2, 1);
@@ -1244,9 +1321,9 @@ fn independent_upload_transfers_its_reservation_before_older_acknowledgement() {
     let mut images = Assets::default();
     stream.schedule();
     await_read(&stream);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     stream.uploads.values_mut().next().unwrap().stage.confirmed = Some(TextureId::new());
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert_eq!(stream.reserved(), 20);
     let (_, resident) = stream.shadow_tails().next().unwrap();
     assert_eq!(resident.base_mip, 1);
@@ -1256,11 +1333,11 @@ fn independent_upload_transfers_its_reservation_before_older_acknowledgement() {
     stream.demands.get_mut(&0).unwrap().main = Some(0);
     stream.schedule();
     await_read(&stream);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     stream.demands.extend(deferred);
     stream.schedule();
     await_read(&stream);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert_eq!(stream.uploads.len(), 2);
     assert!(stream.reads.is_empty());
     let first = stream.uploads[&0].stage.image.id();
@@ -1274,13 +1351,13 @@ fn independent_upload_transfers_its_reservation_before_older_acknowledgement() {
     assert_eq!(stream.resident[&0].tier.mip, 1);
     let second_gpu = TextureId::new();
     stream.uploads.get_mut(&1).unwrap().stage.confirmed = Some(second_gpu);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert_eq!(stream.confirmed_tail(1), Some((second, second_gpu, 0)));
     assert_eq!(stream.resident[&0].tier.mip, 1);
     assert!(!stream.settled());
     let first_gpu = TextureId::new();
     stream.uploads.get_mut(&0).unwrap().stage.confirmed = Some(first_gpu);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert_eq!(stream.confirmed_tail(0), Some((first, first_gpu, 0)));
     assert_eq!(stream.retired[0].tier.bytes, 20);
     assert_eq!(stream.reserved(), 188);
@@ -1303,7 +1380,7 @@ fn bounded_reads_overlap_a_slow_peer_and_staging_keeps_typed_images_exact() {
     let mut images = Assets::default();
     stream.schedule();
     await_read_slot(&stream, 0);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     stream.demands.insert(1, deferred[&1]);
     stream.schedule();
     stream.reads.get_mut(&1).unwrap().stage = IoTaskPool::get().spawn(std::future::pending());
@@ -1311,7 +1388,7 @@ fn bounded_reads_overlap_a_slow_peer_and_staging_keeps_typed_images_exact() {
     stream.schedule();
     assert_eq!(stream.reads.keys().copied().collect::<Vec<_>>(), [1, 2]);
     await_read_slot(&stream, 2);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert_eq!(stream.uploads.keys().copied().collect::<Vec<_>>(), [0, 2]);
     assert_eq!(stream.reserved(), 84 + 42 + 84);
     let mr = stream.uploads[&2].stage.image.id();
@@ -1333,7 +1410,7 @@ fn bounded_reads_overlap_a_slow_peer_and_staging_keeps_typed_images_exact() {
         })
     });
     await_read_slot(&stream, 1);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     let normal = stream.uploads[&1].stage.image.id();
     assert_eq!(
         images.get(normal).unwrap().texture_descriptor.format,
@@ -1341,7 +1418,7 @@ fn bounded_reads_overlap_a_slow_peer_and_staging_keeps_typed_images_exact() {
     );
     assert_eq!(images.get(normal).unwrap().data, Some(vec![1; 42]));
     stream.uploads.get_mut(&2).unwrap().stage.confirmed = Some(TextureId::new());
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert_eq!(stream.confirmed_tail(2).unwrap().0, mr);
     assert_eq!(stream.uploads.keys().copied().collect::<Vec<_>>(), [0, 1]);
 }
@@ -1364,7 +1441,7 @@ fn one_update_dispatches_and_stages_a_batch_of_missing_main_base_colors() {
     assert_eq!(stream.reserved(), 168);
     await_read_slot(&stream, 1);
     await_read_slot(&stream, 2);
-    stream.poll_jobs(&mut Assets::default()).unwrap();
+    stream.poll_jobs(&mut Assets::default(), None).unwrap();
     assert!(stream.reads.is_empty());
     assert_eq!(stream.uploads.keys().copied().collect::<Vec<_>>(), [1, 2]);
 }
@@ -1391,7 +1468,7 @@ fn minimum_main_coverage_progresses_while_a_portal_upload_waits() {
     let mut images = Assets::default();
     stream.schedule();
     await_read(&stream);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
 
     let _shared_use = mesh.reserve(210).unwrap();
     assert_eq!(account.coverage_free(), 6);
@@ -1401,11 +1478,11 @@ fn minimum_main_coverage_progresses_while_a_portal_upload_waits() {
     assert_eq!(stream.reads[&1].tier.mip, 2);
     assert!(!stream.reads.contains_key(&2));
     await_read(&stream);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert_eq!(stream.uploads.keys().copied().collect::<Vec<_>>(), [0, 1]);
     assert_eq!(stream.reserved(), 84 + 4);
     stream.uploads.get_mut(&1).unwrap().stage.confirmed = Some(TextureId::new());
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert_eq!(stream.confirmed_tail(1).unwrap().2, 2);
     assert!(stream.confirmed_tail(0).is_none());
 }
@@ -1416,12 +1493,12 @@ fn speculation_never_skips_or_degrades_an_unfunded_first_candidate() {
     let mut images = Assets::default();
     stream.schedule();
     await_read(&stream);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     stream.schedule();
     assert!(stream.reads.is_empty());
     assert!(stream.blocked.is_empty());
     stream.uploads.values_mut().next().unwrap().stage.confirmed = Some(TextureId::new());
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     stream.schedule();
     let next = &stream.reads.values().next().unwrap().tier;
     assert_eq!((next.slot, next.mip), (1, 1)); // Normal saturated fallback.
@@ -1433,7 +1510,7 @@ fn speculative_terminal_cannot_consume_a_pending_full_textures_only_spare() {
     let mut images = Assets::default();
     stream.schedule();
     await_read(&stream);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     stream.schedule();
     assert!(stream.reads.is_empty());
     assert!(stream.blocked.is_empty());
@@ -1446,12 +1523,12 @@ fn sequential_control_waits_for_ack_with_enough_headroom() {
     let mut images = Assets::default();
     stream.schedule();
     await_read(&stream);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     stream.schedule();
     assert!(stream.reads.is_empty());
     assert_eq!(stream.reserved(), 84);
     stream.uploads.values_mut().next().unwrap().stage.confirmed = Some(TextureId::new());
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     stream.schedule();
     assert_eq!(stream.reads.values().next().unwrap().tier.slot, 1);
 }
@@ -1463,7 +1540,7 @@ fn both_jobs_remain_stale_after_request_returns_until_real_release() {
     let second = stream.demands.remove(&1).unwrap();
     stream.schedule();
     await_read(&stream);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     stream.demands.insert(1, second);
     stream.schedule();
     let (unblock, wait) = std::sync::mpsc::channel();
@@ -1480,22 +1557,22 @@ fn both_jobs_remain_stale_after_request_returns_until_real_release() {
         })
     });
     let demands = std::mem::take(&mut stream.demands);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     for slot in 0..2 {
         assert!(!stream.released(slot));
     }
     stream.demands = demands;
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert!(stream.uploads.values().next().unwrap().stale);
     assert!(stream.reads.values().next().unwrap().stale);
     assert_eq!(stream.reserved(), 168);
     unblock.send(()).unwrap();
     await_read(&stream);
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert!(stream.reads.is_empty());
     assert_eq!(stream.reserved(), 84);
     stream.uploads.values_mut().next().unwrap().stage.confirmed = Some(TextureId::new());
-    stream.poll_jobs(&mut images).unwrap();
+    stream.poll_jobs(&mut images, None).unwrap();
     assert!(stream.resident.is_empty());
     assert!(stream.uploads.is_empty());
     assert_eq!(stream.reserved(), 84);
@@ -1520,11 +1597,11 @@ fn active_refinement_completes_while_demand_still_needs_it() {
         stream.demands.get_mut(&0).unwrap().main = Some(0);
         stream.schedule();
         await_read(&stream);
-        stream.poll_jobs(&mut images).unwrap();
+        stream.poll_jobs(&mut images, None).unwrap();
 
         stream.demands.get_mut(&0).unwrap().main = Some(relaxed);
         observe_upload(&mut stream);
-        stream.poll_jobs(&mut images).unwrap();
+        stream.poll_jobs(&mut images, None).unwrap();
         let current = stream.confirmed_tail(0).unwrap();
         assert_eq!(current.2, if keeps_upgrade { 0 } else { 2 });
         assert_eq!(current == incumbent, !keeps_upgrade);
@@ -1552,10 +1629,10 @@ fn portal_can_progress_while_a_sufficient_first_tail_awaits_confirmation() {
         let mut images = Assets::default();
         stream.schedule();
         await_read(&stream);
-        stream.poll_jobs(&mut images).unwrap();
+        stream.poll_jobs(&mut images, None).unwrap();
         if change_demand {
             stream.demands.get_mut(&0).unwrap().main = Some(1);
-            stream.poll_jobs(&mut images).unwrap();
+            stream.poll_jobs(&mut images, None).unwrap();
             assert!(!stream.uploads.values().next().unwrap().stale);
         } else {
             assert_eq!(stream.uploads.values().next().unwrap().tier.mip, 1);
@@ -1564,7 +1641,7 @@ fn portal_can_progress_while_a_sufficient_first_tail_awaits_confirmation() {
         assert_eq!(stream.reads.contains_key(&1), change_demand);
         assert!(stream.blocked.is_empty());
         stream.uploads.values_mut().next().unwrap().stage.confirmed = Some(TextureId::new());
-        stream.poll_jobs(&mut images).unwrap();
+        stream.poll_jobs(&mut images, None).unwrap();
         assert_eq!(
             stream.confirmed_tail(0).unwrap().2,
             u32::from(!change_demand)

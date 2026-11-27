@@ -311,6 +311,7 @@ impl MeshStream {
             inverse_bindposes,
             &mut FrameBudget::new(Duration::MAX, Instant::now),
             None,
+            None,
         )
     }
 
@@ -324,6 +325,7 @@ impl MeshStream {
             meshes,
             inverse_bindposes,
             &mut FrameBudget::new(Duration::MAX, Instant::now),
+            None,
             Some(generation),
         )
     }
@@ -422,6 +424,11 @@ impl MeshStream {
                 skin: None,
             },
         );
+    }
+
+    pub(crate) fn retire_test_lod(&mut self, slot: usize, level: usize) {
+        let loaded = self.live.remove(&Tier { slot, level }).unwrap();
+        self.retire(loaded, "retire_test");
     }
 }
 
@@ -1138,7 +1145,7 @@ fn ready_publications_share_the_frame_budget_and_keep_priority() {
         now
     });
     stream
-        .poll_with_budget(&mut meshes, &mut skins, &mut budget, None)
+        .poll_with_budget(&mut meshes, &mut skins, &mut budget, None, None)
         .unwrap();
     assert!(stream.active(coverage.slot).is_some());
     assert!(stream.active(ordinary.slot).is_none());

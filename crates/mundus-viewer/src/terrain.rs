@@ -30,7 +30,7 @@ use std::{
 use crate::{
     Pilot,
     editor::Editor,
-    frame_budget::FrameBudget,
+    frame_budget::{FrameBudget, PublicationBudget, Publisher},
     geometry::handle_text,
     grass::{self, PageStats},
     render::Surface,
@@ -1626,17 +1626,51 @@ impl TerrainStream {
         stream: &mut Stream,
         pages: &mut PageAssets,
         commands: &mut Commands,
+        mut publication: Option<&mut PublicationBudget>,
     ) -> io::Result<()> {
         if let Some(job) = self.job.take() {
-            self.job = self.poll_job(job, stream, pages, commands)?;
+            self.job = self.poll_job_publication(
+                job,
+                stream,
+                pages,
+                commands,
+                publication.as_deref_mut(),
+            )?;
         }
         for _ in 0..self.coarse_jobs.len() {
             let job = self.coarse_jobs.pop_front().expect("bounded coarse job");
-            if let Some(job) = self.poll_job(job, stream, pages, commands)? {
+            if let Some(job) =
+                self.poll_job_publication(job, stream, pages, commands, publication.as_deref_mut())?
+            {
                 self.coarse_jobs.push_back(job);
             }
         }
         Ok(())
+    }
+
+    fn poll_job_publication(
+        &mut self,
+        mut job: Job,
+        stream: &mut Stream,
+        pages: &mut PageAssets,
+        commands: &mut Commands,
+        publication: Option<&mut PublicationBudget>,
+    ) -> io::Result<Option<Job>> {
+        job.stale |= !self.wants_job(&job);
+        let Some(publication) = publication.filter(|_| !job.stale) else {
+            return self.poll_job(job, stream, pages, commands);
+        };
+        let ready = match &job.stage {
+            Stage::Reading(task) => task.is_finished(),
+            Stage::Uploading { ready, .. } => *ready,
+        };
+        if !ready || !publication.admit(Publisher::Terrain) {
+            return Ok(Some(job));
+        }
+        let started = Instant::now();
+        let result = self.poll_job(job, stream, pages, commands);
+        publication.record(Publisher::Terrain, started.elapsed());
+        result
     }
 
     fn poll_job(
@@ -1646,7 +1680,6 @@ impl TerrainStream {
         pages: &mut PageAssets,
         commands: &mut Commands,
     ) -> io::Result<Option<Job>> {
-        job.stale |= !self.wants_job(&job);
         let r = &mut job.request;
         match &mut job.stage {
             Stage::Reading(task) => {
@@ -2292,6 +2325,7 @@ pub(crate) fn publish_before_motion(
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
     mut recovery: recovery::DeviceRecovery,
+    mut publication: Option<ResMut<PublicationBudget>>,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.publish_before_motion.terrain").entered();
@@ -2309,6 +2343,12 @@ pub(crate) fn publish_before_motion(
         error!("terrain motion publication: {error}");
         exit.write(AppExit::error());
     }
+    if let Some(shared) = publication.as_deref_mut()
+        && let Some(motion) = &terrain.motion_budget
+        && !motion.spent.is_zero()
+    {
+        shared.record(Publisher::Terrain, motion.spent);
+    }
     if let Some(start) = start {
         terrain.motion_duration = start.elapsed();
     }
@@ -2320,6 +2360,7 @@ pub(crate) fn publish_before_motion(
 )]
 pub(crate) fn update(
     mut terrain: ResMut<TerrainStream>,
+    mut publication: Option<ResMut<PublicationBudget>>,
     mut stream: ResMut<Stream>,
     pilot: Res<Pilot>,
     surface: Res<Surface>,
@@ -2389,7 +2430,12 @@ pub(crate) fn update(
                 }
             }
             terrain.samples.begin();
-            terrain.poll(&mut stream, &mut pages, &mut commands)?;
+            terrain.poll(
+                &mut stream,
+                &mut pages,
+                &mut commands,
+                publication.as_deref_mut(),
+            )?;
             for (space, room) in &terrain.rooms {
                 stream.set_coverage(space, room.covered());
             }

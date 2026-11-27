@@ -22,7 +22,10 @@ block. Only those candidate groups are projected into the live color views
 to prioritize refinement. Small tails stream at their full estimated quality
 once. Authored replacement materials inherit the source
 mesh's refinement, and retained forest products supply their existing mip
-floors. A finer resident tail covers a coarser request and stays bound. The
+floors. The texture owner applies changed placement slots and mesh material
+dependencies to its existing mip goals. A forest-floor or live-view refinement
+change revisits only the slots whose inputs changed. Startup, exact projection,
+and skipped aggregate revisions rebuild from current inputs. A finer resident tail covers a coarser request and stays bound. The
 stream can also finish an in-flight refinement after the eye turns away while
 memory allows. Reuse the smallest confirmed standby tail that meets the request
 when available. Shared pressure can replace an active tail with a smaller

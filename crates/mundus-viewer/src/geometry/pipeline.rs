@@ -288,6 +288,7 @@ impl MeshStream {
         meshes: &mut Assets<Mesh>,
         inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
+        mut publication: Option<&mut PublicationBudget>,
         new_coverage_after: Option<u64>,
     ) -> io::Result<()> {
         let forest_lead = if new_coverage_after.is_none() {
@@ -336,12 +337,22 @@ impl MeshStream {
                 self.ready_deferred = true;
                 continue;
             }
-            if let Some(result) =
-                budget.run(|| Some(self.apply_ready_mesh(tier, meshes, inverse_bindposes)))
+            if !budget.has_time()
+                || publication
+                    .as_deref_mut()
+                    .is_some_and(|shared| !shared.admit(Publisher::Mesh))
             {
-                result?;
-            } else {
                 self.ready_deferred = true;
+                continue;
+            }
+            let before = budget.spent;
+            let result =
+                budget.run(|| Some(self.apply_ready_mesh(tier, meshes, inverse_bindposes)));
+            if let Some(shared) = publication.as_deref_mut() {
+                shared.record(Publisher::Mesh, budget.spent - before);
+            }
+            if let Some(result) = result {
+                result?;
             }
         }
         if self
