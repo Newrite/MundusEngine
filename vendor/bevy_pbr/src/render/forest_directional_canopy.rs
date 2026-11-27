@@ -480,6 +480,9 @@ pub(super) struct Resident {
     _reservation: DedicatedGpuReservation,
 }
 
+pub(super) const C3_GATE_TRACE: &str =
+    "bevy_pbr::render::shadow_tile_overlay::forest_directional::queue::c3_gate";
+
 impl ForestCanopyGeometry {
     pub fn new(budget: DedicatedGpuBudget) -> Self {
         Self {
@@ -571,6 +574,35 @@ impl ForestCanopyGeometry {
         let cache = world.get_resource::<PipelineCache>()?;
         Some((id, cache.get_render_pipeline(id)?.clone()))
     }
+
+    pub(super) fn trace_regional_pipeline(&self, world: &World, frame: u32) {
+        let pipeline_state = self.pipeline.and_then(|id| {
+            let cache = world.get_resource::<PipelineCache>()?;
+            Some(cache.get_render_pipeline_state(id))
+        });
+        tracing::trace!(target: C3_GATE_TRACE, frame, pipeline = ?self.pipeline,
+            ?pipeline_state, "C3 canopy pipeline unavailable");
+    }
+
+    pub(super) fn regional_upload_gate(
+        &self,
+        device: &RenderDevice,
+        mesh: &RegionalCanopyMesh,
+    ) -> &'static str {
+        let upload = mesh.upload.lock().unwrap();
+        let Some(upload) = upload.as_ref() else { return "host_body" };
+        if self.upload_elapsed >= Self::FRAME_UPLOAD_TIME {
+            "frame_upload_budget"
+        } else if self.budget.pressure() > 0 {
+            "gpu_pressure"
+        } else if upload.bytes.len() as u64 > device.limits().max_buffer_size {
+            "buffer_size"
+        } else {
+            "gpu_reservation"
+        }
+    }
+
+    const FRAME_UPLOAD_TIME: Duration = Duration::from_micros(400);
 
     pub(super) fn pipeline(
         &mut self,
@@ -664,8 +696,7 @@ impl ForestCanopyGeometry {
         }
         // Creation includes the mapped write. Cap repeated uploads by their
         // observed CPU time while guaranteeing progress for one large mesh.
-        const FRAME_UPLOAD_TIME: Duration = Duration::from_micros(400);
-        if self.upload_elapsed >= FRAME_UPLOAD_TIME
+        if self.upload_elapsed >= Self::FRAME_UPLOAD_TIME
             || (!regional && self.legacy_uploaded)
             || self.budget.pressure() > 0
             || bytes.len() as u64 > device.limits().max_buffer_size
