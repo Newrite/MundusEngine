@@ -12,10 +12,14 @@
   The ordinary mesh allocator confirms slices before a product can be offered for
   a render cut. Valid backing can survive view changes and be reauthorized after
   Undo, including reuse when memory admission would reject a new allocation.
-  Under managed pressure, dormant backing is reclaimed before requested or
-  selected backing. Within each group, the cheapest regional tier has
-  retention priority. Reclamation revokes coverage eligibility and retires
-  reservations after the last render reference and the submission fence.
+  Managed pressure reclaims dormant backing before requested or selected
+  backing. Coarse 1024 m backing has retention priority within each group.
+  Pending optional uploads can drain before resident backing is withdrawn.
+  Reclamation revokes coverage eligibility and retires reservations after the
+  last render reference and the submission fence. A denied worker records
+  the GPU and peak host bytes for later admission so a blocked request can
+  wait without rereading or rebuilding its product. Main-world worker polling
+  and asset publication share the regional preparation allowance.
   For native allocator pressure, the stock texture and mesh owners have first
   access to reclamation. The visual owner can then quote exclusive slabs from
   an inactive mesh and recheck their backing before requesting retirement.

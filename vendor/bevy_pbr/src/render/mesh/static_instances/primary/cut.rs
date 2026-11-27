@@ -22,13 +22,103 @@ pub(super) struct Slot {
     pub(super) added: Option<CpuVisibilitySelection>,
     pub(super) promotion_frame: Option<u32>,
     pub(super) preview: Option<StaticMeshPromotionCandidate>,
+    pub(super) successor: Option<RegionalSuccessor>,
     pub(super) packet: StaticMeshPrimaryPacket,
     pub(super) intent: Option<StaticMeshPrimaryIntent>,
     pub(super) residual: CpuVisibilitySelection,
     pub(super) complete: CpuVisibilitySelection,
 }
 
+/// One independently prepared representation of the incumbent's exact cover.
+pub(super) struct RegionalSuccessor {
+    pub(super) intent: StaticMeshPrimaryIntent,
+    pub(super) added: CpuVisibilitySelection,
+    pub(super) removed: CpuVisibilitySelection,
+}
+
 impl StaticMeshPrimaryCut {
+    /// Nominate the current same-coverage successor without changing ownership.
+    /// Common aliases retain their phase and model records while the new ones warm.
+    pub fn request_regional_successor(
+        &mut self,
+        key: StaticMeshCutScope,
+        intent: StaticMeshPrimaryIntent,
+    ) -> bool {
+        use StaticMeshRangeFrontier::Parent;
+        let Some(slot) = self.slots.get_mut(&key) else {
+            return false;
+        };
+        if intent.frontier != Parent
+            || intent.is_planar()
+            || intent.packet.0.authority.withdrawn.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if let Some(staged) = &mut slot.successor
+            && Arc::ptr_eq(&staged.intent.packet.0, &intent.packet.0)
+        {
+            staged.intent = intent;
+            return true;
+        }
+        let old = &slot.packet;
+        let next = &intent.packet;
+        if slot.preview.is_some()
+            || slot.added.is_some()
+            || old.coverage_frame().is_none()
+            || !next.is_authoritative_regional()
+            || next.generation() <= old.generation()
+            || next.0.sources != old.0.sources
+            || !old
+                .regional_coverage(Parent)
+                .zip(next.regional_coverage(Parent))
+                .is_some_and(|(old, next)| old.same_authority(next))
+            || next.0.aliases.iter().any(|id| {
+                self.claimed.get(id).is_some_and(|&owner| owner != key)
+                    || slot.complete.candidates().binary_search(&id.id()).is_ok()
+            })
+            || !next.bind_scope(Some(key))
+        {
+            return false;
+        }
+        fn difference(a: &[MainEntity], b: &[MainEntity]) -> CpuVisibilitySelection {
+            CpuVisibilitySelection::new(
+                a.iter()
+                    .filter(|id| b.binary_search(id).is_err())
+                    .map(|id| id.id()),
+            )
+        }
+        let added = difference(&next.0.aliases, &old.0.aliases);
+        let removed = difference(&old.0.aliases, &next.0.aliases);
+        self.cancel_regional_successor(key);
+        self.claimed
+            .extend(added.candidates().iter().map(|&e| (e.into(), key)));
+        self.slots.get_mut(&key).unwrap().successor = Some(RegionalSuccessor {
+            intent,
+            added,
+            removed,
+        });
+        true
+    }
+
+    pub fn cancel_regional_successor(&mut self, key: StaticMeshCutScope) {
+        if let Some(staged) = self.slots.get_mut(&key).and_then(|s| s.successor.take()) {
+            for &id in staged.added.candidates() {
+                self.claimed.remove(&MainEntity::from(id));
+            }
+        }
+    }
+
+    pub(super) fn commit_regional_successor(&mut self, key: StaticMeshCutScope) {
+        let slot = self.slots.get_mut(&key).unwrap();
+        let staged = slot.successor.take().unwrap();
+        for &id in staged.removed.candidates() {
+            self.claimed.remove(&MainEntity::from(id));
+        }
+        slot.packet.withdraw_steady();
+        slot.packet = staged.intent.packet.clone();
+        slot.intent = Some(staged.intent);
+    }
+
     /// Install a new disjoint footprint or replace its immutable membership.
     /// Replacement covers exactly the previous source roster; a cold independent
     /// generation restarts this footprint in stock overlap. To retain a warm
@@ -122,6 +212,11 @@ impl StaticMeshPrimaryCut {
                 .filter(|id| !packet.0.sources.contains(&MainEntity::from(*id))),
         );
         if let Some(old) = old {
+            if let Some(staged) = &old.successor {
+                for &id in staged.added.candidates() {
+                    self.claimed.remove(&MainEntity::from(id));
+                }
+            }
             if let Some(preview) = &old.preview {
                 preview.retire();
                 for id in preview.aliases() {
@@ -156,6 +251,7 @@ impl StaticMeshPrimaryCut {
             Slot {
                 added: None,
                 preview: None,
+                successor: None,
                 promotion_frame: None,
                 packet,
                 intent: None,
@@ -173,6 +269,7 @@ impl StaticMeshPrimaryCut {
             return false;
         };
         if slot.preview.is_some()
+            || slot.successor.is_some()
             || slot.packet.0.authority.withdrawn.load(Ordering::Acquire)
             || added.candidates().is_empty()
             || added
@@ -211,7 +308,8 @@ impl StaticMeshPrimaryCut {
         aliases: Box<[MainEntity]>,
     ) -> Option<StaticMeshPromotionCandidate> {
         let slot = self.slots.get_mut(&key)?;
-        if !Arc::ptr_eq(&proposal.outgoing().packet.0, &slot.packet.0)
+        if slot.successor.is_some()
+            || !Arc::ptr_eq(&proposal.outgoing().packet.0, &slot.packet.0)
             || slot.packet.0.authority.withdrawn.load(Ordering::Acquire)
             || proposal.delta().iter().any(|d| {
                 slot.residual
@@ -308,6 +406,7 @@ impl StaticMeshPrimaryCut {
     /// camera continues to own their managed marker.
     pub fn detach(&mut self, key: StaticMeshCutScope, selections: &mut CpuVisibilityScopes) {
         self.cancel_promotion(key);
+        self.cancel_regional_successor(key);
         if let Some(old) = self.slots.remove(&key) {
             old.packet.withdraw_steady();
             for &id in old
@@ -342,6 +441,71 @@ impl StaticMeshPrimaryPacket {
 mod tests {
     use super::*;
     use bevy_core_pipeline::core_3d::Opaque3d;
+    #[test]
+    fn staged_regional_cover_replaces_only_equal_current_routing() {
+        use StaticMeshRangeFrontier::Parent;
+        let mut world = World::new();
+        let [a, b, c, stock] =
+            std::array::from_fn::<_, 4, _>(|_| MainEntity::from(world.spawn_empty().id()));
+        let basis = StaticMeshCoverageBasis::new(Box::new([StaticMeshCoverageSlab {
+            identity: [1; 32],
+            rows: core::num::NonZeroU32::new(4).unwrap(),
+        }]))
+        .unwrap();
+        let packet = |serial, aliases: &[MainEntity], end, stocks: &[MainEntity]| {
+            let rows = [StaticMeshCanonicalRows::new(
+                &basis,
+                Box::new([StaticMeshCanonicalRun {
+                    slab: 0,
+                    rows: 0..end,
+                }]),
+            )
+            .unwrap()];
+            StaticMeshPrimaryPacket::new_authoritative_regional(
+                NonZeroU64::new(serial).unwrap(),
+                stocks.iter().copied(),
+                [serial as u8; 32],
+                &rows,
+                &rows,
+                aliases
+                    .iter()
+                    .map(|&representative| StaticMeshRegionalBinding {
+                        representative,
+                        mesh: AssetId::default(),
+                        material: AssetId::default(),
+                        instance_rows: core::num::NonZeroU32::MIN,
+                    }),
+            )
+            .unwrap()
+        };
+        let key = NonZeroU64::MIN;
+        let old = packet(1, &[a, b], 4, &[]);
+        let target = packet(2, &[b, c], 4, &[]);
+        let mut cut = StaticMeshPrimaryCut::default();
+        assert!(cut.install(key, old.clone()));
+        let request = |p| StaticMeshPrimaryIntent::new(p, 1, Parent);
+        assert!(!cut.request_regional_successor(key, request(&target)));
+        old.0.regional_coverage_frame.store(1, Ordering::Release);
+        assert!(!cut.request_regional_successor(key, request(&packet(3, &[c], 3, &[]))));
+        assert!(!cut.request_regional_successor(key, request(&packet(4, &[c], 4, &[stock]))));
+        assert!(cut.request_regional_successor(key, request(&target)));
+        let slot = &cut.slots[&key];
+        let staged = slot.successor.as_ref().unwrap();
+        assert_eq!(staged.added.candidates(), &[c.id()]);
+        assert_eq!(staged.removed.candidates(), &[a.id()]);
+        assert!(Arc::ptr_eq(&slot.packet.0, &old.0));
+        assert!(target.coverage_frame().is_none());
+        cut.cancel_regional_successor(key);
+        assert!(!cut.claimed.contains_key(&c));
+        assert!(cut.request_regional_successor(key, request(&target)));
+        cut.commit_regional_successor(key);
+        assert!(Arc::ptr_eq(&cut.slots[&key].packet.0, &target.0));
+        assert!(old.coverage_frame().is_none());
+        assert!(!cut.claimed.contains_key(&a));
+        assert_eq!(cut.claimed.get(&b), Some(&key));
+        assert_eq!(cut.claimed.get(&c), Some(&key));
+    }
+
     #[test]
     fn disjoint_roots_keep_current_sibling_and_stock_remainder_when_a_candidate_changes() {
         let mut world = World::new();

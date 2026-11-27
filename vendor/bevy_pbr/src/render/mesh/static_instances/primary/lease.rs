@@ -19,6 +19,7 @@ use core::ops::Range;
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RequestStaticMeshPrimary;
 mod promotion;
+mod successor;
 pub use promotion::StaticMeshPromotionStatus;
 
 /// A current main-world request. The caller must reissue it after validating
@@ -26,9 +27,9 @@ pub use promotion::StaticMeshPromotionStatus;
 /// for the current FrameCount. Source residency stays owned during recovery.
 #[derive(Component, Clone)]
 pub struct StaticMeshPrimaryIntent {
-    packet: StaticMeshPrimaryPacket,
+    pub(super) packet: StaticMeshPrimaryPacket,
     frame: u32,
-    frontier: StaticMeshRangeFrontier,
+    pub(super) frontier: StaticMeshRangeFrontier,
     planar: Option<PlanarRequest>,
     motion_support: Option<Arc<StaticMeshStockMotionSupport>>,
 }
@@ -42,6 +43,10 @@ struct PlanarRequest {
 }
 
 impl StaticMeshPrimaryIntent {
+    pub(super) fn is_planar(&self) -> bool {
+        self.planar.is_some()
+    }
+
     pub(super) fn matches_packet(&self, p: &StaticMeshPrimaryPacket) -> bool {
         Arc::ptr_eq(&self.packet.0, &p.0)
     }
@@ -401,7 +406,13 @@ fn propose(
                             ),
                         );
                     }
-                    scopes.set_staged(key, slot.preview.as_ref().map(|p| &p.0.selection));
+                    let staged = slot
+                        .successor
+                        .as_ref()
+                        .filter(|s| valid.is_some() && s.intent.frame == frame.0)
+                        .map(|s| &s.added)
+                        .or_else(|| slot.preview.as_ref().map(|p| &p.0.selection));
+                    scopes.set_staged(key, staged);
                     scopes.set_additional_footprint(key, slot.added.as_ref());
                     scopes.set_footprint(key, &slot.complete);
                     let mut residual = &slot.residual;
@@ -769,7 +780,37 @@ fn guard(main: &mut World, render: &mut World) {
                         .as_ref()
                         .is_none_or(|p| state.confirmed == Some(p.request.link))
                 });
+            let verify_incumbent = scope.is_some_and(|key| {
+                main.get::<StaticMeshPrimaryCut>(eye)
+                    .and_then(|cut| cut.slots.get(&key))
+                    .is_some_and(|slot| slot.successor.is_some())
+            });
+            let incumbent_receipt = verify_incumbent
+                .then(|| state.active.as_ref())
+                .flatten()
+                .and_then(|active| {
+                    if !active.has_visible_bucket() {
+                        return Some(None);
+                    }
+                    render
+                        .get_resource::<StaticMeshInstanceBuffers>()
+                        .is_some_and(|rows| completed(Some(active), &active.proof, rows))
+                        .then_some(Some(active.application_frame))
+                });
             guard_eye(main, render, eye, &intent, omitted, state, substituted);
+            if verify_incumbent {
+                successor::guard(
+                    main,
+                    render,
+                    eye,
+                    scope.unwrap(),
+                    &intent,
+                    state,
+                    incumbent_receipt,
+                );
+            } else {
+                state.successor = None;
+            }
             promotion::guard(
                 main,
                 render,
@@ -1595,6 +1636,7 @@ pub struct StaticMeshPrimarySteady {
 #[derive(Default)]
 struct EyeLease {
     promotion: promotion::PromotionLease,
+    successor: Option<successor::StagedLease>,
     main_eye: Option<Entity>,
     confirmed: Option<crate::PlanarWaterLink>,
     clocks: [ScopeClock; 2],

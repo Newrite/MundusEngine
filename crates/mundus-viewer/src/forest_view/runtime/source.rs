@@ -330,8 +330,15 @@ impl SourceProofs {
         self.ready.retain(|node, proof| {
             matches(node, &proof.slab) && proof.current(stream, tiers.request)
         });
+        let mut stale_packed = BTreeSet::new();
         self.packed.retain(|node, proof| {
-            matches(node, &proof.slab) && proof.current(stream, tiers.request)
+            if !matches(node, &proof.slab) {
+                return false;
+            }
+            if proof.current(stream, tiers.request) {
+                return true;
+            }
+            proof.partition.source_is_current(stream, tiers.request) && stale_packed.insert(*node)
         });
         for build in &mut self.building {
             if build
@@ -364,7 +371,8 @@ impl SourceProofs {
                     self.building[1].as_ref().map(|job| job.node).or_else(|| {
                         installed.keys().chain(packed).copied().find(|&node| {
                             !self.ready.contains_key(&node)
-                                && !self.packed.contains_key(&node)
+                                && (!self.packed.contains_key(&node)
+                                    || stale_packed.contains(&node))
                                 && !self.paused.contains_key(&(node, true))
                         })
                     })
@@ -394,7 +402,9 @@ impl SourceProofs {
                 }
                 let progress = match self.step(is_packed, tiers, stream, now) {
                     SourceProgress::Prepared(proof) if is_packed => {
-                        self.publish(proof, stream);
+                        if self.publish(proof, stream) {
+                            stale_packed.remove(&node);
+                        }
                         SourceProgress::Advanced(node)
                     }
                     progress => progress,
@@ -411,9 +421,10 @@ impl SourceProofs {
             return progress;
         }
         if requested.iter().all(|node| self.ready.contains_key(node))
-            && packed
-                .iter()
-                .all(|node| self.ready.contains_key(node) || self.packed.contains_key(node))
+            && packed.iter().all(|node| {
+                self.ready.contains_key(node)
+                    || (self.packed.contains_key(node) && !stale_packed.contains(node))
+            })
         {
             SourceProgress::Complete
         } else {
@@ -465,8 +476,8 @@ impl SourceProofs {
                                 && report.census.whole_draws != 0)))
                         .then(|| CompletedProof {
                             slab,
+                            retained_bytes: partition.unreserved_bytes() as u64,
                             partition,
-                            retained_bytes: report.census.retained_bytes as u64,
                             packed: is_packed,
                         })
                 });
@@ -521,11 +532,14 @@ impl SourceProofs {
                 tiers.max_rows,
             )
         };
-        let Ok(build) = build else {
+        let Ok(mut build) = build else {
             self.gate(node, SourceGate::Invalid);
             self.pause(node, is_packed, now);
             return false;
         };
+        if is_packed && let Some(previous) = self.packed.get(&node) {
+            build = build.reuse_packed_routing(previous.partition.clone());
+        }
         self.building[usize::from(is_packed)] = Some(SourceBuild {
             node,
             slab: slab.clone(),
@@ -800,6 +814,15 @@ pub(super) struct SourceRoster {
 }
 
 impl SourceRoster {
+    pub(super) fn complete_packed_cells(&self) -> impl Iterator<Item = HlodNode> + '_ {
+        self.sections.iter().filter_map(|section| {
+            let partition = &section.proof.partition;
+            (section.coverage == ForestSourceCoverage::Parent
+                && partition.covers_complete_packed_cell())
+            .then_some(partition.parent)
+        })
+    }
+
     pub(super) fn stock_ready_for_view(
         &self,
         stream: &Stream,

@@ -29,6 +29,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_uncovered(true)
+    }
+
+    fn with_uncovered(uncovered: bool) -> Self {
         let (loose, mut app, space) =
             cooked_viewer_placements("sculpture-east", None, |scene, template| {
                 let obelisk = scene
@@ -50,7 +54,9 @@ impl Fixture {
                     },
                     ..row.clone()
                 })
-                .into()
+                .into_iter()
+                .filter(|row| uncovered || row.id != "uncovered")
+                .collect()
             });
         let pack = tempfile::tempdir().unwrap();
         let output = pack.path().join("pack");
@@ -214,6 +220,7 @@ fn packed_stock_reconciles_before_mesh_binding_and_keeps_logical_authority() {
     assert_eq!(absent.census.selected_rows, 3);
     let absent = absent.partition.unwrap();
     assert!(absent.is_packed_stock());
+    assert!(!absent.covers_complete_packed_cell());
     assert!(!absent.packed_stock_complete());
     assert!(absent.stock_is_current(fixture.stream(), REQUEST));
     assert_eq!(
@@ -253,6 +260,72 @@ fn packed_stock_reconciles_before_mesh_binding_and_keeps_logical_authority() {
             .unwrap()
             .all(|draw| draw.mesh.is_none())
     );
+
+    let stock = Arc::new(stock);
+    let mut renewal = build(&fixture, AUTHORITY, &fixture.bases)
+        .unwrap()
+        .reuse_packed_routing(stock.clone());
+    assert_eq!(
+        renewal.advance(fixture.stream(), REQUEST, 0).unwrap(),
+        ForestSourceStep::Ready,
+    );
+    let renewed = renewal.finish(fixture.stream(), REQUEST).unwrap();
+    assert_eq!(renewed.census.whole_rows, 3);
+    assert!(renewed.partition.unwrap().packed_stock_complete());
+
+    fixture
+        .app
+        .world_mut()
+        .resource_mut::<Stream>()
+        .resident
+        .get_mut(&fixture.source.space().id)
+        .unwrap()
+        .pages
+        .as_mut()
+        .unwrap()
+        .resident
+        .remove(&fixture.page)
+        .unwrap();
+    fixture.publish();
+    let mut relocated = build(&fixture, AUTHORITY, &fixture.bases)
+        .unwrap()
+        .reuse_packed_routing(stock);
+    assert_eq!(
+        relocated.advance(fixture.stream(), REQUEST, 0).unwrap(),
+        ForestSourceStep::NeedsRows(4),
+    );
+}
+
+#[test]
+fn packed_cell_membership_is_complete_before_any_stock_is_published() {
+    let mut fixture = Fixture::with_uncovered(false);
+    {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        stream.static_mesh_batch_deferred = true;
+        stream.configure_forest_leaf_batches(&fixture.source, fixture.bases.clone());
+    }
+    let mut build = fixture
+        .stream()
+        .begin_packed_forest_stock(
+            ForestSourceInput {
+                source: &fixture.source,
+                authority: AUTHORITY,
+                request: REQUEST,
+                bases: &fixture.bases,
+            },
+            fixture.packet(&fixture.bases),
+            3,
+        )
+        .unwrap();
+    assert_eq!(
+        build.advance(fixture.stream(), REQUEST, 0).unwrap(),
+        ForestSourceStep::Ready
+    );
+    let mut report = build.finish(fixture.stream(), REQUEST).unwrap();
+    assert_eq!(report.census.unpublished_rows, 3);
+    let partition = report.partition.take().unwrap();
+    assert!(partition.covers_complete_packed_cell());
+    assert!(!partition.packed_stock_complete());
 }
 
 #[test]

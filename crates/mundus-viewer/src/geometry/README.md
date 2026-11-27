@@ -15,8 +15,13 @@ footprints are hidden. Stock casters can step down when their radial footprint
 comfortably fits a coarser tier. A shadow view with its own LOD selector also
 sees retained source tiers. Current color demand selects at full speed when the
 draw returns, and a retired tier is removed from eligible bindings. A binding
-pass shares the current tier choices by mesh slot across placement pages. A
-recovered cut gathers fresh choices before it binds the original draws.
+pass shares the current tier choices by mesh slot across placement pages.
+Demand changes, mesh publication, withdrawal and authored mesh edits
+refresh only the affected slot signatures. Binding still visits resident
+pages to check view compatibility and replay retained detail offers.
+When shared bindings invalidate a scoped forest standby late in the update,
+the released main pages restore ordinary bindings before extraction and
+replace their detail offers. Reflection demand can recover independently.
 
 Material-bearing tiers select confirmed geometry and a prepared surface as
 one pair. Packed draw groups share a material profile when their authored

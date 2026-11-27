@@ -229,7 +229,7 @@ impl MeshStream {
             self.retire(loaded, discard);
             return;
         }
-        self.mark_full_detail_change(r.tier);
+        self.note_stock_residency_change(r.tier);
         let id = loaded.mesh.id();
         loaded.allocation.owner = Owner::Visible;
         let paired = self.shadow.paired_indices.remove(&id);
@@ -597,6 +597,7 @@ impl MeshStream {
     pub(super) fn insert_retained(&mut self, loaded: Loaded) {
         let r = loaded.allocation;
         let slot = r.tier.slot;
+        self.binding_changes.insert(slot);
         self.retained_bytes += r.bytes;
         let previous = self.retained.insert(
             slot,
@@ -613,6 +614,7 @@ impl MeshStream {
     fn take_retained(&mut self, slot: usize) -> Loaded {
         let RetainedDetail { loaded, since } =
             self.retained.remove(&slot).expect("retained detail");
+        self.binding_changes.insert(slot);
         self.retained_bytes -= loaded.allocation.bytes;
         self.retained_reclaim.oldest.remove(&(since, slot));
         self.retained_dirty.remove(&slot);
@@ -689,7 +691,7 @@ impl MeshStream {
         let tier = r.tier;
         let id = next.mesh.id();
         let old = self.active(tier.slot).map(|l| l.allocation.tier);
-        self.mark_full_detail_change(tier);
+        self.note_stock_residency_change(tier);
         self.live.insert(tier, next);
         if let Some(event) = transfer {
             self.note(event, tier, Some(r), Some(id), 0, None);

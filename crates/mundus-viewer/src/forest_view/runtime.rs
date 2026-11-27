@@ -139,6 +139,48 @@ impl ForestRuntime {
     pub(crate) fn active_cuts(&self) -> impl Iterator<Item = &ActiveForestCut> {
         self.active.values()
     }
+
+    /// A view can omit ordinary page work only where a current renderer grant
+    /// covers every packed source row with a regional model.
+    pub(crate) fn complete_regional_cells(
+        &self,
+        eye: Entity,
+        room: Entity,
+        stream: &Stream,
+    ) -> BTreeSet<[i128; 2]> {
+        self.active
+            .values()
+            .filter(|active| {
+                let scope = active.cut.scope();
+                scope.eye == eye
+                    && scope.tier.room == room
+                    && !active.stock_needed
+                    && active.packet.is_authoritative_regional()
+                    && active.coverage_frame().is_some()
+                    && active.cut.roster.complete_packed_cells().next().is_some()
+                    && active.cut.current_source(stream)
+            })
+            .flat_map(|active| {
+                active
+                    .cut
+                    .roster
+                    .complete_packed_cells()
+                    .filter(|&cell| {
+                        let parent = cell.parent();
+                        let root = parent.and_then(HlodNode::parent);
+                        active.cut.aliases.iter().any(|model| {
+                            (model.node == cell
+                                || Some(model.node) == parent
+                                || Some(model.node) == root)
+                                && model
+                                    .regional_product()
+                                    .is_some_and(|product| product.current())
+                        })
+                    })
+                    .map(HlodNode::xz)
+            })
+            .collect()
+    }
     /// Current regional nodes with renderer-validated coverage for this eye.
     pub(crate) fn submitted_regional_nodes(
         &self,
@@ -621,12 +663,15 @@ impl PreparedCut {
     }
 
     pub(crate) fn current(&self, stream: &Stream) -> bool {
+        self.current_source(stream) && self.roster.current(stream, self.scope().tier.request)
+    }
+
+    fn current_source(&self, stream: &Stream) -> bool {
         let Some(source) = self.source.upgrade() else {
             return false;
         };
         let scope = self.scope().tier;
         stream.forest_coverage_source_current(scope.room, &source, scope.authority, scope.request)
-            && self.roster.current(stream, scope.request)
     }
 
     fn source_sections(

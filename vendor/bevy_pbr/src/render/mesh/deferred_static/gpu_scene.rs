@@ -16,7 +16,9 @@ use bevy_render::{
 };
 use bytemuck::{Pod, Zeroable};
 
+mod active_jobs;
 mod startup;
+use active_jobs::ActiveJobs;
 pub use startup::{
     PrepareStaticColorGpuScene, StaticColorCoverage, StaticColorRequirement, static_color_lods_confirmed,
 };
@@ -29,7 +31,8 @@ const ROW_LOCATION: u32 = 8;
 const VISIBLE_ROW_BYTES: u64 = 3 * size_of::<u32>() as u64;
 const WORKGROUP_SIZE: u32 = 64;
 const ARG_BYTES: u64 = size_of::<DrawIndexedIndirectArgs>() as u64;
-const COUNT_BYTES: u64 = 5 * size_of::<u32>() as u64;
+const ACTIVE_JOB_BYTES: u64 = size_of::<u32>() as u64;
+const COUNT_BYTES: u64 = 5 * ACTIVE_JOB_BYTES;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -102,8 +105,7 @@ struct Run {
     jobs: Vec<CullJob>,
     holes: Vec<u32>,
     changed: Vec<u32>,
-    visibility: Vec<u32>,
-    changed_visibility: Option<core::ops::Range<usize>>,
+    active_jobs: Option<ActiveJobs>,
     gpu: Option<RunGpu>,
     active: bool,
     direct_ready: bool,
@@ -372,7 +374,7 @@ fn initialize(
         return;
     }
     use bevy_render::render_resource::binding_types::{
-        storage_buffer, storage_buffer_read_only, storage_buffer_read_only_sized,
+        storage_buffer_read_only, storage_buffer_read_only_sized,
         storage_buffer_sized, uniform_buffer,
     };
     let statistics =
@@ -390,7 +392,10 @@ fn initialize(
                     ),
                     storage_buffer_sized(false, core::num::NonZeroU64::new(ARG_BYTES)),
                     storage_buffer_sized(false, core::num::NonZeroU64::new(VISIBLE_ROW_BYTES)),
-                    storage_buffer::<u32>(false),
+                    storage_buffer_sized(
+                        false,
+                        core::num::NonZeroU64::new(COUNT_BYTES + ACTIVE_JOB_BYTES),
+                    ),
                     uniform_buffer::<ViewUniform>(true),
                 ),
             ),
@@ -1019,8 +1024,7 @@ impl Run {
             jobs: Vec::new(),
             holes: Vec::new(),
             changed: Vec::new(),
-            visibility: Vec::new(),
-            changed_visibility: None,
+            active_jobs: candidate.key.pipeline.map(|_| ActiveJobs::default()),
             gpu: None,
             active: false,
             direct_ready: false,
@@ -1036,18 +1040,8 @@ impl Run {
     }
 
     fn set_visibility(&mut self, index: u32, visible: bool) {
-        let word = index as usize / u32::BITS as usize;
-        if self.visibility.len() <= word {
-            self.visibility.resize(word + 1, 0);
-        }
-        let mask = 1 << (index % u32::BITS);
-        let old = self.visibility[word];
-        let new = if visible { old | mask } else { old & !mask };
-        if old != new {
-            self.visibility[word] = new;
-            let changed = self.changed_visibility.get_or_insert(word..word + 1);
-            changed.start = changed.start.min(word);
-            changed.end = changed.end.max(word + 1);
+        if let Some(jobs) = &mut self.active_jobs {
+            jobs.set(index, visible);
         }
     }
 
@@ -1085,7 +1079,7 @@ impl RunGpu {
             return None;
         }
         let capacity = jobs.next_power_of_two().min(limit);
-        let count_bytes = COUNT_BYTES + u64::from(capacity.div_ceil(u32::BITS)) * 4;
+        let count_bytes = COUNT_BYTES + u64::from(capacity) * ACTIVE_JOB_BYTES;
         let bytes = u64::from(capacity) * (job_bytes + ARG_BYTES) + count_bytes;
         let mut reservation = budget.reserve(bytes)?;
         reservation.begin_allocation();
@@ -1103,7 +1097,7 @@ impl RunGpu {
         );
         let counts = buffer(
             device,
-            "static scene draw counts and visibility",
+            "static scene draw counts and active jobs",
             count_bytes,
             BufferUsages::STORAGE
                 | BufferUsages::INDIRECT
@@ -1201,8 +1195,8 @@ impl ViewScene {
         let mut pages_in_use = HashSet::<BufferId>::default();
         let allocator = world.resource::<MeshAllocator>();
         let (mut jobs, mut uploaded, mut runs, mut bytes) = (0, 0, 0, 0);
-        let mut dispatched_jobs = 0;
-        let (mut visibility_words, mut changed_jobs) = (0, 0);
+        let (mut dispatched_jobs, mut job_slots) = (0, 0);
+        let (mut uploaded_active_jobs, mut changed_jobs) = (0, 0);
         for phase in &mut self.phases {
             for (key, run) in &mut phase.runs {
                 pages_in_use.insert(key.page);
@@ -1307,33 +1301,40 @@ impl ViewScene {
                     }
                 }
                 run.changed.clear();
-                let changed_visibility = run.changed_visibility.take();
-                if let Some(words) = if grow {
-                    Some(0..run.visibility.len())
-                } else {
-                    changed_visibility
-                } {
+                let active_jobs = run.active_jobs.as_mut().expect("indirect run has a dispatch list");
+                debug_assert_eq!(active_jobs.slots().len(), run.members.len());
+                uploaded_active_jobs += active_jobs.write_ranges(grow, |start, slots| {
                     queue.write_buffer(
                         &gpu.counts,
-                        COUNT_BYTES + words.start as u64 * 4,
-                        bytemuck::cast_slice(&run.visibility[words.clone()]),
+                        COUNT_BYTES + start as u64 * ACTIVE_JOB_BYTES,
+                        bytemuck::cast_slice(slots),
                     );
-                    visibility_words += words.len();
-                }
+                });
                 run.active = true;
                 runs += 1;
                 jobs += run.members.len();
-                dispatched_jobs += run.jobs.len();
+                dispatched_jobs += active_jobs.slots().len();
+                job_slots += run.jobs.len();
                 bytes += gpu.bytes;
             }
         }
         self.rows.retain(|id, _| pages_in_use.contains(id));
         self.indirect_runs = runs;
         if runs != 0 {
-            bytes += self.rows.values().map(|row| row.buffer.size()).sum::<u64>();
-            tracing::debug!(target: "bevy_core_pipeline::gbuffer_work",
-                jobs, dispatched_jobs, changed_jobs, uploaded_jobs = uploaded, visibility_words, runs, bytes,
-                "static GPU scene commands");
+            if statistics {
+                bytes += self.rows.values().map(|row| row.buffer.size()).sum::<u64>();
+                let (allocated_job_slots, resident_run_bytes) = self.phases.iter()
+                    .flat_map(|phase| phase.runs.values())
+                    .filter_map(|run| run.gpu.as_ref())
+                    .fold((0u64, 0u64), |(slots, bytes), gpu| {
+                        (slots + u64::from(gpu.capacity), bytes + gpu.bytes)
+                    });
+                let frame = world.resource::<FrameCount>().0;
+                tracing::debug!(target: "bevy_core_pipeline::gbuffer_work",
+                    frame, ?eye, jobs, dispatched_jobs, job_slots, allocated_job_slots,
+                    changed_jobs, uploaded_jobs = uploaded, uploaded_active_jobs, runs, bytes, resident_run_bytes,
+                    "static GPU scene commands");
+            }
             self.active = true;
         }
     }
@@ -1391,9 +1392,10 @@ pub(super) fn encode(world: &World, eye: Entity, context: &mut RenderContext) {
             gpu.bind_group.as_ref().expect("active run binding"),
             &[view.view_offset],
         );
-        for start in (0..run.jobs.len()).step_by(max_dispatch) {
+        let length = run.active_jobs.as_ref().expect("active run has a dispatch list").slots().len();
+        for start in (0..length).step_by(max_dispatch) {
             pass.set_immediates(0, bytemuck::bytes_of(&(start as u32)));
-            pass.dispatch_workgroups((run.jobs.len() - start).min(max_dispatch) as u32, 1, 1);
+            pass.dispatch_workgroups((length - start).min(max_dispatch) as u32, 1, 1);
         }
     }
     span.end(&mut pass);

@@ -30,8 +30,15 @@ Refinement requests ordinary stock while the incumbent still covers the view.
 An excessively coarse visible incumbent can release to ready stock while a
 finer regional candidate is pending, including between discovery windows.
 An independently ready subtree can change tier while an unresolved sibling
-retains its current coverage. Stock handover tests covered source bounds
-before checking physical pages and draws for the visible portions of the cut.
+retains its current coverage. When two authoritative regional frontiers cover
+the same canonical intervals and physical stock roster, the renderer stages
+the successor independently. Its aliases can prepare deferred phase and model
+bindings while the incumbent emits. The extraction guard rechecks the current
+intent and physical backing, transfers coverage and repairs only outgoing
+alias visibility. Shared aliases and stock routing survive the transfer.
+The application adopts the renderer receipt before the next demand update.
+Coverage changes that expose ordinary draws still use stock handover and check
+visible source bounds before requiring page and draw readiness.
 Only main-eye deferred color and its represented prepass phases participate in
 the compact cut. Shadow and reflection views keep their own eligibility.
 

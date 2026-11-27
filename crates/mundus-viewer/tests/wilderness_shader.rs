@@ -1,4 +1,4 @@
-//! Exercise streamed terrain and grass shaders without opening a device or a window.
+//! Exercise renderer shaders without opening a device or a window.
 use std::{collections::HashMap, fs, path::Path};
 
 use bevy::{
@@ -79,6 +79,49 @@ fn atmosphere_diffuse_sh_stages_link_and_validate_without_a_device() {
             .unwrap();
         assert_eq!(stage.stage, naga::ShaderStage::Compute);
         assert_eq!(stage.workgroup_size, size);
+    }
+}
+
+#[test]
+fn static_gpu_scene_cull_links_with_compact_dispatch_and_optional_statistics() {
+    let (mut cache, ids) = shaders();
+    let id = ids["embedded://bevy_pbr/render/mesh/deferred_static/static_gpu_scene.wesl"];
+    for (pipeline, statistics) in [false, true].into_iter().enumerate() {
+        let defs: Vec<ShaderDefVal> = statistics
+            .then(|| "STATIC_SCENE_STATISTICS".into())
+            .into_iter()
+            .collect();
+        let source = cache
+            .get(pipeline, id, &defs)
+            .expect("linked static culling shader");
+        let module = validate("static GPU scene culling", &source);
+        let [entry] = module.entry_points.as_slice() else {
+            panic!("expected one cull dispatch");
+        };
+        assert_eq!(entry.name, "cull");
+        assert_eq!(entry.stage, naga::ShaderStage::Compute);
+        assert_eq!(entry.workgroup_size, [64, 1, 1]);
+        let counts = module
+            .global_variables
+            .iter()
+            .find_map(|(_, variable)| {
+                let binding = variable.binding.as_ref()?;
+                (binding.group == 0 && binding.binding == 4).then_some(variable.ty)
+            })
+            .expect("expected the counts and active job storage binding");
+        let naga::TypeInner::Struct { members, .. } = &module.types[counts].inner else {
+            panic!("expected a count header and active job slots");
+        };
+        let active = members.last().expect("expected the active job slots");
+        assert_eq!(active.offset, 20);
+        assert!(matches!(
+            &module.types[active.ty].inner,
+            naga::TypeInner::Array {
+                size: naga::ArraySize::Dynamic,
+                stride: 4,
+                ..
+            }
+        ));
     }
 }
 

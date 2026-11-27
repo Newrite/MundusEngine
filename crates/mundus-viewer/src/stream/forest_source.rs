@@ -277,7 +277,6 @@ fn current_packet_shards<'a>(
 struct PacketRow {
     row: usize,
     child: usize,
-    seen: bool,
 }
 
 struct SourceShard {
@@ -295,10 +294,12 @@ pub(crate) struct ForestSourcePartitionBuild {
     shards: Vec<SourceShard>,
     pages: Vec<ForestSourcePage>,
     rows: Option<Vec<PacketRow>>,
+    seen: Vec<bool>,
     matched_rows: usize,
     retain_canonical_rows: bool,
     editor: bool,
     packed_bases: Option<Arc<GroupPlacementBases>>,
+    previous: Option<Arc<ForestSourcePartition>>,
 }
 
 impl Stream {
@@ -478,15 +479,31 @@ impl Stream {
             shards,
             pages: Vec::new(),
             rows,
+            seen: Vec::new(),
             matched_rows: 0,
             retain_canonical_rows: false,
             editor,
             packed_bases,
+            previous: None,
         })
     }
 }
 
 impl ForestSourcePartitionBuild {
+    pub(crate) fn reuse_packed_routing(mut self, previous: Arc<ForestSourcePartition>) -> Self {
+        if self.packed_bases.is_some()
+            && previous.is_packed_stock()
+            && previous.canonical_rows
+            && previous.packet.as_ptr() == Arc::as_ptr(&self.packet)
+            && previous.owner.room == self.owner.room
+            && previous.owner.room_revision == self.owner.room_revision
+            && previous.owner.authority == self.owner.authority
+        {
+            self.previous = Some(previous);
+        }
+        self
+    }
+
     /// Retain range endpoints during the existing record/pose reconciliation.
     pub(crate) fn with_canonical_rows(mut self) -> Self {
         self.retain_canonical_rows = true;
@@ -523,16 +540,55 @@ impl ForestSourcePartitionBuild {
                 partition: None,
             });
         };
+        let started = Instant::now();
+        let previous = self
+            .previous
+            .as_ref()
+            .and_then(|previous| previous.pages.get(self.pages.len()))
+            .filter(|old| old.id == shard.id && old.root == Some(page.draws.root));
+        if let Some(previous) = previous {
+            self.seen.resize(self.packet.members().len(), false);
+            let mut whole_rows = 0;
+            if let Some(partition) = &previous.partition {
+                for run in partition
+                    .canonical
+                    .as_deref()
+                    .ok_or("packed page routing lacks canonical rows")?
+                    .iter()
+                    .flat_map(|draw| &draw.rows)
+                {
+                    let span = &mut self.seen[run.start as usize..run.end as usize];
+                    if span.contains(&true) {
+                        return Err("forest packed pages repeat a canonical row".into());
+                    }
+                    span.fill(true);
+                    whole_rows += span.len();
+                }
+            }
+            let whole_draws = previous
+                .partition
+                .as_ref()
+                .map_or(0, |part| part.replaced.len());
+            self.matched_rows += whole_rows;
+            self.census.whole_rows += whole_rows;
+            self.census.whole_draws += whole_draws;
+            self.census.uncovered_rows += shard.rows - whole_rows;
+            self.census.uncovered_draws += page.draws.assets.len() - whole_draws;
+            self.pages.push(previous.clone());
+            self.census.pages += 1;
+            self.census.build_time += started.elapsed();
+            return Ok(self.progress());
+        }
         if shard.rows > row_allowance {
             return Ok(ForestSourceStep::NeedsRows(shard.rows));
         }
-        let started = Instant::now();
+        self.seen.resize(self.packet.members().len(), false);
         if self.rows.is_none() {
             self.rows = Some(packet_rows(&self.packet)?);
         }
         let rows = self
             .rows
-            .as_mut()
+            .as_ref()
             .expect("classified packet has a row index");
         let draws = &page.draws;
         if draws.index.len() != shard.rows {
@@ -554,6 +610,7 @@ impl ForestSourcePartitionBuild {
             let member = match_member(
                 &self.packet,
                 rows,
+                &mut self.seen,
                 &self.bases,
                 &row.record,
                 &mut self.matched_rows,
@@ -587,9 +644,17 @@ impl ForestSourcePartitionBuild {
             let canonical = canonical
                 .map(|rows| canonical_draw_ranges(rows, &replaced, &by_draw))
                 .transpose()?;
-            Some(partition_page(
+            let mut partition = partition_page(
                 draws, selected, replaced, residual, &buckets, canonical, false,
-            ))
+            );
+            if self.packed_bases.is_some() {
+                partition.reservation = Some(
+                    stream
+                        .retain_forest_host(partition.retained_bytes() as u64)
+                        .ok_or("packed page routing exceeds the host residency grant")?,
+                );
+            }
+            Some(Arc::new(partition))
         } else {
             None
         };
@@ -600,11 +665,15 @@ impl ForestSourcePartitionBuild {
         });
         self.census.pages += 1;
         self.census.build_time += started.elapsed();
-        Ok(if self.pages.len() == self.shards.len() {
+        Ok(self.progress())
+    }
+
+    fn progress(&self) -> ForestSourceStep {
+        if self.pages.len() == self.shards.len() {
             ForestSourceStep::Ready
         } else {
             ForestSourceStep::More
-        })
+        }
     }
 
     /// Every shard must either have exact current stock or, in packed mode, be unpublished.
@@ -636,6 +705,8 @@ impl ForestSourcePartitionBuild {
             parent: self.packet.parent(),
             identity: identity(&self.packet),
             coverage: self.coverage,
+            complete_packed_cell: self.packed_bases.is_some()
+                && census.selected_rows == census.source_rows,
             pages: self.pages.into_boxed_slice(),
             canonical_rows: self.retain_canonical_rows,
             packed_bases: self.packed_bases,
@@ -662,7 +733,6 @@ fn packet_rows(packet: &NodePacket) -> Result<Vec<PacketRow>, String> {
             rows.extend(span.rows.clone().map(|row| PacketRow {
                 row: row as usize,
                 child,
-                seen: false,
             }));
         }
     }
@@ -679,7 +749,8 @@ fn packet_rows(packet: &NodePacket) -> Result<Vec<PacketRow>, String> {
 
 fn match_member(
     packet: &NodePacket,
-    rows: &mut [PacketRow],
+    rows: &[PacketRow],
+    seen: &mut [bool],
     bases: &GroupPlacementBases,
     placement: &Placement,
     matched_rows: &mut usize,
@@ -690,17 +761,19 @@ fn match_member(
     let found = rows
         .binary_search_by(|row| packet.members()[row.row].id.cmp(&placement.id))
         .map_err(|_| format!("forest packet omits source placement {}", placement.id))?;
-    let row = &mut rows[found];
+    let row = &rows[found];
     let member = &packet.members()[row.row];
     let base = &packet.bases()[member.base as usize];
-    if row.seen || base.id != placement.base || !same_pose(packet.poses()[row.row], placement.pose)
+    if seen[row.row]
+        || base.id != placement.base
+        || !same_pose(packet.poses()[row.row], placement.pose)
     {
         return Err(format!(
             "forest packet disagrees with source placement {}",
             placement.id
         ));
     }
-    row.seen = true;
+    seen[row.row] = true;
     *matched_rows += 1;
     Ok(Some((row.child, base.bucket as usize, row.row as u32)))
 }
@@ -878,6 +951,7 @@ fn partition_page(
             index,
             groups,
         },
+        reservation: None,
     }
 }
 
@@ -974,16 +1048,42 @@ fn page_projection_peak(draws: &PlacementDraws) -> Option<usize> {
         .checked_add(grouped.checked_mul(2 * size_of::<usize>())?)
 }
 
+#[derive(Clone)]
 struct ForestSourcePage {
     id: PlacementPageId,
     root: Option<Entity>,
-    partition: Option<PagePartition>,
+    partition: Option<Arc<PagePartition>>,
 }
 
 struct PagePartition {
     replaced: Box<[(usize, usize)]>,
     canonical: Option<Box<[CanonicalDrawRanges]>>,
     residual: ForestPageResidual,
+    reservation: Option<crate::memory::Lease>,
+}
+
+impl PagePartition {
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + 2 * size_of::<usize>()
+            + std::mem::size_of_val(self.replaced.as_ref())
+            + self.canonical.as_deref().map_or(0, |draws| {
+                std::mem::size_of_val(draws)
+                    + draws
+                        .iter()
+                        .map(|draw| std::mem::size_of_val(draw.rows.as_ref()))
+                        .sum::<usize>()
+            })
+            + (self.residual.ordinals.len() + self.residual.draws.len()) * size_of::<usize>()
+            + std::mem::size_of_val(self.residual.groups.as_ref())
+            + self
+                .residual
+                .groups
+                .iter()
+                .map(|(_, group)| std::mem::size_of_val(group.draws.as_ref()))
+                .sum::<usize>()
+            + self.residual.index.retained_bytes()
+    }
 }
 
 struct CanonicalDrawRanges {
@@ -1031,6 +1131,7 @@ pub(crate) struct ForestSourcePartition {
     pub parent: HlodNode,
     pub identity: NodePacketIdentity,
     pub coverage: ForestSourceCoverage,
+    complete_packed_cell: bool,
     pages: Box<[ForestSourcePage]>,
     canonical_rows: bool,
     packed_bases: Option<Arc<GroupPlacementBases>>,
@@ -1099,7 +1200,9 @@ impl ForestSourcePartition {
             .filter(|page| page.partition.is_some())
             .try_fold(base, |bytes, page| {
                 let draws = &published.resident.get(&page.id)?.draws;
-                bytes.checked_add(page_projection_peak(draws)?)
+                bytes
+                    .checked_add(page_projection_peak(draws)?)?
+                    .checked_add(size_of::<PagePartition>() + 2 * size_of::<usize>())
             })?;
         u64::try_from(bytes).ok()
     }
@@ -1116,7 +1219,7 @@ impl ForestSourcePartition {
             let partition = match &page.partition {
                 Some(proof) => {
                     let draws = &published.resident.get(&page.id)?.draws;
-                    project_page(draws, packet, proof, coverage)?
+                    project_page(draws, packet, proof, coverage)?.map(Arc::new)
                 }
                 None => None,
             };
@@ -1136,6 +1239,7 @@ impl ForestSourcePartition {
             parent: self.parent,
             identity: self.identity,
             coverage,
+            complete_packed_cell: false,
             pages: pages.into_boxed_slice(),
             canonical_rows: false,
             packed_bases: self.packed_bases.clone(),
@@ -1210,6 +1314,12 @@ impl ForestSourcePartition {
 
     pub(crate) fn is_packed_stock(&self) -> bool {
         self.packed_bases.is_some()
+    }
+
+    /// A checked packet's unique members exhaust all current shard records in
+    /// this cell. This fact depends on the packed winner, never on draw rows.
+    pub(crate) fn covers_complete_packed_cell(&self) -> bool {
+        self.complete_packed_cell
     }
 
     pub(crate) fn packed_stock_complete(&self) -> bool {
@@ -1478,32 +1588,25 @@ impl ForestSourcePartition {
     }
 
     fn retained_bytes(&self) -> usize {
+        self.unreserved_bytes()
+            + self
+                .pages
+                .iter()
+                .filter_map(|page| page.partition.as_ref())
+                .filter(|partition| partition.reservation.is_some())
+                .map(|partition| partition.retained_bytes())
+                .sum::<usize>()
+    }
+
+    pub(crate) fn unreserved_bytes(&self) -> usize {
         self.owner.space.capacity()
             + self.pages.len() * size_of::<ForestSourcePage>()
             + self
                 .pages
                 .iter()
                 .filter_map(|page| page.partition.as_ref())
-                .map(|part| {
-                    part.replaced.len() * size_of::<(usize, usize)>()
-                        + part.canonical.as_ref().map_or(0, |draws| {
-                            draws.len() * size_of::<CanonicalDrawRanges>()
-                                + draws
-                                    .iter()
-                                    .map(|draw| draw.rows.len() * size_of::<Range<u32>>())
-                                    .sum::<usize>()
-                        })
-                        + (part.residual.ordinals.len() + part.residual.draws.len())
-                            * size_of::<usize>()
-                        + part.residual.groups.len() * size_of::<(usize, ForestResidualGroup)>()
-                        + part
-                            .residual
-                            .groups
-                            .iter()
-                            .map(|(_, group)| group.draws.len() * size_of::<usize>())
-                            .sum::<usize>()
-                        + part.residual.index.retained_bytes()
-                })
+                .filter(|part| part.reservation.is_none())
+                .map(|part| part.retained_bytes())
                 .sum::<usize>()
     }
 }

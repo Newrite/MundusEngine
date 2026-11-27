@@ -11,6 +11,14 @@ For source draws currently covered by an authoritative regional cut, the main
 view accepts the cut's color readiness alongside the ordinary backing and
 independent shadow checks.
 
+A renderer-granted regional model can satisfy the primary eye before page
+reads when the authenticated packet accounts for every authored record in
+the packed cell. This uses the existing packet and shard identities. Pages
+with unaccounted records, independent shadow or reflected demand, and
+pages needed by the editor, same-space portals or ray environment retain
+ordinary admission. Withdrawing a grant returns the page to ordinary
+demand if the eye still requires it.
+
 Editor pose edits keep authored page membership and picking ordinals stable.
 The worker reuses the live draw layout for moves within a forest leaf. Moving
 a forest placement across a 128 m leaf boundary rebuilds the affected authored
@@ -25,3 +33,39 @@ replacing that page's draw set.
   ray can reach the receiver volume.
 - [shadow_visibility.rs](shadow_visibility.rs) publishes page caster
   visibility for directional and local shadow lanes.
+
+## Demand and work receipts
+
+For a targeted diagnostic run of the ordinary viewer, set
+`MUNDUS_PLACEMENT_PAGE_RECEIPTS=1` and add
+`mundus_viewer::placement_page_receipts=debug` to `RUST_LOG`. Use the same
+pack mounts, camera route and quality config in both arms. Run presentation
+timing with the receipts disabled.
+
+A room generation and placement page address identify cut changes. A page has
+one demand record with a combined reason mask and one ticket per dispatched
+attempt. An address may receive a new ticket after cancellation, refresh or
+eviction. Count one dispatch or payload record per ticket, including pages
+with multiple reasons. Join attached and released pages by the draw root.
+
+| Reason | Mask bit |
+| --- | ---: |
+| Main color, portal color, mirror color | 0, 1, 2 |
+| Directional shadow, local-light shadow | 3, 4 |
+| Same five reasons for the attempted pose | 5–9 |
+| Proposed sun, pending local light | 10, 11 |
+| Full-room requirement, authored refresh | 12, 13 |
+
+Demand describes the placement scheduler's conservative coverage, with main
+color removed where currently granted regional coverage satisfies the page.
+The ticket joins dispatch, validated packed bytes or authored snapshot use,
+CPU-ready work, publication, and rejection. Publication counts render
+entities and batched model rows separately and names stock mesh and texture
+dependencies for correlation with their own stream traces. A dependency can
+already be resident or shared by other pages. Add `mundus_viewer::stream=debug` to
+include page GPU readiness by room generation and page address. Resource allocation and physical submission have their own receipts.
+
+A regional-only coverage episode records a page geometrically considered by
+main or attempted color that dropped out of every stock admission lane.
+The receipt gives its residency at the episode boundary. Use the same page
+address to check for an outstanding ticket, a cancellation or later demand.

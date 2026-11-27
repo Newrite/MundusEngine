@@ -222,6 +222,7 @@ struct Root {
     installed: Option<Arc<Attachment>>,
     submitted: Option<StaticMeshSubmittedCover>,
     preview: Option<Arc<Preview>>,
+    successor: Option<Arc<Attachment>>,
     geometry_gates: BTreeMap<HlodNode, GeometryGate>,
     declared_stock: BTreeSet<Entity>,
     refused_grazing: Option<grazing::CameraStamp>,
@@ -283,6 +284,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
         directional_policy,
         ..default()
     })
+    .add_systems(First, adopt_regional_successors)
     .add_systems(
         PostUpdate,
         update
@@ -329,6 +331,74 @@ pub(super) fn install(app: &mut App, trace: bool) {
     }
     if directional_policy.is_some() {
         directional::visibility::install(app);
+    }
+}
+
+fn adopt_regional_successors(
+    mut driver: ResMut<Driver>,
+    mut owner: ResMut<ForestRuntime>,
+    mut visual: ResMut<VisualForestProducts>,
+    stream: Res<Stream>,
+    mut commands: Commands,
+) {
+    for root in driver
+        .eyes
+        .iter_mut()
+        .flat_map(|eye| eye.roots.values_mut())
+    {
+        let Some(next) = root
+            .successor
+            .take_if(|next| next.pending.packet.coverage_frame().is_some())
+        else {
+            continue;
+        };
+        if let Some(old) = root.installed.replace(next.clone()) {
+            hide_replaced_aliases(&old, Some(&next), &mut commands);
+            owner.retire(old.pending.cut().scope());
+            debug!(
+                root = ?next.pending.cut().scope().root,
+                incumbent_generation = %old.pending.packet.generation(),
+                successor_generation = %next.pending.packet.generation(),
+                successor_frame = ?next.pending.packet.coverage_frame(),
+                models = ?next.pending.cut().models().iter().map(|model| model.node).collect::<Vec<_>>(),
+                "forest runtime adopted direct regional successor"
+            );
+        }
+        owner.nominate(&next.pending);
+        owner.accept_authoritative(&next.pending, &stream);
+        visual.protect_selected(
+            next.pending.cut().models().iter().filter_map(|model| {
+                model.regional_product().is_some().then_some(model.node)
+            }),
+        );
+        root.submitted = None;
+        root.near_stock = false;
+        root.clipped_aliases = false;
+        root.distance_frontier = None;
+    }
+}
+
+fn hide_replaced_aliases(old: &Attachment, current: Option<&Attachment>, commands: &mut Commands) {
+    for alias in old.pending.cut().aliases() {
+        if current.is_some_and(|next| next.pending.cut().aliases().any(|keep| keep == alias)) {
+            continue;
+        }
+        if let Ok(mut entity) = commands.get_entity(alias) {
+            entity
+                .insert(Visibility::Hidden)
+                .remove::<NoFrustumCulling>();
+        }
+    }
+}
+
+fn cancel_regional_successor(
+    root: &mut Root,
+    cut: &mut StaticMeshPrimaryCut,
+    commands: &mut Commands,
+) {
+    if let Some(staged) = root.successor.take() {
+        cut.cancel_regional_successor(root.key);
+        hide_replaced_aliases(&staged, root.installed.as_deref(), commands);
     }
 }
 
@@ -705,6 +775,7 @@ fn update(
                     &bindings,
                     &mut driver.models,
                     (index == 0).then_some((&*input.visual, &tiers)),
+                    frame,
                     &mut demand[index],
                     &mut commands,
                     driver.trace_frames,
@@ -841,6 +912,11 @@ fn update(
                         .map(|cut| cut.pending.cut().models())
                         .into_iter()
                         .chain(root.preview.as_ref().map(|preview| preview.target.models()))
+                        .chain(
+                            root.successor
+                                .as_ref()
+                                .map(|next| next.pending.cut().models()),
+                        )
                 })
                 .flatten()
                 .map(|model| model.node),
@@ -961,6 +1037,7 @@ impl EyeRoots {
                         installed: None,
                         submitted: None,
                         preview: None,
+                        successor: None,
                         geometry_gates: BTreeMap::new(),
                         declared_stock: BTreeSet::new(),
                         refused_grazing: None,
@@ -1007,6 +1084,7 @@ fn refresh_eye(
         if root.installed.as_ref().is_some_and(|installed| {
             installed.authoritative && !installed.pending.cut().current(bindings.stream)
         }) {
+            cancel_regional_successor(root, view.cut.as_mut().unwrap(), commands);
             refresh_stock(root, view, owner, bindings, frame, generation, commands);
         }
         let Some(installed) = root.installed.as_ref() else {
@@ -1224,6 +1302,7 @@ fn select_eye(
     bindings: &ResidentBindings<'_>,
     models: &mut Models,
     visual: Option<(&VisualForestProducts, &CurrentForestTiers<'_>)>,
+    frame: u32,
     demand: &mut Vec<(ForestPreparationIntent, HlodNode)>,
     commands: &mut Commands,
     trace: bool,
@@ -1323,7 +1402,10 @@ fn select_eye(
             },
             visual.is_some(),
         );
-        let Ok(choice) = choice else { continue };
+        let Ok(choice) = choice else {
+            cancel_regional_successor(root, view.cut.as_mut().unwrap(), commands);
+            continue;
+        };
         demand.extend(
             choice
                 .demand
@@ -1342,6 +1424,31 @@ fn select_eye(
                 })
                 .map(|item| (item.intent, item.node)),
         );
+        if let Some(staged) = &root.successor {
+            let cut = view.cut.as_mut().unwrap();
+            if matches!(&choice.decision, ForestFrontierDecision::Apply(next)
+                if staged.pending.cut().same_models(next))
+                && staged.pending.cut().current(bindings.stream)
+                && staged.pending.cut().proxy_bindings_current(
+                    bindings.geometry,
+                    bindings.textures,
+                    bindings.materials,
+                )
+                && cut.request_regional_successor(
+                    root.key,
+                    StaticMeshPrimaryIntent::new(
+                        &staged.pending.packet,
+                        frame,
+                        StaticMeshRangeFrontier::Parent,
+                    ),
+                )
+            {
+                root.near_stock = false;
+                owner.need_stock(staged.pending.cut().scope(), false);
+                continue;
+            }
+            cancel_regional_successor(root, cut, commands);
+        }
         if let ForestFrontierDecision::Apply(next) = choice.decision {
             let has_proxy = next.entries().iter().any(|entry| matches!(entry,
                 ForestFrontierEntry::Drawable(draw) if draw.member.kind == ForestFrontierKind::Proxy
@@ -1491,10 +1598,60 @@ fn install_one(
             None
         };
         let mut replace_regional = false;
+        let authoritative = prepared.is_regional()
+            && view.optics.is_none()
+            && !stock_control.is_some_and(|control| control.covers(&prepared, false))
+            && prepared.sources_are_deferred(materials);
         if let Some(outgoing) = &root.installed {
+            if authoritative
+                && outgoing.authoritative
+                && outgoing.pending.packet.coverage_frame().is_some()
+                && prepared.scope() == outgoing.pending.cut().scope()
+                && prepared.stock() == outgoing.pending.cut().stock()
+                && let Some(generation) = next_serial(generation)
+                && let Some(pending) = prepared.packet(generation, true)
+                && view.cut.as_mut().unwrap().request_regional_successor(
+                    root.key,
+                    StaticMeshPrimaryIntent::new(
+                        &pending.packet,
+                        frame,
+                        StaticMeshRangeFrontier::Parent,
+                    ),
+                )
+            {
+                for alias in prepared
+                    .aliases()
+                    .filter(|&alias| !outgoing.pending.cut().aliases().any(|old| old == alias))
+                {
+                    commands
+                        .entity(alias)
+                        .insert((Visibility::Visible, NoFrustumCulling));
+                }
+                debug!(
+                    root = ?prepared.scope().root, eye = ?view.camera,
+                    incumbent = %outgoing.pending.packet.generation(),
+                    successor = %pending.packet.generation(),
+                    models = ?prepared.models().iter().map(|model| model.node).collect::<Vec<_>>(),
+                    frame, "forest runtime staged direct regional successor"
+                );
+                root.successor = Some(Arc::new(Attachment {
+                    pending,
+                    authoritative: true,
+                    exclusive: AtomicBool::new(false),
+                    acknowledged: AtomicBool::new(false),
+                    report: Mutex::new(None),
+                    stock_gate: trace.then(Mutex::default),
+                    grazing: None,
+                }));
+                root.incoming = None;
+                root.prepared = None;
+                root.near_stock = false;
+                owner.need_stock(prepared.scope(), false);
+                return true;
+            }
             if prepared.is_regional() || outgoing.pending.cut().is_regional() {
-                // The ordinary stock path is the transition bridge while the
-                // incoming packet establishes independent physical readiness.
+                // Coverage changes still need the ordinary handover until the
+                // renderer can commit their physical stock delta directly.
                 if !stock_ready(outgoing, stream, &view.frustum) {
                     if newly_prepared {
                         debug!(root = ?prepared.scope().root, camera = ?view.camera, position = ?view.position,
@@ -1535,10 +1692,6 @@ fn install_one(
         let Some(generation) = next_serial(generation) else {
             return false;
         };
-        let authoritative = prepared.is_regional()
-            && view.optics.is_none()
-            && !stock_control.is_some_and(|control| control.covers(&prepared, false))
-            && prepared.sources_are_deferred(materials);
         let Some(pending) = prepared.packet(generation, authoritative) else {
             continue;
         };
@@ -1818,6 +1971,7 @@ fn detach(
     owner: &mut ForestRuntime,
     commands: &mut Commands,
 ) {
+    cancel_regional_successor(root, cut, commands);
     if let Some(preview) = root.preview.take() {
         preview.withdraw(cut, root.key, commands);
     }
@@ -1850,6 +2004,7 @@ struct Extracted {
     probes: Vec<ModelProbe>,
     targets: Vec<RenderTargetCut>,
     previews: Vec<RenderPreview>,
+    successors: Vec<(Entity, Arc<Attachment>)>,
     mirror: Option<RenderMirror>,
     stock_support_bounds: BTreeMap<Entity, (Aabb, u64)>,
     authored_stock_revision: u64,
@@ -1916,6 +2071,7 @@ fn extract(
     frame.probes = driver.models.probes(&geometry, &textures, &materials);
     frame.targets.clear();
     frame.previews.clear();
+    frame.successors.clear();
     frame.mirror = None;
     frame.stock_support_bounds.clear();
     frame.authored_stock_revision = geometry.authored_stock_revision();
@@ -1949,9 +2105,21 @@ fn extract(
             });
         }
         for root in state.roots.values() {
-            let Some(attachment) = &root.installed else {
+            let Some(mut attachment) = root.installed.as_ref() else {
                 continue;
             };
+            if let Some(next) = root.successor.as_ref() {
+                if next.pending.packet.coverage_frame().is_some() {
+                    attachment = next;
+                } else if next.pending.cut().current(&stream)
+                    && next
+                        .pending
+                        .cut()
+                        .proxy_bindings_current(&geometry, &textures, &materials)
+                {
+                    frame.successors.push((eye, next.clone()));
+                }
+            }
             let candidate = attachment.pending.cut();
             if !candidate.current(&stream) {
                 continue;
@@ -2027,6 +2195,11 @@ fn prepare_previews(
     allocator: Res<MeshAllocator>,
     images: Res<RenderAssets<GpuImage>>,
 ) {
+    for (eye, next) in &frame.successors {
+        if steady.stage_regional_successor(*eye, &next.pending.packet, &rows, &phases) {
+            next.report_stock_gate(StockGate::Offered);
+        }
+    }
     for entry in &mut frame.previews {
         if entry.view_current() {
             entry

@@ -207,6 +207,16 @@ impl Volume {
             .any(|&light| intersects(light, bounds))
     }
 
+    /// For a leaf already admitted by the union query, retain every independent
+    /// reason for materialization. A regional color grant only replaces eye 0.
+    pub(super) fn needs_stock(&self, bounds: Bounds, regional_color: bool) -> bool {
+        !regional_color
+            || self.all
+            || self.eyes.iter().any(|eye| eye.needs_caster(bounds))
+            || self.eyes.iter().skip(1).any(|eye| eye.sees(bounds))
+            || self.reaches_local_light(bounds)
+    }
+
     pub(super) fn page_coverage(&self, bounds: Bounds) -> PageCoverage {
         let (main, mirrors) = self.eyes.split_first().expect("main coverage eye");
         PageCoverage {
@@ -218,7 +228,7 @@ impl Volume {
     }
 }
 
-fn intersects(a: Bounds, b: Bounds) -> bool {
+pub(super) fn intersects(a: Bounds, b: Bounds) -> bool {
     (0..3).all(|i| a.max[i] >= b.min[i] && a.min[i] <= b.max[i])
 }
 

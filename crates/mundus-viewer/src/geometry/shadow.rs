@@ -665,6 +665,8 @@ impl MeshStream {
             self.shadow.view = owner;
             self.shadow.idle.clear();
             self.shadow.dirty.extend(self.shadow.loaded.keys().copied());
+            self.binding_changes
+                .extend(self.shadow.loaded.keys().copied());
             self.shadow.failed.clear();
             for job in self
                 .jobs
@@ -716,7 +718,7 @@ impl MeshStream {
             && !self.shadow.loaded.contains_key(&tier.slot)
             && loaded.allocation.authored_bytes_current
         {
-            self.mark_full_detail_change(tier);
+            self.note_stock_residency_change(tier);
             self.publish_shadow(loaded, "shadow_demote");
         } else {
             self.preserve_standby(loaded, event);
@@ -734,6 +736,7 @@ impl MeshStream {
             },
         );
         debug_assert!(previous.is_none());
+        self.binding_changes.insert(r.tier.slot);
         self.shadow.dirty.insert(r.tier.slot);
         self.shadow.loaded_bytes += r.bytes;
         self.note(event, r.tier, Some(r), Some(id), 0, None);
@@ -787,6 +790,7 @@ impl MeshStream {
     }
 
     fn take_shadow(&mut self, slot: usize) -> Loaded {
+        self.binding_changes.insert(slot);
         self.shadow.idle.remove(&slot);
         self.shadow.dirty.remove(&slot);
         let loaded = self

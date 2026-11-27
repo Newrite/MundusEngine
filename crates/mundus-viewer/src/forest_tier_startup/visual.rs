@@ -59,6 +59,7 @@ use crate::{
 };
 
 const VERTEX_BYTES: u64 = size_of::<[f32; 10]>() as u64;
+const RETRY_DELAY: Duration = Duration::from_millis(250);
 type ProductKey = (HlodNode, [u8; 32]);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -160,13 +161,47 @@ enum Preparation {
         source_rows: u32,
     },
     Unavailable,
-    Deferred,
-    GrowScratch(u64),
+    Deferred(RetryCause),
+}
+
+enum RetryCause {
+    Cooldown,
+    Scratch(u64),
+    Capacity(WorkCharge),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WorkCharge {
+    gpu_bytes: u64,
+    host_peak: u64,
+}
+
+impl WorkCharge {
+    fn fits(self, gpu_free: impl FnOnce() -> u64, host_headroom: impl FnOnce(u64) -> u64) -> bool {
+        (self.gpu_bytes == 0 || self.gpu_bytes <= gpu_free())
+            && (self.host_peak == 0 || self.host_peak <= host_headroom(self.gpu_bytes))
+    }
 }
 
 struct Retry {
     after: Instant,
     scratch_min: u64,
+    charge: WorkCharge,
+}
+
+impl Retry {
+    fn allows_work(&mut self, now: Instant, account: &Account) -> bool {
+        if now < self.after {
+            return false;
+        }
+        let fits = self
+            .charge
+            .fits(|| account.free(), |gpu| account.host_headroom(gpu, false));
+        if !fits {
+            self.after = now + RETRY_DELAY;
+        }
+        fits
+    }
 }
 
 struct Worker {
@@ -296,6 +331,11 @@ impl VisualForestProducts {
 
     pub(crate) fn set_selected(&mut self, nodes: impl IntoIterator<Item = HlodNode>) {
         self.selected.clear();
+        self.protect_selected(nodes);
+    }
+
+    /// Protect a renderer-committed successor before the next demand refresh.
+    pub(crate) fn protect_selected(&mut self, nodes: impl IntoIterator<Item = HlodNode>) {
         self.selected.extend(nodes);
     }
 
@@ -348,11 +388,10 @@ impl VisualForestProducts {
                 || self.workers.contains_key(&node)
                 || self.uploads.contains_key(&node)
                 || self.unavailable.contains(&node)
-                || self.retry.get(&node).is_some_and(|retry| {
-                    retry.after > now
-                        || (retry.scratch_min != 0
-                            && retry.scratch_min > self.account.host_headroom(0, false))
-                })
+                || self
+                    .retry
+                    .get_mut(&node)
+                    .is_some_and(|retry| !retry.allows_work(now, &self.account))
             {
                 continue;
             }
@@ -396,21 +435,99 @@ impl VisualForestProducts {
         }
     }
 
-    fn defer(&mut self, node: HlodNode, scratch_min: u64) {
-        // Scratch growth has a concrete readiness condition. Only failures
-        // without such a condition need a timed retry.
-        let after = Instant::now()
-            + if scratch_min == 0 {
-                Duration::from_millis(250)
-            } else {
-                Duration::ZERO
-            };
-        let retry = self
-            .retry
-            .entry(node)
-            .or_insert(Retry { after, scratch_min });
-        retry.after = after;
-        retry.scratch_min = retry.scratch_min.max(scratch_min);
+    fn defer(&mut self, node: HlodNode, cause: RetryCause) {
+        let now = Instant::now();
+        let retry = self.retry.entry(node).or_insert(Retry {
+            after: now,
+            scratch_min: 0,
+            charge: WorkCharge::default(),
+        });
+        retry.after = match cause {
+            RetryCause::Scratch(bytes) => {
+                retry.scratch_min = retry.scratch_min.max(bytes);
+                retry.charge.host_peak = retry.charge.host_peak.max(bytes);
+                now
+            }
+            RetryCause::Capacity(charge) => {
+                retry.charge = charge;
+                debug!(?node, ?charge, "regional visual mesh waiting for memory");
+                now + RETRY_DELAY
+            }
+            RetryCause::Cooldown => now + RETRY_DELAY,
+        };
+    }
+
+    fn apply_preparation(
+        &mut self,
+        node: HlodNode,
+        authority: Authority,
+        result: Result<Preparation, WorldError>,
+        meshes: &mut Assets<Mesh>,
+    ) {
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                debug!(?node, %error, "regional visual mesh unavailable");
+                self.defer(node, RetryCause::Cooldown);
+                return;
+            }
+        };
+        match result {
+            Preparation::Ready {
+                coverage,
+                data,
+                mesh,
+                cpu,
+                gpu,
+            } => {
+                if self
+                    .scope
+                    .is_none_or(|scope| coverage.request != scope.request)
+                {
+                    return;
+                }
+                if let Some(resident) = self.residents.get(&(node, data.identity)) {
+                    let (mesh, backing) = (resident.mesh.clone(), resident.backing_live.clone());
+                    self.offer(node, coverage, authority, data, mesh, backing);
+                } else {
+                    let mesh = meshes.add(mesh);
+                    self.uploads.insert(
+                        node,
+                        Upload {
+                            coverage,
+                            authority,
+                            data,
+                            mesh,
+                            cpu,
+                            gpu,
+                        },
+                    );
+                }
+            }
+            Preparation::Resident {
+                coverage,
+                identity,
+                draws,
+                source_rows,
+            } => {
+                let Some(resident) = self.residents.get_mut(&(node, identity)) else {
+                    self.defer(node, RetryCause::Cooldown);
+                    return;
+                };
+                resident.used = Instant::now();
+                let mut data = resident.data.clone();
+                data.draws = draws;
+                data.source_rows = source_rows;
+                let (mesh, backing) = (resident.mesh.clone(), resident.backing_live.clone());
+                self.offer(node, coverage, authority, data, mesh, backing);
+                debug!(?node, source_rows, "regional visual mesh backing reused");
+            }
+            Preparation::Unavailable => {
+                self.retry.remove(&node);
+                self.unavailable.insert(node);
+            }
+            Preparation::Deferred(cause) => self.defer(node, cause),
+        }
     }
 
     fn promote(&mut self, upload: Upload, queue: &RenderQueue) {
@@ -613,6 +730,17 @@ impl VisualForestProducts {
         if pressure == 0 {
             return;
         }
+        // Extraction can cancel pending optional uploads. Count their
+        // temporary relief before choosing resident victims.
+        let pending = self
+            .uploads
+            .values()
+            .map(|upload| mesh_bytes(upload.data.vertices, upload.data.index_count))
+            .fold(0u64, u64::saturating_add);
+        let target = pressure.saturating_sub(pending);
+        if target == 0 {
+            return;
+        }
         let mut candidates: Vec<_> = self
             .residents
             .iter()
@@ -642,13 +770,16 @@ impl VisualForestProducts {
             );
             self.retire(item.mesh.id(), item.gpu);
             released = released.saturating_add(item.bytes);
-            if released >= pressure {
+            if released >= target {
                 break;
             }
         }
         if released != 0 {
             self.backing_revision = self.backing_revision.wrapping_add(1);
-            debug!(released, pressure, "regional visual mesh reclaim scheduled");
+            debug!(
+                released,
+                pressure, pending, "regional visual mesh reclaim scheduled"
+            );
         }
     }
 }
@@ -676,7 +807,7 @@ impl Work {
     fn prepare(self) -> Result<Preparation, WorldError> {
         let current = || self.authority.current();
         if !current() {
-            return Ok(Preparation::Deferred);
+            return Ok(Preparation::Deferred(RetryCause::Cooldown));
         }
         let Some(input) = VisualForestInput::new(&self.plan, &self.slabs, &self.geometry)? else {
             return Ok(Preparation::Unavailable);
@@ -695,7 +826,7 @@ impl Work {
             });
         }
         if !self.account.allows_growth() {
-            return Ok(Preparation::Deferred);
+            return Ok(Preparation::Deferred(RetryCause::Cooldown));
         }
         let start = Instant::now();
         let cache_bytes = match input.packed_bytes(&self.vfs).unwrap_or_else(|error| {
@@ -714,7 +845,10 @@ impl Work {
             // optional range verification can overlap in the worker.
             let bytes = cache_bytes.saturating_mul(4);
             let Some(lease) = self.account.reserve_staged(0, bytes, 0) else {
-                return Ok(Preparation::Deferred);
+                return Ok(Preparation::Deferred(RetryCause::Capacity(WorkCharge {
+                    gpu_bytes: 0,
+                    host_peak: bytes,
+                })));
             };
             let packed = input.read(&self.vfs, cache_bytes);
             let product = match packed {
@@ -743,15 +877,18 @@ impl Work {
             None => {
                 let bytes = input.working_bytes()?.max(self.scratch_min);
                 let Some(lease) = self.account.reserve_staged(0, bytes, 0) else {
-                    return Ok(Preparation::Deferred);
+                    return Ok(Preparation::Deferred(RetryCause::Capacity(WorkCharge {
+                        gpu_bytes: 0,
+                        host_peak: bytes,
+                    })));
                 };
                 let product = match input.build(&self.vfs, bytes, current) {
                     Ok(Some(product)) => product,
                     Ok(None) => return Ok(Preparation::Unavailable),
                     Err(WorldError::ReadGrant { required_bytes, .. }) if required_bytes > bytes => {
-                        return Ok(Preparation::GrowScratch(
+                        return Ok(Preparation::Deferred(RetryCause::Scratch(
                             required_bytes.max(bytes.saturating_mul(2)),
-                        ));
+                        )));
                     }
                     Err(error) => return Err(error),
                 };
@@ -763,7 +900,7 @@ impl Work {
             }
         };
         if !current() {
-            return Ok(Preparation::Deferred);
+            return Ok(Preparation::Deferred(RetryCause::Cooldown));
         }
         let index_count = u32::try_from(product.geometry.indices.len())
             .ok()
@@ -778,11 +915,12 @@ impl Work {
                 "visual forest mesh exceeded its CPU lease".into(),
             ));
         }
-        let Some(gpu) = self
-            .account
-            .reserve_staged(bytes, bytes.saturating_mul(2), bytes)
-        else {
-            return Ok(Preparation::Deferred);
+        let upload_peak = bytes.saturating_mul(2);
+        let Some(gpu) = self.account.reserve_staged(bytes, upload_peak, bytes) else {
+            return Ok(Preparation::Deferred(RetryCause::Capacity(WorkCharge {
+                gpu_bytes: bytes,
+                host_peak: scratch_bytes.saturating_add(upload_peak),
+            })));
         };
         let node = self.plan.node();
         let data = Metadata {
@@ -836,87 +974,28 @@ fn render_mesh(product: VisualForestMesh) -> Mesh {
 }
 
 fn poll(mut products: ResMut<VisualForestProducts>, mut meshes: ResMut<Assets<Mesh>>) {
+    let _span = bevy::log::info_span!("streaming.forest_visual.poll").entered();
     let products = &mut *products;
     products.reclaim_native_grant();
     products.reclaim();
     let mut budget = FrameBudget::new(Duration::from_micros(150), Instant::now);
     let nodes: Vec<_> = products.workers.keys().copied().collect();
     for node in nodes {
-        let Some(result) =
-            budget.run(|| block_on(poll_once(&mut products.workers.get_mut(&node)?.task)))
-        else {
-            continue;
-        };
-        let worker = products.workers.remove(&node).unwrap();
-        if !worker.authority.current() {
-            continue;
+        if !budget.has_time() {
+            break;
         }
-        let result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                debug!(?node, %error, "regional visual mesh unavailable");
-                products.defer(node, 0);
-                continue;
+        budget.run(|| {
+            let result = block_on(poll_once(&mut products.workers.get_mut(&node)?.task))?;
+            let worker = products.workers.remove(&node).unwrap();
+            if worker.authority.current() {
+                products.apply_preparation(node, worker.authority, result, &mut meshes);
             }
-        };
-        match result {
-            Preparation::Ready {
-                coverage,
-                data,
-                mesh,
-                cpu,
-                gpu,
-            } => {
-                if products
-                    .scope
-                    .is_none_or(|scope| coverage.request != scope.request)
-                {
-                    continue;
-                }
-                let authority = worker.authority;
-                if let Some(resident) = products.residents.get(&(node, data.identity)) {
-                    let (mesh, backing) = (resident.mesh.clone(), resident.backing_live.clone());
-                    products.offer(node, coverage, authority, data, mesh, backing);
-                } else {
-                    let mesh = meshes.add(mesh);
-                    products.uploads.insert(
-                        node,
-                        Upload {
-                            coverage,
-                            authority,
-                            data,
-                            mesh,
-                            cpu,
-                            gpu,
-                        },
-                    );
-                }
-            }
-            Preparation::Resident {
-                coverage,
-                identity,
-                draws,
-                source_rows,
-            } => {
-                let Some(resident) = products.residents.get_mut(&(node, identity)) else {
-                    products.defer(node, 0);
-                    continue;
-                };
-                resident.used = Instant::now();
-                let mut data = resident.data.clone();
-                data.draws = draws;
-                data.source_rows = source_rows;
-                let (mesh, backing) = (resident.mesh.clone(), resident.backing_live.clone());
-                products.offer(node, coverage, worker.authority, data, mesh, backing);
-                debug!(?node, source_rows, "regional visual mesh backing reused");
-            }
-            Preparation::Unavailable => {
-                products.retry.remove(&node);
-                products.unavailable.insert(node);
-            }
-            Preparation::Deferred => products.defer(node, 0),
-            Preparation::GrowScratch(bytes) => products.defer(node, bytes),
-        }
+            Some(())
+        });
+    }
+    if budget.spent > budget.limit {
+        debug!(spent = ?budget.spent, completed = budget.completed,
+            "regional visual publication exceeded the frame allowance");
     }
 }
 
@@ -1000,7 +1079,7 @@ fn observe_uploads(
                     if status == ManagedMeshUploadStatus::Rejected {
                         products.unavailable.insert(node);
                     } else {
-                        products.defer(node, 0);
+                        products.defer(node, RetryCause::Cooldown);
                     }
                 }
             }
@@ -1062,6 +1141,23 @@ fn observe_uploads(
 mod tests {
     use super::*;
     use bevy::render::{mesh::allocator::MeshBacking, render_resource::BufferId};
+
+    #[test]
+    fn denied_visual_work_waits_for_both_geometry_and_peak_host_capacity() {
+        let charge = WorkCharge {
+            gpu_bytes: 40,
+            host_peak: 105,
+        };
+        assert!(!charge.fits(|| 39, |_| panic!("GPU admission is still blocked")));
+        assert!(!charge.fits(|| 40, |_| 104));
+        assert!(charge.fits(
+            || 40,
+            |gpu| {
+                assert_eq!(gpu, 40);
+                105
+            }
+        ));
+    }
 
     #[test]
     fn native_regional_reclaim_grants_only_stable_exclusive_backing() {
