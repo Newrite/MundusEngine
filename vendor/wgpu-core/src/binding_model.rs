@@ -1384,11 +1384,15 @@ impl BindGroup {
     ) -> Result<&'a dyn hal::DynBindGroup, DestroyedResourceError> {
         // A separately created external texture's plane views were not checked
         // for device identity by its constructor. Keep validating those groups.
-        if (&self.used.external_textures).into_iter().next().is_some() {
+        if self.uses_external_textures() {
             return self.try_raw(guard);
         }
 
         self.try_raw_handle(guard)
+    }
+
+    pub(crate) fn uses_external_textures(&self) -> bool {
+        (&self.used.external_textures).into_iter().next().is_some()
     }
 
     fn try_raw_handle<'a>(

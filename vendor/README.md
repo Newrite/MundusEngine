@@ -39,6 +39,11 @@ resolves pending retries against the current render entity. [Bevy pending retry 
 
 Light visibility defers exact covered C3 page members. The render extraction handoff pins the matching physical pipeline and backing or restores their stock visibility before extraction. The PBR directional pass draws independently streamed regional geometry and preserves ordinary casters outside the cut. [Regional depth contract](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 
+Directional forest preparation waits for current view bindings and finishes
+before mesh queueing. Placing its exclusive system inside the queue would
+delay stock shadow admission behind other mesh queues even when forest
+coverage is disabled.
+
 The direct main G-buffer borrows the current prepared phase and resolves view
 and pipeline state outside the stock rigid per-item commands. It emits the
 same indexed draws in phase order and records their physical receipts. Custom
@@ -58,7 +63,7 @@ and cannot substitute for those owners by changing the camera flag alone.
 
 ## wgpu-core 30.0.2
 
-The fork starts from the [registry release](https://crates.io/crates/wgpu-core/30.0.2) and carries the upstream [MIT](wgpu-core/LICENSE.MIT) and [Apache 2.0](wgpu-core/LICENSE.APACHE) licenses. Render-pass replay merges each live bind group's immutable resource usages once per pass and registers its initialization on first use. A pass reuses destroyed-resource checks for ordinary dependencies under the same device read guard. Groups with external texture objects still recheck their dependencies, and submission validates every group. Dynamic offsets, HAL bindings and acceleration-structure use checks retain their order. Compute dispatches retain their per-dispatch tracking.
+The fork starts from the [registry release](https://crates.io/crates/wgpu-core/30.0.2) and carries the upstream [MIT](wgpu-core/LICENSE.MIT) and [Apache 2.0](wgpu-core/LICENSE.APACHE) licenses. Render-pass replay merges each live bind group's immutable resource usages once per pass and registers its initialization on first use. A pass reuses destroyed-resource checks for ordinary dependencies under the same device read guard. The command buffer retains each ordinary render-pass bind group once per pass, including groups replaced before any draw, for submission validation and retirement. Groups with external texture objects still track and check every occurrence. Dynamic offsets, HAL bindings and acceleration-structure use checks retain their order. Compute dispatches retain their per-dispatch tracking.
 
 Texture initialization registration remembers when all subresources of a texture without render-attachment usage are initialized. This fact is monotonic and reused across passes and command buffers. Attachment discards are indexed by the owning live texture and retain their subresource order. Each render pass registers all attachment discards before replaying draws and bundles. Bind groups collapse identical texture usages and initialization ranges for tracking, including repeated fallback entries in texture arrays. The backend descriptor retains every slot.
 

@@ -870,7 +870,7 @@ pub fn init_prepass_view_bind_group(
     });
 }
 
-fn prepare_no_motion_prepass_view_bind_group(
+pub(crate) fn prepare_no_motion_prepass_view_bind_group(
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     prepass_pipeline: Res<PrepassPipeline>,

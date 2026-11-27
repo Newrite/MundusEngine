@@ -62,7 +62,8 @@ pub(crate) struct PassState<'scope, 'snatch_guard, 'cmd_enc> {
 }
 
 /// The render scope accumulates immutable bind-group usage through the whole pass.
-/// The command buffer tracker keeps each group alive, so indices cannot be reused here.
+/// The command buffer tracker retains each group at its first set, so
+/// tracking indices cannot be reused during replay.
 #[derive(Default)]
 pub(crate) struct RenderBindGroups {
     merged: FastHashSet<TrackerIndex>,
@@ -107,21 +108,25 @@ where
     state.dynamic_offset_count += num_dynamic_offsets;
 
     if let Some(bind_group) = bind_group {
-        // Add the bind group to the tracker. This is done for both compute and
-        // render passes, and is used to fail submission of the command buffer if
-        // any resource in any of the bind groups has been destroyed, whether or
-        // not the bind group is actually used by the pipeline.
-        let bind_group = state.base.tracker.bind_groups.insert_single(bind_group);
+        let first_render_set = state
+            .render_bind_groups
+            .as_mut()
+            .map(|groups| groups.merged.insert(bind_group.tracker_index()));
+
+        // Retain groups from their first set even when replaced before a draw.
+        // Submission validates the retained dependencies under one read guard.
+        // Compute passes and external texture groups keep tracking each set.
+        let bind_group = if first_render_set != Some(false) || bind_group.uses_external_textures() {
+            state.base.tracker.bind_groups.insert_single(bind_group)
+        } else {
+            &bind_group
+        };
 
         bind_group.same_device(device)?;
 
         bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
 
-        if state
-            .render_bind_groups
-            .as_mut()
-            .is_some_and(|groups| groups.merged.insert(bind_group.tracker_index()))
-        {
+        if first_render_set == Some(true) {
             // The pass scope only grows. A second union of the same usage
             // cannot create a conflict that the first union missed.
             unsafe { state.scope.merge_bind_group(&bind_group.used)? };

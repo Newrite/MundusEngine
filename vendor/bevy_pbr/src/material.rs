@@ -429,9 +429,12 @@ impl Plugin for MaterialsPlugin {
                             .in_set(RenderSystems::Specialize)
                             .after(prepare_lights),
                         queue_shadows.in_set(RenderSystems::QueueMeshes),
+                        // Exclusive systems wait for running systems before their run
+                        // condition is evaluated. Resolve forest coverage before any
+                        // mesh queue starts so stock shadow and color queues can overlap.
                         QueuedDirectionalForest::prepare
-                            .in_set(RenderSystems::QueueMeshes)
-                            .before(queue_shadows)
+                            .after(prepare_no_motion_prepass_view_bind_group)
+                            .before(RenderSystems::Queue)
                             .run_if(resource_exists::<ForestDirectionalCuts>),
                         ForestDirectionalCuts::mark_model_owned_rows
                             .in_set(RenderSystems::PrepareResources),
