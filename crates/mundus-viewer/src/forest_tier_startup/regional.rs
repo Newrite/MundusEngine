@@ -3,6 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
+const CANOPY_CATALOGUE_LEAD: Duration = Duration::from_millis(150);
+const CANOPY_PRODUCT_STALL: Duration = Duration::from_millis(160);
+const CANOPY_PRODUCT_LEAD: Duration = Duration::from_millis(450);
+
 use bevy::camera::primitives::Aabb;
 use bevy::light::{
     Cascades, DirectionalLightShadowMap,
@@ -46,7 +50,8 @@ use candidates::Candidates;
 pub(crate) struct RegionalCanopies {
     account: Account,
     catalogue_task: Option<CatalogueTask>,
-    catalogue: Option<Catalogue>,
+    catalogue_started: Option<Instant>,
+    catalogue: Option<Arc<Catalogue>>,
     requested_source: Option<Arc<PlacementPages>>,
     catalogue_after: Instant,
     room: Option<Entity>,
@@ -59,11 +64,13 @@ pub(crate) struct RegionalCanopies {
     applied_view: Option<DirectionalForestPass>,
     applied: BTreeSet<HlodNode>,
     stock_coverage: StockCoverage,
+    planned_view: Option<CanopyStockView>,
+    planned_products: Vec<usize>,
     clock: u64,
     last_trace: Instant,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct CanopyStockView {
     room: Entity,
     pose: Pose,
@@ -77,12 +84,17 @@ struct StockCoverage {
     view: Option<CanopyStockView>,
     selected: Vec<usize>,
     next: Vec<usize>,
-    cells: BTreeMap<[i128; 2], (usize, usize)>,
+    cells: Arc<BTreeMap<[i128; 2], CanopyStockCell>>,
     revision: u64,
 }
 
 impl StockCoverage {
-    fn publish(&mut self, products: &[ForestCanopyRegion], view: CanopyStockView) {
+    fn publish(
+        &mut self,
+        products: &[ForestCanopyRegion],
+        entries: &HashMap<usize, Entry>,
+        view: CanopyStockView,
+    ) {
         self.view = Some(view);
         if self.selected == self.next {
             return;
@@ -92,21 +104,27 @@ impl StockCoverage {
             .checked_add(1)
             .expect("C3 coverage revision exhausted");
         std::mem::swap(&mut self.selected, &mut self.next);
-        self.cells.clear();
+        let mut cells = BTreeMap::new();
         for &product in &self.selected {
+            let receipt = &entries[&product].receipt;
             for (cell, cohort) in products[product].cells().iter().enumerate() {
                 if !cohort.bases.is_empty() {
-                    self.cells.insert(cohort.cell, (product, cell));
+                    cells.insert(cohort.cell, CanopyStockCell {
+                        product,
+                        cell,
+                        receipt: receipt.clone(),
+                    });
                 }
             }
         }
+        self.cells = Arc::new(cells);
     }
 
     fn reset_source(&mut self) {
         self.view = None;
         self.selected.clear();
         self.next.clear();
-        self.cells.clear();
+        self.cells = Arc::default();
         self.revision = self
             .revision
             .checked_add(1)
@@ -114,16 +132,31 @@ impl StockCoverage {
     }
 }
 
+struct CanopyStockCell {
+    product: usize,
+    cell: usize,
+    receipt: Arc<RegionalCanopyReceipt>,
+}
+
 /// Canonical game source cohorts for the main eye's physically submitted C3 cut.
-pub(crate) struct CanopyStockCoverage<'a> {
-    owner: &'a RegionalCanopies,
-    products: &'a [ForestCanopyRegion],
+pub(crate) struct CanopyStockCoverage {
+    catalogue: Arc<Catalogue>,
+    cells: Arc<BTreeMap<[i128; 2], CanopyStockCell>>,
+    revision: u64,
     view: CanopyStockView,
 }
 
-impl CanopyStockCoverage<'_> {
-    pub(crate) fn revision(&self) -> u64 {
-        self.owner.stock_coverage.revision
+impl CanopyStockCoverage {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.revision == other.revision && self.view == other.view
+    }
+
+    pub(crate) fn matches_bases<'b>(
+        &self,
+        page: PlacementPageId,
+        bases: impl Iterator<Item = &'b str>,
+    ) -> bool {
+        self.proof(page, bases).is_some()
     }
 
     /// A claim keeps this canopy allocation available under ordinary pressure
@@ -131,29 +164,32 @@ impl CanopyStockCoverage<'_> {
     pub(crate) fn covers_bases<'b>(
         &self,
         page: PlacementPageId,
-        mut bases: impl Iterator<Item = &'b str>,
+        bases: impl Iterator<Item = &'b str>,
     ) -> bool {
-        let Some((cohorts, receipt)) = self.cohorts(page) else {
-            return false;
-        };
-        if !bases.all(|base| {
-            cohorts
-                .binary_search_by(|cohort| cohort.id.as_str().cmp(base))
-                .is_ok()
-        }) {
-            return false;
-        }
+        let Some(receipt) = self.proof(page, bases) else { return false };
         receipt.retain_for_stock_coverage();
         true
     }
 
+    fn proof<'b>(
+        &self,
+        page: PlacementPageId,
+        mut bases: impl Iterator<Item = &'b str>,
+    ) -> Option<&RegionalCanopyReceipt> {
+        let (cohorts, receipt) = self.cohorts(page)?;
+        bases.all(|base| {
+            cohorts
+                .binary_search_by(|cohort| cohort.id.as_str().cmp(base))
+                .is_ok()
+        }).then_some(receipt)
+    }
+
     fn cohorts(&self, page: PlacementPageId) -> Option<(&[ForestCanopyBase], &RegionalCanopyReceipt)> {
-        let &(product, cell) = self.owner.stock_coverage.cells.get(&page.cell)?;
-        let cell = &self.products[product].cells()[cell];
+        let CanopyStockCell { product, cell, receipt } = self.cells.get(&page.cell)?;
+        let cell = &self.catalogue.products.regions()[*product].cells()[*cell];
         cell.pages
             .binary_search_by_key(&page, |entry| entry.id)
             .ok()?;
-        let receipt = &self.owner.entries.get(&product)?.receipt;
         receipt.submitted_to(
             self.view.shadow.camera.into(),
             self.view.shadow.light.into(),
@@ -162,6 +198,66 @@ impl CanopyStockCoverage<'_> {
         Some((&cell.bases, receipt))
     }
 
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CanopyStage {
+    Reading,
+    Prepared,
+    Uploaded,
+}
+
+struct CanopyLead {
+    started: Instant,
+    advanced: Instant,
+    stage: CanopyStage,
+}
+
+impl CanopyLead {
+    fn new(now: Instant) -> Self {
+        Self { started: now, advanced: now, stage: CanopyStage::Reading }
+    }
+
+    fn current(&self, now: Instant) -> bool {
+        now.duration_since(self.advanced) < CANOPY_PRODUCT_STALL
+            && now.duration_since(self.started) < CANOPY_PRODUCT_LEAD
+    }
+
+    fn advance(&mut self, stage: CanopyStage, now: Instant) {
+        if stage > self.stage && self.current(now) {
+            self.advanced = now;
+            self.stage = stage;
+        }
+    }
+}
+
+pub(crate) struct PlannedCanopyStock<'a> {
+    owner: &'a RegionalCanopies,
+    opening_catalogue: bool,
+}
+
+impl PlannedCanopyStock<'_> {
+    /// A live catalogue reader permits a brief provisional lead. Once its
+    /// source proof is available, only a matching admitted product can lead.
+    pub(crate) fn can_wait_for_bases<'a>(
+        &self,
+        page: PlacementPageId,
+        bases: impl Iterator<Item = &'a str> + Clone,
+    ) -> bool {
+        self.opening_catalogue || self.owner.catalogue.as_ref().is_some_and(|catalogue| {
+            self.owner.planned_products.iter().any(|&index| {
+                let cells = catalogue.products.regions()[index].cells();
+                let Ok(index) = cells.binary_search_by_key(&page.cell, |cell| cell.cell) else {
+                    return false;
+                };
+                let cell = &cells[index];
+                cell.pages.binary_search_by_key(&page, |page| page.id).is_ok()
+                    && bases.clone().all(|base| {
+                        cell.bases.binary_search_by(|cohort| cohort.id.as_str().cmp(base)).is_ok()
+                    })
+            })
+        })
+    }
 }
 
 struct Catalogue {
@@ -184,6 +280,7 @@ enum Body {
 struct Entry {
     body: Body,
     receipt: Arc<RegionalCanopyReceipt>,
+    lead: CanopyLead,
     used: u64,
     stock: StockRoster,
 }
@@ -288,6 +385,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     app.insert_resource(RegionalCanopies {
         account: account.clone(),
         catalogue_task: None,
+        catalogue_started: None,
         catalogue: None,
         requested_source: None,
         catalogue_after: now,
@@ -301,6 +399,8 @@ pub(crate) fn install(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         applied_view: None,
         applied: BTreeSet::new(),
         stock_coverage: StockCoverage::default(),
+        planned_view: None,
+        planned_products: Vec::new(),
         clock: 0,
         last_trace: now,
     });
@@ -315,7 +415,8 @@ pub(crate) fn install(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
             .after(bevy::light::update_directional_light_frusta)
             .after(crate::geometry::track_authored_mesh_changes)
             .after(crate::texture::track_authored_image_changes)
-            .after(crate::stream::shadow_visibility::publish),
+            .after(crate::stream::shadow_visibility::publish)
+            .before(crate::stream::admit_packed_pages),
     );
     let render = app.sub_app_mut(RenderApp);
     if !render.world().contains_resource::<bevy::pbr::ForestCanopyGeometry>() {
@@ -353,7 +454,7 @@ impl RegionalCanopies {
         sun: Entity,
         pose: Pose,
         sun_revision: u64,
-    ) -> Option<CanopyStockCoverage<'_>> {
+    ) -> Option<CanopyStockCoverage> {
         let catalogue = self.catalogue.as_ref()?;
         let view = self.stock_coverage.view?;
         (view.room == room
@@ -367,10 +468,37 @@ impl RegionalCanopies {
             && Arc::ptr_eq(source, &catalogue.source)
             && !self.stock_coverage.cells.is_empty())
         .then_some(CanopyStockCoverage {
-            owner: self,
-            products: catalogue.products.regions(),
+            catalogue: catalogue.clone(),
+            cells: self.stock_coverage.cells.clone(),
+            revision: self.stock_coverage.revision,
             view,
         })
+    }
+
+    pub(crate) fn planned_stock(
+        &self,
+        room: Entity,
+        source: &Arc<PlacementPages>,
+        pose: Pose,
+        sun_revision: u64,
+        now: Instant,
+    ) -> Option<PlannedCanopyStock<'_>> {
+        let view = self.planned_view?;
+        if view.room != room || view.pose != pose || view.sun_revision != sun_revision {
+            return None;
+        }
+        if self.catalogue.as_ref().is_some_and(|catalogue| Arc::ptr_eq(&catalogue.source, source)) {
+            return (!self.planned_products.is_empty()).then_some(PlannedCanopyStock {
+                owner: self,
+                opening_catalogue: false,
+            });
+        }
+        (self.catalogue_task.is_some()
+            && self.requested_source.as_ref().is_some_and(|requested| Arc::ptr_eq(requested, source))
+            && self.catalogue_started.is_some_and(|started| {
+                now.duration_since(started) < CANOPY_CATALOGUE_LEAD
+            }))
+        .then_some(PlannedCanopyStock { owner: self, opening_catalogue: true })
     }
 
     fn update_taints(&mut self, sources: &Sources) {
@@ -445,6 +573,8 @@ fn select(
     state.applied.clear();
     state.stock_coverage.view = None;
     state.stock_coverage.next.clear();
+    state.planned_view = None;
+    state.planned_products.clear();
     handoff.replace(std::iter::empty());
     let now = Instant::now();
     let game = sources.owner.as_ref().zip(sources.canopy.as_ref())
@@ -470,19 +600,6 @@ fn select(
         reclaim_upload_bodies(&state.account, &mut state.entries, state.clock.wrapping_add(1));
         return;
     };
-    if !state.poll_catalogue(&input, now) {
-        return;
-    }
-    state.update_taints(&sources);
-    let Some(catalogue) = &state.catalogue else {
-        return;
-    };
-    if state.room != Some(room) {
-        state.room = Some(room);
-        for entry in state.entries.values_mut() {
-            entry.stock = StockRoster::default();
-        }
-    }
     if !transforms
         .get(room)
         .is_ok_and(|pose| pose.affine() == bevy::math::Affine3A::IDENTITY)
@@ -536,6 +653,21 @@ fn select(
             clip: view.clip_from_world,
         });
 
+    state.planned_view = stock_view;
+    if !state.poll_catalogue(&input, now) {
+        return;
+    }
+    state.update_taints(&sources);
+    let Some(catalogue) = &state.catalogue else {
+        return;
+    };
+    if state.room != Some(room) {
+        state.room = Some(room);
+        for entry in state.entries.values_mut() {
+            entry.stock = StockRoster::default();
+        }
+    }
+
     state.clock = state.clock.wrapping_add(1);
     let clock = state.clock;
     let trace = now.duration_since(state.last_trace) >= Duration::from_secs(1);
@@ -563,9 +695,9 @@ fn select(
             return true;
         };
         entry.body = match result {
-            Ok(mesh) => Body::Ready {
-                mesh,
-                upload_reclaimed: false,
+            Ok(mesh) => {
+                entry.lead.advance(CanopyStage::Prepared, now);
+                Body::Ready { mesh, upload_reclaimed: false }
             },
             Err(error) => {
                 warn!(%error, "independent forest canopy mesh rejected");
@@ -604,13 +736,16 @@ fn select(
                     state.reads.push(index);
                     match state.entries.entry(index) {
                         std::collections::hash_map::Entry::Occupied(mut existing) => {
-                            existing.get_mut().body = Body::Reading(task);
+                            let entry = existing.get_mut();
+                            entry.body = Body::Reading(task);
+                            entry.lead = CanopyLead::new(now);
                         }
                         std::collections::hash_map::Entry::Vacant(new) => {
                             new.insert(Entry {
                                 body: Body::Reading(task),
                                 used: clock,
                                 receipt: Arc::default(),
+                                lead: CanopyLead::new(now),
                                 stock: StockRoster::default(),
                             });
                         }
@@ -626,6 +761,16 @@ fn select(
             continue;
         };
         entry.used = clock;
+        let ready = entry.receipt.ready();
+        if ready {
+            entry.lead.advance(CanopyStage::Uploaded, now);
+        }
+        if stock_view.is_some() && entry.lead.current(now)
+            && (matches!(entry.body, Body::Reading(_))
+                || matches!(entry.body, Body::Ready { .. }) && !needs_upload)
+        {
+            state.planned_products.push(index);
+        }
         let mesh = match &entry.body {
             Body::Ready { mesh, .. } if !needs_upload => mesh.clone(),
             Body::Ready { .. } => {
@@ -645,7 +790,6 @@ fn select(
             continue;
         };
         stats.body_bytes += product.mesh.body.len;
-        let ready = entry.receipt.ready();
         // The render world may admit this body this frame. Keep ready descendants
         // as fallback until the regional GPU backing is actually prepared.
         entry.stock.update(product, &stock);
@@ -717,7 +861,7 @@ fn select(
     );
     handoff.replace(state.offers.iter().cloned());
     if let Some(stock_view) = stock_view {
-        state.stock_coverage.publish(products, stock_view);
+        state.stock_coverage.publish(products, &state.entries, stock_view);
     }
     reclaim_upload_bodies(&state.account, &mut state.entries, clock);
     if trace {

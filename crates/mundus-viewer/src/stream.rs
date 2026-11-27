@@ -1527,6 +1527,30 @@ impl Stream {
         commands.entity(draws.root).despawn();
     }
 
+    pub(crate) fn acknowledge_packed_donors(
+        &mut self,
+        room: Entity,
+        incumbent: std::num::NonZeroU64,
+        roots: impl IntoIterator<Item = (PlacementPageId, Entity)>,
+    ) {
+        let Some(pages) = self
+            .resident
+            .values_mut()
+            .find(|resident| resident.root == room)
+            .and_then(|resident| resident.pages.as_mut())
+        else {
+            return;
+        };
+        for (id, root) in roots {
+            if let Some(donor) = pages.resident.get_mut(&id).and_then(|page| page.donor.as_mut())
+                && donor.draws.root == root
+                && donor.protected_by == Some(incumbent)
+            {
+                donor.protected_by = None;
+            }
+        }
+    }
+
     fn release_draw_set(&mut self, name: &str, page: &PlacementDraws, commands: &mut Commands) {
         if let Some(trace) = &mut self.draw_lod_trace
             && !page.static_draws.lods.is_empty()
@@ -3948,11 +3972,12 @@ pub(crate) fn admit_packed_pages(
     mut stream: ResMut<Stream>,
     index: Res<SceneIndex>,
     visual: Res<crate::forest_tier_startup::visual::VisualForestProducts>,
+    canopies: Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
     device: Option<Res<RenderDevice>>,
 ) {
     if let Some(space) = stream.packed_page_admission.take() {
         placement_pages::schedule(
-            &mut stream, &index, None, &space, None, device.as_deref(), Some(&visual),
+            &mut stream, &index, None, &space, None, device.as_deref(), (Some(&visual), canopies.as_deref()),
         );
     }
 }
@@ -3978,6 +4003,7 @@ pub fn stream_spaces(
     shadows: (
         Option<Res<DirectionalLightShadowMap>>,
         Query<&CascadeShadowConfig>,
+        Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
     ),
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -4068,7 +4094,7 @@ pub fn stream_spaces(
             }
             Some(forest.regional_donor_cells(surface.main_camera, room.root, &stream))
         });
-    let (shadow_map, cascades) = shadows;
+    let (shadow_map, cascades, canopies) = shadows;
     // The renderer can clamp the authored shadow map size to the device limit.
     let shadow_map_size = shadow_map
         .as_ref()
@@ -4083,6 +4109,8 @@ pub fn stream_spaces(
         .iter()
         .filter_map(|(&cell, grant)| (grant.complete && !grant.stock_needed).then_some(cell))
         .collect();
+    let can_use_canopy = !all && editor.is_none() && stream.ray_environment.is_none()
+        && target != Some(pilot.space.as_str());
     let mut refreshed_catalogs = 0;
     for (name, room) in &mut stream.resident {
         let Some(pages) = &mut room.pages else {
@@ -4163,7 +4191,27 @@ pub fn stream_spaces(
         } else {
             BTreeMap::new()
         });
-        let demand_changed = pages.demand(
+        let primary_canopy = (main && can_use_canopy).then(|| {
+            let light = sun.and(room.sun)?;
+            let [_, _, before_c3_far, c3_far] = cascades.get(light).ok()?.bounds.as_slice() else {
+                return None;
+            };
+            if !before_c3_far.is_finite() || *before_c3_far <= 0. || !c3_far.is_finite()
+                || c3_far <= before_c3_far
+            {
+                return None;
+            }
+            let coverage = canopies.as_deref()?.stock_coverage(
+                room.root,
+                pages.packed_source()?,
+                surface.as_deref()?.main_camera,
+                light,
+                eye,
+                room.sun_revision,
+            );
+            Some(placement_pages::PrimaryCanopyDemand { before_c3_far: *before_c3_far, coverage })
+        }).flatten();
+        let demand_changed = pages.demand_with_canopy(
             name,
             eye,
             attempted,
@@ -4177,6 +4225,7 @@ pub fn stream_spaces(
                 motion_sun,
                 shadow_map_size,
             },
+            primary_canopy,
         );
         pages.record_demand_receipts(name, room.root, main, demand_changed);
     }
@@ -4534,7 +4583,7 @@ pub fn stream_spaces(
                 &pilot.space,
                 target,
                 device.as_deref(),
-                None,
+                (None, None),
             );
         }
         return;

@@ -63,12 +63,14 @@ impl RegionalCanopies {
         }
         if self.requested_source.as_ref().is_none_or(|requested| !Arc::ptr_eq(requested, pages)) {
             self.catalogue_task = None;
+            self.catalogue_started = None;
             self.catalogue_after = now;
             self.requested_source = Some(pages.clone());
         }
         if let Some(task) = &mut self.catalogue_task {
             if let Some(result) = block_on(poll_once(task)) {
                 self.catalogue_task = None;
+                self.catalogue_started = None;
                 self.catalogue_after = now + Duration::from_secs(5);
                 match result {
                     Ok(Some(catalogue)) => {
@@ -81,6 +83,7 @@ impl RegionalCanopies {
             }
         } else if now >= self.catalogue_after && self.account.allows_growth() {
             self.catalogue_task = Some(input.read(self.account.clone()));
+            self.catalogue_started = Some(now);
         }
         false
     }
@@ -105,7 +108,7 @@ impl RegionalCanopies {
             bytes = catalogue.products.retained_bytes(),
             "independent forest canopy catalogue ready"
         );
-        self.catalogue = Some(catalogue);
+        self.catalogue = Some(Arc::new(catalogue));
     }
 }
 

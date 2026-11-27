@@ -28,6 +28,8 @@ mesh, material, model rows, and independent shadow passes prepare. A guarded
 routing successor adopts those draws with the same canonical coverage. The
 residual root and draw entities stay live throughout. Independent shadow,
 secondary view, Editor, and ray requirements can still require stock work.
+Pressure can retire a ready supplemental donor without moving the residual
+when the current cut covers the omitted cohort and ordinary demand permits it.
 
 Editor pose edits keep authored page membership and picking ordinals stable.
 The worker reuses the live draw layout for moves within a forest leaf. Moving

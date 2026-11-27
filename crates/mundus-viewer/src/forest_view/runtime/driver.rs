@@ -224,7 +224,7 @@ struct Root {
     preview: Option<Arc<Preview>>,
     successor: Option<Arc<Attachment>>,
     geometry_gates: BTreeMap<HlodNode, GeometryGate>,
-    declared_stock: BTreeSet<Entity>,
+    declared_stock: Arc<BTreeSet<Entity>>,
     refused_grazing: Option<grazing::CameraStamp>,
     clipped_aliases: bool,
 }
@@ -233,11 +233,40 @@ struct Attachment {
     pending: PendingCut,
     authoritative: bool,
     routing_only: bool,
+    routed_stock: Option<StockRouting>,
+    released_cells: BTreeSet<HlodNode>,
     exclusive: AtomicBool,
     acknowledged: AtomicBool,
     report: Mutex<Option<SubmittedCut>>,
     stock_gate: Option<Mutex<Option<StockGate>>>,
     grazing: Option<grazing::Proof>,
+}
+
+struct StockRouting {
+    complete: Arc<BTreeSet<Entity>>,
+    added: Box<[Entity]>,
+    donor_roots: Box<[(mundus_world::PlacementPageId, Entity)]>,
+}
+
+impl StockRouting {
+    fn staged(
+        complete: BTreeSet<Entity>,
+        declared: &BTreeSet<Entity>,
+        from: &PreparedCut,
+        to: &PreparedCut,
+    ) -> Self {
+        let added = complete.difference(declared).copied().collect();
+        let incumbent: BTreeSet<_> = from.routed_packed_roots().collect();
+        let donor_roots = to
+            .routed_packed_roots()
+            .filter(|root| !incumbent.contains(root))
+            .collect();
+        Self {
+            complete: Arc::new(complete),
+            added,
+            donor_roots,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -339,7 +368,7 @@ fn adopt_regional_successors(
     mut driver: ResMut<Driver>,
     mut owner: ResMut<ForestRuntime>,
     mut visual: ResMut<VisualForestProducts>,
-    stream: Res<Stream>,
+    mut stream: ResMut<Stream>,
     mut commands: Commands,
 ) {
     for root in driver
@@ -353,8 +382,9 @@ fn adopt_regional_successors(
         else {
             continue;
         };
-        if let Some(old) = root.installed.replace(next.clone()) {
-            hide_replaced_aliases(&old, Some(&next), &mut commands);
+        let old = root.installed.replace(next.clone());
+        if let Some(old) = &old {
+            hide_replaced_aliases(old, Some(&next), &mut commands);
             owner.retire(old.pending.cut().scope());
             debug!(
                 root = ?next.pending.cut().scope().root,
@@ -365,20 +395,31 @@ fn adopt_regional_successors(
                 "forest runtime adopted direct regional successor"
             );
         }
-        if next.routing_only {
-            root.declared_stock = next.pending.cut().stock().iter().copied().collect();
-            for &entity in next.pending.cut().stock() {
+        if let Some(stock) = &next.routed_stock {
+            root.declared_stock = stock.complete.clone();
+            for &entity in &stock.added {
                 if let Ok(mut entity) = commands.get_entity(entity) {
                     entity.remove::<bevy::pbr::StaticMeshRegionalDonor>();
                 }
             }
         }
         owner.nominate(&next.pending);
-        owner.accept_authoritative(&next.pending, &stream);
+        if owner.accept_authoritative(&next.pending, &stream)
+            && let Some(stock) = &next.routed_stock
+            && let Some(old) = old
+        {
+            stream.acknowledge_packed_donors(
+                next.pending.cut().scope().tier.room,
+                old.pending.packet.generation(),
+                stock.donor_roots.iter().copied(),
+            );
+        }
         visual.protect_selected(
-            next.pending.cut().models().iter().filter_map(|model| {
-                model.regional_product().is_some().then_some(model.node)
-            }),
+            next.pending
+                .cut()
+                .models()
+                .iter()
+                .filter_map(|model| model.regional_product().is_some().then_some(model.node)),
         );
         root.submitted = None;
         root.near_stock = false;
@@ -793,9 +834,7 @@ fn update(
             demand[0].sort_unstable_by_key(|&(intent, node)| {
                 (intent, std::cmp::Reverse(node.level()), node)
             });
-            input
-                .visual
-                .set_demand(&tiers, demand[0].iter().copied());
+            input.visual.set_demand(&tiers, demand[0].iter().copied());
             let has_regional_product = |node| {
                 tiers
                     .plans
@@ -1048,7 +1087,7 @@ impl EyeRoots {
                         preview: None,
                         successor: None,
                         geometry_gates: BTreeMap::new(),
-                        declared_stock: BTreeSet::new(),
+                        declared_stock: Arc::default(),
                         refused_grazing: None,
                         clipped_aliases: false,
                     })
@@ -1141,7 +1180,8 @@ fn refresh_eye(
             || (!installed.pending.cut().current(bindings.stream)
                 && !(installed.pending.packet.coverage_frame().is_some()
                     && installed.pending.cut().retains_routed_stock(
-                        bindings.stream, installed.pending.packet.generation(),
+                        bindings.stream,
+                        installed.pending.packet.generation(),
                     )))
             || !installed.pending.cut().models().iter().all(|model| {
                 let clip = grazing.is_none() && !regional;
@@ -1215,7 +1255,15 @@ fn refresh_eye(
         let waiting_for_bridge = root.prepared.as_ref().is_some_and(|next| {
             (prepared.is_regional() || next.is_regional()) && next.current(bindings.stream)
         });
-        owner.need_stock(prepared.scope(), root.near_stock || waiting_for_bridge);
+        if let Some(next) = root
+            .successor
+            .as_ref()
+            .filter(|next| !next.released_cells.is_empty())
+        {
+            owner.need_stock_cells(prepared.scope(), next.released_cells.clone());
+        } else {
+            owner.need_stock(prepared.scope(), root.near_stock || waiting_for_bridge);
+        }
         if let Some(receipt) = installed.report.lock().unwrap().take() {
             let phase_cost = receipt.phase_cost;
             let canonical = receipt.canonical.clone();
@@ -1271,24 +1319,45 @@ fn refresh_stock(
     let mut pending = prepared.packet(next_serial(generation)?, true)?;
     let incumbent = old.pending.packet.generation();
     if old.pending.packet.coverage_frame().is_some()
-        && old.pending.cut().retains_routed_stock(bindings.stream, incumbent)
+        && old
+            .pending
+            .cut()
+            .retains_routed_stock(bindings.stream, incumbent)
     {
         let request = view.intent(&pending.packet, frame);
+        let complete: BTreeSet<_> = prepared
+            .stock()
+            .iter()
+            .copied()
+            .chain(root.declared_stock.iter().copied().filter(|entity| {
+                old.pending.cut().stock().binary_search(entity).is_err()
+                    && commands.get_entity(*entity).is_ok()
+            }))
+            .collect();
         if !view.cut.as_mut()?.request_regional_routing_successor(
             root.key,
             incumbent,
             request,
-            CpuVisibilitySelection::new(prepared.stock().iter().copied()),
+            CpuVisibilitySelection::new(complete.iter().copied()),
         ) {
             return None;
         }
         for &entity in prepared.stock() {
-            commands.entity(entity).insert_if_new(ManagedVisibilityCandidate);
+            commands
+                .entity(entity)
+                .insert_if_new(ManagedVisibilityCandidate);
         }
         root.successor = Some(Arc::new(Attachment {
             pending,
             authoritative: true,
             routing_only: true,
+            routed_stock: Some(StockRouting::staged(
+                complete,
+                &root.declared_stock,
+                old.pending.cut(),
+                &prepared,
+            )),
+            released_cells: BTreeSet::new(),
             exclusive: AtomicBool::new(false),
             acknowledged: AtomicBool::new(false),
             report: Mutex::new(None),
@@ -1320,12 +1389,14 @@ fn refresh_stock(
     cut.request(root.key, Some(request));
     owner.retire(old.pending.cut().scope());
     owner.nominate(&pending);
-    root.declared_stock = prepared.stock().iter().copied().collect();
+    root.declared_stock = Arc::new(prepared.stock().iter().copied().collect());
     root.submitted = None;
     root.installed = Some(Arc::new(Attachment {
         pending,
         authoritative: true,
         routing_only: false,
+        routed_stock: None,
+        released_cells: BTreeSet::new(),
         exclusive: AtomicBool::new(true),
         acknowledged: AtomicBool::new(false),
         report: Mutex::new(None),
@@ -1361,7 +1432,10 @@ fn select_eye(
             && staged.pending.cut().current(bindings.stream)
             && {
                 let intent = view.intent(&staged.pending.packet, frame);
-                view.cut.as_mut().unwrap().request_regional_successor(root.key, intent)
+                view.cut
+                    .as_mut()
+                    .unwrap()
+                    .request_regional_successor(root.key, intent)
             }
         {
             continue;
@@ -1500,7 +1574,7 @@ fn select_eye(
                 )
             {
                 root.near_stock = false;
-                owner.need_stock(staged.pending.cut().scope(), false);
+                owner.need_stock_cells(staged.pending.cut().scope(), staged.released_cells.clone());
                 continue;
             }
             cancel_regional_successor(root, cut, commands);
@@ -1663,16 +1737,16 @@ fn install_one(
                 && outgoing.authoritative
                 && outgoing.pending.packet.coverage_frame().is_some()
                 && prepared.scope() == outgoing.pending.cut().scope()
-                && prepared.stock() == outgoing.pending.cut().stock()
+                && outgoing.pending.cut().current(stream)
                 && let Some(generation) = next_serial(generation)
                 && let Some(pending) = prepared.packet(generation, true)
-                && view.cut.as_mut().unwrap().request_regional_successor(
+                && let Some(routed_stock) = stage_representation_successor(
+                    view,
                     root.key,
-                    StaticMeshPrimaryIntent::new(
-                        &pending.packet,
-                        frame,
-                        StaticMeshRangeFrontier::Parent,
-                    ),
+                    &root.declared_stock,
+                    outgoing,
+                    &pending,
+                    frame,
                 )
             {
                 for alias in prepared
@@ -1688,12 +1762,17 @@ fn install_one(
                     incumbent = %outgoing.pending.packet.generation(),
                     successor = %pending.packet.generation(),
                     models = ?prepared.models().iter().map(|model| model.node).collect::<Vec<_>>(),
+                    mixed_stock = routed_stock.is_some(),
                     frame, "forest runtime staged direct regional successor"
                 );
+                let released_cells = outgoing.pending.cut().released_donor_cells(&prepared);
+                owner.need_stock_cells(prepared.scope(), released_cells.clone());
                 root.successor = Some(Arc::new(Attachment {
                     pending,
                     authoritative: true,
                     routing_only: false,
+                    routed_stock,
+                    released_cells,
                     exclusive: AtomicBool::new(false),
                     acknowledged: AtomicBool::new(false),
                     report: Mutex::new(None),
@@ -1703,7 +1782,6 @@ fn install_one(
                 root.incoming = None;
                 root.prepared = None;
                 root.near_stock = false;
-                owner.need_stock(prepared.scope(), false);
                 return true;
             }
             if prepared.is_regional() || outgoing.pending.cut().is_regional() {
@@ -1715,7 +1793,16 @@ fn install_one(
                             outgoing_regional = outgoing.pending.cut().is_regional(), incoming_regional = prepared.is_regional(),
                             "forest runtime waiting for stock bridge");
                     }
-                    owner.need_stock(outgoing.pending.cut().scope(), true);
+                    if authoritative && outgoing.authoritative {
+                        let released = outgoing.pending.cut().released_donor_cells(&prepared);
+                        if released.is_empty() {
+                            owner.need_stock(outgoing.pending.cut().scope(), true);
+                        } else {
+                            owner.need_stock_cells(outgoing.pending.cut().scope(), released);
+                        }
+                    } else {
+                        owner.need_stock(outgoing.pending.cut().scope(), true);
+                    }
                     continue;
                 }
                 replace_regional = true;
@@ -1733,7 +1820,7 @@ fn install_one(
                         outgoing.pending.cut(),
                         submitted,
                         prepared,
-                        &mut root.declared_stock,
+                        Arc::make_mut(&mut root.declared_stock),
                         commands,
                     )
                 {
@@ -1789,7 +1876,7 @@ fn install_one(
         }
         cut.request(root.key, Some(request));
         owner.nominate(&pending);
-        root.declared_stock = prepared.stock().iter().copied().collect();
+        root.declared_stock = Arc::new(prepared.stock().iter().copied().collect());
         root.incoming = None;
         root.prepared = None;
         root.near_stock = false;
@@ -1803,6 +1890,8 @@ fn install_one(
             pending,
             authoritative,
             routing_only: false,
+            routed_stock: None,
+            released_cells: BTreeSet::new(),
             exclusive: AtomicBool::new(false),
             acknowledged: AtomicBool::new(false),
             report: Mutex::new(None),
@@ -1812,6 +1901,39 @@ fn install_one(
         return true;
     }
     false
+}
+
+fn stage_representation_successor(
+    view: &mut CameraView,
+    key: StaticMeshCutScope,
+    declared_stock: &BTreeSet<Entity>,
+    incumbent: &Attachment,
+    next: &PendingCut,
+    frame: u32,
+) -> Option<Option<StockRouting>> {
+    let intent = view.intent(&next.packet, frame);
+    let cut = view.cut.as_mut()?;
+    let from = incumbent.pending.cut();
+    let to = next.cut();
+    if to.stock() == from.stock() && cut.request_regional_successor(key, intent.clone()) {
+        return Some(None);
+    }
+    let delta = to.regional_stock_delta(from)?;
+    let complete: BTreeSet<_> = declared_stock
+        .iter()
+        .copied()
+        .chain(to.stock().iter().copied())
+        .chain(delta.release.iter().map(|draw| draw.draw.id()))
+        .collect();
+    cut.request_regional_mixed_successor(
+        key,
+        incumbent.pending.packet.generation(),
+        intent,
+        CpuVisibilitySelection::new(complete.iter().copied()),
+        delta.release,
+        delta.absorb,
+    )
+    .then(|| Some(StockRouting::staged(complete, declared_stock, from, to)))
 }
 
 impl CanonicalRoot {
@@ -2054,7 +2176,7 @@ fn detach(
     root.near_stock = false;
     root.distance_frontier = None;
     root.canonical = None;
-    root.declared_stock.clear();
+    root.declared_stock = Arc::default();
 }
 
 #[derive(Resource, Default)]

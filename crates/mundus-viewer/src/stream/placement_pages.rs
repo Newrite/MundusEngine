@@ -17,7 +17,11 @@ use std::{
 };
 
 use super::forest_source::PackedForestCoverage;
-use crate::{forest_view::runtime::RegionalDonorCoverage, frame_budget::FrameBudget};
+use crate::{
+    forest_tier_startup::{regional::{CanopyStockCoverage, RegionalCanopies}, visual::VisualForestProducts},
+    forest_view::runtime::RegionalDonorCoverage,
+    frame_budget::FrameBudget,
+};
 use bevy::tasks::{AsyncComputeTaskPool, TaskPool};
 use mundus_world::Bounds;
 
@@ -557,7 +561,33 @@ struct PageDemand {
     pending_sun: Vec<usize>,
     pending_lights: Vec<usize>,
     ranked: Vec<usize>,
-    independent: Vec<bool>,
+    donors: Vec<DonorDemand>,
+    canopy: Option<PrimaryCanopyDemand>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DonorDemand {
+    main_color: bool,
+    main_c3: bool,
+    independent: bool,
+}
+
+pub(super) struct PrimaryCanopyDemand {
+    pub(super) before_c3_far: f32,
+    pub(super) coverage: Option<CanopyStockCoverage>,
+}
+
+impl PageDemand {
+    fn donor_stock_needed(
+        &self,
+        index: usize,
+        id: PlacementPageId,
+        omission: &PackedForestCoverage,
+    ) -> bool {
+        let need = self.donors[index];
+        need.independent || need.main_c3 && self.canopy.as_ref().and_then(|canopy| canopy.coverage.as_ref())
+            .is_none_or(|coverage| !coverage.covers_bases(id, omission.donor_bases()))
+    }
 }
 
 #[derive(Default)]
@@ -1094,11 +1124,17 @@ impl PageRoom {
 
     fn can_omit_donors(&self, index: usize, omission: &PackedForestCoverage) -> bool {
         let Some(demand) = &self.demand else { return false };
-        !demand.independent[index]
-            && self.published_grant(self.source.descriptor(index).id, omission)
-                .is_some_and(|grant| !grant.stock_needed)
+        let id = self.source.descriptor(index).id;
+        let need = demand.donors[index];
+        !demand.donor_stock_needed(index, id, omission)
+            && if need.main_color || !need.main_c3 {
+                self.published_grant(id, omission).is_some_and(|grant| !grant.stock_needed)
+            } else {
+                true
+            }
     }
 
+    #[cfg(test)]
     pub(super) fn demand(
         &mut self,
         space: &str,
@@ -1106,10 +1142,30 @@ impl PageRoom {
         attempted: Option<Pose>,
         settings: ViewSettings,
     ) -> bool {
+        self.demand_with_canopy(space, pose, attempted, settings, None)
+    }
+
+    pub(super) fn demand_with_canopy(
+        &mut self,
+        space: &str,
+        pose: Pose,
+        attempted: Option<Pose>,
+        settings: ViewSettings,
+        canopy: Option<PrimaryCanopyDemand>,
+    ) -> bool {
         let attempted = attempted.filter(|p| *p != pose);
         if !self.local_lights_changed
             && self.demand.as_ref().is_some_and(|d| {
                 d.pose == pose && d.attempted == attempted && d.settings == settings
+                    && match (&d.canopy, &canopy) {
+                        (Some(a), Some(b)) => a.before_c3_far == b.before_c3_far && match (&a.coverage, &b.coverage) {
+                            (Some(a), Some(b)) => a.same(b),
+                            (None, None) => true,
+                            _ => false,
+                        },
+                        (None, None) => true,
+                        _ => false,
+                    }
             })
         {
             return false;
@@ -1118,8 +1174,21 @@ impl PageRoom {
             proposed_sun: None,
             ..settings
         };
-        let mut independent = vec![false; self.source.len()];
-        let mut select = |volume: &coverage::Volume| {
+        let mut donors = vec![DonorDemand::default(); self.source.len()];
+        let current_volume = coverage::Volume::new(pose, current, &self.local_lights.active);
+        let before_c3 = canopy.as_ref().map(|canopy| {
+            coverage::Volume::with_receiver_limit(
+                pose,
+                ViewSettings { mirror_height: None, ..current },
+                &[],
+                Some(MotionSunCoverage {
+                    receiver_far: canopy.before_c3_far,
+                    sample_cascade_far: canopy.before_c3_far,
+                }),
+            )
+        });
+        let packed = self.packed_source().is_some();
+        let mut select = |volume: &coverage::Volume, near: Option<&coverage::Volume>| {
             let mut indices = Vec::new();
             self.index.visit(
                 volume,
@@ -1127,10 +1196,17 @@ impl PageRoom {
                 |i| {
                     if self.needs_stock(i, volume) {
                         indices.push(i);
-                        if self.packed_source().is_some()
-                            && volume.needs_stock(self.source.descriptor(i).bounds, true)
-                        {
-                            independent[i] = true;
+                        if packed {
+                            let page = self.source.descriptor(i);
+                            let demand = &mut donors[i];
+                            demand.main_color |= volume.sees_main(page.bounds);
+                            if volume.needs_stock(page.bounds, true) {
+                                if near.is_some_and(|near| volume.main_c3_only(page.bounds, near)) {
+                                    demand.main_c3 = true;
+                                } else {
+                                    demand.independent = true;
+                                }
+                            }
                         }
                     }
                     true
@@ -1138,16 +1214,9 @@ impl PageRoom {
             );
             indices
         };
-        let current_volume = coverage::Volume::new(pose, current, &self.local_lights.active);
-        let required = select(&current_volume);
+        let required = select(&current_volume, before_c3.as_ref());
         let approaching = attempted
-            .map(|pose| {
-                select(&coverage::Volume::new(
-                    pose,
-                    current,
-                    &self.local_lights.active,
-                ))
-            })
+            .map(|pose| select(&coverage::Volume::new(pose, current, &self.local_lights.active), None))
             .unwrap_or_default();
         let mut pending_sun = Vec::new();
         if !settings.all
@@ -1162,7 +1231,7 @@ impl PageRoom {
                 |index| self.source.descriptor(index).bounds,
                 |i| {
                     if volume.needs_stock(self.source.descriptor(i).bounds, true) {
-                        independent[i] = true;
+                        donors[i].independent = true;
                     }
                     if required.binary_search(&i).is_err() && self.needs_stock(i, &volume) {
                         pending_sun.push(i);
@@ -1191,7 +1260,7 @@ impl PageRoom {
                 &pending,
                 |i| self.source.descriptor(i).bounds,
                 |i| {
-                    independent[i] = true;
+                    donors[i].independent = true;
                     if required.binary_search(&i).is_err()
                         && approaching.binary_search(&i).is_err()
                         && pending_sun.binary_search(&i).is_err()
@@ -1261,13 +1330,14 @@ impl PageRoom {
             pending_sun,
             pending_lights,
             ranked,
-            independent,
+            donors,
+            canopy,
         });
         self.local_lights_changed = false;
         true
     }
 
-    fn model_reclaim_candidate(&mut self, pressure: u64) -> Option<(PlacementPageId, u64)> {
+    fn model_reclaim_candidate(&mut self, pressure: u64) -> Option<(ModelReclaimTarget, u64)> {
         let demand = self.demand.as_ref()?;
         if demand.settings.all {
             return None;
@@ -1279,13 +1349,28 @@ impl PageRoom {
                 .and_then(|id| self.resident.range((Excluded(id), Unbounded)).next())
                 .or_else(|| self.resident.first_key_value())?;
             self.reclaim_cursor = Some(id);
-            let bytes = page.sections().map(|(draws, _)| draws.static_draws.reserved_bytes).sum();
-            if bytes == 0 || !self.can_reclaim_models(id, page, demand) {
-                continue;
-            }
-            if best.is_none_or(|(_, old)| reclaim_fit(bytes, pressure) > reclaim_fit(old, pressure))
-            {
-                best = Some((id, bytes));
+            let donor = self.reclaimable_donor(id, page, demand);
+            let whole = self.can_reclaim_models(id, page, demand);
+            let donor_bytes = donor.map(|draws| draws.static_draws.reserved_bytes);
+            let whole_bytes = whole.then(|| {
+                page.sections()
+                    .map(|(draws, _)| draws.static_draws.reserved_bytes)
+                    .sum()
+            });
+            for (section, bytes) in [
+                (ModelReclaimSection::Donor, donor_bytes),
+                (ModelReclaimSection::Whole, whole_bytes),
+            ] {
+                let Some(bytes) = bytes.filter(|&bytes| bytes != 0) else {
+                    continue;
+                };
+                let target = ModelReclaimTarget { id, section };
+                let fit = model_reclaim_fit(target, bytes, pressure);
+                if best.is_none_or(|(old_target, old)| {
+                    fit > model_reclaim_fit(old_target, old, pressure)
+                }) {
+                    best = Some((target, bytes));
+                }
             }
         }
         best
@@ -1298,13 +1383,54 @@ impl PageRoom {
         demand: &PageDemand,
     ) -> bool {
         !demand.settings.all
-            && page.sections().all(|(draws, preparation)| preparation.ready() && !draws.ray_watch.pending())
+            && page
+                .donor
+                .as_ref()
+                .is_none_or(|donor| donor.protected_by.is_none())
+            && page
+                .sections()
+                .all(|(draws, preparation)| preparation.ready() && !draws.ray_watch.pending())
             && self.source.index_of(id).is_some_and(|index| {
                 demand.required.binary_search(&index).is_err()
                     && demand.approaching.binary_search(&index).is_err()
                     && demand.pending_sun.binary_search(&index).is_err()
                     && demand.pending_lights.binary_search(&index).is_err()
             })
+    }
+
+    fn reclaimable_donor<'a>(
+        &self,
+        id: PlacementPageId,
+        page: &'a PageDraws,
+        demand: &PageDemand,
+    ) -> Option<&'a PlacementDraws> {
+        let donor = page.donor.as_ref()?;
+        let omission = page.omission.as_ref()?;
+        let index = self.source.index_of(id)?;
+        let Preparation::Ready(view) = page.preparation else {
+            return None;
+        };
+        if demand.settings.all
+            || donor.protected_by.is_some()
+            || !matches!(donor.preparation, Preparation::Ready(bound) if bound == view)
+            || donor.draws.ray_watch.pending()
+            || page.revision != self.source.descriptor(index).revision
+            || !self.can_omit_donors(index, omission)
+        {
+            return None;
+        }
+        let grant = self.published_grant(id, omission)?;
+        (!grant.stock_needed && grant.eye == view.camera).then_some(&donor.draws)
+    }
+
+    pub(super) fn retired_donor_was_covered(
+        &self,
+        id: PlacementPageId,
+        omission: &PackedForestCoverage,
+        incumbent: std::num::NonZeroU64,
+    ) -> bool {
+        self.published_grant(id, omission)
+            .is_some_and(|grant| grant.packet.generation() == incumbent)
     }
 
     fn prepared(&self, index: usize) -> bool {
@@ -1486,11 +1612,14 @@ impl PageRoom {
                     return true;
                 }
                 let descriptor = self.source.descriptor(i);
-                self.prepared(i) && (!volume.needs_stock(descriptor.bounds, true)
-                    || self.resident.get(&descriptor.id).is_some_and(|page| {
-                        page.omission.is_none()
-                            || page.donor.as_ref().is_some_and(|donor| donor.preparation.ready())
-                    }))
+                self.prepared(i) && self.resident.get(&descriptor.id).is_some_and(|page| {
+                    let Some(omission) = &page.omission else { return true };
+                    page.donor.as_ref().is_some_and(|donor| donor.preparation.ready())
+                        || !volume.needs_stock(descriptor.bounds, true)
+                            && (!volume.sees_main(descriptor.bounds)
+                                || self.published_grant(descriptor.id, omission)
+                                    .is_some_and(|grant| !grant.stock_needed))
+                })
             },
         )
     }
@@ -1706,8 +1835,28 @@ impl PageRoom {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ModelReclaimSection {
+    Whole,
+    Donor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ModelReclaimTarget {
+    id: PlacementPageId,
+    section: ModelReclaimSection,
+}
+
 fn reclaim_fit(bytes: u64, pressure: u64) -> (u64, Reverse<u64>) {
     (bytes.min(pressure), Reverse(bytes))
+}
+
+fn model_reclaim_fit(
+    target: ModelReclaimTarget,
+    bytes: u64,
+    pressure: u64,
+) -> ((u64, Reverse<u64>), ModelReclaimSection) {
+    (reclaim_fit(bytes, pressure), target.section)
 }
 
 /// Cut evaluation runs first. Only the current main room and the portal
@@ -1745,22 +1894,24 @@ pub(super) fn reclaim_model_page(
         else {
             continue;
         };
-        if let Some((id, bytes)) = pages.model_reclaim_candidate(pressure)
-            && best
-                .is_none_or(|(_, _, old)| reclaim_fit(bytes, pressure) > reclaim_fit(old, pressure))
+        if let Some((target, bytes)) = pages.model_reclaim_candidate(pressure)
+            && best.is_none_or(|(_, old_target, old)| {
+                model_reclaim_fit(target, bytes, pressure)
+                    > model_reclaim_fit(old_target, old, pressure)
+            })
         {
-            best = Some((space, id, bytes));
+            best = Some((space, target, bytes));
         }
     }
-    let Some((space, id, bytes)) = best else {
+    let Some((space, target, bytes)) = best else {
         return;
     };
-    detach_model_page(stream, space, id, pressure, bytes, commands);
+    detach_model_target(stream, space, target, pressure, bytes, commands);
 }
 
 struct ReclaimableModelSlab<'a> {
     backing: bevy::pbr::StaticMeshBacking,
-    pages: Vec<(&'a str, PlacementPageId)>,
+    targets: Vec<(&'a str, ModelReclaimTarget)>,
 }
 
 fn reclaim_model_slab<'a>(
@@ -1784,36 +1935,85 @@ fn reclaim_model_slab<'a>(
             continue;
         };
         for (&id, page) in &pages.resident {
-            if !pages.can_reclaim_models(id, page, demand) {
-                continue;
+            let whole = pages.can_reclaim_models(id, page, demand);
+            let mut add = |draws: &PlacementDraws, section| {
+                let target = ModelReclaimTarget { id, section };
+                for backing in draws
+                    .static_draws
+                    .model_pages
+                    .iter()
+                    .filter_map(bevy::pbr::StaticMeshPageRef::backing)
+                {
+                    slabs
+                        .entry(backing.identity)
+                        .or_insert_with(|| ReclaimableModelSlab {
+                            backing,
+                            targets: Vec::new(),
+                        })
+                        .targets
+                        .push((space, target));
+                }
+            };
+            if whole {
+                add(&page.draws, ModelReclaimSection::Whole);
             }
-            for backing in page.sections().flat_map(|(draws, _)| {
-                draws.static_draws.model_pages.iter().filter_map(bevy::pbr::StaticMeshPageRef::backing)
-            })
-            {
-                let slab = slabs
-                    .entry(backing.identity)
-                    .or_insert_with(|| ReclaimableModelSlab {
-                        backing,
-                        pages: Vec::new(),
-                    });
-                slab.pages.push((space, id));
+            if let Some(donor) = pages.reclaimable_donor(id, page, demand) {
+                add(donor, ModelReclaimSection::Donor);
+            } else if whole && let Some(donor) = &page.donor {
+                add(&donor.draws, ModelReclaimSection::Whole);
             }
         }
     }
     let Some(mut slab) = slabs
         .into_values()
-        .filter(|slab| slab.pages.len() == slab.backing.live_pages)
+        .filter(|slab| slab.targets.len() == slab.backing.live_pages)
         .max_by_key(|slab| reclaim_fit(slab.backing.bytes, pressure))
     else {
         return;
     };
-    slab.pages.sort_unstable();
-    slab.pages.dedup();
-    for (index, (space, id)) in slab.pages.into_iter().enumerate() {
+    // A whole-page victim already includes its donor section if both share the slab.
+    slab.targets.sort_unstable();
+    slab.targets.dedup_by_key(|(space, target)| (*space, target.id));
+    for (index, (space, target)) in slab.targets.into_iter().enumerate() {
         let bytes = if index == 0 { slab.backing.bytes } else { 0 };
-        detach_model_page(stream, space, id, pressure, bytes, commands);
+        detach_model_target(stream, space, target, pressure, bytes, commands);
     }
+}
+
+fn detach_model_target(
+    stream: &mut Stream,
+    space: &str,
+    target: ModelReclaimTarget,
+    pressure: u64,
+    projected_bytes: u64,
+    commands: &mut Commands,
+) {
+    let id = target.id;
+    if target.section == ModelReclaimSection::Whole {
+        detach_model_page(stream, space, id, pressure, projected_bytes, commands);
+        return;
+    }
+    let room = stream
+        .resident
+        .get_mut(space)
+        .expect("evaluated resident room");
+    let generation = room.root;
+    let pages = room.pages.as_mut().expect("evaluated packed page room");
+    let page = pages.resident.get_mut(&id).expect("selected donor page");
+    let residual_root = page.draws.root;
+    let donor = page.donor.take().expect("selected donor section");
+    let donor_root = donor.draws.root;
+    pages.spatial.changed(id);
+    pages.advance_shadow_revision();
+    stream.release_draw_set(space, &donor.draws, commands);
+    commands.entity(donor_root).despawn();
+    stream.placement_revision += 1;
+    info!(
+        %space, ?id, ?generation, ?residual_root, ?donor_root,
+        model_bytes = donor.draws.static_draws.reserved_bytes, projected_bytes,
+        pressure_bytes = pressure, reason = "shared_model_pressure",
+        "placement donor section detached"
+    );
 }
 
 fn detach_model_page(
@@ -1945,12 +2145,12 @@ pub(super) fn schedule(
     main: &str,
     portal: Option<&str>,
     device: Option<&RenderDevice>,
-    visual: Option<&crate::forest_tier_startup::visual::VisualForestProducts>,
+    products: (Option<&VisualForestProducts>, Option<&RegionalCanopies>),
 ) {
     let started = Instant::now();
     let before = stream.page_work.active_read_pages();
     let workers_before = stream.page_work.active_reads();
-    schedule_into_queue(stream, index, editor, main, portal, device, visual);
+    schedule_into_queue(stream, index, editor, main, portal, device, products);
     let submitted = stream.page_work.active_read_pages() - before;
     if submitted != 0 {
         let workers = stream.page_work.active_reads() - workers_before;
@@ -1965,8 +2165,9 @@ fn schedule_into_queue(
     main: &str,
     portal: Option<&str>,
     device: Option<&RenderDevice>,
-    visual: Option<&crate::forest_tier_startup::visual::VisualForestProducts>,
+    products: (Option<&VisualForestProducts>, Option<&RegionalCanopies>),
 ) {
+    let (visual, canopies) = products;
     let started = Instant::now();
     let jobs = stream.placement_page_jobs;
     // Bound packed reads and authored row snapshots waiting for publication.
@@ -1988,10 +2189,10 @@ fn schedule_into_queue(
         {
             continue;
         }
-        let Some((generation, pages)) = stream
+        let Some((generation, sun_revision, pages)) = stream
             .resident
             .get(space)
-            .and_then(|room| Some((room.root, room.pages.as_ref()?)))
+            .and_then(|room| Some((room.root, room.sun_revision, room.pages.as_ref()?)))
         else {
             continue;
         };
@@ -2064,24 +2265,41 @@ fn schedule_into_queue(
                 return;
             }
         }
+        let planned_canopy = (space == main).then(|| {
+            let demand = pages.demand.as_ref()?;
+            demand.canopy.as_ref()?;
+            canopies?.planned_stock(generation, pages.packed_source()?, demand.pose, sun_revision, started)
+        }).flatten();
         let defer_donors = |page: PageDescriptor| {
             let source = pages.packed_source()?;
             let index = pages.source.index_of(page.id)?;
-            if pages.demand.as_ref()?.independent[index] {
+            let demand = pages.demand.as_ref()?;
+            let need = demand.donors[index];
+            if need.independent {
                 return None;
             }
+            let may_defer = |coverage: &PackedForestCoverage| {
+                !demand.donor_stock_needed(index, page.id, coverage)
+                    || need.main_c3 && planned_canopy.as_ref().is_some_and(|canopy| {
+                        canopy.can_wait_for_bases(page.id, coverage.donor_bases())
+                    })
+            };
             if let Some(grant) = pages.regional_donors.get(&page.id.cell)
-                && !grant.stock_needed && grant.packet.coverage_frame().is_some()
+                && ((!need.main_color && need.main_c3)
+                    || !grant.stock_needed && grant.packet.coverage_frame().is_some())
+                && may_defer(&grant.coverage)
             {
                 return Some(grant.coverage.clone());
             }
             let visual = visual?;
-            if let Some(plan) = visual.planned_color_stock(generation, source, page.id.cell, started) {
+            let coverage = if let Some(plan) = visual.planned_color_stock(generation, source, page.id.cell, started) {
                 let bases = settings.forest_leaves.as_ref()?.clone();
-                return Some(PackedForestCoverage::from_packet(plan.slab().packet_arc().clone(), bases));
-            }
-            let catalogue = visual.early_color_stock(generation, source, page.id.cell, started)?;
-            Some(PackedForestCoverage::from_catalogue(source, catalogue))
+                PackedForestCoverage::from_packet(plan.slab().packet_arc().clone(), bases)
+            } else {
+                let catalogue = visual.early_color_stock(generation, source, page.id.cell, started)?;
+                PackedForestCoverage::from_catalogue(source, catalogue)
+            };
+            may_defer(&coverage).then_some(coverage)
         };
         let mut candidates = pages.candidates(&stream.page_work, generation, false);
         let mut foreground = Vec::new();
@@ -2112,6 +2330,14 @@ fn schedule_into_queue(
                 return;
             }
             let planned = defer_donors(page);
+            if receipts::enabled() && planned.is_some()
+                && pages.source.index_of(page.id).is_some_and(|i| {
+                    pages.demand.as_ref().is_some_and(|demand| demand.donors[i].main_c3)
+                })
+            {
+                debug!(target: "mundus_viewer::placement_page_receipts",
+                    %space, ?generation, id = ?page.id, "placement donor deferral uses main C3 representation demand");
+            }
             if let Some(omission) = pages.resident.get(&page.id).and_then(|page| page.omission.as_ref())
                 && planned.as_ref().is_some_and(|coverage| coverage.identity == omission.identity)
             {
@@ -3738,7 +3964,16 @@ mod tests {
             pages.reclaim_cursor,
             Some(ids[MODEL_RECLAIM_PROBES_PER_ROOM - 1])
         );
-        assert_eq!(pages.model_reclaim_candidate(1), Some((victim, 1)));
+        assert_eq!(
+            pages.model_reclaim_candidate(1),
+            Some((
+                ModelReclaimTarget {
+                    id: victim,
+                    section: ModelReclaimSection::Whole,
+                },
+                1,
+            ))
+        );
     }
 
     #[test]

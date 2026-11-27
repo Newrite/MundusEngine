@@ -645,8 +645,9 @@ mod tests {
 
     #[test]
     fn retiring_a_donor_section_preserves_the_residual_caster_domain() {
+        use super::super::{ModelReclaimSection, ModelReclaimTarget, detach_model_target};
         use crate::stream::{PlacementDraws, placement_pages::DonorSection};
-        use std::sync::Arc;
+        use std::{num::NonZeroU64, sync::Arc};
 
         let (_fixture, mut app, space) =
             cooked_viewer_placements("sculpture-east", None, |_, template| {
@@ -681,7 +682,7 @@ mod tests {
             .id;
         assert!(publish_test_page(app.world_mut(), &space, id, 8));
 
-        let (residual, residual_draw, preparation) = {
+        let (room_root, residual, residual_draw, preparation) = {
             let mut stream = app.world_mut().resource_mut::<Stream>();
             stream.mark_test_view_ready(&space);
             let room = stream.resident.get_mut(&space).unwrap();
@@ -690,6 +691,7 @@ mod tests {
             page.preparation = room.preparation;
             assert_eq!(page.draws.static_draws.counts, [2]);
             (
+                room.root,
                 page.draws.root,
                 page.draws.assets[page.draws.static_draws.start].0,
                 page.preparation,
@@ -698,6 +700,7 @@ mod tests {
         app.world_mut().run_schedule(PostUpdate);
         let bounds = *app.world().get::<Aabb>(residual_draw).unwrap();
         let donor = app.world_mut().spawn_empty().id();
+        let incumbent = NonZeroU64::new(1).unwrap();
         let donor_draw = app
             .world_mut()
             .spawn((
@@ -705,6 +708,7 @@ mod tests {
                 GlobalTransform::IDENTITY,
                 MeshMaterial3d::<StandardMaterial>::default(),
                 StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY])).unwrap(),
+                ChildOf(donor),
             ))
             .id();
         {
@@ -725,7 +729,7 @@ mod tests {
             page.donor = Some(DonorSection {
                 draws,
                 preparation,
-                protected_by: None,
+                protected_by: Some(incumbent),
             });
             pages.spatial.changed(id);
         }
@@ -746,16 +750,30 @@ mod tests {
 
         {
             let mut stream = app.world_mut().resource_mut::<Stream>();
-            let pages = stream
-                .resident
-                .get_mut(&space)
-                .unwrap()
-                .pages
-                .as_mut()
-                .unwrap();
-            pages.resident.get_mut(&id).unwrap().donor = None;
-            pages.spatial.changed(id);
+            let other = NonZeroU64::new(2).unwrap();
+            stream.acknowledge_packed_donors(room_root, other, [(id, donor)]);
+            stream.acknowledge_packed_donors(room_root, incumbent, [(id, residual)]);
+            let marker = |stream: &Stream| {
+                stream.resident[&space].pages.as_ref().unwrap().resident[&id]
+                    .donor
+                    .as_ref()
+                    .unwrap()
+                    .protected_by
+            };
+            assert_eq!(marker(&stream), Some(incumbent));
+            stream.acknowledge_packed_donors(room_root, incumbent, [(id, donor)]);
+            assert_eq!(marker(&stream), None);
         }
+        let detach_space = space.clone();
+        app.world_mut()
+            .run_system_once(move |mut stream: ResMut<Stream>, mut commands: Commands| {
+                let target = ModelReclaimTarget {
+                    id,
+                    section: ModelReclaimSection::Donor,
+                };
+                detach_model_target(&mut stream, &detach_space, target, 1, 1, &mut commands);
+            })
+            .unwrap();
         app.world_mut().run_system_once(register).unwrap();
         assert_eq!(roots(app.world()), [Some(residual), None]);
         assert_eq!(
@@ -765,7 +783,8 @@ mod tests {
                 .0,
             residual
         );
-        assert!(app.world().get::<ShadowPageDomain>(donor).is_none());
+        assert!(app.world().get_entity(donor).is_err());
+        assert!(app.world().get_entity(donor_draw).is_err());
     }
 
     #[test]

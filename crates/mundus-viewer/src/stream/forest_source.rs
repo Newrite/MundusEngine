@@ -313,11 +313,12 @@ impl PackedForestCoverage {
         }
     }
 
-    pub(super) fn covered_bases(&self, mut covers: impl FnMut(&str) -> bool) -> bool {
-        match &self.membership {
-            DonorMembership::Packet { packet, .. } => packet.bases().iter().all(|base| covers(&base.id)),
-            DonorMembership::Catalogue { bases, .. } => bases.iter().all(|base| covers(base)),
-        }
+    pub(super) fn donor_bases(&self) -> impl Iterator<Item = &str> + Clone {
+        let (packet, catalogue) = match &self.membership {
+            DonorMembership::Packet { packet, .. } => (packet.bases(), &[][..]),
+            DonorMembership::Catalogue { bases, .. } => (&[][..], bases.as_ref()),
+        };
+        packet.iter().map(|base| base.id.as_str()).chain(catalogue.iter().map(String::as_str))
     }
 
     pub(super) fn membership(
@@ -1412,8 +1413,8 @@ impl ForestSourcePartition {
         })
     }
 
-    /// A previously absent donor route can grow while its new physical entities
-    /// are still held by the exact incumbent. Previously routed roots stay fixed.
+    /// Validate that all changed roots remain covered by the incumbent while the
+    /// renderer checks the new physical routing. Ordinary residual roots stay fixed.
     pub(crate) fn retains_routed_stock(
         &self,
         stream: &Stream,
@@ -1427,9 +1428,23 @@ impl ForestSourcePartition {
                         && resident.donor.as_ref().is_none_or(|donor| donor.protected_by == Some(incumbent))
                 }
                 (None, None) => true,
-                (Some(root), Some(resident)) => resident.forest_section().is_some_and(|(draws, _)| draws.root == root),
+                (Some(root), Some(resident)) => match resident.forest_section() {
+                    Some((draws, _)) => draws.root == root,
+                    None => self.coverage == ForestSourceCoverage::Parent
+                        && resident.omission.as_ref().is_some_and(|omission| {
+                            omission.identity == self.identity
+                                && room.retired_donor_was_covered(page.id, omission, incumbent)
+                        }),
+                },
                 (Some(_), None) => false,
             })
+        })
+    }
+
+    pub(crate) fn routed_packed_roots(&self) -> impl Iterator<Item = (PlacementPageId, Entity)> + '_ {
+        self.pages.iter().filter_map(|page| {
+            (self.packed_bases.is_some() && self.coverage == ForestSourceCoverage::Parent)
+                .then_some((page.id, page.root?))
         })
     }
 
