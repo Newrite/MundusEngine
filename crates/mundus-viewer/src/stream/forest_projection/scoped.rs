@@ -188,6 +188,40 @@ impl ScopedForestProjectionCache {
         Sections: IntoIterator<Item = ScopedForestSection<'a>>,
     {
         let index = view.pass.index();
+        let candidates: Vec<_> = cuts.into_iter().take(grant.max_roots_per_view).collect();
+        // With no competing view and a whole retained projection, the prior
+        // grant allocation still fits. Validate the live backing, then keep
+        // the existing request roster and texture floors as well as the cut.
+        if self.views[1 - index].is_none()
+            && self.views[index].as_ref().is_some_and(|previous| {
+                candidates.len() == previous.roots.len()
+                    && candidates.iter().zip(previous.roots.values()).all(
+                        |((cut, _), root)| {
+                            root.complete
+                                && root.matches(&view, cut)
+                                && root.sections.values().all(|section| {
+                                    section.attempt.grant == grant.standby
+                                })
+                                && coverage_frame(cut.packet).is_some_and(|frame| {
+                                    cut.packet.is_authoritative_regional()
+                                        || recent_submission(inputs.frame, frame)
+                                })
+                                && root.backing_is_current(
+                                    inputs.stream,
+                                    inputs.geometry,
+                                    |cut| cut.proxy_bindings_current(
+                                        inputs.geometry, inputs.textures, inputs.materials,
+                                    ),
+                                    |standby| standby.is_current(
+                                        inputs.stream, inputs.geometry, inputs.textures, inputs.materials,
+                                    ),
+                                )
+                        },
+                    )
+            })
+        {
+            return;
+        }
         if self.views[1 - index].is_some() {
             self.revoke_invalid(
                 inputs.stream,
@@ -210,7 +244,6 @@ impl ScopedForestProjectionCache {
             usage = StandbyUsage::default();
         }
         let previous = self.views[index].clone();
-        let candidates: Vec<_> = cuts.into_iter().take(grant.max_roots_per_view).collect();
         let mut seen = BTreeSet::new();
         let duplicates: BTreeSet<_> = candidates
             .iter()
@@ -289,14 +322,7 @@ impl ScopedForestProjectionCache {
         {
             return None;
         }
-        let previous = previous.filter(|old| {
-            old.scope == scope
-                && old.source_eye == view.source_eye
-                && old.space == view.space
-                && old.packet.generation() == cut.packet.generation()
-                && old.backing.as_ptr() == Arc::as_ptr(cut.backing)
-                && &old.stock_cells == cut.stock_cells
-        });
+        let previous = previous.filter(|old| old.matches(view, &cut));
         if let Some(previous) = previous.filter(|root| root.complete)
             && previous.sections.values().all(|section| {
                 section.attempt.grant == grant
@@ -769,6 +795,17 @@ impl ScopedForestProjection {
 }
 
 impl ProjectedRoot {
+    fn matches(&self, view: &ScopedForestView<'_>, cut: &ScopedForestCut<'_>) -> bool {
+        self.scope == cut.scope
+            && self.scope.eye == view.eye
+            && self.scope.tier.room == view.room
+            && self.source_eye == view.source_eye
+            && self.space == view.space
+            && self.packet.generation() == cut.packet.generation()
+            && self.backing.as_ptr() == Arc::as_ptr(cut.backing)
+            && &self.stock_cells == cut.stock_cells
+    }
+
     fn ownership_is_current(&self, stream: &Stream) -> bool {
         valid_room(stream, &self.space, self.scope, self.source_eye)
             && self.backing.strong_count() != 0
