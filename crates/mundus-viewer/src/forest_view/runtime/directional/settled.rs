@@ -20,8 +20,28 @@ pub(super) struct Selection {
     bands: HlodDistanceBands,
     max_source_draws: u32,
     visibility_replay: bool,
+    availability: Availability,
     groups: Box<[Arc<Group>]>,
     pub(super) demand: Demand,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Availability {
+    placement: u64,
+    source: u64,
+    model: u64,
+    mesh: (u64, u64),
+}
+
+impl Availability {
+    pub(super) fn current(input: &Inputs<'_>) -> Self {
+        Self {
+            placement: input.stream.texture_binding_revision(),
+            source: input.source.revision(),
+            model: input.models.selection_revision(),
+            mesh: input.geometry.forest_model_backing_revision(),
+        }
+    }
 }
 
 struct View {
@@ -39,9 +59,10 @@ impl Selection {
         bands: HlodDistanceBands,
         policy: DirectionalForestHlod,
         input: &Inputs<'_>,
+        availability: Availability,
     ) -> Option<Self> {
         let Windows { admitted, early } = input.windows;
-        if admitted.is_none() && early.is_none() {
+        if (admitted.is_none() && early.is_none()) || availability != Availability::current(input) {
             return None;
         }
         let roots: Box<_> = roots.map(root_scope).collect();
@@ -72,6 +93,7 @@ impl Selection {
             bands,
             max_source_draws: policy.max_source_draws.get(),
             visibility_replay: policy.visibility_replay,
+            availability,
             groups,
             demand: demand.clone(),
         })
@@ -87,6 +109,7 @@ impl Selection {
         input: &Inputs<'_>,
     ) -> bool {
         self.bands == bands
+            && self.availability == Availability::current(input)
             && self.max_source_draws == policy.max_source_draws.get()
             && self.visibility_replay == policy.visibility_replay
             && same_publication(input.windows.admitted, self.admitted.as_ref())

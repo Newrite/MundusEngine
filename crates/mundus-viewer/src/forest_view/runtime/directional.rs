@@ -178,6 +178,7 @@ impl Directional {
     ) -> Demand {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.forest.resolve_directional_frontiers").entered();
+        let availability = settled::Availability::current(input);
         let mut demand = Demand::default();
         let mut cuts = BTreeMap::new();
         let mut incumbents = BTreeMap::new();
@@ -246,7 +247,6 @@ impl Directional {
                                 let group = footprint.bounds(member.node).and_then(|bounds| {
                                     self.group(scope, member.node, bounds, input)
                                 });
-                                settled &= group.is_some();
                                 let group = group?;
                                 // Leave oversized branches in current stock
                                 // while the solver considers smaller groups.
@@ -367,8 +367,16 @@ impl Directional {
         demand.models.sort_unstable();
         demand.models.dedup();
         if settled && self.refused.is_empty() && self.incumbents.is_empty() {
-            self.settled =
-                settled::Selection::capture(self, &demand, roots, views, bands, policy, input);
+            self.settled = settled::Selection::capture(
+                self,
+                &demand,
+                roots,
+                views,
+                bands,
+                policy,
+                input,
+                availability,
+            );
         }
         demand
     }
@@ -437,6 +445,10 @@ impl Directional {
             .values()
             .chain(self.incumbents.values())
             .flat_map(|cut| cut.groups.iter().map(|group| group.node))
+            // Complete evaluated candidates are inputs to this selection even
+            // when another representation wins the draw cap. Parking one here
+            // would make the next solve request the same backing as missing.
+            .chain(self.groups.keys().copied())
     }
 
     pub(super) fn applied_roots(&self) -> impl Iterator<Item = HlodNode> + '_ {

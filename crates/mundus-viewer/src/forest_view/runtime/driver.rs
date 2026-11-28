@@ -5,7 +5,7 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -2518,6 +2518,7 @@ fn detach(
 #[derive(Resource, Default)]
 struct Extracted {
     probes: Vec<ModelProbe>,
+    model_binding_revision: Arc<AtomicU64>,
     targets: Vec<RenderTargetCut>,
     previews: Vec<RenderPreview>,
     successors: Vec<(Entity, Arc<Attachment>)>,
@@ -2587,6 +2588,12 @@ fn extract(
     #[cfg(feature = "tracy")]
     let _zone = bevy::log::info_span!("streaming.forest.extract").entered();
     frame.probes = driver.models.probes(&geometry, &textures, &materials);
+    if !Arc::ptr_eq(
+        &frame.model_binding_revision,
+        driver.models.binding_revision(),
+    ) {
+        frame.model_binding_revision = driver.models.binding_revision().clone();
+    }
     frame.targets.clear();
     frame.previews.clear();
     frame.successors.clear();
@@ -2740,20 +2747,26 @@ fn probe_models(
     #[cfg(feature = "tracy")]
     let _zone = (!frame.probes.is_empty())
         .then(|| bevy::log::info_span!("streaming.forest.prepare_models").entered());
+    let trace =
+        bevy::log::tracing::enabled!(target: super::models::LIFECYCLE, bevy::log::Level::DEBUG);
+    let mut changed = false;
     for probe in &frame.probes {
         let ready = probe.owners.iter().all(|(owner, image)| {
             owner
                 .prepared_binding(*image, &rows, &meshes, &allocator, &images)
                 .is_some()
         });
-        let trace =
-            bevy::log::tracing::enabled!(target: super::models::LIFECYCLE, bevy::log::Level::DEBUG);
-        if probe.ready.observe(ready, trace) {
+        let transition = probe.ready.observe(ready);
+        changed |= transition;
+        if trace && transition {
             for (owner, _) in &probe.owners {
                 debug!(target: super::models::LIFECYCLE, event = "prepared_state", frame = frame.application_frame,
                     node = ?owner.node, storage = owner.storage().to_bits(), ready);
             }
         }
+    }
+    if changed {
+        frame.model_binding_revision.fetch_add(1, Ordering::Release);
     }
 }
 

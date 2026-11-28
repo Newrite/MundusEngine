@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Weak,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
 };
 
@@ -48,6 +48,7 @@ pub(super) struct Models {
     regional_pending: Vec<HlodNode>,
     directional_lead: Option<HlodNode>,
     upper_geometry_demand: Option<Weak<()>>,
+    binding_revision: Arc<AtomicU64>,
 }
 
 struct DormantNode {
@@ -105,14 +106,13 @@ impl ModelReadiness {
         self.0.load(Ordering::Acquire) == 0
     }
 
-    pub(super) fn observe(&self, ready: bool, trace: bool) -> bool {
+    pub(super) fn observe(&self, ready: bool) -> bool {
         let state = 1 + u8::from(ready);
-        if trace {
-            self.0.swap(state, Ordering::AcqRel) != state
-        } else {
+        let changed = self.0.load(Ordering::Relaxed) != state;
+        if changed {
             self.0.store(state, Ordering::Release);
-            false
         }
+        changed
     }
 }
 
@@ -171,7 +171,7 @@ impl Node {
         commands: &mut Commands,
         retired: &mut Vec<Arc<ModelAllocation>>,
     ) {
-        self.ready.observe(false, false);
+        self.ready.observe(false);
         self.remove_aliases(commands);
         retired.extend(self.buffers.into_values().inspect(|model| {
             debug!(target: LIFECYCLE, event = "retired", node = ?model.node,
@@ -238,6 +238,14 @@ impl Node {
 }
 
 impl Models {
+    pub(super) fn binding_revision(&self) -> &Arc<AtomicU64> {
+        &self.binding_revision
+    }
+
+    pub(super) fn selection_revision(&self) -> u64 {
+        self.binding_revision.load(Ordering::Acquire)
+    }
+
     pub(super) fn stage_regional(
         &mut self,
         room: Entity,
@@ -783,6 +791,9 @@ impl Models {
                 model.buffers.len() == model.layout.draws.len() && model.ready.unobserved();
             (!keep.contains(node) && !awaiting_probe) || !model.backing_current(geometry)
         }) {
+            if model.ready.ready() {
+                self.binding_revision.fetch_add(1, Ordering::Release);
+            }
             self.upper_geometry_demand = None;
             if !model.buffers.is_empty() && !keep.contains(&node) && model.backing_current(geometry)
             {
@@ -892,6 +903,7 @@ impl Models {
         }
         self.upper_geometry_demand = None;
         self.dormant_host_bytes = 0;
+        self.binding_revision.fetch_add(1, Ordering::Release);
     }
 
     /// A changed, uninstalled root can receive a different canonical table.
@@ -912,6 +924,7 @@ impl Models {
             .extract_if(.., |&node, model| invalid(node, model))
         {
             model.retire("foreign_basis", commands, retired);
+            self.binding_revision.fetch_add(1, Ordering::Release);
             self.upper_geometry_demand = None;
         }
         for (_, entry) in self
@@ -938,11 +951,11 @@ mod tests {
         let readiness = ModelReadiness::default();
         assert!(readiness.unobserved());
         assert!(!readiness.ready());
-        assert!(readiness.observe(false, true));
+        assert!(readiness.observe(false));
         assert!(!readiness.unobserved());
         assert!(!readiness.ready());
-        assert!(readiness.observe(true, true));
+        assert!(readiness.observe(true));
         assert!(readiness.ready());
-        assert!(!readiness.observe(true, true));
+        assert!(!readiness.observe(true));
     }
 }

@@ -337,6 +337,7 @@ impl SourceProofs {
                     .or_else(|| installed.get(node))
                     .is_some_and(|current| current.receipt() == old.receipt())
         };
+        let previous_proofs = (self.ready.len(), self.packed.len());
         self.ready.retain(|node, proof| {
             matches(node, &proof.slab) && proof.current(stream, tiers.request)
         });
@@ -350,6 +351,9 @@ impl SourceProofs {
             }
             proof.partition.source_is_current(stream, tiers.request) && stale_packed.insert(*node)
         });
+        if previous_proofs != (self.ready.len(), self.packed.len()) {
+            self.revision = self.revision.wrapping_add(1);
+        }
         for build in &mut self.building {
             if build
                 .as_ref()

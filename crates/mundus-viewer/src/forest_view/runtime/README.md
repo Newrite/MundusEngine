@@ -43,6 +43,10 @@ invalidates affected standby rows without walking the bank in stable frames.
 Retirements use the existing queue fence.
 Ordinary directional selection can reuse a settled frontier across identical
 windows and views while its source, backing and submission receipts are current.
+Ready groups used to evaluate a frontier remain available until the selection
+drops those inputs. This preserves the result when a group is valid but another
+representation wins. Pending groups wake the retained decision on a real
+source, placement, model readiness, or mesh backing change.
 Main discovery preserves an active wave while its source or model preparation
 advances. A stalled request returns on a relevant input change or recovery of
 the denied reservation. Work displaced by a directional wave can resume when
