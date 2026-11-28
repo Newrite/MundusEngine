@@ -48,7 +48,7 @@ pub(super) struct EarlyColors {
     candidates: Vec<Candidate>,
     selected: HashSet<HlodNode>,
     view: Option<(Vec3, Mat3A, Mat4, Instant)>,
-    prediction: prediction::Prediction,
+    prediction: Option<prediction::Prediction>,
 }
 
 #[derive(Clone, Copy)]
@@ -69,7 +69,7 @@ impl Default for EarlyColors {
             candidates: Vec::new(),
             selected: HashSet::new(),
             view: None,
-            prediction: prediction::Prediction::default(),
+            prediction: None,
         }
     }
 }
@@ -97,11 +97,12 @@ impl EarlyColors {
     }
 
     pub(super) fn observe_upload_ready(&mut self, node: HlodNode, now: Instant) {
-        if node.level() == HlodLevel::Cell1024 {
-            self.prediction.ready(node, now);
+        if let Some(prediction) = &mut self.prediction
+            && node.level() == HlodLevel::Cell1024
+        {
+            prediction.ready(node, now);
             if let Some(lead) = self.leads.get(&node) {
-                self.prediction
-                    .observe_latency(now.saturating_duration_since(lead.started));
+                prediction.observe_latency(now.saturating_duration_since(lead.started));
             }
         }
     }
@@ -125,14 +126,19 @@ impl EarlyColors {
         node: HlodNode,
         now: Instant,
     ) {
-        if self.scope == Some(scope) && node.level() == HlodLevel::Cell1024 {
-            self.prediction.demand(node, now);
+        if let Some(prediction) = &mut self.prediction
+            && self.scope == Some(scope)
+            && node.level() == HlodLevel::Cell1024
+        {
+            prediction.demand(node, now);
         }
     }
 
     pub(super) fn discard_prediction(&mut self, node: HlodNode, reason: &'static str) {
-        if node.level() == HlodLevel::Cell1024 {
-            self.prediction.discard(node, reason);
+        if let Some(prediction) = &mut self.prediction
+            && node.level() == HlodLevel::Cell1024
+        {
+            prediction.discard(node, reason);
         }
     }
 
@@ -409,6 +415,7 @@ impl EarlyColors {
         let forward = Vec3::from(transform.affine().matrix3.z_axis).normalize_or_zero();
         if !self
             .prediction
+            .as_mut()?
             .should_search(predicted, forward, projection)
         {
             return None;
@@ -427,6 +434,7 @@ impl EarlyColors {
             frustum.intersects_obb_identity(&Aabb::from_min_max(min, max))
         };
         let mut best = None;
+        let mut eligible = 0;
         // A subtree entirely eligible in the current view cannot contain a
         // newly eligible region. Only evaluate the predicted boundary.
         catalogue.index.visit_matching(
@@ -440,14 +448,19 @@ impl EarlyColors {
                     && let Ok(distance) =
                         HlodDistance::to_bounds(predicted.to_array(), region.source_bounds())
                     && coarse.wants_proxy(distance, false)
-                    && best.is_none_or(|previous| (distance, node) < previous)
-                    && can_admit(region)
                 {
-                    best = Some((distance, node));
+                    eligible += 1;
+                    if can_admit(region)
+                        && best.is_none_or(|previous| (distance, node) < previous)
+                    {
+                        best = Some((distance, node));
+                    }
                 }
                 true
             },
         );
+        debug!(target: "mundus_viewer::forest_visual_prediction", eligible,
+            chosen = ?best.map(|(_, node)| node), "coarse prediction boundary");
         best.map(|(_, node)| node)
     }
 }
@@ -604,6 +617,9 @@ fn acquire(
     // Enter the same scope used by ordinary plans. A later tier plan can
     // immediately consume this mesh if its canonical membership matches.
     products.enter_scope(scope, &source.source, None);
+    if products.predictive_acquisition {
+        products.early.prediction.get_or_insert_with(Default::default);
+    }
     let now = Instant::now();
     products.early.choose(
         transform,
@@ -648,14 +664,15 @@ fn acquire(
     };
     // Dormant acquisition uses spare capacity once the live eye has coverage.
     let retain_coarse = stream.ready_forest_room(&pilot.space, eye) == Some(scope.room);
-    let future_offset = (retain_coarse && products.predictive_acquisition)
-        .then(|| {
-            products
-                .early
-                .prediction
-                .sample(transform.translation(), now)
-        })
-        .flatten();
+    let future_offset = if retain_coarse {
+        products
+            .early
+            .prediction
+            .as_mut()
+            .and_then(|prediction| prediction.sample(transform.translation(), now))
+    } else {
+        None
+    };
     if retain_coarse {
         products.retention.demand(
             scope,
@@ -668,6 +685,10 @@ fn acquire(
     let limit = AsyncComputeTaskPool::get().thread_num().div_ceil(2).max(1);
     let free = limit.saturating_sub(products.workers.len() + products.uploads.len());
     if free == 0 || !products.account.allows_growth() {
+        if products.predictive_acquisition && retain_coarse {
+            debug!(target: "mundus_viewer::forest_visual_prediction", free,
+                "coarse prediction blocked before ordinary admission");
+        }
         return;
     }
     let regions = catalogue.products.clone();
@@ -723,6 +744,10 @@ fn acquire(
         );
     }
     if !retain_coarse || !products.retiring.is_empty() {
+        if products.predictive_acquisition {
+            debug!(target: "mundus_viewer::forest_visual_prediction", retain_coarse,
+                retiring = products.retiring.len(), "coarse prediction waiting for coverage or retirement");
+        }
         return;
     }
     let held = products
@@ -740,6 +765,10 @@ fn acquire(
         .div_ceil(4)
         .saturating_sub(held)
         .min(limit.saturating_sub(products.workers.len() + products.uploads.len()));
+    if products.predictive_acquisition && (spare == 0 || future_offset.is_none()) {
+        debug!(target: "mundus_viewer::forest_visual_prediction", spare,
+            motion_sample = future_offset.is_some(), "coarse prediction had no spare lane or motion forecast");
+    }
     if spare > 0
         && let Some(offset) = future_offset
         && let Some(node) = products.early.predicted_node(
@@ -750,18 +779,38 @@ fn acquire(
             offset,
             |region| {
                 let node = region.node();
-                !products.workers.contains_key(&node)
-                    && !products.uploads.contains_key(&node)
-                    && !products.ready.contains_key(&node)
-                    && !products.unavailable.contains(&node)
-                    && !products.retry.contains_key(&node)
-                    && !products
-                        .residents
-                        .contains_key(&(node, region.fingerprint()))
+                let blocked = if let Some(worker) = products.workers.get(&node) {
+                    Some(if worker.retained { "wider_worker" } else { "worker" })
+                } else if let Some(upload) = products.uploads.get(&node) {
+                    Some(if upload.retained { "wider_upload" } else { "upload" })
+                } else if products.ready.contains_key(&node) {
+                    Some("ready")
+                } else if products.unavailable.contains(&node) {
+                    Some("unavailable")
+                } else if products.retry.contains_key(&node) {
+                    Some("retry")
+                } else if products
+                    .residents
+                    .contains_key(&(node, region.fingerprint()))
+                {
+                    Some("resident")
+                } else {
+                    None
+                };
+                if let Some(reason) = blocked {
+                    debug!(target: "mundus_viewer::forest_visual_prediction", ?node, reason,
+                        "coarse prediction candidate blocked");
+                }
+                blocked.is_none()
             },
         )
     {
-        products.early.prediction.issue(node, now, offset.length());
+        products
+            .early
+            .prediction
+            .as_mut()
+            .expect("forecast requires active prediction")
+            .issue(node, now, offset.length());
         spawn_product(
             products,
             &regions,

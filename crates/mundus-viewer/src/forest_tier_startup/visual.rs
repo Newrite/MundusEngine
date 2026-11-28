@@ -389,8 +389,8 @@ pub(crate) fn install(app: &mut App) {
         workers: BTreeMap::new(),
         planned_source: Weak::new(),
         early: catalogue::EarlyColors::default(),
-        predictive_acquisition: !std::env::var_os("MUNDUS_VISUAL_PREDICTION")
-            .is_some_and(|setting| setting == "0"),
+        predictive_acquisition: std::env::var_os("MUNDUS_VISUAL_PREDICTION")
+            .is_some_and(|setting| setting == "1"),
         retention,
         stock_leads: BTreeMap::new(),
         uploads: BTreeMap::new(),
