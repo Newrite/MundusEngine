@@ -2054,7 +2054,7 @@ fn detach_model_target(
     pages.advance_shadow_revision();
     stream.release_draw_set(space, &donor.draws, commands);
     commands.entity(donor_root).despawn();
-    stream.placement_revision += 1;
+    stream.placement_demand_page_changed(generation, id);
     info!(
         %space, ?id, ?generation, ?residual_root, ?donor_root,
         model_bytes = donor.draws.static_draws.reserved_bytes, projected_bytes,
@@ -2091,7 +2091,7 @@ fn detach_model_page(
         stream.release_draw_set(space, &donor.draws, commands);
     }
     stream.release_placement_page(space, id, &page.draws, commands);
-    stream.placement_revision += 1;
+    stream.placement_demand_page_changed(generation, id);
     info!(
         %space, ?id, ?generation, root = ?page.draws.root,
         current_pages, attempted_pages, model_bytes = page.draws.static_draws.reserved_bytes,
@@ -3088,7 +3088,7 @@ fn publish_page(
         }
         stream.placement_demand_additions.push((space, id));
         stream.binding_pages.section_changed(generation, id);
-        stream.placement_revision += 1;
+        stream.placement_demand_page_changed(generation, id);
         return true;
     }
     pages.retained_donors.remove(&id);
@@ -3162,7 +3162,7 @@ fn publish_page(
         receipts::record_publication(&index, &space, id, receipt, draws, section);
     }
     stream.binding_pages.section_changed(generation, id);
-    stream.placement_revision += 1;
+    stream.placement_demand_page_changed(generation, id);
     debug!(space = %space, ?id, ?generation, "placement page published");
     true
 }
@@ -3221,7 +3221,7 @@ fn refresh_authoring_page(
     }
     pages.spatial.changed(request.id);
     stream.binding_pages.section_changed(request.generation, request.id);
-    stream.placement_revision += 1;
+    stream.placement_demand_page_changed(request.generation, request.id);
     true
 }
 

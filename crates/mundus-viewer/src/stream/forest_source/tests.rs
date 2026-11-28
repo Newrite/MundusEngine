@@ -924,6 +924,89 @@ fn warm_placement_demand_keeps_resource_priorities_across_camera_reversals() {
 }
 
 #[test]
+fn sampled_demand_wakes_current_page_owners_and_removes_reflected_contributions() {
+    use crate::{stream::PlacementDemand, texture::TextureView};
+
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let space = fixture.source.space().id.clone();
+    let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+    stream.static_mesh_batch_spatial_lod = true;
+    stream.planar_lods = true;
+    let room = stream.resident.get_mut(&space).unwrap();
+    let owner = room.root;
+    room.pages.as_mut().unwrap().main_ready_once = true;
+    stream.placement_demand_changes = default();
+
+    let view = |x| TextureView::main(Transform::from_xyz(x, 8., 28.), UVec2::new(900, 600));
+    let main = view(20.);
+    let reflected = TextureView::main(Transform::from_xyz(15., 3., 3.), UVec2::new(900, 600));
+    let mut demand = PlacementDemand::default();
+    assert!(demand.collect(&stream, &space, &main, None, false, Some(&reflected)));
+    let original = demand.meshes.clone();
+    assert!(
+        original
+            .values()
+            .any(|pixels| pixels.main_room() > pixels.main)
+    );
+    assert_eq!(demand.sampled_visits(), 4);
+
+    let moved = view(20.01);
+    assert!(demand.collect(&stream, &space, &moved, None, false, Some(&reflected)));
+    assert_eq!(demand.meshes, original);
+    assert!(demand.sampled_visits() < 2);
+
+    assert!(demand.collect(&stream, &space, &moved, None, false, None));
+    assert_eq!(demand.sampled_visits(), 0);
+    assert!(
+        demand
+            .meshes
+            .values()
+            .all(|pixels| pixels.main_room() == pixels.main)
+    );
+    let revision = demand.aggregate_revision;
+
+    let page = stream
+        .resident
+        .get_mut(&space)
+        .unwrap()
+        .pages
+        .as_mut()
+        .unwrap()
+        .resident
+        .remove(&fixture.page)
+        .unwrap();
+    stream.placement_demand_page_changed(owner, fixture.page);
+    assert!(demand.collect(&stream, &space, &moved, None, false, None));
+    assert_eq!(demand.sampled_visits(), 0);
+    assert!(demand.meshes.is_empty());
+    assert!(demand.textures.is_empty());
+    assert!(demand.spatial_meshes.is_empty());
+    assert_eq!(demand.aggregate_revision, revision + 1);
+    assert!(demand.mesh_changes_since(Some(revision)).is_some());
+
+    // Loss of a precise change event still reconciles the live sections.
+    stream.placement_demand_changes = default();
+    stream
+        .resident
+        .get_mut(&space)
+        .unwrap()
+        .pages
+        .as_mut()
+        .unwrap()
+        .resident
+        .insert(fixture.page, page);
+    stream.placement_revision += 1;
+    assert!(demand.collect(&stream, &space, &moved, None, false, None));
+    assert!(
+        demand
+            .meshes
+            .values()
+            .any(|pixels| pixels.main.unwrap_or(0) > 0)
+    );
+}
+
+#[test]
 fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
     use crate::stream::PlacementDemand;
     use crate::stream::forest_projection::{ForestProjectionPass, ForestResidualProjection};

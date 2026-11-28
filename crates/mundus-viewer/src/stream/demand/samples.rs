@@ -1,12 +1,12 @@
 use super::{
     DemandView, ForestDemandCut, PlacementDemand, PlacementDraws, SampledDemandChanges, ViewPixels,
 };
-use crate::stream::Resident;
+use crate::stream::{Resident, motion_deadlines::MotionDeadlines};
 use crate::texture::{CullingVolume, RadialDemand, TextureRefinementSources, TextureView};
 use bevy::prelude::*;
 use mundus_world::PlacementPageId;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::{Arc, Weak},
 };
@@ -20,8 +20,9 @@ enum Slot {
 
 type Contributions = Vec<(Slot, u32)>;
 
-#[derive(Default)]
 pub(super) struct DemandSamples {
+    room: Entity,
+    eyes: [Option<EyeSamples>; 2],
     pages: HashMap<(Entity, DemandView), PageSample>,
     refining_pages: HashSet<(Entity, DemandView)>,
     coarse_forest: Contributions,
@@ -30,7 +31,28 @@ pub(super) struct DemandSamples {
     published: SampledDemandChanges,
     scratch: HashMap<Slot, u32>,
     staged_slots: Contributions,
-    visit: u64,
+    #[cfg(test)]
+    pub(super) last_visited: usize,
+}
+
+type Page = Option<PlacementPageId>;
+
+struct EyeSamples {
+    view: TextureView,
+    owner: DemandView,
+    deadlines: MotionDeadlines<Page>,
+    roots: HashMap<Page, [Option<Entity>; 2]>,
+}
+
+impl EyeSamples {
+    fn new(projection: Projection<'_>) -> Self {
+        Self {
+            view: projection.view.clone(),
+            owner: projection.owner,
+            deadlines: MotionDeadlines::new(4096.0),
+            roots: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -51,57 +73,95 @@ struct PageSample {
     page: Option<PlacementPageId>,
     refinement_groups: Vec<(usize, Range<usize>)>,
     refinement_slots: Vec<usize>,
-    visit: u64,
 }
 
 impl DemandSamples {
+    pub(super) fn new(room: Entity) -> Self {
+        Self {
+            room,
+            eyes: [None, None],
+            pages: HashMap::new(),
+            refining_pages: HashSet::new(),
+            coarse_forest: Vec::new(),
+            maxima: HashMap::new(),
+            changed: HashSet::new(),
+            published: SampledDemandChanges::default(),
+            scratch: HashMap::new(),
+            staged_slots: Vec::new(),
+            #[cfg(test)]
+            last_visited: 0,
+        }
+    }
+
+    pub(super) fn room(&self) -> Entity {
+        self.room
+    }
+
     pub(super) fn collect(
         &mut self,
         demand: &mut PlacementDemand,
         room: &Resident,
         projections: [Option<Projection<'_>>; 2],
+        dirty: Option<&BTreeSet<PlacementPageId>>,
+        untracked_change: bool,
         coarse_changed: bool,
     ) -> bool {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.placement_demand.samples").entered();
-        self.visit += 1;
         let mut work = SampleWork::default();
         let sources = demand.texture_refinement_sources.as_ref();
         {
             #[cfg(feature = "tracy")]
             let _zone = info_span!("streaming.update.placement_demand.sample_pages").entered();
-            for projection in projections.into_iter().flatten() {
-                self.sample(&room.placements, None, projection, sources, &mut work);
-                if let Some(pages) = &room.pages {
-                    for (&id, page) in &pages.resident {
-                        for (draws, preparation) in page.sections() {
-                            let forest = projection
-                                .forest
-                                .filter(|_| draws.root == page.draws.root || preparation.ready());
-                            self.sample(
-                                draws,
-                                Some(id),
-                                Projection {
-                                    forest,
-                                    ..projection
-                                },
-                                sources,
-                                &mut work,
-                            );
-                        }
+            for (eye, projection) in projections.into_iter().enumerate() {
+                let channel = [DemandView::Main, DemandView::Reflected][eye];
+                let prior = self.eyes[eye].take().filter(|previous| {
+                    if projection.is_some_and(|projection| projection.owner == previous.owner) {
+                        return true;
+                    }
+                    for root in previous.roots.values().flatten().flatten() {
+                        self.remove_sample(*root, channel, &mut work);
+                    }
+                    false
+                });
+                let Some(projection) = projection else {
+                    continue;
+                };
+                let translation = prior
+                    .as_ref()
+                    .and_then(|old| projection.view.translation_from(&old.view));
+                let mut eye_samples = prior.unwrap_or_else(|| EyeSamples::new(projection));
+                let mut pending = BTreeSet::new();
+                if let Some(distance) = translation
+                    && !untracked_change
+                {
+                    eye_samples.deadlines.advance(distance, &mut pending);
+                    pending.extend(dirty.into_iter().flatten().copied().map(Some));
+                    ForestDemandCut::projected_changes(
+                        demand.forest[eye].as_ref(),
+                        projection.forest,
+                        |id| {
+                            pending.insert(Some(id));
+                        },
+                    );
+                } else {
+                    pending.insert(None);
+                    pending.extend(eye_samples.roots.keys().copied());
+                    if let Some(pages) = &room.pages {
+                        pending.extend(pages.resident.keys().copied().map(Some));
                     }
                 }
+                eye_samples.view.clone_from(projection.view);
+                for page in pending {
+                    self.sample_page(room, page, projection, sources, &mut eye_samples, &mut work);
+                }
+                self.eyes[eye] = Some(eye_samples);
             }
         }
-        self.pages.retain(|key, sample| {
-            if sample.visit == self.visit {
-                return true;
-            }
-            replace(&mut self.maxima, &mut self.changed, &sample.slots, &[]);
-            self.refining_pages.remove(key);
-            work.removed += 1;
-            false
-        });
+        #[cfg(test)]
+        {
+            self.last_visited = work.visited;
+        }
         if coarse_changed {
             let mut coarse = Vec::new();
             if let Some(forest) = projections[0].and_then(|projection| projection.forest) {
@@ -163,6 +223,67 @@ impl DemandSamples {
             groups = work.groups, exact_subjects = 0, changed_slots = changed,
             meshes = demand.meshes.len(), textures = demand.textures.len(), "placement demand updated");
         changed != 0
+    }
+
+    fn sample_page(
+        &mut self,
+        room: &Resident,
+        page: Page,
+        projection: Projection<'_>,
+        sources: Option<&TextureRefinementSources>,
+        eye: &mut EyeSamples,
+        work: &mut SampleWork,
+    ) {
+        let mut roots = [None; 2];
+        let mut remaining = None::<f64>;
+        let mut sample_section = |section: usize, draws: &PlacementDraws, use_cut| {
+            roots[section] = Some(draws.root);
+            let margin = self.sample(
+                draws,
+                page,
+                Projection {
+                    forest: projection.forest.filter(|_| use_cut),
+                    ..projection
+                },
+                sources,
+                work,
+            );
+            remaining = Some(remaining.map_or(margin, |prior| prior.min(margin)));
+        };
+        if let Some(id) = page {
+            if let Some(page) = room
+                .pages
+                .as_ref()
+                .and_then(|pages| pages.resident.get(&id))
+            {
+                for (section, (draws, preparation)) in page.sections().enumerate() {
+                    sample_section(section, draws, section == 0 || preparation.ready());
+                }
+            }
+        } else {
+            sample_section(0, &room.placements, false);
+        }
+        let previous = if let Some(remaining) = remaining {
+            eye.deadlines.schedule(page, remaining);
+            eye.roots.insert(page, roots)
+        } else {
+            eye.deadlines.remove(page);
+            eye.roots.remove(&page)
+        };
+        for root in previous.into_iter().flatten().flatten() {
+            if !roots.contains(&Some(root)) {
+                self.remove_sample(root, projection.channel, work);
+            }
+        }
+    }
+
+    fn remove_sample(&mut self, root: Entity, channel: DemandView, work: &mut SampleWork) {
+        let key = (root, channel);
+        if let Some(sample) = self.pages.remove(&key) {
+            replace(&mut self.maxima, &mut self.changed, &sample.slots, &[]);
+            self.refining_pages.remove(&key);
+            work.removed += 1;
+        }
     }
 
     /// Only the page groups whose finer tail needs additional I/O participate
@@ -239,7 +360,7 @@ impl DemandSamples {
         projection: Projection<'_>,
         sources: Option<&TextureRefinementSources>,
         work: &mut SampleWork,
-    ) {
+    ) -> f64 {
         work.visited += 1;
         let Projection {
             view,
@@ -252,20 +373,17 @@ impl DemandSamples {
         let key = (draws.root, channel);
         let residual = page.and_then(|id| forest?.page_binding(id, draws.root));
         let generation = residual.map(|(_, generation)| Arc::as_ptr(generation));
-        if let Some(sample) = self.pages.get_mut(&key) {
-            sample.visit = self.visit;
-            if sample.source == draws.projection_revision
-                && sample.residual.as_ref().map(Weak::as_ptr) == generation
-                && view
-                    .translation_from(&sample.anchor)
-                    .is_some_and(|distance| distance <= sample.translation)
-            {
-                return;
-            }
+        if let Some(sample) = self.pages.get(&key)
+            && sample.source == draws.projection_revision
+            && sample.residual.as_ref().map(Weak::as_ptr) == generation
+            && let Some(distance) = view.translation_from(&sample.anchor)
+            && distance <= sample.translation
+        {
+            return sample.translation - distance;
         }
         work.projected += 1;
         let index = residual.map_or(&draws.index, |(page, _)| &page.index);
-        let translation = index.bounds.map_or(0.0, |bounds| {
+        let translation = index.bounds.map_or(f64::INFINITY, |bounds| {
             // Reuse the estimate while the closest possible depth can change
             // by only a small fraction. At the page itself, follow the eye.
             radial.distance(bounds) / 28.0
@@ -328,7 +446,6 @@ impl DemandSamples {
             page,
             refinement_groups,
             refinement_slots,
-            visit: self.visit,
         };
         if sample.refinement_groups.is_empty() {
             self.refining_pages.remove(&key);
@@ -346,6 +463,7 @@ impl DemandSamples {
             old.slots.clear();
             self.staged_slots = old.slots;
         }
+        translation
     }
 }
 

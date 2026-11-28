@@ -2,14 +2,104 @@ use super::{
     DrawLodSelection, LodMaterialReadiness, MeshSlotBinding, PlacementDemand, PlacementDraws,
     SpatialDraw, Tier,
 };
-use crate::{geometry::MeshStream, texture::TextureView};
+use crate::{
+    geometry::MeshStream,
+    texture::{RadialDemand, TextureView},
+};
 use bevy::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+};
 
 mod pages;
 #[cfg(test)]
 use pages::BindingDeadlines;
 pub(super) use pages::BindingPages;
+
+pub(super) fn radial_thresholds_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MUNDUS_BINDING_THRESHOLDS").as_deref() != Ok("0"))
+}
+
+pub(super) struct RadialBinding {
+    anchor: RadialDemand,
+    translation: f64,
+    source: u64,
+    shadows: bool,
+    margin: f64,
+    slot_revision: Option<NonZeroU64>,
+    pub(super) forest: bool,
+}
+
+impl RadialBinding {
+    pub(super) fn new(anchor: RadialDemand, translation: f64, source: u64, shadows: bool) -> Self {
+        Self {
+            anchor,
+            translation,
+            source,
+            shadows,
+            margin: f64::INFINITY,
+            slot_revision: None,
+            forest: false,
+        }
+    }
+
+    pub(super) fn set_slot_revision(&mut self, revision: Option<NonZeroU64>, forest: bool) {
+        self.slot_revision = revision;
+        self.forest = forest;
+    }
+
+    pub(super) fn slot_is_current(&self, wakeups: &BindingWakeups, slot: usize) -> bool {
+        self.slot_revision.is_some()
+            && self.slot_revision == wakeups.slots.get(&slot).and_then(|slot| slot.revision)
+    }
+
+    pub(super) fn reusable(
+        &self,
+        radial: &RadialDemand,
+        translation: f64,
+        source: u64,
+        shadows: bool,
+    ) -> bool {
+        self.source == source
+            && self.shadows == shadows
+            && radial
+                .threshold_motion_from(&self.anchor)
+                .is_some_and(|motion| {
+                    // Distance to a fixed AABB changes by at most the eye displacement.
+                    motion + (translation - self.translation).abs() < self.margin
+                })
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        distance: f64,
+        diameter: f64,
+        pixels: &[u32],
+        forest: Option<[f64; 2]>,
+    ) {
+        if !(distance.is_finite() && diameter.is_finite() && self.translation.is_finite()) {
+            self.margin = 0.0;
+            return;
+        }
+        let effective_distance = distance - self.translation;
+        let radial = self.anchor;
+        for boundary in pixels
+            .iter()
+            .filter_map(|&pixels| radial.threshold_distance(diameter, pixels))
+            .chain(forest.into_iter().flatten())
+        {
+            // Leave the boundary to the original pixel and squared-distance tests.
+            let rounding = 64.0
+                * f64::EPSILON
+                * (distance.abs() + self.translation.abs() + boundary.abs() + 1.0);
+            self.margin = self
+                .margin
+                .min((effective_distance - boundary).abs() - rounding);
+        }
+    }
+}
 
 #[cfg(feature = "tracy")]
 pub(super) fn trace_spatial_groups() -> bool {
@@ -20,6 +110,7 @@ pub(super) fn trace_spatial_groups() -> bool {
 #[derive(Default)]
 pub(super) struct BindingWakeups {
     slots: HashMap<usize, SlotBinding>,
+    slot_revision: u64,
     changed: HashSet<usize>,
     demand_revision: Option<u64>,
     material_epoch: u64,
@@ -30,6 +121,7 @@ pub(super) struct BindingWakeups {
 struct SlotBinding {
     selected: Option<(Tier, AssetId<Mesh>, Option<DrawLodSelection>)>,
     representations: Vec<AssetId<Mesh>>,
+    revision: Option<NonZeroU64>,
 }
 
 impl BindingWakeups {
@@ -119,8 +211,25 @@ impl BindingWakeups {
         if representations_changed || previous.selected != selected {
             self.changed.insert(slot);
             previous.selected = selected;
+            self.slot_revision += 1;
+            previous.revision = NonZeroU64::new(self.slot_revision);
         }
         bindings.insert(slot, binding);
+    }
+
+    pub(super) fn radial_slot_revision(
+        &self,
+        slot: usize,
+        tier: Tier,
+        mesh: AssetId<Mesh>,
+        lods: DrawLodSelection,
+    ) -> Option<NonZeroU64> {
+        let current = self.slots.get(&slot)?;
+        // A warm slot must witness the same mesh and complete LOD roster used
+        // to calculate the cached binding and its optional detail offer.
+        (current.selected == Some((tier, mesh, Some(lods))))
+            .then_some(current.revision)
+            .flatten()
     }
 
     pub(super) fn changed(&self, draws: &PlacementDraws) -> bool {
@@ -340,6 +449,44 @@ mod tests {
     use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
     #[test]
+    fn radial_binding_wakes_at_the_pixel_boundary_or_after_invalidation() {
+        let view = |x, size| {
+            TextureView::main(Transform::from_xyz(x, 0.0, 0.0), size)
+                .culling_volume()
+                .unwrap()
+                .radial_demand()
+        };
+        let size = UVec2::new(900, 600);
+        let radial = view(0.0, size);
+        let bias = 2.0;
+        let boundary = radial.threshold_distance(10.0, 30).unwrap();
+        let mut sample = RadialBinding::new(radial, bias, 7, true);
+        sample.observe(boundary + bias + 1.0, 10.0, &[30], None);
+        assert!(sample.reusable(&view(0.25, size), bias, 7, true));
+        assert!(!sample.reusable(&view(1.0, size), bias, 7, true));
+        assert!(!sample.reusable(&view(0.25, size), bias + 0.8, 7, true));
+        assert!(!sample.reusable(&view(0.25, size), bias, 8, true));
+        assert!(!sample.reusable(&view(0.25, size), bias, 7, false));
+        assert!(!sample.reusable(&view(0.25, size * 2), bias, 7, true));
+    }
+
+    #[test]
+    fn radial_binding_uses_the_nearest_boundary_across_the_group() {
+        let size = UVec2::new(900, 600);
+        let view = |x| {
+            TextureView::main(Transform::from_xyz(x, 0.0, 0.0), size)
+                .culling_volume()
+                .unwrap()
+                .radial_demand()
+        };
+        let mut sample = RadialBinding::new(view(0.0), 2.0, 1, false);
+        sample.observe(125., 10.0, &[], Some([100., 250.]));
+        sample.observe(252.5, 10.0, &[], Some([100., 250.]));
+        assert!(sample.reusable(&view(0.25), 2.0, 1, false));
+        assert!(!sample.reusable(&view(0.5), 2.0, 1, false));
+    }
+
+    #[test]
     fn camera_motion_wakes_only_pages_that_reach_their_reuse_bound() {
         use mundus_world::PlacementPageId;
 
@@ -432,6 +579,7 @@ mod tests {
             );
         });
         demand.meshes = HashMap::from([(0, Default::default()), (1, Default::default())]);
+        demand.spatial_meshes.extend([0, 1]);
         let mut assets = Assets::<Mesh>::default();
         geometry.publish_test_lod(&mut assets, 0, 0);
         geometry.publish_test_lod(&mut assets, 1, 0);
@@ -448,6 +596,25 @@ mod tests {
             wakeups.collect(&demand, &geometry, materials, &mut bindings),
             2
         );
+        let radial = TextureView::main(Transform::IDENTITY, UVec2::new(900, 600))
+            .culling_volume()
+            .unwrap()
+            .radial_demand();
+        let mut samples = [0, 1].map(|slot| {
+            let mut sample = RadialBinding::new(radial, 0.0, 0, false);
+            let binding = bindings[&slot].as_ref().unwrap();
+            let revision = wakeups.radial_slot_revision(
+                slot,
+                binding.tier,
+                binding.mesh,
+                binding.lods.unwrap(),
+            );
+            assert!(revision.is_some());
+            sample.set_slot_revision(revision, false);
+            sample
+        });
+        assert!(samples[0].slot_is_current(&wakeups, 0));
+        assert!(samples[1].slot_is_current(&wakeups, 1));
         geometry.clear_binding_changes();
         bindings.clear();
         assert_eq!(
@@ -464,6 +631,13 @@ mod tests {
         assert_eq!(wakeups.changed, HashSet::from([0]));
         assert!(bindings.contains_key(&0));
         assert!(!bindings.contains_key(&1));
+        assert!(!samples[0].slot_is_current(&wakeups, 0));
+        assert!(samples[1].slot_is_current(&wakeups, 1));
+        let binding = bindings[&0].as_ref().unwrap();
+        samples[0].set_slot_revision(
+            wakeups.radial_slot_revision(0, binding.tier, binding.mesh, binding.lods.unwrap()),
+            false,
+        );
 
         geometry.clear_binding_changes();
         bindings.clear();
@@ -474,6 +648,8 @@ mod tests {
         );
         assert_eq!(wakeups.changed, HashSet::from([0]));
         assert!(matches!(bindings.get(&0), Some(None)));
+        assert!(!samples[0].slot_is_current(&wakeups, 0));
+        assert!(samples[1].slot_is_current(&wakeups, 1));
     }
 
     #[test]
