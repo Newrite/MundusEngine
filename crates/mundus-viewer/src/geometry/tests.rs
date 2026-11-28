@@ -124,6 +124,49 @@ fn binding_wakeups_mark_changed_demand_even_before_backing_changes() {
 }
 
 #[test]
+fn forest_model_stock_backing_survives_demand_withdrawal_until_invalidation() {
+    let mut stream = stream();
+    let (_, account) = crate::memory::install(&mut App::new(), Default::default());
+    stream.memory = Some(account);
+    let mut assets = Assets::default();
+    let tier = Tier { slot: 0, level: 1 };
+    let revision = stream.forest_model_backing_revision();
+    publish(&mut stream, &mut assets, tier.level);
+    let mesh = stream.confirmed_asset("test", tier.level).unwrap().id();
+    assert_eq!(stream.forest_model_backing_revision(), revision);
+    assert!(stream.resident_forest_stock_mesh("test", tier.level, mesh));
+
+    let loaded = stream.live.remove(&tier).unwrap();
+    stream.preserve_standby(loaded, "fixture");
+    assert!(stream.confirmed_asset("test", tier.level).is_none());
+    assert!(stream.resident_forest_stock_mesh("test", tier.level, mesh));
+    assert_eq!(stream.forest_model_backing_revision(), revision);
+
+    stream.taint_authored_mesh(mesh);
+    assert!(!stream.resident_forest_stock_mesh("test", tier.level, mesh));
+    assert_ne!(stream.forest_model_backing_revision(), revision);
+}
+
+#[test]
+fn forest_model_stock_backing_rejects_tainted_live_and_withdrawn_tiers() {
+    let mut stream = stream();
+    let mut assets = Assets::default();
+    publish(&mut stream, &mut assets, 2);
+    publish(&mut stream, &mut assets, 1);
+    let revision = stream.forest_model_backing_revision();
+    let coarse = stream.confirmed_asset("test", 2).unwrap().id();
+    let fine = stream.confirmed_asset("test", 1).unwrap().id();
+    stream.taint_authored_mesh(coarse);
+    assert!(!stream.resident_forest_stock_mesh("test", 2, coarse));
+    assert_ne!(stream.forest_model_backing_revision(), revision);
+    let revision = stream.forest_model_backing_revision();
+
+    stream.fall_back(Tier { slot: 0, level: 1 });
+    assert!(!stream.resident_forest_stock_mesh("test", 1, fine));
+    assert_ne!(stream.forest_model_backing_revision(), revision);
+}
+
+#[test]
 fn forest_standby_resolves_fine_and_coarse_and_rejects_retired_meshes() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("loose");

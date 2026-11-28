@@ -2,14 +2,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Instant,
 };
 
 use bevy::{
+    camera::visibility::CascadesVisibleEntities,
     diagnostic::FrameCount,
     light::{
-        check_dir_light_mesh_visibility,
+        Cascades, check_dir_light_mesh_visibility,
         directional_shadow_candidates::{
             DirectionalShadowCandidateOf, DirectionalShadowCandidateScopes, DirectionalShadowScope,
             DirectionalShadowScopeReader, DirectionalShadowView,
@@ -21,7 +22,71 @@ use mundus_world::hlod::HlodNode;
 
 use crate::forest_discovery::dispatch::DispatchForestDiscovery;
 
-use super::{DirectionalForestViews, Driver, ForestTierStartup, Group, Stream};
+use super::{
+    DirectionalForestView, DirectionalForestViews, Driver, ForestTierStartup, Group, Stream,
+};
+
+pub(in crate::forest_view::runtime) type CasterLists<'w, 's> =
+    Query<'w, 's, (&'static Cascades, &'static CascadesVisibleEntities)>;
+
+pub(super) struct CasterList<'a> {
+    primary: &'a [Entity],
+    shared: &'a [Entity],
+}
+
+impl<'a> CasterList<'a> {
+    pub(super) fn current(lists: &'a CasterLists, view: DirectionalForestView) -> Option<Self> {
+        let pass = view.pass;
+        let index = pass.cascade as usize;
+        let (cascades, lists) = lists.get(pass.sun).ok()?;
+        let cascade = cascades.cascades.get(&pass.eye)?.get(index)?;
+        if cascade.clip_from_world.to_cols_array().map(f32::to_bits) != view.clip_from_world {
+            return None;
+        }
+        let entities = |eye| Some(lists.entities.get(&eye)?.get(index)?.entities.as_slice());
+        Some(Self {
+            primary: entities(pass.eye)?,
+            shared: cascade.shared_with.and_then(entities).unwrap_or_default(),
+        })
+    }
+
+    fn contains(&self, entity: Entity) -> bool {
+        self.primary.binary_search(&entity).is_ok() || self.shared.binary_search(&entity).is_ok()
+    }
+
+    pub(super) fn missing(
+        &self,
+        group: &Arc<Group>,
+        previous: Option<&MissingCaster>,
+    ) -> Option<MissingCaster> {
+        if let Some(previous) = previous
+            && std::ptr::eq(previous.group.as_ptr(), Arc::as_ptr(group))
+            && !self.contains(previous.entity)
+        {
+            return Some(previous.clone());
+        }
+        let entity = group
+            .source
+            .covered
+            .iter()
+            .copied()
+            .find(|&entity| !self.contains(entity))?;
+        Some(MissingCaster {
+            group: Arc::downgrade(group),
+            entity,
+        })
+    }
+
+    pub(super) fn recovered(&self, witness: &MissingCaster) -> bool {
+        self.contains(witness.entity)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct MissingCaster {
+    pub(super) group: Weak<Group>,
+    entity: Entity,
+}
 
 type Address = (HlodNode, AssetId<StandardMaterial>);
 

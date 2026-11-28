@@ -40,11 +40,12 @@ use mundus_world::{
     hlod::{
         HlodLevel, HlodNode, HlodRequest,
         forest_geometry::ForestGeometry,
-        forest_visual::geometry::VisualForestMesh,
+        forest_visual::geometry::{VisualForestMesh, visual_forest_spacing},
         node_packet::{
             NodeChildMembership,
             tier::{NodeTierPlan, NodeTierSlab},
         },
+        selection::{HlodDistance, HlodDistanceBands},
     },
 };
 
@@ -72,6 +73,31 @@ const RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_COARSE_COLOR_LEAD: Duration = Duration::from_millis(250);
 const COLOR_LEAD_PROGRESS_WINDOW: Duration = Duration::from_millis(100);
 type ProductKey = (HlodNode, [u8; 32]);
+
+/// The main eye's regional canopy uses the same angular sampling at the
+/// near edge of each tier. Per-tree coverage uses its own authored bands.
+pub(crate) fn eligible_regional_color_distance(
+    node: HlodNode,
+    bounds: Bounds,
+    eye_position: [f32; 3],
+    bands: HlodDistanceBands,
+    was_regional: bool,
+) -> Option<HlodDistance> {
+    let level = node.level();
+    if level == HlodLevel::Cell128 {
+        return None;
+    }
+    let distance = HlodDistance::to_bounds(eye_position, bounds).ok()?;
+    let coarsest = HlodLevel::Cell1024;
+    let scaled = HlodDistance::from_meters(
+        distance.meters() * visual_forest_spacing(coarsest) / visual_forest_spacing(level),
+    )
+    .ok()?;
+    bands
+        .band(coarsest)
+        .wants_proxy(scaled, was_regional)
+        .then_some(distance)
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Coverage {
@@ -116,6 +142,15 @@ pub(crate) struct ReadyProduct {
     coverage: Coverage,
     authority: Authority,
     backing_live: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DiscoveryProduct {
+    Unavailable,
+    Working,
+    Waiting,
+    Retryable,
+    Ready([u8; 32], AssetId<Mesh>),
 }
 
 impl ReadyProduct {
@@ -525,6 +560,41 @@ impl VisualForestProducts {
         self.ready.get(&node).filter(|product| product.current())
     }
 
+    /// Observe useful progress or a recovered admission dependency without
+    /// treating publication of a rolling tier window as progress.
+    pub(crate) fn discovery_product(&self, node: HlodNode, now: Instant) -> DiscoveryProduct {
+        if let Some(product) = self.ready(node) {
+            return DiscoveryProduct::Ready(product.identity, product.mesh.id());
+        }
+        if self.unavailable.contains(&node) {
+            return DiscoveryProduct::Unavailable;
+        }
+        if self.workers.contains_key(&node) || self.uploads.contains_key(&node) {
+            return DiscoveryProduct::Working;
+        }
+        let admitted = AsyncComputeTaskPool::get().thread_num().div_ceil(2).max(1);
+        let retry_ready = self.retry.get(&node).is_none_or(|retry| {
+            now >= retry.after
+                && retry.charge.fits(
+                    || self.account.free(),
+                    |gpu| self.account.host_headroom(gpu, false),
+                )
+        });
+        if self.workers.len() + self.uploads.len() < admitted
+            && retry_ready
+            && (self.account.allows_growth()
+                || self
+                    .residents
+                    .range((node, [0; 32])..=(node, [u8::MAX; 32]))
+                    .next()
+                    .is_some())
+        {
+            DiscoveryProduct::Retryable
+        } else {
+            DiscoveryProduct::Waiting
+        }
+    }
+
     /// Changes only when an offered mesh allocation loses physical authority.
     pub(crate) fn backing_revision(&self) -> u64 {
         self.backing_revision
@@ -554,6 +624,7 @@ impl VisualForestProducts {
         &mut self,
         tiers: &CurrentForestTiers<'_>,
         nodes: impl IntoIterator<Item = (ForestPreparationIntent, HlodNode)>,
+        can_lead_stock: impl Fn(HlodNode) -> bool,
     ) {
         self.wanted.clear();
         let scope = ForestTierScope {
@@ -571,7 +642,7 @@ impl VisualForestProducts {
             if node.level() == HlodLevel::Cell128 || !self.wanted.insert(node) {
                 continue;
             }
-            let current = intent == ForestPreparationIntent::Current;
+            let current = intent == ForestPreparationIntent::Current && can_lead_stock(node);
             if let Some(lead) = self.stock_leads.get_mut(&node) {
                 lead.current = current;
             }

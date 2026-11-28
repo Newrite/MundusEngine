@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use bevy::{
@@ -83,12 +83,20 @@ pub(in crate::forest_view) struct ModelAllocation {
     pub(in crate::forest_view) indices_per_instance: u32,
     pose_bytes: u64,
     gpu_bytes: u64,
+    residency: AtomicU8,
     _reservation: crate::memory::Lease,
 }
 
 enum ModelMesh {
     Authored(BindingMesh),
     Regional(Arc<ReadyProduct>),
+}
+
+#[repr(u8)]
+enum ModelResidency {
+    Dormant,
+    Active,
+    Retired,
 }
 
 impl Deref for Model {
@@ -113,6 +121,17 @@ impl Model {
 impl ModelAllocation {
     pub(in crate::forest_view) fn storage(&self) -> Entity {
         self.storage
+    }
+
+    pub(in crate::forest_view) fn binding_receipt(
+        &self,
+    ) -> (AssetId<Mesh>, AssetId<StandardMaterial>, u64, u64) {
+        (
+            self.mesh.id(),
+            self.material.id(),
+            self.pose_bytes,
+            self.gpu_bytes,
+        )
     }
 
     pub(in crate::forest_view) fn directional_material(&self) -> Option<AssetId<StandardMaterial>> {
@@ -200,11 +219,60 @@ impl ModelAllocation {
     }
 
     pub(in crate::forest_view) fn mesh_current(&self, geometry: &MeshStream) -> bool {
-        match &self.binding {
-            ModelMesh::Authored(binding) => binding
-                .confirmed(geometry)
-                .is_some_and(|mesh| mesh.id() == self.mesh.id()),
-            ModelMesh::Regional(product) => product.current(),
+        self.residency.load(Ordering::Acquire) == ModelResidency::Active as u8
+            && match &self.binding {
+                ModelMesh::Authored(BindingMesh::Far(key)) => geometry
+                    .confirmed_forest_geometry(*key)
+                    .is_some_and(|mesh| mesh.id() == self.mesh.id()),
+                ModelMesh::Authored(BindingMesh::Lower { asset, level }) => {
+                    geometry
+                        .confirmed_asset(asset, *level)
+                        .is_some_and(|mesh| mesh.id() == self.mesh.id())
+                        && geometry.resident_forest_stock_mesh(asset, *level, self.mesh.id())
+                }
+                ModelMesh::Regional(product) => product.current(),
+            }
+    }
+
+    pub(in crate::forest_view) fn resident_mesh_current(&self, geometry: &MeshStream) -> bool {
+        self.residency.load(Ordering::Acquire) != ModelResidency::Retired as u8
+            && match &self.binding {
+                ModelMesh::Authored(BindingMesh::Far(key)) => geometry
+                    .resident_forest_geometry(*key)
+                    .is_some_and(|mesh| mesh.id() == self.mesh.id()),
+                ModelMesh::Authored(BindingMesh::Lower { asset, level }) => {
+                    geometry.resident_forest_stock_mesh(asset, *level, self.mesh.id())
+                }
+                ModelMesh::Regional(product) => product.current(),
+            }
+    }
+
+    pub(in crate::forest_view) fn directional_mesh_available(&self, geometry: &MeshStream) -> bool {
+        // Actual directional activation can request an upper Far mesh again.
+        // The independent ordinary owner still supplies an authored lower tier.
+        if let ModelMesh::Authored(BindingMesh::Lower { asset, level }) = &self.binding
+            && geometry
+                .confirmed_asset(asset, *level)
+                .is_none_or(|mesh| mesh.id() != self.mesh.id())
+        {
+            return false;
+        }
+        self.resident_mesh_current(geometry)
+    }
+
+    pub(in crate::forest_view) fn set_dormant(&self, dormant: bool, commands: &mut Commands) {
+        let state = if dormant {
+            ModelResidency::Dormant
+        } else {
+            ModelResidency::Active
+        };
+        self.residency.store(state as u8, Ordering::Release);
+        if let Ok(mut storage) = commands.get_entity(self.storage) {
+            if dormant {
+                storage.insert(bevy::pbr::DormantStaticMeshInstances);
+            } else {
+                storage.remove::<bevy::pbr::DormantStaticMeshInstances>();
+            }
         }
     }
 
@@ -245,6 +313,8 @@ impl ModelAllocation {
     }
 
     pub(in crate::forest_view) fn despawn(&self, commands: &mut Commands) {
+        self.residency
+            .store(ModelResidency::Retired as u8, Ordering::Release);
         if let Ok(mut storage) = commands.get_entity(self.storage) {
             storage.despawn();
         }
@@ -497,8 +567,14 @@ fn stage_binding(
         stream,
         device,
         commands,
-    )?;
+    )
+    .ok()?;
     Some(allocation.for_eye(eye, layers, commands))
+}
+
+pub(in crate::forest_view) enum ModelStageError {
+    Invalid,
+    Admission { gpu: u64, host: u64 },
 }
 
 #[expect(
@@ -517,7 +593,7 @@ pub(in crate::forest_view) fn stage_allocation(
     stream: &mut Stream,
     device: &RenderDevice,
     commands: &mut Commands,
-) -> Option<Arc<ModelAllocation>> {
+) -> Result<Arc<ModelAllocation>, ModelStageError> {
     let mut hash = DefaultHasher::new();
     (
         &identity.mesh,
@@ -570,7 +646,7 @@ pub(in crate::forest_view) fn stage_regional_allocation(
     stream: &mut Stream,
     device: &RenderDevice,
     commands: &mut Commands,
-) -> Option<Arc<ModelAllocation>> {
+) -> Result<Arc<ModelAllocation>, ModelStageError> {
     let origin = product.origin;
     let bounds = Bounds {
         min: std::array::from_fn(|i| origin[i] + product.bounds.min[i]),
@@ -626,7 +702,7 @@ fn stage_model(
     device: &RenderDevice,
     commands: &mut Commands,
     pack: impl FnOnce(&mut Vec<Affine3A>) -> Option<()>,
-) -> Option<Arc<ModelAllocation>> {
+) -> Result<Arc<ModelAllocation>, ModelStageError> {
     let ModelSetup {
         room,
         node,
@@ -642,19 +718,26 @@ fn stage_model(
         canonical,
     } = setup;
     if rows == 0 || rows > StaticMeshInstances::capacity(device) {
-        return None;
+        return Err(ModelStageError::Invalid);
     }
     let pose_bytes = u64::from(rows) * size_of::<Affine3A>() as u64;
-    let page = stream.reserve_forest_model_page(rows)?;
-    let gpu_bytes = page.bytes();
+    let gpu_bytes = u64::from(rows) * StaticMeshInstances::instance_stride();
+    let host_peak = pose_bytes.checked_mul(2).ok_or(ModelStageError::Invalid)?;
+    let denied = || ModelStageError::Admission {
+        gpu: gpu_bytes,
+        host: host_peak,
+    };
+    let page = stream.reserve_forest_model_page(rows).ok_or_else(denied)?;
     // The stock owner retains one packed affine allocation for a later binding rewrite.
-    let mut reservation = stream.reserve_forest_host(pose_bytes.checked_mul(2)?)?;
+    let mut reservation = stream.reserve_forest_host(host_peak).ok_or_else(denied)?;
     let mut packed = Vec::with_capacity(rows as usize);
-    pack(&mut packed)?;
+    pack(&mut packed).ok_or(ModelStageError::Invalid)?;
     if packed.len() != rows as usize {
-        return None;
+        return Err(ModelStageError::Invalid);
     }
-    let instances = StaticMeshInstances::new(packed.into())?.with_reserved_page(page)?;
+    let instances = StaticMeshInstances::new(packed.into())
+        .and_then(|instances| instances.with_reserved_page(page))
+        .ok_or(ModelStageError::Invalid)?;
     reservation.confirm_upload(pose_bytes, 0);
     let storage = commands.spawn_empty().id();
     let Some(range) = StaticMeshInstanceRange::new(
@@ -670,7 +753,7 @@ fn stage_model(
         None => Some(range),
     }) else {
         commands.entity(storage).despawn();
-        return None;
+        return Err(ModelStageError::Invalid);
     };
     let range = if parent_only {
         range.with_parent_only()
@@ -687,7 +770,7 @@ fn stage_model(
         instances,
         NotShadowCaster,
     ));
-    Some(Arc::new(ModelAllocation {
+    Ok(Arc::new(ModelAllocation {
         storage,
         room,
         node,
@@ -702,6 +785,7 @@ fn stage_model(
         indices_per_instance,
         pose_bytes,
         gpu_bytes,
+        residency: AtomicU8::new(ModelResidency::Active as u8),
         _reservation: reservation,
     }))
 }

@@ -2526,6 +2526,31 @@ impl Stream {
             .map_or(0, |account| account.host_headroom(0, false))
     }
 
+    pub(crate) fn forest_model_fits(&self, gpu: u64, host: u64) -> bool {
+        self.static_mesh_batch
+            && (gpu == 0 || self.model_page_budget.is_some())
+            && self
+                .model_host_account
+                .as_ref()
+                .is_some_and(|account| account.model_admission_fits(gpu, host))
+    }
+
+    pub(crate) fn forest_model_shortfall_with_standby(
+        &self,
+        gpu: u64,
+        host: u64,
+        dormant_host: u64,
+    ) -> (u64, u64) {
+        if (gpu != 0 || host != 0)
+            && (!self.static_mesh_batch || (gpu != 0 && self.model_page_budget.is_none()))
+        {
+            return (0, 0);
+        }
+        self.model_host_account.as_ref().map_or((0, 0), |account| {
+            account.model_admission_shortfall(gpu, host, dormant_host)
+        })
+    }
+
     fn static_batch_capacity(&self, device: Option<&RenderDevice>) -> u32 {
         if self.static_mesh_batch && self.model_page_budget.is_some() {
             device.map_or(0, StaticMeshInstances::capacity)

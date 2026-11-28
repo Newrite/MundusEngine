@@ -32,6 +32,34 @@ withdrawal still run through the live ownership and extraction checks.
 The model bank republishes upper geometry demand when model membership,
 the directional lead, or its staging progress changes. A new geometry
 catalogue or another writer's publication also invalidates the snapshot.
+Pending eye cuts retain their ordinary model owners through source proof and
+render publication. A model that loses all consumers can keep its staged rows
+on the existing shared allocation. The renderer removes dormant storage from
+active preparation and draw lookup. Reactivation rechecks the authenticated
+layout and current mesh before normal renderer preparation validates the
+binding. The model bank reclaims dormant allocations under the shared GPU
+and host pressure signals, including denied live admission. A backing revision
+invalidates affected standby rows without walking the bank in stable frames.
+Retirements use the existing queue fence.
+Ordinary directional selection can reuse a settled frontier across identical
+windows and views while its source, backing and submission receipts are current.
+Ready groups used to evaluate a frontier remain available until the selection
+drops those inputs. This preserves the result when a group is valid but another
+representation wins. Pending groups wake the retained decision on a real
+source, placement, model readiness, or mesh backing change.
+The engine's existing cascade caster list can reject a whole-group offer
+before it recalls dormant storage. A missing source is a witness for that
+group and cascade, and the full group is tested again when the source returns.
+An applied independent regional canopy leaves ordinary directional offers
+eligible only in non-overlapping branches of the same root.
+The queue distinguishes unresolved bindings from a completed comparison
+that found the current stock cheaper. Completed comparisons stay with the
+same cascade and stock revisions. Movement, source changes and geometry
+backing changes restore eligibility for a fresh comparison.
+Main discovery preserves an active wave while its source or model preparation
+advances. A stalled request returns on a relevant input change or recovery of
+the denied reservation. Work displaced by a directional wave can resume when
+that shared lane has finished.
 The next finer tier's exit distance limits coarse fallback on approach.
 Refinement requests ordinary stock while the incumbent still covers the view.
 An excessively coarse visible incumbent can release to ready stock while a
@@ -47,6 +75,13 @@ application adopts the renderer receipt before the next demand update. An
 unverified transition uses the ordinary stock handover.
 Only main-eye deferred color and its represented prepass phases participate in
 the compact cut. Shadow and reflection views keep their own eligibility.
+The merged regional color representation has a separate near edge. Its cook
+sampling pitch and the authored coarsest enter and exit distances define that
+edge at each tier. Approaching a stand therefore keeps or restores per-tree
+coverage where the merged crown surface would be visibly too coarse.
+Early catalogue acquisition uses the entry edge before it can defer stock.
+Current tier plans can warm regional geometry inside the hysteresis band while
+ordinary stock remains available.
 
 - [driver.rs](driver.rs) attaches current roots, manages eye owners, and joins game-world selection with render-world submission.
 - [canonical.rs](canonical.rs) assigns stable canonical slab row addresses for a complete current root.

@@ -194,10 +194,12 @@ fn intersection_rows(draw: &[Range<u32>], selection: &[Range<u32>]) -> u64 {
 /// masks compare the stored intervals and never rescan placement rows.
 #[derive(Default)]
 pub(super) struct SourceProofs {
+    pub(super) preparation_signals: Vec<(HlodNode, Option<u64>)>,
     ready: BTreeMap<HlodNode, Arc<Proof>>,
     packed: BTreeMap<HlodNode, Arc<Proof>>,
     paused: BTreeMap<(HlodNode, bool), Instant>,
     building: [Option<SourceBuild>; 2],
+    revision: u64,
     prefer_packed: bool,
     trace: Option<Mutex<BTreeMap<HlodNode, SourceGate>>>,
 }
@@ -283,6 +285,7 @@ impl SourceProofs {
     }
 
     pub(super) fn share(&mut self, roster: &SourceRoster) {
+        let before = (self.ready.len(), self.packed.len());
         for section in &roster.sections {
             let proof = &section.proof;
             let node = proof.slab.packet().parent();
@@ -294,6 +297,13 @@ impl SourceProofs {
             }
             self.ready.entry(node).or_insert_with(|| proof.clone());
         }
+        if before != (self.ready.len(), self.packed.len()) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Advance all consumers under the same allowance. A published shard is
@@ -327,6 +337,7 @@ impl SourceProofs {
                     .or_else(|| installed.get(node))
                     .is_some_and(|current| current.receipt() == old.receipt())
         };
+        let previous_proofs = (self.ready.len(), self.packed.len());
         self.ready.retain(|node, proof| {
             matches(node, &proof.slab) && proof.current(stream, tiers.request)
         });
@@ -340,6 +351,9 @@ impl SourceProofs {
             }
             proof.partition.source_is_current(stream, tiers.request) && stale_packed.insert(*node)
         });
+        if previous_proofs != (self.ready.len(), self.packed.len()) {
+            self.revision = self.revision.wrapping_add(1);
+        }
         for build in &mut self.building {
             if build
                 .as_ref()
@@ -370,9 +384,7 @@ impl SourceProofs {
                 let packed_node = || {
                     self.building[1].as_ref().map(|job| job.node).or_else(|| {
                         installed.keys().chain(packed).copied().find(|&node| {
-                            !self.ready.contains_key(&node)
-                                && (!self.packed.contains_key(&node)
-                                    || stale_packed.contains(&node))
+                            !self.packed_is_ready(&node, &stale_packed)
                                 && !self.paused.contains_key(&(node, true))
                         })
                     })
@@ -420,16 +432,23 @@ impl SourceProofs {
         if let Some(progress) = strict_progress {
             return progress;
         }
-        if requested.iter().all(|node| self.ready.contains_key(node))
-            && packed.iter().all(|node| {
-                self.ready.contains_key(node)
-                    || (self.packed.contains_key(node) && !stale_packed.contains(node))
-            })
+        if self.building.iter().all(Option::is_none)
+            && self.paused.is_empty()
+            && requested.iter().all(|node| self.ready.contains_key(node))
+            && installed
+                .keys()
+                .chain(packed)
+                .all(|node| self.packed_is_ready(node, &stale_packed))
         {
             SourceProgress::Complete
         } else {
             SourceProgress::Waiting
         }
+    }
+
+    fn packed_is_ready(&self, node: &HlodNode, stale_packed: &BTreeSet<HlodNode>) -> bool {
+        self.ready.contains_key(node)
+            || (self.packed.contains_key(node) && !stale_packed.contains(node))
     }
 
     fn step(
@@ -446,6 +465,7 @@ impl SourceProofs {
         match job.work.advance(stream, tiers.request, tiers.max_rows) {
             Ok(ForestSourceStep::More) => {
                 job.last_progress = now;
+                self.preparation_signals.push((node, None));
                 SourceProgress::Advanced(node)
             }
             Ok(ForestSourceStep::WaitingForPage(page)) => {
@@ -564,6 +584,8 @@ impl SourceProofs {
         }
         let node = completed.slab.packet().parent();
         let Some(reservation) = stream.retain_forest_host(completed.retained_bytes) else {
+            self.preparation_signals
+                .push((node, Some(completed.retained_bytes)));
             self.gate(node, SourceGate::Reservation(completed.retained_bytes));
             self.pause(node, completed.packed, Instant::now());
             return false;
@@ -579,6 +601,8 @@ impl SourceProofs {
         if !completed.packed || proof.partition.packed_stock_complete() {
             self.ready.insert(node, proof);
         }
+        self.revision = self.revision.wrapping_add(1);
+        self.preparation_signals.push((node, None));
         self.gate(node, SourceGate::Ready);
         true
     }

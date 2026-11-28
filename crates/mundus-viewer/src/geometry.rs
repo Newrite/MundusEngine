@@ -307,6 +307,7 @@ pub struct MeshStream {
     generation: u64,
     full_detail_revision: u64,
     authored_stock_revision: u64,
+    mesh_retirement_revision: u64,
     trace: Option<MeshTrace>,
     trace_error: Option<io::Error>,
 }
@@ -382,6 +383,7 @@ impl MeshStream {
             generation: 0,
             full_detail_revision: 0,
             authored_stock_revision: 0,
+            mesh_retirement_revision: 0,
             trace,
             trace_error: None,
         })
@@ -431,6 +433,29 @@ impl MeshStream {
                 })?
                 .mesh,
         )
+    }
+
+    /// Whether this exact lower forest binding still has current authored bytes.
+    /// Optional draw roles can stop while the underlying allocation remains valid.
+    pub(crate) fn resident_forest_stock_mesh(
+        &self,
+        asset: &str,
+        level: usize,
+        mesh: AssetId<Mesh>,
+    ) -> bool {
+        let Some(&slot) = self.slots.get(asset) else {
+            return false;
+        };
+        let tier = Tier { slot, level };
+        self.confirmed(tier)
+            .into_iter()
+            .chain(self.shadow.loaded.get(&slot).map(|entry| &entry.loaded))
+            .any(|loaded| {
+                loaded.allocation.tier == tier
+                    && loaded.allocation.authored_bytes_current
+                    && loaded.mesh.id() == mesh
+            })
+            || self.standby.handle(tier) == Some(mesh)
     }
 
     /// Find the exact current authored ordinary allocation already bound by
@@ -795,6 +820,19 @@ impl MeshStream {
 
     pub(crate) fn authored_stock_revision(&self) -> u64 {
         self.authored_stock_revision
+    }
+
+    /// A changed stamp can invalidate dormant model backing. Demand-only
+    /// changes and transitions between resident mesh owners preserve it.
+    pub(crate) fn forest_model_backing_revision(&self) -> (u64, u64) {
+        (self.authored_stock_revision, self.mesh_retirement_revision)
+    }
+
+    fn note_mesh_retirement(&mut self) {
+        self.mesh_retirement_revision = self
+            .mesh_retirement_revision
+            .checked_add(1)
+            .expect("mesh retirement revision");
     }
 
     pub(crate) fn shadow_mesh_bytes_tainted(&self, slot: usize) -> bool {
@@ -1296,6 +1334,7 @@ impl MeshStream {
 
     fn retire(&mut self, loaded: Loaded, event: &str) {
         let r = loaded.allocation;
+        self.note_mesh_retirement();
         if let Some(lease) = self.memory_leases.get_mut(&r.generation) {
             lease.retire();
         }

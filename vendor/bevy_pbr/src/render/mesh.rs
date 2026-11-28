@@ -38,6 +38,7 @@ pub(crate) use shadow_lods::{
 };
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
+    DormantStaticMeshInstances,
     LocalShadowGroup,
     StaticMeshPromotionStatus, RequestStaticMeshPrimary,
     StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,

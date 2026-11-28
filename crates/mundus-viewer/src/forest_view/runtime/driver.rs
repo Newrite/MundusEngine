@@ -5,7 +5,7 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -57,7 +57,7 @@ use crate::{
     forest_spatial::{ForestSpatialIndex, ForestTierScope},
     forest_tier_startup::{
         CurrentForestTiers, ForestTierPublication, ForestTierStartup, ForestTierWindow,
-        visual::VisualForestProducts,
+        visual::{VisualForestProducts, eligible_regional_color_distance},
     },
     geometry::MeshStream,
     render::MainEye,
@@ -70,7 +70,7 @@ use super::super::{
         ForestFrontierDecision, ForestFrontierFootprints, ForestFrontierReady, ForestPreparation,
         ForestPreparationIntent,
     },
-    upper::models::ModelAllocation,
+    upper::models::{Model, ModelAllocation, ModelStageError},
 };
 use super::{
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestRuntime, PendingCut,
@@ -106,6 +106,7 @@ type MainCutQuery<'w, 's> = Query<
 #[derive(SystemParam)]
 struct MainInputs<'w, 's> {
     eye: MainCutQuery<'w, 's>,
+    shadow_casters: directional::visibility::CasterLists<'w, 's>,
     startup: Option<Res<'w, ForestTierStartup>>,
     editor: Option<ResMut<'w, Editor>>,
     canopy_jobs: Option<ResMut<'w, crate::forest_tier_startup::CanopyJobs>>,
@@ -178,6 +179,10 @@ impl Driver {
 
     pub(super) fn directional(&self) -> &directional::Directional {
         &self.directional
+    }
+
+    pub(super) fn directional_binding_unobserved(&self, node: HlodNode) -> bool {
+        self.models.directional_binding_unobserved(node)
     }
 
     fn directional_roots<'a>(
@@ -258,6 +263,38 @@ struct Root {
     declared_stock: Arc<BTreeSet<Entity>>,
     refused_grazing: Option<grazing::CameraStamp>,
     clipped_aliases: bool,
+}
+
+impl Root {
+    fn model_owners(&self) -> impl Iterator<Item = &Arc<Model>> {
+        let incoming = self.incoming.iter().flat_map(|frontier| {
+            frontier
+                .entries()
+                .iter()
+                .filter_map(|entry| {
+                    let ForestFrontierEntry::Drawable(draw) = entry else {
+                        return None;
+                    };
+                    match draw.token.as_ref() {
+                        PreparedMember::Proxy(models) => Some(models.as_ref()),
+                        PreparedMember::Source => None,
+                    }
+                })
+                .flatten()
+        });
+        self.installed
+            .iter()
+            .map(|cut| cut.pending.cut().models())
+            .chain(self.prepared.iter().map(|cut| cut.models()))
+            .chain(self.preview.iter().map(|preview| preview.target.models()))
+            .chain(
+                self.successor
+                    .iter()
+                    .map(|next| next.pending.cut().models()),
+            )
+            .flatten()
+            .chain(incoming)
+    }
 }
 
 /// A held game eye can replay requests when selection had no unresolved
@@ -684,16 +721,14 @@ fn update(
         eye.raster = view.as_ref().and_then(|view| view.raster);
     }
     if driver.scope != scope {
+        owner.reset_preparation_signals();
         input.visual.retain_scope(scope);
         driver.directional = directional::Directional::default();
         driver.canonical.clear();
         driver.canonical_window = CanonicalWindow::default();
-        driver.models.retain(
-            &BTreeSet::new(),
-            &input.geometry,
-            &mut commands,
-            driver.retired.get_mut().unwrap(),
-        );
+        driver
+            .models
+            .clear(&mut commands, driver.retired.get_mut().unwrap());
         driver.scope = scope;
         driver.directional_source_slabs.clear();
         driver
@@ -764,7 +799,7 @@ fn update(
                     .is_some_and(|view| view.optics.is_none() && driver.stock_control.is_none());
                 eye.roots
                     .values()
-                    .filter_map(move |root| Some((root.incoming.as_deref()?, allow_absent)))
+                    .filter_map(move |root| Some((root.incoming.as_ref()?, allow_absent)))
             });
             let preferred_shadows = driver
                 .directional_source_slabs
@@ -778,10 +813,14 @@ fn update(
                 .collect();
             match owner.prepare_sources(
                 requested,
-                driver.directional_source_slabs.iter().copied(),
+                &driver.directional_source_slabs,
                 preferred_shadows,
                 &tiers,
                 &input.stream,
+                super::SourceWindows {
+                    admitted: next_window.as_ref(),
+                    early: early_window.as_ref(),
+                },
             ) {
                 SourceProgress::Prepared(proof) => completed = Some(proof),
                 SourceProgress::Advanced(node) => {
@@ -810,6 +849,7 @@ fn update(
             }
         }
     }
+    let mut allocation_need = owner.take_source_preparation_need().map(|host| (0, host));
     for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
         let Some(current) = view else { continue };
         #[cfg(feature = "tracy")]
@@ -839,6 +879,7 @@ fn update(
     let mut regional_stages = Vec::new();
     let mut directional_leads = Vec::new();
     let mut shadow_roots = BTreeSet::new();
+    let mut directional_requests = 0;
     with_window(
         next_window.as_ref(),
         early_window.as_ref(),
@@ -905,8 +946,8 @@ fn update(
                         }
                         driver.models.discard_foreign_root(
                             node,
+                            driver.canonical[&node].tier,
                             driver.canonical[&node].basis().map(Arc::as_ref),
-                            &input.geometry,
                             &mut commands,
                             driver.retired.get_mut().unwrap(),
                         );
@@ -944,13 +985,42 @@ fn update(
             demand[0].sort_unstable_by_key(|&(intent, node)| {
                 (intent, std::cmp::Reverse(node.level()), node)
             });
-            input.visual.set_demand(&tiers, demand[0].iter().copied());
+            let main_position = views[0].as_ref().map(|view| view.position.to_array());
+            let regional_color_eligible = |node, was_regional| {
+                main_position.is_some_and(|position| {
+                    driver
+                        .canonical
+                        .get(&stable_root(node))
+                        .and_then(|root| root.footprint.as_ref())
+                        .and_then(|footprint| footprint.bounds(node))
+                        .or_else(|| tiers.plans.get(&node)?.bounds())
+                        .is_some_and(|bounds| {
+                            eligible_regional_color_distance(
+                                node,
+                                bounds,
+                                position,
+                                bands,
+                                was_regional,
+                            )
+                            .is_some()
+                        })
+                })
+            };
+            input.visual.set_demand(
+                &tiers,
+                demand[0]
+                    .iter()
+                    .copied()
+                    .filter(|&(_, node)| regional_color_eligible(node, true)),
+                |node| regional_color_eligible(node, false),
+            );
             let has_regional_product = |node| {
-                tiers
-                    .plans
-                    .get(&node)
-                    .and_then(|plan| input.visual.ready_for(plan))
-                    .is_some()
+                regional_color_eligible(node, false)
+                    && tiers
+                        .plans
+                        .get(&node)
+                        .and_then(|plan| input.visual.ready_for(plan))
+                        .is_some()
             };
             regional_stages.extend(
                 demand[0]
@@ -967,6 +1037,10 @@ fn update(
                     policy,
                     &directional::Inputs {
                         tiers: &tiers,
+                        windows: directional::Windows {
+                            admitted: next_window.as_ref(),
+                            early: early_window.as_ref(),
+                        },
                         source: &owner.source,
                         models: &driver.models,
                         stream: &input.stream,
@@ -974,10 +1048,12 @@ fn update(
                         index: &input.index,
                         canopies: jobs,
                         regional: regional.as_deref(),
+                        caster_lists: &input.shadow_casters,
                     },
                 ),
                 _ => directional::Demand::default(),
             };
+            directional_requests = shadow_demand.models.len();
             if let Some(jobs) = input.canopy_jobs.as_deref_mut() {
                 jobs.set_wanted(shadow_demand.canopies);
             }
@@ -1018,16 +1094,39 @@ fn update(
                     .filter_map(|(_, _, node)| seen.insert(node).then_some(node)),
             );
             if game_scope.is_some() {
+                let current_basis = |node| {
+                    Some((
+                        node,
+                        driver.canonical.get(&stable_root(node))?.basis()?.clone(),
+                    ))
+                };
+                driver.models.activate_directional(
+                    driver
+                        .directional
+                        .retained_nodes()
+                        .filter_map(current_basis),
+                    &tiers,
+                    &input.geometry,
+                    &mut commands,
+                    driver.retired.get_mut().unwrap(),
+                );
                 driver.models.resolve_one(
-                    directional_leads.iter().chain(&stages).filter_map(|&node| {
-                        Some((
-                            node,
-                            driver.canonical.get(&stable_root(node))?.basis()?.clone(),
-                        ))
-                    }),
+                    directional_leads
+                        .iter()
+                        .chain(&stages)
+                        .copied()
+                        .filter_map(current_basis),
+                    |node| {
+                        demand[0]
+                            .iter()
+                            .any(|&(_, wanted)| wanted == node && !has_regional_product(node))
+                            || demand[1].iter().any(|&(_, wanted)| wanted == node)
+                    },
                     &tiers,
                     &input.geometry,
                     &input.index,
+                    &mut commands,
+                    driver.retired.get_mut().unwrap(),
                 );
             }
             driver.directional_source_slabs = shadow_demand.slabs;
@@ -1065,37 +1164,33 @@ fn update(
                 .eyes
                 .iter()
                 .flat_map(|eye| eye.roots.values())
-                .flat_map(|root| {
-                    root.installed
-                        .as_ref()
-                        .map(|cut| cut.pending.cut().models())
-                        .into_iter()
-                        .chain(root.preview.as_ref().map(|preview| preview.target.models()))
-                        .chain(
-                            root.successor
-                                .as_ref()
-                                .map(|next| next.pending.cut().models()),
-                        )
-                })
-                .flatten()
+                .flat_map(Root::model_owners)
+                .filter(|model| model.regional_product().is_none())
                 .map(|model| model.node),
         )
         .collect();
     shadow_roots.extend(driver.directional.applied_roots());
-    driver.canonical.retain(|node, _| {
-        shadow_roots.contains(node) || driver.eyes.iter().any(|eye| eye.roots.contains_key(node))
-    });
     driver.models.retain(
         &keep,
         &input.geometry,
+        frame,
         &mut commands,
         driver.retired.get_mut().unwrap(),
     );
+    driver.canonical.retain(|node, root| {
+        let keep = shadow_roots.contains(node)
+            || driver.eyes.iter().any(|eye| eye.roots.contains_key(node))
+            || root.basis().is_some_and(|basis| Arc::strong_count(basis) > 1);
+        if !keep {
+            debug!(target: super::models::LIFECYCLE, event = "canonical_pruned", frame, root = ?node);
+        }
+        keep
+    });
     for node in regional_stages {
         let Some(product) = input.visual.ready(node).cloned() else {
             continue;
         };
-        if driver.models.stage_regional(
+        match driver.models.stage_regional(
             scope.room,
             node,
             product,
@@ -1103,9 +1198,19 @@ fn update(
             &input.device,
             &mut commands,
         ) {
-            break;
+            Ok(true) => {
+                owner.note_forest_preparation(node, None);
+                break;
+            }
+            Err(ModelStageError::Admission { gpu, host }) => {
+                owner.note_forest_preparation(node, Some((gpu, host)));
+                allocation_need = Some((gpu, host));
+                break;
+            }
+            Ok(false) | Err(ModelStageError::Invalid) => {}
         }
     }
+    let requested_nodes = stages.len();
     let staged = driver.models.stage_one(
         stages,
         directional_leads,
@@ -1116,6 +1221,26 @@ fn update(
         &input.textures,
         &input.device,
         &mut commands,
+        frame,
+    );
+    if let Some(node) = staged.staged {
+        owner.note_forest_preparation(node, None);
+    }
+    if let Some((node, gpu, host)) = staged.denied {
+        owner.note_forest_preparation(node, Some((gpu, host)));
+        allocation_need = Some((gpu, host));
+    }
+    driver.models.reclaim_dormant(
+        &input.stream,
+        allocation_need,
+        frame,
+        &mut commands,
+        driver.retired.get_mut().unwrap(),
+    );
+    driver.models.report_pending(
+        frame,
+        [demand[0].len(), demand[1].len(), directional_requests],
+        requested_nodes,
     );
     if let Some(progress) = shadow_progress.as_deref_mut() {
         if let Some(node) = staged.staged {
@@ -1368,11 +1493,20 @@ fn refresh_eye(
                     prepared.models().iter().any(|model| {
                         model.regional_product().is_some()
                             && model.intersects(&view.frustum)
-                            && !footprint.allows_coarse_fallback(
+                            && (!footprint.allows_coarse_fallback(
                                 model.node,
                                 view.position.to_array(),
                                 bands,
-                            )
+                            ) || footprint.bounds(model.node).is_some_and(|bounds| {
+                                eligible_regional_color_distance(
+                                    model.node,
+                                    bounds,
+                                    view.position.to_array(),
+                                    bands,
+                                    true,
+                                )
+                                .is_none()
+                            }))
                     })
                 });
         let waiting_for_bridge = root.prepared.as_ref().is_some_and(|next| {
@@ -1651,7 +1785,23 @@ fn select_eye(
         let staged_regional = |node| {
             let (products, tiers) = visual?;
             let plan = tiers.plans.get(&node)?;
-            products.ready_for(plan)
+            let product = products.ready_for(plan)?;
+            let was_regional = previous.is_some_and(|frontier| {
+                frontier.entries().iter().any(|entry| match entry {
+                    ForestFrontierEntry::Drawable(draw) if draw.member.node == node => {
+                        matches!(&*draw.token, PreparedMember::Proxy(models) if models.iter().any(|model| model.regional_product().is_some()))
+                    }
+                    _ => false,
+                })
+            });
+            eligible_regional_color_distance(
+                node,
+                footprint.bounds(node)?,
+                view.position.to_array(),
+                *bands,
+                was_regional,
+            )?;
+            Some(product)
         };
         let mut needs_proxy = false;
         let choice = footprint.select_with_ordinary(
@@ -1663,7 +1813,17 @@ fn select_eye(
                 PreparedMember::Source => true,
                 PreparedMember::Proxy(models) => models.iter().all(|model| {
                     if model.regional_product().is_some() {
-                        model_current(model, None, bindings)
+                        footprint.bounds(model.node).is_some_and(|bounds| {
+                            eligible_regional_color_distance(
+                                model.node,
+                                bounds,
+                                view.position.to_array(),
+                                *bands,
+                                true,
+                            )
+                            .is_some()
+                        })
+                            && model_current(model, None, bindings)
                     } else {
                         staged_regional(model.node).is_none()
                             && model_current(model, (!allow_grazing).then_some(&view.frustum), bindings)
@@ -1675,9 +1835,8 @@ fn select_eye(
                     ForestFrontierKind::Source => PreparedMember::Source,
                     ForestFrontierKind::Proxy => {
                         needs_proxy = true;
-                        if let Some((products, tiers)) = visual
-                            && let Some(plan) = tiers.plans.get(&member.node)
-                            && products.ready_for(plan).is_some()
+                        if let Some((products, _)) = visual
+                            && staged_regional(member.node).is_some()
                             && let Some(regional) = models.regional_for(
                                 member.node, view.camera, layers, products, commands,
                             )
@@ -2246,6 +2405,9 @@ impl CanonicalRoot {
         }
         let basis =
             CanonicalSlabs::from_receipts(node, tiers, slabs.values().copied()).map(Arc::new);
+        debug!(target: super::models::LIFECYCLE, event = "canonical_acquired", frame, root = ?node,
+            canonical_slabs = slabs.len(), ?change, had_prior = prior.is_some(), replaced,
+            source_generation = tiers.request.source_generation, sequence = tiers.request.sequence);
         if trace {
             info!(app_frame = frame, root = ?node, canonical_slabs = slabs.len(),
                 occupied_slabs = slabs.values().filter(|slab| slab.rows != 0).count(),
@@ -2307,6 +2469,38 @@ mod tests {
         math::Affine3A,
         shape::{HalfSpace, ViewFrustum},
     };
+
+    #[test]
+    fn merged_canopy_uses_the_authored_far_sampling_scale() {
+        use mundus_world::hlod::HlodLevel;
+
+        let bands = HlodDistanceBands::from_bytes(include_bytes!(
+            "../../../../../data/coastal-forest-tiers/settings/forest-spatial-bands.json"
+        ))
+        .unwrap();
+        let bounds = Bounds {
+            min: [0.; 3],
+            max: [32.; 3],
+        };
+        let wants = |level, distance: f32, was_regional| {
+            let node = HlodNode::new(level, [0, 0]).unwrap();
+            eligible_regional_color_distance(node, bounds, [-distance, 0., 0.], bands, was_regional)
+                .is_some()
+        };
+
+        assert!(!wants(HlodLevel::Cell128, 4000.0, true));
+        assert!(!wants(HlodLevel::Cell256, 619.0, false));
+        assert!(!wants(HlodLevel::Cell256, 1233.0, true));
+        assert!(!wants(HlodLevel::Cell256, 1250.0, false));
+        assert!(wants(HlodLevel::Cell256, 1250.0, true));
+        assert!(wants(HlodLevel::Cell256, 1334.0, false));
+        assert!(!wants(HlodLevel::Cell512, 2466.0, true));
+        assert!(wants(HlodLevel::Cell512, 2467.0, true));
+        assert!(!wants(HlodLevel::Cell512, 2666.0, false));
+        assert!(wants(HlodLevel::Cell512, 2667.0, false));
+        assert!(!wants(HlodLevel::Cell1024, 3700.0, true));
+        assert!(wants(HlodLevel::Cell1024, 4000.0, false));
+    }
 
     #[test]
     fn rolling_window_keeps_absent_receipts_and_rejects_an_edited_slab() {
@@ -2446,6 +2640,7 @@ fn detach(
 #[derive(Resource, Default)]
 struct Extracted {
     probes: Vec<ModelProbe>,
+    model_binding_revision: Arc<AtomicU64>,
     targets: Vec<RenderTargetCut>,
     previews: Vec<RenderPreview>,
     successors: Vec<(Entity, Arc<Attachment>)>,
@@ -2515,6 +2710,12 @@ fn extract(
     #[cfg(feature = "tracy")]
     let _zone = bevy::log::info_span!("streaming.forest.extract").entered();
     frame.probes = driver.models.probes(&geometry, &textures, &materials);
+    if !Arc::ptr_eq(
+        &frame.model_binding_revision,
+        driver.models.binding_revision(),
+    ) {
+        frame.model_binding_revision = driver.models.binding_revision().clone();
+    }
     frame.targets.clear();
     frame.previews.clear();
     frame.successors.clear();
@@ -2668,13 +2869,26 @@ fn probe_models(
     #[cfg(feature = "tracy")]
     let _zone = (!frame.probes.is_empty())
         .then(|| bevy::log::info_span!("streaming.forest.prepare_models").entered());
+    let trace =
+        bevy::log::tracing::enabled!(target: super::models::LIFECYCLE, bevy::log::Level::DEBUG);
+    let mut changed = false;
     for probe in &frame.probes {
         let ready = probe.owners.iter().all(|(owner, image)| {
             owner
                 .prepared_binding(*image, &rows, &meshes, &allocator, &images)
                 .is_some()
         });
-        probe.ready.store(ready, Ordering::Release);
+        let transition = probe.ready.observe(ready);
+        changed |= transition;
+        if trace && transition {
+            for (owner, _) in &probe.owners {
+                debug!(target: super::models::LIFECYCLE, event = "prepared_state", frame = frame.application_frame,
+                    node = ?owner.node, storage = owner.storage().to_bits(), ready);
+            }
+        }
+    }
+    if changed {
+        frame.model_binding_revision.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -2980,6 +3194,11 @@ fn observe(
                 "forest runtime scoped color submitted");
         }
         if !acknowledged {
+            for model in attached.pending.cut().models() {
+                debug!(target: super::models::LIFECYCLE, event = "color_submitted", frame = frame.application_frame,
+                    node = ?model.node, reflected = target.reflected, eye = target.eye.to_bits(),
+                    storage = model.storage().to_bits(), alias = model.representative.to_bits());
+            }
             *attached.report.lock().unwrap() = Some(proof);
             attached.acknowledged.store(true, Ordering::Release);
         }

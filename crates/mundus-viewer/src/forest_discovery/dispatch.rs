@@ -11,6 +11,7 @@ use bevy::{
         primitives::{Aabb, CascadesFrusta, Frustum},
         visibility::{ViewVisibility, VisibilitySystems},
     },
+    diagnostic::FrameCount,
     ecs::system::SystemParam,
     light::{Cascades, update_directional_light_frusta},
     math::Affine3A,
@@ -23,7 +24,7 @@ use mundus_world::{
     Bounds, PlacementPageId, WorldError,
     hlod::{
         HlodLevel, HlodNode,
-        selection::{HlodCoverage, HlodDistance},
+        selection::{HlodCoverage, HlodDistance, HlodDistanceBand},
     },
 };
 
@@ -33,12 +34,13 @@ use crate::{
     config::ExteriorView,
     environment::AuthoredShadows,
     forest_tier_startup::{
-        ForestTierIntent, ForestTierRequest, ForestTierRequestScope, ForestTierStartup,
-        visual::VisualForestProducts,
+        ForestTierIntent, ForestTierPublication, ForestTierRequest, ForestTierRequestScope,
+        ForestTierStartup,
+        visual::{DiscoveryProduct, VisualForestProducts},
     },
     forest_view::runtime::ForestRuntime,
     render::{MainEye, water::Mirror},
-    stream::Stream,
+    stream::{CookedShadowPages, Stream},
 };
 
 // A sweep freezes the view for a short series of bounded cursor advances. A
@@ -90,6 +92,58 @@ struct Dispatch {
     main_product_revision: u64,
     main_covered: BTreeSet<HlodNode>,
     declined_tiers: BTreeSet<HlodNode>,
+    traced_publication: Option<ForestTierPublication>,
+}
+
+const LIFECYCLE: &str = "mundus_forest_discovery_lifecycle";
+
+struct DiscoveryTrace<'a> {
+    frame: u32,
+    scope: &'a ForestTierRequestScope,
+}
+
+impl DiscoveryTrace<'_> {
+    fn enabled(&self) -> bool {
+        bevy::log::tracing::enabled!(target: LIFECYCLE, bevy::log::Level::DEBUG)
+    }
+
+    fn requested(
+        &self,
+        reason: &'static str,
+        previous: &[ForestTierRequest],
+        requests: &[ForestTierRequest],
+        main: &[ForestTierRequest],
+        directional: &[Candidate],
+        admitted: usize,
+    ) {
+        if !self.enabled() {
+            return;
+        }
+        let offered = |node| requests.iter().any(|request| request.node == node);
+        let offered_nodes: Vec<_> = requests
+            .iter()
+            .map(|request| (request.node, request.intent))
+            .collect();
+        let removed: Vec<_> = previous
+            .iter()
+            .map(|request| request.node)
+            .filter(|&node| !offered(node))
+            .collect();
+        let main: Vec<_> = main
+            .iter()
+            .map(|request| request.node)
+            .filter(|&node| offered(node))
+            .collect();
+        let directional: Vec<_> = directional
+            .iter()
+            .map(|candidate| (candidate.request.node, candidate.directional_rows))
+            .filter(|&(node, _)| offered(node))
+            .collect();
+        debug!(target: LIFECYCLE, event = "window_requested",
+            frame = self.frame, room = ?self.scope.room, request = ?self.scope.request,
+            reason, ?offered_nodes, ?removed, ?main, ?directional, admitted,
+            "forest discovery lifecycle");
+    }
 }
 
 // A refused or cold optional wave must leave room for another visible root.
@@ -104,8 +158,8 @@ struct ShadowWave {
 }
 
 const MAIN_WAVE_STALL: Duration = Duration::from_secs(1);
-const MAIN_RETRY: Duration = Duration::from_secs(3);
 const MAIN_PROBE_INTERVAL: Duration = Duration::from_millis(50);
+const MAIN_RETRY_TURN_CHORD: f32 = 0.01;
 
 struct MainWave {
     candidates: Vec<ForestTierRequest>,
@@ -116,11 +170,200 @@ struct MainWave {
 
 struct DeferredMain {
     bounds: Bounds,
-    retry: Instant,
-    was_ready: bool,
+    view: View,
+    product: DiscoveryProduct,
+    source_revision: Option<u64>,
+    ready_pages: BTreeMap<PlacementPageId, Entity>,
+    blocked_charge: Option<(u64, u64)>,
+    displaced: bool,
+}
+
+struct MainRetryInputs<'a, 'room> {
+    now: Instant,
+    view: View,
+    index: &'a ForestDiscovery,
+    products: Option<&'a VisualForestProducts>,
+    runtime: Option<&'a ForestRuntime>,
+    stream: &'a Stream,
+    pages: Option<&'a CookedShadowPages<'room>>,
+    revision: Option<u64>,
+    directional_lane_free: bool,
+}
+
+impl MainRetryInputs<'_, '_> {
+    fn product(&self, node: HlodNode) -> DiscoveryProduct {
+        self.products
+            .map_or(DiscoveryProduct::Unavailable, |products| {
+                products.discovery_product(node, self.now)
+            })
+    }
+
+    fn ready_pages(&self, node: HlodNode) -> BTreeMap<PlacementPageId, Entity> {
+        let Some(pages) = self.pages else {
+            return BTreeMap::new();
+        };
+        let node = if node.level() == HlodLevel::Cell128 {
+            node.parent().expect("forest leaf has a canonical slab")
+        } else {
+            node
+        };
+        super::slab_nodes(node)
+            .filter_map(|slab| self.index.nodes.get(&slab))
+            .flat_map(|source| &self.index.shards[source.shards.clone()])
+            .filter_map(|&id| Some((id, pages.ready_page(id)?.root())))
+            .collect()
+    }
+
+    fn suspend(&self, candidate: ForestTierRequest, displaced: bool) -> DeferredMain {
+        DeferredMain {
+            bounds: candidate.bounds,
+            view: self.view,
+            product: self.product(candidate.node),
+            source_revision: self.revision,
+            ready_pages: self.ready_pages(candidate.node),
+            blocked_charge: self
+                .runtime
+                .and_then(|runtime| runtime.forest_preparation_need(candidate.node))
+                .filter(|&charge| charge != (0, 0)),
+            displaced,
+        }
+    }
+
+    fn defer(
+        &self,
+        deferred: &mut BTreeMap<HlodNode, DeferredMain>,
+        candidate: ForestTierRequest,
+        reason: &'static str,
+        displaced: bool,
+        trace: &DiscoveryTrace<'_>,
+    ) {
+        let pending = self.suspend(candidate, displaced);
+        debug!(target: LIFECYCLE, event = "main_retry_deferred", frame = trace.frame,
+            room = ?trace.scope.room, node = ?candidate.node, product = ?pending.product, reason,
+            blocked_charge = ?pending.blocked_charge,
+            "forest discovery lifecycle");
+        deferred.insert(candidate.node, pending);
+    }
+}
+
+impl DeferredMain {
+    fn wake(&mut self, node: HlodNode, live: &MainRetryInputs<'_, '_>) -> Option<&'static str> {
+        if !live.view.in_reach(self.bounds) {
+            return Some("outside_reach");
+        }
+        if retry_view_changed(
+            self.view,
+            live.view,
+            self.bounds,
+            live.index.bands.band(node.level()),
+        ) {
+            return Some("view_changed");
+        }
+        let product = live.product(node);
+        if product_progressed(self.product, product)
+            && (self.blocked_charge.is_none() || matches!(product, DiscoveryProduct::Ready(..)))
+        {
+            return Some("product_progress_or_admission");
+        }
+        self.product = product;
+        if let Some(reason) = self.admission_wake(live.directional_lane_free, |gpu, host| {
+            live.stream.forest_model_fits(gpu, host)
+        }) {
+            return Some(reason);
+        }
+        if self.source_revision != live.revision {
+            self.source_revision = live.revision;
+            let ready = live.ready_pages(node);
+            let progressed = gained_ready_pages(&self.ready_pages, &ready);
+            self.ready_pages = ready;
+            if progressed {
+                return Some("source_pages_ready");
+            }
+        }
+        None
+    }
+
+    fn admission_wake(
+        &self,
+        directional_lane_free: bool,
+        fits: impl FnOnce(u64, u64) -> bool,
+    ) -> Option<&'static str> {
+        if let Some((gpu, host)) = self.blocked_charge {
+            fits(gpu, host).then_some("preparation_capacity_recovered")
+        } else {
+            (self.displaced && directional_lane_free).then_some("directional_lane_freed")
+        }
+    }
+}
+
+fn gained_ready_pages(
+    before: &BTreeMap<PlacementPageId, Entity>,
+    after: &BTreeMap<PlacementPageId, Entity>,
+) -> bool {
+    after.iter().any(|(id, root)| before.get(id) != Some(root))
+}
+
+fn product_progressed(previous: DiscoveryProduct, current: DiscoveryProduct) -> bool {
+    current != previous
+        && matches!(
+            current,
+            DiscoveryProduct::Ready(..) | DiscoveryProduct::Retryable
+        )
+}
+
+fn retry_view_changed(anchor: View, live: View, bounds: Bounds, band: HlodDistanceBand) -> bool {
+    // The anchor remains the view that stalled. Small motion accumulates
+    // across frames and a frustum admission change wakes immediately.
+    if anchor == live {
+        return false;
+    }
+    let band_state = |view: View| {
+        HlodDistance::to_bounds(view.position, bounds)
+            .ok()
+            .map(|distance| {
+                (
+                    band.wants_proxy(distance, false),
+                    band.wants_proxy(distance, true),
+                )
+            })
+    };
+    anchor.eye != live.eye
+        || anchor.reach != live.reach
+        || anchor.visible(bounds) != live.visible(bounds)
+        || band_state(anchor) != band_state(live)
+        || anchor
+            .position
+            .into_iter()
+            .zip(live.position)
+            .map(|(a, b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>()
+            >= MAIN_DISCOVERY_TRAVEL.powi(2)
+        || anchor.frustum.half_spaces[..4]
+            .iter()
+            .zip(&live.frustum.half_spaces[..4])
+            .any(|(a, b)| {
+                (a.normal_d().truncate() - b.normal_d().truncate()).length_squared()
+                    >= MAIN_RETRY_TURN_CHORD.powi(2)
+            })
 }
 
 impl MainWave {
+    fn retain_supplied(
+        &mut self,
+        requests: &[ForestTierRequest],
+        mut displaced: impl FnMut(ForestTierRequest),
+    ) {
+        self.candidates.retain(|candidate| {
+            let supplied = requests
+                .iter()
+                .any(|request| is_in_tier(candidate.node, request.node));
+            if !supplied {
+                displaced(*candidate);
+            }
+            supplied
+        });
+    }
+
     fn from_requests(
         main: &Scan,
         requests: &[ForestTierRequest],
@@ -154,16 +397,15 @@ impl MainWave {
         covered: &BTreeSet<HlodNode>,
         declined: &BTreeSet<HlodNode>,
         published: &[HlodNode],
-        products: Option<&VisualForestProducts>,
-        view: View,
-        now: Instant,
+        live: &MainRetryInputs<'_, '_>,
     ) -> bool {
         let old_len = self.candidates.len();
         self.candidates.retain(|candidate| {
             !covered.contains(&candidate.node)
                 && !declined.contains(&candidate.node)
-                && view.in_reach(candidate.bounds)
-                && (view.visible(candidate.bounds) || !product_ready(products, candidate.node))
+                && live.view.in_reach(candidate.bounds)
+                && (live.view.visible(candidate.bounds)
+                    || !product_ready(live.products, candidate.node))
         });
         let prepared = self
             .candidates
@@ -173,13 +415,33 @@ impl MainWave {
         let ready = self
             .candidates
             .iter()
-            .filter(|candidate| product_ready(products, candidate.node))
+            .filter(|candidate| product_ready(live.products, candidate.node))
             .count();
-        if self.candidates.len() < old_len || prepared > self.prepared || ready > self.ready {
-            self.since = now;
-        }
+        let branch_progress = live.runtime.and_then(|runtime| {
+            self.candidates
+                .iter()
+                .filter_map(|candidate| runtime.forest_preparation_progress(candidate.node))
+                .max()
+        });
+        let wave_progress =
+            self.candidates.len() < old_len || prepared > self.prepared || ready > self.ready;
         self.prepared = prepared;
         self.ready = ready;
+        self.track_progress(live.now, wave_progress, branch_progress)
+    }
+
+    fn track_progress(
+        &mut self,
+        now: Instant,
+        wave_progress: bool,
+        branch_progress: Option<Instant>,
+    ) -> bool {
+        if wave_progress {
+            self.since = now;
+        }
+        if let Some(progress) = branch_progress {
+            self.since = self.since.max(progress);
+        }
         !self.candidates.is_empty() && now.duration_since(self.since) < MAIN_WAVE_STALL
     }
 }
@@ -737,6 +999,7 @@ fn dispatch(
     products: Option<Res<VisualForestProducts>>,
     geometry: Res<crate::geometry::MeshStream>,
     cameras: Cameras,
+    frame: Res<FrameCount>,
     mut local: Local<Dispatch>,
 ) {
     let state = &mut *local;
@@ -747,12 +1010,19 @@ fn dispatch(
         return;
     };
     if state.scope.as_ref().is_none_or(|old| !old.same(&scope)) {
+        debug!(target: LIFECYCLE, event = "scope_changed", frame = frame.0,
+            previous_room = ?state.scope.as_ref().map(|old| old.room), room = ?scope.room,
+            request = ?scope.request, "forest discovery lifecycle");
         *state = Dispatch {
             scope: Some(scope.clone()),
             ..default()
         };
         *shadow_progress = DirectionalForestProgress::default();
     }
+    let trace = DiscoveryTrace {
+        frame: frame.0,
+        scope: &scope,
+    };
     let directional_enabled = runtime.is_some()
         && exterior
             .as_ref()
@@ -761,6 +1031,9 @@ fn dispatch(
             .is_some();
     let room_ready = stream.ready(&pilot.space);
     if room_ready && !state.room_ready {
+        debug!(target: LIFECYCLE, event = "room_ready", frame = frame.0, room = ?scope.room,
+            reset_directional_exclusions = state.tried_shadow_tiers.len(),
+            "forest discovery lifecycle");
         state.tried_shadow_tiers.clear();
         state.shadow_waiting = false;
         state.sampled = None;
@@ -785,7 +1058,10 @@ fn dispatch(
         state.shadow_waiting = false;
         *shadow_progress = DirectionalForestProgress::default();
         state.previous.iter_mut().for_each(BTreeSet::clear);
-        if !state.submitted.is_empty() && owner.set_requests(&stream, &scope, []).is_some() {
+        if !state.submitted.is_empty()
+            && let Some(admitted) = owner.set_requests(&stream, &scope, [])
+        {
+            trace.requested("views_lost", &state.submitted, &[], &[], &[], admitted);
             state.submitted.clear();
         }
         return;
@@ -831,6 +1107,17 @@ fn dispatch(
         {
             debug!(room = ?scope.room, node = ?early.node, admitted,
                 "forest discovery joined early color to its canonical tier");
+            trace.requested(
+                "early_main",
+                &state.submitted,
+                &requests,
+                &[early],
+                state
+                    .shadow_wave
+                    .as_ref()
+                    .map_or(&[], |wave| wave.candidates.as_slice()),
+                admitted,
+            );
             state.submitted = requests;
             let wave = state.main_wave.get_or_insert_with(|| MainWave {
                 candidates: Vec::new(),
@@ -913,9 +1200,23 @@ fn dispatch(
     staged.retain_views(views);
     let retained = owner.current_window(&stream);
     if let Some(window) = &retained {
+        if trace.enabled()
+            && state
+                .traced_publication
+                .as_ref()
+                .is_none_or(|previous| !window.matches_publication(previous))
+        {
+            debug!(target: LIFECYCLE, event = "window_published", frame = frame.0,
+                room = ?scope.room, request = ?scope.request,
+                roots = ?window.roots(), declined = ?window.declined(),
+                "forest discovery lifecycle");
+            state.traced_publication = Some(window.publication());
+        }
         state
             .declined_tiers
             .extend(window.declined().iter().copied());
+    } else {
+        state.traced_publication = None;
     }
     let declined = &state.declined_tiers;
     let retained: &[HlodNode] = retained.as_ref().map_or(&[], |window| window.roots());
@@ -940,11 +1241,20 @@ fn dispatch(
             .any(|view| view.visible(bounds))
     };
     let mut resumed = false;
-    state.deferred_shadow_tiers.retain(|_, retry| {
+    state.deferred_shadow_tiers.retain(|node, retry| {
         if !shadow_visible(retry.candidate.request.bounds) {
+            debug!(target: LIFECYCLE, event = "directional_retry_removed", frame = frame.0,
+                room = ?scope.room, ?node, reason = "outside_cascades", "forest discovery lifecycle");
             return false;
         }
         if retry.can_resume(&page_ready, host_headroom, gpu_ready, room_ready) {
+            debug!(target: LIFECYCLE, event = "directional_retry_wake", frame = frame.0,
+                room = ?scope.room, ?node,
+                page_ready = retry.pages.iter().copied().any(page_ready),
+                host_ready = retry.host_bytes != 0 && host_headroom >= retry.host_bytes,
+                gpu_ready = retry.gpu_pressure && gpu_ready,
+                room_ready = retry.room_pending && room_ready,
+                "forest discovery lifecycle");
             resumed = true;
             return false;
         }
@@ -997,39 +1307,61 @@ fn dispatch(
             .iter()
             .any(|node| !covered.contains(node))
     {
+        debug!(target: LIFECYCLE, event = "main_coverage_withdrawn", frame = frame.0,
+            room = ?scope.room, nodes = ?state.main_covered.difference(&covered).collect::<Vec<_>>(),
+            "forest discovery lifecycle");
         // An earlier cursor segment may contain a newly withdrawn node.
         // Rediscover it without restarting either directional scan.
         staged.scans[0] = Scan::default();
     }
     state.main_covered = covered;
     let covered = &state.main_covered;
+    let main_retry = MainRetryInputs {
+        now,
+        view: views.main,
+        index,
+        products,
+        runtime: runtime.as_deref(),
+        stream: &stream,
+        pages: pages.as_ref(),
+        revision,
+        // Wait until discovery found no directional successor for the grant.
+        // A gap between two rolling directional waves does not free the lane.
+        directional_lane_free: state.shadow_wave.is_none() && !shadow_wake,
+    };
     state.deferred_main.retain(|node, deferred| {
-        deferred.retry > now
-            && !covered.contains(node)
-            && views.main.in_reach(deferred.bounds)
-            && (deferred.was_ready || !product_ready(products, *node))
+        let reason = covered
+            .contains(node)
+            .then_some("coverage_installed")
+            .or_else(|| deferred.wake(*node, &main_retry));
+        let Some(reason) = reason else {
+            return true;
+        };
+        debug!(target: LIFECYCLE, event = "main_retry_removed", frame = frame.0,
+            room = ?scope.room, ?node, reason,
+            "forest discovery lifecycle");
+        false
     });
     let mut hold_main = false;
     if let Some(mut wave) = state.main_wave.take() {
-        hold_main = wave.retain_pending(covered, declined, retained, products, views.main, now)
+        hold_main = wave.retain_pending(covered, declined, retained, &main_retry)
             && !owner.request_rejected();
         if hold_main {
             state.main_wave = Some(wave);
         } else {
+            let reason = if wave.candidates.is_empty() {
+                "completed_or_ineligible"
+            } else if owner.request_rejected() {
+                "request_rejected"
+            } else {
+                "progress_stalled"
+            };
+            debug!(target: LIFECYCLE, event = "main_wave_ended", frame = frame.0,
+                room = ?scope.room, reason, prepared = wave.prepared, ready = wave.ready,
+                pending = ?wave.candidates.iter().map(|candidate| candidate.node).collect::<Vec<_>>(),
+                "forest discovery lifecycle");
             for candidate in wave.candidates {
-                if wave.prepared == 0
-                    || retained.binary_search(&candidate.node).is_ok()
-                    || owner.request_rejected()
-                {
-                    state.deferred_main.insert(
-                        candidate.node,
-                        DeferredMain {
-                            bounds: candidate.bounds,
-                            retry: now + MAIN_RETRY,
-                            was_ready: product_ready(products, candidate.node),
-                        },
-                    );
-                }
+                main_retry.defer(&mut state.deferred_main, candidate, reason, false, &trace);
             }
         }
     }
@@ -1072,6 +1404,9 @@ fn dispatch(
     if let Some(wave) = state.shadow_wave.as_mut() {
         wave.candidates.retain(|candidate| {
             if declined.contains(&candidate.request.node) {
+                debug!(target: LIFECYCLE, event = "directional_candidate_declined", frame = frame.0,
+                    room = ?scope.room, node = ?candidate.request.node,
+                    "forest discovery lifecycle");
                 shadow_progress.tiers.remove(&candidate.request.node);
                 false
             } else {
@@ -1145,12 +1480,31 @@ fn dispatch(
                     debug!(room = ?scope.room, main_submitted_regional = covered.len(),
                         pending_shadows = wave.candidates.len(), offered = requests.len(),
                         admitted, node_grant = grant, "forest discovery advanced main requests within shared wave");
+                    trace.requested(
+                        "main_added_to_directional_wave",
+                        &state.submitted,
+                        &requests,
+                        &main_wave.candidates,
+                        &wave.candidates,
+                        admitted,
+                    );
                     state.submitted = requests;
                     state.main_wave = Some(main_wave);
                 }
             }
             return;
         }
+        let reason = if !visible {
+            "outside_cascades"
+        } else if rejected {
+            "request_rejected"
+        } else {
+            "progress_stalled"
+        };
+        debug!(target: LIFECYCLE, event = "directional_wave_ended", frame = frame.0,
+            room = ?scope.room, reason, published, progress = wave.progress,
+            candidates = ?wave.candidates.iter().map(|candidate| candidate.request.node).collect::<Vec<_>>(),
+            "forest discovery lifecycle");
         for candidate in wave.candidates.iter().copied() {
             if !shadow_visible(candidate.request.bounds) {
                 continue;
@@ -1165,8 +1519,14 @@ fn dispatch(
                 room_pending: !room_ready,
             };
             if !rejected && retry.is_blocked() {
+                debug!(target: LIFECYCLE, event = "directional_retry_deferred", frame = frame.0,
+                    room = ?scope.room, ?node, reason, waiting_pages = retry.pages.len(),
+                    waiting_host_bytes = retry.host_bytes, waiting_gpu = retry.gpu_pressure,
+                    waiting_room = retry.room_pending, "forest discovery lifecycle");
                 state.deferred_shadow_tiers.insert(node, retry);
             } else {
+                debug!(target: LIFECYCLE, event = "directional_excluded", frame = frame.0,
+                    room = ?scope.room, ?node, reason, "forest discovery lifecycle");
                 state
                     .tried_shadow_tiers
                     .insert(node, candidate.request.bounds);
@@ -1175,9 +1535,14 @@ fn dispatch(
         state.shadow_wave = None;
     }
     let (color, shadow) = staged.scans.split_at(COLOR_VIEWS);
-    state
-        .tried_shadow_tiers
-        .retain(|_, bounds| shadow_visible(*bounds));
+    state.tried_shadow_tiers.retain(|node, bounds| {
+        let visible = shadow_visible(*bounds);
+        if !visible {
+            debug!(target: LIFECYCLE, event = "directional_exclusion_removed", frame = frame.0,
+                room = ?scope.room, ?node, reason = "outside_cascades", "forest discovery lifecycle");
+        }
+        visible
+    });
     let excluded = state
         .tried_shadow_tiers
         .keys()
@@ -1307,6 +1672,32 @@ fn dispatch(
         return;
     }
     if let Some(admitted) = owner.set_requests(&stream, &scope, requests.iter().copied()) {
+        if let Some(held) = &mut state.main_wave {
+            held.retain_supplied(&requests, |candidate| {
+                main_retry.defer(
+                    &mut state.deferred_main,
+                    candidate,
+                    "shared_window_displaced",
+                    true,
+                    &trace,
+                );
+            });
+        }
+        trace.requested(
+            if selected.is_empty() {
+                "color_window"
+            } else {
+                "directional_window"
+            },
+            &state.submitted,
+            &requests,
+            main_wave
+                .as_ref()
+                .or(state.main_wave.as_ref())
+                .map_or(&[], |wave| wave.candidates.as_slice()),
+            &selected,
+            admitted,
+        );
         let [main, mirror, shadow @ ..] = &staged.scans;
         debug!(room = ?scope.room,
             main_visits = main.visits, main_candidates = main.candidates.len(), main_cap = ?main.cap,
@@ -2208,6 +2599,140 @@ mod tests {
         );
         view.reach = MainReach::new(reach);
         view
+    }
+
+    #[test]
+    fn a_stalled_main_view_reopens_on_cumulative_motion_or_a_band_change() {
+        let anchor = test_main_view(0.0, 1000.0);
+        let bounds = Bounds {
+            min: [390.0, -1.0, -1.0],
+            max: [400.0, 1.0, 1.0],
+        };
+        let band = HlodDistanceBand::new(320., 300., 300., 320.).unwrap();
+        assert!(!retry_view_changed(anchor, anchor, bounds, band));
+        for step in 1..8 {
+            assert!(!retry_view_changed(
+                anchor,
+                test_main_view(step as f32, 1000.0),
+                bounds,
+                band,
+            ));
+        }
+        assert!(retry_view_changed(
+            anchor,
+            test_main_view(8.0, 1000.0),
+            bounds,
+            band,
+        ));
+        let at_boundary = HlodDistanceBand::new(390., 370., 370., 390.).unwrap();
+        assert!(retry_view_changed(
+            anchor,
+            test_main_view(1.0, 1000.0),
+            bounds,
+            at_boundary,
+        ));
+    }
+
+    #[test]
+    fn a_stalled_product_wakes_on_recovered_admission_or_its_own_new_backing() {
+        let mesh = AssetId::default();
+        let first = DiscoveryProduct::Ready([1; 32], mesh);
+        let replacement = DiscoveryProduct::Ready([2; 32], mesh);
+        assert!(!product_progressed(first, first));
+        assert!(!product_progressed(
+            DiscoveryProduct::Waiting,
+            DiscoveryProduct::Waiting
+        ));
+        assert!(!product_progressed(
+            DiscoveryProduct::Waiting,
+            DiscoveryProduct::Working
+        ));
+        assert!(product_progressed(
+            DiscoveryProduct::Waiting,
+            DiscoveryProduct::Retryable
+        ));
+        assert!(product_progressed(DiscoveryProduct::Working, first));
+        assert!(product_progressed(first, replacement));
+    }
+
+    #[test]
+    fn a_shared_window_preserves_supplied_main_descendants_and_suspends_displaced_work() {
+        let child = candidate(Cell256, 0, Current, 700.).request;
+        let other = candidate(Cell256, 8, Current, 700.).request;
+        let parent = ForestTierRequest {
+            node: child.node.parent().unwrap(),
+            ..child
+        };
+        let mut wave = MainWave {
+            candidates: vec![child, other],
+            since: Instant::now(),
+            prepared: 0,
+            ready: 0,
+        };
+        let mut displaced = Vec::new();
+        wave.retain_supplied(&[parent], |request| displaced.push(request));
+        assert_eq!(wave.candidates, [child]);
+        assert_eq!(displaced, [other]);
+    }
+
+    #[test]
+    fn branch_progress_keeps_a_main_wave_alive_without_new_prepared_or_ready_counts() {
+        let start = Instant::now();
+        let mut wave = MainWave {
+            candidates: vec![candidate(Cell256, 0, Current, 700.).request],
+            since: start,
+            prepared: 1,
+            ready: 1,
+        };
+        let last_progress = start + MAIN_WAVE_STALL + Duration::from_millis(5);
+        assert!(wave.track_progress(last_progress, false, Some(last_progress)));
+        assert!(!wave.track_progress(last_progress + MAIN_WAVE_STALL, false, Some(last_progress)));
+    }
+
+    #[test]
+    fn an_idle_directional_lane_only_reopens_displaced_work_that_fits() {
+        let mut deferred = DeferredMain {
+            bounds: candidate(Cell256, 0, Current, 700.).request.bounds,
+            view: test_main_view(0.0, 1000.0),
+            product: DiscoveryProduct::Unavailable,
+            source_revision: None,
+            ready_pages: BTreeMap::new(),
+            blocked_charge: None,
+            displaced: true,
+        };
+        let no_memory_check = |_, _| panic!("no denied charge");
+        assert_eq!(deferred.admission_wake(false, no_memory_check), None);
+        assert_eq!(
+            deferred.admission_wake(true, no_memory_check),
+            Some("directional_lane_freed")
+        );
+        deferred.blocked_charge = Some((300, 600));
+        assert_eq!(
+            deferred.admission_wake(true, |gpu, host| gpu <= 300 && host <= 500),
+            None
+        );
+        assert_eq!(
+            deferred.admission_wake(false, |gpu, host| gpu <= 300 && host <= 600),
+            Some("preparation_capacity_recovered")
+        );
+        deferred.blocked_charge = None;
+        deferred.displaced = false;
+        assert_eq!(deferred.admission_wake(true, no_memory_check), None);
+    }
+
+    #[test]
+    fn source_page_loss_does_not_wake_but_ready_replacement_does() {
+        let id = PlacementPageId {
+            cell: [0, 0],
+            shard: 0,
+        };
+        let first = BTreeMap::from([(id, Entity::PLACEHOLDER)]);
+        let replacement = BTreeMap::from([(id, Entity::from_raw_u32(1).unwrap())]);
+        let empty = BTreeMap::new();
+        assert!(!gained_ready_pages(&first, &empty));
+        assert!(!gained_ready_pages(&first, &first));
+        assert!(gained_ready_pages(&empty, &first));
+        assert!(gained_ready_pages(&first, &replacement));
     }
 
     #[test]

@@ -14,6 +14,10 @@ use crate::{Bounds, Record, WorldError, decode, invalid};
 pub struct HlodDistance(f64);
 
 impl HlodDistance {
+    pub const fn meters(self) -> f64 {
+        self.0
+    }
+
     pub fn from_meters(meters: f64) -> Result<Self, WorldError> {
         if !meters.is_finite() || meters < 0.0 {
             return Err(invalid("HLOD distance must be finite and nonnegative"));

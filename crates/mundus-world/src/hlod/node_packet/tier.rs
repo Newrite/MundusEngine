@@ -221,6 +221,13 @@ impl NodeTierPlan {
     pub fn request(&self) -> HlodRequest {
         self.request
     }
+
+    /// Exact authenticated layout equivalence across independently opened windows.
+    pub fn same_layout(&self, other: &Self) -> bool {
+        self.node == other.node
+            && self.request == other.request
+            && (Arc::ptr_eq(&self.record, &other.record) || self.record == other.record)
+    }
     pub fn membership(&self) -> NodeChildMembership {
         self.record.membership
     }

@@ -30,7 +30,7 @@ use mundus_world::{BaseAlpha, BaseGeometry, Bounds, PlacementPageId, Pose};
 
 use crate::SceneIndex;
 use crate::forest_discovery::dispatch::{
-    Cameras, DirectionalForestPass, DirectionalForestViews, DispatchForestDiscovery,
+    Cameras, DirectionalForestPass, DirectionalForestViews, DispatchForestDiscovery, is_in_tier,
 };
 use crate::memory::{Account, BackingKind, Consumer, Lease, Memory};
 use crate::render::gpu_frame_timing::EarlyC3;
@@ -515,6 +515,19 @@ impl RegionalCanopies {
     /// If the next cut changes, unprepared legacy tiers still have normal stock coverage.
     pub(crate) fn covers(&self, view: DirectionalForestPass, node: HlodNode) -> bool {
         self.has_cut(view) && (self.applied.contains(&node) || has_ancestor(&self.applied, node))
+    }
+
+    pub(crate) fn overlaps(&self, view: DirectionalForestPass, node: HlodNode) -> bool {
+        self.covers(view, node)
+            || self.applied_nodes(view).any(|regional| is_in_tier(regional, node))
+    }
+
+    pub(crate) fn applied_nodes(&self, view: DirectionalForestPass) -> impl Iterator<Item = HlodNode> + '_ {
+        (self.applied_view == Some(view))
+            .then_some(&self.applied)
+            .into_iter()
+            .flatten()
+            .copied()
     }
 
     pub(crate) fn stock_coverage(

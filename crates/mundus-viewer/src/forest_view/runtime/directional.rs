@@ -2,11 +2,15 @@
 
 mod canopy;
 mod capture;
+mod settled;
 pub(super) mod visibility;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -37,7 +41,9 @@ use crate::{
     forest_discovery::dispatch::{
         DirectionalForestPass, DirectionalForestView, DirectionalForestViews, is_in_tier,
     },
-    forest_tier_startup::{CurrentForestTiers, ForestTierStartup, regional::RegionalCanopies},
+    forest_tier_startup::{
+        CurrentForestTiers, ForestTierStartup, ForestTierWindow, regional::RegionalCanopies,
+    },
     geometry::MeshStream,
     stream::Stream,
     texture::TextureStream,
@@ -63,19 +69,42 @@ pub(super) struct Directional {
     cuts: BTreeMap<(DirectionalForestPass, HlodNode), Arc<Cut>>,
     incumbents: BTreeMap<(DirectionalForestPass, HlodNode), Arc<Cut>>,
     groups: BTreeMap<HlodNode, Arc<Group>>,
-    refused: BTreeMap<(DirectionalForestPass, HlodNode), u32>,
+    unseen: BTreeMap<(DirectionalForestPass, HlodNode), visibility::MissingCaster>,
+    refused: BTreeMap<(DirectionalForestPass, HlodNode), Refusal>,
     canopy: canopy::Regions,
+    settled: Option<settled::Selection>,
 }
 
-// Give a smaller ready branch time to submit before retrying an unprofitable
-// or only partially visible wide group. Ordinary stock remains current.
+// Give a smaller ready branch time to submit while a render binding is
+// unavailable. An exact loss comparison instead lasts with its stock inputs.
 const REFUSAL_RETRY_FRAMES: u32 = 8;
+
+#[derive(Clone, Copy)]
+enum Refusal {
+    Binding(u32),
+    Unprofitable(Comparison),
+}
+
+#[derive(Clone, Copy)]
+struct Comparison {
+    view: DirectionalForestView,
+    stock: settled::StockInputs,
+}
+
+impl Comparison {
+    fn current(self, view: DirectionalForestView, stock: settled::StockInputs) -> bool {
+        self.stock == stock && settled::same_receiver(self.view, view)
+    }
+}
 
 struct Cut {
     frontier: ForestFrontier<Member>,
     groups: Box<[Arc<Group>]>,
+    cohort_ends: Arc<[usize]>,
     receipt: Arc<ForestDirectionalReceipt>,
+    observed_submission: AtomicBool,
     source_draws: usize,
+    comparison: Comparison,
 }
 
 enum Member {
@@ -97,7 +126,7 @@ struct MaterialGroup {
     capture: capture::Capture,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Demand {
     pub(super) models: Vec<(ForestPreparationIntent, HlodNode)>,
     pub(super) slabs: BTreeSet<HlodNode>,
@@ -105,8 +134,15 @@ pub(super) struct Demand {
     pub(super) canopies: Vec<HlodNode>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Windows<'a> {
+    pub(super) admitted: Option<&'a ForestTierWindow>,
+    pub(super) early: Option<&'a ForestTierWindow>,
+}
+
 pub(super) struct Inputs<'a> {
     pub(super) tiers: &'a CurrentForestTiers<'a>,
+    pub(super) windows: Windows<'a>,
     pub(super) source: &'a SourceProofs,
     pub(super) models: &'a Models,
     pub(super) stream: &'a Stream,
@@ -114,6 +150,7 @@ pub(super) struct Inputs<'a> {
     pub(super) index: &'a crate::SceneIndex,
     pub(super) canopies: &'a crate::forest_tier_startup::CanopyJobs,
     pub(super) regional: Option<&'a RegionalCanopies>,
+    pub(super) caster_lists: &'a visibility::CasterLists<'a, 'a>,
 }
 
 impl Directional {
@@ -128,19 +165,78 @@ impl Directional {
     ) -> Demand {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.forest.directional_selection").entered();
+        let views: Vec<_> = views.into_iter().collect();
+        let stock = settled::StockInputs::current(input);
+        let previous_refusals = self.refused.len();
+        self.refused.retain(|_, refusal| match refusal {
+            Refusal::Binding(at) => frame.wrapping_sub(*at) < REFUSAL_RETRY_FRAMES,
+            Refusal::Unprofitable(comparison) => {
+                views.iter().any(|&view| comparison.current(view, stock))
+            }
+        });
+        let refusals_changed = self.refused.len() != previous_refusals;
+        // The engine already determines stock visibility for each cascade.
+        // A missing caster witnesses that a whole group cannot replace stock.
+        // Observe that one caster until it returns, then recheck the full group.
+        let visibility_recovered = views.iter().any(|&view| {
+            visibility::CasterList::current(input.caster_lists, view).is_some_and(|list| {
+                self.unseen
+                    .iter()
+                    .any(|(&(pass, _), witness)| pass == view.pass && list.recovered(witness))
+            })
+        });
+        let mut canopy_demand = Demand::default();
+        self.canopy.begin();
+        for &view in &views {
+            if !input
+                .regional
+                .is_some_and(|regions| regions.has_cut(view.pass))
+            {
+                self.canopy.select(view, bands, input, &mut canopy_demand);
+            }
+        }
+        let mut demand = if !visibility_recovered
+            && !refusals_changed
+            && let Some(settled) = &self.settled
+            && settled.current(self, roots.clone(), &views, bands, policy, input)
+        {
+            settled.demand.clone()
+        } else {
+            self.settled = None;
+            self.select_ordinary(&views, roots, bands, frame, policy, input, stock)
+        };
+        demand.slabs.append(&mut canopy_demand.slabs);
+        demand.canopies = canopy_demand.canopies;
+        demand
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "selection receives the current stock witness"
+    )]
+    fn select_ordinary<'a>(
+        &mut self,
+        views: &[DirectionalForestView],
+        roots: impl Iterator<Item = &'a ForestFrontierFootprints> + Clone,
+        bands: HlodDistanceBands,
+        frame: u32,
+        policy: DirectionalForestHlod,
+        input: &Inputs<'_>,
+        stock: settled::StockInputs,
+    ) -> Demand {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.forest.resolve_directional_frontiers").entered();
+        let availability = settled::Availability::current(input);
         let mut demand = Demand::default();
         let mut cuts = BTreeMap::new();
         let mut incumbents = BTreeMap::new();
         let mut asked = BTreeSet::new();
-        self.canopy.begin();
-        self.refused
-            .retain(|_, refused| frame.wrapping_sub(*refused) < REFUSAL_RETRY_FRAMES);
-        for view in views {
+        let mut settled = !self.binding_retry_pending() && self.incumbents.is_empty();
+        for &view in views {
             let regional = input.regional.filter(|regions| regions.has_cut(view.pass));
             let covered = |node| regional.is_some_and(|regions| regions.covers(view.pass, node));
-            if regional.is_none() {
-                self.canopy.select(view, bands, input, &mut demand);
-            }
+            let overlaps = |node| regional.is_some_and(|regions| regions.overlaps(view.pass, node));
+            let caster_list = visibility::CasterList::current(input.caster_lists, view);
             let started = Instant::now();
             let mut visited = 0;
             let mut offered = 0;
@@ -152,26 +248,42 @@ impl Directional {
                 visited += 1;
                 let address = (view.pass, scope.root);
                 let last = self.cuts.remove(&address);
-                let recent = |value: u32| frame.wrapping_sub(value) <= 1;
-                if let Some(last) = &last
-                    && last.receipt.refusal_frame().is_some_and(recent)
-                {
-                    for group in &last.groups {
-                        self.refused.insert((view.pass, group.node), frame);
+                if let Some(last) = &last {
+                    last.observe_first_submission(view.pass, scope.root, frame);
+                }
+                if let Some(last) = &last {
+                    if let Some(index) = last.receipt.unprofitable_cohort() {
+                        if last.comparison.current(view, stock)
+                            && let Some(group) = last.groups.get(index)
+                        {
+                            settled = false;
+                            self.refused.insert(
+                                (view.pass, group.node),
+                                Refusal::Unprofitable(last.comparison),
+                            );
+                        }
+                    } else if last.receipt.refusal_frame().is_some() {
+                        settled = false;
+                        for group in &last.groups {
+                            self.refused
+                                .insert((view.pass, group.node), Refusal::Binding(frame));
+                        }
                     }
                 }
                 let old = self.incumbents.remove(&address);
-                let applied =
-                    last.as_ref()
-                        .filter(|cut| cut.receipt.frame().is_some())
-                        .cloned()
-                        .or(old)
-                        .filter(|cut| {
-                            same_tiers(cut.frontier.scope(), input.tiers)
-                                && cut.groups.iter().all(|group| {
-                                    view.intersects(group.bounds) && group.current(input)
-                                })
-                        });
+                let applied = last
+                    .as_ref()
+                    .filter(|cut| cut.receipt.frame().is_some())
+                    .cloned()
+                    .or(old)
+                    .filter(|cut| {
+                        same_tiers(cut.frontier.scope(), input.tiers)
+                            && cut.groups.iter().all(|group| {
+                                !overlaps(group.node)
+                                    && view.intersects(group.bounds)
+                                    && group.current(input)
+                            })
+                    });
                 let mut remaining = policy.max_source_draws.get() as usize;
                 let selection = footprint.select_directional(
                     view.pass.eye,
@@ -181,23 +293,33 @@ impl Directional {
                     |ready| match &*ready.token {
                         Member::Source => true,
                         Member::Proxy(group) => {
-                            view.intersects(group.bounds) && group.current(input)
+                            !overlaps(group.node)
+                                && view.intersects(group.bounds)
+                                && group.current(input)
                         }
                     },
                     |scope, member| {
                         let token = match member.kind {
                             ForestFrontierKind::Source => Member::Source,
                             ForestFrontierKind::Proxy => {
-                                if self.refused.contains_key(&(view.pass, member.node)) {
+                                let address = (view.pass, member.node);
+                                if overlaps(member.node) || self.refused.contains_key(&address) {
                                     return None;
                                 }
                                 asked.insert(member.node);
-                                let group = self.group(
-                                    scope,
-                                    member.node,
-                                    footprint.bounds(member.node)?,
-                                    input,
-                                )?;
+                                let group = footprint.bounds(member.node).and_then(|bounds| {
+                                    self.group(scope, member.node, bounds, input)
+                                });
+                                let group = group?;
+                                if let Some(list) = &caster_list {
+                                    if let Some(missing) =
+                                        list.missing(&group, self.unseen.get(&address))
+                                    {
+                                        self.unseen.insert(address, missing);
+                                        return None;
+                                    }
+                                    self.unseen.remove(&address);
+                                }
                                 // Leave oversized branches in current stock
                                 // while the solver considers smaller groups.
                                 remaining = remaining.checked_sub(group.source.covered.len())?;
@@ -217,9 +339,17 @@ impl Directional {
                     },
                     |bounds| view.intersects(bounds),
                 );
-                let Ok(selection) = selection else { continue };
+                let Ok(selection) = selection else {
+                    settled = false;
+                    continue;
+                };
                 for item in selection.demand {
                     if item.preparation != ForestPreparation::Proxy
+                        || overlaps(item.node)
+                        || matches!(
+                            self.refused.get(&(view.pass, item.node)),
+                            Some(Refusal::Unprofitable(_))
+                        )
                         || item.bounds.is_none_or(|bounds| !view.intersects(bounds))
                     {
                         continue;
@@ -242,15 +372,24 @@ impl Directional {
                 let cut = match selection.decision {
                     ForestFrontierDecision::Retain => applied.clone(),
                     ForestFrontierDecision::Apply(frontier) => {
-                        if last.as_ref().is_some_and(|old| old.same_groups(&frontier)) {
+                        if last.as_ref().is_some_and(|old| {
+                            old.same_groups(&frontier)
+                                && (old.receipt.frame().is_some()
+                                    || old.comparison.current(view, stock))
+                        }) {
                             last
                         } else {
-                            Cut::new(frontier).map(Arc::new)
+                            Cut::new(frontier, Comparison { view, stock }).map(Arc::new)
                         }
                     }
                     ForestFrontierDecision::Unavailable => None,
                 };
                 if let Some(cut) = cut {
+                    // A new offer must be evaluated again with accepted coverage
+                    // before it can seed the settled result's hysteresis.
+                    settled &= applied
+                        .as_ref()
+                        .is_some_and(|prior| Arc::ptr_eq(prior, &cut));
                     offered += cut
                         .groups
                         .iter()
@@ -270,11 +409,13 @@ impl Directional {
                 if address.0 != view.pass || covered(address.1) {
                     continue;
                 }
+                cut.observe_first_submission(view.pass, address.1, frame);
                 let live = |cut: &Cut| {
                     cut.receipt.frame().is_some()
                         && same_tiers(cut.frontier.scope(), input.tiers)
                         && cut.groups.iter().all(|group| {
-                            view.intersects(group.bounds)
+                            !overlaps(group.node)
+                                && view.intersects(group.bounds)
                                 && group.current(input)
                                 && HlodDistance::to_bounds(view.position, group.bounds).is_ok_and(
                                     |distance| {
@@ -305,9 +446,34 @@ impl Directional {
         self.cuts = cuts;
         self.incumbents = incumbents;
         self.groups.retain(|node, _| asked.contains(node));
+        self.unseen.retain(|&(pass, node), witness| {
+            views.iter().any(|view| view.pass == pass)
+                && self
+                    .groups
+                    .get(&node)
+                    .is_some_and(|group| std::ptr::eq(witness.group.as_ptr(), Arc::as_ptr(group)))
+        });
         demand.models.sort_unstable();
         demand.models.dedup();
+        if settled && !self.binding_retry_pending() && self.incumbents.is_empty() {
+            self.settled = settled::Selection::capture(
+                self,
+                &demand,
+                roots,
+                views,
+                bands,
+                policy,
+                input,
+                availability,
+            );
+        }
         demand
+    }
+
+    fn binding_retry_pending(&self) -> bool {
+        self.refused
+            .values()
+            .any(|refusal| matches!(refusal, Refusal::Binding(_)))
     }
 
     fn group(
@@ -318,7 +484,7 @@ impl Directional {
         input: &Inputs<'_>,
     ) -> Option<Arc<Group>> {
         if let Some(group) = self.groups.get(&node)
-            && group.current(input)
+            && group.selection_current(input)
         {
             return Some(group.clone());
         }
@@ -362,7 +528,7 @@ impl Directional {
             source,
             materials,
         });
-        if !group.current(input) {
+        if !group.selection_current(input) {
             return None;
         }
         self.groups.insert(node, group.clone());
@@ -406,15 +572,60 @@ impl Directional {
 }
 
 impl Cut {
-    fn new(frontier: ForestFrontier<Member>) -> Option<Self> {
+    fn new(frontier: ForestFrontier<Member>, comparison: Comparison) -> Option<Self> {
         let groups: Box<[_]> = Self::groups(&frontier).cloned().collect();
         let source_draws = groups.iter().map(|group| group.source.covered.len()).sum();
+        let cohort_ends = groups
+            .iter()
+            .scan(0, |end, group| {
+                *end += group.materials.len();
+                Some(*end)
+            })
+            .collect();
         (!groups.is_empty()).then(|| Self {
             frontier,
             groups,
+            cohort_ends,
             source_draws,
             receipt: Arc::default(),
+            observed_submission: AtomicBool::default(),
+            comparison,
         })
+    }
+
+    fn observe_first_submission(
+        &self,
+        pass: DirectionalForestPass,
+        root: HlodNode,
+        observed_frame: u32,
+    ) {
+        if !bevy::log::tracing::enabled!(
+            target: "mundus_forest_model_lifecycle",
+            bevy::log::Level::DEBUG
+        ) {
+            return;
+        }
+        let Some(frame) = self.receipt.frame() else {
+            return;
+        };
+        if self.observed_submission.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let request = self.frontier.scope().tier.request;
+        for group in &self.groups {
+            let storage: Vec<_> = group
+                .materials
+                .iter()
+                .flat_map(|part| part.models.iter().map(|model| model.storage().to_bits()))
+                .collect();
+            debug!(
+                target: "mundus_forest_model_lifecycle",
+                event = "directional_submitted",
+                frame, observed_frame, ?pass, ?root, node = ?group.node,
+                source_generation = request.source_generation, sequence = request.sequence,
+                ?storage, "forest directional first observed submission"
+            );
+        }
     }
 
     fn groups(frontier: &ForestFrontier<Member>) -> impl Iterator<Item = &Arc<Group>> {
@@ -439,13 +650,30 @@ impl Cut {
 
 impl Group {
     fn current(&self, input: &Inputs<'_>) -> bool {
+        input.models.directional_prepared(self.node)
+            && self.source_current(input)
+            && self
+                .models()
+                .all(|model| model.mesh_current(input.geometry))
+    }
+
+    fn selection_current(&self, input: &Inputs<'_>) -> bool {
+        input.models.directional_selection_prepared(self.node)
+            && self.source_current(input)
+            && self
+                .models()
+                .all(|model| model.directional_mesh_available(input.geometry))
+    }
+
+    fn source_current(&self, input: &Inputs<'_>) -> bool {
         self.source.matches_window(input.tiers)
             && self.source.current(input.stream, input.tiers.request)
-            && self
-                .materials
-                .iter()
-                .flat_map(|material| &material.models)
-                .all(|model| model.mesh_current(input.geometry))
+    }
+
+    fn models(&self) -> impl Iterator<Item = &ModelAllocation> {
+        self.materials
+            .iter()
+            .flat_map(|material| material.models.iter().map(Arc::as_ref))
     }
 }
 
@@ -574,6 +802,16 @@ fn extract(
             let mut certified = 0;
             let mut reused = 0;
             let mut capture_selection = |cut: &Cut| {
+                // A recalled group can win selection before its active render
+                // binding has been observed. Let standby or stock draw while it
+                // prepares without charging a source check or refusal.
+                if cut
+                    .groups
+                    .iter()
+                    .any(|group| driver.directional_binding_unobserved(group.node))
+                {
+                    return None;
+                }
                 if cut
                     .groups
                     .iter()
@@ -631,6 +869,7 @@ fn extract(
                 };
                 Some(ForestDirectionalSelection {
                     groups: payloads,
+                    cohort_ends: cut.cohort_ends.clone(),
                     receipt: cut.receipt.clone(),
                 })
             };
@@ -644,6 +883,13 @@ fn extract(
                     .get(address)
                     .and_then(|prior| capture_selection(prior));
                 let primary = capture_selection(cut).or_else(|| standby.take());
+                if let Some(choice) = &primary
+                    && choice.receipt.frame().is_none()
+                {
+                    debug!(target: "mundus_forest_directional_admission",
+                        frame = frame.0, ?address, receipt = ?Arc::as_ptr(&choice.receipt),
+                        "directional forest application offer");
+                }
                 let Some(primary) = primary else { continue };
                 offers.push(ForestDirectionalOffer {
                     eye: pass.eye.into(),

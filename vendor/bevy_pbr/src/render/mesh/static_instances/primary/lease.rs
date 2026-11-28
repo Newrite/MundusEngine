@@ -286,6 +286,9 @@ impl PhysicalInputs {
                 );
                 let owner_id = alias.get::<StaticMeshInstanceRange>()?.storage_owner();
                 let owner = world.get_entity(owner_id).ok()?;
+                if owner.contains::<DormantStaticMeshInstances>() {
+                    return None;
+                }
                 for entity in [&alias, &owner] {
                     if entity.contains::<SkinnedMesh>()
                         || entity.contains::<Lightmap>()

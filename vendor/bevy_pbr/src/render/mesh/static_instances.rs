@@ -48,6 +48,13 @@ pub struct StaticMeshInstances {
     page: Option<PageAssignment>,
 }
 
+/// Suspend an existing [`StaticMeshInstances`] storage owner while retaining its
+/// model page and uploaded row data. The owner and its aliases cannot draw until
+/// this marker is removed and the renderer validates the current binding.
+/// Withdraw the owner from active coverage cuts before inserting this marker.
+#[derive(Component)]
+pub struct DormantStaticMeshInstances;
+
 // Maximum absolute row sum of M^T M bounds its largest eigenvalue, including shear.
 pub(super) fn scale_bound(transform: &Affine3A) -> f64 {
     if !transform.is_finite() {
@@ -615,6 +622,7 @@ fn release_page(
 #[derive(Resource, Default)]
 pub struct StaticMeshInstanceBuffers {
     groups: MainEntityHashMap<Group>,
+    dormant_groups: MainEntityHashMap<Group>,
     local_role_changes: MainEntityHashMap<Entity>,
     pages: HashMap<PageKey, Page>,
     // Logical pages sharing backing also share their raster model binding.
@@ -820,9 +828,11 @@ impl StaticMeshInstanceBuffers {
         group.source.mesh.zip(group.source.material)
     }
 
-    /// Whether a queued entity belongs to the static model path, including pending groups.
+    /// Whether an entity belongs to the static model path, including pending and dormant groups.
     pub fn contains_group(&self, entity: MainEntity) -> bool {
-        self.groups.contains_key(&entity) || self.ranges.contains_key(&entity)
+        self.groups.contains_key(&entity)
+            || self.ranges.contains_key(&entity)
+            || self.dormant_groups.contains_key(&entity)
     }
 
     /// Returns the number of instances prepared for this entity generation and exact mesh.
@@ -928,7 +938,11 @@ impl StaticMeshInstanceBuffers {
             }
             return Draw::Pending;
         }
-        let Some(group) = self.groups.get(&item.main_entity()) else {
+        let entity = item.main_entity();
+        let Some(group) = self.groups.get(&entity) else {
+            if self.dormant_groups.contains_key(&entity) {
+                return Draw::Pending;
+            }
             return Draw::Ordinary;
         };
         if matches!(item.extra_index(), PhaseItemExtraIndex::None)
@@ -971,6 +985,7 @@ type StaticSourceQuery = (
     Option<Read<MeshTag>>,
     Has<GpuFrustumCandidate>,
     Has<NoFrustumCulling>,
+    Has<DormantStaticMeshInstances>,
 );
 
 type ChangedStaticSource = Or<(
@@ -984,6 +999,7 @@ type ChangedStaticSource = Or<(
     Changed<MeshTag>,
     Changed<GpuFrustumCandidate>,
     Changed<NoFrustumCulling>,
+    Added<DormantStaticMeshInstances>,
 )>;
 
 #[derive(bevy_ecs::system::SystemParam)]
@@ -999,6 +1015,7 @@ pub(super) struct StaticSourceChanges<'w, 's> {
     removed_tag: RemovedComponents<'w, 's, MeshTag>,
     removed_gpu_frustum_candidate: RemovedComponents<'w, 's, GpuFrustumCandidate>,
     removed_no_frustum: RemovedComponents<'w, 's, NoFrustumCulling>,
+    removed_dormant: RemovedComponents<'w, 's, DormantStaticMeshInstances>,
     removed_sources: Local<'s, EntityHashSet>,
 }
 
@@ -1017,7 +1034,8 @@ impl StaticSourceChanges<'_, '_> {
                 .chain(self.removed_transmitted.read())
                 .chain(self.removed_tag.read())
                 .chain(self.removed_gpu_frustum_candidate.read())
-                .chain(self.removed_no_frustum.read()),
+                .chain(self.removed_no_frustum.read())
+                .chain(self.removed_dormant.read()),
         );
         for row in &self.changed {
             self.removed_sources.remove(row.0);
@@ -1027,6 +1045,35 @@ impl StaticSourceChanges<'_, '_> {
             update(row);
         }
     }
+}
+
+/// Move ownership without touching its page reference or uploaded row key.
+/// On waking, extraction restores the scale from the current source and
+/// preparation validates the current asset binding before publishing it.
+fn set_group_dormancy(
+    groups: &mut MainEntityHashMap<Group>,
+    dormant_groups: &mut MainEntityHashMap<Group>,
+    scales: Option<&mut StaticShadowCasterScales>,
+    entity: MainEntity,
+    dormant: bool,
+) -> bool {
+    if dormant {
+        let Some(mut group) = groups.remove(&entity) else {
+            return false;
+        };
+        if let Some(scales) = scales {
+            scales.remove(group.source.mesh, group.shadow_scale);
+        }
+        group.shadow_scale = 0.;
+        group.invalidate(UploadReason::BindingKey);
+        dormant_groups.insert(entity, group);
+    } else {
+        let Some(group) = dormant_groups.remove(&entity) else {
+            return false;
+        };
+        groups.insert(entity, group);
+    }
+    true
 }
 
 pub(super) fn extract(
@@ -1039,6 +1086,7 @@ pub(super) fn extract(
 ) {
     let StaticMeshInstanceBuffers {
         groups,
+        dormant_groups,
         pages,
         bytes,
         retired,
@@ -1056,10 +1104,12 @@ pub(super) fn extract(
     };
     for entity in removed.read() {
         let entity = MainEntity::from(entity);
-        if let Some(group) = groups.remove(&entity) {
+        let active = groups.remove(&entity);
+        let was_active = active.is_some();
+        if let Some(group) = active.or_else(|| dormant_groups.remove(&entity)) {
             stock_changes.insert(entity);
             role_changed(entity);
-            if let Some(scales) = scales.as_deref_mut() {
+            if was_active && let Some(scales) = scales.as_deref_mut() {
                 scales.remove(group.source.mesh, group.shadow_scale);
             }
             let page = group.page;
@@ -1067,9 +1117,12 @@ pub(super) fn extract(
             retired.enqueue(release_page(pages, page, entity, bytes), &queue);
         }
     }
-    sources.visit(|(entity, instances, aabb, mesh, material, transform, no_shadow, transmitted, tag, gpu_frustum_candidate, no_frustum)| {
+    sources.visit(|(entity, instances, aabb, mesh, material, transform, no_shadow, transmitted, tag, gpu_frustum_candidate, no_frustum, dormant)| {
         let entity = MainEntity::from(entity);
         stock_changes.insert(entity);
+        let moved = (dormant || !dormant_groups.is_empty())
+            && set_group_dormancy(groups, dormant_groups, scales.as_deref_mut(), entity, dormant);
+        let bank = if dormant { &mut *dormant_groups } else { &mut *groups };
         let page = instances
             .page
             .as_ref()
@@ -1091,12 +1144,12 @@ pub(super) fn extract(
                 tag: tag.map(|t| t.value),
             },
         };
-        match groups.entry(entity) {
+        match bank.entry(entity) {
             Entry::Occupied(mut entry) => {
                 let group = entry.get_mut();
                 group.aabb = aabb.copied();
                 group.gpu_frustum_candidate = gpu_frustum_candidate && !no_frustum;
-                if group.source.mesh != source.mesh || group.source.material != source.material {
+                if moved || (!dormant && (group.source.mesh != source.mesh || group.source.material != source.material)) {
                     role_changed(entity);
                 }
                 if group.page != page || group.range != range {
@@ -1107,12 +1160,14 @@ pub(super) fn extract(
                     group.page = page;
                     group.range = range;
                 }
-                if let Some(scales) = scales.as_deref_mut()
-                    && (group.source.mesh != source.mesh
+                if !dormant && let Some(scales) = scales.as_deref_mut()
+                    && (moved || group.source.mesh != source.mesh
                         || group.source.model.transform != source.model.transform
                         || !Arc::ptr_eq(&group.poses, &instances.poses))
                 {
-                    scales.remove(group.source.mesh, group.shadow_scale);
+                    if !moved {
+                        scales.remove(group.source.mesh, group.shadow_scale);
+                    }
                     group.shadow_scale =
                         scales.insert(source.mesh, &source.model.transform, instances);
                 }
@@ -1126,9 +1181,13 @@ pub(super) fn extract(
                     gpu_frustum_candidate: gpu_frustum_candidate && !no_frustum,
                     local_policy_scale: OnceLock::new(),
                     depth_generation: OnceLock::new(),
-                    shadow_scale: scales.as_deref_mut().map_or(0., |s| {
-                        s.insert(source.mesh, &source.model.transform, instances)
-                    }),
+                    shadow_scale: if dormant {
+                        0.
+                    } else {
+                        scales.as_deref_mut().map_or(0., |s| {
+                            s.insert(source.mesh, &source.model.transform, instances)
+                        })
+                    },
                     source,
                     poses: instances.poses.clone(),
                     page,
@@ -1362,6 +1421,8 @@ pub(super) fn prepare(
         .as_deref_mut()
         .is_some_and(|updates| updates.prepare_frame(budget));
     if buffers.groups.is_empty() {
+        // The last active group may have gone dormant and dropped its binding.
+        buffers.model_bind_groups.retain(|_, binding| Arc::strong_count(binding) > 1);
         return;
     }
     let capacity = StaticMeshInstances::capacity(&device);
@@ -1538,6 +1599,116 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_extraction_reports_dormancy_changes_once() {
+        #[derive(Resource, Default)]
+        struct Observed(Vec<(Entity, bool)>);
+
+        let mut world = World::new();
+        world.init_resource::<Observed>();
+        let entity = world
+            .spawn(StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY])).unwrap())
+            .id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(|mut sources: StaticSourceChanges, mut observed: ResMut<Observed>| {
+            observed.0.clear();
+            sources.visit(|row| observed.0.push((row.0, row.11)));
+        });
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Observed>().0, [(entity, false)]);
+
+        world.entity_mut(entity).insert(DormantStaticMeshInstances);
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Observed>().0, [(entity, true)]);
+        schedule.run(&mut world);
+        assert!(world.resource::<Observed>().0.is_empty());
+
+        world.entity_mut(entity).remove::<DormantStaticMeshInstances>();
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Observed>().0, [(entity, false)]);
+        schedule.run(&mut world);
+        assert!(world.resource::<Observed>().0.is_empty());
+    }
+
+    #[test]
+    fn dormant_groups_keep_rows_and_revalidate_before_reuse() {
+        let entity = Entity::PLACEHOLDER.into();
+        let mesh = AssetId::<Mesh>::default();
+        let instances = StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY])).unwrap();
+        let mut scales = StaticShadowCasterScales::default();
+        let shadow_scale = scales.insert(Some(mesh), &Affine3A::IDENTITY, &instances);
+        let rows = RowBinding {
+            material_slot: MaterialBindGroupSlot(2),
+            metadata_index: 3,
+        };
+        let binding = Binding {
+            rows,
+            material_group: MaterialBindGroupIndex(1),
+            metadata_buffer: BufferId::new(),
+        };
+        let page = PageKey::Standalone(entity);
+        let mut buffers = StaticMeshInstanceBuffers::default();
+        retain_page(&mut buffers.pages, page, &instances);
+        buffers.groups.insert(
+            entity,
+            Group {
+                aabb: None,
+                gpu_frustum_candidate: false,
+                local_policy_scale: OnceLock::new(),
+                depth_generation: OnceLock::from(Arc::new(())),
+                shadow_scale,
+                poses: instances.poses.clone(),
+                source: Source {
+                    mesh: Some(mesh),
+                    material: None,
+                    model: ModelProperties {
+                        transform: Affine3A::IDENTITY,
+                        flags: 0,
+                        tag: None,
+                    },
+                },
+                page,
+                range: 0..1,
+                resident_rows: Some(rows),
+                prepared: Err(UploadReason::Unavailable),
+            },
+        );
+        let change = |buffers: &mut StaticMeshInstanceBuffers,
+                      scales: &mut StaticShadowCasterScales,
+                      dormant| {
+            set_group_dormancy(
+                &mut buffers.groups,
+                &mut buffers.dormant_groups,
+                Some(scales),
+                entity,
+                dormant,
+            )
+        };
+        assert!(change(&mut buffers, &mut scales, true));
+        assert!(!change(&mut buffers, &mut scales, true));
+        assert!(!buffers.groups.contains_key(&entity));
+        assert!(buffers.contains_group(entity));
+        assert!(buffers.depth_generation(entity).is_none());
+        assert!(buffers.dormant_groups[&entity].depth_generation.get().is_none());
+        assert!(scales.get(mesh).is_none());
+        assert_eq!(buffers.pages[&page].groups, 1);
+
+        assert!(change(&mut buffers, &mut scales, false));
+        let group = &buffers.groups[&entity];
+        assert!(group.prepared.is_err());
+        assert_eq!(group.prepare_action(binding), PrepareAction::Rebind);
+        for changed in [
+            RowBinding { metadata_index: 4, ..rows },
+            RowBinding { material_slot: MaterialBindGroupSlot(4), ..rows },
+        ] {
+            assert_eq!(
+                group.prepare_action(Binding { rows: changed, ..binding }),
+                PrepareAction::Upload
+            );
+        }
+        assert_eq!(buffers.pages[&page].groups, 1);
+    }
 
     #[test]
     fn static_source_changes_visit_current_rows_once() {

@@ -30,6 +30,9 @@ Main-color representation changes resolve the selected mesh allocation,
 decode metadata, pipeline and material through the existing owners. The
 selected opaque or masked lane shares the source model rows with the
 directional and direct paths.
+Dormant static storage keeps its page and uploaded rows outside the active
+prepare set. Reactivation validates the current bindings before exposing rows
+to direct draws, aliases, or coverage witnesses.
 The directional queue publishes rigid caster membership after coverage
 arbitration. The PBR fork reuses persistent model bindings and selected
 geometry for the cascade's indirect arguments. Separate native early
