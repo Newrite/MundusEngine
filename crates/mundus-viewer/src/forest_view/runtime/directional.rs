@@ -558,7 +558,7 @@ impl Group {
             && self.source_current(input)
             && self
                 .models()
-                .all(|model| model.resident_mesh_current(input.geometry))
+                .all(|model| model.directional_mesh_available(input.geometry))
     }
 
     fn source_current(&self, input: &Inputs<'_>) -> bool {
@@ -778,6 +778,13 @@ fn extract(
                     .get(address)
                     .and_then(|prior| capture_selection(prior));
                 let primary = capture_selection(cut).or_else(|| standby.take());
+                if let Some(choice) = &primary
+                    && choice.receipt.frame().is_none()
+                {
+                    debug!(target: "mundus_forest_directional_admission",
+                        frame = frame.0, ?address, receipt = ?Arc::as_ptr(&choice.receipt),
+                        "directional forest application offer");
+                }
                 let Some(primary) = primary else { continue };
                 offers.push(ForestDirectionalOffer {
                     eye: pass.eye.into(),

@@ -937,6 +937,11 @@ impl QueuedDirectionalForest {
         );
         for offer in offers.filter(|_| !fragment_probe) {
             for choice in core::iter::once(&offer.primary).chain(offer.standby.iter()) {
+                let report_rejection = |reason, source: Option<MainEntity>| {
+                    tracing::debug!(target: "mundus_forest_directional_admission",
+                        frame = stamp.frame, view = ?stamp.view, receipt = ?Arc::as_ptr(&choice.receipt),
+                        source = ?source, reason, "directional forest render admission skipped");
+                };
                 if (!canopy_covered.is_empty() || regional_groups.is_some())
                     && choice.groups.iter().any(|group| {
                         group
@@ -946,13 +951,16 @@ impl QueuedDirectionalForest {
                                 || regional_groups.is_some_and(|groups| groups.contains_key(&member.main)))
                     })
                 {
+                    report_rejection("canopy_overlap", None);
                     continue;
                 }
                 let checks = choice.groups.iter().map(|g| g.sources.len()).sum::<usize>();
                 if checks > remaining {
+                    report_rejection("source_budget", None);
                     continue;
                 }
                 remaining -= checks;
+                let mut failed = ("render_binding", None);
                 let candidate = (|| {
                     let mut sources = CoveredShadowCasters::default();
                     let mut draws = Vec::new();
@@ -991,8 +999,15 @@ impl QueuedDirectionalForest {
                         for member in &group.sources {
                             if covered.contains_key(&member.main)
                                 || sources.insert(member.main, member.render).is_some()
-                                || !visible.entity_pair_is_visible(member.render, member.main)
-                                || models.direct_shadow_source_with_poses(
+                            {
+                                failed = ("ordinary_overlap", Some(member.main));
+                                return None;
+                            }
+                            if !visible.entity_pair_is_visible(member.render, member.main) {
+                                failed = ("physical_visibility", Some(member.main));
+                                return None;
+                            }
+                            if models.direct_shadow_source_with_poses(
                                     member.main,
                                     member.poses.as_ref()?,
                                 )? != member.source
@@ -1195,6 +1210,7 @@ impl QueuedDirectionalForest {
                         }
                     }
                     let (pair, batch, bin) = carrier?;
+                    failed = ("profitability", None);
                     (sources.len() > draws.len() && stock_indices > proxy_indices).then_some((
                         sources,
                         Selection {
@@ -1213,6 +1229,7 @@ impl QueuedDirectionalForest {
                     selections.insert(selection.carrier.1, selection);
                     break;
                 }
+                report_rejection(failed.0, failed.1);
                 refused.push(choice.receipt.clone());
             }
         }

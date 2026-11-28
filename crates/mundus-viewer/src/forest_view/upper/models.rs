@@ -247,6 +247,19 @@ impl ModelAllocation {
             }
     }
 
+    pub(in crate::forest_view) fn directional_mesh_available(&self, geometry: &MeshStream) -> bool {
+        // Actual directional activation can request an upper Far mesh again.
+        // The independent ordinary owner still supplies an authored lower tier.
+        if let ModelMesh::Authored(BindingMesh::Lower { asset, level }) = &self.binding
+            && geometry
+                .confirmed_asset(asset, *level)
+                .is_none_or(|mesh| mesh.id() != self.mesh.id())
+        {
+            return false;
+        }
+        self.resident_mesh_current(geometry)
+    }
+
     pub(in crate::forest_view) fn set_dormant(&self, dormant: bool, commands: &mut Commands) {
         let state = if dormant {
             ModelResidency::Dormant
