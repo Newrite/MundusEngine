@@ -33,7 +33,7 @@ use mundus_world::{
 
 use crate::{
     forest_spatial::ForestTierScope,
-    forest_tier_startup::CurrentForestTiers,
+    forest_tier_startup::{CurrentForestTiers, ForestTierPublication, ForestTierWindow},
     geometry::MeshStream,
     stream::{Stream, forest_source::ForestSourceDraw},
     texture::TextureStream,
@@ -100,6 +100,43 @@ pub(crate) struct ForestRuntime {
     source: SourceProofs,
     active: BTreeMap<Address, ActiveForestCut>,
     pending: BTreeMap<Address, (ForestFrontierScope, NonZeroU64)>,
+    settled_sources: Option<SettledSources>,
+}
+
+pub(super) struct SourceWindows<'a> {
+    pub(super) admitted: Option<&'a ForestTierWindow>,
+    pub(super) early: Option<&'a ForestTierWindow>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SourcePublication {
+    scope: ForestTierScope,
+    placement: u64,
+    room: u64,
+    proof: u64,
+    packed: bool,
+}
+
+struct SettledSources {
+    publication: SourcePublication,
+    admitted: Option<ForestTierPublication>,
+    early: Option<ForestTierPublication>,
+    incoming: Box<[(Weak<ForestFrontier<PreparedMember>>, bool)]>,
+    directional: BTreeSet<HlodNode>,
+    shadow_leads: BTreeSet<HlodNode>,
+}
+
+impl SettledSources {
+    fn matches_windows(&self, windows: &SourceWindows<'_>) -> bool {
+        fn same(window: Option<&ForestTierWindow>, stamp: Option<&ForestTierPublication>) -> bool {
+            match (window, stamp) {
+                (Some(window), Some(stamp)) => window.matches_publication(stamp),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        same(windows.admitted, self.admitted.as_ref()) && same(windows.early, self.early.as_ref())
+    }
 }
 
 pub(crate) struct ActiveForestCut {
@@ -273,16 +310,51 @@ impl ForestRuntime {
     /// slot. Renew installed stock rosters before evaluating their physical handoff.
     pub(super) fn prepare_sources<'a>(
         &mut self,
-        incoming: impl IntoIterator<Item = (&'a ForestFrontier<PreparedMember>, bool)>,
-        directional: impl IntoIterator<Item = HlodNode>,
+        incoming: impl IntoIterator<Item = (&'a Arc<ForestFrontier<PreparedMember>>, bool)>,
+        directional: &BTreeSet<HlodNode>,
         shadow_leads: BTreeSet<HlodNode>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
+        windows: SourceWindows<'_>,
     ) -> SourceProgress {
+        let incoming: Vec<_> = incoming.into_iter().collect();
+        let can_prepare_packed = stream.can_prepare_packed_forest_stock(tiers.source);
+        let publication = (tiers.editor_sequence.is_none()
+            && (windows.admitted.is_some() || windows.early.is_some())
+            && stream.forest_coverage_source_current(
+                tiers.room,
+                tiers.source,
+                tiers.authority,
+                tiers.request,
+            ))
+        .then(|| SourcePublication {
+            scope: tier_scope(tiers),
+            // This is Stream's placement publication revision, also used by
+            // ForestSourcePartition to retain its checked page-root roster.
+            placement: stream.texture_binding_revision(),
+            room: stream.room_revision(tiers.space),
+            proof: self.source.revision(),
+            packed: can_prepare_packed,
+        });
+        if let Some(settled) = &self.settled_sources
+            && publication.as_ref() == Some(&settled.publication)
+            && settled.matches_windows(&windows)
+            && &settled.directional == directional
+            && settled.shadow_leads == shadow_leads
+            && settled.incoming.len() == incoming.len()
+            && settled.incoming.iter().zip(&incoming).all(
+                |((proof, expected), (frontier, allow))| {
+                    expected == allow && std::ptr::eq(proof.as_ptr(), Arc::as_ptr(frontier))
+                },
+            )
+        {
+            return SourceProgress::Complete;
+        }
+        self.settled_sources = None;
+
         let mut preferred = BTreeSet::new();
         let mut packed = BTreeSet::new();
-        let can_prepare_packed = stream.can_prepare_packed_forest_stock(tiers.source);
-        for (frontier, allow_absent) in incoming {
+        for &(frontier, allow_absent) in &incoming {
             if !same_tiers(frontier.scope(), tiers) {
                 continue;
             }
@@ -296,7 +368,7 @@ impl ForestRuntime {
             }
         }
         let mut requested = preferred.clone();
-        requested.extend(directional);
+        requested.extend(directional.iter().copied());
         let mut installed = BTreeMap::new();
         for cut in self
             .active
@@ -306,7 +378,7 @@ impl ForestRuntime {
             self.source.share(&cut.cut.roster);
             cut.cut.roster.retain_packed(&mut installed);
         }
-        self.source.advance(
+        let progress = self.source.advance(
             &requested,
             &shadow_leads,
             &preferred,
@@ -314,7 +386,24 @@ impl ForestRuntime {
             &installed,
             tiers,
             stream,
-        )
+        );
+        if matches!(progress, SourceProgress::Complete)
+            && let Some(mut publication) = publication
+        {
+            publication.proof = self.source.revision();
+            self.settled_sources = Some(SettledSources {
+                publication,
+                admitted: windows.admitted.map(ForestTierWindow::publication),
+                early: windows.early.map(ForestTierWindow::publication),
+                incoming: incoming
+                    .into_iter()
+                    .map(|(frontier, allow)| (Arc::downgrade(frontier), allow))
+                    .collect(),
+                directional: directional.clone(),
+                shadow_leads,
+            });
+        }
+        progress
     }
 
     pub(super) fn compose(
@@ -367,6 +456,7 @@ impl ForestRuntime {
     }
 
     pub(super) fn admit_source(&mut self, completed: CompletedProof, stream: &Stream) -> bool {
+        self.settled_sources = None;
         self.source.publish(completed, stream)
     }
 
@@ -410,6 +500,7 @@ impl ForestRuntime {
             return false;
         }
         self.pending.remove(&address);
+        self.settled_sources = None;
         self.active.insert(
             address,
             ActiveForestCut {
@@ -437,6 +528,7 @@ impl ForestRuntime {
             .is_some_and(|active| active.cut.scope() == scope)
         {
             self.active.remove(&address);
+            self.settled_sources = None;
         }
     }
 }
@@ -450,13 +542,16 @@ fn has_regional_models(frontier: &ForestFrontier<PreparedMember>) -> bool {
 }
 
 fn same_tiers(scope: ForestFrontierScope, tiers: &CurrentForestTiers<'_>) -> bool {
-    scope.tier
-        == ForestTierScope {
-            room: tiers.room,
-            authority: tiers.authority,
-            request: tiers.request,
-            geometry_manifest: tiers.geometry_manifest,
-        }
+    scope.tier == tier_scope(tiers)
+}
+
+fn tier_scope(tiers: &CurrentForestTiers<'_>) -> ForestTierScope {
+    ForestTierScope {
+        room: tiers.room,
+        authority: tiers.authority,
+        request: tiers.request,
+        geometry_manifest: tiers.geometry_manifest,
+    }
 }
 
 pub(crate) struct PreparedCut {

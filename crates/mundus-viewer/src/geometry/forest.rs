@@ -184,12 +184,21 @@ impl MeshStream {
     }
 
     pub(crate) fn confirmed_forest_geometry(&self, key: ForestMeshKey) -> Option<&Handle<Mesh>> {
+        self.forest.as_ref()?.wants(key.tier).then_some(())?;
+        self.resident_forest_geometry(key)
+    }
+
+    /// Validate already-owned backing without adding acquisition demand.
+    pub(crate) fn resident_forest_geometry(&self, key: ForestMeshKey) -> Option<&Handle<Mesh>> {
         if !self.current_forest_key(key) {
             return None;
         }
         let forest = self.forest.as_ref()?;
         let loaded = forest.loaded.get(&key.tier)?;
-        (forest.wants(key.tier) && loaded.allocation.authored_bytes_current).then_some(&loaded.mesh)
+        loaded
+            .allocation
+            .authored_bytes_current
+            .then_some(&loaded.mesh)
     }
 
     fn current_forest_key(&self, key: ForestMeshKey) -> bool {

@@ -4,12 +4,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
 };
 
 use bevy::{camera::visibility::RenderLayers, prelude::*, render::renderer::RenderDevice};
-use mundus_world::hlod::{HlodLevel, HlodNode, node_packet::tier::NodeTierBinding};
+use mundus_world::hlod::{
+    HlodLevel, HlodNode,
+    node_packet::tier::{NodeTierBinding, NodeTierPlan},
+};
 
 use crate::{
     SceneIndex,
@@ -37,15 +40,22 @@ pub(super) const LIFECYCLE: &str = "mundus_forest_model_lifecycle";
 #[derive(Default)]
 pub(super) struct Models {
     nodes: BTreeMap<HlodNode, Node>,
+    dormant: BTreeMap<HlodNode, DormantNode>,
+    reclaiming: Vec<Weak<ModelAllocation>>,
     regional: BTreeMap<HlodNode, RegionalModel>,
     regional_pending: Vec<HlodNode>,
     directional_lead: Option<HlodNode>,
     upper_geometry_demand: Option<Weak<()>>,
 }
 
+struct DormantNode {
+    model: Node,
+    since: u32,
+}
+
 struct RegionalModel {
     allocation: Arc<ModelAllocation>,
-    ready: Arc<AtomicBool>,
+    ready: Arc<ModelReadiness>,
     alias: Option<Arc<Model>>,
 }
 
@@ -53,9 +63,10 @@ struct Node {
     layout: Layout,
     basis: Arc<CanonicalSlabs>,
     tier: ForestTierScope,
+    plan: Option<NodeTierPlan>,
     buffers: BTreeMap<NodeTierBinding, Arc<ModelAllocation>>,
     by_eye: BTreeMap<Entity, ColorModels>,
-    ready: Arc<AtomicBool>,
+    ready: Arc<ModelReadiness>,
 }
 
 struct ColorModels {
@@ -77,7 +88,30 @@ impl ColorModels {
 
 pub(super) struct ModelProbe {
     pub(super) owners: Box<[(Arc<ModelAllocation>, Option<ModelImage>)]>,
-    pub(super) ready: Arc<AtomicBool>,
+    pub(super) ready: Arc<ModelReadiness>,
+}
+
+#[derive(Default)]
+pub(super) struct ModelReadiness(AtomicU8);
+
+impl ModelReadiness {
+    fn ready(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 2
+    }
+
+    fn unobserved(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
+    }
+
+    pub(super) fn observe(&self, ready: bool, trace: bool) -> bool {
+        let state = 1 + u8::from(ready);
+        if trace {
+            self.0.swap(state, Ordering::AcqRel) != state
+        } else {
+            self.0.store(state, Ordering::Release);
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -100,6 +134,42 @@ pub(super) enum GeometryGate {
 }
 
 impl Node {
+    fn matches(&self, tier: ForestTierScope, basis: &CanonicalSlabs) -> bool {
+        self.tier == tier
+            && (self.basis.same_basis(basis)
+                || self
+                    .layout
+                    .slab_receipts()
+                    .all(|receipt| basis.includes(receipt)))
+    }
+
+    fn backing_current(&self, geometry: &MeshStream) -> bool {
+        self.buffers
+            .values()
+            .all(|model| model.resident_mesh_current(geometry))
+    }
+
+    fn remove_aliases(&mut self, commands: &mut Commands) {
+        for aliases in std::mem::take(&mut self.by_eye).into_values() {
+            aliases.despawn(commands);
+        }
+    }
+
+    fn retire(
+        mut self,
+        reason: &'static str,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
+    ) {
+        self.ready.observe(false, false);
+        self.remove_aliases(commands);
+        retired.extend(self.buffers.into_values().inspect(|model| {
+            debug!(target: LIFECYCLE, event = "retired", node = ?model.node,
+                storage = model.storage().to_bits(), reason);
+            model.despawn(commands);
+        }));
+    }
+
     fn gate(
         &self,
         basis: &CanonicalSlabs,
@@ -150,7 +220,7 @@ impl Node {
                 expected: self.layout.draws.len(),
             };
         }
-        if !self.ready.load(Ordering::Acquire) {
+        if !self.ready.ready() {
             return GpuPending;
         }
         if grazing { GrazingReady } else { Ready }
@@ -193,7 +263,7 @@ impl Models {
         self.regional_pending.retain(|node| {
             self.regional
                 .get(node)
-                .is_some_and(|model| !model.ready.load(Ordering::Acquire))
+                .is_some_and(|model| !model.ready.ready())
         });
     }
 
@@ -207,7 +277,7 @@ impl Models {
     ) -> Option<Box<[Arc<Model>]>> {
         let resident = self.regional.get_mut(&node)?;
         let product = products.ready(node)?;
-        if !resident.ready.load(Ordering::Acquire)
+        if !resident.ready.ready()
             || !resident
                 .allocation
                 .regional_product()
@@ -285,24 +355,57 @@ impl Models {
         tiers: &CurrentForestTiers<'_>,
         geometry: &MeshStream,
         index: &SceneIndex,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
     ) {
-        if let Some((node, layout, basis)) = order
-            .into_iter()
-            .filter(|(node, _)| !self.nodes.contains_key(node))
-            .find_map(|(node, basis)| {
-                let layout = if node.level() == HlodLevel::Cell128 {
-                    Layout::leaf(tiers, node, geometry, index)?
-                } else {
-                    Layout::current(tiers, tiers.plans.get(&node)?, geometry, index)?
+        let tier = ForestTierScope {
+            room: tiers.room,
+            authority: tiers.authority,
+            request: tiers.request,
+            geometry_manifest: tiers.geometry_manifest,
+        };
+        for (node, basis) in order {
+            if self.nodes.contains_key(&node) {
+                continue;
+            }
+            let plan = if node.level() == HlodLevel::Cell128 {
+                if !node
+                    .parent()
+                    .is_some_and(|slab| tiers.slabs.contains_key(&slab))
+                {
+                    continue;
+                }
+                None
+            } else {
+                let Some(plan) = tiers.plans.get(&node) else {
+                    continue;
                 };
-                (!layout.draws.is_empty()).then_some((node, layout, basis))
-            })
-        {
-            let tier = ForestTierScope {
-                room: tiers.room,
-                authority: tiers.authority,
-                request: tiers.request,
-                geometry_manifest: tiers.geometry_manifest,
+                Some(plan)
+            };
+            if let Some(DormantNode { model, .. }) = self.dormant.remove(&node) {
+                let same_plan = match (&model.plan, plan) {
+                    (Some(old), Some(current)) => old.same_layout(current),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if same_plan && model.matches(tier, &basis) && model.backing_current(geometry) {
+                    for allocation in model.buffers.values() {
+                        allocation.set_dormant(false, commands);
+                        debug!(target: LIFECYCLE, event = "reactivated", ?node,
+                            storage = allocation.storage().to_bits());
+                    }
+                    self.nodes.insert(node, model);
+                    self.upper_geometry_demand = None;
+                    break;
+                }
+                model.retire("stale_standby", commands, retired);
+            }
+            let layout = match plan {
+                Some(plan) => Layout::current(tiers, plan, geometry, index),
+                None => Layout::leaf(tiers, node, geometry, index),
+            };
+            let Some(layout) = layout.filter(|layout| !layout.draws.is_empty()) else {
+                continue;
             };
             debug!(target: LIFECYCLE, event = "layout_resolved", ?node, expected = layout.draws.len(),
                 source_generation = tier.request.source_generation, sequence = tier.request.sequence);
@@ -312,12 +415,14 @@ impl Models {
                     layout,
                     basis,
                     tier,
+                    plan: plan.cloned(),
                     buffers: BTreeMap::new(),
                     by_eye: BTreeMap::new(),
                     ready: Arc::default(),
                 },
             );
             self.upper_geometry_demand = None;
+            break;
         }
     }
 
@@ -482,7 +587,7 @@ impl Models {
         let ready_nodes = self
             .nodes
             .values()
-            .filter(|node| node.ready.load(Ordering::Acquire))
+            .filter(|node| node.ready.ready())
             .count();
         let expected: usize = self
             .nodes
@@ -497,8 +602,22 @@ impl Models {
             host_bytes += host;
             gpu_bytes += gpu;
         }
+        let mut dormant_allocations = 0;
+        let mut dormant_host_bytes = 0;
+        let mut dormant_gpu_bytes = 0;
+        for model in self
+            .dormant
+            .values()
+            .flat_map(|entry| entry.model.buffers.values())
+        {
+            let (_, _, host, gpu) = model.binding_receipt();
+            dormant_allocations += 1;
+            dormant_host_bytes += host;
+            dormant_gpu_bytes += gpu;
+        }
         debug!(target: LIFECYCLE, event = "pending", frame, ?demand, requested_nodes,
             nodes = self.nodes.len(), ready_nodes, expected, staged, host_bytes, gpu_bytes,
+            dormant_nodes = self.dormant.len(), dormant_allocations, dormant_host_bytes, dormant_gpu_bytes,
             regional = self.regional.len(), regional_pending = self.regional_pending.len());
     }
 
@@ -600,9 +719,7 @@ impl Models {
         node: HlodNode,
     ) -> Option<(&CanonicalSlabs, Box<[Arc<ModelAllocation>]>)> {
         let staged = self.nodes.get(&node)?;
-        if staged.buffers.len() != staged.layout.draws.len()
-            || !staged.ready.load(Ordering::Acquire)
-        {
+        if staged.buffers.len() != staged.layout.draws.len() || !staged.ready.ready() {
             return None;
         }
         let models: Box<[_]> = staged
@@ -635,82 +752,120 @@ impl Models {
         }
     }
 
-    /// Keep held and pending nodes, and retain removed allocations to a render
-    /// queue fence. Representatives carry no additional model reservation.
+    /// Keep active consumers and park valid backing from temporarily unwanted nodes.
     pub(super) fn retain(
         &mut self,
         keep: &BTreeSet<HlodNode>,
         geometry: &MeshStream,
+        stream: &Stream,
+        frame: u32,
         commands: &mut Commands,
         retired: &mut Vec<Arc<ModelAllocation>>,
     ) {
-        self.retain_where(
-            |node, _| keep.contains(&node),
-            "unused",
-            geometry,
-            commands,
-            retired,
-        );
+        for (node, mut model) in self.nodes.extract_if(.., |node, model| {
+            // A completed group belongs to preparation until the renderer
+            // reports its first binding check and selection can act on it.
+            let awaiting_probe =
+                model.buffers.len() == model.layout.draws.len() && model.ready.unobserved();
+            (!keep.contains(node) && !awaiting_probe) || !model.backing_current(geometry)
+        }) {
+            self.upper_geometry_demand = None;
+            if !model.buffers.is_empty() && !keep.contains(&node) && model.backing_current(geometry)
+            {
+                // A probe extracted before withdrawal must never make a newly
+                // reactivated owner ready on its old observation.
+                model.ready = Arc::default();
+                model.remove_aliases(commands);
+                for allocation in model.buffers.values() {
+                    allocation.set_dormant(true, commands);
+                    debug!(target: LIFECYCLE, event = "parked", frame, ?node,
+                        storage = allocation.storage().to_bits());
+                }
+                self.dormant.insert(
+                    node,
+                    DormantNode {
+                        model,
+                        since: frame,
+                    },
+                );
+            } else {
+                model.retire("mesh_changed", commands, retired);
+            }
+        }
+        if self.dormant.is_empty() {
+            return;
+        }
+        let (mut gpu, mut host) = stream.forest_model_pressure();
+        if gpu == 0 && host == 0 {
+            return;
+        }
+        // The renderer projects physical release during extraction. Wait for
+        // the last batch's app-world fence before selecting another victim set.
+        self.reclaiming.retain(|owner| owner.strong_count() != 0);
+        if !self.reclaiming.is_empty() {
+            return;
+        }
+        let mut oldest: Vec<_> = self
+            .dormant
+            .iter()
+            .map(|(&node, model)| (frame.wrapping_sub(model.since), node))
+            .collect();
+        oldest.sort_unstable();
+        for (_, node) in oldest.into_iter().rev() {
+            let model = self.dormant.remove(&node).unwrap().model;
+            for allocation in model.buffers.values() {
+                let (_, _, pose_bytes, page_bytes) = allocation.binding_receipt();
+                host = host.saturating_sub(pose_bytes);
+                gpu = gpu.saturating_sub(page_bytes);
+                self.reclaiming.push(Arc::downgrade(allocation));
+            }
+            model.retire("standby_pressure", commands, retired);
+            if gpu == 0 && host == 0 {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn clear(
+        &mut self,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
+    ) {
+        for model in std::mem::take(&mut self.nodes).into_values().chain(
+            std::mem::take(&mut self.dormant)
+                .into_values()
+                .map(|entry| entry.model),
+        ) {
+            model.retire("scope_changed", commands, retired);
+        }
+        self.upper_geometry_demand = None;
     }
 
     /// A changed, uninstalled root can receive a different canonical table.
     pub(super) fn discard_foreign_root(
         &mut self,
         root: HlodNode,
+        scope: ForestTierScope,
         expected: Option<&CanonicalSlabs>,
-        geometry: &MeshStream,
         commands: &mut Commands,
         retired: &mut Vec<Arc<ModelAllocation>>,
     ) {
-        self.retain_where(
-            |node, basis| {
-                super::driver::stable_root(node) != root
-                    || expected.is_some_and(|expected| expected.same_basis(basis))
-            },
-            "foreign_basis",
-            geometry,
-            commands,
-            retired,
-        );
-    }
-
-    fn retain_where(
-        &mut self,
-        keep: impl Fn(HlodNode, &CanonicalSlabs) -> bool,
-        removed: &'static str,
-        geometry: &MeshStream,
-        commands: &mut Commands,
-        retired: &mut Vec<Arc<ModelAllocation>>,
-    ) {
-        let previous_nodes = self.nodes.len();
-        self.nodes.retain(|node, model| {
-            let wanted = keep(*node, &model.basis);
-            if wanted
-                && model
-                    .buffers
-                    .values()
-                    .all(|model| model.mesh_current(geometry))
-            {
-                return true;
-            }
-            let reason = if wanted { "mesh_changed" } else { removed };
-            model.ready.store(false, Ordering::Release);
-            for aliases in std::mem::take(&mut model.by_eye).into_values() {
-                aliases.despawn(commands);
-            }
-            retired.extend(
-                std::mem::take(&mut model.buffers)
-                    .into_values()
-                    .inspect(|model| {
-                        debug!(target: LIFECYCLE, event = "retired", node = ?model.node,
-                            storage = model.storage().to_bits(), reason);
-                        model.despawn(commands);
-                    }),
-            );
-            false
-        });
-        if self.nodes.len() != previous_nodes {
+        let invalid = |node, model: &Node| {
+            super::driver::stable_root(node) == root
+                && !expected.is_some_and(|basis| model.matches(scope, basis))
+        };
+        for (_, model) in self
+            .nodes
+            .extract_if(.., |&node, model| invalid(node, model))
+        {
+            model.retire("foreign_basis", commands, retired);
             self.upper_geometry_demand = None;
+        }
+        for (_, entry) in self
+            .dormant
+            .extract_if(.., |&node, entry| invalid(node, &entry.model))
+        {
+            entry.model.retire("foreign_basis", commands, retired);
         }
     }
 }
@@ -718,4 +873,22 @@ impl Models {
 fn log_alias(alias: &Model) {
     debug!(target: LIFECYCLE, event = "alias_spawned", node = ?alias.node,
         storage = alias.storage().to_bits(), alias = alias.representative.to_bits(), eye = alias.eye.to_bits());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModelReadiness;
+
+    #[test]
+    fn unobserved_preparation_differs_from_checked_unavailability() {
+        let readiness = ModelReadiness::default();
+        assert!(readiness.unobserved());
+        assert!(!readiness.ready());
+        assert!(readiness.observe(false, true));
+        assert!(!readiness.unobserved());
+        assert!(!readiness.ready());
+        assert!(readiness.observe(true, true));
+        assert!(readiness.ready());
+        assert!(!readiness.observe(true, true));
+    }
 }

@@ -219,6 +219,25 @@ impl ModelAllocation {
         }
     }
 
+    pub(in crate::forest_view) fn resident_mesh_current(&self, geometry: &MeshStream) -> bool {
+        match &self.binding {
+            ModelMesh::Authored(BindingMesh::Far(key)) => geometry
+                .resident_forest_geometry(*key)
+                .is_some_and(|mesh| mesh.id() == self.mesh.id()),
+            _ => self.mesh_current(geometry),
+        }
+    }
+
+    pub(in crate::forest_view) fn set_dormant(&self, dormant: bool, commands: &mut Commands) {
+        if let Ok(mut storage) = commands.get_entity(self.storage) {
+            if dormant {
+                storage.insert(bevy::pbr::DormantStaticMeshInstances);
+            } else {
+                storage.remove::<bevy::pbr::DormantStaticMeshInstances>();
+            }
+        }
+    }
+
     pub(in crate::forest_view) fn regional_product(&self) -> Option<&ReadyProduct> {
         match &self.binding {
             ModelMesh::Regional(product) => Some(product),

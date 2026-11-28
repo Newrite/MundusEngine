@@ -70,7 +70,7 @@ use super::super::{
         ForestFrontierDecision, ForestFrontierFootprints, ForestFrontierReady, ForestPreparation,
         ForestPreparationIntent,
     },
-    upper::models::ModelAllocation,
+    upper::models::{Model, ModelAllocation},
 };
 use super::{
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestRuntime, PendingCut,
@@ -258,6 +258,38 @@ struct Root {
     declared_stock: Arc<BTreeSet<Entity>>,
     refused_grazing: Option<grazing::CameraStamp>,
     clipped_aliases: bool,
+}
+
+impl Root {
+    fn model_owners(&self) -> impl Iterator<Item = &Arc<Model>> {
+        let incoming = self.incoming.iter().flat_map(|frontier| {
+            frontier
+                .entries()
+                .iter()
+                .filter_map(|entry| {
+                    let ForestFrontierEntry::Drawable(draw) = entry else {
+                        return None;
+                    };
+                    match draw.token.as_ref() {
+                        PreparedMember::Proxy(models) => Some(models.as_ref()),
+                        PreparedMember::Source => None,
+                    }
+                })
+                .flatten()
+        });
+        self.installed
+            .iter()
+            .map(|cut| cut.pending.cut().models())
+            .chain(self.prepared.iter().map(|cut| cut.models()))
+            .chain(self.preview.iter().map(|preview| preview.target.models()))
+            .chain(
+                self.successor
+                    .iter()
+                    .map(|next| next.pending.cut().models()),
+            )
+            .flatten()
+            .chain(incoming)
+    }
 }
 
 /// A held game eye can replay requests when selection had no unresolved
@@ -688,12 +720,9 @@ fn update(
         driver.directional = directional::Directional::default();
         driver.canonical.clear();
         driver.canonical_window = CanonicalWindow::default();
-        driver.models.retain(
-            &BTreeSet::new(),
-            &input.geometry,
-            &mut commands,
-            driver.retired.get_mut().unwrap(),
-        );
+        driver
+            .models
+            .clear(&mut commands, driver.retired.get_mut().unwrap());
         driver.scope = scope;
         driver.directional_source_slabs.clear();
         driver
@@ -764,7 +793,7 @@ fn update(
                     .is_some_and(|view| view.optics.is_none() && driver.stock_control.is_none());
                 eye.roots
                     .values()
-                    .filter_map(move |root| Some((root.incoming.as_deref()?, allow_absent)))
+                    .filter_map(move |root| Some((root.incoming.as_ref()?, allow_absent)))
             });
             let preferred_shadows = driver
                 .directional_source_slabs
@@ -778,10 +807,14 @@ fn update(
                 .collect();
             match owner.prepare_sources(
                 requested,
-                driver.directional_source_slabs.iter().copied(),
+                &driver.directional_source_slabs,
                 preferred_shadows,
                 &tiers,
                 &input.stream,
+                super::SourceWindows {
+                    admitted: next_window.as_ref(),
+                    early: early_window.as_ref(),
+                },
             ) {
                 SourceProgress::Prepared(proof) => completed = Some(proof),
                 SourceProgress::Advanced(node) => {
@@ -906,8 +939,8 @@ fn update(
                         }
                         driver.models.discard_foreign_root(
                             node,
+                            driver.canonical[&node].tier,
                             driver.canonical[&node].basis().map(Arc::as_ref),
-                            &input.geometry,
                             &mut commands,
                             driver.retired.get_mut().unwrap(),
                         );
@@ -968,6 +1001,10 @@ fn update(
                     policy,
                     &directional::Inputs {
                         tiers: &tiers,
+                        windows: directional::Windows {
+                            admitted: next_window.as_ref(),
+                            early: early_window.as_ref(),
+                        },
                         source: &owner.source,
                         models: &driver.models,
                         stream: &input.stream,
@@ -1030,6 +1067,8 @@ fn update(
                     &tiers,
                     &input.geometry,
                     &input.index,
+                    &mut commands,
+                    driver.retired.get_mut().unwrap(),
                 );
             }
             driver.directional_source_slabs = shadow_demand.slabs;
@@ -1067,37 +1106,29 @@ fn update(
                 .eyes
                 .iter()
                 .flat_map(|eye| eye.roots.values())
-                .flat_map(|root| {
-                    root.installed
-                        .as_ref()
-                        .map(|cut| cut.pending.cut().models())
-                        .into_iter()
-                        .chain(root.preview.as_ref().map(|preview| preview.target.models()))
-                        .chain(
-                            root.successor
-                                .as_ref()
-                                .map(|next| next.pending.cut().models()),
-                        )
-                })
-                .flatten()
+                .flat_map(Root::model_owners)
+                .filter(|model| model.regional_product().is_none())
                 .map(|model| model.node),
         )
         .collect();
     shadow_roots.extend(driver.directional.applied_roots());
-    driver.canonical.retain(|node, _| {
+    driver.models.retain(
+        &keep,
+        &input.geometry,
+        &input.stream,
+        frame,
+        &mut commands,
+        driver.retired.get_mut().unwrap(),
+    );
+    driver.canonical.retain(|node, root| {
         let keep = shadow_roots.contains(node)
-            || driver.eyes.iter().any(|eye| eye.roots.contains_key(node));
+            || driver.eyes.iter().any(|eye| eye.roots.contains_key(node))
+            || root.basis().is_some_and(|basis| Arc::strong_count(basis) > 1);
         if !keep {
             debug!(target: super::models::LIFECYCLE, event = "canonical_pruned", frame, root = ?node);
         }
         keep
     });
-    driver.models.retain(
-        &keep,
-        &input.geometry,
-        &mut commands,
-        driver.retired.get_mut().unwrap(),
-    );
     for node in regional_stages {
         let Some(product) = input.visual.ready(node).cloned() else {
             continue;
@@ -2691,15 +2722,13 @@ fn probe_models(
                 .prepared_binding(*image, &rows, &meshes, &allocator, &images)
                 .is_some()
         });
-        if bevy::log::tracing::enabled!(target: super::models::LIFECYCLE, bevy::log::Level::DEBUG) {
-            if probe.ready.swap(ready, Ordering::AcqRel) != ready {
-                for (owner, _) in &probe.owners {
-                    debug!(target: super::models::LIFECYCLE, event = "prepared_state", frame = frame.application_frame,
-                        node = ?owner.node, storage = owner.storage().to_bits(), ready);
-                }
+        let trace =
+            bevy::log::tracing::enabled!(target: super::models::LIFECYCLE, bevy::log::Level::DEBUG);
+        if probe.ready.observe(ready, trace) {
+            for (owner, _) in &probe.owners {
+                debug!(target: super::models::LIFECYCLE, event = "prepared_state", frame = frame.application_frame,
+                    node = ?owner.node, storage = owner.storage().to_bits(), ready);
             }
-        } else {
-            probe.ready.store(ready, Ordering::Release);
         }
     }
 }

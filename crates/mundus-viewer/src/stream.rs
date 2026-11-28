@@ -2526,6 +2526,12 @@ impl Stream {
             .map_or(0, |account| account.host_headroom(0, false))
     }
 
+    pub(crate) fn forest_model_pressure(&self) -> (u64, u64) {
+        self.model_host_account
+            .as_ref()
+            .map_or((0, 0), crate::memory::Account::residency_pressure)
+    }
+
     fn static_batch_capacity(&self, device: Option<&RenderDevice>) -> u32 {
         if self.static_mesh_batch && self.model_page_budget.is_some() {
             device.map_or(0, StaticMeshInstances::capacity)

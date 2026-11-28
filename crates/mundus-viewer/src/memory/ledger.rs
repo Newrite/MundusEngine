@@ -1035,6 +1035,18 @@ impl Account {
         self.pressure_for(self.pool.coverage_claim(&coverage), &coverage)
     }
 
+    /// Outstanding GPU and retained-host deficits from a common policy observation.
+    pub(crate) fn residency_pressure(&self) -> (u64, u64) {
+        let state = &self.pool.0;
+        let observations = state.observations.lock().unwrap();
+        let coverage = self.pool.coverage_claim(&observations);
+        let host = state
+            .live_host_retained()
+            .saturating_add(coverage.map_or(0, |(_, need)| need.host))
+            .saturating_sub(state.host_limit.load(Relaxed));
+        (self.pressure_for(coverage, &observations), host)
+    }
+
     /// Native local deficit that one optional mesh allocation could relieve.
     pub(crate) fn native_mesh_reclaim_pressure(&self) -> u64 {
         let observation = self.pool.0.observations.lock().unwrap();

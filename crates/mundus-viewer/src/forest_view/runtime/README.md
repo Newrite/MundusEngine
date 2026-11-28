@@ -32,6 +32,15 @@ withdrawal still run through the live ownership and extraction checks.
 The model bank republishes upper geometry demand when model membership,
 the directional lead, or its staging progress changes. A new geometry
 catalogue or another writer's publication also invalidates the snapshot.
+Pending eye cuts retain their ordinary model owners through source proof and
+render publication. A model that loses all consumers can keep its staged rows
+on the existing shared allocation. The renderer removes dormant storage from
+active preparation and draw lookup. Reactivation rechecks the authenticated
+layout and current mesh before normal renderer preparation validates the
+binding. The model bank reclaims dormant allocations under the shared GPU
+and host pressure signals and retires them through the existing queue fence.
+Ordinary directional selection can reuse a settled frontier across identical
+windows and views while its source, backing and submission receipts are current.
 The next finer tier's exit distance limits coarse fallback on approach.
 Refinement requests ordinary stock while the incumbent still covers the view.
 An excessively coarse visible incumbent can release to ready stock while a
