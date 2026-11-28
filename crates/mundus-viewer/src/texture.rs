@@ -327,6 +327,7 @@ struct Upload {
     confirmed: Option<TextureId>,
     digest: blake3::Hash,
     authored_bytes_current: bool,
+    discard_backing: bool,
 }
 
 struct TailRead {
@@ -465,8 +466,41 @@ struct Job<T> {
     tier: Tier,
     requested: u32,
     replacement: Option<PressureReplacement>,
-    stale: bool,
+    stale: Option<StaleReason>,
     stage: T,
+}
+
+#[derive(Clone, Copy)]
+enum StaleReason {
+    DemandLost,
+    IncumbentCoversDemand,
+    IncumbentCoversMip,
+    Pressure,
+    ReplacementDemandChanged,
+    ReplacementRoomChanged,
+    ReplacementRoleChanged,
+    ReplacementIncumbentChanged,
+    ReplacementBytesChanged,
+    GpuDescriptorInvalid,
+    Withdrawn,
+}
+
+impl StaleReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DemandLost => "demand_lost",
+            Self::IncumbentCoversDemand => "incumbent_covers_demand",
+            Self::IncumbentCoversMip => "incumbent_covers_mip",
+            Self::Pressure => "pressure",
+            Self::ReplacementDemandChanged => "replacement_demand_changed",
+            Self::ReplacementRoomChanged => "replacement_room_changed",
+            Self::ReplacementRoleChanged => "replacement_role_changed",
+            Self::ReplacementIncumbentChanged => "replacement_incumbent_changed",
+            Self::ReplacementBytesChanged => "replacement_bytes_changed",
+            Self::GpuDescriptorInvalid => "gpu_descriptor_invalid",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
 }
 
 impl<T> Job<T> {
@@ -477,24 +511,36 @@ impl<T> Job<T> {
         demand_room: Option<(Entity, u64)>,
         under_pressure: bool,
     ) {
+        if self.stale.is_some() {
+            return;
+        }
         let demand = demands.get(&self.tier.slot);
         let current = resident.get(&self.tier.slot);
         let requested = demand.and_then(|d| d.requested());
         let retain_refinement = !under_pressure && demand.is_some_and(|d| d.surrounding_coverage);
-        self.stale |= match self.replacement {
+        self.stale = match self.replacement {
             Some(replacement) => {
-                requested != Some(self.requested)
-                    || !replacement.is_current(demand_room, demand, current)
+                if requested != Some(self.requested) {
+                    Some(StaleReason::ReplacementDemandChanged)
+                } else {
+                    replacement.stale_reason(demand_room, demand, current)
+                }
             }
             // A first tail provides coverage. Finish an in-flight refinement
             // after the eye turns away while memory allows keeping it.
-            None => requested.is_none_or(|required| {
-                current.is_some_and(|a| {
-                    (a.tier.mip <= required && !retain_refinement)
-                        || a.tier.mip <= self.tier.mip
-                        || (under_pressure && self.tier.bytes > a.tier.bytes)
-                })
-            }),
+            None => match (requested, current) {
+                (None, _) => Some(StaleReason::DemandLost),
+                (Some(required), Some(a)) if a.tier.mip <= required && !retain_refinement => {
+                    Some(StaleReason::IncumbentCoversDemand)
+                }
+                (_, Some(a)) if a.tier.mip <= self.tier.mip => {
+                    Some(StaleReason::IncumbentCoversMip)
+                }
+                (_, Some(a)) if under_pressure && self.tier.bytes > a.tier.bytes => {
+                    Some(StaleReason::Pressure)
+                }
+                _ => None,
+            },
         };
     }
 }
@@ -538,7 +584,7 @@ const ORDINARY_PRESSURE_ACK_FRAMES: u64 = 2;
 enum Retire {
     Evict,
     Superseded,
-    StaleUpload,
+    StaleUpload(StaleReason),
     OrdinaryPressure,
     ShadowPressure,
     StandbyPressure,
@@ -551,7 +597,7 @@ impl Retire {
         match self {
             Self::Evict => "evict",
             Self::Superseded => "retire",
-            Self::StaleUpload => "discard_gpu",
+            Self::StaleUpload(_) => "discard_gpu",
             Self::OrdinaryPressure => "texture_release_pressure",
             Self::ShadowPressure => "shadow_tail_release_pressure",
             Self::StandbyPressure => "texture_standby_release_pressure",
@@ -680,7 +726,7 @@ impl TextureStream {
         let trace = evidence.map(|dir| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut writer = BufWriter::new(TraceFile::create(dir.join("textures.csv"))?);
-            writeln!(writer, "frame,event,texture,main_mip,portal_mip,mip,width,height,mip_count,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_texture,gpu_reserved_bytes,gpu_budget,read_budget,read_window,upload_window,elapsed_us,read_completed_us")?;
+            writeln!(writer, "frame,event,texture,main_mip,portal_mip,mip,width,height,mip_count,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_texture,gpu_reserved_bytes,gpu_budget,read_budget,read_window,upload_window,elapsed_us,read_completed_us,stale_reason")?;
             Ok(TextureTrace { writer, started: Instant::now() })
         }).transpose()?;
         let metadata = assets
@@ -985,6 +1031,13 @@ impl TextureStream {
         if self.demands.contains_key(&slot) {
             return;
         }
+        if let Some(read) = self.reads.get_mut(&slot) {
+            read.stale.get_or_insert(StaleReason::Withdrawn);
+        }
+        if let Some(upload) = self.uploads.get_mut(&slot) {
+            upload.stale.get_or_insert(StaleReason::Withdrawn);
+            upload.stage.discard_backing = true;
+        }
         if let Some(index) = self
             .held_textures
             .slots
@@ -1091,6 +1144,7 @@ impl TextureStream {
             gpu,
             self.trace_reservation(),
             None,
+            None,
         );
     }
 
@@ -1105,6 +1159,7 @@ impl TextureStream {
         gpu: Option<TextureId>,
         reservation: Option<u64>,
         read_completed: Option<Instant>,
+        stale_reason: Option<StaleReason>,
     ) {
         let Some(reservation) = reservation else {
             return;
@@ -1133,9 +1188,10 @@ impl TextureStream {
                     .to_string()
             })
             .unwrap_or_default();
+        let stale_reason = stale_reason.map_or("", StaleReason::label);
         if let Err(e) = writeln!(
             trace.writer,
-            "{},{},{},{},{},{},{w},{h},{count},{start},{end},{},{read_bound},{payload},{gpu},{reserved},{},{},{read_window},{upload_window},{elapsed_us},{read_completed_us}",
+            "{},{},{},{},{},{},{w},{h},{count},{start},{end},{},{read_bound},{payload},{gpu},{reserved},{},{},{read_window},{upload_window},{elapsed_us},{read_completed_us},{stale_reason}",
             self.frame,
             event,
             meta.asset.id,
@@ -1333,7 +1389,7 @@ impl TextureStream {
                 self.reuse.remove(&slot);
             }
             let gpu = self.resident.get(&slot).map(|a| a.gpu);
-            self.note_with_reservation("demand", slot, mip, 0, gpu, reservation, None);
+            self.note_with_reservation("demand", slot, mip, 0, gpu, reservation, None, None);
         }
     }
 
@@ -1369,7 +1425,20 @@ impl TextureStream {
             .then_some(self.frame),
             unused_extracted: false,
         });
-        self.note(reason.event(), slot, Some(mip), 0, Some(gpu));
+        if let Retire::StaleUpload(stale_reason) = reason {
+            self.note_with_reservation(
+                reason.event(),
+                slot,
+                Some(mip),
+                0,
+                Some(gpu),
+                self.trace_reservation(),
+                None,
+                Some(stale_reason),
+            );
+        } else {
+            self.note(reason.event(), slot, Some(mip), 0, Some(gpu));
+        }
     }
 
     fn park_or_retire(&mut self, old: Allocation, reason: Retire, can_keep: bool) {
@@ -1377,12 +1446,25 @@ impl TextureStream {
             self.retire(old, reason);
             return;
         }
+        self.bindings.dirty.insert(old.tier.slot);
+        self.park(old, None);
+    }
+
+    fn park(&mut self, old: Allocation, stale_reason: Option<StaleReason>) {
         let (slot, mip, gpu) = (old.tier.slot, old.tier.mip, old.gpu);
-        self.bindings.dirty.insert(slot);
         if let Some(replaced) = self.standby.insert(old, self.frame) {
             self.retire(replaced, Retire::StandbyDiscard);
         }
-        self.note("texture_standby", slot, Some(mip), 0, Some(gpu));
+        self.note_with_reservation(
+            "texture_standby",
+            slot,
+            Some(mip),
+            0,
+            Some(gpu),
+            self.trace_reservation(),
+            None,
+            stale_reason,
+        );
     }
 
     // A sufficient prepared tail can supply coverage without I/O or uploads.
@@ -1524,6 +1606,7 @@ impl TextureStream {
                         Some(tail.gpu),
                         reservation,
                         None,
+                        None,
                     );
                 }
             }
@@ -1541,6 +1624,7 @@ impl TextureStream {
                         0,
                         Some(tail.gpu),
                         reservation,
+                        None,
                         None,
                     );
                 }
@@ -1666,7 +1750,11 @@ impl TextureStream {
                 self.demand_room,
                 under_pressure,
             );
-            upload.stale |= upload.replacement.is_some() && !upload.stage.authored_bytes_current;
+            if upload.replacement.is_some() && !upload.stage.authored_bytes_current {
+                upload
+                    .stale
+                    .get_or_insert(StaleReason::ReplacementBytesChanged);
+            }
         }
         for read in self.reads.values_mut() {
             read.update_staleness(
@@ -1693,8 +1781,33 @@ impl TextureStream {
                 authored_bytes_current: job.stage.authored_bytes_current,
                 last_main_use: None,
             };
-            if job.stale {
-                self.retire(next, Retire::StaleUpload);
+            if let Some(reason) = job.stale {
+                // Demand no longer authorizes this upload. Keep reusable backing
+                // only from immutable sources, on its original managed lease.
+                if !under_pressure
+                    && job.replacement.is_none()
+                    && self.vfs.is_packed_snapshot()
+                    && next.memory.is_some()
+                    && next.authored_bytes_current
+                    && !job.stage.discard_backing
+                    && !self.standby.contains(slot, mip)
+                    && self.resident.get(&slot).is_none_or(|a| a.tier.mip != mip)
+                {
+                    self.park(next, Some(reason));
+                    if self
+                        .demands
+                        .get(&slot)
+                        .and_then(|d| d.requested())
+                        .is_some_and(|wanted| {
+                            mip <= wanted
+                                && self.resident.get(&slot).is_none_or(|a| a.tier.mip > wanted)
+                        })
+                    {
+                        self.reuse.insert(slot);
+                    }
+                } else {
+                    self.retire(next, Retire::StaleUpload(reason));
+                }
             } else {
                 self.pressure_scan.rescan();
                 let tainted = !next.authored_bytes_current;
@@ -1771,10 +1884,10 @@ impl TextureStream {
                         && self.staging.elapsed + started.elapsed() < TEXTURE_STAGE_BUDGET));
             // A completed task keeps its lease while waiting for staging. Stale
             // work can drain independently and never consumes an upload slot.
-            if !(read.stale || may_stage) || !read.stage.is_finished() {
+            if !(read.stale.is_some() || may_stage) || !read.stage.is_finished() {
                 continue;
             }
-            if !read.stale
+            if read.stale.is_none()
                 && publication
                     .as_deref_mut()
                     .is_some_and(|budget| !budget.admit(Publisher::Texture))
@@ -1785,7 +1898,7 @@ impl TextureStream {
             let Some(result) = block_on(poll_once(&mut read.stage)) else {
                 continue;
             };
-            let stale = read.stale;
+            let stale = read.stale.is_some();
             if !stale {
                 self.staging.bytes += read.tier.bytes;
             }
@@ -1807,7 +1920,7 @@ impl TextureStream {
     ) -> io::Result<()> {
         let job = self.reads.remove(&slot).expect("completed read");
         let Tier { slot, mip, .. } = job.tier;
-        if job.stale {
+        if let Some(reason) = job.stale {
             match result {
                 Ok(TailRead {
                     read, completed_at, ..
@@ -1819,13 +1932,23 @@ impl TextureStream {
                     None,
                     self.trace_reservation(),
                     completed_at,
+                    Some(reason),
                 ),
                 Err(error) => {
                     debug!(
                         "discard stale texture {}: {error}",
                         self.metadata[slot].asset.id
                     );
-                    self.note("discard_read_error", slot, Some(mip), 0, None);
+                    self.note_with_reservation(
+                        "discard_read_error",
+                        slot,
+                        Some(mip),
+                        0,
+                        None,
+                        self.trace_reservation(),
+                        None,
+                        Some(reason),
+                    );
                 }
             }
             return Ok(());
@@ -1853,12 +1976,13 @@ impl TextureStream {
                 tier: job.tier,
                 requested: job.requested,
                 replacement: job.replacement,
-                stale: false,
+                stale: None,
                 stage: Upload {
                     image,
                     confirmed: None,
                     digest,
                     authored_bytes_current: true,
+                    discard_backing: false,
                 },
             },
         );
@@ -1871,6 +1995,7 @@ impl TextureStream {
             None,
             self.trace_reservation(),
             completed_at,
+            None,
         );
         Ok(())
     }
@@ -1891,8 +2016,12 @@ impl TextureStream {
     fn pending_for_slot(&self, slot: usize) -> Option<(u32, bool)> {
         self.reads
             .get(&slot)
-            .map(|job| (job.tier.mip, job.stale))
-            .or_else(|| self.uploads.get(&slot).map(|job| (job.tier.mip, job.stale)))
+            .map(|job| (job.tier.mip, job.stale.is_some()))
+            .or_else(|| {
+                self.uploads
+                    .get(&slot)
+                    .map(|job| (job.tier.mip, job.stale.is_some()))
+            })
     }
 
     fn schedule(&mut self) {
@@ -2277,7 +2406,7 @@ impl TextureStream {
                 },
                 requested,
                 replacement,
-                stale: false,
+                stale: None,
                 stage: task,
             },
         );
@@ -2322,6 +2451,7 @@ impl TextureStream {
                         0,
                         allocation.map(|a| a.gpu),
                         reservation,
+                        None,
                         None,
                     );
                 }
@@ -2540,14 +2670,28 @@ pub fn observe_gpu(
         }
         // A stale or invalid upload still needs its upload staging and GPU
         // allocation accounted through the respective completion fences.
-        upload.stale |= !valid;
+        if !valid {
+            upload
+                .stale
+                .get_or_insert(StaleReason::GpuDescriptorInvalid);
+            upload.stage.discard_backing = true;
+        }
         upload.stage.confirmed = Some(id);
         if let Some(lease) = &mut upload.memory {
             // Render-only images have no retained CPU sidecar.
             completed_uploads.extend(lease.confirm_upload(0, 0));
         }
         let event = if valid { "gpu_ready" } else { "gpu_invalid" };
-        textures.note_with_reservation(event, slot, Some(mip), 0, Some(id), reservation, None);
+        textures.note_with_reservation(
+            event,
+            slot,
+            Some(mip),
+            0,
+            Some(id),
+            reservation,
+            None,
+            None,
+        );
     }
     // Retired IDs have all been observed as live GpuImages before entering this list.
     textures.release_fences.retain(ReleaseFence::pending);
@@ -2578,6 +2722,7 @@ pub fn observe_gpu(
                 0,
                 Some(tail.gpu),
                 reservation,
+                None,
                 None,
             );
         }

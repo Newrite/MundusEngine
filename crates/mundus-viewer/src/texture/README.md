@@ -32,6 +32,12 @@ when available. Shared pressure can replace an active tail with a smaller
 allocation, using the current demand, source, and incumbent identity checks at
 publication.
 
+An ordinary upload can lose its original binding request while awaiting GPU
+confirmation. Confirmed, unchanged backing from an immutable pack can enter
+unbound standby on its existing lease when shared pressure allows it. Only
+current demand can promote it to a material binding. A stale read still drains
+without staging its payload.
+
 Current tails remain on installed materials outside the view and share the same
 reclaim budget as unbound standby. Authored retention settings give recent and
 opaque baseline tails priority during reclaim. Binding ownership or source
@@ -49,7 +55,8 @@ validity changes end ordinary retention.
   `read_completed_us` measures worker completion. The `read` event records
   staging into image assets. `gpu_ready` observes the prepared image during
   a later extraction, while `material_main` and `material_portal` record
-  CPU material changes ahead of render material preparation. Set
+  CPU material changes ahead of render material preparation. `stale_reason`
+  gives the first observed cause when a job loses publication authority. Set
   `mundus_texture_publication=info` in the log filter of a Tracy build to
   join staging, prepared images, CPU bindings and prepared materials by
   asset identity. The startup material witness checks the exact queued
