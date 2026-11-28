@@ -508,6 +508,233 @@ struct PhaseChanges {
     prepared_lods: usize,
     material_lods: usize,
     shared_lod_runs: usize,
+    lod_census: LodRunCensus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LodRunExclusion {
+    StaleSource,
+    PrimaryClaim,
+    MissingModelRows,
+    MissingSelectedMesh,
+    MissingSelectedMaterial,
+    MissingSelectedSpecialization,
+    IndirectDisabled,
+    IndirectPipelinePending,
+    IndirectPipelineUnsupported,
+    MissingSourceGeometry,
+    MissingSelectedGeometry,
+    MissingSourceDecode,
+    MissingSelectedDecode,
+    MissingSourceMaterial,
+    StaleSourceMaterial,
+    MissingRunBacking,
+    Phase,
+    Pipeline,
+    MaterialGroup,
+    ModelBacking,
+    VertexSlab,
+    IndexSlab,
+    IndexWidth,
+    DecodeSlab,
+}
+
+#[derive(Default)]
+struct LodRunCensus {
+    events: usize,
+    rows: u64,
+    compatible: usize,
+    compatible_rows: u64,
+    compatible_geometry_only: usize,
+    compatible_geometry_only_rows: u64,
+    literal_stock_matches: usize,
+    exclusions: alloc::collections::BTreeMap<LodRunExclusion, (usize, u64)>,
+}
+
+impl LodRunCensus {
+    fn merge(&mut self, other: Self) {
+        self.events += other.events;
+        self.rows += other.rows;
+        self.compatible += other.compatible;
+        self.compatible_rows += other.compatible_rows;
+        self.compatible_geometry_only += other.compatible_geometry_only;
+        self.compatible_geometry_only_rows += other.compatible_geometry_only_rows;
+        self.literal_stock_matches += other.literal_stock_matches;
+        for (reason, (events, rows)) in other.exclusions {
+            let total = self.exclusions.entry(reason).or_default();
+            total.0 += events;
+            total.1 += rows;
+        }
+    }
+
+    fn observe(
+        &mut self,
+        rows: u64,
+        result: Result<LodRunCompatibility, LodRunExclusion>,
+    ) {
+        self.events += 1;
+        self.rows += rows;
+        match result {
+            Ok(compatible) => {
+                self.compatible += 1;
+                self.compatible_rows += rows;
+                if compatible.geometry_only {
+                    self.compatible_geometry_only += 1;
+                    self.compatible_geometry_only_rows += rows;
+                }
+                self.literal_stock_matches += usize::from(compatible.literal_stock);
+            }
+            Err(reason) => {
+                let total = self.exclusions.entry(reason).or_default();
+                total.0 += 1;
+                total.1 += rows;
+            }
+        }
+    }
+}
+
+struct LodRunCompatibility {
+    geometry_only: bool,
+    literal_stock: bool,
+}
+
+#[expect(clippy::too_many_arguments, reason = "one prepared source and its offered color LOD")]
+fn lod_run_compatibility(
+    sources: &DrawSources<'_>,
+    model: Option<&static_instances::StockModelRows<'_>>,
+    entity: MainEntity,
+    queued: QueuedPlacement,
+    phase: usize,
+    lod: StaticColorLod,
+    primary_claimed: bool,
+    color: Option<ColorLodPipeline>,
+    indirect: Result<CachedRenderPipelineId, LodRunExclusion>,
+    candidate: Option<&Candidate<'_>>,
+    selected_geometry: Option<&Option<IndexedGeometry>>,
+    source_geometry: &mut HashMap<AssetId<Mesh>, Option<IndexedGeometry>>,
+    stock_override: bool,
+) -> Result<LodRunCompatibility, LodRunExclusion> {
+    use LodRunExclusion::*;
+    if lod.source != queued.source {
+        return Err(StaleSource);
+    }
+    if primary_claimed {
+        return Err(PrimaryClaim);
+    }
+    let model = model.ok_or(MissingModelRows)?;
+    let color = color.ok_or_else(|| {
+        if sources.meshes.get(lod.mesh).is_none() {
+            MissingSelectedMesh
+        } else if sources.materials.get(lod.material.untyped()).is_none() {
+            MissingSelectedMaterial
+        } else {
+            MissingSelectedSpecialization
+        }
+    })?;
+    if color.phase != phase {
+        return Err(Phase);
+    }
+    if color.stock != queued.pipeline {
+        return Err(Pipeline);
+    }
+    let indirect = indirect?;
+    let candidate = candidate.ok_or_else(|| match selected_geometry {
+        Some(Some(_)) => MissingSelectedDecode,
+        _ => MissingSelectedGeometry,
+    })?;
+    let geometry = source_geometry
+        .entry(queued.source)
+        .or_insert_with(|| {
+            IndexedGeometry::new(&sources.geometry(queued.source, None)?, sources.allocator)
+        })
+        .as_ref()
+        .ok_or(MissingSourceGeometry)?;
+    let material = sources
+        .materials
+        .get(model.material.untyped())
+        .ok_or(MissingSourceMaterial)?;
+    if sources.material_instances.mesh_material(entity) != Some(model.material.untyped())
+        || material.binding.group != model.material_group
+    {
+        return Err(StaleSourceMaterial);
+    }
+    // Evaluate the source with the same explicit row bindings as the selected
+    // color variant. Equal prepared stock pipelines reuse the same variants.
+    let explicit_stock = Candidate::resolve(
+        sources,
+        entity,
+        queued.source,
+        Some(indirect),
+        candidate.key.direct,
+        phase,
+        geometry,
+        Some(ColorLodPipeline {
+            stock: queued.pipeline,
+            phase,
+            material: material.binding,
+        }),
+        false,
+    )
+    .ok_or(MissingSourceDecode)?;
+    explicit_stock.key.lod_mismatch(candidate.key)?;
+    let key = candidate.key;
+    if material_group(sources.allocators, key.material).is_none()
+        || sources.allocator.buffer_for_slab(key.vertex).is_none()
+        || sources.allocator.buffer_for_slab(key.index).is_none()
+        || key.metadata.is_some_and(|slab| sources.allocator.buffer_for_slab(slab).is_none())
+    {
+        return Err(MissingRunBacking);
+    }
+    let literal_stock = RunKey {
+        direct: None,
+        material: model.material_group.0,
+        metadata: None,
+        ..explicit_stock.key
+    };
+    Ok(LodRunCompatibility {
+        geometry_only: lod.material == model.material,
+        literal_stock: !stock_override && candidate.key == literal_stock,
+    })
+}
+
+impl RunKey {
+    fn lod_mismatch(self, other: Self) -> Result<(), LodRunExclusion> {
+        use LodRunExclusion::*;
+        if self.phase != other.phase {
+            Err(Phase)
+        } else if self.pipeline != other.pipeline || self.direct != other.direct {
+            Err(Pipeline)
+        } else if self.material != other.material {
+            Err(MaterialGroup)
+        } else if self.page != other.page || self.model != other.model {
+            Err(ModelBacking)
+        } else if self.vertex != other.vertex {
+            Err(VertexSlab)
+        } else if self.index != other.index {
+            Err(IndexSlab)
+        } else if self.index_width != other.index_width {
+            Err(IndexWidth)
+        } else if self.metadata != other.metadata {
+            Err(DecodeSlab)
+        } else {
+            debug_assert!(self == other);
+            Ok(())
+        }
+    }
+}
+
+fn ready_indirect_variant(
+    pipelines: &ScenePipelines<'_>,
+    cache: &PipelineCache,
+    stock: CachedRenderPipelineId,
+) -> Result<CachedRenderPipelineId, LodRunExclusion> {
+    use LodRunExclusion::*;
+    let variants = pipelines.indirect.as_ref().ok_or(IndirectDisabled)?;
+    match variants.get(&stock) {
+        Some(Some(id)) if cache.get_render_pipeline(*id).is_some() => Ok(*id),
+        Some(None) => Err(IndirectPipelineUnsupported),
+        _ => Err(IndirectPipelinePending),
+    }
 }
 
 type SceneCameras = QueryState<(Entity, &'static ExtractedView), With<MainViewMeshLodCamera>>;
@@ -576,6 +803,18 @@ fn prepare(world: &mut World, mut cameras: Local<Option<SceneCameras>>) {
                     material_lods = opaque.material_lods + mask.material_lods,
                     shared_lod_runs = opaque.shared_lod_runs + mask.shared_lod_runs,
                     "static GPU scene preparation");
+                let mut census = opaque.lod_census;
+                census.merge(mask.lod_census);
+                if census.events != 0 {
+                    tracing::debug!(target: "bevy_core_pipeline::gbuffer_work",
+                        frame = world.resource::<FrameCount>().0, view = ?eye,
+                        lod_events = census.events, known_rows = census.rows,
+                        compatible_events = census.compatible, compatible_rows = census.compatible_rows,
+                        compatible_geometry_only_events = census.compatible_geometry_only,
+                        compatible_geometry_only_rows = census.compatible_geometry_only_rows,
+                        literal_stock_matches = census.literal_stock_matches,
+                        exclusions = ?census.exclusions, "static GPU LOD run compatibility");
+                }
             }
         }
     });
@@ -704,6 +943,7 @@ fn update_phase<P: StaticDeferredPhase>(
         let mut changed = core::mem::take(&mut scene.dirty);
         stats.affected = changed.len();
         let mut geometry = HashMap::<_, _>::default();
+        let mut census_geometry = HashMap::default();
         for entity in changed.drain() {
             let invalidated = dependencies.contains(&entity);
             let Some(item) = phase.external_item(entity) else {
@@ -725,12 +965,12 @@ fn update_phase<P: StaticDeferredPhase>(
             if !invalidated && scene.reveal(entity, queued) {
                 continue;
             }
-            let selected = world
+            let offered = world
                 .resource::<ExtractedColorLods>()
                 .selections
                 .get(&entity)
-                .copied()
-                .filter(|lod| lod.source == source);
+                .copied();
+            let selected = offered.filter(|lod| lod.source == source);
             let color_pipeline = selected.and_then(|lod| {
                 *color_pipelines
                     .entry((lod.mesh, lod.material))
@@ -755,7 +995,8 @@ fn update_phase<P: StaticDeferredPhase>(
                 scene.pending_lods.insert(entity);
             }
             let mut waiting = None;
-            let candidate = if sources.models.primary_claims(eye, entity) {
+            let primary_claimed = sources.models.primary_claims(eye, entity);
+            let candidate = if primary_claimed {
                 None
             } else {
                 let stock = color_pipeline.map_or(queued.pipeline, |chosen| chosen.stock);
@@ -823,6 +1064,35 @@ fn update_phase<P: StaticDeferredPhase>(
                 });
                 stats.shared_lod_runs += usize::from(!different_material && shared_slabs
                     && color.phase == P::INDEX && color.stock == queued.pipeline);
+            }
+            if statistics && let Some(lod) = offered {
+                let model = sources.models.stock_rigid_model(entity, source);
+                let rows = model
+                    .as_ref()
+                    .map_or(0, |model| u64::from(model.range.end - model.range.start));
+                let indirect = ready_indirect_variant(
+                    pipelines,
+                    cache,
+                    color_pipeline.map_or(queued.pipeline, |color| color.stock),
+                );
+                stats.lod_census.observe(
+                    rows,
+                    lod_run_compatibility(
+                        &sources,
+                        model.as_ref(),
+                        entity,
+                        queued,
+                        P::INDEX,
+                        lod,
+                        primary_claimed,
+                        color_pipeline,
+                        indirect,
+                        candidate.as_ref(),
+                        geometry.get(&(lod.mesh, None)),
+                        &mut census_geometry,
+                        main_lod.is_some(),
+                    ),
+                );
             }
             scene.update(entity, queued, target, target_material, waiting, candidate);
         }
