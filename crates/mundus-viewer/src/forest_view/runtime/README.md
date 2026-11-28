@@ -79,6 +79,9 @@ The merged regional color representation has a separate near edge. Its cook
 sampling pitch and the authored coarsest enter and exit distances define that
 edge at each tier. Approaching a stand therefore keeps or restores per-tree
 coverage where the merged crown surface would be visibly too coarse.
+Early catalogue acquisition uses the entry edge before it can defer stock.
+Current tier plans can warm regional geometry inside the hysteresis band while
+ordinary stock remains available.
 
 - [driver.rs](driver.rs) attaches current roots, manages eye owners, and joins game-world selection with render-world submission.
 - [canonical.rs](canonical.rs) assigns stable canonical slab row addresses for a complete current root.

@@ -40,11 +40,12 @@ use mundus_world::{
     hlod::{
         HlodLevel, HlodNode, HlodRequest,
         forest_geometry::ForestGeometry,
-        forest_visual::geometry::VisualForestMesh,
+        forest_visual::geometry::{VisualForestMesh, visual_forest_spacing},
         node_packet::{
             NodeChildMembership,
             tier::{NodeTierPlan, NodeTierSlab},
         },
+        selection::{HlodDistance, HlodDistanceBands},
     },
 };
 
@@ -72,6 +73,31 @@ const RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_COARSE_COLOR_LEAD: Duration = Duration::from_millis(250);
 const COLOR_LEAD_PROGRESS_WINDOW: Duration = Duration::from_millis(100);
 type ProductKey = (HlodNode, [u8; 32]);
+
+/// The main eye's regional canopy uses the same angular sampling at the
+/// near edge of each tier. Per-tree coverage uses its own authored bands.
+pub(crate) fn eligible_regional_color_distance(
+    node: HlodNode,
+    bounds: Bounds,
+    eye_position: [f32; 3],
+    bands: HlodDistanceBands,
+    was_regional: bool,
+) -> Option<HlodDistance> {
+    let level = node.level();
+    if level == HlodLevel::Cell128 {
+        return None;
+    }
+    let distance = HlodDistance::to_bounds(eye_position, bounds).ok()?;
+    let coarsest = HlodLevel::Cell1024;
+    let scaled = HlodDistance::from_meters(
+        distance.meters() * visual_forest_spacing(coarsest) / visual_forest_spacing(level),
+    )
+    .ok()?;
+    bands
+        .band(coarsest)
+        .wants_proxy(scaled, was_regional)
+        .then_some(distance)
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Coverage {
@@ -598,6 +624,7 @@ impl VisualForestProducts {
         &mut self,
         tiers: &CurrentForestTiers<'_>,
         nodes: impl IntoIterator<Item = (ForestPreparationIntent, HlodNode)>,
+        can_lead_stock: impl Fn(HlodNode) -> bool,
     ) {
         self.wanted.clear();
         let scope = ForestTierScope {
@@ -615,7 +642,7 @@ impl VisualForestProducts {
             if node.level() == HlodLevel::Cell128 || !self.wanted.insert(node) {
                 continue;
             }
-            let current = intent == ForestPreparationIntent::Current;
+            let current = intent == ForestPreparationIntent::Current && can_lead_stock(node);
             if let Some(lead) = self.stock_leads.get_mut(&node) {
                 lead.current = current;
             }

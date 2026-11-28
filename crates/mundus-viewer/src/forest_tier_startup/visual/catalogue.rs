@@ -366,10 +366,13 @@ impl EarlyColors {
             |i| {
                 let region = &regions[i];
                 let node = region.node();
-                if let Ok(distance) =
-                    HlodDistance::to_bounds(pos.to_array(), region.source_bounds())
-                    && bands.band(node.level()).wants_proxy(distance, false)
-                {
+                if let Some(distance) = eligible_regional_color_distance(
+                    node,
+                    region.source_bounds(),
+                    pos.to_array(),
+                    bands,
+                    false,
+                ) {
                     let avoidable_rows = region
                         .cells()
                         .iter()
