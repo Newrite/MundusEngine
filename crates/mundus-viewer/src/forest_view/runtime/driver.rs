@@ -44,7 +44,8 @@ use bevy::{
 };
 use mundus_world::Bounds;
 use mundus_world::hlod::{
-    HlodNode,
+    HlodLevel, HlodNode,
+    forest_visual::geometry::visual_forest_spacing,
     node_packet::tier::NodeTierSlabReceipt,
     selection::{HlodDistance, HlodDistanceBands},
 };
@@ -985,13 +986,32 @@ fn update(
             demand[0].sort_unstable_by_key(|&(intent, node)| {
                 (intent, std::cmp::Reverse(node.level()), node)
             });
-            input.visual.set_demand(&tiers, demand[0].iter().copied());
+            let main_position = views[0].as_ref().map(|view| view.position.to_array());
+            let regional_color_eligible = |node, was_regional| {
+                main_position.is_some_and(|position| {
+                    tiers
+                        .plans
+                        .get(&node)
+                        .and_then(|plan| plan.bounds())
+                        .is_some_and(|bounds| {
+                            regional_color_wants(node, bounds, position, bands, was_regional)
+                        })
+                })
+            };
+            input.visual.set_demand(
+                &tiers,
+                demand[0]
+                    .iter()
+                    .copied()
+                    .filter(|&(_, node)| regional_color_eligible(node, true)),
+            );
             let has_regional_product = |node| {
-                tiers
-                    .plans
-                    .get(&node)
-                    .and_then(|plan| input.visual.ready_for(plan))
-                    .is_some()
+                regional_color_eligible(node, false)
+                    && tiers
+                        .plans
+                        .get(&node)
+                        .and_then(|plan| input.visual.ready_for(plan))
+                        .is_some()
             };
             regional_stages.extend(
                 demand[0]
@@ -1747,7 +1767,25 @@ fn select_eye(
         let staged_regional = |node| {
             let (products, tiers) = visual?;
             let plan = tiers.plans.get(&node)?;
-            products.ready_for(plan)
+            let product = products.ready_for(plan)?;
+            let was_regional = previous.is_some_and(|frontier| {
+                frontier.entries().iter().any(|entry| match entry {
+                    ForestFrontierEntry::Drawable(draw) if draw.member.node == node => {
+                        matches!(&*draw.token, PreparedMember::Proxy(models) if models.iter().any(|model| model.regional_product().is_some()))
+                    }
+                    _ => false,
+                })
+            });
+            if !regional_color_wants(
+                node,
+                plan.bounds()?,
+                view.position.to_array(),
+                *bands,
+                was_regional,
+            ) {
+                return None;
+            }
+            Some(product)
         };
         let mut needs_proxy = false;
         let choice = footprint.select_with_ordinary(
@@ -1758,8 +1796,13 @@ fn select_eye(
             |ready| match &*ready.token {
                 PreparedMember::Source => true,
                 PreparedMember::Proxy(models) => models.iter().all(|model| {
-                    if model.regional_product().is_some() {
-                        model_current(model, None, bindings)
+                    if let Some(product) = model.regional_product() {
+                        let regional_bounds = visual
+                            .and_then(|(_, tiers)| tiers.plans.get(&model.node)?.bounds())
+                            .or_else(|| footprint.bounds(model.node))
+                            .unwrap_or(product.bounds);
+                        regional_color_wants(model.node, regional_bounds, view.position.to_array(), *bands, true)
+                            && model_current(model, None, bindings)
                     } else {
                         staged_regional(model.node).is_none()
                             && model_current(model, (!allow_grazing).then_some(&view.frustum), bindings)
@@ -1771,9 +1814,8 @@ fn select_eye(
                     ForestFrontierKind::Source => PreparedMember::Source,
                     ForestFrontierKind::Proxy => {
                         needs_proxy = true;
-                        if let Some((products, tiers)) = visual
-                            && let Some(plan) = tiers.plans.get(&member.node)
-                            && products.ready_for(plan).is_some()
+                        if let Some((products, _)) = visual
+                            && staged_regional(member.node).is_some()
                             && let Some(regional) = models.regional_for(
                                 member.node, view.camera, layers, products, commands,
                             )
@@ -1939,6 +1981,34 @@ fn select_eye(
             preview.withdraw(view.cut.as_mut().unwrap(), root.key, commands);
         }
     }
+}
+
+fn regional_color_wants(
+    node: HlodNode,
+    bounds: Bounds,
+    view_position: [f32; 3],
+    bands: HlodDistanceBands,
+    was_regional: bool,
+) -> bool {
+    let level = node.level();
+    if level == HlodLevel::Cell128 {
+        return false;
+    }
+    // Regional geometry joins crowns at a fixed sampling pitch. Scale the
+    // authored coarsest visual transition to keep equal angular sampling at
+    // each tier's near edge. The per-tree frontier uses the original bands.
+    HlodDistance::to_bounds(view_position, bounds)
+        .and_then(|distance| {
+            HlodDistance::from_meters(
+                distance.meters() * visual_forest_spacing(HlodLevel::Cell1024)
+                    / visual_forest_spacing(level),
+            )
+        })
+        .is_ok_and(|distance| {
+            bands
+                .band(HlodLevel::Cell1024)
+                .wants_proxy(distance, was_regional)
+        })
 }
 
 fn restore_near_stock(
@@ -2406,6 +2476,30 @@ mod tests {
         math::Affine3A,
         shape::{HalfSpace, ViewFrustum},
     };
+
+    #[test]
+    fn merged_canopy_uses_the_authored_far_sampling_scale() {
+        use mundus_world::hlod::selection::HlodDistanceBand;
+
+        let bands = HlodDistanceBands::new([250., 600., 1500., 4000.].map(|enter| {
+            HlodDistanceBand::new(enter, enter * 0.9, enter * 0.95, enter * 0.95).unwrap()
+        }))
+        .unwrap();
+        let node = HlodNode::new(HlodLevel::Cell256, [0, 0]).unwrap();
+        let bounds = Bounds {
+            min: [0.; 3],
+            max: [32.; 3],
+        };
+        let wants = |distance, was_regional| {
+            regional_color_wants(node, bounds, [-distance, 0., 0.], bands, was_regional)
+        };
+
+        assert!(!wants(619.0, false));
+        assert!(!wants(1250.0, false));
+        assert!(wants(1250.0, true));
+        assert!(wants(1340.0, false));
+        assert!(!wants(1200.0, true));
+    }
 
     #[test]
     fn rolling_window_keeps_absent_receipts_and_rejects_an_edited_slab() {

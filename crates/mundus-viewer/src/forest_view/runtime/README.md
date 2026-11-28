@@ -71,6 +71,10 @@ application adopts the renderer receipt before the next demand update. An
 unverified transition uses the ordinary stock handover.
 Only main-eye deferred color and its represented prepass phases participate in
 the compact cut. Shadow and reflection views keep their own eligibility.
+The merged regional color representation has a separate near edge. Its cook
+sampling pitch and the authored coarsest enter and exit distances define that
+edge at each tier. Approaching a stand therefore keeps or restores per-tree
+coverage where the merged crown surface would be visibly too coarse.
 
 - [driver.rs](driver.rs) attaches current roots, manages eye owners, and joins game-world selection with render-world submission.
 - [canonical.rs](canonical.rs) assigns stable canonical slab row addresses for a complete current root.
