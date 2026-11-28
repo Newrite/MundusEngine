@@ -56,7 +56,8 @@ use crate::{
     forest_discovery::dispatch::{DirectionalForestProgress, DirectionalForestViews},
     forest_spatial::{ForestSpatialIndex, ForestTierScope},
     forest_tier_startup::{
-        CurrentForestTiers, ForestTierStartup, ForestTierWindow, visual::VisualForestProducts,
+        CurrentForestTiers, ForestTierPublication, ForestTierStartup, ForestTierWindow,
+        visual::VisualForestProducts,
     },
     geometry::MeshStream,
     render::MainEye,
@@ -124,6 +125,7 @@ pub(super) struct Driver {
     scope: Option<ForestTierScope>,
     eyes: [EyeRoots; 2],
     canonical: BTreeMap<HlodNode, Arc<CanonicalRoot>>,
+    canonical_window: CanonicalWindow,
     models: Models,
     directional_policy: Option<DirectionalForestHlod>,
     directional: directional::Directional,
@@ -141,6 +143,32 @@ struct EditorRoots {
     roster: Option<(Entity, u64)>,
     nodes: Vec<(HlodNode, Bounds)>,
     bands: Option<HlodDistanceBands>,
+}
+
+#[derive(Default)]
+struct CanonicalWindow {
+    admitted: Option<ForestTierPublication>,
+    early: Option<ForestTierPublication>,
+    roots: Arc<BTreeSet<HlodNode>>,
+}
+
+impl CanonicalWindow {
+    fn matches(
+        &self,
+        admitted: Option<&ForestTierWindow>,
+        early: Option<&ForestTierWindow>,
+    ) -> bool {
+        fn same(a: Option<&ForestTierWindow>, b: Option<&ForestTierPublication>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => a.matches_publication(b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        (admitted.is_some() || early.is_some())
+            && same(admitted, self.admitted.as_ref())
+            && same(early, self.early.as_ref())
+    }
 }
 
 impl Driver {
@@ -216,6 +244,7 @@ impl CameraView<'_> {
 struct Root {
     key: StaticMeshCutScope,
     canonical: Option<Arc<CanonicalRoot>>,
+    settled_frontier: Option<SettledFrontier>,
     incoming: Option<Arc<ForestFrontier<PreparedMember>>>,
     prepared: Option<Arc<PreparedCut>>,
     near_stock: bool,
@@ -229,6 +258,32 @@ struct Root {
     declared_stock: Arc<BTreeSet<Entity>>,
     refused_grazing: Option<grazing::CameraStamp>,
     clipped_aliases: bool,
+}
+
+/// A held game eye can replay requests when selection had no unresolved
+/// drawable candidates. The live packet and its backing still go through
+/// refresh_eye and render extraction.
+struct SettledFrontier {
+    raster: grazing::CameraStamp,
+    bands: HlodDistanceBands,
+    canonical: Weak<CanonicalRoot>,
+    installed: Option<Weak<Attachment>>,
+    grazing: bool,
+    demand: Box<[(ForestPreparationIntent, HlodNode)]>,
+}
+
+impl SettledFrontier {
+    fn matches(&self, other: &Self) -> bool {
+        self.raster == other.raster
+            && self.bands == other.bands
+            && self.canonical.ptr_eq(&other.canonical)
+            && self.grazing == other.grazing
+            && match (&self.installed, &other.installed) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.ptr_eq(b),
+                _ => false,
+            }
+    }
 }
 
 struct Attachment {
@@ -632,6 +687,7 @@ fn update(
         input.visual.retain_scope(scope);
         driver.directional = directional::Directional::default();
         driver.canonical.clear();
+        driver.canonical_window = CanonicalWindow::default();
         driver.models.retain(
             &BTreeSet::new(),
             &input.geometry,
@@ -669,6 +725,7 @@ fn update(
     if !has_game_window {
         driver.directional = directional::Directional::default();
         driver.directional_source_slabs.clear();
+        driver.canonical_window = CanonicalWindow::default();
     }
     let space = input.pilot.space.as_str();
     let layers = input.stream.layers(space);
@@ -755,6 +812,8 @@ fn update(
     }
     for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
         let Some(current) = view else { continue };
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.forest.refresh_eye").entered();
         refresh_eye(
             eye,
             current,
@@ -786,15 +845,24 @@ fn update(
         input.editor.as_deref().zip(editor_room),
         &input.stream,
         |roots, early_roots, tiers| {
-            let visible: BTreeSet<_> = roots
-                .iter()
-                .chain(early_roots)
-                .copied()
-                .map(stable_root)
-                .collect();
             if tiers.space != space {
                 return;
             }
+            let same_window = driver
+                .canonical_window
+                .matches(next_window.as_ref(), early_window.as_ref());
+            let visible = if same_window {
+                driver.canonical_window.roots.clone()
+            } else {
+                Arc::new(
+                    roots
+                        .iter()
+                        .chain(early_roots)
+                        .copied()
+                        .map(stable_root)
+                        .collect::<BTreeSet<_>>(),
+                )
+            };
             let mut directional_views = driver
                 .directional_policy
                 .zip(shadow_views.as_deref())
@@ -804,10 +872,17 @@ fn update(
                 .as_mut()
                 .is_some_and(|(_, views)| views.peek().is_some());
             if has_directional {
-                shadow_roots.extend(&visible);
+                shadow_roots.extend(visible.iter());
             }
             if has_directional || views.iter().any(Option::is_some) {
-                for &node in &visible {
+                #[cfg(feature = "tracy")]
+                let _zone = info_span!("streaming.forest.canonical_roots").entered();
+                for &node in visible.iter() {
+                    // The admitted windows are immutable. A root pruned while
+                    // its consumers were inactive still needs to be rebuilt.
+                    if same_window && driver.canonical.contains_key(&node) {
+                        continue;
+                    }
                     if CanonicalRoot::refresh(
                         &mut driver.canonical,
                         node,
@@ -837,9 +912,18 @@ fn update(
                         );
                     }
                 }
+                if has_game_window && !same_window {
+                    driver.canonical_window = CanonicalWindow {
+                        admitted: next_window.as_ref().map(ForestTierWindow::publication),
+                        early: early_window.as_ref().map(ForestTierWindow::publication),
+                        roots: visible.clone(),
+                    };
+                }
             }
             for (index, (eye, view)) in driver.eyes.iter_mut().zip(&mut views).enumerate() {
                 let Some(view) = view else { continue };
+                #[cfg(feature = "tracy")]
+                let _zone = info_span!("streaming.forest.select_eye").entered();
                 eye.resolve(&visible, &driver.canonical, &mut driver.generation);
                 select_eye(
                     eye,
@@ -850,6 +934,7 @@ fn update(
                     &bindings,
                     &mut driver.models,
                     (index == 0).then_some((&*input.visual, &tiers)),
+                    has_game_window && index == 0,
                     frame,
                     &mut demand[index],
                     &mut commands,
@@ -1109,6 +1194,7 @@ impl EyeRoots {
                     entry.insert(Root {
                         key,
                         canonical: None,
+                        settled_frontier: None,
                         incoming: None,
                         prepared: None,
                         near_stock: false,
@@ -1456,6 +1542,7 @@ fn select_eye(
     bindings: &ResidentBindings<'_>,
     models: &mut Models,
     visual: Option<(&VisualForestProducts, &CurrentForestTiers<'_>)>,
+    reuse_settled: bool,
     frame: u32,
     demand: &mut Vec<(ForestPreparationIntent, HlodNode)>,
     commands: &mut Commands,
@@ -1475,6 +1562,7 @@ fn select_eye(
                     .request_regional_successor(root.key, intent)
             }
         {
+            root.settled_frontier = None;
             continue;
         }
         let Some((footprint, basis)) = root
@@ -1488,6 +1576,41 @@ fn select_eye(
             root.refused_grazing = None;
         }
         let allow_grazing = view.stationary && root.refused_grazing.is_none();
+        let settled = view.raster.and_then(|raster| {
+            (reuse_settled
+                && view.stationary
+                && root.preview.is_none()
+                && root.successor.is_none()
+                && root.prepared.is_none()
+                && root.distance_frontier.is_none()
+                && root.installed.as_ref().is_none_or(|installed| {
+                    installed.authoritative
+                        && installed
+                            .pending
+                            .cut()
+                            .models()
+                            .iter()
+                            .all(|model| model.regional_product().is_some())
+                }))
+            .then(|| SettledFrontier {
+                raster,
+                bands: *bands,
+                canonical: Arc::downgrade(root.canonical.as_ref().unwrap()),
+                installed: root.installed.as_ref().map(Arc::downgrade),
+                grazing: allow_grazing,
+                demand: Box::default(),
+            })
+        });
+        let previous_settled = root.settled_frontier.take();
+        if let Some(previous) = previous_settled
+            && settled
+                .as_ref()
+                .is_some_and(|stamp| previous.matches(stamp))
+        {
+            demand.extend_from_slice(&previous.demand);
+            root.settled_frontier = Some(previous);
+            continue;
+        }
         // Use the nominated representation for distance hysteresis while the
         // incumbent still owns physical submission. The solver may retain a
         // current complete target when a different frontier is still warming.
@@ -1530,6 +1653,7 @@ fn select_eye(
             let plan = tiers.plans.get(&node)?;
             products.ready_for(plan)
         };
+        let mut needs_proxy = false;
         let choice = footprint.select_with_ordinary(
             view.camera,
             view.position.to_array(),
@@ -1550,6 +1674,7 @@ fn select_eye(
                 let token = match member.kind {
                     ForestFrontierKind::Source => PreparedMember::Source,
                     ForestFrontierKind::Proxy => {
+                        needs_proxy = true;
                         if let Some((products, tiers)) = visual
                             && let Some(plan) = tiers.plans.get(&member.node)
                             && products.ready_for(plan).is_some()
@@ -1592,6 +1717,7 @@ fn select_eye(
             );
             continue;
         };
+        let first_request = demand.len();
         demand.extend(
             choice
                 .demand
@@ -1610,6 +1736,24 @@ fn select_eye(
                 })
                 .map(|item| (item.intent, item.node)),
         );
+        if let Some(mut settled) = settled
+            && !needs_proxy
+            && match &choice.decision {
+                ForestFrontierDecision::Retain => root.installed.is_some(),
+                ForestFrontierDecision::Apply(next) => {
+                    root.installed.is_none()
+                        && previous.is_none()
+                        && next.entries().iter().all(|entry| {
+                            !matches!(entry, ForestFrontierEntry::Drawable(draw)
+                                if draw.member.kind == ForestFrontierKind::Proxy)
+                        })
+                }
+                ForestFrontierDecision::Unavailable => false,
+            }
+        {
+            settled.demand = demand[first_request..].into();
+            root.settled_frontier = Some(settled);
+        }
         if let Some(staged) = &root.successor {
             let cut = view.cut.as_mut().unwrap();
             let selected = match &choice.decision {

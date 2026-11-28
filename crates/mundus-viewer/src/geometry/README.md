@@ -21,6 +21,8 @@ revision. Initial, exact and skipped revisions rebuild from the full aggregate.
 Demand changes, mesh publication, withdrawal and authored mesh edits refresh
 only the affected slot signatures. Warm page binding resolves these changes
 through current section dependencies and maintains detail offers across updates.
+Ordinary mesh scheduling revisits slots with incomplete demand and held requests
+while shadow and main-detail work continue under their own demand.
 When shared bindings invalidate a scoped forest standby late in the update,
 the released main pages restore ordinary bindings before extraction and
 replace their detail offers. Reflection demand can recover independently.

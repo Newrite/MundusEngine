@@ -1563,8 +1563,8 @@ fn both_jobs_remain_stale_after_request_returns_until_real_release() {
     }
     stream.demands = demands;
     stream.poll_jobs(&mut images, None).unwrap();
-    assert!(stream.uploads.values().next().unwrap().stale);
-    assert!(stream.reads.values().next().unwrap().stale);
+    assert!(stream.uploads.values().next().unwrap().stale.is_some());
+    assert!(stream.reads.values().next().unwrap().stale.is_some());
     assert_eq!(stream.reserved(), 168);
     unblock.send(()).unwrap();
     await_read(&stream);
@@ -1584,6 +1584,68 @@ fn both_jobs_remain_stale_after_request_returns_until_real_release() {
     assert!(stream.released(0));
     assert!(stream.settled());
     assert_eq!(stream.reserved(), 0);
+}
+
+fn packed_upload_fixture() -> (tempfile::TempDir, TextureStream, Assets<Image>) {
+    let (_source, mut textures) = scheduler(false, 512, &[2]);
+    let pack = tempfile::tempdir().unwrap();
+    mundus_vfs::publish(&textures.vfs, pack.path()).unwrap();
+    textures.vfs = Arc::new(Vfs::new(vec![
+        mundus_vfs::Mount::packed(pack.path()).unwrap(),
+    ]));
+    let (account, _) = crate::memory::install(&mut App::new(), Default::default());
+    let mut textures = textures.with_memory(account);
+    let mut images = Assets::default();
+    confirm_next_texture(&mut textures, &mut images);
+    textures.demands.get_mut(&0).unwrap().main = Some(0);
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images, None).unwrap();
+    (pack, textures, images)
+}
+
+#[test]
+fn confirmed_refinement_reuses_its_lease_after_demand_returns_during_upload() {
+    let (_pack, mut textures, mut images) = packed_upload_fixture();
+    let incumbent = textures.confirmed_tail(0).unwrap();
+    textures.demands.get_mut(&0).unwrap().main = Some(2);
+    textures.poll_jobs(&mut images, None).unwrap();
+
+    textures.demands.get_mut(&0).unwrap().main = Some(0);
+    observe_upload(&mut textures);
+    let upload = &textures.uploads[&0].stage;
+    let expected = (upload.image.id(), upload.confirmed.unwrap(), 0);
+    let reserved = textures.reserved();
+    textures.poll_jobs(&mut images, None).unwrap();
+    assert_eq!(textures.confirmed_tail(0), Some(incumbent));
+    assert!(textures.retired.is_empty());
+
+    textures.promote_reusable();
+    textures.schedule();
+    assert_eq!(textures.confirmed_tail(0), Some(expected));
+    assert_eq!(textures.reserved(), reserved);
+    assert!(textures.reads.is_empty() && textures.uploads.is_empty());
+}
+
+#[test]
+fn a_modified_or_withdrawn_pending_tail_cannot_enter_standby() {
+    for modified in [true, false] {
+        let (_pack, mut textures, mut images) = packed_upload_fixture();
+        let demand = textures.demands.remove(&0).unwrap();
+        textures.poll_jobs(&mut images, None).unwrap();
+        let image = textures.uploads[&0].stage.image.id();
+        if modified {
+            textures.taint_authored_image(image);
+        } else {
+            textures.discard_unused(0);
+        }
+
+        textures.demands.insert(0, demand);
+        observe_upload(&mut textures);
+        textures.poll_jobs(&mut images, None).unwrap();
+        assert_eq!(textures.retired[0].image, image);
+        assert!(!textures.standby.contains(0, 0));
+    }
 }
 
 #[test]
@@ -1633,7 +1695,7 @@ fn portal_can_progress_while_a_sufficient_first_tail_awaits_confirmation() {
         if change_demand {
             stream.demands.get_mut(&0).unwrap().main = Some(1);
             stream.poll_jobs(&mut images, None).unwrap();
-            assert!(!stream.uploads.values().next().unwrap().stale);
+            assert!(stream.uploads.values().next().unwrap().stale.is_none());
         } else {
             assert_eq!(stream.uploads.values().next().unwrap().tier.mip, 1);
         }

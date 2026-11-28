@@ -126,6 +126,8 @@ impl Directional {
         policy: DirectionalForestHlod,
         input: &Inputs<'_>,
     ) -> Demand {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.forest.directional_selection").entered();
         let mut demand = Demand::default();
         let mut cuts = BTreeMap::new();
         let mut incumbents = BTreeMap::new();

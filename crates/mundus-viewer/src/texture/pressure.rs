@@ -5,7 +5,7 @@ use std::{
 
 use super::{
     Admission, AdmissionLimits, Allocation, Demand, Entity, Image, MIN_TERMINAL_BYTES,
-    StagingPurpose, TextureStream,
+    StagingPurpose, StaleReason, TextureStream,
 };
 use bevy::asset::AssetId;
 use mundus_world::TextureLayout;
@@ -27,9 +27,25 @@ impl PressureReplacement {
         demand: Option<&Demand>,
         old: Option<&Allocation>,
     ) -> bool {
-        room == self.room
-            && demand.is_some_and(|d| d.main.is_some() == self.main)
-            && old.is_some_and(|a| a.image.id() == self.incumbent && a.authored_bytes_current)
+        self.stale_reason(room, demand, old).is_none()
+    }
+
+    pub(super) fn stale_reason(
+        self,
+        room: Option<(Entity, u64)>,
+        demand: Option<&Demand>,
+        old: Option<&Allocation>,
+    ) -> Option<StaleReason> {
+        if room != self.room {
+            return Some(StaleReason::ReplacementRoomChanged);
+        }
+        if demand.is_none_or(|d| d.main.is_some() != self.main) {
+            return Some(StaleReason::ReplacementRoleChanged);
+        }
+        let Some(old) = old.filter(|a| a.image.id() == self.incumbent) else {
+            return Some(StaleReason::ReplacementIncumbentChanged);
+        };
+        (!old.authored_bytes_current).then_some(StaleReason::ReplacementBytesChanged)
     }
 }
 

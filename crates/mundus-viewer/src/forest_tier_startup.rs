@@ -33,7 +33,8 @@ mod requests;
 pub(crate) mod visual;
 use requests::Requests;
 pub(crate) use requests::{
-    ForestTierIntent, ForestTierRequest, ForestTierRequestScope, ForestTierWindow,
+    ForestTierIntent, ForestTierPublication, ForestTierRequest, ForestTierRequestScope,
+    ForestTierWindow,
 };
 
 #[derive(Resource)]

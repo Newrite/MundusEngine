@@ -65,6 +65,44 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
 }
 
 #[test]
+fn visible_work_tracks_demand_publication_fallback_and_withdrawal() {
+    let mut stream = stream();
+    let mut meshes = Assets::default();
+    let mut demand = PlacementDemand::default();
+    demand.meshes.entry(0).or_default().main = Some(0);
+    stream.collect_if_changed(&demand).unwrap();
+    assert_eq!(stream.unmatched_visible_slots, BTreeSet::from([0]));
+
+    stream.confirm_test_lod(&mut meshes, 0, 2);
+    assert!(stream.unmatched_visible_slots.is_empty());
+
+    demand.aggregate_revision += 1;
+    demand.meshes.entry(0).or_default().main = Some(u32::MAX);
+    stream.collect_if_changed(&demand).unwrap();
+    assert_eq!(stream.unmatched_visible_slots, BTreeSet::from([0]));
+    stream.confirm_test_lod(&mut meshes, 0, 0);
+    assert!(stream.unmatched_visible_slots.is_empty());
+
+    stream.fall_back(Tier { slot: 0, level: 0 });
+    assert_eq!(stream.unmatched_visible_slots, BTreeSet::from([0]));
+    stream.confirm_test_lod(&mut meshes, 0, 0);
+    demand.aggregate_revision += 1;
+    demand.meshes.entry(0).or_default().main = Some(0);
+    stream.collect_if_changed(&demand).unwrap();
+    stream.reconcile_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
+    assert_eq!(stream.selected(0).unwrap().0.level, 2);
+    assert!(stream.unmatched_visible_slots.is_empty());
+
+    demand.aggregate_revision += 1;
+    demand.meshes.clear();
+    stream.collect_if_changed(&demand).unwrap();
+    assert_eq!(stream.unmatched_visible_slots, BTreeSet::from([0]));
+    stream.reconcile_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
+    assert!(stream.live.is_empty());
+    assert!(stream.unmatched_visible_slots.is_empty());
+}
+
+#[test]
 fn binding_wakeups_mark_changed_demand_even_before_backing_changes() {
     let mut stream = stream();
     let mut projected = PlacementDemand::default();
@@ -330,11 +368,27 @@ impl MeshStream {
         )
     }
 
+    fn refresh_fixture_visible_work(&mut self) {
+        // Older fixtures set the demand map or seed live tiers directly.
+        let slots: BTreeSet<_> = self
+            .demand
+            .keys()
+            .copied()
+            .chain(self.live.keys().map(|tier| tier.slot))
+            .chain(self.unmatched_visible_slots.iter().copied())
+            .collect();
+        for slot in slots {
+            self.refresh_visible_work(slot);
+        }
+    }
+
     pub(super) fn reconcile(&mut self) {
+        self.refresh_fixture_visible_work();
         self.reconcile_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
     }
 
     pub(super) fn schedule(&mut self) {
+        self.refresh_fixture_visible_work();
         self.schedule_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
     }
 
@@ -653,6 +707,7 @@ fn exact_and_intermediate_ready_swaps_share_time_and_resume_with_the_same_handle
         d.main = Some(usize::from(slot == 0));
         s.retained_dirty.insert(slot);
     }
+    s.refresh_fixture_visible_work();
     for advanced in [2, 4] {
         let mut now = Instant::now();
         let mut budget = FrameBudget::new(Duration::from_micros(1_000), || {
@@ -699,6 +754,7 @@ fn deferred_exact_swaps_leave_free_capacity_available_to_cold_coarse() {
         s.demand.get_mut(&slot).unwrap().main = Some(1);
         s.retained_dirty.insert(slot);
     }
+    s.refresh_fixture_visible_work();
     let mut now = Instant::now();
     let mut budget = FrameBudget::new(Duration::from_micros(1), || {
         now += Duration::from_micros(2);

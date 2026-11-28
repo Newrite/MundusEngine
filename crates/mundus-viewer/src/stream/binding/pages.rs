@@ -1,6 +1,7 @@
 use super::{BindingWakeups, PlacementDemand, PlacementDraws, TextureView};
 use crate::stream::{
     demand::ForestDemandCut,
+    motion_deadlines::MotionDeadlines,
     placement_pages::{PageDraws, PageRoom},
 };
 use bevy::prelude::*;
@@ -13,17 +14,18 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 const TRANSLATION_UNITS: f64 = 4096.0;
 const ROTATION_UNITS: f64 = 1_000_000.0;
 
-#[derive(Default)]
-struct MotionDeadlines {
-    travelled: u64,
-    due: BTreeSet<(u64, PlacementPageId)>,
+pub(super) struct BindingDeadlines {
+    translation: MotionDeadlines<PlacementPageId>,
+    rotation: MotionDeadlines<PlacementPageId>,
 }
 
-#[derive(Default)]
-pub(super) struct BindingDeadlines {
-    translation: MotionDeadlines,
-    rotation: MotionDeadlines,
-    pages: HashMap<PlacementPageId, (u64, u64)>,
+impl Default for BindingDeadlines {
+    fn default() -> Self {
+        Self {
+            translation: MotionDeadlines::new(TRANSLATION_UNITS),
+            rotation: MotionDeadlines::new(ROTATION_UNITS),
+        }
+    }
 }
 
 impl BindingDeadlines {
@@ -33,50 +35,22 @@ impl BindingDeadlines {
         chord: f64,
         work: &mut BTreeSet<PlacementPageId>,
     ) {
-        self.translation.travelled = self
-            .translation
-            .travelled
-            .saturating_add((distance * TRANSLATION_UNITS).ceil() as u64);
-        self.rotation.travelled = self
-            .rotation
-            .travelled
-            .saturating_add((chord * ROTATION_UNITS).ceil() as u64);
-        for axis in [&mut self.translation, &mut self.rotation] {
-            while let Some(&(deadline, id)) = axis.due.first() {
-                if deadline > axis.travelled {
-                    break;
-                }
-                axis.due.pop_first();
-                work.insert(id);
-            }
-        }
-        if self.translation.travelled == u64::MAX || self.rotation.travelled == u64::MAX {
-            work.extend(self.pages.keys().copied());
-            *self = Self::default();
-        }
+        self.translation.advance(distance, work);
+        self.rotation.advance(chord, work);
     }
 
     pub(super) fn schedule(&mut self, id: PlacementPageId, remaining: Option<(f64, f64)>) {
-        self.remove(id);
         if let Some((distance, angle)) = remaining {
-            // A zero margin is safe until the next nonzero movement.
-            let until = |axis: &MotionDeadlines, remaining: f64, units: f64| {
-                axis.travelled
-                    .saturating_add(((remaining * units).floor() as u64).max(1))
-            };
-            let translation = until(&self.translation, distance, TRANSLATION_UNITS);
-            let rotation = until(&self.rotation, angle, ROTATION_UNITS);
-            self.translation.due.insert((translation, id));
-            self.rotation.due.insert((rotation, id));
-            self.pages.insert(id, (translation, rotation));
+            self.translation.schedule(id, distance);
+            self.rotation.schedule(id, angle);
+        } else {
+            self.remove(id);
         }
     }
 
     pub(super) fn remove(&mut self, id: PlacementPageId) {
-        if let Some((translation, rotation)) = self.pages.remove(&id) {
-            self.translation.due.remove(&(translation, id));
-            self.rotation.due.remove(&(rotation, id));
-        }
+        self.translation.remove(id);
+        self.rotation.remove(id);
     }
 }
 

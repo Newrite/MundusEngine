@@ -81,6 +81,7 @@ mod deferred;
 pub(crate) use deferred::DeferredReadiness;
 mod draw_lod;
 mod lod_materials;
+mod motion_deadlines;
 pub(crate) use lod_materials::lod_material_profile_ids;
 use lod_materials::{MaterialLodDraw, MaterialProfile};
 pub(crate) mod material_textures;
@@ -540,6 +541,7 @@ struct MeshGroup {
     main_detail_savings: u64,
     main_visual: Option<MainVisualLods>,
     main_view_revision: Option<u64>,
+    radial_binding: Option<binding::RadialBinding>,
     forest_residual_only: bool,
     forest_singletons: Option<Box<ForestSingletonLods>>,
     // Placements using the shared handle. Each spatial batch owns its member list.
@@ -564,6 +566,14 @@ struct BindingWork {
     heading_groups: usize,
     hidden_color_groups: usize,
     radial_color_groups: usize,
+    radial_threshold_groups: usize,
+    radial_threshold_forest_groups: usize,
+    radial_threshold_material_groups: usize,
+    radial_threshold_singleton_groups: usize,
+    radial_threshold_early_groups: usize,
+    radial_threshold_reused_groups: usize,
+    radial_threshold_reused_draws: usize,
+    radial_threshold_scanned_draws: usize,
     color_selections: usize,
     material_draws: usize,
     spatial_lod_groups: usize,
@@ -705,6 +715,7 @@ pub struct Stream {
     /// Changes when the placement inputs visible to demand are published or removed.
     placement_revision: u64,
     placement_demand_additions: Vec<(String, mundus_world::PlacementPageId)>,
+    placement_demand_changes: demand::PageChanges,
     failed: HashMap<String, u64>,
     edit_epoch: u64,
     pub(crate) terrain_changes: BTreeMap<String, TerrainChanges>,
@@ -987,6 +998,7 @@ impl Stream {
             retiring_skins: default(),
             placement_revision: 0,
             placement_demand_additions: Vec::new(),
+            placement_demand_changes: default(),
             failed: HashMap::new(),
             edit_epoch: 0,
             terrain_changes: BTreeMap::new(),
@@ -1428,10 +1440,12 @@ impl Stream {
             for (id, page) in &mut pages.resident {
                 let residual = page.assign(view, reactivated).then_some(&page.draws);
                 let donor = page.donor.as_mut().and_then(|section| {
-                    section
-                        .preparation
-                        .assign(view, reactivated)
-                        .then_some(&section.draws)
+                    let was_ready = section.preparation.ready();
+                    let assigned = section.preparation.assign(view, reactivated);
+                    if was_ready != section.preparation.ready() {
+                        self.placement_demand_changes.section_changed(room.root, *id);
+                    }
+                    assigned.then_some(&section.draws)
                 });
                 for draws in residual.into_iter().chain(donor) {
                     pages.spatial.changed(*id);
@@ -1958,7 +1972,9 @@ impl Stream {
                     for (draws, preparation) in page.sections_mut() {
                         // Staged donors prepare their own backing while the regional
                         // representation continues supplying main color.
-                        let can_project = draws.root == residual_root || preparation.ready();
+                        let donor = draws.root != residual_root;
+                        let was_ready = preparation.ready();
+                        let can_project = !donor || was_ready;
                         let residual = forest
                             .as_ref()
                             .filter(|_| can_project && projected.is_main_space(name))
@@ -1984,6 +2000,9 @@ impl Stream {
                             trace_counts,
                             &mut visits,
                         )?;
+                        if donor && was_ready != preparation.ready() {
+                            self.placement_demand_changes.section_changed(room.root, id);
+                        }
                         if report_work {
                             let changed = draws.mesh_binding_revision - before_bindings;
                             draw_sets += usize::from(visited);
@@ -2040,6 +2059,14 @@ impl Stream {
                 heading_groups,
                 hidden_color_groups,
                 radial_color_groups,
+                radial_threshold_groups,
+                radial_threshold_forest_groups,
+                radial_threshold_material_groups,
+                radial_threshold_singleton_groups,
+                radial_threshold_early_groups,
+                radial_threshold_reused_groups,
+                radial_threshold_reused_draws,
+                radial_threshold_scanned_draws,
                 color_selections: changed_color_lods,
                 material_draws,
                 spatial_lod_groups,
@@ -2056,6 +2083,10 @@ impl Stream {
                 geometry_frame = geometry.frame(), slot_snapshots, indexed, visited_pages,
                 candidate_draw_sets = draw_sets + skipped_draw_sets, draw_sets, skipped_draw_sets,
                 groups, heading_groups, hidden_color_groups, radial_color_groups, changed_draw_sets,
+                radial_threshold_groups, radial_threshold_forest_groups,
+                radial_threshold_material_groups, radial_threshold_singleton_groups,
+                radial_threshold_early_groups,
+                radial_threshold_reused_groups, radial_threshold_reused_draws, radial_threshold_scanned_draws,
                 changed_bindings, changed_color_lods, detail_offers,
                 binding_us = started.elapsed().as_micros() as u64,
                 draw_sets_us = draw_sets_elapsed.unwrap_or_default().as_micros() as u64,
@@ -2128,6 +2159,7 @@ impl Stream {
             let Some(page) = pages.resident.get_mut(&id) else {
                 continue;
             };
+            let residual_root = page.draws.root;
             for (draws, preparation) in page.sections_mut() {
                 if draws.forest_projection.is_none() {
                     continue;
@@ -2136,6 +2168,7 @@ impl Stream {
                 let residual = forest
                     .as_ref()
                     .and_then(|cut| cut.page_binding(id, draws.root));
+                let was_ready = preparation.ready();
                 rebound += usize::from(bind_draw_geometry(
                     name,
                     draws,
@@ -2155,6 +2188,9 @@ impl Stream {
                     trace_visits,
                     &mut visits,
                 )?);
+                if draws.root != residual_root && was_ready != preparation.ready() {
+                    self.placement_demand_changes.section_changed(owner, id);
+                }
                 if let Some(receipt) = projected.trace_page(
                     forest_projection::ForestProjectionPass::Main,
                     id,
@@ -2694,11 +2730,13 @@ fn bind_draw_geometry(
     let separate_main_color =
         separate_main_color && main_space && room.static_draws.deferred && color_lods.is_some();
     let sampled_page = preparation.ready() && main_space && wakeups.is_some();
+    let binding_inputs_changed =
+        sampled_page && wakeups.is_some_and(|wakeups| wakeups.changed(room));
     let reuse = if sampled_page && !coverage_changed {
         room.motion_binding
             .as_ref()
             .and_then(|sample| sample.reuse(room, projected, shadows, separate_main_color))
-            .filter(|_| wakeups.is_some_and(|wakeups| !wakeups.changed(room)))
+            .filter(|_| !binding_inputs_changed)
     } else {
         None
     };
@@ -2761,12 +2799,40 @@ fn bind_draw_geometry(
         (sampled.is_some() && !heading_only && residual.is_none() && radial_color_enabled())
             .then(|| projected.main_color_radial_demand())
             .flatten();
+    let radial_thresholds = radial_color.is_some() && binding::radial_thresholds_enabled();
+    let retained_radial_view = radial_color.as_ref().zip(wakeups).filter(|_| {
+        radial_thresholds && separate_main_color && !coverage_changed && !binding_inputs_changed
+    });
+    let source_revision = room.projection_revision;
+    let mut radial_pixel_limits = Vec::new();
     let mut color_bounds: Option<[Vec3; 2]> = None;
     let mut bind_group = |slot,
                           group: &mut MeshGroup|
      -> io::Result<Option<binding::HeadingGroup>> {
         work.groups += 1;
         work.heading_groups += usize::from(heading_only);
+        if let Some((radial, wakeups)) = retained_radial_view
+            && group.separate_main_color
+            && !group.forest_residual_only
+            && group.bound.is_some()
+            && let Some(sample) = &group.radial_binding
+            && sample.slot_is_current(wakeups, slot)
+            && sample.reusable(radial, motion.0, source_revision, shadows)
+        {
+            work.radial_color_groups += 1;
+            work.radial_threshold_groups += 1;
+            work.radial_threshold_forest_groups += usize::from(sample.forest);
+            work.radial_threshold_early_groups += 1;
+            work.radial_threshold_reused_groups += 1;
+            work.radial_threshold_reused_draws += group.spatial_count;
+            if let Some(middle) = group.main_detail
+                && group.main_detail_savings > 0
+            {
+                room.detail_offers
+                    .push((slot, middle.tier, group.main_detail_savings));
+            }
+            return Ok(None);
+        }
         let color_ownership_changed = group.separate_main_color != separate_main_color;
         group.separate_main_color = separate_main_color;
         if coverage_changed {
@@ -2779,6 +2845,7 @@ fn bind_draw_geometry(
             .entry(slot)
             .or_insert_with(|| MeshSlotBinding::selected(geometry, slot))
         else {
+            group.radial_binding = None;
             return Ok(None);
         };
         let tier = binding.tier;
@@ -2789,6 +2856,10 @@ fn bind_draw_geometry(
         let residual_only = residual.is_some() && !shared;
         let mut heading_group = None;
         if !group.material_draws.is_empty() {
+            group.radial_binding = None;
+            if radial_thresholds && group.spatial_count != 0 {
+                work.radial_threshold_material_groups += 1;
+            }
             // Ready forest material batches select both stock and main color
             // from the same authored distance band. Heading can only affect
             // the placeholder fallback before the first binding is published.
@@ -3050,6 +3121,8 @@ fn bind_draw_geometry(
                     }));
             }
             if let Some(singletons) = &mut group.forest_singletons {
+                group.radial_binding = None;
+                work.radial_threshold_singleton_groups += usize::from(radial_thresholds);
                 let (visited, offer) = singletons.bind(
                     binding.lods(geometry, slot),
                     tier,
@@ -3113,7 +3186,34 @@ fn bind_draw_geometry(
             }
             let main_view_changed = main_visual.is_some()
                 && (group.main_view_revision != Some(projected.main_revision) || page_view_changed);
-            if radial_color.is_some()
+            let threshold_view = radial_color
+                .filter(|_| radial_thresholds)
+                .and_then(|radial| Some((radial, radial.threshold_window()?)));
+            work.radial_threshold_groups += usize::from(threshold_view.is_some());
+            work.radial_threshold_forest_groups +=
+                usize::from(threshold_view.is_some() && forest.is_some());
+            if threshold_view.is_none() {
+                group.radial_binding = None;
+            }
+            let retained_radial = threshold_view.is_some_and(|(radial, _)| {
+                !binding_inputs_changed
+                    && !coverage_changed
+                    && !shared_scope_changed
+                    && !color_ownership_changed
+                    && group.bound == Some(id)
+                    && group.available_meshes == available
+                    && group.retained_mesh == retained
+                    && group.main_detail == main_detail
+                    && group.main_visual == main_visual
+                    && group.radial_binding.as_ref().is_some_and(|sample| {
+                        !sample.slot_revision_changed(wakeups, slot)
+                            && sample.reusable(radial, motion.0, source_revision, shadows)
+                    })
+            });
+            if retained_radial {
+                work.radial_threshold_reused_groups += 1;
+                work.radial_threshold_reused_draws += group.spatial_count;
+            } else if radial_color.is_some()
                 || view_changed
                 || available != group.available_meshes
                 || retained != group.retained_mesh
@@ -3134,6 +3234,26 @@ fn bind_draw_geometry(
                 let draws = if residual_only { remaining } else { originals };
                 // The published roster already identifies entirely ordinary groups.
                 let check_material_draws = group.spatial_material_draws != 0;
+                let mut radial_binding = threshold_view.map(|(radial, window)| {
+                    geometry.radial_lod_pixel_limits(
+                        slot,
+                        choices,
+                        shadows,
+                        window,
+                        &mut radial_pixel_limits,
+                    );
+                    work.radial_threshold_scanned_draws += draws.len();
+                    let mut sample =
+                        binding::RadialBinding::new(*radial, motion.0, source_revision, shadows);
+                    sample.set_slot_revision(
+                        wakeups.and_then(|wakeups| {
+                            wakeups.radial_slot_revision(slot, tier, id, *selection)
+                        }),
+                        forest.is_some(),
+                    );
+                    sample
+                });
+                let forest_distances = forest.map(ForestDistanceBands::distances);
                 if work.timings.is_some() {
                     work.spatial_lod_groups += 1;
                     work.spatial_candidates += draws.len();
@@ -3185,7 +3305,21 @@ fn bind_draw_geometry(
                                     motion,
                                 )
                             },
-                            |radial| (true, radial.pixels(lod.bounds, lod.diameter, motion.0)),
+                            |radial| {
+                                let pixels = if let Some(sample) = &mut radial_binding {
+                                    let distance = radial.distance(lod.bounds);
+                                    sample.observe(
+                                        distance,
+                                        lod.diameter,
+                                        &radial_pixel_limits,
+                                        forest_distances,
+                                    );
+                                    radial.pixels_at_distance(distance, lod.diameter, motion.0)
+                                } else {
+                                    radial.pixels(lod.bounds, lod.diameter, motion.0)
+                                };
+                                (true, pixels)
+                            },
                         );
                         lod.main_forest_lod = forest.zip(main_eye).map_or(0, |(bands, eye)| {
                             bands.level_with_motion(eye, lod.bounds, motion.0)
@@ -3380,6 +3514,7 @@ fn bind_draw_geometry(
                 group.main_detail_savings = savings;
                 group.main_visual = main_visual;
                 group.main_view_revision = main_visual.map(|_| projected.main_revision);
+                group.radial_binding = radial_binding;
             }
             if let Some(middle) = main_detail
                 && group.main_detail_savings > 0
@@ -3920,6 +4055,7 @@ pub fn gpu_readiness(
             let Stream {
                 resident,
                 binding_pages,
+                placement_demand_changes,
                 ..
             } = &mut *stream;
             for (name, room) in resident {
@@ -3987,6 +4123,7 @@ pub fn gpu_readiness(
                         .flatten();
                     for (id, page) in &mut pages.resident {
                         let previous = page.preparation;
+                        let residual_root = page.draws.root;
                         for (draws, preparation) in page.sections_mut() {
                             if let Some(view) = preparation.check()
                                 && (if streaming_main == Some(view) {
@@ -4003,6 +4140,9 @@ pub fn gpu_readiness(
                                 *preparation = Preparation::Ready(view);
                                 pages.spatial.changed(*id);
                                 binding_pages.section_changed(room.root, *id);
+                                if draws.root != residual_root {
+                                    placement_demand_changes.section_changed(room.root, *id);
+                                }
                                 shadow_became_ready = true;
                                 for (entity, _, _) in draws.draws() {
                                     world.entity_mut(entity).remove::<(NoFrustumCulling, DirectionalShadowWarmup)>();

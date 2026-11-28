@@ -6,6 +6,11 @@
 
 The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e472a97`](https://github.com/bevyengine/bevy/tree/a0577b5c6a7b208719dd761c5c6a7a539e472a97). Each crate contains the package VCS metadata and upstream licenses.
 
+The PBR `bevy_core_pipeline::gbuffer_work=debug` census compares the prepared
+stock and selected color draw ranges against the counted indirect run key.
+It reports observed selection events and known model rows without changing
+asset admission or submission.
+
 | Crate | Local contract | Verification when changing the fork |
 | --- | --- | --- |
 | [Camera](bevy_camera) | Per-view candidates feed visibility for managed placements. An opted-in view keeps tagged resident batches in its roster across frustum changes while respecting layers, inherited visibility and coverage scopes. Standby candidates can return through stock culling. | Exercise main, portal and planar views with changing placement, coverage and camera visibility. |

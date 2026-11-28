@@ -110,6 +110,10 @@ pub(crate) struct ForestDistanceBands {
 }
 
 impl ForestDistanceBands {
+    pub(crate) fn distances(self) -> [f64; 2] {
+        [self.lod1_distance, self.lod2_distance]
+    }
+
     #[cfg(test)]
     fn level(self, eye: DVec3, bounds: [Vec3; 2]) -> u8 {
         self.level_with_motion(eye, bounds, 0.0)
@@ -131,7 +135,68 @@ impl ForestDistanceBands {
     }
 }
 
+fn lod_pixel_limit(error: f32, diameter: f32, window: u32) -> Option<u32> {
+    let fits = |pixels| error * pixels as f32 <= diameter;
+    if !fits(1) || fits(window) {
+        return None;
+    }
+    // Invert the original f32 predicate, including rounding at a pixel boundary.
+    let (mut fits_through, mut fails_from) = (1, window);
+    while fails_from - fits_through > 1 {
+        let pixels = fits_through + (fails_from - fits_through) / 2;
+        if fits(pixels) {
+            fits_through = pixels;
+        } else {
+            fails_from = pixels;
+        }
+    }
+    Some(fits_through)
+}
+
+#[cfg(test)]
+#[test]
+fn radial_pixel_limit_matches_the_original_rounded_predicate() {
+    assert_eq!(
+        lod_pixel_limit(1.0, 16_777_216.0, 16_777_220),
+        Some(16_777_217)
+    );
+    assert_eq!(lod_pixel_limit(2.0, 1.0, 10), None);
+    assert_eq!(lod_pixel_limit(1.0, 10.0, 10), None);
+}
+
 impl MeshStream {
+    pub(crate) fn radial_lod_pixel_limits(
+        &self,
+        slot: usize,
+        spatial: &SpatialLods,
+        shadows: bool,
+        window: u32,
+        limits: &mut Vec<u32>,
+    ) {
+        limits.clear();
+        // Authored tiers include optional middle detail even before it is ready.
+        // Its residency offer can change while the selected draw stays the same.
+        limits.extend(
+            self.index.meshes[slot]
+                .lods
+                .iter()
+                .filter_map(|lod| lod_pixel_limit(lod.error, spatial.diameter, window)),
+        );
+        if shadows && !spatial.independent_shadow_lod {
+            limits.extend(
+                spatial
+                    .levels
+                    .iter()
+                    .flatten()
+                    .filter_map(|&(_, _, error)| {
+                        lod_pixel_limit(error, spatial.diameter * 0.75, window)
+                    }),
+            );
+        }
+        limits.sort_unstable();
+        limits.dedup();
+    }
+
     pub(crate) fn has_binding_materials(&self, slot: usize) -> bool {
         self.main_detail.material_slots.contains(&slot)
     }

@@ -705,6 +705,7 @@ impl MeshStream {
             Some(_) => "downgrade",
         };
         self.note_current(tier.slot, event);
+        self.refresh_visible_work(tier.slot);
         self.refresh_standby_demand(tier.slot);
     }
 

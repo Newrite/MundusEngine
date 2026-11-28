@@ -19,6 +19,32 @@ use std::sync::{Arc, OnceLock};
 mod samples;
 use samples::DemandSamples;
 
+/// Draw section changes since the last demand update, by room generation.
+#[derive(Default)]
+pub(super) struct PageChanges {
+    rooms: HashMap<Entity, BTreeSet<PlacementPageId>>,
+    revisions: u64,
+}
+
+impl PageChanges {
+    pub(super) fn section_changed(&mut self, room: Entity, id: PlacementPageId) {
+        self.rooms.entry(room).or_default().insert(id);
+    }
+
+    fn clear(&mut self) {
+        self.rooms.clear();
+        self.revisions = 0;
+    }
+}
+
+impl Stream {
+    pub(super) fn placement_demand_page_changed(&mut self, room: Entity, id: PlacementPageId) {
+        self.placement_revision += 1;
+        self.placement_demand_changes.revisions += 1;
+        self.placement_demand_changes.section_changed(room, id);
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum ForestDemandCut {
     Legacy(ForestResidualProjection),
@@ -360,6 +386,11 @@ impl PlacementDemand {
         self.samples.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn sampled_visits(&self) -> usize {
+        self.samples.as_ref().unwrap().last_visited
+    }
+
     pub(crate) fn texture_refinements(&self) -> Option<&Arc<BTreeMap<usize, u32>>> {
         self.samples.as_ref().map(|_| &self.texture_refinements)
     }
@@ -645,10 +676,17 @@ impl PlacementDemand {
         let samples_available = sampled_room.is_some()
             && self.main_volume.is_some()
             && (mirror.is_none() || self.mirror_volume.is_some());
+        let sampled_owner = sampled_room
+            .filter(|_| samples_available)
+            .map(|room| room.root);
+        let sample_scope_changed = sampled_owner != self.samples.as_ref().map(DemandSamples::room);
+        let page_changes =
+            sampled_room.and_then(|room| stream.placement_demand_changes.rooms.get(&room.root));
         if !inputs_changed
             && !main_cut_changed
             && !reflected_cut_changed
-            && samples_available == self.samples.is_some()
+            && !sample_scope_changed
+            && (!samples_available || page_changes.is_none())
         {
             // Physical submission and standby receipts can refresh independently.
             self.forest = forest;
@@ -677,16 +715,19 @@ impl PlacementDemand {
         if let Some(room) = sampled_room
             && samples_available
         {
-            let entered = self.samples.is_none();
+            let entered = sample_scope_changed;
             let reuse = !entered
                 && !positions_changed
                 && placement_updates == 0
                 && !main_cut_changed
-                && !reflected_cut_changed;
-            let mut samples = self.samples.take().unwrap_or_else(|| {
+                && !reflected_cut_changed
+                && page_changes.is_none();
+            let mut samples = if entered {
                 self.reset_aggregate();
-                DemandSamples::default()
-            });
+                DemandSamples::new(room.root)
+            } else {
+                self.samples.take().expect("current sampled room")
+            };
             let radial = self.main_volume.as_ref().unwrap().radial_demand();
             let reflected_radial = self
                 .mirror_volume
@@ -717,13 +758,26 @@ impl PlacementDemand {
                 reflected,
             ];
             let changed = if reuse {
+                #[cfg(test)]
+                {
+                    samples.last_visited = 0;
+                }
                 debug!(target: "mundus_viewer::stream::demand_work", frame = self.application_frame,
                     draw_sets = 0, projected_draw_sets = 0, removed_draw_sets = 0,
                     groups = 0, exact_subjects = 0, changed_slots = 0,
                     meshes = self.meshes.len(), textures = self.textures.len(), reused = true, "placement demand updated");
                 false
             } else {
-                samples.collect(self, room, projections, entered || main_cut_changed)
+                let untracked_change = placement_updates != 0
+                    && placement_updates != stream.placement_demand_changes.revisions;
+                samples.collect(
+                    self,
+                    room,
+                    projections,
+                    page_changes,
+                    untracked_change,
+                    entered || main_cut_changed,
+                )
             };
             let mut refined = BTreeMap::new();
             samples.refine_textures(
@@ -1158,6 +1212,7 @@ pub(crate) fn update_placement_demand(
     if !stream.placement_demand_additions.is_empty() {
         stream.placement_demand_additions.clear();
     }
+    stream.placement_demand_changes.clear();
     if let Some(started) = started {
         debug!(target: "mundus_viewer::stream::demand_work", frame = frame.0,
             demand_us = started.elapsed().as_micros() as u64, "placement demand CPU");

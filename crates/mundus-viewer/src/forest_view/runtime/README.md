@@ -25,6 +25,13 @@ releasing a ready regional cut.
 The selected distance band keeps its hysteresis through transient renderer
 revalidation. A prepared regional draw can refresh unchanged material and
 mesh data after shared GPU storage is rebuilt, preserving coverage in that frame.
+The game driver reuses canonical root rosters across the same authenticated
+tier publications. A stationary main eye can replay a settled frontier's
+requests when no drawable candidate awaits preparation. Backing and packet
+withdrawal still run through the live ownership and extraction checks.
+The model bank republishes upper geometry demand when model membership,
+the directional lead, or its staging progress changes. A new geometry
+catalogue or another writer's publication also invalidates the snapshot.
 The next finer tier's exit distance limits coarse fallback on approach.
 Refinement requests ordinary stock while the incumbent still covers the view.
 An excessively coarse visible incumbent can release to ready stock while a

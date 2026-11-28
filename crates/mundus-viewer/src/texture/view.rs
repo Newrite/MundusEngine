@@ -295,6 +295,7 @@ pub(crate) struct CullingVolume {
 }
 
 /// Screen size estimate for streaming around an eye, independent of heading.
+#[derive(Clone, Copy)]
 pub(crate) struct RadialDemand {
     eye: DVec3,
     near: f64,
@@ -320,8 +321,30 @@ impl RadialDemand {
                 return 0;
             }
         }
-        let distance = (self.distance(bounds) - translation).max(self.near);
+        self.pixels_at_distance(self.distance(bounds), diameter, translation)
+    }
+
+    pub(crate) fn pixels_at_distance(&self, distance: f64, diameter: f64, translation: f64) -> u32 {
+        let distance = (distance - translation).max(self.near);
         ((self.focal * diameter / distance).ceil() as u32).clamp(1, self.window)
+    }
+
+    pub(crate) fn threshold_window(&self) -> Option<u32> {
+        (self.entrance.is_none() && self.near.is_finite() && self.near > 0.0 && self.window > 1)
+            .then_some(self.window)
+    }
+
+    pub(crate) fn threshold_distance(&self, diameter: f64, pixels: u32) -> Option<f64> {
+        debug_assert!(pixels > 0 && pixels < self.window);
+        let distance = self.focal * diameter / f64::from(pixels);
+        (distance >= self.near).then_some(distance)
+    }
+
+    pub(crate) fn threshold_motion_from(&self, anchor: &Self) -> Option<f64> {
+        (self.threshold_window() == Some(anchor.window)
+            && self.focal == anchor.focal
+            && self.near == anchor.near)
+            .then(|| self.eye.distance(anchor.eye))
     }
 }
 

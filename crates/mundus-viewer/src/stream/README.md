@@ -35,11 +35,12 @@ confirmed near coverage and the current render bindings.
   shared mesh and texture requests, with the current forest coverage cut.
   After initial coverage, [page demand samples](demand/samples.rs) estimate
   resource footprints using a centered perspective estimate from distance
-  and focal length. The estimate covers potential viewing directions within
-  a small translation neighborhood.
-  Page admission, removal, edits, and changes to forest coverage replace the
-  affected contributions to each resource maximum. Main and reflected views
-  retain separate neighborhoods. Expensive texture refinements use a sparse
+  and focal length. Each eye uses cumulative translation to wake pages whose
+  estimates may have left their valid neighborhoods. Admission, retirement,
+  edits, readiness, and forest coverage changes also wake affected pages.
+  Each section contributes to the corresponding view's resource maxima until
+  its sample changes or the section retires. A new view or an untracked source
+  revision reconciles the resident pages. Expensive texture refinements use a sparse
   list of sampled groups to resolve the live color footprint alongside a
   coarser heading-independent coverage request. Initial coverage, portals, overlapping
   rooms, and footprint traces use view-exact projection. Streaming demand
@@ -54,7 +55,10 @@ confirmed near coverage and the current render bindings.
   original view neighborhood. At an unchanged position and lens, a new heading replays
   only mesh groups whose current selection depends on a projected footprint.
   Geometry-only color batches with a separate stock owner use a centered
-  distance footprint. This preserves their authored tier selection across
+  distance footprint. Eligible radial mesh groups keep their stock and color
+  choices and optional detail offers until camera motion can reach a tier
+  boundary. The bound accounts for the lens, page margin, integer-pixel
+  policy, and authored forest distance bands. This preserves selection across
   turns. Reflection, portal, and authored material choices retain their own
   projection and ownership rules.
   Each section owns its detail offers until a later bind or retirement.

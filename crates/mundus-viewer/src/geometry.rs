@@ -270,6 +270,8 @@ pub struct MeshStream {
     binding_changes: HashSet<usize>,
     // One pinned coarse plus at most one selected detail per demanded asset.
     live: BTreeMap<Tier, Loaded>,
+    // The active tier differs from the ordinary view demand, including withdrawal.
+    unmatched_visible_slots: BTreeSet<usize>,
     // The view policy exposes at most one optional detail per slot. Other
     // exact tiers can stay dormant under the same shared account.
     retained: BTreeMap<usize, RetainedDetail>,
@@ -349,6 +351,7 @@ impl MeshStream {
             placement_demand_revision: None,
             binding_changes: default(),
             live: default(),
+            unmatched_visible_slots: default(),
             retained: default(),
             retained_bytes: 0,
             retained_dirty: default(),
@@ -1243,6 +1246,7 @@ impl MeshStream {
             self.held.remove(&slot);
             self.failed_detail.remove(&slot);
             self.main_detail.failed.remove(&slot);
+            self.refresh_visible_work(slot);
             self.refresh_standby_demand(slot);
             self.note("demand", Tier { slot, level }, None, None, 0, None);
         }
@@ -1303,29 +1307,47 @@ impl MeshStream {
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
 
+    fn refresh_visible_work(&mut self, slot: usize) {
+        let requested = self.demand.get(&slot).map(|demand| demand.level());
+        let active = self.active(slot).map(|loaded| loaded.allocation.tier.level);
+        if requested == active {
+            self.unmatched_visible_slots.remove(&slot);
+        } else {
+            self.unmatched_visible_slots.insert(slot);
+        }
+    }
+
     fn reconcile_with_budget(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
         self.ready_deferred = false;
         self.reconcile_shadow(budget);
         self.reconcile_retained(budget);
-        let remove: Vec<_> = self
-            .live
-            .keys()
+        let changes: Vec<_> = self
+            .unmatched_visible_slots
+            .iter()
             .copied()
-            .filter(|t| {
-                self.demand.get(&t.slot).is_none_or(|d| {
-                    d.level() == self.coarse(t.slot) && t.level != self.coarse(t.slot)
-                })
+            .filter_map(|slot| {
+                let coarse = self.coarse(slot);
+                match self.demand.get(&slot) {
+                    None => Some((slot, None)),
+                    Some(demand) if demand.level() == coarse => Some((slot, Some(coarse))),
+                    Some(_) => None,
+                }
             })
             .collect();
-        for tier in remove {
-            let gone = !self.demand.contains_key(&tier.slot);
-            if gone {
-                let loaded = self.live.remove(&tier).expect("selected allocation");
-                self.preserve_standby(loaded, "evict");
-            } else {
-                self.displace_detail(tier);
-                self.note_current(tier.slot, "downgrade");
+        for (slot, keep) in changes {
+            while let Some(tier) = self.active(slot).map(|loaded| loaded.allocation.tier) {
+                if let Some(coarse) = keep {
+                    if tier.level == coarse {
+                        break;
+                    }
+                    self.displace_detail(tier);
+                    self.note_current(slot, "downgrade");
+                } else {
+                    let loaded = self.live.remove(&tier).expect("selected allocation");
+                    self.preserve_standby(loaded, "evict");
+                }
             }
+            self.refresh_visible_work(slot);
         }
     }
 
@@ -1357,13 +1379,17 @@ impl MeshStream {
             return;
         }
         let mut order: Vec<_> = self
-            .demand
+            .unmatched_visible_slots
             .iter()
-            .filter_map(|(&slot, &d)| {
+            .chain(
+                self.held
+                    .keys()
+                    .filter(|&slot| !self.unmatched_visible_slots.contains(slot)),
+            )
+            .filter_map(|&slot| {
+                let d = *self.demand.get(&slot)?;
                 let current = self.active(slot).map(|l| l.allocation.tier);
-                current
-                    .is_none_or(|tier| tier.level != d.level() || self.held.contains_key(&slot))
-                    .then_some(((current.is_some(), d.main.is_none(), slot), d, current))
+                Some(((current.is_some(), d.main.is_none(), slot), d, current))
             })
             .collect();
         order.sort_unstable_by_key(|&((covered, portal_only, slot), d, _)| {
@@ -1793,6 +1819,7 @@ impl MeshStream {
         let old = self.live.remove(&detail).expect("selected detail");
         self.retire(old, "retire");
         self.note_current(detail.slot, "downgrade");
+        self.refresh_visible_work(detail.slot);
         self.refresh_standby_demand(detail.slot);
     }
 

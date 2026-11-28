@@ -37,12 +37,12 @@
   experiment mode. Both keep pressure reclamation and view coverage under their
   usual owners. Dormant meshes share the neutral forest material and acquire no
   canonical packet, model page or draw alias solely for retention.
-  Recent main-eye translation and observed regional upload latency can admit one
-  newly eligible coarse mesh before the wider dormant queue. Both use the same
-  spare allowance after current requests. Prediction supplies no canonical
-  request or render coverage. Set `MUNDUS_VISUAL_PREDICTION=0` for a matched
-  nonpredictive control. The `mundus_viewer::forest_visual_prediction=debug`
-  target records admission, readiness, first current demand and withdrawal.
+  Set `MUNDUS_VISUAL_PREDICTION=1` to measure advisory coarse acquisition.
+  This control uses recent eye translation and observed upload latency to
+  admit a newly eligible mesh from the same spare allowance as Wider
+  retention. It leaves canonical requests and render coverage with the
+  ordinary owners. The `mundus_viewer::forest_visual_prediction=debug`
+  target records admission gates, readiness, first current demand, and withdrawal.
 
 `coarse_visual_retention` enables diagnostics for matched policy controls.
 `mundus_viewer::forest_coarse_retention=info` produces matched sample, dependency,

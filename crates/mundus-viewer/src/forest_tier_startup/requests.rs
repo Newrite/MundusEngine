@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
+use std::sync::Weak;
 use std::time::Duration;
 
 use mundus_vfs::ResourceFingerprint;
@@ -70,7 +71,18 @@ pub(crate) struct ForestTierWindow {
     cache: Arc<std::path::PathBuf>,
 }
 
+/// Holds a publication's identity without keeping its host reservation alive.
+pub(crate) struct ForestTierPublication(Weak<ReadyTiers>);
+
 impl ForestTierWindow {
+    pub(crate) fn publication(&self) -> ForestTierPublication {
+        ForestTierPublication(Arc::downgrade(&self.ready))
+    }
+
+    pub(crate) fn matches_publication(&self, publication: &ForestTierPublication) -> bool {
+        publication.0.as_ptr() == Arc::as_ptr(&self.ready)
+    }
+
     pub(crate) fn roots(&self) -> &[HlodNode] {
         &self.ready.admission.roots
     }
