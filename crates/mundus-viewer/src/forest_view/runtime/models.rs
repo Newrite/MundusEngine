@@ -54,6 +54,7 @@ pub(super) struct Models {
 struct DormantNode {
     model: Node,
     since: u32,
+    prepared: bool,
 }
 
 struct RegionalModel {
@@ -70,6 +71,7 @@ struct Node {
     buffers: BTreeMap<NodeTierBinding, Arc<ModelAllocation>>,
     by_eye: BTreeMap<Entity, ColorModels>,
     ready: Arc<ModelReadiness>,
+    prepared_before_activation: bool,
 }
 
 struct ColorModels {
@@ -366,53 +368,37 @@ impl Models {
     pub(super) fn resolve_one(
         &mut self,
         order: impl IntoIterator<Item = (HlodNode, Arc<CanonicalSlabs>)>,
+        eye_wants: impl Fn(HlodNode) -> bool,
         tiers: &CurrentForestTiers<'_>,
         geometry: &MeshStream,
         index: &SceneIndex,
         commands: &mut Commands,
         retired: &mut Vec<Arc<ModelAllocation>>,
     ) {
-        let tier = ForestTierScope {
-            room: tiers.room,
-            authority: tiers.authority,
-            request: tiers.request,
-            geometry_manifest: tiers.geometry_manifest,
-        };
+        let tier = super::tier_scope(tiers);
         for (node, basis) in order {
             if self.nodes.contains_key(&node) {
                 continue;
             }
-            let plan = if node.level() == HlodLevel::Cell128 {
-                if !node
-                    .parent()
-                    .is_some_and(|slab| tiers.slabs.contains_key(&slab))
-                {
+            let Some(plan) = current_plan(tiers, node) else {
+                continue;
+            };
+            if let Some(entry) = self.dormant.get(&node) {
+                // A prepared directional candidate can be evaluated while
+                // parked. Only its actual offer needs render participation.
+                if entry.prepared && !eye_wants(node) {
                     continue;
                 }
-                None
-            } else {
-                let Some(plan) = tiers.plans.get(&node) else {
-                    continue;
+                let reason = if entry.prepared {
+                    "eye_request"
+                } else {
+                    "incomplete"
                 };
-                Some(plan)
-            };
-            if let Some(DormantNode { model, .. }) = self.take_dormant(node) {
-                let same_plan = match (&model.plan, plan) {
-                    (Some(old), Some(current)) => old.same_layout(current),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if same_plan && model.matches(tier, &basis) && model.backing_current(geometry) {
-                    for allocation in model.buffers.values() {
-                        allocation.set_dormant(false, commands);
-                        debug!(target: LIFECYCLE, event = "reactivated", ?node,
-                            storage = allocation.storage().to_bits());
-                    }
-                    self.nodes.insert(node, model);
-                    self.upper_geometry_demand = None;
+                if self.reactivate(
+                    node, tier, &basis, plan, geometry, commands, retired, reason,
+                ) {
                     return;
                 }
-                model.retire("stale_standby", commands, retired);
             }
             let layout = match plan {
                 Some(plan) => Layout::current(tiers, plan, geometry, index),
@@ -433,11 +419,82 @@ impl Models {
                     buffers: BTreeMap::new(),
                     by_eye: BTreeMap::new(),
                     ready: Arc::default(),
+                    prepared_before_activation: false,
                 },
             );
             self.upper_geometry_demand = None;
             return;
         }
+    }
+
+    pub(super) fn activate_directional(
+        &mut self,
+        offered: impl IntoIterator<Item = (HlodNode, Arc<CanonicalSlabs>)>,
+        tiers: &CurrentForestTiers<'_>,
+        geometry: &MeshStream,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
+    ) {
+        let tier = super::tier_scope(tiers);
+        for (node, basis) in offered {
+            if self.dormant.contains_key(&node)
+                && let Some(plan) = current_plan(tiers, node)
+            {
+                self.reactivate(
+                    node,
+                    tier,
+                    &basis,
+                    plan,
+                    geometry,
+                    commands,
+                    retired,
+                    "directional_offer",
+                );
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "rebind with the current authority and existing owners"
+    )]
+    fn reactivate(
+        &mut self,
+        node: HlodNode,
+        tier: ForestTierScope,
+        basis: &CanonicalSlabs,
+        plan: Option<&NodeTierPlan>,
+        geometry: &MeshStream,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
+        reason: &'static str,
+    ) -> bool {
+        let Some(DormantNode {
+            mut model,
+            prepared,
+            ..
+        }) = self.take_dormant(node)
+        else {
+            return false;
+        };
+        let same_plan = match (&model.plan, plan) {
+            (Some(old), Some(current)) => old.same_layout(current),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_plan || !model.matches(tier, basis) || !model.backing_current(geometry) {
+            model.retire("stale_standby", commands, retired);
+            return false;
+        }
+        for allocation in model.buffers.values() {
+            allocation.set_dormant(false, commands);
+            debug!(target: LIFECYCLE, event = "reactivated", ?node,
+                storage = allocation.storage().to_bits(), reason);
+        }
+        model.prepared_before_activation = prepared;
+        self.nodes.insert(node, model);
+        self.upper_geometry_demand = None;
+        true
     }
 
     #[expect(
@@ -735,10 +792,7 @@ impl Models {
         &self,
         node: HlodNode,
     ) -> Option<(&CanonicalSlabs, Box<[Arc<ModelAllocation>]>)> {
-        let staged = self.nodes.get(&node)?;
-        if staged.buffers.len() != staged.layout.draws.len() || !staged.ready.ready() {
-            return None;
-        }
+        let staged = self.directional_candidate(node)?;
         let models: Box<[_]> = staged
             .buffers
             .values()
@@ -752,6 +806,31 @@ impl Models {
         self.nodes
             .get(&node)
             .is_some_and(|staged| staged.ready.ready())
+    }
+
+    pub(super) fn directional_binding_unobserved(&self, node: HlodNode) -> bool {
+        self.nodes
+            .get(&node)
+            .is_some_and(|model| model.ready.unobserved() && model.prepared_before_activation)
+    }
+
+    pub(super) fn directional_selection_prepared(&self, node: HlodNode) -> bool {
+        self.directional_candidate(node).is_some()
+    }
+
+    fn directional_candidate(&self, node: HlodNode) -> Option<&Node> {
+        self.nodes
+            .get(&node)
+            .filter(|model| {
+                model.ready.ready()
+                    || (model.prepared_before_activation && model.ready.unobserved())
+            })
+            .or_else(|| {
+                self.dormant
+                    .get(&node)
+                    .filter(|entry| entry.prepared)
+                    .map(|entry| &entry.model)
+            })
     }
 
     /// Removing one eye's representatives leaves the buffer owner and other
@@ -799,6 +878,7 @@ impl Models {
             {
                 // A probe extracted before withdrawal must never make a newly
                 // reactivated owner ready on its old observation.
+                let prepared = model.ready.ready();
                 model.ready = Arc::default();
                 model.remove_aliases(commands);
                 for allocation in model.buffers.values() {
@@ -812,6 +892,7 @@ impl Models {
                     DormantNode {
                         model,
                         since: frame,
+                        prepared,
                     },
                 );
             } else {
@@ -940,6 +1021,17 @@ impl Models {
 fn log_alias(alias: &Model) {
     debug!(target: LIFECYCLE, event = "alias_spawned", node = ?alias.node,
         storage = alias.storage().to_bits(), alias = alias.representative.to_bits(), eye = alias.eye.to_bits());
+}
+
+fn current_plan<'a>(
+    tiers: &'a CurrentForestTiers<'_>,
+    node: HlodNode,
+) -> Option<Option<&'a NodeTierPlan>> {
+    if node.level() == HlodLevel::Cell128 {
+        tiers.slabs.contains_key(&node.parent()?).then_some(None)
+    } else {
+        tiers.plans.get(&node).map(Some)
+    }
 }
 
 #[cfg(test)]

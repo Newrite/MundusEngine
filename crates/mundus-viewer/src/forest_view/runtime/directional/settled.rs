@@ -21,7 +21,8 @@ pub(super) struct Selection {
     max_source_draws: u32,
     visibility_replay: bool,
     availability: Availability,
-    groups: Box<[Arc<Group>]>,
+    active_groups: Box<[Arc<Group>]>,
+    evaluated_groups: Box<[Arc<Group>]>,
     pub(super) demand: Demand,
 }
 
@@ -67,10 +68,16 @@ impl Selection {
         }
         let roots: Box<_> = roots.map(root_scope).collect();
         let mut seen = BTreeSet::new();
-        let groups = selection
+        let active_groups = selection
+            .cuts
+            .values()
+            .flat_map(|cut| cut.groups.iter())
+            .filter(|group| seen.insert(Arc::as_ptr(group).addr()))
+            .cloned()
+            .collect();
+        let evaluated_groups = selection
             .groups
             .values()
-            .chain(selection.cuts.values().flat_map(|cut| cut.groups.iter()))
             .filter(|group| seen.insert(Arc::as_ptr(group).addr()))
             .cloned()
             .collect();
@@ -94,7 +101,8 @@ impl Selection {
             max_source_draws: policy.max_source_draws.get(),
             visibility_replay: policy.visibility_replay,
             availability,
-            groups,
+            active_groups,
+            evaluated_groups,
             demand: demand.clone(),
         })
     }
@@ -135,7 +143,11 @@ impl Selection {
                         .regional
                         .is_some_and(|regional| regional.covers(pass, root))
             })
-            && self.groups.iter().all(|group| group.current(input))
+            && self.active_groups.iter().all(|group| group.current(input))
+            && self
+                .evaluated_groups
+                .iter()
+                .all(|group| group.selection_current(input))
     }
 }
 

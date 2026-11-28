@@ -389,7 +389,7 @@ impl Directional {
         input: &Inputs<'_>,
     ) -> Option<Arc<Group>> {
         if let Some(group) = self.groups.get(&node)
-            && group.current(input)
+            && group.selection_current(input)
         {
             return Some(group.clone());
         }
@@ -433,7 +433,7 @@ impl Directional {
             source,
             materials,
         });
-        if !group.current(input) {
+        if !group.selection_current(input) {
             return None;
         }
         self.groups.insert(node, group.clone());
@@ -445,10 +445,6 @@ impl Directional {
             .values()
             .chain(self.incumbents.values())
             .flat_map(|cut| cut.groups.iter().map(|group| group.node))
-            // Complete evaluated candidates are inputs to this selection even
-            // when another representation wins the draw cap. Parking one here
-            // would make the next solve request the same backing as missing.
-            .chain(self.groups.keys().copied())
     }
 
     pub(super) fn applied_roots(&self) -> impl Iterator<Item = HlodNode> + '_ {
@@ -551,13 +547,29 @@ impl Cut {
 impl Group {
     fn current(&self, input: &Inputs<'_>) -> bool {
         input.models.directional_prepared(self.node)
-            && self.source.matches_window(input.tiers)
-            && self.source.current(input.stream, input.tiers.request)
+            && self.source_current(input)
             && self
-                .materials
-                .iter()
-                .flat_map(|material| &material.models)
+                .models()
                 .all(|model| model.mesh_current(input.geometry))
+    }
+
+    fn selection_current(&self, input: &Inputs<'_>) -> bool {
+        input.models.directional_selection_prepared(self.node)
+            && self.source_current(input)
+            && self
+                .models()
+                .all(|model| model.resident_mesh_current(input.geometry))
+    }
+
+    fn source_current(&self, input: &Inputs<'_>) -> bool {
+        self.source.matches_window(input.tiers)
+            && self.source.current(input.stream, input.tiers.request)
+    }
+
+    fn models(&self) -> impl Iterator<Item = &ModelAllocation> {
+        self.materials
+            .iter()
+            .flat_map(|material| material.models.iter().map(Arc::as_ref))
     }
 }
 
@@ -686,6 +698,16 @@ fn extract(
             let mut certified = 0;
             let mut reused = 0;
             let mut capture_selection = |cut: &Cut| {
+                // A recalled group can win selection before its active render
+                // binding has been observed. Let standby or stock draw while it
+                // prepares without charging a source check or refusal.
+                if cut
+                    .groups
+                    .iter()
+                    .any(|group| driver.directional_binding_unobserved(group.node))
+                {
+                    return None;
+                }
                 if cut
                     .groups
                     .iter()

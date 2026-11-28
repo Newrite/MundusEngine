@@ -180,6 +180,10 @@ impl Driver {
         &self.directional
     }
 
+    pub(super) fn directional_binding_unobserved(&self, node: HlodNode) -> bool {
+        self.models.directional_binding_unobserved(node)
+    }
+
     fn directional_roots<'a>(
         canonical: &'a BTreeMap<HlodNode, Arc<CanonicalRoot>>,
         roots: &'a BTreeSet<HlodNode>,
@@ -1059,13 +1063,34 @@ fn update(
                     .filter_map(|(_, _, node)| seen.insert(node).then_some(node)),
             );
             if game_scope.is_some() {
+                let current_basis = |node| {
+                    Some((
+                        node,
+                        driver.canonical.get(&stable_root(node))?.basis()?.clone(),
+                    ))
+                };
+                driver.models.activate_directional(
+                    driver
+                        .directional
+                        .retained_nodes()
+                        .filter_map(current_basis),
+                    &tiers,
+                    &input.geometry,
+                    &mut commands,
+                    driver.retired.get_mut().unwrap(),
+                );
                 driver.models.resolve_one(
-                    directional_leads.iter().chain(&stages).filter_map(|&node| {
-                        Some((
-                            node,
-                            driver.canonical.get(&stable_root(node))?.basis()?.clone(),
-                        ))
-                    }),
+                    directional_leads
+                        .iter()
+                        .chain(&stages)
+                        .copied()
+                        .filter_map(current_basis),
+                    |node| {
+                        demand[0]
+                            .iter()
+                            .any(|&(_, wanted)| wanted == node && !has_regional_product(node))
+                            || demand[1].iter().any(|&(_, wanted)| wanted == node)
+                    },
                     &tiers,
                     &input.geometry,
                     &input.index,

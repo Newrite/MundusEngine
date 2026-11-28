@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use bevy::{
@@ -83,13 +83,20 @@ pub(in crate::forest_view) struct ModelAllocation {
     pub(in crate::forest_view) indices_per_instance: u32,
     pose_bytes: u64,
     gpu_bytes: u64,
-    active: AtomicBool,
+    residency: AtomicU8,
     _reservation: crate::memory::Lease,
 }
 
 enum ModelMesh {
     Authored(BindingMesh),
     Regional(Arc<ReadyProduct>),
+}
+
+#[repr(u8)]
+enum ModelResidency {
+    Dormant,
+    Active,
+    Retired,
 }
 
 impl Deref for Model {
@@ -212,7 +219,7 @@ impl ModelAllocation {
     }
 
     pub(in crate::forest_view) fn mesh_current(&self, geometry: &MeshStream) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.residency.load(Ordering::Acquire) == ModelResidency::Active as u8
             && match &self.binding {
                 ModelMesh::Authored(BindingMesh::Far(key)) => geometry
                     .confirmed_forest_geometry(*key)
@@ -228,19 +235,25 @@ impl ModelAllocation {
     }
 
     pub(in crate::forest_view) fn resident_mesh_current(&self, geometry: &MeshStream) -> bool {
-        match &self.binding {
-            ModelMesh::Authored(BindingMesh::Far(key)) => geometry
-                .resident_forest_geometry(*key)
-                .is_some_and(|mesh| mesh.id() == self.mesh.id()),
-            ModelMesh::Authored(BindingMesh::Lower { asset, level }) => {
-                geometry.resident_forest_stock_mesh(asset, *level, self.mesh.id())
+        self.residency.load(Ordering::Acquire) != ModelResidency::Retired as u8
+            && match &self.binding {
+                ModelMesh::Authored(BindingMesh::Far(key)) => geometry
+                    .resident_forest_geometry(*key)
+                    .is_some_and(|mesh| mesh.id() == self.mesh.id()),
+                ModelMesh::Authored(BindingMesh::Lower { asset, level }) => {
+                    geometry.resident_forest_stock_mesh(asset, *level, self.mesh.id())
+                }
+                ModelMesh::Regional(product) => product.current(),
             }
-            ModelMesh::Regional(product) => product.current(),
-        }
     }
 
     pub(in crate::forest_view) fn set_dormant(&self, dormant: bool, commands: &mut Commands) {
-        self.active.store(!dormant, Ordering::Release);
+        let state = if dormant {
+            ModelResidency::Dormant
+        } else {
+            ModelResidency::Active
+        };
+        self.residency.store(state as u8, Ordering::Release);
         if let Ok(mut storage) = commands.get_entity(self.storage) {
             if dormant {
                 storage.insert(bevy::pbr::DormantStaticMeshInstances);
@@ -287,7 +300,8 @@ impl ModelAllocation {
     }
 
     pub(in crate::forest_view) fn despawn(&self, commands: &mut Commands) {
-        self.active.store(false, Ordering::Release);
+        self.residency
+            .store(ModelResidency::Retired as u8, Ordering::Release);
         if let Ok(mut storage) = commands.get_entity(self.storage) {
             storage.despawn();
         }
@@ -758,7 +772,7 @@ fn stage_model(
         indices_per_instance,
         pose_bytes,
         gpu_bytes,
-        active: AtomicBool::new(true),
+        residency: AtomicU8::new(ModelResidency::Active as u8),
         _reservation: reservation,
     }))
 }
