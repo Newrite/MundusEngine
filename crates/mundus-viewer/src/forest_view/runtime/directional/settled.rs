@@ -28,19 +28,34 @@ pub(super) struct Selection {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Availability {
+    stock: StockInputs,
+    model: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct StockInputs {
     placement: u64,
     source: u64,
-    model: u64,
     mesh: (u64, u64),
+    detail: u64,
 }
 
 impl Availability {
     pub(super) fn current(input: &Inputs<'_>) -> Self {
         Self {
+            stock: StockInputs::current(input),
+            model: input.models.selection_revision(),
+        }
+    }
+}
+
+impl StockInputs {
+    pub(super) fn current(input: &Inputs<'_>) -> Self {
+        Self {
             placement: input.stream.texture_binding_revision(),
             source: input.source.revision(),
-            model: input.models.selection_revision(),
             mesh: input.geometry.forest_model_backing_revision(),
+            detail: input.geometry.full_detail_revision(),
         }
     }
 }
@@ -125,15 +140,11 @@ impl Selection {
             && self.roots.iter().copied().eq(roots.map(root_scope))
             && self.views.len() == views.len()
             && self.views.iter().zip(views).all(|(cached, &live)| {
-                cached.receiver.pass == live.pass
-                    && cached.receiver.position == live.position
-                    && cached.receiver.clip_from_world == live.clip_from_world
-                    && same_frustum(&cached.receiver.frustum, &live.frustum)
-                    && {
-                        let regional = active_region(input.regional, live);
-                        cached.regional == regional.is_some()
-                            && applied_regions(regional, live).eq(cached.covered.iter().copied())
-                    }
+                same_receiver(cached.receiver, live) && {
+                    let regional = active_region(input.regional, live);
+                    cached.regional == regional.is_some()
+                        && applied_regions(regional, live).eq(cached.covered.iter().copied())
+                }
             })
             && selection.cuts.iter().all(|(&(pass, root), cut)| {
                 // Applied cuts can remain outside the current rolling window.
@@ -148,6 +159,13 @@ impl Selection {
                 .iter()
                 .all(|group| group.selection_current(input))
     }
+}
+
+pub(super) fn same_receiver(left: DirectionalForestView, right: DirectionalForestView) -> bool {
+    left.pass == right.pass
+        && left.position == right.position
+        && left.clip_from_world == right.clip_from_world
+        && same_frustum(&left.frustum, &right.frustum)
 }
 
 fn root_scope(footprint: &ForestFrontierFootprints) -> ForestFrontierScope {

@@ -137,6 +137,10 @@ impl ForestDirectionalReceipt {
         self.stamped_frame(2)
     }
 
+    pub fn unprofitable_frame(&self) -> Option<u32> {
+        self.stamped_frame(3)
+    }
+
     fn stamped_frame(&self, state: u64) -> Option<u32> {
         let stamp = self.0.load(Ordering::Acquire);
         (stamp & 3 == state).then(|| (stamp >> 2) as u32)
@@ -148,6 +152,10 @@ impl ForestDirectionalReceipt {
 
     pub fn refuse(&self, frame: u32) {
         self.set(frame, 2);
+    }
+
+    fn decline_unprofitable(&self, frame: u32) {
+        self.set(frame, 3);
     }
 
     fn set(&self, frame: u32, state: u64) {

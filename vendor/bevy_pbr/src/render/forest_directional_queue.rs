@@ -474,6 +474,7 @@ struct Ownership {
     frame: u32,
     committed: bool,
     refused: Vec<Arc<ForestDirectionalReceipt>>,
+    unprofitable: Vec<Arc<ForestDirectionalReceipt>>,
 }
 
 impl Ownership {
@@ -482,6 +483,9 @@ impl Ownership {
         if self.committed {
             for receipt in &self.refused {
                 receipt.refuse(frame);
+            }
+            for receipt in &self.unprofitable {
+                receipt.decline_unprofitable(frame);
             }
         }
         self.committed
@@ -808,6 +812,7 @@ impl QueuedDirectionalForest {
         let mut covered = CoveredShadowCasters::default();
         let mut selections = MainEntityHashMap::default();
         let mut refused = Vec::new();
+        let mut unprofitable = Vec::new();
         let mut remaining = cuts.max_source_draws;
         let mut accepted: Vec<&ForestDirectionalCanopyOffer> = Vec::new();
         let mut canopy_admission = CanopyAdmission::default();
@@ -960,7 +965,7 @@ impl QueuedDirectionalForest {
                     continue;
                 }
                 remaining -= checks;
-                let mut failed = ("render_binding", None);
+                let mut failed = Some(("render_binding", None));
                 let candidate = (|| {
                     let mut sources = CoveredShadowCasters::default();
                     let mut draws = Vec::new();
@@ -1000,11 +1005,11 @@ impl QueuedDirectionalForest {
                             if covered.contains_key(&member.main)
                                 || sources.insert(member.main, member.render).is_some()
                             {
-                                failed = ("ordinary_overlap", Some(member.main));
+                                failed = Some(("ordinary_overlap", Some(member.main)));
                                 return None;
                             }
                             if !visible.entity_pair_is_visible(member.render, member.main) {
-                                failed = ("physical_visibility", Some(member.main));
+                                failed = Some(("physical_visibility", Some(member.main)));
                                 return None;
                             }
                             if models.direct_shadow_source_with_poses(
@@ -1210,8 +1215,18 @@ impl QueuedDirectionalForest {
                         }
                     }
                     let (pair, batch, bin) = carrier?;
-                    failed = ("profitability", None);
-                    (sources.len() > draws.len() && stock_indices > proxy_indices).then_some((
+                    if sources.len() <= draws.len() || stock_indices <= proxy_indices {
+                        failed = None;
+                        unprofitable.push(choice.receipt.clone());
+                        report_rejection("profitability", None);
+                        tracing::debug!(target: "mundus_forest_directional_admission",
+                            frame = stamp.frame, view = ?stamp.view,
+                            receipt = ?Arc::as_ptr(&choice.receipt),
+                            stock_draws = sources.len(), proxy_draws = draws.len(),
+                            stock_indices, proxy_indices, "directional forest profitability comparison");
+                        return None;
+                    }
+                    Some((
                         sources,
                         Selection {
                             carrier: pair,
@@ -1229,8 +1244,10 @@ impl QueuedDirectionalForest {
                     selections.insert(selection.carrier.1, selection);
                     break;
                 }
-                report_rejection(failed.0, failed.1);
-                refused.push(choice.receipt.clone());
+                if let Some((reason, source)) = failed {
+                    report_rejection(reason, source);
+                    refused.push(choice.receipt.clone());
+                }
             }
         }
         let physical_coverage = if covered.is_empty() {
@@ -1243,11 +1260,12 @@ impl QueuedDirectionalForest {
             merged.extend(canopy_covered.iter().map(|(&main, &render)| (main, render)));
             Arc::new(merged)
         };
-        (!selections.is_empty()).then(|| View {
+        (!selections.is_empty() || !unprofitable.is_empty()).then(|| View {
             ownership: Ownership {
                 frame: stamp.frame,
                 committed: false,
                 refused,
+                unprofitable,
             },
             view_group: view_group.clone(),
             view_offset,
@@ -1268,16 +1286,21 @@ mod tests {
     #[test]
     fn only_current_hlod_ownership_reports_a_rejected_selection() {
         let receipt = Arc::new(ForestDirectionalReceipt::default());
+        let comparison = Arc::new(ForestDirectionalReceipt::default());
         let mut owner = Ownership {
             frame: 17,
             committed: false,
             refused: vec![receipt.clone()],
+            unprofitable: vec![comparison.clone()],
         };
         assert!(!owner.commit(16, true));
         assert!(!owner.commit(17, false));
         assert_eq!(receipt.refusal_frame(), None);
+        assert_eq!(comparison.unprofitable_frame(), None);
         assert!(owner.commit(17, true));
         assert_eq!(receipt.refusal_frame(), Some(17));
+        assert_eq!(comparison.unprofitable_frame(), Some(17));
+        assert_eq!(comparison.refusal_frame(), None);
     }
 }
 
