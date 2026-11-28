@@ -436,14 +436,15 @@ mod tests {
     use bevy::tasks::{IoTaskPool, TaskPool};
     use mundus_vfs::{Mount, Vfs};
     use mundus_world::WORLD_INDEX_KEY;
-    use std::path::PathBuf;
     use std::time::Duration;
 
     fn expanded_forest_inputs() -> (Arc<Vfs>, Arc<WorldIndex>) {
-        let path = PathBuf::from(
-            std::env::var_os("MUNDUS_FOREST_ADMISSION_PACK").expect("expanded Coastal pack"),
-        );
-        let vfs = Arc::new(Vfs::new(vec![Mount::packed(&path).unwrap()]));
+        let packs =
+            std::env::var_os("MUNDUS_FOREST_ADMISSION_PACK").expect("expanded Coastal pack list");
+        let mounts = std::env::split_paths(&packs)
+            .map(|path| Mount::packed(&path).unwrap())
+            .collect();
+        let vfs = Arc::new(Vfs::new(mounts));
         let index = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
         IoTaskPool::get_or_init(TaskPool::default);
         (vfs, index)
