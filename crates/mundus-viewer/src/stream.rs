@@ -3206,20 +3206,13 @@ fn bind_draw_geometry(
                     && group.main_detail == main_detail
                     && group.main_visual == main_visual
                     && group.radial_binding.as_ref().is_some_and(|sample| {
-                        sample.reusable(radial, motion.0, source_revision, shadows)
+                        !sample.slot_revision_changed(wakeups, slot)
+                            && sample.reusable(radial, motion.0, source_revision, shadows)
                     })
             });
             if retained_radial {
                 work.radial_threshold_reused_groups += 1;
                 work.radial_threshold_reused_draws += group.spatial_count;
-                if let Some(sample) = &mut group.radial_binding {
-                    sample.set_slot_revision(
-                        wakeups.and_then(|wakeups| {
-                            wakeups.radial_slot_revision(slot, tier, id, *selection)
-                        }),
-                        forest.is_some(),
-                    );
-                }
             } else if radial_color.is_some()
                 || view_changed
                 || available != group.available_meshes

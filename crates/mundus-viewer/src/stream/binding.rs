@@ -55,6 +55,15 @@ impl RadialBinding {
             && self.slot_revision == wakeups.slots.get(&slot).and_then(|slot| slot.revision)
     }
 
+    pub(super) fn slot_revision_changed(
+        &self,
+        wakeups: Option<&BindingWakeups>,
+        slot: usize,
+    ) -> bool {
+        self.slot_revision.is_some()
+            && !wakeups.is_some_and(|wakeups| self.slot_is_current(wakeups, slot))
+    }
+
     pub(super) fn reusable(
         &self,
         radial: &RadialDemand,
