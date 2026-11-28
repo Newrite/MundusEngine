@@ -24,6 +24,15 @@ Start with the [repository overview](README.md). Follow the map to the relevant 
   not exact equivalence to the original representation.
   Validation and eligibility checks must not negate the
   optimization they protect.
+-Rendering quality parameters, including LOD distances, HLOD eligibility distances, hysteresis, shadow distances, and other user-adjustable quality thresholds, must remain explicitly configurable.
+
+Do not silently change established benchmark quality settings to resolve rendering defects or improve performance measurements.
+
+Separate correctness fixes, architectural optimizations, and intentional quality-policy changes.
+
+Use identical effective rendering settings for matched performance comparisons and record them in benchmark provenance.
+
+Changes to established default quality profiles require explicit justification and user approval.
 
 # Production Integration and Acceptance
 
