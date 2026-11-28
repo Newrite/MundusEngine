@@ -11,6 +11,7 @@ use bevy::{
         primitives::{Aabb, CascadesFrusta, Frustum},
         visibility::{ViewVisibility, VisibilitySystems},
     },
+    diagnostic::FrameCount,
     ecs::system::SystemParam,
     light::{Cascades, update_directional_light_frusta},
     math::Affine3A,
@@ -33,8 +34,8 @@ use crate::{
     config::ExteriorView,
     environment::AuthoredShadows,
     forest_tier_startup::{
-        ForestTierIntent, ForestTierRequest, ForestTierRequestScope, ForestTierStartup,
-        visual::VisualForestProducts,
+        ForestTierIntent, ForestTierPublication, ForestTierRequest, ForestTierRequestScope,
+        ForestTierStartup, visual::VisualForestProducts,
     },
     forest_view::runtime::ForestRuntime,
     render::{MainEye, water::Mirror},
@@ -90,6 +91,58 @@ struct Dispatch {
     main_product_revision: u64,
     main_covered: BTreeSet<HlodNode>,
     declined_tiers: BTreeSet<HlodNode>,
+    traced_publication: Option<ForestTierPublication>,
+}
+
+const LIFECYCLE: &str = "mundus_forest_discovery_lifecycle";
+
+struct DiscoveryTrace<'a> {
+    frame: u32,
+    scope: &'a ForestTierRequestScope,
+}
+
+impl DiscoveryTrace<'_> {
+    fn enabled(&self) -> bool {
+        bevy::log::tracing::enabled!(target: LIFECYCLE, bevy::log::Level::DEBUG)
+    }
+
+    fn requested(
+        &self,
+        reason: &'static str,
+        previous: &[ForestTierRequest],
+        requests: &[ForestTierRequest],
+        main: &[ForestTierRequest],
+        directional: &[Candidate],
+        admitted: usize,
+    ) {
+        if !self.enabled() {
+            return;
+        }
+        let offered = |node| requests.iter().any(|request| request.node == node);
+        let offered_nodes: Vec<_> = requests
+            .iter()
+            .map(|request| (request.node, request.intent))
+            .collect();
+        let removed: Vec<_> = previous
+            .iter()
+            .map(|request| request.node)
+            .filter(|&node| !offered(node))
+            .collect();
+        let main: Vec<_> = main
+            .iter()
+            .map(|request| request.node)
+            .filter(|&node| offered(node))
+            .collect();
+        let directional: Vec<_> = directional
+            .iter()
+            .map(|candidate| (candidate.request.node, candidate.directional_rows))
+            .filter(|&(node, _)| offered(node))
+            .collect();
+        debug!(target: LIFECYCLE, event = "window_requested",
+            frame = self.frame, room = ?self.scope.room, request = ?self.scope.request,
+            reason, ?offered_nodes, ?removed, ?main, ?directional, admitted,
+            "forest discovery lifecycle");
+    }
 }
 
 // A refused or cold optional wave must leave room for another visible root.
@@ -737,6 +790,7 @@ fn dispatch(
     products: Option<Res<VisualForestProducts>>,
     geometry: Res<crate::geometry::MeshStream>,
     cameras: Cameras,
+    frame: Res<FrameCount>,
     mut local: Local<Dispatch>,
 ) {
     let state = &mut *local;
@@ -747,12 +801,19 @@ fn dispatch(
         return;
     };
     if state.scope.as_ref().is_none_or(|old| !old.same(&scope)) {
+        debug!(target: LIFECYCLE, event = "scope_changed", frame = frame.0,
+            previous_room = ?state.scope.as_ref().map(|old| old.room), room = ?scope.room,
+            request = ?scope.request, "forest discovery lifecycle");
         *state = Dispatch {
             scope: Some(scope.clone()),
             ..default()
         };
         *shadow_progress = DirectionalForestProgress::default();
     }
+    let trace = DiscoveryTrace {
+        frame: frame.0,
+        scope: &scope,
+    };
     let directional_enabled = runtime.is_some()
         && exterior
             .as_ref()
@@ -761,6 +822,9 @@ fn dispatch(
             .is_some();
     let room_ready = stream.ready(&pilot.space);
     if room_ready && !state.room_ready {
+        debug!(target: LIFECYCLE, event = "room_ready", frame = frame.0, room = ?scope.room,
+            reset_directional_exclusions = state.tried_shadow_tiers.len(),
+            "forest discovery lifecycle");
         state.tried_shadow_tiers.clear();
         state.shadow_waiting = false;
         state.sampled = None;
@@ -785,7 +849,10 @@ fn dispatch(
         state.shadow_waiting = false;
         *shadow_progress = DirectionalForestProgress::default();
         state.previous.iter_mut().for_each(BTreeSet::clear);
-        if !state.submitted.is_empty() && owner.set_requests(&stream, &scope, []).is_some() {
+        if !state.submitted.is_empty()
+            && let Some(admitted) = owner.set_requests(&stream, &scope, [])
+        {
+            trace.requested("views_lost", &state.submitted, &[], &[], &[], admitted);
             state.submitted.clear();
         }
         return;
@@ -831,6 +898,17 @@ fn dispatch(
         {
             debug!(room = ?scope.room, node = ?early.node, admitted,
                 "forest discovery joined early color to its canonical tier");
+            trace.requested(
+                "early_main",
+                &state.submitted,
+                &requests,
+                &[early],
+                state
+                    .shadow_wave
+                    .as_ref()
+                    .map_or(&[], |wave| wave.candidates.as_slice()),
+                admitted,
+            );
             state.submitted = requests;
             let wave = state.main_wave.get_or_insert_with(|| MainWave {
                 candidates: Vec::new(),
@@ -913,9 +991,23 @@ fn dispatch(
     staged.retain_views(views);
     let retained = owner.current_window(&stream);
     if let Some(window) = &retained {
+        if trace.enabled()
+            && state
+                .traced_publication
+                .as_ref()
+                .is_none_or(|previous| !window.matches_publication(previous))
+        {
+            debug!(target: LIFECYCLE, event = "window_published", frame = frame.0,
+                room = ?scope.room, request = ?scope.request,
+                roots = ?window.roots(), declined = ?window.declined(),
+                "forest discovery lifecycle");
+            state.traced_publication = Some(window.publication());
+        }
         state
             .declined_tiers
             .extend(window.declined().iter().copied());
+    } else {
+        state.traced_publication = None;
     }
     let declined = &state.declined_tiers;
     let retained: &[HlodNode] = retained.as_ref().map_or(&[], |window| window.roots());
@@ -940,11 +1032,20 @@ fn dispatch(
             .any(|view| view.visible(bounds))
     };
     let mut resumed = false;
-    state.deferred_shadow_tiers.retain(|_, retry| {
+    state.deferred_shadow_tiers.retain(|node, retry| {
         if !shadow_visible(retry.candidate.request.bounds) {
+            debug!(target: LIFECYCLE, event = "directional_retry_removed", frame = frame.0,
+                room = ?scope.room, ?node, reason = "outside_cascades", "forest discovery lifecycle");
             return false;
         }
         if retry.can_resume(&page_ready, host_headroom, gpu_ready, room_ready) {
+            debug!(target: LIFECYCLE, event = "directional_retry_wake", frame = frame.0,
+                room = ?scope.room, ?node,
+                page_ready = retry.pages.iter().copied().any(page_ready),
+                host_ready = retry.host_bytes != 0 && host_headroom >= retry.host_bytes,
+                gpu_ready = retry.gpu_pressure && gpu_ready,
+                room_ready = retry.room_pending && room_ready,
+                "forest discovery lifecycle");
             resumed = true;
             return false;
         }
@@ -997,6 +1098,9 @@ fn dispatch(
             .iter()
             .any(|node| !covered.contains(node))
     {
+        debug!(target: LIFECYCLE, event = "main_coverage_withdrawn", frame = frame.0,
+            room = ?scope.room, nodes = ?state.main_covered.difference(&covered).collect::<Vec<_>>(),
+            "forest discovery lifecycle");
         // An earlier cursor segment may contain a newly withdrawn node.
         // Rediscover it without restarting either directional scan.
         staged.scans[0] = Scan::default();
@@ -1004,10 +1108,21 @@ fn dispatch(
     state.main_covered = covered;
     let covered = &state.main_covered;
     state.deferred_main.retain(|node, deferred| {
-        deferred.retry > now
-            && !covered.contains(node)
-            && views.main.in_reach(deferred.bounds)
-            && (deferred.was_ready || !product_ready(products, *node))
+        let reason = if deferred.retry <= now {
+            "retry_elapsed"
+        } else if covered.contains(node) {
+            "coverage_installed"
+        } else if !views.main.in_reach(deferred.bounds) {
+            "outside_reach"
+        } else if !deferred.was_ready && product_ready(products, *node) {
+            "product_became_ready"
+        } else {
+            return true;
+        };
+        debug!(target: LIFECYCLE, event = "main_retry_removed", frame = frame.0,
+            room = ?scope.room, ?node, reason, was_ready = deferred.was_ready,
+            "forest discovery lifecycle");
+        false
     });
     let mut hold_main = false;
     if let Some(mut wave) = state.main_wave.take() {
@@ -1016,17 +1131,32 @@ fn dispatch(
         if hold_main {
             state.main_wave = Some(wave);
         } else {
+            let reason = if wave.candidates.is_empty() {
+                "completed_or_ineligible"
+            } else if owner.request_rejected() {
+                "request_rejected"
+            } else {
+                "progress_stalled"
+            };
+            debug!(target: LIFECYCLE, event = "main_wave_ended", frame = frame.0,
+                room = ?scope.room, reason, prepared = wave.prepared, ready = wave.ready,
+                pending = ?wave.candidates.iter().map(|candidate| candidate.node).collect::<Vec<_>>(),
+                "forest discovery lifecycle");
             for candidate in wave.candidates {
                 if wave.prepared == 0
                     || retained.binary_search(&candidate.node).is_ok()
                     || owner.request_rejected()
                 {
+                    let was_ready = product_ready(products, candidate.node);
+                    debug!(target: LIFECYCLE, event = "main_retry_deferred", frame = frame.0,
+                        room = ?scope.room, node = ?candidate.node, was_ready, reason,
+                        retry_ms = MAIN_RETRY.as_millis() as u64, "forest discovery lifecycle");
                     state.deferred_main.insert(
                         candidate.node,
                         DeferredMain {
                             bounds: candidate.bounds,
                             retry: now + MAIN_RETRY,
-                            was_ready: product_ready(products, candidate.node),
+                            was_ready,
                         },
                     );
                 }
@@ -1072,6 +1202,9 @@ fn dispatch(
     if let Some(wave) = state.shadow_wave.as_mut() {
         wave.candidates.retain(|candidate| {
             if declined.contains(&candidate.request.node) {
+                debug!(target: LIFECYCLE, event = "directional_candidate_declined", frame = frame.0,
+                    room = ?scope.room, node = ?candidate.request.node,
+                    "forest discovery lifecycle");
                 shadow_progress.tiers.remove(&candidate.request.node);
                 false
             } else {
@@ -1145,12 +1278,31 @@ fn dispatch(
                     debug!(room = ?scope.room, main_submitted_regional = covered.len(),
                         pending_shadows = wave.candidates.len(), offered = requests.len(),
                         admitted, node_grant = grant, "forest discovery advanced main requests within shared wave");
+                    trace.requested(
+                        "main_added_to_directional_wave",
+                        &state.submitted,
+                        &requests,
+                        &main_wave.candidates,
+                        &wave.candidates,
+                        admitted,
+                    );
                     state.submitted = requests;
                     state.main_wave = Some(main_wave);
                 }
             }
             return;
         }
+        let reason = if !visible {
+            "outside_cascades"
+        } else if rejected {
+            "request_rejected"
+        } else {
+            "progress_stalled"
+        };
+        debug!(target: LIFECYCLE, event = "directional_wave_ended", frame = frame.0,
+            room = ?scope.room, reason, published, progress = wave.progress,
+            candidates = ?wave.candidates.iter().map(|candidate| candidate.request.node).collect::<Vec<_>>(),
+            "forest discovery lifecycle");
         for candidate in wave.candidates.iter().copied() {
             if !shadow_visible(candidate.request.bounds) {
                 continue;
@@ -1165,8 +1317,14 @@ fn dispatch(
                 room_pending: !room_ready,
             };
             if !rejected && retry.is_blocked() {
+                debug!(target: LIFECYCLE, event = "directional_retry_deferred", frame = frame.0,
+                    room = ?scope.room, ?node, reason, waiting_pages = retry.pages.len(),
+                    waiting_host_bytes = retry.host_bytes, waiting_gpu = retry.gpu_pressure,
+                    waiting_room = retry.room_pending, "forest discovery lifecycle");
                 state.deferred_shadow_tiers.insert(node, retry);
             } else {
+                debug!(target: LIFECYCLE, event = "directional_excluded", frame = frame.0,
+                    room = ?scope.room, ?node, reason, "forest discovery lifecycle");
                 state
                     .tried_shadow_tiers
                     .insert(node, candidate.request.bounds);
@@ -1175,9 +1333,14 @@ fn dispatch(
         state.shadow_wave = None;
     }
     let (color, shadow) = staged.scans.split_at(COLOR_VIEWS);
-    state
-        .tried_shadow_tiers
-        .retain(|_, bounds| shadow_visible(*bounds));
+    state.tried_shadow_tiers.retain(|node, bounds| {
+        let visible = shadow_visible(*bounds);
+        if !visible {
+            debug!(target: LIFECYCLE, event = "directional_exclusion_removed", frame = frame.0,
+                room = ?scope.room, ?node, reason = "outside_cascades", "forest discovery lifecycle");
+        }
+        visible
+    });
     let excluded = state
         .tried_shadow_tiers
         .keys()
@@ -1307,6 +1470,21 @@ fn dispatch(
         return;
     }
     if let Some(admitted) = owner.set_requests(&stream, &scope, requests.iter().copied()) {
+        trace.requested(
+            if selected.is_empty() {
+                "color_window"
+            } else {
+                "directional_window"
+            },
+            &state.submitted,
+            &requests,
+            main_wave
+                .as_ref()
+                .or(state.main_wave.as_ref())
+                .map_or(&[], |wave| wave.candidates.as_slice()),
+            &selected,
+            admitted,
+        );
         let [main, mirror, shadow @ ..] = &staged.scans;
         debug!(room = ?scope.room,
             main_visits = main.visits, main_candidates = main.candidates.len(), main_cap = ?main.cap,

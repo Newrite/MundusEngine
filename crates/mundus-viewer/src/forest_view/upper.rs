@@ -110,6 +110,34 @@ impl Run {
 }
 
 impl Layout {
+    /// Diagnostic identity of the members and of the ordered physical source runs.
+    pub(super) fn cohort_fingerprints(&self, draw: &Draw) -> (blake3::Hash, blake3::Hash) {
+        let mut members = Vec::with_capacity(draw.rows as usize);
+        let mut layout = blake3::Hasher::new();
+        for run in draw.runs.values() {
+            let slab = &self.slabs[run.slab];
+            let receipt = slab.receipt();
+            for axis in receipt.cell {
+                layout.update(&axis.to_le_bytes());
+            }
+            layout.update(&receipt.layout.digest);
+            layout.update(&(run.rows.start as u64).to_le_bytes());
+            layout.update(&(run.rows.end as u64).to_le_bytes());
+            members.extend(
+                slab.packet().members()[run.rows.clone()]
+                    .iter()
+                    .map(|member| member.id.as_str()),
+            );
+        }
+        members.sort_unstable();
+        let mut membership = blake3::Hasher::new();
+        for member in members {
+            membership.update(&(member.len() as u64).to_le_bytes());
+            membership.update(member.as_bytes());
+        }
+        (membership.finalize(), layout.finalize())
+    }
+
     pub(super) fn slab_receipts(
         &self,
     ) -> impl Iterator<Item = &mundus_world::hlod::node_packet::tier::NodeTierSlabReceipt> {

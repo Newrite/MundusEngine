@@ -115,6 +115,17 @@ impl ModelAllocation {
         self.storage
     }
 
+    pub(in crate::forest_view) fn binding_receipt(
+        &self,
+    ) -> (AssetId<Mesh>, AssetId<StandardMaterial>, u64, u64) {
+        (
+            self.mesh.id(),
+            self.material.id(),
+            self.pose_bytes,
+            self.gpu_bytes,
+        )
+    }
+
     pub(in crate::forest_view) fn directional_material(&self) -> Option<AssetId<StandardMaterial>> {
         match self.recipe.alpha {
             BaseAlpha::Opaque {} | BaseAlpha::Mask { .. } => Some(self.material.id()),

@@ -13,6 +13,7 @@ use mundus_world::hlod::{HlodLevel, HlodNode, node_packet::tier::NodeTierBinding
 
 use crate::{
     SceneIndex,
+    forest_spatial::ForestTierScope,
     forest_tier_startup::{
         CurrentForestTiers,
         visual::{ReadyProduct, VisualForestProducts},
@@ -30,6 +31,8 @@ use super::super::upper::{
     },
 };
 use super::canonical::CanonicalSlabs;
+
+pub(super) const LIFECYCLE: &str = "mundus_forest_model_lifecycle";
 
 #[derive(Default)]
 pub(super) struct Models {
@@ -49,6 +52,7 @@ struct RegionalModel {
 struct Node {
     layout: Layout,
     basis: Arc<CanonicalSlabs>,
+    tier: ForestTierScope,
     buffers: BTreeMap<NodeTierBinding, Arc<ModelAllocation>>,
     by_eye: BTreeMap<Entity, ColorModels>,
     ready: Arc<AtomicBool>,
@@ -63,6 +67,8 @@ impl ColorModels {
     fn despawn(self, commands: &mut Commands) {
         for alias in &self.aliases {
             if let Ok(mut entity) = commands.get_entity(alias.representative) {
+                debug!(target: LIFECYCLE, event = "alias_withdrawn", node = ?alias.node,
+                    storage = alias.storage().to_bits(), alias = alias.representative.to_bits(), eye = alias.eye.to_bits());
                 entity.despawn();
             }
         }
@@ -169,6 +175,8 @@ impl Models {
         else {
             return false;
         };
+        debug!(target: LIFECYCLE, event = "regional_staged", ?node,
+            storage = allocation.storage().to_bits(), binding = ?allocation.binding_receipt());
         self.regional.insert(
             node,
             RegionalModel {
@@ -207,9 +215,11 @@ impl Models {
         {
             return None;
         }
-        let alias = resident
-            .alias
-            .get_or_insert_with(|| Arc::new(resident.allocation.for_eye(eye, layers, commands)));
+        let alias = resident.alias.get_or_insert_with(|| {
+            let alias = resident.allocation.for_eye(eye, layers, commands);
+            log_alias(&alias);
+            Arc::new(alias)
+        });
         Some(Box::new([alias.clone()]))
     }
 
@@ -233,6 +243,8 @@ impl Models {
             {
                 entity.despawn();
             }
+            debug!(target: LIFECYCLE, event = "regional_retired", node = ?resident.allocation.node,
+                storage = resident.allocation.storage().to_bits(), scope_changed = clear);
             resident.allocation.despawn(commands);
             retired.push(resident.allocation.clone());
             false
@@ -286,11 +298,20 @@ impl Models {
                 (!layout.draws.is_empty()).then_some((node, layout, basis))
             })
         {
+            let tier = ForestTierScope {
+                room: tiers.room,
+                authority: tiers.authority,
+                request: tiers.request,
+                geometry_manifest: tiers.geometry_manifest,
+            };
+            debug!(target: LIFECYCLE, event = "layout_resolved", ?node, expected = layout.draws.len(),
+                source_generation = tier.request.source_generation, sequence = tier.request.sequence);
             self.nodes.insert(
                 node,
                 Node {
                     layout,
                     basis,
+                    tier,
                     buffers: BTreeMap::new(),
                     by_eye: BTreeMap::new(),
                     ready: Arc::default(),
@@ -315,10 +336,15 @@ impl Models {
         textures: &TextureStream,
         device: &RenderDevice,
         commands: &mut Commands,
+        frame: u32,
     ) -> ModelStage {
         #[cfg(feature = "tracy")]
         let _zone = bevy::log::info_span!("streaming.forest.stage_models").entered();
         let mut progress = ModelStage::default();
+        let sample = frame.is_multiple_of(60)
+            && bevy::log::tracing::enabled!(target: LIFECYCLE, bevy::log::Level::DEBUG);
+        let mut remaining_mesh = 0;
+        let mut remaining_material = 0;
         let lead = coarse_directional.into_iter().find(|node| {
             self.nodes
                 .get(node)
@@ -377,6 +403,9 @@ impl Models {
                     continue;
                 }
                 let Some(mesh) = draw.mesh.confirmed(geometry).cloned() else {
+                    if sample {
+                        remaining_mesh += 1;
+                    }
                     continue;
                 };
                 let material = stream.forest_material(
@@ -387,6 +416,9 @@ impl Models {
                     materials,
                 );
                 if material_image(draw.material, &material, textures, materials).is_none() {
+                    if sample {
+                        remaining_material += 1;
+                    }
                     if draw.material.textures.base_color().is_some_and(|slot| {
                         textures.confirmed_tail(slot).is_none() && textures.tail_preparing(slot)
                     }) {
@@ -395,6 +427,7 @@ impl Models {
                     continue;
                 }
                 let Some(canonical) = node.basis.rows(node.layout.canonical_runs(draw)) else {
+                    debug!(target: LIFECYCLE, event = "stage_blocked", ?id, frame, reason = "canonical_rows");
                     continue;
                 };
                 let Some(allocation) = stage_allocation(
@@ -410,8 +443,22 @@ impl Models {
                     device,
                     commands,
                 ) else {
+                    if sample {
+                        debug!(target: LIFECYCLE, event = "stage_blocked", ?id, frame, reason = "allocation");
+                    }
                     return progress;
                 };
+                if bevy::log::tracing::enabled!(target: LIFECYCLE, bevy::log::Level::DEBUG) {
+                    let (membership, layout) = node.layout.cohort_fingerprints(draw);
+                    debug!(target: LIFECYCLE, event = "staged", frame, node = ?id,
+                        root = ?super::driver::stable_root(id), storage = allocation.storage().to_bits(),
+                        source_generation = node.tier.request.source_generation, sequence = node.tier.request.sequence,
+                        authority = %blake3::Hash::from_bytes(node.tier.authority),
+                        membership = %membership, layout = %layout, mesh = key.mesh.as_str(),
+                        variant_lod = key.variant_lod, mesh_body = %blake3::Hash::from_bytes(key.mesh_body.digest),
+                        material_fingerprint = %blake3::Hash::from_bytes(key.material),
+                        rows = allocation.rows, binding = ?allocation.binding_receipt());
+                }
                 node.buffers.insert(key.clone(), allocation);
                 if Some(id) == lead {
                     self.upper_geometry_demand = None;
@@ -420,7 +467,39 @@ impl Models {
                 return progress;
             }
         }
+        if sample {
+            debug!(target: LIFECYCLE, event = "stage_idle", frame, remaining_mesh, remaining_material);
+        }
         progress
+    }
+
+    pub(super) fn report_pending(&self, frame: u32, demand: [usize; 3], requested_nodes: usize) {
+        if !frame.is_multiple_of(60)
+            || !bevy::log::tracing::enabled!(target: LIFECYCLE, bevy::log::Level::DEBUG)
+        {
+            return;
+        }
+        let ready_nodes = self
+            .nodes
+            .values()
+            .filter(|node| node.ready.load(Ordering::Acquire))
+            .count();
+        let expected: usize = self
+            .nodes
+            .values()
+            .map(|node| node.layout.draws.len())
+            .sum();
+        let staged: usize = self.nodes.values().map(|node| node.buffers.len()).sum();
+        let mut host_bytes = 0;
+        let mut gpu_bytes = 0;
+        for model in self.nodes.values().flat_map(|node| node.buffers.values()) {
+            let (_, _, host, gpu) = model.binding_receipt();
+            host_bytes += host;
+            gpu_bytes += gpu;
+        }
+        debug!(target: LIFECYCLE, event = "pending", frame, ?demand, requested_nodes,
+            nodes = self.nodes.len(), ready_nodes, expected, staged, host_bytes, gpu_bytes,
+            regional = self.regional.len(), regional_pending = self.regional_pending.len());
     }
 
     pub(super) fn ready_for(
@@ -454,7 +533,11 @@ impl Models {
             .buffers
             .values()
             .zip(ranges)
-            .map(|(owner, range)| Arc::new(owner.spawn_for_eye(eye, layers, range, commands)))
+            .map(|(owner, range)| {
+                let alias = owner.spawn_for_eye(eye, layers, range, commands);
+                log_alias(&alias);
+                Arc::new(alias)
+            })
             .collect();
         if let Some(prior) = staged.by_eye.insert(
             eye,
@@ -561,7 +644,13 @@ impl Models {
         commands: &mut Commands,
         retired: &mut Vec<Arc<ModelAllocation>>,
     ) {
-        self.retain_where(|node, _| keep.contains(&node), geometry, commands, retired);
+        self.retain_where(
+            |node, _| keep.contains(&node),
+            "unused",
+            geometry,
+            commands,
+            retired,
+        );
     }
 
     /// A changed, uninstalled root can receive a different canonical table.
@@ -578,6 +667,7 @@ impl Models {
                 super::driver::stable_root(node) != root
                     || expected.is_some_and(|expected| expected.same_basis(basis))
             },
+            "foreign_basis",
             geometry,
             commands,
             retired,
@@ -587,13 +677,15 @@ impl Models {
     fn retain_where(
         &mut self,
         keep: impl Fn(HlodNode, &CanonicalSlabs) -> bool,
+        removed: &'static str,
         geometry: &MeshStream,
         commands: &mut Commands,
         retired: &mut Vec<Arc<ModelAllocation>>,
     ) {
         let previous_nodes = self.nodes.len();
         self.nodes.retain(|node, model| {
-            if keep(*node, &model.basis)
+            let wanted = keep(*node, &model.basis);
+            if wanted
                 && model
                     .buffers
                     .values()
@@ -601,6 +693,7 @@ impl Models {
             {
                 return true;
             }
+            let reason = if wanted { "mesh_changed" } else { removed };
             model.ready.store(false, Ordering::Release);
             for aliases in std::mem::take(&mut model.by_eye).into_values() {
                 aliases.despawn(commands);
@@ -609,6 +702,8 @@ impl Models {
                 std::mem::take(&mut model.buffers)
                     .into_values()
                     .inspect(|model| {
+                        debug!(target: LIFECYCLE, event = "retired", node = ?model.node,
+                            storage = model.storage().to_bits(), reason);
                         model.despawn(commands);
                     }),
             );
@@ -618,4 +713,9 @@ impl Models {
             self.upper_geometry_demand = None;
         }
     }
+}
+
+fn log_alias(alias: &Model) {
+    debug!(target: LIFECYCLE, event = "alias_spawned", node = ?alias.node,
+        storage = alias.storage().to_bits(), alias = alias.representative.to_bits(), eye = alias.eye.to_bits());
 }

@@ -839,6 +839,7 @@ fn update(
     let mut regional_stages = Vec::new();
     let mut directional_leads = Vec::new();
     let mut shadow_roots = BTreeSet::new();
+    let mut directional_requests = 0;
     with_window(
         next_window.as_ref(),
         early_window.as_ref(),
@@ -978,6 +979,7 @@ fn update(
                 ),
                 _ => directional::Demand::default(),
             };
+            directional_requests = shadow_demand.models.len();
             if let Some(jobs) = input.canopy_jobs.as_deref_mut() {
                 jobs.set_wanted(shadow_demand.canopies);
             }
@@ -1083,7 +1085,12 @@ fn update(
         .collect();
     shadow_roots.extend(driver.directional.applied_roots());
     driver.canonical.retain(|node, _| {
-        shadow_roots.contains(node) || driver.eyes.iter().any(|eye| eye.roots.contains_key(node))
+        let keep = shadow_roots.contains(node)
+            || driver.eyes.iter().any(|eye| eye.roots.contains_key(node));
+        if !keep {
+            debug!(target: super::models::LIFECYCLE, event = "canonical_pruned", frame, root = ?node);
+        }
+        keep
     });
     driver.models.retain(
         &keep,
@@ -1106,6 +1113,7 @@ fn update(
             break;
         }
     }
+    let requested_nodes = stages.len();
     let staged = driver.models.stage_one(
         stages,
         directional_leads,
@@ -1116,6 +1124,12 @@ fn update(
         &input.textures,
         &input.device,
         &mut commands,
+        frame,
+    );
+    driver.models.report_pending(
+        frame,
+        [demand[0].len(), demand[1].len(), directional_requests],
+        requested_nodes,
     );
     if let Some(progress) = shadow_progress.as_deref_mut() {
         if let Some(node) = staged.staged {
@@ -2246,6 +2260,9 @@ impl CanonicalRoot {
         }
         let basis =
             CanonicalSlabs::from_receipts(node, tiers, slabs.values().copied()).map(Arc::new);
+        debug!(target: super::models::LIFECYCLE, event = "canonical_acquired", frame, root = ?node,
+            canonical_slabs = slabs.len(), ?change, had_prior = prior.is_some(), replaced,
+            source_generation = tiers.request.source_generation, sequence = tiers.request.sequence);
         if trace {
             info!(app_frame = frame, root = ?node, canonical_slabs = slabs.len(),
                 occupied_slabs = slabs.values().filter(|slab| slab.rows != 0).count(),
@@ -2674,7 +2691,16 @@ fn probe_models(
                 .prepared_binding(*image, &rows, &meshes, &allocator, &images)
                 .is_some()
         });
-        probe.ready.store(ready, Ordering::Release);
+        if bevy::log::tracing::enabled!(target: super::models::LIFECYCLE, bevy::log::Level::DEBUG) {
+            if probe.ready.swap(ready, Ordering::AcqRel) != ready {
+                for (owner, _) in &probe.owners {
+                    debug!(target: super::models::LIFECYCLE, event = "prepared_state", frame = frame.application_frame,
+                        node = ?owner.node, storage = owner.storage().to_bits(), ready);
+                }
+            }
+        } else {
+            probe.ready.store(ready, Ordering::Release);
+        }
     }
 }
 
@@ -2980,6 +3006,11 @@ fn observe(
                 "forest runtime scoped color submitted");
         }
         if !acknowledged {
+            for model in attached.pending.cut().models() {
+                debug!(target: super::models::LIFECYCLE, event = "color_submitted", frame = frame.application_frame,
+                    node = ?model.node, reflected = target.reflected, eye = target.eye.to_bits(),
+                    storage = model.storage().to_bits(), alias = model.representative.to_bits());
+            }
             *attached.report.lock().unwrap() = Some(proof);
             attached.acknowledged.store(true, Ordering::Release);
         }
