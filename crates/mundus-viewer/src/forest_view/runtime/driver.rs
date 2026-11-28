@@ -106,6 +106,7 @@ type MainCutQuery<'w, 's> = Query<
 #[derive(SystemParam)]
 struct MainInputs<'w, 's> {
     eye: MainCutQuery<'w, 's>,
+    shadow_casters: directional::visibility::CasterLists<'w, 's>,
     startup: Option<Res<'w, ForestTierStartup>>,
     editor: Option<ResMut<'w, Editor>>,
     canopy_jobs: Option<ResMut<'w, crate::forest_tier_startup::CanopyJobs>>,
@@ -1018,6 +1019,7 @@ fn update(
                         index: &input.index,
                         canopies: jobs,
                         regional: regional.as_deref(),
+                        caster_lists: &input.shadow_casters,
                     },
                 ),
                 _ => directional::Demand::default(),

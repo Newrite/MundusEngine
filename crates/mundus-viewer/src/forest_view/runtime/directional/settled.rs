@@ -88,7 +88,7 @@ impl Selection {
                 View {
                     receiver,
                     regional: regional.is_some(),
-                    covered: covered_roots(regional, receiver, &roots).collect(),
+                    covered: applied_regions(regional, receiver).collect(),
                 }
             })
             .collect();
@@ -132,8 +132,7 @@ impl Selection {
                     && {
                         let regional = active_region(input.regional, live);
                         cached.regional == regional.is_some()
-                            && covered_roots(regional, live, &self.roots)
-                                .eq(cached.covered.iter().copied())
+                            && applied_regions(regional, live).eq(cached.covered.iter().copied())
                     }
             })
             && selection.cuts.iter().all(|(&(pass, root), cut)| {
@@ -173,17 +172,13 @@ fn active_region(
     regional.filter(|regions| regions.has_cut(view.pass))
 }
 
-fn covered_roots<'a>(
-    regional: Option<&'a RegionalCanopies>,
+fn applied_regions(
+    regional: Option<&RegionalCanopies>,
     view: DirectionalForestView,
-    roots: &'a [ForestFrontierScope],
-) -> impl Iterator<Item = HlodNode> + 'a {
-    regional.into_iter().flat_map(move |regional| {
-        roots
-            .iter()
-            .map(|scope| scope.root)
-            .filter(move |&root| regional.covers(view.pass, root))
-    })
+) -> impl Iterator<Item = HlodNode> + '_ {
+    regional
+        .into_iter()
+        .flat_map(move |regional| regional.applied_nodes(view.pass))
 }
 
 fn same_frustum(left: &Frustum, right: &Frustum) -> bool {

@@ -69,6 +69,7 @@ pub(super) struct Directional {
     cuts: BTreeMap<(DirectionalForestPass, HlodNode), Arc<Cut>>,
     incumbents: BTreeMap<(DirectionalForestPass, HlodNode), Arc<Cut>>,
     groups: BTreeMap<HlodNode, Arc<Group>>,
+    unseen: BTreeMap<(DirectionalForestPass, HlodNode), visibility::MissingCaster>,
     refused: BTreeMap<(DirectionalForestPass, HlodNode), u32>,
     canopy: canopy::Regions,
     settled: Option<settled::Selection>,
@@ -129,6 +130,7 @@ pub(super) struct Inputs<'a> {
     pub(super) index: &'a crate::SceneIndex,
     pub(super) canopies: &'a crate::forest_tier_startup::CanopyJobs,
     pub(super) regional: Option<&'a RegionalCanopies>,
+    pub(super) caster_lists: &'a visibility::CasterLists<'a, 'a>,
 }
 
 impl Directional {
@@ -144,6 +146,16 @@ impl Directional {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.forest.directional_selection").entered();
         let views: Vec<_> = views.into_iter().collect();
+        // The engine already determines stock visibility for each cascade.
+        // A missing caster witnesses that a whole group cannot replace stock.
+        // Observe that one caster until it returns, then recheck the full group.
+        let visibility_recovered = views.iter().any(|&view| {
+            visibility::CasterList::current(input.caster_lists, view).is_some_and(|list| {
+                self.unseen
+                    .iter()
+                    .any(|(&(pass, _), witness)| pass == view.pass && list.recovered(witness))
+            })
+        });
         let mut canopy_demand = Demand::default();
         self.canopy.begin();
         for &view in &views {
@@ -154,7 +166,8 @@ impl Directional {
                 self.canopy.select(view, bands, input, &mut canopy_demand);
             }
         }
-        let mut demand = if let Some(settled) = &self.settled
+        let mut demand = if !visibility_recovered
+            && let Some(settled) = &self.settled
             && settled.current(self, roots.clone(), &views, bands, policy, input)
         {
             settled.demand.clone()
@@ -189,6 +202,8 @@ impl Directional {
         for &view in views {
             let regional = input.regional.filter(|regions| regions.has_cut(view.pass));
             let covered = |node| regional.is_some_and(|regions| regions.covers(view.pass, node));
+            let overlaps = |node| regional.is_some_and(|regions| regions.overlaps(view.pass, node));
+            let caster_list = visibility::CasterList::current(input.caster_lists, view);
             let started = Instant::now();
             let mut visited = 0;
             let mut offered = 0;
@@ -203,9 +218,8 @@ impl Directional {
                 if let Some(last) = &last {
                     last.observe_first_submission(view.pass, scope.root, frame);
                 }
-                let recent = |value: u32| frame.wrapping_sub(value) <= 1;
                 if let Some(last) = &last
-                    && last.receipt.refusal_frame().is_some_and(recent)
+                    && last.receipt.refusal_frame().is_some()
                 {
                     settled = false;
                     for group in &last.groups {
@@ -213,17 +227,19 @@ impl Directional {
                     }
                 }
                 let old = self.incumbents.remove(&address);
-                let applied =
-                    last.as_ref()
-                        .filter(|cut| cut.receipt.frame().is_some())
-                        .cloned()
-                        .or(old)
-                        .filter(|cut| {
-                            same_tiers(cut.frontier.scope(), input.tiers)
-                                && cut.groups.iter().all(|group| {
-                                    view.intersects(group.bounds) && group.current(input)
-                                })
-                        });
+                let applied = last
+                    .as_ref()
+                    .filter(|cut| cut.receipt.frame().is_some())
+                    .cloned()
+                    .or(old)
+                    .filter(|cut| {
+                        same_tiers(cut.frontier.scope(), input.tiers)
+                            && cut.groups.iter().all(|group| {
+                                !overlaps(group.node)
+                                    && view.intersects(group.bounds)
+                                    && group.current(input)
+                            })
+                    });
                 let mut remaining = policy.max_source_draws.get() as usize;
                 let selection = footprint.select_directional(
                     view.pass.eye,
@@ -233,14 +249,17 @@ impl Directional {
                     |ready| match &*ready.token {
                         Member::Source => true,
                         Member::Proxy(group) => {
-                            view.intersects(group.bounds) && group.current(input)
+                            !overlaps(group.node)
+                                && view.intersects(group.bounds)
+                                && group.current(input)
                         }
                     },
                     |scope, member| {
                         let token = match member.kind {
                             ForestFrontierKind::Source => Member::Source,
                             ForestFrontierKind::Proxy => {
-                                if self.refused.contains_key(&(view.pass, member.node)) {
+                                let address = (view.pass, member.node);
+                                if overlaps(member.node) || self.refused.contains_key(&address) {
                                     return None;
                                 }
                                 asked.insert(member.node);
@@ -248,6 +267,15 @@ impl Directional {
                                     self.group(scope, member.node, bounds, input)
                                 });
                                 let group = group?;
+                                if let Some(list) = &caster_list {
+                                    if let Some(missing) =
+                                        list.missing(&group, self.unseen.get(&address))
+                                    {
+                                        self.unseen.insert(address, missing);
+                                        return None;
+                                    }
+                                    self.unseen.remove(&address);
+                                }
                                 // Leave oversized branches in current stock
                                 // while the solver considers smaller groups.
                                 remaining = remaining.checked_sub(group.source.covered.len())?;
@@ -273,6 +301,7 @@ impl Directional {
                 };
                 for item in selection.demand {
                     if item.preparation != ForestPreparation::Proxy
+                        || overlaps(item.node)
                         || item.bounds.is_none_or(|bounds| !view.intersects(bounds))
                     {
                         continue;
@@ -333,7 +362,8 @@ impl Directional {
                     cut.receipt.frame().is_some()
                         && same_tiers(cut.frontier.scope(), input.tiers)
                         && cut.groups.iter().all(|group| {
-                            view.intersects(group.bounds)
+                            !overlaps(group.node)
+                                && view.intersects(group.bounds)
                                 && group.current(input)
                                 && HlodDistance::to_bounds(view.position, group.bounds).is_ok_and(
                                     |distance| {
@@ -364,6 +394,13 @@ impl Directional {
         self.cuts = cuts;
         self.incumbents = incumbents;
         self.groups.retain(|node, _| asked.contains(node));
+        self.unseen.retain(|&(pass, node), witness| {
+            views.iter().any(|view| view.pass == pass)
+                && self
+                    .groups
+                    .get(&node)
+                    .is_some_and(|group| std::ptr::eq(witness.group.as_ptr(), Arc::as_ptr(group)))
+        });
         demand.models.sort_unstable();
         demand.models.dedup();
         if settled && self.refused.is_empty() && self.incumbents.is_empty() {

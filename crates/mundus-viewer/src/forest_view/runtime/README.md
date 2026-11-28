@@ -47,6 +47,11 @@ Ready groups used to evaluate a frontier remain available until the selection
 drops those inputs. This preserves the result when a group is valid but another
 representation wins. Pending groups wake the retained decision on a real
 source, placement, model readiness, or mesh backing change.
+The engine's existing cascade caster list can reject a whole-group offer
+before it recalls dormant storage. A missing source is a witness for that
+group and cascade, and the full group is tested again when the source returns.
+An applied independent regional canopy leaves ordinary directional offers
+eligible only in non-overlapping branches of the same root.
 Main discovery preserves an active wave while its source or model preparation
 advances. A stalled request returns on a relevant input change or recovery of
 the denied reservation. Work displaced by a directional wave can resume when
