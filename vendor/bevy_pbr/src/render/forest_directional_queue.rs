@@ -474,7 +474,42 @@ struct Ownership {
     frame: u32,
     committed: bool,
     refused: Vec<Arc<ForestDirectionalReceipt>>,
-    unprofitable: Vec<Arc<ForestDirectionalReceipt>>,
+    unprofitable: Vec<(Arc<ForestDirectionalReceipt>, usize)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DrawCost {
+    stock_draws: usize,
+    proxy_draws: usize,
+    stock_indices: u64,
+    proxy_indices: u64,
+}
+
+#[derive(Default)]
+struct LosingCohort {
+    draws: Option<usize>,
+    indices: Option<usize>,
+}
+
+impl LosingCohort {
+    fn observe(&mut self, index: usize, before: DrawCost, total: DrawCost) {
+        if total.stock_draws - before.stock_draws <= total.proxy_draws - before.proxy_draws {
+            self.draws.get_or_insert(index);
+        }
+        if total.stock_indices - before.stock_indices <= total.proxy_indices - before.proxy_indices {
+            self.indices.get_or_insert(index);
+        }
+    }
+
+    fn for_total(&self, total: DrawCost) -> Option<usize> {
+        if total.stock_draws <= total.proxy_draws {
+            self.draws
+        } else if total.stock_indices <= total.proxy_indices {
+            self.indices
+        } else {
+            None
+        }
+    }
 }
 
 impl Ownership {
@@ -484,8 +519,8 @@ impl Ownership {
             for receipt in &self.refused {
                 receipt.refuse(frame);
             }
-            for receipt in &self.unprofitable {
-                receipt.decline_unprofitable(frame);
+            for (receipt, cohort) in &self.unprofitable {
+                receipt.decline_unprofitable(frame, *cohort);
             }
         }
         self.committed
@@ -972,7 +1007,13 @@ impl QueuedDirectionalForest {
                     let mut carrier = None;
                     let mut stock_indices = 0u64;
                     let mut proxy_indices = 0u64;
-                    for group in &choice.groups {
+                    let mut cohorts = choice.cohort_ends.iter().copied().enumerate().peekable();
+                    let mut cohort_start = DrawCost::default();
+                    let mut losing = LosingCohort::default();
+                    if choice.cohort_ends.last() != Some(&choice.groups.len()) {
+                        return None;
+                    }
+                    for (part, group) in choice.groups.iter().enumerate() {
                         let first = group.models.first()?;
                         let material = inputs.materials.get(first.source.material.untyped())?;
                         if !material.properties.shadows_enabled {
@@ -1213,15 +1254,34 @@ impl QueuedDirectionalForest {
                                 instances,
                             });
                         }
+                        if let Some((index, _)) = cohorts.next_if(|&(_, end)| end == part + 1) {
+                            let cost = DrawCost {
+                                stock_draws: sources.len(),
+                                proxy_draws: draws.len(),
+                                stock_indices,
+                                proxy_indices,
+                            };
+                            losing.observe(index, cohort_start, cost);
+                            cohort_start = cost;
+                        }
+                    }
+                    if cohorts.next().is_some() {
+                        return None;
                     }
                     let (pair, batch, bin) = carrier?;
                     if sources.len() <= draws.len() || stock_indices <= proxy_indices {
                         failed = None;
-                        unprofitable.push(choice.receipt.clone());
+                        let cohort = losing.for_total(cohort_start);
+                        if let Some(index) = cohort {
+                            unprofitable.push((choice.receipt.clone(), index));
+                        } else {
+                            refused.push(choice.receipt.clone());
+                        }
                         report_rejection("profitability", None);
                         tracing::debug!(target: "mundus_forest_directional_admission",
                             frame = stamp.frame, view = ?stamp.view,
                             receipt = ?Arc::as_ptr(&choice.receipt),
+                            ?cohort,
                             stock_draws = sources.len(), proxy_draws = draws.len(),
                             stock_indices, proxy_indices, "directional forest profitability comparison");
                         return None;
@@ -1284,6 +1344,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aggregate_index_loss_only_names_a_losing_cohort() {
+        let mut loss = LosingCohort::default();
+        let profitable = DrawCost {
+            stock_draws: 3,
+            proxy_draws: 1,
+            stock_indices: 100,
+            proxy_indices: 80,
+        };
+        let total = DrawCost {
+            stock_draws: 5,
+            proxy_draws: 2,
+            stock_indices: 108,
+            proxy_indices: 140,
+        };
+        loss.observe(0, DrawCost::default(), profitable);
+        loss.observe(1, profitable, total);
+        assert_eq!(loss.for_total(total), Some(1));
+        assert_eq!(loss.for_total(profitable), None);
+    }
+
+    #[test]
+    fn aggregate_draw_loss_uses_the_draw_comparison() {
+        let mut loss = LosingCohort::default();
+        let first = DrawCost {
+            stock_draws: 4,
+            proxy_draws: 1,
+            stock_indices: 80,
+            proxy_indices: 100,
+        };
+        let total = DrawCost {
+            stock_draws: 5,
+            proxy_draws: 5,
+            stock_indices: 310,
+            proxy_indices: 200,
+        };
+        loss.observe(0, DrawCost::default(), first);
+        loss.observe(1, first, total);
+        assert_eq!(loss.for_total(total), Some(1));
+    }
+
+    #[test]
     fn only_current_hlod_ownership_reports_a_rejected_selection() {
         let receipt = Arc::new(ForestDirectionalReceipt::default());
         let comparison = Arc::new(ForestDirectionalReceipt::default());
@@ -1291,15 +1392,15 @@ mod tests {
             frame: 17,
             committed: false,
             refused: vec![receipt.clone()],
-            unprofitable: vec![comparison.clone()],
+            unprofitable: vec![(comparison.clone(), 3)],
         };
         assert!(!owner.commit(16, true));
         assert!(!owner.commit(17, false));
         assert_eq!(receipt.refusal_frame(), None);
-        assert_eq!(comparison.unprofitable_frame(), None);
+        assert_eq!(comparison.unprofitable_cohort(), None);
         assert!(owner.commit(17, true));
         assert_eq!(receipt.refusal_frame(), Some(17));
-        assert_eq!(comparison.unprofitable_frame(), Some(17));
+        assert_eq!(comparison.unprofitable_cohort(), Some(3));
         assert_eq!(comparison.refusal_frame(), None);
     }
 }

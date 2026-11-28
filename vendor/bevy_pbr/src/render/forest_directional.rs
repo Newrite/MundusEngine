@@ -73,6 +73,8 @@ pub struct ForestDirectionalOffer {
 /// Every material group in a single spatial cut at one physical view.
 pub struct ForestDirectionalSelection {
     pub groups: Box<[Arc<ForestDirectionalGroup>]>,
+    /// Exclusive end of each spatial cohort in the flattened material list.
+    pub cohort_ends: Arc<[usize]>,
     pub receipt: Arc<ForestDirectionalReceipt>,
 }
 
@@ -137,8 +139,9 @@ impl ForestDirectionalReceipt {
         self.stamped_frame(2)
     }
 
-    pub fn unprofitable_frame(&self) -> Option<u32> {
-        self.stamped_frame(3)
+    pub fn unprofitable_cohort(&self) -> Option<usize> {
+        let stamp = self.0.load(Ordering::Acquire);
+        (stamp & 3 == 3).then(|| (stamp >> 34) as usize)
     }
 
     fn stamped_frame(&self, state: u64) -> Option<u32> {
@@ -154,8 +157,14 @@ impl ForestDirectionalReceipt {
         self.set(frame, 2);
     }
 
-    fn decline_unprofitable(&self, frame: u32) {
-        self.set(frame, 3);
+    fn decline_unprofitable(&self, frame: u32, cohort: usize) {
+        // Low 2 bits are status, then the 32-bit frame, then the cohort.
+        // An unrepresentable witness stays a transient refusal.
+        if cohort < (1 << 30) {
+            self.set(frame, ((cohort as u64) << 34) | 3);
+        } else {
+            self.refuse(frame);
+        }
     }
 
     fn set(&self, frame: u32, state: u64) {
@@ -172,6 +181,18 @@ impl ForestDirectionalReceipt {
 #[cfg(test)]
 mod tests {
     use super::ForestDirectionalReceipt;
+
+    #[test]
+    fn profitability_receipt_identifies_one_cohort_across_frame_wrap() {
+        let receipt = ForestDirectionalReceipt::default();
+        receipt.decline_unprofitable(u32::MAX, 109);
+        assert_eq!(receipt.unprofitable_cohort(), Some(109));
+        receipt.record(u32::MAX - 1);
+        assert_eq!(receipt.unprofitable_cohort(), Some(109));
+        receipt.record(0);
+        assert_eq!(receipt.frame(), Some(0));
+        assert_eq!(receipt.unprofitable_cohort(), None);
+    }
 
     #[test]
     fn each_cohort_replaces_its_first_physical_member_and_preserves_interleaved_stock() {

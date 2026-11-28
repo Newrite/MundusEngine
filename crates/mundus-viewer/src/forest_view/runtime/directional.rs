@@ -100,6 +100,7 @@ impl Comparison {
 struct Cut {
     frontier: ForestFrontier<Member>,
     groups: Box<[Arc<Group>]>,
+    cohort_ends: Arc<[usize]>,
     receipt: Arc<ForestDirectionalReceipt>,
     observed_submission: AtomicBool,
     source_draws: usize,
@@ -251,21 +252,21 @@ impl Directional {
                     last.observe_first_submission(view.pass, scope.root, frame);
                 }
                 if let Some(last) = &last {
-                    let refusal = if last.receipt.unprofitable_frame().is_some() {
-                        if last.comparison.current(view, stock) {
-                            Some(Refusal::Unprofitable(last.comparison))
-                        } else {
-                            None
+                    if let Some(index) = last.receipt.unprofitable_cohort() {
+                        if last.comparison.current(view, stock)
+                            && let Some(group) = last.groups.get(index)
+                        {
+                            settled = false;
+                            self.refused.insert(
+                                (view.pass, group.node),
+                                Refusal::Unprofitable(last.comparison),
+                            );
                         }
-                    } else {
-                        last.receipt
-                            .refusal_frame()
-                            .map(|_| Refusal::Binding(frame))
-                    };
-                    if let Some(refusal) = refusal {
+                    } else if last.receipt.refusal_frame().is_some() {
                         settled = false;
                         for group in &last.groups {
-                            self.refused.insert((view.pass, group.node), refusal);
+                            self.refused
+                                .insert((view.pass, group.node), Refusal::Binding(frame));
                         }
                     }
                 }
@@ -574,9 +575,17 @@ impl Cut {
     fn new(frontier: ForestFrontier<Member>, comparison: Comparison) -> Option<Self> {
         let groups: Box<[_]> = Self::groups(&frontier).cloned().collect();
         let source_draws = groups.iter().map(|group| group.source.covered.len()).sum();
+        let cohort_ends = groups
+            .iter()
+            .scan(0, |end, group| {
+                *end += group.materials.len();
+                Some(*end)
+            })
+            .collect();
         (!groups.is_empty()).then(|| Self {
             frontier,
             groups,
+            cohort_ends,
             source_draws,
             receipt: Arc::default(),
             observed_submission: AtomicBool::default(),
@@ -860,6 +869,7 @@ fn extract(
                 };
                 Some(ForestDirectionalSelection {
                     groups: payloads,
+                    cohort_ends: cut.cohort_ends.clone(),
                     receipt: cut.receipt.clone(),
                 })
             };
