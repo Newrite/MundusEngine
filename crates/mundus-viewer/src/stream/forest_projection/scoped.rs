@@ -194,7 +194,11 @@ impl ScopedForestProjectionCache {
         // the existing request roster and texture floors as well as the cut.
         if self.views[1 - index].is_none()
             && self.views[index].as_ref().is_some_and(|previous| {
+                // Complete roots nominate all their sections. Requests left by
+                // a rejected or subsequently revoked root still need pruning.
+                let sections: usize = previous.roots.values().map(|root| root.sections.len()).sum();
                 candidates.len() == previous.roots.len()
+                    && sections == self.requested[index].len()
                     && candidates.iter().zip(previous.roots.values()).all(
                         |((cut, _), root)| {
                             root.complete
