@@ -389,6 +389,13 @@ enum StockGate {
 }
 
 impl Attachment {
+    fn committed_successor_frame(&self) -> Option<u32> {
+        self.pending
+            .packet
+            .coverage_frame()
+            .or_else(|| self.pending.packet.per_tree_successor_frame())
+    }
+
     fn report_stock_gate(&self, gate: StockGate) {
         let Some(last) = &self.stock_gate else { return };
         let mut last = last.lock().unwrap();
@@ -415,7 +422,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
         directional_policy,
         ..default()
     })
-    .add_systems(First, adopt_regional_successors)
+    .add_systems(First, adopt_successors)
     .add_systems(
         PostUpdate,
         update
@@ -465,7 +472,7 @@ pub(super) fn install(app: &mut App, trace: bool) {
     }
 }
 
-fn adopt_regional_successors(
+fn adopt_successors(
     mut driver: ResMut<Driver>,
     mut owner: ResMut<ForestRuntime>,
     mut visual: ResMut<VisualForestProducts>,
@@ -481,7 +488,7 @@ fn adopt_regional_successors(
     {
         let Some(next) = root
             .successor
-            .take_if(|next| next.pending.packet.coverage_frame().is_some())
+            .take_if(|next| next.committed_successor_frame().is_some())
         else {
             continue;
         };
@@ -493,9 +500,13 @@ fn adopt_regional_successors(
                 root = ?next.pending.cut().scope().root,
                 incumbent_generation = %old.pending.packet.generation(),
                 successor_generation = %next.pending.packet.generation(),
-                successor_frame = ?next.pending.packet.coverage_frame(),
+                successor_frame = ?next.committed_successor_frame(),
                 models = ?next.pending.cut().models().iter().map(|model| model.node).collect::<Vec<_>>(),
-                "forest runtime adopted direct regional successor"
+                "{}", if next.authoritative {
+                    "forest runtime adopted direct regional successor"
+                } else {
+                    "forest runtime adopted direct per-tree successor"
+                }
             );
         }
         if let Some(stock) = &next.routed_stock {
@@ -507,7 +518,9 @@ fn adopt_regional_successors(
             }
         }
         owner.nominate(&next.pending);
-        owner.accept_authoritative(&next.pending, &stream);
+        if next.authoritative {
+            owner.accept_authoritative(&next.pending, &stream);
+        }
         if let Some(stock) = &next.routed_stock
             && let Some(old) = old
         {
@@ -517,13 +530,15 @@ fn adopt_regional_successors(
                 stock.donor_roots.iter().copied(),
             );
         }
-        visual.protect_selected(
-            next.pending
-                .cut()
-                .models()
-                .iter()
-                .filter_map(|model| model.regional_product().is_some().then_some(model.node)),
-        );
+        if next.authoritative {
+            visual.protect_selected(
+                next.pending
+                    .cut()
+                    .models()
+                    .iter()
+                    .filter_map(|model| model.regional_product().is_some().then_some(model.node)),
+            );
+        }
         root.submitted = None;
         root.near_stock = false;
         root.clipped_aliases = false;
@@ -1981,14 +1996,33 @@ fn select_eye(
                 bindings.materials,
             ) {
                 "successor model backing changed"
-            } else if cut.request_regional_successor(
-                root.key,
-                StaticMeshPrimaryIntent::new(
-                    &staged.pending.packet,
-                    frame,
-                    StaticMeshRangeFrontier::Parent,
-                ),
-            ) {
+            } else if if staged.authoritative {
+                cut.request_regional_successor(
+                    root.key,
+                    StaticMeshPrimaryIntent::new(
+                        &staged.pending.packet,
+                        frame,
+                        StaticMeshRangeFrontier::Parent,
+                    ),
+                )
+            } else {
+                view.stationary
+                    && staged
+                        .grazing
+                        .as_ref()
+                        .is_some_and(|proof| view.raster == Some(proof.view))
+                    && root.submitted.as_ref().is_some_and(|receipt| {
+                        cut.request_per_tree_successor(
+                            root.key,
+                            StaticMeshPrimaryIntent::new(
+                                &staged.pending.packet,
+                                frame,
+                                StaticMeshRangeFrontier::Parent,
+                            ),
+                            receipt,
+                        )
+                    })
+            } {
                 root.near_stock = false;
                 owner.need_stock_cells(staged.pending.cut().scope(), staged.released_cells.clone());
                 continue;
@@ -2249,7 +2283,77 @@ fn install_one(
                 // Promotion compares separately verified incumbent and stock-delta
                 // work. The stock-only witness is for initial acquisition.
                 if grazing.is_some() || outgoing.grazing.is_some() {
-                    continue;
+                    let Some(raster) = view.raster.filter(|_| {
+                        view.optics.is_none()
+                            && view.stationary
+                            && outgoing
+                                .grazing
+                                .as_ref()
+                                .is_none_or(|proof| Some(proof.view) == view.raster)
+                    }) else {
+                        continue;
+                    };
+                    if !prepared.same_stock_routing(outgoing.pending.cut())
+                        || !outgoing.pending.cut().current(stream)
+                    {
+                        continue;
+                    }
+                    let Some(receipt) = &root.submitted else {
+                        continue;
+                    };
+                    let Some(generation) = next_serial(generation) else {
+                        return false;
+                    };
+                    let Some(pending) = prepared.packet(generation, false) else {
+                        continue;
+                    };
+                    let intent = StaticMeshPrimaryIntent::new(
+                        &pending.packet,
+                        frame,
+                        StaticMeshRangeFrontier::Parent,
+                    );
+                    if !view
+                        .cut
+                        .as_mut()
+                        .unwrap()
+                        .request_per_tree_successor(root.key, intent, receipt)
+                    {
+                        continue;
+                    }
+                    let needs_clip = grazing.is_some();
+                    for alias in prepared
+                        .aliases()
+                        .filter(|&alias| !outgoing.pending.cut().aliases().any(|old| old == alias))
+                    {
+                        let mut alias = commands.entity(alias);
+                        alias.insert(Visibility::Visible);
+                        if needs_clip {
+                            alias.insert(NoFrustumCulling);
+                        }
+                    }
+                    debug!(target: "mundus_forest_lod", frame, root = ?prepared.scope().root,
+                        incumbent = %outgoing.pending.packet.generation(),
+                        successor = %pending.packet.generation(),
+                        covered_rows = prepared.covered_rows(),
+                        shared_aliases = prepared.aliases().filter(|&alias| outgoing.pending.cut().aliases().any(|old| old == alias)).count(),
+                        "staged same-roster per-tree successor");
+                    root.successor = Some(Arc::new(Attachment {
+                        pending,
+                        authoritative: false,
+                        routing_only: false,
+                        routed_stock: None,
+                        released_cells: BTreeSet::new(),
+                        exclusive: AtomicBool::new(false),
+                        acknowledged: AtomicBool::new(false),
+                        report: Mutex::new(None),
+                        stock_gate: trace.then(Mutex::default),
+                        grazing: Some(grazing.unwrap_or_else(|| {
+                            grazing::Proof::new(raster, view.frustum, view.stock_floor_required)
+                        })),
+                    }));
+                    root.incoming = None;
+                    root.prepared = None;
+                    return true;
                 }
                 let cut = view.cut.as_mut().unwrap();
                 if let Some(submitted) = &root.submitted
@@ -2364,7 +2468,7 @@ fn regional_transition(
     }) {
         return None;
     }
-    if candidate.same_regional_routing(incumbent) {
+    if candidate.same_stock_routing(incumbent) {
         return Some(RegionalTransition::SameRouting);
     }
     if let Some(delta) = candidate.regional_stock_delta(incumbent) {
@@ -2811,7 +2915,7 @@ fn extract(
                 continue;
             };
             if let Some(next) = root.successor.as_ref() {
-                if next.pending.packet.coverage_frame().is_some() {
+                if next.committed_successor_frame().is_some() {
                     attachment = next;
                 } else if next.pending.cut().current(&stream)
                     && next
@@ -2901,7 +3005,7 @@ fn prepare_previews(
     let _zone = (!frame.successors.is_empty() || !frame.previews.is_empty())
         .then(|| bevy::log::info_span!("streaming.forest.prepare_successors").entered());
     for (eye, next) in &frame.successors {
-        if steady.stage_regional_successor(*eye, &next.pending.packet, &rows, &phases) {
+        if steady.stage_forest_successor(*eye, &next.pending.packet, &rows, &phases) {
             next.report_stock_gate(StockGate::Offered);
         }
     }
@@ -3212,6 +3316,7 @@ fn observe(
                 target.source.len(),
                 steady.work_for(target.eye, &attached.pending.packet),
                 target.visibility.as_ref(),
+                &steady,
             );
             let owners: Vec<_> = applied
                 .models()

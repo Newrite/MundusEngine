@@ -185,10 +185,14 @@ pub(super) fn drive_motion(
         let target = segment.pose();
         if elapsed < duration {
             let portion = elapsed.as_secs_f32() / duration.as_secs_f32();
-            motion.0 = Some(
+            // Repeated waypoints are exact stationary holds. Interpolation
+            // of equal endpoints can still change the camera stamp by an ulp.
+            motion.0 = Some(if from == target {
+                target
+            } else {
                 Transform::from_translation(from.translation.lerp(target.translation, portion))
-                    .with_rotation(from.rotation.slerp(target.rotation, portion)),
-            );
+                    .with_rotation(from.rotation.slerp(target.rotation, portion))
+            });
             if route.leg != Some(i) {
                 route.leg = Some(i);
                 info!(

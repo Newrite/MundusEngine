@@ -170,7 +170,10 @@ impl RegionalCoverage {
     ) -> Option<Self> {
         let basis = authoritative_rows.first()?.basis();
         let material = AssetId::default();
-        let authority = Cover::collect(basis, authoritative_rows.iter().map(|rows| (material, rows)))?;
+        let authority = Cover::collect(
+            basis,
+            authoritative_rows.iter().map(|rows| (material, rows)),
+        )?;
         let covered = Cover::collect(basis, product_rows.iter().map(|rows| (material, rows)))?;
         if !authority.same(&covered) {
             return None;
@@ -196,7 +199,11 @@ impl RegionalCoverage {
         {
             return None;
         }
-        Some(Self { product, bindings, authority })
+        Some(Self {
+            product,
+            bindings,
+            authority,
+        })
     }
 }
 
@@ -345,22 +352,37 @@ impl StaticMeshStockRoster {
     pub(super) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+    /// Two independently composed cuts must agree on every whole stock draw
+    /// as well as its ordered material/row layout in this source generation.
+    pub(super) fn same_whole_draws(&self, other: &Self) -> bool {
+        self.same(other)
+            || (self.0.cover.basis.same_basis(&other.0.cover.basis)
+                && self.0.draws.len() == other.0.draws.len()
+                && self.0.draws.iter().zip(&other.0.draws).all(|(a, b)| {
+                    a.draw == b.draw && a.material == b.material && a.rows.runs() == b.rows.runs()
+                }))
+    }
+
     /// Prove identical canonical rows and materials between whole stock draws
     /// and a proposed replacement. Draw order and bucket boundaries may differ.
     pub(crate) fn matches_rows<'a>(
         &self,
         draws: impl IntoIterator<Item = (AssetId<StandardMaterial>, &'a StaticMeshCanonicalRows)>,
     ) -> bool {
-        Cover::collect(&self.0.cover.basis, draws)
-            .is_some_and(|cover| self.0.cover.same(&cover))
+        Cover::collect(&self.0.cover.basis, draws).is_some_and(|cover| self.0.cover.same(&cover))
     }
     /// Canopy geometry owns complete canonical rows across material cohorts.
     pub(crate) fn matches_row_coverage(&self, rows: &[StaticMeshCanonicalRows]) -> bool {
         let material = AssetId::default();
         let basis = &self.0.cover.basis;
         let selected = Cover::collect(basis, rows.iter().map(|rows| (material, rows)));
-        let stock = Cover::collect(basis, self.0.draws.iter().map(|draw| (material, &draw.rows)));
-        selected.zip(stock).is_some_and(|(selected, stock)| selected.same(&stock))
+        let stock = Cover::collect(
+            basis,
+            self.0.draws.iter().map(|draw| (material, &draw.rows)),
+        );
+        selected
+            .zip(stock)
+            .is_some_and(|(selected, stock)| selected.same(&stock))
     }
 
     pub(crate) fn binding(
@@ -447,7 +469,11 @@ impl StaticMeshSubmittedCover {
             frame,
             frontier,
             cover: regional.authority.clone().or_else(|| {
-                packet.0.canonical_stock.as_ref().map(|stock| stock.0.cover.clone())
+                packet
+                    .0
+                    .canonical_stock
+                    .as_ref()
+                    .map(|stock| stock.0.cover.clone())
             })?,
         })
     }
@@ -644,7 +670,10 @@ mod tests {
         let rows = |range| {
             StaticMeshCanonicalRows::new(
                 &basis,
-                Box::new([StaticMeshCanonicalRun { slab: 0, rows: range }]),
+                Box::new([StaticMeshCanonicalRun {
+                    slab: 0,
+                    rows: range,
+                }]),
             )
             .unwrap()
         };
@@ -689,7 +718,10 @@ mod tests {
         let key = NonZeroU64::MIN;
         let mut cut = StaticMeshPrimaryCut::default();
         assert!(cut.install(key, regional.clone()));
-        regional.0.regional_coverage_frame.store(42, Ordering::Release);
+        regional
+            .0
+            .regional_coverage_frame
+            .store(42, Ordering::Release);
         regional.0.authority.offer_hint.store(2, Ordering::Release);
         let mut successor = next(2);
         assert!(successor.continue_authoritative_aliases(&regional));
@@ -709,7 +741,10 @@ mod tests {
             eye,
             packet: successor.clone(),
             overlap: leased.is_none(),
-            state: EyeState { leased, ..Default::default() },
+            state: EyeState {
+                leased,
+                ..Default::default()
+            },
         };
         let snapshots = [
             (None, false, false),
@@ -718,14 +753,20 @@ mod tests {
             (None, false, true),
         ];
         for (leased, claimed, changed) in snapshots {
-            successor.0.regional_coverage_frame.store(42, Ordering::Release);
+            successor
+                .0
+                .regional_coverage_frame
+                .store(42, Ordering::Release);
             buffers.primary.begin();
             buffers.primary.update(current(leased));
             buffers.primary.finish();
             assert_eq!(buffers.primary_claims(eye, stock), claimed);
             assert_eq!(buffers.authoritative_source_covered(view, stock), claimed);
             assert!(!buffers.authoritative_source_covered(view, alias));
-            assert_eq!(buffers.primary_blocks::<Opaque3d>(Some(eye), stock), claimed);
+            assert_eq!(
+                buffers.primary_blocks::<Opaque3d>(Some(eye), stock),
+                claimed
+            );
             assert_eq!(buffers.primary_rebin_contains(view, &stock), changed);
             assert!(!buffers.primary_source_witness(view, stock));
             assert!(buffers.primary_claims(eye, alias));
@@ -777,7 +818,12 @@ mod tests {
         );
         assert!(
             packet()
-                .with_regional_coverage(parent, product, &[span(0..5_001), span(5_000..10_000)], [binding])
+                .with_regional_coverage(
+                    parent,
+                    product,
+                    &[span(0..5_001), span(5_000..10_000)],
+                    [binding]
+                )
                 .is_none()
         );
         assert!(
@@ -785,27 +831,56 @@ mod tests {
                 .with_regional_coverage(parent, product, &[span(0..10_000)], [binding, binding])
                 .is_none()
         );
-        let foreign = StaticMeshRegionalBinding { representative: other, ..binding };
+        let foreign = StaticMeshRegionalBinding {
+            representative: other,
+            ..binding
+        };
         assert!(
             packet()
                 .with_regional_coverage(parent, product, &[span(0..10_000)], [foreign])
                 .is_none()
         );
         let regional = packet()
-            .with_regional_coverage(parent, product, &[span(5_000..10_000), span(0..5_000)], [binding])
+            .with_regional_coverage(
+                parent,
+                product,
+                &[span(5_000..10_000), span(0..5_000)],
+                [binding],
+            )
             .unwrap();
         assert_eq!(regional.regional_product(parent), Some(product));
         assert_eq!(
-            regional.regional_coverage(parent).unwrap().bindings[0].instance_rows.get(),
+            regional.regional_coverage(parent).unwrap().bindings[0]
+                .instance_rows
+                .get(),
             1,
         );
         let eye = world.spawn_empty().id();
-        let token = StaticMeshSubmittedCover::from_regional(std::sync::Weak::new(), eye, 10, parent, &regional)
-            .unwrap();
-        assert!(regional.0.canonical_stock.as_ref().unwrap().certifies(&token));
+        let token = StaticMeshSubmittedCover::from_regional(
+            std::sync::Weak::new(),
+            eye,
+            10,
+            parent,
+            &regional,
+        )
+        .unwrap();
         assert!(
-            StaticMeshSubmittedCover::from_regional(std::sync::Weak::new(), eye, 10, parent, &packet())
-                .is_none()
+            regional
+                .0
+                .canonical_stock
+                .as_ref()
+                .unwrap()
+                .certifies(&token)
+        );
+        assert!(
+            StaticMeshSubmittedCover::from_regional(
+                std::sync::Weak::new(),
+                eye,
+                10,
+                parent,
+                &packet()
+            )
+            .is_none()
         );
     }
 

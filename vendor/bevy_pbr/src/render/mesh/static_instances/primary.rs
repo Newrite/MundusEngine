@@ -35,11 +35,14 @@ type Address = (Entity, Option<StaticMeshCutScope>);
 mod lease;
 mod source_watch;
 mod stock_support;
-pub use stock_support::{StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch};
 pub use lease::{
     RequestStaticMeshPrimary, StaticMeshPrimaryIntent, StaticMeshPrimarySteady,
     StaticMeshPrimaryWork, StaticMeshPromotionStatus, install_static_mesh_primary_steady,
     leased_deferred_mask_material, leased_deferred_opaque_material,
+};
+pub use stock_support::{
+    StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock,
+    StaticMeshStockSupportEpoch,
 };
 
 /// Immutable membership for one authored footprint in one primary direct eye.
@@ -90,6 +93,7 @@ struct Membership {
     authoritative_regional: bool,
     regional_coverage_frame: AtomicU64,
     regional_submitted_frame: AtomicU64,
+    per_tree_successor_frame: AtomicU64,
     regional: [Option<coverage::RegionalCoverage>; 2],
     overlap: CpuVisibilitySelection,
     proxy_only: CpuVisibilitySelection,
@@ -235,6 +239,7 @@ impl StaticMeshPrimaryPacket {
             authoritative_regional,
             regional_coverage_frame: AtomicU64::new(0),
             regional_submitted_frame: AtomicU64::new(0),
+            per_tree_successor_frame: AtomicU64::new(0),
             regional: [None, None],
             aliases: aliases.into_boxed_slice(),
             tier_aliases,
@@ -321,7 +326,11 @@ impl StaticMeshPrimaryPacket {
             bindings,
         )?;
         let p = Arc::get_mut(&mut self.0)?;
-        let slot = if p.tier_aliases.is_some() { frontier.slot() } else { 0 };
+        let slot = if p.tier_aliases.is_some() {
+            frontier.slot()
+        } else {
+            0
+        };
         let slot = &mut p.regional[slot];
         if slot.is_some() {
             return None;
@@ -332,14 +341,19 @@ impl StaticMeshPrimaryPacket {
 
     /// Fingerprint of the immutable regional product for this frontier.
     pub fn regional_product(&self, frontier: StaticMeshRangeFrontier) -> Option<[u8; 32]> {
-        self.regional_coverage(frontier).map(|coverage| coverage.product)
+        self.regional_coverage(frontier)
+            .map(|coverage| coverage.product)
     }
 
     fn regional_coverage(
         &self,
         frontier: StaticMeshRangeFrontier,
     ) -> Option<&coverage::RegionalCoverage> {
-        let slot = if self.0.tier_aliases.is_some() { frontier.slot() } else { 0 };
+        let slot = if self.0.tier_aliases.is_some() {
+            frontier.slot()
+        } else {
+            0
+        };
         self.0.regional[slot].as_ref()
     }
 
@@ -471,6 +485,7 @@ impl StaticMeshPrimaryPacket {
     }
 
     fn clear_receipts(&self) {
+        self.0.per_tree_successor_frame.store(0, Ordering::Release);
         self.completed_slot().store(0, Ordering::Release);
         if self.is_authoritative_regional() {
             self.0.regional_coverage_frame.store(0, Ordering::Release);
@@ -492,7 +507,22 @@ impl StaticMeshPrimaryPacket {
         if !self.is_authoritative_regional() || self.0.authority.withdrawn.load(Ordering::Acquire) {
             return None;
         }
-        self.0.regional_coverage_frame.load(Ordering::Acquire)
+        self.0
+            .regional_coverage_frame
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+            .map(|frame| frame as u32)
+    }
+
+    /// Extraction committed the same-roster swap. Ordinary per-tree
+    /// admission still requires a separate physical submission receipt.
+    pub fn per_tree_successor_frame(&self) -> Option<u32> {
+        if self.0.authority.withdrawn.load(Ordering::Acquire) {
+            return None;
+        }
+        self.0
+            .per_tree_successor_frame
+            .load(Ordering::Acquire)
             .checked_sub(1)
             .map(|frame| frame as u32)
     }
@@ -910,24 +940,20 @@ impl PrimaryFrame {
     fn previews_alias(&self, eye: Entity, id: MainEntity) -> bool {
         self.preview_members.contains_key(&(eye, id)) || self.successor_members.contains(&(eye, id))
     }
-    fn changed_members(
-        ids: &mut MainEntityHashSet,
-        from: &Current,
-        other: Option<&Current>,
-    ) {
+    fn changed_members(ids: &mut MainEntityHashSet, from: &Current, other: Option<&Current>) {
         if from.claims_source_draws() {
-            ids.extend(
-                from.packet.0.sources.iter().copied().filter(|id| {
-                    other.is_none_or(|p| {
-                        !p.claims_source_draws()
-                            || !p.packet.0.sources.contains(id)
-                            || p.packet.is_authoritative_regional() != from.packet.is_authoritative_regional()
-                    })
-                }),
-            );
+            ids.extend(from.packet.0.sources.iter().copied().filter(|id| {
+                other.is_none_or(|p| {
+                    !p.claims_source_draws()
+                        || !p.packet.0.sources.contains(id)
+                        || p.packet.is_authoritative_regional()
+                            != from.packet.is_authoritative_regional()
+                })
+            }));
         }
         ids.extend(
-            from.packet.0
+            from.packet
+                .0
                 .aliases
                 .iter()
                 .filter(|id| other.is_none_or(|p| p.packet.0.aliases.binary_search(id).is_err()))
@@ -1253,9 +1279,14 @@ impl StaticMeshPacketPhases<'_, '_> {
         eye: Entity,
         packet: &StaticMeshPrimaryPacket,
         rows: &StaticMeshInstanceBuffers,
-        sources: impl IntoIterator<Item = (
-            MainEntity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>, u32,
-        )>,
+        sources: impl IntoIterator<
+            Item = (
+                MainEntity,
+                Option<AssetId<Mesh>>,
+                AssetId<StandardMaterial>,
+                u32,
+            ),
+        >,
         work_items: &mut Vec<StaticMeshStockWorkItem>,
     ) -> Option<StaticMeshSourceReceipt> {
         let current = rows.primary.eyes.get(&packet.address(eye))?;
@@ -1263,7 +1294,13 @@ impl StaticMeshPacketPhases<'_, '_> {
             return None;
         }
         let mut work = StaticMeshSourceReceipt::default();
-        self.ready_for(current, rows, &packet.0.sources, sources, Some((&mut work, work_items)))?;
+        self.ready_for(
+            current,
+            rows,
+            &packet.0.sources,
+            sources,
+            Some((&mut work, work_items)),
+        )?;
         Some(work)
     }
 
@@ -1280,7 +1317,10 @@ impl StaticMeshPacketPhases<'_, '_> {
                 u32,
             ),
         >,
-        mut deferred_work: Option<(&mut StaticMeshSourceReceipt, &mut Vec<StaticMeshStockWorkItem>)>,
+        mut deferred_work: Option<(
+            &mut StaticMeshSourceReceipt,
+            &mut Vec<StaticMeshStockWorkItem>,
+        )>,
     ) -> Option<(usize, usize)> {
         let eye = current.eye;
         let visible = self.visible.get(eye).ok()?.get::<Mesh3d>()?;

@@ -83,6 +83,14 @@ coverage or use ordinary stock while its replacement prepares. These
 fallbacks never set the desired frontier's hysteresis.
 [Viewer configuration](../../../../../config/README.md#main-view-forest-lod)
 
+A grazing per-tree incumbent can hand off to a ready per-tree cut with
+the identical stock roster. The renderer stages the successor beside the
+incumbent, verifies the submitted canonical coverage and both deferred
+phases at the same raster, and then swaps alias ownership. Shared aliases
+and the current stock watch carry through. A swap acknowledgement
+changes the installed packet; the ordinary physical draw receipt
+establishes the applied frontier.
+
 - [driver.rs](driver.rs) attaches current roots, manages eye owners, and joins game-world selection with render-world submission.
 - [canonical.rs](canonical.rs) assigns stable canonical slab row addresses for a complete current root.
 - [source.rs](source.rs) derives whole-slab stock ranges for source coverage and cut recovery.

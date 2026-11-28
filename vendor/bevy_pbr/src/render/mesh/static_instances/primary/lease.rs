@@ -312,18 +312,25 @@ impl PhysicalInputs {
         scope.finish(world)?;
         let [mesh, image, material] = clock.sample(world, &scope)?;
         let assets = [
-            mesh, image, material, event_watermark::<Shader>(world)?,
+            mesh,
+            image,
+            material,
+            event_watermark::<Shader>(world)?,
             event_watermark::<bevy_render::storage::ShaderBuffer>(world)?,
         ];
         let motion_support = motion_support.filter(|_| forced_clip && !regional);
         if let Some(support) = motion_support
-            && (!support.current(StaticMeshStockSupportEpoch { source: source_epoch, assets })
-                || !support.proves(eye.get::<bevy_camera::primitives::Frustum>()?))
+            && (!support.current(StaticMeshStockSupportEpoch {
+                source: source_epoch,
+                assets,
+            }) || !support.proves(eye.get::<bevy_camera::primitives::Frustum>()?))
         {
             return None;
         }
         let clip_from_view = if motion_support.is_some() {
-            optics.as_ref().map_or(camera.clip_from_view(), |o| o.receiver_clip)
+            optics
+                .as_ref()
+                .map_or(camera.clip_from_view(), |o| o.receiver_clip)
         } else {
             camera.clip_from_view()
         };
@@ -351,13 +358,17 @@ impl PhysicalInputs {
                 tick::<DeferredPrepass>(&eye),
                 // A regional cut tracks its own effective layer membership.
                 // An unrelated layer change cannot alter its physical inputs.
-                (!authoritative).then(|| tick::<RenderLayers>(&eye)).flatten(),
+                (!authoritative)
+                    .then(|| tick::<RenderLayers>(&eye))
+                    .flatten(),
             ],
             clip_from_view,
             // Regional geometry uses bounded, independently selected footprints.
             // The owner keeps crossing regions nominated and hardware clips them.
             forced_clip_camera: if forced_clip && !regional {
-                let pose = if motion_support.is_some() { None } else {
+                let pose = if motion_support.is_some() {
+                    None
+                } else {
                     Some(eye.get::<GlobalTransform>()?.to_matrix())
                 };
                 Some((pose, camera.physical_viewport_rect()?.min))
@@ -408,8 +419,8 @@ fn regional_layer_sample_tracks_alias_membership_without_unrelated_layers() {
     let owner = world.spawn_empty().id();
     let storage = StaticMeshInstances::new(Arc::new([Affine3A::IDENTITY])).unwrap();
     let mesh = Mesh3d::default();
-    let range = StaticMeshInstanceRange::new(owner, eye, &storage, mesh.id(), material.id(), 0..1)
-        .unwrap();
+    let range =
+        StaticMeshInstanceRange::new(owner, eye, &storage, mesh.id(), material.id(), 0..1).unwrap();
     let alias = world
         .spawn((
             mesh,
@@ -433,7 +444,16 @@ fn regional_layer_sample_tracks_alias_membership_without_unrelated_layers() {
     };
     let sample = |world: &World, clock: &mut ScopeClock, authoritative| {
         PhysicalInputs::sample(
-            world, eye, &[alias.into()], 0, &source, clock, None, None, true, authoritative,
+            world,
+            eye,
+            &[alias.into()],
+            0,
+            &source,
+            clock,
+            None,
+            None,
+            true,
+            authoritative,
         )
         .unwrap()
     };
@@ -902,6 +922,21 @@ fn guard(main: &mut World, render: &mut World) {
                         .is_some_and(|rows| completed(Some(active), &active.proof, rows))
                         .then_some(Some(active.application_frame))
                 });
+            let per_tree_receipt = scope.and_then(|key| {
+                let candidate = main
+                    .get::<StaticMeshPrimaryCut>(eye)?
+                    .slots
+                    .get(&key)?
+                    .successor
+                    .as_ref()?
+                    .per_tree
+                    .as_ref()?;
+                successor::measure_per_tree_incumbent(
+                    state,
+                    render.get_resource::<StaticMeshInstanceBuffers>()?,
+                    candidate,
+                )
+            });
             guard_eye(main, render, eye, &intent, omitted, state, substituted);
             if verify_incumbent {
                 successor::guard(
@@ -912,6 +947,7 @@ fn guard(main: &mut World, render: &mut World) {
                     &intent,
                     state,
                     incumbent_receipt,
+                    per_tree_receipt,
                 );
             } else {
                 state.successor = None;
@@ -1119,7 +1155,9 @@ fn guard_eye(
         });
         state.offer = Some(proof);
         if packet.is_authoritative_regional() {
-            packet.0.regional_coverage_frame
+            packet
+                .0
+                .regional_coverage_frame
                 .store(u64::from(intent.frame) + 1, Ordering::Release);
         }
         state.last_reason = if frontier == intent.frontier {
@@ -1392,15 +1430,16 @@ struct FrameDraws {
 
 impl Published {
     fn capture(
-        eye: Entity,
         packet: &StaticMeshPrimaryPacket,
         tier: StaticMeshRangeFrontier,
         input: &Arc<PhysicalInputs>,
         current: &Current,
         rows: &StaticMeshInstanceBuffers,
         phases: &StaticMeshPacketPhases,
+        incumbent: Option<&Self>,
     ) -> Option<Self> {
-        if current.eye != eye || !Arc::ptr_eq(&current.packet.0, &packet.0) {
+        let eye = current.eye;
+        if !Arc::ptr_eq(&current.packet.0, &packet.0) {
             return None;
         }
         if phases.allocator.content_generation().is_none() {
@@ -1409,10 +1448,24 @@ impl Published {
                 "primary mesh upload generation unavailable");
             return None;
         }
+        let incumbent = incumbent.filter(|old| {
+            old.eye == eye
+                && old.sample.main == input.main
+                && old.view == current.view
+                && old.sample.camera_recipe == input.camera_recipe
+                && old.sample.clip_from_view == input.clip_from_view
+                && old.sample.viewport == input.viewport
+                && old.sample.target_size == input.target_size
+        });
         let buckets = packet
             .frontier_aliases(tier)?
             .iter()
             .map(|&alias| {
+                // The live lease replaced the stock deferred entry with its own
+                // draw item. Keep its proven binding for unchanged shared aliases.
+                if let Some(bucket) = incumbent.and_then(|old| old.retained_binding(input, alias)) {
+                    return Ok(bucket.clone());
+                }
                 phases.lease_bucket(current, rows, alias).map_err(|reason| {
                     tracing::trace!(target: "bevy_pbr::regional_successor",
                     ?eye, generation = %packet.generation(), ?alias, reason,
@@ -1456,6 +1509,27 @@ impl Published {
             }
         }
         Some(proof)
+    }
+
+    fn retained_binding(&self, input: &PhysicalInputs, alias: MainEntity) -> Option<&Bucket> {
+        fn representative(
+            input: &PhysicalInputs,
+            alias: MainEntity,
+        ) -> Option<&RepresentativeInputs> {
+            input
+                .representatives
+                .binary_search_by_key(&alias.id(), |entry| entry.entity)
+                .ok()
+                .and_then(|index| input.representatives.get(index))
+        }
+
+        let old = representative(&self.sample, alias)?;
+        let new = representative(input, alias)?;
+        if old != new {
+            return None;
+        }
+        let index = self.buckets.binary_search_by_key(&alias, |bucket| bucket.main).ok()?;
+        self.buckets.get(index)
     }
 
     fn rows(&self) -> Option<u64> {
@@ -1648,11 +1722,19 @@ impl Published {
         refresh_regional: bool,
     ) -> Result<Option<Box<[Bucket]>>, &'static str> {
         let unavailable = "render binding resources unavailable";
-        let rows = world.get_resource::<StaticMeshInstanceBuffers>().ok_or(unavailable)?;
+        let rows = world
+            .get_resource::<StaticMeshInstanceBuffers>()
+            .ok_or(unavailable)?;
         let allocator = world.get_resource::<MeshAllocator>().ok_or(unavailable)?;
-        let meshes = world.get_resource::<RenderAssets<RenderMesh>>().ok_or(unavailable)?;
-        let materials = world.get_resource::<ErasedRenderAssets<PreparedMaterial>>().ok_or(unavailable)?;
-        let instances = world.get_resource::<RenderMaterialInstances>().ok_or(unavailable)?;
+        let meshes = world
+            .get_resource::<RenderAssets<RenderMesh>>()
+            .ok_or(unavailable)?;
+        let materials = world
+            .get_resource::<ErasedRenderAssets<PreparedMaterial>>()
+            .ok_or(unavailable)?;
+        let instances = world
+            .get_resource::<RenderMaterialInstances>()
+            .ok_or(unavailable)?;
         let bindings = world
             .get_resource::<bevy_render::material_bind_groups::MaterialBindGroupAllocators>()
             .ok_or(unavailable)?;
@@ -1664,16 +1746,22 @@ impl Published {
             let mesh_changed = "indexed mesh allocation changed";
             let g = rows.groups.get(&b.owner).ok_or(model_changed)?;
             let prepared_model = g.prepared.as_ref().map_err(|_| model_changed)?;
-            let geometry = ShadowDrawGeometry::get(b.mesh_id, meshes, allocator).ok_or(mesh_changed)?;
+            let geometry =
+                ShadowDrawGeometry::get(b.mesh_id, meshes, allocator).ok_or(mesh_changed)?;
             let (mesh, v, i) = geometry.stock_indexed().ok_or(mesh_changed)?;
             let material = if self.packet.is_authoritative_regional() {
-                RenderMaterialInstances::bind_group_for_asset(b.material_id.untyped(), materials, bindings)
+                RenderMaterialInstances::bind_group_for_asset(
+                    b.material_id.untyped(),
+                    materials,
+                    bindings,
+                )
             } else {
                 if instances.mesh_material(b.main) != Some(b.material_id.untyped()) {
                     return Err("representative material changed");
                 }
                 instances.bind_group(b.main, materials, bindings)
-            }.ok_or(material_changed)?;
+            }
+            .ok_or(material_changed)?;
             let RenderMeshBufferInfo::Indexed {
                 count,
                 index_format,
@@ -1685,9 +1773,16 @@ impl Published {
                 v.range.clone(),
                 geometry.mesh.layout.0.layout().array_stride,
             );
-            if !Arc::ptr_eq(&rows.depth_generation(b.owner).ok_or(model_changed)?, &b.model_generation)
-                || !Arc::ptr_eq(&prepared_model.bind_group, &b.model)
-                || rows.pages.get(&g.page).and_then(|page| page.buffer.as_ref()).map(|buffer| buffer.id()) != Some(b.model_buffer)
+            if !Arc::ptr_eq(
+                &rows.depth_generation(b.owner).ok_or(model_changed)?,
+                &b.model_generation,
+            ) || !Arc::ptr_eq(&prepared_model.bind_group, &b.model)
+                || rows
+                    .pages
+                    .get(&g.page)
+                    .and_then(|page| page.buffer.as_ref())
+                    .map(|buffer| buffer.id())
+                    != Some(b.model_buffer)
             {
                 return Err(model_changed);
             }
@@ -1695,7 +1790,9 @@ impl Published {
                 if !refresh_regional {
                     return Err(material_changed);
                 }
-                let current = materials.get(b.material_id.untyped()).ok_or(material_changed)?;
+                let current = materials
+                    .get(b.material_id.untyped())
+                    .ok_or(material_changed)?;
                 let same_phase = match current.properties.render_phase_type {
                     RenderPhaseType::Opaque => !b.masked,
                     RenderPhaseType::AlphaMask => b.masked,
@@ -1714,7 +1811,11 @@ impl Published {
                 let buckets = rebound.get_or_insert_with(|| self.buckets.clone());
                 buckets[index].material = material.clone();
             }
-            if pipelines.get_render_pipeline(b.batch.pipeline).map(|p| p.id()) != Some(b.pipeline.id()) {
+            if pipelines
+                .get_render_pipeline(b.batch.pipeline)
+                .map(|p| p.id())
+                != Some(b.pipeline.id())
+            {
                 return Err("deferred pipeline changed");
             }
             let base_vertex = i32::try_from(verts.start).map_err(|_| mesh_changed)?;
@@ -1768,7 +1869,9 @@ impl FrameDraws {
     }
 
     fn has_visible_bucket(&self) -> bool {
-        self.visible.as_ref().is_none_or(|visible| visible.iter().any(|v| *v))
+        self.visible
+            .as_ref()
+            .is_none_or(|visible| visible.iter().any(|v| *v))
     }
 
     fn receipt(&self, id: MainEntity) -> Option<StaticMeshRangeReceipt> {
@@ -1802,7 +1905,8 @@ impl FrameDraws {
             .buckets
             .binary_search_by_key(&id, |b| b.main)
             .ok()?;
-        self.visible(i).then(|| (&self.proof.buckets[i], &self.receipts[i]))
+        self.visible(i)
+            .then(|| (&self.proof.buckets[i], &self.receipts[i]))
     }
 }
 
@@ -1855,7 +1959,10 @@ impl StaticMeshPrimarySteady {
             return None;
         }
         let input = inputs[frontier.slot()].as_ref()?;
-        Some(StaticMeshStockSupportEpoch { source: input.source_epoch, assets: input.assets })
+        Some(StaticMeshStockSupportEpoch {
+            source: input.source_epoch,
+            assets: input.assets,
+        })
     }
 
     pub fn using_stock_motion_support(
@@ -1865,11 +1972,13 @@ impl StaticMeshPrimarySteady {
         frontier: StaticMeshRangeFrontier,
         support: &Arc<StaticMeshStockMotionSupport>,
     ) -> bool {
-        self.eyes.get(&packet.address(eye))
+        self.eyes
+            .get(&packet.address(eye))
             .and_then(|current| current.sample.as_ref())
             .is_some_and(|(_, sampled, inputs, _)| {
                 Arc::ptr_eq(&sampled.0, &packet.0)
-                    && inputs[frontier.slot()].as_ref()
+                    && inputs[frontier.slot()]
+                        .as_ref()
                         .and_then(|input| input.motion_support.as_ref())
                         .is_some_and(|current| Arc::ptr_eq(current, support))
             })
@@ -2052,8 +2161,13 @@ impl StaticMeshPrimarySteady {
         {
             return None;
         }
-        let (visible, culled) =
-            phases.ready_for(current, rows, &proposal.delta_ids, bound.iter().copied(), None)?;
+        let (visible, culled) = phases.ready_for(
+            current,
+            rows,
+            &proposal.delta_ids,
+            bound.iter().copied(),
+            None,
+        )?;
         let state = self.eyes.get(&address)?;
         let active = state.active.as_ref()?;
         if active
@@ -2210,7 +2324,11 @@ impl StaticMeshPrimarySteady {
         >,
     ) -> bool {
         let address = packet.address(eye);
-        let Some(tier) = rows.primary.eyes.get(&address).and_then(|current| current.state.selected)
+        let Some(tier) = rows
+            .primary
+            .eyes
+            .get(&address)
+            .and_then(|current| current.state.selected)
         else {
             return false;
         };
@@ -2289,7 +2407,7 @@ impl StaticMeshPrimarySteady {
         let proof = state
             .offer_inputs(eye, packet, tier, rows)
             .and_then(|(current, input, _)| {
-                Published::capture(eye, packet, tier, input, current, rows, phases)
+                Published::capture(packet, tier, input, current, rows, phases, None)
                     .ok_or("draw ranges, geometry, pipeline or material pending")
             });
         match proof {
@@ -2368,7 +2486,7 @@ impl EyeLease {
         {
             return false;
         }
-        let Some(next) = Published::capture(eye, packet, wanted, input, current, rows, phases)
+        let Some(next) = Published::capture(packet, wanted, input, current, rows, phases, None)
         else {
             return false;
         };
@@ -2411,9 +2529,15 @@ impl EyeLease {
         tier: StaticMeshRangeFrontier,
         rows: &'b StaticMeshInstanceBuffers,
     ) -> Result<(&'b Current, &'a Arc<PhysicalInputs>, &'a SourceRoster), &'static str> {
-        let (main, sampled, inputs, roster) =
-            self.sample.as_ref().ok_or("no current source and view sample")?;
-        let current = rows.primary.eyes.get(&packet.address(eye)).ok_or("no extracted cut")?;
+        let (main, sampled, inputs, roster) = self
+            .sample
+            .as_ref()
+            .ok_or("no current source and view sample")?;
+        let current = rows
+            .primary
+            .eyes
+            .get(&packet.address(eye))
+            .ok_or("no extracted cut")?;
         if packet.0.authority.withdrawn.load(Ordering::Acquire)
             || self.active.is_some()
             || !current.overlap
@@ -2422,7 +2546,9 @@ impl EyeLease {
         {
             return Err("source, view or overlap changed");
         }
-        let input = inputs[tier.slot()].as_ref().ok_or("view or selected aliases incomplete")?;
+        let input = inputs[tier.slot()]
+            .as_ref()
+            .ok_or("view or selected aliases incomplete")?;
         if input
             .planar
             .as_ref()
@@ -2450,7 +2576,7 @@ impl EyeLease {
         >,
     ) -> Result<Published, &'static str> {
         let (current, input, roster) = self.offer_inputs(eye, packet, tier, rows)?;
-        let proof = Published::capture(eye, packet, tier, input, current, rows, phases)
+        let proof = Published::capture(packet, tier, input, current, rows, phases, None)
             .ok_or("draw ranges, geometry, pipeline or material pending")?;
         let sources: Vec<_> = sources
             .into_iter()
@@ -2460,7 +2586,9 @@ impl EyeLease {
         if !regional {
             let source_rows = sources
                 .iter()
-                .try_fold(0u64, |sum, (_, _, _, count)| sum.checked_add(u64::from(*count)))
+                .try_fold(0u64, |sum, (_, _, _, count)| {
+                    sum.checked_add(u64::from(*count))
+                })
                 .ok_or("source row count overflow")?;
             if proof.rows() != Some(source_rows) {
                 return Err("instanced source and draw row counts differ");
@@ -2491,13 +2619,20 @@ impl EyeLease {
         if phases.source_ready(eye, packet, rows, sources).is_none() {
             return Err("visible stock source phase pending");
         }
-        if packet.0.tier_aliases.is_some() && tier == StaticMeshRangeFrontier::Parent
-            && (!regional || packet.frontier_aliases(StaticMeshRangeFrontier::Children).is_some())
+        if packet.0.tier_aliases.is_some()
+            && tier == StaticMeshRangeFrontier::Parent
+            && (!regional
+                || packet
+                    .frontier_aliases(StaticMeshRangeFrontier::Children)
+                    .is_some())
         {
             let children = StaticMeshRangeFrontier::Children;
-            let child = self.offer_inputs(eye, packet, children, rows)
+            let child = self
+                .offer_inputs(eye, packet, children, rows)
                 .ok()
-                .and_then(|(current, i, _)| Published::capture(eye, packet, children, i, current, rows, phases))
+                .and_then(|(current, i, _)| {
+                    Published::capture(packet, children, i, current, rows, phases, None)
+                })
                 .ok_or("child draw ranges or resources pending")?;
             if !child.valid_successor(&proof) {
                 return Err("parent does not improve the same cover");
@@ -2507,7 +2642,8 @@ impl EyeLease {
     }
 
     fn set_offer(&mut self, proof: Published) {
-        proof.packet
+        proof
+            .packet
             .0
             .authority
             .offer_hint
@@ -2669,8 +2805,9 @@ fn queue_lease(
     masked_draw: Res<DrawFunctions<AlphaMask3dDeferred>>,
     frame: Res<bevy_diagnostic::FrameCount>,
 ) {
-    let started = tracing::enabled!(target: "bevy_render::frame_preparation", tracing::Level::DEBUG)
-        .then(bevy_platform::time::Instant::now);
+    let started =
+        tracing::enabled!(target: "bevy_render::frame_preparation", tracing::Level::DEBUG)
+            .then(bevy_platform::time::Instant::now);
     for active in state.eyes.values().filter_map(EyeLease::effective) {
         let (Some(opaque), Some(masked)) = (
             opaque.get_mut(&active.proof.view),

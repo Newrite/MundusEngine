@@ -1,4 +1,4 @@
-//! Stages an independent regional representation and stock routing beside a live incumbent.
+//! Stages an independent representation beside a live incumbent.
 use super::*;
 
 pub(super) struct StagedLease {
@@ -6,8 +6,109 @@ pub(super) struct StagedLease {
     clock: ScopeClock,
     sample: Option<Arc<PhysicalInputs>>,
     offer: Option<Arc<Published>>,
+    raster: Option<PerTreeRaster>,
+    offer_raster: Option<PerTreeRaster>,
+    sample_frame: u32,
+    offer_frame: u32,
+    rejected_cost: Option<(std::sync::Weak<Published>, std::sync::Weak<Published>)>,
     ready_release: MainEntityHashMap<StockBinding>,
     reported_block: Option<(&'static str, Option<Entity>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PerTreeRaster {
+    world_from_view: Mat4,
+    clip_from_view: Mat4,
+    viewport: (UVec2, UVec2),
+}
+
+impl PerTreeRaster {
+    fn current(world: &World, eye: Entity) -> Option<Self> {
+        let camera = world.get::<Camera>(eye)?;
+        let rect = camera.physical_viewport_rect()?;
+        let world_from_view = world.get::<GlobalTransform>(eye)?.to_matrix();
+        let clip_from_view = camera.clip_from_view();
+        (!camera.invert_culling && world_from_view.is_finite() && clip_from_view.is_finite())
+            .then_some(Self {
+                world_from_view,
+                clip_from_view,
+                viewport: (rect.min, rect.max),
+            })
+    }
+}
+
+type PhaseWork = [StaticMeshDeferredWork; 2];
+
+pub(super) struct PerTreeReceipt {
+    frame: u32,
+    work: PhaseWork,
+}
+
+pub(super) fn measure_per_tree_incumbent(
+    state: &EyeLease,
+    rows: &StaticMeshInstanceBuffers,
+    desired: &StaticMeshSubmittedCover,
+) -> Option<PerTreeReceipt> {
+    let active = state.active.as_ref()?;
+    if state.successor.as_ref().is_some_and(|staged| {
+        staged
+            .offer
+            .as_ref()
+            .is_some_and(|offer| staged.cost_was_rejected(&active.proof, offer))
+    }) || state.promotion.draw.is_some()
+        || !desired.proof.ptr_eq(&Arc::downgrade(&active.proof))
+        || active.proof.eye != desired.eye()
+        || !Arc::ptr_eq(&active.packet.0, &desired.packet().0)
+        || active.frontier != StaticMeshRangeFrontier::Parent
+        || active.visible.is_some()
+        || !completed(Some(active), &active.proof, rows)
+        || rows
+            .primary_source_receipt(active.proof.eye, &active.packet)?
+            .draws
+            != [0; 6]
+    {
+        return None;
+    }
+    let mut work = PhaseWork::default();
+    for bucket in &active.proof.buckets {
+        let receipt = active.receipt(bucket.main)?;
+        let index = usize::from(bucket.masked);
+        let phase = index + 2;
+        let summed = &mut work[index];
+        summed.commands = summed
+            .commands
+            .checked_add(u64::from(receipt.draws[phase]))?;
+        summed.indices = summed
+            .indices
+            .checked_add(receipt.index_references[phase])?;
+    }
+    Some(PerTreeReceipt {
+        frame: active.application_frame,
+        work,
+    })
+}
+
+fn per_tree_work_improves(old: PhaseWork, new: PhaseWork) -> bool {
+    let phases = old.into_iter().zip(new);
+    phases
+        .clone()
+        .all(|(old, new)| new.commands <= old.commands && new.indices <= old.indices)
+        && phases
+            .into_iter()
+            .any(|(old, new)| new.commands < old.commands || new.indices < old.indices)
+}
+
+fn prepared_work(proof: &Published) -> Option<PhaseWork> {
+    let mut work = PhaseWork::default();
+    for bucket in &proof.buckets {
+        let summed = &mut work[usize::from(bucket.masked)];
+        summed.commands = summed.commands.checked_add(1)?;
+        summed.indices = summed.indices.checked_add(
+            u64::from(bucket.parent.end - bucket.parent.start)
+                .checked_mul(u64::from(bucket.indices.end - bucket.indices.start))?,
+        )?;
+    }
+    Some(work)
 }
 
 /// Exact stock binding previously verified in this eye's ordinary phases.
@@ -18,6 +119,12 @@ struct StockBinding {
 }
 
 impl StagedLease {
+    fn cost_was_rejected(&self, incumbent: &Arc<Published>, candidate: &Arc<Published>) -> bool {
+        self.rejected_cost.as_ref().is_some_and(|(old, new)| {
+            old.ptr_eq(&Arc::downgrade(incumbent)) && new.ptr_eq(&Arc::downgrade(candidate))
+        })
+    }
+
     fn blocked(&mut self, frame: u32, reason: &'static str, draw: Option<Entity>) {
         let state = (reason, draw);
         if self.reported_block != Some(state) {
@@ -37,6 +144,7 @@ pub(super) fn guard(
     incumbent: &StaticMeshPrimaryIntent,
     state: &mut EyeLease,
     incumbent_receipt: Option<Option<u32>>,
+    per_tree_receipt: Option<PerTreeReceipt>,
 ) {
     use StaticMeshRangeFrontier::Parent;
 
@@ -62,9 +170,19 @@ pub(super) fn guard(
         state.successor = None;
         return;
     };
-    let Some((_, _, _, roster)) = &state.sample else {
+    let Some((_, _, inputs, roster)) = &state.sample else {
         state.successor = None;
         return;
+    };
+    let per_tree = successor.per_tree.as_ref();
+    let epoch = if per_tree.is_some() {
+        let Some(current) = inputs[Parent.slot()].as_ref() else {
+            state.successor = None;
+            return;
+        };
+        current.source_epoch
+    } else {
+        0
     };
     let next = &successor.intent.packet;
     if state
@@ -77,22 +195,29 @@ pub(super) fn guard(
             clock: ScopeClock::default(),
             sample: None,
             offer: None,
+            raster: None,
+            offer_raster: None,
+            sample_frame: 0,
+            offer_frame: 0,
+            rejected_cost: None,
             ready_release: MainEntityHashMap::default(),
             reported_block: None,
         });
     }
     let staged = state.successor.as_mut().unwrap();
+    staged.sample_frame = incumbent.frame;
+    staged.raster = per_tree.and_then(|_| PerTreeRaster::current(main, eye));
     staged.sample = PhysicalInputs::sample(
         main,
         eye,
         &next.0.aliases,
-        0,
+        epoch,
         roster,
         &mut staged.clock,
         None,
         None,
-        true,
-        true,
+        per_tree.is_none(),
+        per_tree.is_none(),
     )
     .map(Arc::new);
 
@@ -121,12 +246,77 @@ pub(super) fn guard(
         staged.blocked(incumbent.frame, reason, None);
         return;
     };
-    let proof = match offer.refresh_regional_bindings(render, next, staged.sample.as_ref()) {
-        Ok(rebound) => rebound.unwrap_or_else(|| offer.clone()),
-        Err(reason) => {
+    let proof = if let Some(expected) = per_tree {
+        if let Some(reason) = offer.rejection(render, next, staged.sample.as_ref()) {
             staged.offer = None;
+            staged.offer_raster = None;
             staged.blocked(incumbent.frame, reason, None);
             return;
+        }
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|active| staged.cost_was_rejected(&active.proof, offer))
+        {
+            staged.blocked(incumbent.frame, "per-tree phase work did not improve", None);
+            return;
+        }
+        let check = || -> Result<(), &'static str> {
+            let measured = per_tree_receipt
+                .as_ref()
+                .ok_or("per-tree incumbent submission")?;
+            let active = state
+                .active
+                .as_ref()
+                .filter(|active| expected.proof.ptr_eq(&Arc::downgrade(&active.proof)))
+                .ok_or("per-tree incumbent lease changed")?;
+            if staged.raster.is_none()
+                || staged.raster != staged.offer_raster
+                || measured.frame != staged.offer_frame
+            {
+                return Err("per-tree comparison raster or frame changed");
+            }
+            let model_space = active
+                .proof
+                .buckets
+                .first()
+                .ok_or("empty per-tree incumbent")?
+                .model_space;
+            if active
+                .proof
+                .buckets
+                .iter()
+                .chain(offer.buckets.iter())
+                .any(|bucket| bucket.model_space != model_space)
+                || !offer.has_canonical_cover()
+            {
+                return Err("per-tree canonical cover or model space changed");
+            }
+            let next_work = prepared_work(offer).ok_or("per-tree cost unavailable")?;
+            if !per_tree_work_improves(measured.work, next_work) {
+                return Err("per-tree phase work did not improve");
+            }
+            Ok(())
+        };
+        if let Err(reason) = check() {
+            if reason == "per-tree phase work did not improve" {
+                staged.rejected_cost = state
+                    .active
+                    .as_ref()
+                    .map(|active| (Arc::downgrade(&active.proof), Arc::downgrade(offer)));
+            }
+            staged.blocked(incumbent.frame, reason, None);
+            return;
+        }
+        offer.clone()
+    } else {
+        match offer.refresh_regional_bindings(render, next, staged.sample.as_ref()) {
+            Ok(rebound) => rebound.unwrap_or_else(|| offer.clone()),
+            Err(reason) => {
+                staged.offer = None;
+                staged.blocked(incumbent.frame, reason, None);
+                return;
+            }
         }
     };
 
@@ -144,9 +334,15 @@ pub(super) fn guard(
         return;
     }
 
+    let per_tree_mode = per_tree.is_some();
     let next = next.clone();
     let removed = successor.removed.clone();
-    let staged_selection = if recovery { &successor.added } else { &successor.staged }.clone();
+    let staged_selection = if recovery {
+        &successor.added
+    } else {
+        &successor.staged
+    }
+    .clone();
     let routing = successor.routing.as_ref().map(|routing| {
         (
             slot.complete.clone(),
@@ -187,22 +383,43 @@ pub(super) fn guard(
         return;
     };
     let Some(previous_selection) = scopes.get(key).cloned() else {
-        staged.blocked(incumbent.frame, "incumbent visibility selection unavailable", None);
+        staged.blocked(
+            incumbent.frame,
+            "incumbent visibility selection unavailable",
+            None,
+        );
         return;
     };
     if let Some((before, _, delta)) = &routing {
         if !scopes.replace_footprint(key, before, &delta.complete, &delta.added, &delta.removed) {
-            staged.blocked(incumbent.frame, "incumbent visibility footprint changed", None);
+            staged.blocked(
+                incumbent.frame,
+                "incumbent visibility footprint changed",
+                None,
+            );
             return;
         }
         scopes.set_residual(key, delta.residual.clone());
     }
     scopes.set(key, next.0.proxy_only.clone());
     scopes.set_staged(key, None);
-    if !affected.candidates().is_empty()
-        && bevy_camera::visibility::CpuVisibilityRecovery::repair_members(main, eye, affected)
-            .is_none()
-    {
+    let repaired = affected.candidates().is_empty()
+        || bevy_camera::visibility::CpuVisibilityRecovery::repair_members(
+            main,
+            eye,
+            affected.clone(),
+        )
+        .is_some();
+    let source_current = repaired
+        && (!per_tree_mode
+            || source_watch::retarget_current(
+                main,
+                (eye, Some(key)),
+                &incumbent.packet,
+                &next,
+                epoch,
+            ));
+    if !source_current {
         staged.blocked(incumbent.frame, "stock visibility repair unavailable", None);
         if let Some(mut scopes) = main.get_mut::<CpuVisibilityScopes>(eye) {
             scopes.set(key, previous_selection);
@@ -218,13 +435,16 @@ pub(super) fn guard(
                 scopes.set_residual(key, residual.clone());
             }
         }
+        if repaired && !affected.candidates().is_empty() {
+            bevy_camera::visibility::CpuVisibilityRecovery::repair_members(main, eye, affected);
+        }
         return;
     }
     main.get_mut::<StaticMeshPrimaryCut>(eye)
         .unwrap()
         .commit_regional_successor(key);
 
-    let visible = Some(regional_visibility(main, eye, &proof));
+    let visible = (!per_tree_mode).then(|| regional_visibility(main, eye, &proof));
     let receipts = (0..proof.buckets.len())
         .map(|_| DrawCount::default())
         .collect();
@@ -245,15 +465,24 @@ pub(super) fn guard(
     ));
     state.successor = None;
     state.offer = Some(proof);
-    state.last_reason = "regional successor acquired coverage";
+    state.last_reason = if per_tree_mode {
+        "per-tree successor acquired identical coverage"
+    } else {
+        "regional successor acquired coverage"
+    };
     next.0
         .authority
         .offer_hint
         .store(Parent.hint(), Ordering::Release);
-    next.0
-        .regional_coverage_frame
-        .store(u64::from(incumbent.frame) + 1, Ordering::Release);
-    let transfer = routing.as_ref().and_then(|(_, _, delta)| delta.transfer.as_ref());
+    let receipt = if per_tree_mode {
+        &next.0.per_tree_successor_frame
+    } else {
+        &next.0.regional_coverage_frame
+    };
+    receipt.store(u64::from(incumbent.frame) + 1, Ordering::Release);
+    let transfer = routing
+        .as_ref()
+        .and_then(|(_, _, delta)| delta.transfer.as_ref());
     tracing::debug!(target: "bevy_pbr::regional_successor",
         ?eye, ?key, previous_submission, recovery, frame = incumbent.frame,
         incumbent = %incumbent.packet.generation(), successor = %next.generation(),
@@ -261,7 +490,8 @@ pub(super) fn guard(
         stock_routes_removed = routing.as_ref().map_or(0, |(_, _, delta)| delta.covered_removed.candidates().len()),
         stock_released = transfer.map_or(0, |stock| stock.release.len()),
         stock_absorbed = transfer.map_or(0, |stock| stock.absorb.len()),
-        "direct regional coverage transferred"
+        per_tree = per_tree_mode,
+        "{}", if per_tree_mode { "direct per-tree coverage transferred" } else { "direct regional coverage transferred" }
     );
 }
 
@@ -380,7 +610,7 @@ fn routing_ready(
 
 impl StaticMeshPrimarySteady {
     /// Verify a staged packet's device backing without granting it coverage.
-    pub fn stage_regional_successor(
+    pub fn stage_forest_successor(
         &mut self,
         eye: Entity,
         packet: &StaticMeshPrimaryPacket,
@@ -388,11 +618,11 @@ impl StaticMeshPrimarySteady {
         phases: &StaticMeshPacketPhases,
     ) -> bool {
         let address = packet.address(eye);
-        let Some(staged) = self
-            .eyes
-            .get_mut(&address)
-            .and_then(|s| s.successor.as_mut())
-        else {
+        let Some(state) = self.eyes.get_mut(&address) else {
+            return false;
+        };
+        let incumbent = state.active.as_ref().map(|active| active.proof.as_ref());
+        let Some(staged) = state.successor.as_mut() else {
             return false;
         };
         let Some(pending) = rows.primary.successors.get(&address) else {
@@ -415,15 +645,29 @@ impl StaticMeshPrimarySteady {
             overlap: false,
             state: EyeState::default(),
         };
+        if staged.raster.is_some()
+            && staged.offer_raster == staged.raster
+            && staged
+                .offer
+                .as_ref()
+                .is_some_and(|old| old.sample == *sample)
+        {
+            // The physical inputs and raster remained identical. Reuse the
+            // staged binding proof while measuring the next incumbent frame.
+            staged.offer_frame = staged.sample_frame;
+            return true;
+        }
         let Some(proof) = Published::capture(
-            eye,
             packet,
             StaticMeshRangeFrontier::Parent,
             sample,
             &current,
             rows,
             phases,
+            incumbent,
         ) else {
+            staged.offer = None;
+            staged.offer_raster = None;
             return false;
         };
         let material = |id| {
@@ -471,6 +715,8 @@ impl StaticMeshPrimarySteady {
                     ))
                 }));
         }
+        staged.offer_raster = staged.raster;
+        staged.offer_frame = staged.sample_frame;
         staged.offer = Some(Arc::new(proof));
         true
     }
@@ -480,6 +726,16 @@ impl StaticMeshPrimarySteady {
 mod tests {
     use super::*;
     use core::num::NonZeroU32;
+
+    #[test]
+    fn per_tree_phase_comparison_accepts_command_savings_at_equal_indices() {
+        let work = |commands, indices| StaticMeshDeferredWork { commands, indices };
+        let old = [work(8, 1200), work(4, 500)];
+        assert!(per_tree_work_improves(old, [work(3, 1200), work(4, 500)]));
+        assert!(!per_tree_work_improves(old, [work(3, 1000), work(4, 501)]));
+        assert!(!per_tree_work_improves(old, [work(2, 1000), work(5, 450)]));
+        assert!(!per_tree_work_improves(old, old));
+    }
     use StaticMeshRangeFrontier::Parent;
 
     #[test]
@@ -498,7 +754,10 @@ mod tests {
         .unwrap();
         let cover = [StaticMeshCanonicalRows::new(
             &basis,
-            Box::new([StaticMeshCanonicalRun { slab: 0, rows: 0..1 }]),
+            Box::new([StaticMeshCanonicalRun {
+                slab: 0,
+                rows: 0..1,
+            }]),
         )
         .unwrap()];
         let packet = |generation| {
@@ -526,7 +785,10 @@ mod tests {
             CpuVisibilitySelection::new([retiring, retained]),
             incumbent.clone(),
         ));
-        incumbent.0.regional_coverage_frame.store(1, Ordering::Release);
+        incumbent
+            .0
+            .regional_coverage_frame
+            .store(1, Ordering::Release);
         let complete = CpuVisibilitySelection::new([retained, added]);
         assert!(cut.request_regional_routing_successor(
             key,
@@ -537,7 +799,14 @@ mod tests {
         let staged = cut.slots[&key].successor.as_ref().unwrap();
         let delta = staged.routing.as_ref().unwrap();
         let ready = |main: &World| {
-            routing_ready(main, &render, eye, &incumbent, delta, &MainEntityHashMap::default())
+            routing_ready(
+                main,
+                &render,
+                eye,
+                &incumbent,
+                delta,
+                &MainEntityHashMap::default(),
+            )
         };
         assert_eq!(ready(&main), Err(("stock still live", Some(retiring))));
         assert!(main.despawn(retiring));

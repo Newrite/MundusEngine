@@ -841,7 +841,7 @@ impl PreparedCut {
         self.roster.regional_delta(&outgoing.roster)
     }
 
-    pub(super) fn same_regional_routing(&self, other: &Self) -> bool {
+    pub(super) fn same_stock_routing(&self, other: &Self) -> bool {
         self.scope() == other.scope()
             && Weak::ptr_eq(&self.source, &other.source)
             && self.stock() == other.stock()

@@ -8,8 +8,8 @@ use bevy::{
         VisibilitySystems,
     },
     pbr::{
-        PlanarWaterCapture, PlanarWaterLink, StaticMeshPrimaryPacket, StaticMeshPrimaryWork,
-        StaticMeshSourceReceipt,
+        PlanarWaterCapture, PlanarWaterLink, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
+        StaticMeshPrimaryWork, StaticMeshSourceReceipt,
     },
     prelude::*,
 };
@@ -128,6 +128,7 @@ struct Render<'a> {
     visibility: Option<&'a Cull>,
     #[serde(skip_serializing_if = "Option::is_none")]
     alpha_scope: Option<AlphaScope>,
+    physical: PhysicalFootprint,
 }
 
 #[derive(Serialize)]
@@ -135,6 +136,48 @@ struct AlphaScope {
     main_entities: Vec<u64>,
     mask_deferred_draws: u32,
     mask_forward_draws: u32,
+}
+
+#[derive(Default, Serialize)]
+struct PhysicalFootprint {
+    individual_rows: u64,
+    regional_donor_rows: u64,
+    draws: [u64; 6],
+    index_references: [u64; 6],
+    crossing_ancestor: bool,
+}
+
+impl PhysicalFootprint {
+    fn observe(
+        cut: &PreparedCut,
+        footprint: HlodNode,
+        render_eye: Entity,
+        steady: &StaticMeshPrimarySteady,
+    ) -> Self {
+        let mut work = Self::default();
+        for model in cut.models() {
+            let Some(receipt) = steady.receipt(render_eye, model.representative.into()) else {
+                continue;
+            };
+            if receipt.draws == [0; 6] {
+                continue;
+            }
+            if receipts::contains(footprint, model.node) {
+                if let Some(product) = model.regional_product() {
+                    work.regional_donor_rows += u64::from(product.source_rows);
+                } else {
+                    work.individual_rows += u64::from(model.rows);
+                }
+                for phase in 0..6 {
+                    work.draws[phase] += u64::from(receipt.draws[phase]);
+                    work.index_references[phase] += receipt.index_references[phase];
+                }
+            } else if receipts::contains(model.node, footprint) {
+                work.crossing_ancestor = true;
+            }
+        }
+        work
+    }
 }
 
 /// Call after the renderer proves this exact packet's full submitted range.
@@ -151,6 +194,7 @@ pub(super) fn observe(
     extracted_source_inputs: usize,
     work: StaticMeshPrimaryWork,
     visibility: Option<&Cull>,
+    steady: &StaticMeshPrimarySteady,
 ) {
     let Some(footprint) = receipts::requested() else {
         return;
@@ -193,6 +237,7 @@ pub(super) fn observe(
         full_eye_recheck: work.full_eye_recheck,
         visibility,
         alpha_scope,
+        physical: PhysicalFootprint::observe(cut, footprint, render_eye, steady),
     });
 }
 

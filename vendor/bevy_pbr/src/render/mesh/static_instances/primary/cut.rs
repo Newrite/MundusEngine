@@ -36,6 +36,7 @@ pub(super) struct RegionalSuccessor {
     pub(super) removed: CpuVisibilitySelection,
     pub(super) staged: CpuVisibilitySelection,
     pub(super) routing: Option<StockRoutingDelta>,
+    pub(super) per_tree: Option<StaticMeshSubmittedCover>,
 }
 
 #[derive(Clone)]
@@ -78,7 +79,18 @@ impl StaticMeshPrimaryCut {
         key: StaticMeshCutScope,
         intent: StaticMeshPrimaryIntent,
     ) -> bool {
-        self.request_regional_successor_inner(key, intent, None)
+        self.request_successor_inner(key, intent, None, None)
+    }
+
+    /// Stage a new per-tree allocation over the same complete source roster.
+    /// The renderer requires the exact live physical incumbent before committing.
+    pub fn request_per_tree_successor(
+        &mut self,
+        key: StaticMeshCutScope,
+        intent: StaticMeshPrimaryIntent,
+        incumbent: &StaticMeshSubmittedCover,
+    ) -> bool {
+        self.request_successor_inner(key, intent, None, Some(incumbent))
     }
 
     /// Stage a newly authenticated physical stock roster under the same logical cover.
@@ -157,7 +169,7 @@ impl StaticMeshPrimaryCut {
             }) {
                 return false;
             }
-            return self.request_regional_successor_inner(key, intent, None);
+            return self.request_successor_inner(key, intent, None, None);
         }
         let next = &intent.packet.0.sources;
         let old = &slot.packet.0.sources;
@@ -179,16 +191,13 @@ impl StaticMeshPrimaryCut {
                 .release_ids
                 .iter()
                 .any(|&id| !contains(id) || next.contains(&id) || was_residual(id))
-                || stock
-                    .absorb_ids
-                    .iter()
-                    .any(|&id| {
-                        !next.contains(&id)
-                            || old.contains(&id)
-                            || (!was_residual(id)
-                                && (slot.packet.0.aliases.binary_search(&id).is_ok()
-                                    || self.claimed.contains_key(&id)))
-                    })
+                || stock.absorb_ids.iter().any(|&id| {
+                    !next.contains(&id)
+                        || old.contains(&id)
+                        || (!was_residual(id)
+                            && (slot.packet.0.aliases.binary_search(&id).is_ok()
+                                || self.claimed.contains_key(&id)))
+                })
             {
                 return false;
             }
@@ -216,7 +225,10 @@ impl StaticMeshPrimaryCut {
         }
         let residual = if transfer.is_none()
             && complete.candidates().len() - next.len() == slot.residual.candidates().len()
-            && removed.candidates().iter().all(|&id| !was_residual(id.into()))
+            && removed
+                .candidates()
+                .iter()
+                .all(|&id| !was_residual(id.into()))
         {
             slot.residual.clone()
         } else {
@@ -228,7 +240,7 @@ impl StaticMeshPrimaryCut {
                     .filter(|&id| !next.contains(&MainEntity::from(id))),
             )
         };
-        self.request_regional_successor_inner(
+        self.request_successor_inner(
             key,
             intent,
             Some(StockRoutingDelta {
@@ -240,14 +252,16 @@ impl StaticMeshPrimaryCut {
                 covered_removed,
                 transfer,
             }),
+            None,
         )
     }
 
-    fn request_regional_successor_inner(
+    fn request_successor_inner(
         &mut self,
         key: StaticMeshCutScope,
         intent: StaticMeshPrimaryIntent,
         routing: Option<StockRoutingDelta>,
+        per_tree: Option<&StaticMeshSubmittedCover>,
     ) -> bool {
         use StaticMeshRangeFrontier::Parent;
         let Some(slot) = self.slots.get_mut(&key) else {
@@ -262,28 +276,62 @@ impl StaticMeshPrimaryCut {
         if let Some(staged) = &mut slot.successor
             && Arc::ptr_eq(&staged.intent.packet.0, &intent.packet.0)
         {
+            match (&mut staged.per_tree, per_tree) {
+                (Some(old), Some(current))
+                    if current.eye() == old.eye()
+                        && current.frontier() == Parent
+                        && Arc::ptr_eq(&current.packet().0, &slot.packet.0) =>
+                {
+                    *old = current.clone();
+                }
+                (None, None) => {}
+                _ => return false,
+            }
             staged.intent = intent;
             return true;
         }
         let old = &slot.packet;
         let next = &intent.packet;
+        let coverage_matches = match per_tree {
+            Some(receipt) => {
+                Arc::ptr_eq(&receipt.packet().0, &old.0)
+                    && receipt.frontier() == Parent
+                    && old.0.tier_aliases.is_none()
+                    && next.0.tier_aliases.is_none()
+                    && old.regional_coverage(Parent).is_none()
+                    && next.regional_coverage(Parent).is_none()
+                    && old
+                        .0
+                        .canonical_stock
+                        .as_ref()
+                        .zip(next.0.canonical_stock.as_ref())
+                        .is_some_and(|(active, target)| {
+                            active.certifies(receipt) && active.same_whole_draws(target)
+                        })
+                    && old.0.aliases != next.0.aliases
+            }
+            None => {
+                old.coverage_frame().is_some()
+                    && next.is_authoritative_regional()
+                    && old
+                        .regional_coverage(Parent)
+                        .zip(next.regional_coverage(Parent))
+                        .is_some_and(|(old, next)| {
+                            if let Some(stock) = routing.as_ref().and_then(|r| r.transfer.as_ref())
+                            {
+                                old.transfers(next, &stock.release, &stock.absorb)
+                            } else {
+                                old.same_authority(next)
+                            }
+                        })
+            }
+        };
         if slot.preview.is_some()
             || slot.added.is_some()
-            || old.coverage_frame().is_none()
-            || !next.is_authoritative_regional()
             || next.generation() <= old.generation()
             || next.same_source(old)
             || (routing.is_none() && next.0.sources != old.0.sources)
-            || !old
-                .regional_coverage(Parent)
-                .zip(next.regional_coverage(Parent))
-                .is_some_and(|(old, next)| {
-                    if let Some(stock) = routing.as_ref().and_then(|r| r.transfer.as_ref()) {
-                        old.transfers(next, &stock.release, &stock.absorb)
-                    } else {
-                        old.same_authority(next)
-                    }
-                })
+            || !coverage_matches
             || next.0.aliases.iter().any(|id| {
                 self.claimed.get(id).is_some_and(|&owner| owner != key)
                     || slot.complete.candidates().binary_search(&id.id()).is_ok()
@@ -312,13 +360,13 @@ impl StaticMeshPrimaryCut {
                 || added.clone(),
                 |transfer| {
                     CpuVisibilitySelection::new(
-                        added
-                            .candidates()
-                            .iter()
-                            .copied()
-                            .chain(transfer.release.iter()
+                        added.candidates().iter().copied().chain(
+                            transfer
+                                .release
+                                .iter()
                                 .filter(|draw| old.0.sources.contains(&draw.draw))
-                                .map(|draw| draw.draw.id())),
+                                .map(|draw| draw.draw.id()),
+                        ),
                     )
                 },
             );
@@ -329,6 +377,7 @@ impl StaticMeshPrimaryCut {
             removed,
             staged,
             routing,
+            per_tree: per_tree.cloned(),
         };
         self.claimed
             .extend(successor.added_claims().map(|id| (id, key)));
@@ -474,7 +523,9 @@ impl StaticMeshPrimaryCut {
             }
             if reauthorized {
                 old.packet.clear_receipts();
-                for source in old.complete.candidates()
+                for source in old
+                    .complete
+                    .candidates()
                     .iter()
                     .chain(old.added.iter().flat_map(|added| added.candidates()))
                 {
@@ -698,6 +749,99 @@ mod tests {
     use bevy_core_pipeline::core_3d::Opaque3d;
 
     #[test]
+    fn per_tree_successor_keeps_shared_aliases_and_rejects_another_whole_draw_mapping() {
+        use StaticMeshRangeFrontier::Parent;
+
+        let mut world = World::new();
+        let [eye, original, old_alias, shared, new_alias, ordinary] =
+            std::array::from_fn(|_| world.spawn_empty().id());
+        let key = NonZeroU64::MIN;
+        let basis = StaticMeshCoverageBasis::new(Box::new([StaticMeshCoverageSlab {
+            identity: [11; 32],
+            rows: std::num::NonZeroU32::new(2).unwrap(),
+        }]))
+        .unwrap();
+        let canonical = |rows| {
+            StaticMeshCanonicalRows::new(
+                &basis,
+                Box::new([StaticMeshCanonicalRun { slab: 0, rows }]),
+            )
+            .unwrap()
+        };
+        let material = AssetId::<StandardMaterial>::default();
+        let packet = |generation, a: Entity, rows| {
+            StaticMeshPrimaryPacket::new(
+                NonZeroU64::new(generation).unwrap(),
+                [original.into()],
+                [a.into(), shared.into()],
+            )
+            .unwrap()
+            .with_stock_roster(
+                StaticMeshStockRoster::new(Box::new([StaticMeshStockCoverage {
+                    draw: original.into(),
+                    material,
+                    rows: canonical(rows),
+                }]))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let old = packet(1, old_alias, 0..1);
+        let wrong = packet(2, new_alias, 1..2);
+        let successor = packet(3, new_alias, 0..1);
+        let canonical = canonical(0..1);
+        let measured = StaticMeshSubmittedCover::from_draws(
+            std::sync::Weak::new(),
+            eye,
+            1,
+            Parent,
+            &old,
+            &basis,
+            [(material, &canonical)],
+        )
+        .unwrap();
+        let mut cut = StaticMeshPrimaryCut::default();
+
+        assert!(cut.install_partial(
+            key,
+            CpuVisibilitySelection::new([original, ordinary]),
+            old.clone()
+        ));
+        assert!(!cut.request_per_tree_successor(
+            key,
+            StaticMeshPrimaryIntent::new(&wrong, 2, Parent),
+            &measured
+        ));
+        assert!(cut.request_per_tree_successor(
+            key,
+            StaticMeshPrimaryIntent::new(&successor, 2, Parent),
+            &measured
+        ));
+        let staged = cut.slots[&key].successor.as_ref().unwrap();
+        assert_eq!(staged.added.candidates(), &[new_alias]);
+        assert_eq!(staged.removed.candidates(), &[old_alias]);
+        assert_eq!(staged.staged.candidates(), &[new_alias]);
+        assert!(staged.routing.is_none());
+        assert_eq!(cut.slots[&key].residual.candidates(), &[ordinary]);
+        cut.cancel_regional_successor(key);
+        assert_eq!(cut.claimed.get(&MainEntity::from(shared)), Some(&key));
+        assert!(!cut.claimed.contains_key(&MainEntity::from(new_alias)));
+        assert!(cut.request_per_tree_successor(
+            key,
+            StaticMeshPrimaryIntent::new(&successor, 3, Parent),
+            &measured
+        ));
+        cut.commit_regional_successor(key);
+        assert_eq!(cut.claimed.get(&MainEntity::from(shared)), Some(&key));
+        assert_eq!(cut.claimed.get(&MainEntity::from(new_alias)), Some(&key));
+        assert!(!cut.claimed.contains_key(&MainEntity::from(old_alias)));
+        assert_eq!(cut.slots[&key].residual.candidates(), &[ordinary]);
+        assert!(old.0.authority.withdrawn.load(Ordering::Acquire));
+        assert_eq!(successor.completed_frontier(), None);
+        assert_eq!(successor.coverage_frame(), None);
+    }
+
+    #[test]
     fn mixed_regional_successor_requires_exact_stock_on_both_sides() {
         use StaticMeshRangeFrontier::Parent;
         use bevy_core_pipeline::core_3d::Opaque3d;
@@ -912,7 +1056,11 @@ mod tests {
             next.generation(),
             vec![residual.id(), donor.id()]
         ));
-        assert!(!stage(&mut cut, incumbent.generation(), vec![residual.id()]));
+        assert!(!stage(
+            &mut cut,
+            incumbent.generation(),
+            vec![residual.id()]
+        ));
         assert!(stage(
             &mut cut,
             incumbent.generation(),

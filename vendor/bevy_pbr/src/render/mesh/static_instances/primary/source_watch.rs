@@ -163,6 +163,37 @@ pub(super) fn current_at(
 ) -> (usize, Option<(u64, SourceBindings)>) {
     current_lane(world, address, false, packet)
 }
+/// Same-roster handoff keeps the source epoch and the live observer
+/// subscriptions. Call only after verifying identical whole-draw membership.
+pub(super) fn retarget_current(
+    world: &mut World,
+    address: Address,
+    old: &StaticMeshPrimaryPacket,
+    next: &StaticMeshPrimaryPacket,
+    epoch: u64,
+) -> bool {
+    let Some(mut watches) = world.get_resource_mut::<SourceWatch>() else {
+        return false;
+    };
+    let Some(watch) = watches
+        .0
+        .get_mut(&(address, false))
+        .and_then(|slot| slot.0.as_mut())
+    else {
+        return false;
+    };
+    if !watch.packet.same_source(old)
+        || watch.revision.load(Ordering::Acquire) != epoch
+        || watch.checked != epoch
+        || watch.source.is_none()
+        || old.0.authority.withdrawn.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    watch.packet = next.clone();
+    true
+}
+
 pub(super) fn current_delta(
     world: &mut World,
     address: Address,
@@ -377,16 +408,16 @@ mod tests {
             .id();
         let [main, mirror, main_alias, mirror_alias] =
             core::array::from_fn(|_| world.spawn_empty().id());
-        world.entity_mut(mirror).insert(crate::PlanarWaterCapture(
-            crate::PlanarWaterLink {
+        world
+            .entity_mut(mirror)
+            .insert(crate::PlanarWaterCapture(crate::PlanarWaterLink {
                 eye: main,
                 mirror,
                 eye_target: crate::WaterEyeTarget::Window(main),
                 mirror_target: AssetId::default(),
                 plane_height: 0.0,
                 revision: 1,
-            },
-        ));
+            }));
         let packet = |alias| {
             StaticMeshPrimaryPacket::new(NonZeroU64::MIN, [source.into()], [alias]).unwrap()
         };
@@ -400,7 +431,9 @@ mod tests {
         let mut queue = bevy_ecs::world::CommandQueue::default();
         let mut commands = Commands::new(&mut queue, &world);
         for _ in [main, mirror] {
-            commands.entity(source).insert_if_new(ManagedVisibilityCandidate);
+            commands
+                .entity(source)
+                .insert_if_new(ManagedVisibilityCandidate);
         }
         queue.apply(&mut world);
 
@@ -419,7 +452,9 @@ mod tests {
         assert!(current(&mut world, main, Some(&old)).1.is_some());
 
         assert!(current(&mut world, mirror, Some(&incoming)).1.is_some());
-        world.entity_mut(source).insert(Transform::from_xyz(1.0, 0.0, 0.0));
+        world
+            .entity_mut(source)
+            .insert(Transform::from_xyz(1.0, 0.0, 0.0));
         assert!(current(&mut world, main, Some(&old)).1.is_none());
         assert!(current(&mut world, mirror, Some(&incoming)).1.is_none());
     }
