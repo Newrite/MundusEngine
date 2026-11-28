@@ -30,10 +30,7 @@ use crate::{
     },
 };
 
-use super::{
-    ForestFrontier, ForestFrontierEntry, ForestFrontierKind, PreparedMember,
-    canonical::CanonicalSlabs,
-};
+use super::{ForestFrontier, ForestFrontierEntry, PreparedMember, canonical::CanonicalSlabs};
 
 const ALL_LEAVES: u8 = 0b1111;
 const SOURCE_PROOF_BUDGET: Duration = Duration::from_micros(400);
@@ -52,9 +49,7 @@ impl SourceShape {
         Self::proxies(
             frontier.scope().root,
             frontier.entries().iter().filter_map(|entry| match entry {
-                ForestFrontierEntry::Drawable(draw)
-                    if draw.member.kind == ForestFrontierKind::Proxy =>
-                {
+                ForestFrontierEntry::Drawable(draw) if draw.member.kind.is_proxy() => {
                     Some(draw.member.node)
                 }
                 _ => None,

@@ -300,6 +300,7 @@ impl Directional {
                     },
                     |scope, member| {
                         let token = match member.kind {
+                            ForestFrontierKind::Regional => return None,
                             ForestFrontierKind::Source => Member::Source,
                             ForestFrontierKind::Proxy => {
                                 let address = (view.pass, member.node);

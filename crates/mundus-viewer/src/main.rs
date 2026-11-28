@@ -692,7 +692,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     .as_ref()
                     .map(route::LargeTerrainEditRoute::camera)
             })
-            .or_else(|| fixture.as_ref().and_then(spawn_capture::Fixture::initial_pose))
+            .or_else(|| {
+                fixture
+                    .as_ref()
+                    .and_then(spawn_capture::Fixture::initial_pose)
+            })
             .unwrap_or(index.spawn.pose),
         open: edit_route.is_none()
             && flight_route.is_none()
@@ -848,8 +852,28 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some(mode) = settings.coarse_visual_retention {
         app.insert_resource(mode);
     }
-    if let Some((policy, lower, output)) = forest_tiers {
-        forest_tier_startup::install(&mut app, &vfs, policy, lower, output)?;
+    app.insert_resource(settings.main_forest_regional_lod);
+    if let Some((policy, lower, cache)) = forest_tiers {
+        forest_tier_startup::install(&mut app, &vfs, policy, lower, cache)?;
+        if let Some(spatial) = app
+            .world()
+            .resource::<forest_tier_startup::ForestTierStartup>()
+            .configured_distance_bands()
+        {
+            let mut metadata = settings
+                .main_forest_regional_lod
+                .resolve(spatial)
+                .metadata(spatial);
+            metadata["individual_mesh"] =
+                serde_json::json!(settings.main_forest_distance_lod.as_ref());
+            info!(target: "mundus_forest_lod", %metadata, "effective forest LOD settings");
+            if let Some(folder) = &alpha_evidence {
+                std::fs::write(
+                    folder.join("forest_lod_settings.json"),
+                    serde_json::to_vec_pretty(&metadata)?,
+                )?;
+            }
+        }
         forest_discovery::dispatch::install(&mut app);
         forest_view::runtime::install(&mut app);
         forest_tier_startup::regional::install(&mut app)?;

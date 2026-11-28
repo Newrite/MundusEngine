@@ -283,6 +283,12 @@ impl Models {
         });
     }
 
+    pub(super) fn regional_binding(&self, node: HlodNode) -> Option<(u64, bool)> {
+        self.regional
+            .get(&node)
+            .map(|model| (model.allocation.storage().to_bits(), model.ready.ready()))
+    }
+
     pub(super) fn regional_for(
         &mut self,
         node: HlodNode,

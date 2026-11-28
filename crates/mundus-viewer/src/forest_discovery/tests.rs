@@ -130,6 +130,7 @@ fn preserves_canonical_shards_and_negative_root_order() {
             &mut ForestDiscoveryCursor::default(),
             [6000.0, 0.0, 0.0],
             BUDGET,
+            false,
             |_| true,
             |_| HlodCoverage::Source,
             |candidate| {
@@ -188,6 +189,7 @@ fn a_visible_grazing_shard_counts_but_the_gap_between_slabs_does_not() {
                 &mut ForestDiscoveryCursor::default(),
                 [6000.0, 0.0, 0.0],
                 BUDGET,
+                false,
                 |bounds| bounds.min[0] <= x && x <= bounds.max[0],
                 |_| HlodCoverage::Source,
                 |candidate| {
@@ -236,6 +238,7 @@ fn bands_admit_disjoint_current_cuts_and_prefetch_the_adjacent_frontier() {
                 &mut ForestDiscoveryCursor::default(),
                 [-distance, 0.0, 0.0],
                 BUDGET,
+                false,
                 |_| true,
                 |node| {
                     if node.level() == Cell1024 {
@@ -277,6 +280,7 @@ fn budgeted_walk_resumes_in_deterministic_order_and_restarts_for_a_new_index() {
                 cursor,
                 [0.0; 3],
                 budget,
+                false,
                 |_| true,
                 |_| HlodCoverage::Source,
                 |candidate| {
@@ -319,6 +323,7 @@ fn budgeted_walk_resumes_in_deterministic_order_and_restarts_for_a_new_index() {
             &mut cursor,
             [0.0; 3],
             BUDGET,
+            false,
             |_| false,
             |_| unreachable!(),
             |_| unreachable!(),
@@ -341,6 +346,7 @@ fn rejects_overflow_and_nonfinite_view_positions() {
                 &mut ForestDiscoveryCursor::default(),
                 [f32::NAN; 3],
                 BUDGET,
+                false,
                 |_| true,
                 |_| unreachable!(),
                 |_| unreachable!()

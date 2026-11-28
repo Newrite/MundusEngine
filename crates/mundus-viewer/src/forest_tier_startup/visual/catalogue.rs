@@ -12,7 +12,7 @@ use bevy::{
 use mundus_cook::hlod::forest_visual::catalogue::{
     VisualForestCatalogue, VisualForestCell, VisualForestRegion,
 };
-use mundus_world::hlod::selection::{HlodDistance, HlodDistanceBands};
+use mundus_world::hlod::selection::HlodDistance;
 
 use crate::{
     Pilot,
@@ -140,6 +140,10 @@ impl EarlyColors {
         {
             prediction.discard(node, reason);
         }
+    }
+
+    pub(super) fn color_preparing(&self, node: HlodNode, now: Instant) -> bool {
+        self.leads.get(&node).is_some_and(|lead| lead.current(now))
     }
 
     pub(super) fn cell(
@@ -325,7 +329,7 @@ impl EarlyColors {
         transform: &GlobalTransform,
         projection: Mat4,
         frustum: &Frustum,
-        bands: HlodDistanceBands,
+        bands: RegionalLodBands,
         now: Instant,
         allow_stock_avoidance: impl Fn([i128; 2]) -> bool,
     ) {
@@ -371,7 +375,7 @@ impl EarlyColors {
                     region.source_bounds(),
                     pos.to_array(),
                     bands,
-                    false,
+                    self.selected.contains(&node),
                 ) {
                     let avoidable_rows = region
                         .cells()
@@ -406,7 +410,7 @@ impl EarlyColors {
         transform: &GlobalTransform,
         projection: Mat4,
         frustum: &Frustum,
-        bands: HlodDistanceBands,
+        bands: RegionalLodBands,
         offset: Vec3,
         can_admit: impl Fn(&VisualForestRegion) -> bool,
     ) -> Option<HlodNode> {
@@ -423,7 +427,7 @@ impl EarlyColors {
         {
             return None;
         }
-        let coarse = bands.band(HlodLevel::Cell1024);
+        let coarse = bands.coarse();
         let regions = catalogue.products.regions();
         let outside_current = |bounds: Bounds| {
             let extent = Aabb::from_min_max(bounds.min.into(), bounds.max.into());
@@ -578,6 +582,7 @@ pub(super) fn install(app: &mut App) {
 
 fn acquire(
     owner: Option<Res<ForestTierStartup>>,
+    overrides: Res<crate::config::forest_lod::RegionalLodOverrides>,
     stream: Res<Stream>,
     pilot: Res<Pilot>,
     geometry: Res<MeshStream>,
@@ -599,6 +604,7 @@ fn acquire(
     ) else {
         return;
     };
+    let bands = overrides.resolve(bands);
     if !view.is_active {
         return;
     }

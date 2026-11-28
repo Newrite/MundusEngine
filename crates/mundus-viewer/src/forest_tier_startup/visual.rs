@@ -40,12 +40,12 @@ use mundus_world::{
     hlod::{
         HlodLevel, HlodNode, HlodRequest,
         forest_geometry::ForestGeometry,
-        forest_visual::geometry::{VisualForestMesh, visual_forest_spacing},
+        forest_visual::geometry::VisualForestMesh,
         node_packet::{
             NodeChildMembership,
             tier::{NodeTierPlan, NodeTierSlab},
         },
-        selection::{HlodDistance, HlodDistanceBands},
+        selection::HlodDistance,
     },
 };
 
@@ -55,6 +55,7 @@ pub(crate) use retention::CoarseRetentionMode;
 
 use super::CurrentForestTiers;
 use crate::{
+    config::forest_lod::RegionalLodBands,
     forest_spatial::ForestTierScope,
     forest_view::frontier::ForestPreparationIntent,
     frame_budget::FrameBudget,
@@ -74,29 +75,17 @@ const MAX_COARSE_COLOR_LEAD: Duration = Duration::from_millis(250);
 const COLOR_LEAD_PROGRESS_WINDOW: Duration = Duration::from_millis(100);
 type ProductKey = (HlodNode, [u8; 32]);
 
-/// The main eye's regional canopy uses the same angular sampling at the
-/// near edge of each tier. Per-tree coverage uses its own authored bands.
+/// Main-eye regional eligibility precedes any check of product readiness.
 pub(crate) fn eligible_regional_color_distance(
     node: HlodNode,
     bounds: Bounds,
     eye_position: [f32; 3],
-    bands: HlodDistanceBands,
+    bands: RegionalLodBands,
     was_regional: bool,
 ) -> Option<HlodDistance> {
-    let level = node.level();
-    if level == HlodLevel::Cell128 {
-        return None;
-    }
+    let band = bands.band(node.level())?;
     let distance = HlodDistance::to_bounds(eye_position, bounds).ok()?;
-    let coarsest = HlodLevel::Cell1024;
-    let scaled = HlodDistance::from_meters(
-        distance.meters() * visual_forest_spacing(coarsest) / visual_forest_spacing(level),
-    )
-    .ok()?;
-    bands
-        .band(coarsest)
-        .wants_proxy(scaled, was_regional)
-        .then_some(distance)
+    band.wants_proxy(distance, was_regional).then_some(distance)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -387,6 +376,7 @@ impl NativeCandidate {
 }
 
 pub(crate) fn install(app: &mut App) {
+    app.init_resource::<crate::config::forest_lod::RegionalLodOverrides>();
     if app.world().contains_resource::<VisualForestProducts>() {
         return;
     }
@@ -773,6 +763,19 @@ impl VisualForestProducts {
             })
             .max_by_key(|(stage, _)| *stage)
             .map(|(_, plan)| plan)
+    }
+
+    pub(crate) fn color_preparing(&self, node: HlodNode, now: Instant) -> bool {
+        let active = self.workers.contains_key(&node)
+            || self.uploads.contains_key(&node)
+            || self.ready(node).is_some();
+        active
+            && self.authority.current()
+            && (self
+                .stock_leads
+                .get(&node)
+                .is_some_and(|lead| self.leads_stock(node, lead, now))
+                || self.early.color_preparing(node, now))
     }
 
     fn leads_stock(&self, node: HlodNode, lead: &CoarseColorLead, now: Instant) -> bool {

@@ -10,6 +10,8 @@ use mundus_world::hlod::selection::{
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{Bounds, PlacementPageId, PlacementPages, WorldError};
 
+use crate::config::forest_lod::RegionalLodBands;
+
 pub(crate) mod dispatch;
 
 pub(crate) struct ForestDiscovery {
@@ -17,6 +19,7 @@ pub(crate) struct ForestDiscovery {
     authority: [u8; 32],
     request: HlodRequest,
     bands: HlodDistanceBands,
+    regional: Option<RegionalLodBands>,
     nodes: BTreeMap<HlodNode, NodeSource>,
     shards: Vec<PlacementPageId>,
     roots: Vec<RootEntry>,
@@ -139,6 +142,7 @@ impl ForestDiscovery {
             authority,
             request,
             bands,
+            regional: None,
             nodes: BTreeMap::new(),
             shards: Vec::new(),
             roots: Vec::new(),
@@ -180,6 +184,11 @@ impl ForestDiscovery {
 
     /// The owner must also hold the currently mounted room and its selected
     /// placement source. Equal content can appear in several room mounts.
+    pub(crate) fn with_regional(mut self, bands: RegionalLodBands) -> Self {
+        self.regional = Some(bands);
+        self
+    }
+
     pub(crate) fn matches(
         &self,
         pages: &PlacementPages,
@@ -199,6 +208,7 @@ impl ForestDiscovery {
         cursor: &mut ForestDiscoveryCursor,
         eye: [f32; 3],
         budget: ForestDiscoveryBudget,
+        main_color: bool,
         mut visible: impl FnMut(Bounds) -> bool,
         mut previous: impl FnMut(HlodNode) -> HlodCoverage,
         mut visit: impl FnMut(ForestDiscoveryCandidate) -> bool,
@@ -235,6 +245,7 @@ impl ForestDiscovery {
                 Visit::Node { node, prefetch } => self.visit_node(
                     node,
                     prefetch,
+                    main_color,
                     cursor,
                     &mut visible,
                     &mut previous,
@@ -432,6 +443,7 @@ impl ForestDiscovery {
         &self,
         node: HlodNode,
         prefetch: bool,
+        main_color: bool,
         cursor: &mut ForestDiscoveryCursor,
         visible: &mut impl FnMut(Bounds) -> bool,
         previous: &mut impl FnMut(HlodNode) -> HlodCoverage,
@@ -450,12 +462,19 @@ impl ForestDiscovery {
                     current: self.request,
                     receipt: Some(HlodCoverageReceipt::Complete(self.request)),
                 });
-        let proxy = preferred.frontier.coverage() == HlodCoverage::Proxy;
+        let spatial = preferred.frontier.coverage() == HlodCoverage::Proxy;
+        let regional = main_color
+            && self
+                .regional
+                .and_then(|bands| bands.band(node.level()))
+                .is_some_and(|band| band.wants_proxy(distance, false));
+        let proxy = spatial || regional;
         let canonical = node.level() == HlodLevel::Cell256;
         if !prefetch && !proxy && !canonical && preferred.prefetch == Some(HlodCoverage::Proxy) {
             cursor.pending.push(Visit::Prefetch(node));
         }
-        if !canonical && (!proxy || !prefetch && preferred.prefetch == Some(HlodCoverage::Children))
+        if !canonical
+            && (!spatial || !prefetch && preferred.prefetch == Some(HlodCoverage::Children))
         {
             self.push_children(node, proxy || prefetch, cursor.eye, &mut cursor.pending)?;
         }

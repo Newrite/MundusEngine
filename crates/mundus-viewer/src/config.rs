@@ -1,3 +1,4 @@
+pub(crate) mod forest_lod;
 pub(crate) mod lighting;
 pub(crate) mod quality;
 pub(crate) mod texture_retention;
@@ -88,6 +89,8 @@ pub struct Overrides {
     coarse_visual_retention: Option<crate::forest_tier_startup::visual::CoarseRetentionMode>,
     #[serde(deserialize_with = "optional_object")]
     main_forest_distance_lod: Option<MainForestDistanceLod>,
+    #[serde(deserialize_with = "optional_object")]
+    main_forest_regional_lod: Option<forest_lod::RegionalLodOverrides>,
     static_mesh_batch_deferred: Option<bool>,
     #[serde(deserialize_with = "specified")]
     mesh_schedule_budget_us: Option<NonZeroU64>,
@@ -675,7 +678,7 @@ pub(crate) struct NearReceiverShadowRefinement {
     pub max_added_index_references: std::num::NonZeroU64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MainForestDistanceLod {
     pub(crate) category: String,
@@ -991,6 +994,7 @@ pub struct Settings {
     pub(crate) coarse_visual_retention:
         Option<crate::forest_tier_startup::visual::CoarseRetentionMode>,
     pub(crate) main_forest_distance_lod: Option<MainForestDistanceLod>,
+    pub(crate) main_forest_regional_lod: forest_lod::RegionalLodOverrides,
     pub static_mesh_batch_deferred: bool,
     pub mesh_schedule_budget_us: NonZeroU64,
     pub placement_page_apply_budget_us: NonZeroU64,
@@ -1095,6 +1099,10 @@ impl Overrides {
             main_forest_distance_lod: self
                 .main_forest_distance_lod
                 .or(file.main_forest_distance_lod),
+            main_forest_regional_lod: self
+                .main_forest_regional_lod
+                .or(file.main_forest_regional_lod)
+                .unwrap_or_default(),
             static_mesh_batch_deferred: self
                 .static_mesh_batch_deferred
                 .or(file.static_mesh_batch_deferred)

@@ -724,7 +724,10 @@ impl PreparedCut {
             }
             match (member.member.kind, &*member.token) {
                 (ForestFrontierKind::Source, PreparedMember::Source) => {}
-                (ForestFrontierKind::Proxy, PreparedMember::Proxy(models)) => {
+                (
+                    ForestFrontierKind::Proxy | ForestFrontierKind::Regional,
+                    PreparedMember::Proxy(models),
+                ) => {
                     let node = member.member.node;
                     let source_rows = source::member_rows(tiers, node)?;
                     let mut product = None;

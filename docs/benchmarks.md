@@ -31,6 +31,9 @@ For a packed versus cooked-loose comparison, cook the same source with the same 
 ## Coastal Highlands
 
 Coastal Highlands uses forest, grass, ridges and sea to expose the rendering and residency costs of long views. Use the checked-in [Continental profile](../config/viewer-coastal-continental.json) for the runtime settings and forest policy. Use a local Blender executable via its path or `PATH`.
+Record `forest_lod_settings.json` with the launch. Hold the resolved
+regional canopy, spatial forest and individual mesh bands equal when
+comparing an optimization within the same quality profile.
 
 ```powershell
 cargo build --locked --release -p mundus-cook --bin mundus-cook --example coastal_streaming_corpus

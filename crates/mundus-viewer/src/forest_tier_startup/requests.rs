@@ -224,6 +224,10 @@ impl ForestTierStartup {
         self.job.lower.placement_bases()
     }
 
+    pub(crate) fn configured_distance_bands(&self) -> Option<HlodDistanceBands> {
+        self.job.bands
+    }
+
     pub(crate) fn request_distance_bands(&self, stream: &Stream) -> Option<HlodDistanceBands> {
         self.request_scope(stream)?;
         self.job.bands

@@ -75,13 +75,13 @@ application adopts the renderer receipt before the next demand update. An
 unverified transition uses the ordinary stock handover.
 Only main-eye deferred color and its represented prepass phases participate in
 the compact cut. Shadow and reflection views keep their own eligibility.
-The merged regional color representation has a separate near edge. Its cook
-sampling pitch and the authored coarsest enter and exit distances define that
-edge at each tier. Approaching a stand therefore keeps or restores per-tree
-coverage where the merged crown surface would be visibly too coarse.
-Early catalogue acquisition uses the entry edge before it can defer stock.
-Current tier plans can warm regional geometry inside the hysteresis band while
-ordinary stock remains available.
+The regional color selector uses each level's explicit entry and exit
+distances. The viewer can override them independently of the per-tree
+spatial bands. A desired canopy has priority on its branch while a live
+preparation lead makes progress. The renderer can keep the current
+coverage or use ordinary stock while its replacement prepares. These
+fallbacks never set the desired frontier's hysteresis.
+[Viewer configuration](../../../../../config/README.md#main-view-forest-lod)
 
 - [driver.rs](driver.rs) attaches current roots, manages eye owners, and joins game-world selection with render-world submission.
 - [canonical.rs](canonical.rs) assigns stable canonical slab row addresses for a complete current root.

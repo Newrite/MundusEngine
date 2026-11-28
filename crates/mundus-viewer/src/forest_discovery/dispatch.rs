@@ -987,6 +987,7 @@ impl Cameras<'_, '_> {
 
 fn dispatch(
     mut owner: ResMut<ForestTierStartup>,
+    regional_settings: Res<crate::config::forest_lod::RegionalLodOverrides>,
     stream: Res<Stream>,
     pilot: Res<Pilot>,
     mirror: Option<Res<Mirror>>,
@@ -1134,12 +1135,14 @@ fn dispatch(
         let Some(bands) = owner.request_distance_bands(&stream) else {
             return;
         };
+        let regional = regional_settings.resolve(bands);
         let bases = owner.request_placement_bases().clone();
         let source = scope.source.clone();
         let authority = scope.authority;
         let request = scope.request;
         state.index = Index::Building(AsyncComputeTaskPool::get().spawn(async move {
             ForestDiscovery::build(&source, &bases, bands, authority, request)
+                .map(|index| index.with_regional(regional))
         }));
     }
     if let Index::Building(task) = &mut state.index
@@ -1866,6 +1869,7 @@ impl Scan {
                 &mut self.cursor,
                 view.position,
                 budget,
+                matches!(view.eye, Eye::Main { .. }),
                 |bounds| view.in_discovery_reach(bounds),
                 |node| {
                     if previous.contains(&node) {

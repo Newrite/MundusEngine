@@ -51,6 +51,7 @@ use mundus_world::hlod::{
 
 use crate::{
     Pilot, SceneIndex,
+    config::forest_lod::{RegionalLodBands, RegionalLodOverrides},
     config::{DirectionalForestHlod, ExteriorView},
     editor::Editor,
     forest_discovery::dispatch::{DirectionalForestProgress, DirectionalForestViews},
@@ -67,8 +68,8 @@ use crate::{
 
 use super::super::{
     frontier::{
-        ForestFrontierDecision, ForestFrontierFootprints, ForestFrontierReady, ForestPreparation,
-        ForestPreparationIntent,
+        ForestColorIntent, ForestFrontierDecision, ForestFrontierFootprints, ForestFrontierMember,
+        ForestFrontierReady, ForestFrontierScope, ForestPreparation, ForestPreparationIntent,
     },
     upper::models::{Model, ModelAllocation, ModelStageError},
 };
@@ -111,6 +112,7 @@ struct MainInputs<'w, 's> {
     editor: Option<ResMut<'w, Editor>>,
     canopy_jobs: Option<ResMut<'w, crate::forest_tier_startup::CanopyJobs>>,
     visual: ResMut<'w, VisualForestProducts>,
+    regional_settings: Res<'w, RegionalLodOverrides>,
     stream: ResMut<'w, Stream>,
     pilot: Res<'w, Pilot>,
     index: Res<'w, SceneIndex>,
@@ -260,6 +262,8 @@ struct Root {
     successor: Option<Arc<Attachment>>,
     missing_delta: Option<(Weak<PreparedCut>, Weak<PreparedCut>)>,
     geometry_gates: BTreeMap<HlodNode, GeometryGate>,
+    color_intent: ForestColorIntent,
+    color_trace: String,
     declared_stock: Arc<BTreeSet<Entity>>,
     refused_grazing: Option<grazing::CameraStamp>,
     clipped_aliases: bool,
@@ -303,16 +307,19 @@ impl Root {
 struct SettledFrontier {
     raster: grazing::CameraStamp,
     bands: HlodDistanceBands,
+    regional_bands: RegionalLodBands,
     canonical: Weak<CanonicalRoot>,
     installed: Option<Weak<Attachment>>,
     grazing: bool,
     demand: Box<[(ForestPreparationIntent, HlodNode)]>,
+    regional_demand: Box<[(ForestPreparationIntent, HlodNode)]>,
 }
 
 impl SettledFrontier {
     fn matches(&self, other: &Self) -> bool {
         self.raster == other.raster
             && self.bands == other.bands
+            && self.regional_bands == other.regional_bands
             && self.canonical.ptr_eq(&other.canonical)
             && self.grazing == other.grazing
             && match (&self.installed, &other.installed) {
@@ -757,6 +764,7 @@ fn update(
         driver.directional = directional::Directional::default();
         return;
     };
+    let regional_bands = input.regional_settings.resolve(bands);
     if !has_game_window {
         driver.directional = directional::Directional::default();
         driver.directional_source_slabs.clear();
@@ -859,7 +867,7 @@ fn update(
             current,
             &mut owner,
             &bindings,
-            bands,
+            regional_bands,
             frame,
             &mut driver.generation,
             &mut commands,
@@ -875,6 +883,7 @@ fn update(
     driver.models.clear_completed_regional_probes();
 
     let mut demand = [Vec::new(), Vec::new()];
+    let mut regional_demand = Vec::new();
     let mut stages = Vec::new();
     let mut regional_stages = Vec::new();
     let mut directional_leads = Vec::new();
@@ -970,6 +979,7 @@ fn update(
                     eye,
                     view,
                     &bands,
+                    regional_bands,
                     &layers,
                     &mut owner,
                     &bindings,
@@ -978,56 +988,36 @@ fn update(
                     has_game_window && index == 0,
                     frame,
                     &mut demand[index],
+                    &mut regional_demand,
                     &mut commands,
                     driver.trace_frames,
                 );
             }
-            demand[0].sort_unstable_by_key(|&(intent, node)| {
+            regional_demand.sort_unstable_by_key(|&(intent, node)| {
                 (intent, std::cmp::Reverse(node.level()), node)
             });
-            let main_position = views[0].as_ref().map(|view| view.position.to_array());
-            let regional_color_eligible = |node, was_regional| {
-                main_position.is_some_and(|position| {
-                    driver
-                        .canonical
-                        .get(&stable_root(node))
-                        .and_then(|root| root.footprint.as_ref())
-                        .and_then(|footprint| footprint.bounds(node))
-                        .or_else(|| tiers.plans.get(&node)?.bounds())
-                        .is_some_and(|bounds| {
-                            eligible_regional_color_distance(
-                                node,
-                                bounds,
-                                position,
-                                bands,
-                                was_regional,
-                            )
-                            .is_some()
-                        })
+            regional_demand.dedup();
+            let desired_regional = |node| {
+                driver.eyes[0]
+                    .roots
+                    .get(&stable_root(node))
+                    .is_some_and(|root| root.color_intent.wants_regional(node))
+            };
+            input
+                .visual
+                .set_demand(&tiers, regional_demand.iter().copied(), desired_regional);
+            regional_stages.extend(regional_demand.iter().filter_map(|&(_, node)| {
+                input
+                    .visual
+                    .ready_for(tiers.plans.get(&node)?)
+                    .map(|_| node)
+            }));
+            let now = std::time::Instant::now();
+            let defer_main_model = |node: HlodNode| {
+                std::iter::successors(Some(node), |node| node.parent()).any(|region| {
+                    desired_regional(region) && input.visual.color_preparing(region, now)
                 })
             };
-            input.visual.set_demand(
-                &tiers,
-                demand[0]
-                    .iter()
-                    .copied()
-                    .filter(|&(_, node)| regional_color_eligible(node, true)),
-                |node| regional_color_eligible(node, false),
-            );
-            let has_regional_product = |node| {
-                regional_color_eligible(node, false)
-                    && tiers
-                        .plans
-                        .get(&node)
-                        .and_then(|plan| input.visual.ready_for(plan))
-                        .is_some()
-            };
-            regional_stages.extend(
-                demand[0]
-                    .iter()
-                    .map(|&(_, node)| node)
-                    .filter(|&node| has_regional_product(node)),
-            );
             let shadow_demand = match (directional_views, input.canopy_jobs.as_deref()) {
                 (Some((policy, views)), Some(jobs)) => driver.directional.select(
                     views,
@@ -1076,7 +1066,7 @@ fn update(
             // take precedence over speculative requests in either view.
             let mut ordered = demand[0]
                 .iter()
-                .filter(|&&(_, node)| !has_regional_product(node))
+                .filter(|&&(_, node)| !defer_main_model(node))
                 .map(|&(intent, node)| (intent, 0, node))
                 .chain(demand[1].iter().map(|&(intent, node)| (intent, 1, node)))
                 .chain(
@@ -1119,7 +1109,7 @@ fn update(
                     |node| {
                         demand[0]
                             .iter()
-                            .any(|&(_, wanted)| wanted == node && !has_regional_product(node))
+                            .any(|&(_, wanted)| wanted == node && !defer_main_model(node))
                             || demand[1].iter().any(|&(_, wanted)| wanted == node)
                     },
                     &tiers,
@@ -1329,6 +1319,8 @@ impl EyeRoots {
                         preview: None,
                         successor: None,
                         geometry_gates: BTreeMap::new(),
+                        color_intent: ForestColorIntent::default(),
+                        color_trace: String::new(),
                         declared_stock: Arc::default(),
                         missing_delta: None,
                         refused_grazing: None,
@@ -1366,7 +1358,7 @@ fn refresh_eye(
     view: &mut CameraView,
     owner: &mut ForestRuntime,
     bindings: &ResidentBindings<'_>,
-    bands: HlodDistanceBands,
+    regional_bands: RegionalLodBands,
     frame: u32,
     generation: &mut u64,
     commands: &mut Commands,
@@ -1493,20 +1485,16 @@ fn refresh_eye(
                     prepared.models().iter().any(|model| {
                         model.regional_product().is_some()
                             && model.intersects(&view.frustum)
-                            && (!footprint.allows_coarse_fallback(
-                                model.node,
-                                view.position.to_array(),
-                                bands,
-                            ) || footprint.bounds(model.node).is_some_and(|bounds| {
+                            && footprint.bounds(model.node).is_some_and(|bounds| {
                                 eligible_regional_color_distance(
                                     model.node,
                                     bounds,
                                     view.position.to_array(),
-                                    bands,
+                                    regional_bands,
                                     true,
                                 )
                                 .is_none()
-                            }))
+                            })
                     })
                 });
         let waiting_for_bridge = root.prepared.as_ref().is_some_and(|next| {
@@ -1671,6 +1659,7 @@ fn select_eye(
     eye: &mut EyeRoots,
     view: &mut CameraView,
     bands: &HlodDistanceBands,
+    regional_bands: RegionalLodBands,
     layers: &bevy::camera::visibility::RenderLayers,
     owner: &mut ForestRuntime,
     bindings: &ResidentBindings<'_>,
@@ -1679,6 +1668,7 @@ fn select_eye(
     reuse_settled: bool,
     frame: u32,
     demand: &mut Vec<(ForestPreparationIntent, HlodNode)>,
+    regional_demand: &mut Vec<(ForestPreparationIntent, HlodNode)>,
     commands: &mut Commands,
     trace: bool,
 ) {
@@ -1729,10 +1719,12 @@ fn select_eye(
             .then(|| SettledFrontier {
                 raster,
                 bands: *bands,
+                regional_bands,
                 canonical: Arc::downgrade(root.canonical.as_ref().unwrap()),
                 installed: root.installed.as_ref().map(Arc::downgrade),
                 grazing: allow_grazing,
                 demand: Box::default(),
+                regional_demand: Box::default(),
             })
         });
         let previous_settled = root.settled_frontier.take();
@@ -1742,6 +1734,7 @@ fn select_eye(
                 .is_some_and(|stamp| previous.matches(stamp))
         {
             demand.extend_from_slice(&previous.demand);
+            regional_demand.extend_from_slice(&previous.regional_demand);
             root.settled_frontier = Some(previous);
             continue;
         }
@@ -1782,91 +1775,90 @@ fn select_eye(
                     .map(|cut| cut.frontier())
             });
         let scope = footprint.scope_for(view.camera);
-        let staged_regional = |node| {
-            let (products, tiers) = visual?;
-            let plan = tiers.plans.get(&node)?;
-            let product = products.ready_for(plan)?;
-            let was_regional = previous.is_some_and(|frontier| {
-                frontier.entries().iter().any(|entry| match entry {
-                    ForestFrontierEntry::Drawable(draw) if draw.member.node == node => {
-                        matches!(&*draw.token, PreparedMember::Proxy(models) if models.iter().any(|model| model.regional_product().is_some()))
+        let mut needs_proxy = false;
+        let current = |ready: &ForestFrontierReady<PreparedMember>| match &*ready.token {
+            PreparedMember::Source => true,
+            PreparedMember::Proxy(models) => models.iter().all(|model| {
+                if model.regional_product().is_some() {
+                    footprint.bounds(model.node).is_some_and(|bounds| {
+                        eligible_regional_color_distance(
+                            model.node,
+                            bounds,
+                            view.position.to_array(),
+                            regional_bands,
+                            true,
+                        )
+                        .is_some()
+                    }) && model_current(model, None, bindings)
+                } else {
+                    model_current(model, (!allow_grazing).then_some(&view.frustum), bindings)
+                }
+            }),
+        };
+        let geometry_gates = &mut root.geometry_gates;
+        let prepare = |scope: ForestFrontierScope, member: ForestFrontierMember| {
+            let token = match member.kind {
+                ForestFrontierKind::Source => PreparedMember::Source,
+                ForestFrontierKind::Regional => {
+                    needs_proxy = true;
+                    let (products, tiers) = visual?;
+                    products.ready_for(tiers.plans.get(&member.node)?)?;
+                    PreparedMember::Proxy(models.regional_for(
+                        member.node,
+                        view.camera,
+                        layers,
+                        products,
+                        commands,
+                    )?)
+                }
+                ForestFrontierKind::Proxy => {
+                    needs_proxy = true;
+                    if trace {
+                        let state = models.gate(member.node, basis, &view.frustum, allow_grazing);
+                        if geometry_gates.insert(member.node, state) != Some(state) {
+                            info!(camera = ?view.camera, root = ?scope.root, node = ?member.node,
+                                ?state, "forest runtime model preparation gate");
+                        }
                     }
-                    _ => false,
-                })
-            });
-            eligible_regional_color_distance(
-                node,
-                footprint.bounds(node)?,
+                    PreparedMember::Proxy(models.ready_for(
+                        member.node,
+                        view.camera,
+                        basis,
+                        layers,
+                        &view.frustum,
+                        allow_grazing,
+                        commands,
+                    )?)
+                }
+            };
+            Some(ForestFrontierReady {
+                scope,
+                member,
+                token: Arc::new(token),
+            })
+        };
+        let choice = if visual.is_some() {
+            footprint.select_main_color(
+                view.camera,
                 view.position.to_array(),
                 *bands,
-                was_regional,
-            )?;
-            Some(product)
+                regional_bands,
+                &mut root.color_intent,
+                previous,
+                current,
+                prepare,
+            )
+        } else {
+            footprint.select_with_ordinary(
+                view.camera,
+                view.position.to_array(),
+                *bands,
+                previous,
+                current,
+                prepare,
+                false,
+            )
         };
-        let mut needs_proxy = false;
-        let choice = footprint.select_with_ordinary(
-            view.camera,
-            view.position.to_array(),
-            *bands,
-            previous,
-            |ready| match &*ready.token {
-                PreparedMember::Source => true,
-                PreparedMember::Proxy(models) => models.iter().all(|model| {
-                    if model.regional_product().is_some() {
-                        footprint.bounds(model.node).is_some_and(|bounds| {
-                            eligible_regional_color_distance(
-                                model.node,
-                                bounds,
-                                view.position.to_array(),
-                                *bands,
-                                true,
-                            )
-                            .is_some()
-                        })
-                            && model_current(model, None, bindings)
-                    } else {
-                        staged_regional(model.node).is_none()
-                            && model_current(model, (!allow_grazing).then_some(&view.frustum), bindings)
-                    }
-                }),
-            },
-            |scope, member| {
-                let token = match member.kind {
-                    ForestFrontierKind::Source => PreparedMember::Source,
-                    ForestFrontierKind::Proxy => {
-                        needs_proxy = true;
-                        if let Some((products, _)) = visual
-                            && staged_regional(member.node).is_some()
-                            && let Some(regional) = models.regional_for(
-                                member.node, view.camera, layers, products, commands,
-                            )
-                        {
-                            return Some(ForestFrontierReady {
-                                scope,
-                                member,
-                                token: Arc::new(PreparedMember::Proxy(regional)),
-                            });
-                        }
-                        if trace {
-                            let state = models.gate(member.node, basis, &view.frustum, allow_grazing);
-                            if root.geometry_gates.insert(member.node, state) != Some(state) {
-                                info!(camera = ?view.camera, root = ?scope.root, node = ?member.node,
-                                    ?state, "forest runtime model preparation gate");
-                            }
-                        }
-                        PreparedMember::Proxy(models.ready_for(
-                            member.node, view.camera, basis, layers, &view.frustum, allow_grazing, commands,
-                        )?)
-                    }
-                };
-                Some(ForestFrontierReady {
-                    scope,
-                    member,
-                    token: Arc::new(token),
-                })
-            },
-            visual.is_some(),
-        );
         let Ok(choice) = choice else {
             cancel_regional_successor(
                 root,
@@ -1876,7 +1868,61 @@ fn select_eye(
             );
             continue;
         };
+        if trace && let Some((products, _)) = visual {
+            let wanted = root
+                .color_intent
+                .members()
+                .filter_map(|member| {
+                    let bounds = footprint.bounds(member.node)?;
+                    let distance =
+                        HlodDistance::to_bounds(view.position.to_array(), bounds).ok()?;
+                    let gate = match member.kind {
+                        ForestFrontierKind::Regional => format!(
+                            "{:?} {:?}",
+                            products.discovery_product(member.node, std::time::Instant::now()),
+                            models.regional_binding(member.node),
+                        ),
+                        ForestFrontierKind::Proxy => format!(
+                            "{:?}",
+                            models.gate(member.node, basis, &view.frustum, allow_grazing),
+                        ),
+                        ForestFrontierKind::Source => String::from("ordinary source"),
+                    };
+                    Some((member, distance.meters(), gate))
+                })
+                .collect::<Vec<_>>();
+            let selected = match &choice.decision {
+                ForestFrontierDecision::Apply(cut) => Some(cut),
+                ForestFrontierDecision::Retain => previous,
+                ForestFrontierDecision::Unavailable => None,
+            };
+            let selected = selected.map(|cut| {
+                cut.entries()
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        ForestFrontierEntry::Drawable(draw) => Some(draw.member),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let decision = match &choice.decision {
+                ForestFrontierDecision::Apply(_) => "apply ready cut",
+                ForestFrontierDecision::Retain => "retain live cut",
+                ForestFrontierDecision::Unavailable => "recover ordinary stock",
+            };
+            let receipt = format!("{wanted:?} {selected:?} {decision}");
+            if root.color_trace != receipt {
+                root.color_trace = receipt;
+                debug!(target: "mundus_forest_lod", frame, eye = ?view.camera, root = ?scope.root,
+                    position = ?view.position, ?wanted, ?selected, decision,
+                    "forest desired representation and readiness");
+            }
+        }
         let first_request = demand.len();
+        let first_regional = regional_demand.len();
+        regional_demand.extend(choice.demand.iter().filter_map(|item| {
+            (item.preparation == ForestPreparation::Regional).then_some((item.intent, item.node))
+        }));
         demand.extend(
             choice
                 .demand
@@ -1904,13 +1950,14 @@ fn select_eye(
                         && previous.is_none()
                         && next.entries().iter().all(|entry| {
                             !matches!(entry, ForestFrontierEntry::Drawable(draw)
-                                if draw.member.kind == ForestFrontierKind::Proxy)
+                                if draw.member.kind.is_proxy())
                         })
                 }
                 ForestFrontierDecision::Unavailable => false,
             }
         {
             settled.demand = demand[first_request..].into();
+            settled.regional_demand = regional_demand[first_regional..].into();
             root.settled_frontier = Some(settled);
         }
         if let Some(staged) = &root.successor {
@@ -1951,9 +1998,11 @@ fn select_eye(
             cancel_regional_successor(root, cut, commands, withdrawal);
         }
         if let ForestFrontierDecision::Apply(next) = choice.decision {
-            let has_proxy = next.entries().iter().any(|entry| matches!(entry,
-                ForestFrontierEntry::Drawable(draw) if draw.member.kind == ForestFrontierKind::Proxy
-            ));
+            let has_proxy = next.entries().iter().any(|entry| {
+                matches!(entry,
+                    ForestFrontierEntry::Drawable(draw) if draw.member.kind.is_proxy()
+                )
+            });
             if has_proxy {
                 let same_preview = root.preview.as_ref().is_some_and(|preview| {
                     preview.target.frontier().same_proxies(&next)
@@ -2471,7 +2520,7 @@ mod tests {
     };
 
     #[test]
-    fn merged_canopy_uses_the_authored_far_sampling_scale() {
+    fn merged_canopy_uses_each_authored_band() {
         use mundus_world::hlod::HlodLevel;
 
         let bands = HlodDistanceBands::from_bytes(include_bytes!(
@@ -2484,22 +2533,28 @@ mod tests {
         };
         let wants = |level, distance: f32, was_regional| {
             let node = HlodNode::new(level, [0, 0]).unwrap();
-            eligible_regional_color_distance(node, bounds, [-distance, 0., 0.], bands, was_regional)
-                .is_some()
+            let regional = RegionalLodOverrides::default().resolve(bands);
+            eligible_regional_color_distance(
+                node,
+                bounds,
+                [-distance, 0., 0.],
+                regional,
+                was_regional,
+            )
+            .is_some()
         };
 
         assert!(!wants(HlodLevel::Cell128, 4000.0, true));
-        assert!(!wants(HlodLevel::Cell256, 619.0, false));
-        assert!(!wants(HlodLevel::Cell256, 1233.0, true));
-        assert!(!wants(HlodLevel::Cell256, 1250.0, false));
-        assert!(wants(HlodLevel::Cell256, 1250.0, true));
-        assert!(wants(HlodLevel::Cell256, 1334.0, false));
-        assert!(!wants(HlodLevel::Cell512, 2466.0, true));
-        assert!(wants(HlodLevel::Cell512, 2467.0, true));
-        assert!(!wants(HlodLevel::Cell512, 2666.0, false));
-        assert!(wants(HlodLevel::Cell512, 2667.0, false));
-        assert!(!wants(HlodLevel::Cell1024, 3700.0, true));
-        assert!(wants(HlodLevel::Cell1024, 4000.0, false));
+        for (level, enter, exit) in [
+            (HlodLevel::Cell256, 600.0, 550.0),
+            (HlodLevel::Cell512, 1500.0, 1400.0),
+            (HlodLevel::Cell1024, 4000.0, 3700.0),
+        ] {
+            assert!(!wants(level, enter - 1.0, false), "{level:?} entered early");
+            assert!(wants(level, enter, false), "{level:?} missed entry");
+            assert!(wants(level, exit + 1.0, true), "{level:?} lost hysteresis");
+            assert!(!wants(level, exit, true), "{level:?} missed exit");
+        }
     }
 
     #[test]

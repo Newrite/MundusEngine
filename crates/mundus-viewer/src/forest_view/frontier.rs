@@ -11,8 +11,10 @@ use mundus_world::hlod::selection::{
 use mundus_world::hlod::{HlodLevel, HlodNode};
 use mundus_world::{Bounds, WorldError};
 
+use crate::config::forest_lod::RegionalLodBands;
 use crate::forest_spatial::ForestTierScope;
 use crate::forest_tier_startup::CurrentForestTiers;
+use crate::forest_tier_startup::visual::eligible_regional_color_distance;
 
 /// The stable renderer ownership address is (eye, root). The tier stamp fences
 /// all geometry and ordinary source receipts used at that address.
@@ -26,7 +28,14 @@ pub(crate) struct ForestFrontierScope {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum ForestFrontierKind {
     Proxy,
+    Regional,
     Source,
+}
+
+impl ForestFrontierKind {
+    pub(crate) fn is_proxy(self) -> bool {
+        self != Self::Source
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -85,12 +94,10 @@ impl<T> ForestFrontier<T> {
     }
 
     pub(crate) fn same_proxies(&self, other: &Self) -> bool {
-        fn proxies<T>(cut: &ForestFrontier<T>) -> impl Iterator<Item = HlodNode> + '_ {
+        fn proxies<T>(cut: &ForestFrontier<T>) -> impl Iterator<Item = ForestFrontierMember> + '_ {
             cut.entries.iter().filter_map(|entry| match entry {
-                ForestFrontierEntry::Drawable(draw)
-                    if draw.member.kind == ForestFrontierKind::Proxy =>
-                {
-                    Some(draw.member.node)
+                ForestFrontierEntry::Drawable(draw) if draw.member.kind.is_proxy() => {
+                    Some(draw.member)
                 }
                 _ => None,
             })
@@ -113,6 +120,7 @@ pub(crate) enum ForestPreparation {
     /// Request exact per-leaf membership and bounds from this canonical slab.
     Slab,
     Proxy,
+    Regional,
     Source,
 }
 
@@ -141,7 +149,7 @@ impl ForestFrontierDemand {
             ForestPreparation::Proxy if self.node.level() == HlodLevel::Cell128 => {
                 self.node.parent()
             }
-            ForestPreparation::Proxy => Some(self.node),
+            ForestPreparation::Proxy | ForestPreparation::Regional => Some(self.node),
         }
     }
 }
@@ -150,6 +158,34 @@ pub(crate) struct ForestFrontierSelection<T> {
     pub(crate) decision: ForestFrontierDecision<T>,
     /// Current requests precede advisory prefetch.
     pub(crate) demand: Vec<ForestFrontierDemand>,
+}
+
+/// Desired main color selection in one current canonical scope. Ready fallback
+/// draws never participate in its hysteresis.
+#[derive(Default)]
+pub(super) struct ForestColorIntent {
+    scope: Option<ForestFrontierScope>,
+    spatial_proxy: BTreeSet<HlodNode>,
+    members: BTreeSet<ForestFrontierMember>,
+}
+
+impl ForestColorIntent {
+    pub(super) fn wants_regional(&self, node: HlodNode) -> bool {
+        self.members.contains(&ForestFrontierMember {
+            node,
+            kind: ForestFrontierKind::Regional,
+        })
+    }
+
+    pub(super) fn members(&self) -> impl Iterator<Item = ForestFrontierMember> + '_ {
+        self.members.iter().copied()
+    }
+}
+
+struct ColorSelection<'a> {
+    regional: RegionalLodBands,
+    previous: Option<&'a ForestColorIntent>,
+    next: ForestColorIntent,
 }
 
 #[derive(Clone, Copy)]
@@ -311,6 +347,7 @@ impl ForestFrontierFootprints {
             None,
             false,
             |_| true,
+            None,
         )
     }
 
@@ -337,6 +374,33 @@ impl ForestFrontierFootprints {
             None,
             coarse_first,
             |_| true,
+            None,
+        )
+    }
+
+    pub(super) fn select_main_color<T>(
+        &self,
+        eye: Entity,
+        eye_position: [f32; 3],
+        bands: HlodDistanceBands,
+        regional: RegionalLodBands,
+        intent: &mut ForestColorIntent,
+        previous: Option<&ForestFrontier<T>>,
+        current: impl FnMut(&ForestFrontierReady<T>) -> bool,
+        prepare: impl FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
+    ) -> Result<ForestFrontierSelection<T>, WorldError> {
+        self.select_inner(
+            self.scope_for(eye),
+            eye_position,
+            bands,
+            previous,
+            current,
+            prepare,
+            true,
+            None,
+            true,
+            |_| true,
+            Some((regional, intent)),
         )
     }
 
@@ -365,6 +429,7 @@ impl ForestFrontierFootprints {
             Some(max_proxy),
             false,
             visible,
+            None,
         )
     }
 
@@ -380,6 +445,7 @@ impl ForestFrontierFootprints {
         directional_max: Option<HlodLevel>,
         coarse_first: bool,
         visible: impl FnMut(Bounds) -> bool,
+        color: Option<(RegionalLodBands, &mut ForestColorIntent)>,
     ) -> Result<ForestFrontierSelection<T>, WorldError> {
         if !eye_position.into_iter().all(f32::is_finite) {
             return Err(WorldError::Invalid(
@@ -405,6 +471,14 @@ impl ForestFrontierFootprints {
             allow_ordinary,
             directional_max,
             coarse_first,
+            color: color.as_ref().map(|(regional, history)| ColorSelection {
+                regional: *regional,
+                previous: (history.scope == Some(scope)).then_some(&**history),
+                next: ForestColorIntent {
+                    scope: Some(scope),
+                    ..Default::default()
+                },
+            }),
             previous,
             previous_draws,
             prepare,
@@ -413,7 +487,7 @@ impl ForestFrontierFootprints {
             coarse_fallbacks: BTreeSet::new(),
             demand: BTreeMap::new(),
         };
-        let result = solver.cover(scope.root)?;
+        let result = solver.cover(scope.root, true)?;
         let decision = if retain
             && (!result.complete
                 || (directional_max.is_none() && !coarse_first && !result.preferred)
@@ -433,6 +507,11 @@ impl ForestFrontierFootprints {
         };
         let mut demand: Vec<_> = solver.demand.into_values().collect();
         demand.sort_unstable_by_key(|entry| (entry.intent, entry.node, entry.preparation));
+        if let Some(next) = solver.color.map(|color| color.next)
+            && let Some((_, history)) = color
+        {
+            *history = next;
+        }
         Ok(ForestFrontierSelection { decision, demand })
     }
 }
@@ -489,6 +568,7 @@ struct Solver<'a, T, F, V> {
     allow_ordinary: bool,
     directional_max: Option<HlodLevel>,
     coarse_first: bool,
+    color: Option<ColorSelection<'a>>,
     previous: Option<&'a ForestFrontier<T>>,
     previous_draws: BTreeMap<ForestFrontierMember, &'a ForestFrontierReady<T>>,
     prepare: F,
@@ -524,7 +604,7 @@ where
     F: FnMut(ForestFrontierScope, ForestFrontierMember) -> Option<ForestFrontierReady<T>>,
     V: FnMut(Bounds) -> bool,
 {
-    fn cover(&mut self, node: HlodNode) -> Result<Coverage, WorldError> {
+    fn cover(&mut self, node: HlodNode, preferred: bool) -> Result<Coverage, WorldError> {
         use ForestPreparationIntent::{Current, Prefetch};
         let bounds = match self.footprints.footprint(node) {
             Footprint::Empty => {
@@ -537,7 +617,8 @@ where
                     return Ok(Coverage::PENDING);
                 }
                 if matches!(node.level(), HlodLevel::Cell512 | HlodLevel::Cell1024) {
-                    return self.cover_children(node.children().expect("coarse forest node"));
+                    return self
+                        .cover_children(node.children().expect("coarse forest node"), preferred);
                 }
                 self.find_slabs(node, Current);
                 return Ok(self.ordinary(node));
@@ -546,12 +627,59 @@ where
             Footprint::Occupied(_) => return Ok(self.ordinary(node)),
         };
         let (proxy, adjacent) = self.policy(node, bounds)?;
+        let regional = self.color.as_ref().is_some_and(|color| {
+            eligible_regional_color_distance(
+                node,
+                bounds,
+                self.eye_position,
+                color.regional,
+                color
+                    .previous
+                    .is_some_and(|history| history.wants_regional(node)),
+            )
+            .is_some()
+        });
+        if preferred && let Some(color) = &mut self.color {
+            if proxy {
+                color.next.spatial_proxy.insert(node);
+            }
+            let wanted = if regional {
+                Some(ForestFrontierKind::Regional)
+            } else if proxy {
+                Some(ForestFrontierKind::Proxy)
+            } else if node.level() == HlodLevel::Cell128 {
+                Some(ForestFrontierKind::Source)
+            } else {
+                None
+            };
+            if let Some(kind) = wanted {
+                color
+                    .next
+                    .members
+                    .insert(ForestFrontierMember { node, kind });
+            }
+        }
+        if regional {
+            if self.drawable(node, bounds, ForestFrontierKind::Regional) {
+                if adjacent.is_some() {
+                    self.prefetch_finer(node, bounds)?;
+                }
+                return Ok(Coverage::READY);
+            }
+            if self.retain_branch(node) {
+                return Ok(Coverage::FALLBACK);
+            }
+        }
         if proxy {
             if self.drawable(node, bounds, ForestFrontierKind::Proxy) {
                 if adjacent.is_some() {
                     self.prefetch_finer(node, bounds)?;
                 }
-                return Ok(Coverage::READY);
+                return Ok(if regional {
+                    Coverage::FALLBACK
+                } else {
+                    Coverage::READY
+                });
             }
             if self.has_outgoing && self.directional_max.is_none() && !self.coarse_first {
                 return Ok(self.ordinary(node));
@@ -565,7 +693,7 @@ where
 
         let start = self.entries.len();
         let mut finer = if let Some(children) = node.children() {
-            self.cover_children(children)?
+            self.cover_children(children, preferred && !regional && !proxy)?
         } else if !self.drawable(node, bounds, ForestFrontierKind::Source) {
             self.ordinary(node)
         } else {
@@ -612,14 +740,18 @@ where
                 return Ok(Coverage::FALLBACK);
             }
         }
-        finer.preferred &= !proxy;
+        finer.preferred &= !proxy && !regional;
         Ok(finer)
     }
 
-    fn cover_children(&mut self, children: [HlodNode; 4]) -> Result<Coverage, WorldError> {
+    fn cover_children(
+        &mut self,
+        children: [HlodNode; 4],
+        preferred: bool,
+    ) -> Result<Coverage, WorldError> {
         let mut finer = Coverage::READY;
         for child in children {
-            let part = self.cover(child)?;
+            let part = self.cover(child, preferred)?;
             finer.complete &= part.complete;
             finer.preferred &= part.preferred;
         }
@@ -629,7 +761,7 @@ where
     fn previous_proxy_within(&self, node: HlodNode) -> bool {
         self.previous_draws
             .keys()
-            .any(|member| member.kind == ForestFrontierKind::Proxy && contains(node, member.node))
+            .any(|member| member.kind.is_proxy() && contains(node, member.node))
     }
 
     fn retain_branch(&mut self, node: HlodNode) -> bool {
@@ -670,7 +802,7 @@ where
         if !self.allow_ordinary
             || (self.has_outgoing
                 && self.previous_draws.keys().any(|member| {
-                    member.kind == ForestFrontierKind::Proxy
+                    member.kind.is_proxy()
                         && (contains(node, member.node) || contains(member.node, node))
                 }))
         {
@@ -683,6 +815,7 @@ where
     fn drawable(&mut self, node: HlodNode, bounds: Bounds, kind: ForestFrontierKind) -> bool {
         let preparation = match kind {
             ForestFrontierKind::Proxy => ForestPreparation::Proxy,
+            ForestFrontierKind::Regional => ForestPreparation::Regional,
             ForestFrontierKind::Source => ForestPreparation::Source,
         };
         self.demand(
@@ -724,12 +857,18 @@ where
         {
             return Ok((false, None));
         }
-        let was_proxy = self.previous_draws.contains_key(&ForestFrontierMember {
-            node,
-            kind: ForestFrontierKind::Proxy,
-        }) && self
-            .previous
-            .is_none_or(|prior| !prior.coarse_fallbacks.contains(&node));
+        let was_proxy = if let Some(color) = &self.color {
+            color
+                .previous
+                .is_some_and(|history| history.spatial_proxy.contains(&node))
+        } else {
+            self.previous_draws.contains_key(&ForestFrontierMember {
+                node,
+                kind: ForestFrontierKind::Proxy,
+            }) && self
+                .previous
+                .is_none_or(|prior| !prior.coarse_fallbacks.contains(&node))
+        };
         let distance = HlodDistance::to_bounds(self.eye_position, bounds)?;
         let proxy = self
             .bands
@@ -919,6 +1058,60 @@ mod tests {
                 ForestFrontierEntry::Empty(_) | ForestFrontierEntry::Ordinary(_) => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn forest_regional_lod_keeps_desired_hysteresis_before_the_canopy_submits() {
+        let map = snapshot(None);
+        let spatial = bands();
+        let overrides = serde_json::from_str::<crate::config::forest_lod::RegionalLodOverrides>(
+            r#"{"cell_256":{"enter_meters":500,"exit_meters":475}}"#,
+        )
+        .unwrap();
+        let regional = overrides.resolve(spatial);
+        let target = node(HlodLevel::Cell256, 0, 0);
+        let mut intent = ForestColorIntent::default();
+        let select = |intent: &mut ForestColorIntent, distance: f32, available: bool| {
+            map.select_main_color(
+                Entity::PLACEHOLDER,
+                [-distance, 0., 0.],
+                spatial,
+                regional,
+                intent,
+                None,
+                |_| true,
+                |scope, member| {
+                    (available || member.kind != ForestFrontierKind::Regional)
+                        .then(|| ready(scope, member))
+                        .flatten()
+                },
+            )
+            .unwrap()
+        };
+
+        let pending = select(&mut intent, 501., false);
+        assert!(intent.wants_regional(target));
+        assert!(pending.demand.iter().any(|d| {
+            d.node == target
+                && d.preparation == ForestPreparation::Regional
+                && d.intent == ForestPreparationIntent::Current
+        }));
+        assert!(
+            !drawn(&apply(pending))
+                .iter()
+                .any(|member| member.node == target)
+        );
+
+        let ready = drawn(&apply(select(&mut intent, 490., true)));
+        assert!(intent.wants_regional(target));
+        assert!(ready.contains(&ForestFrontierMember {
+            node: target,
+            kind: ForestFrontierKind::Regional,
+        }));
+        select(&mut intent, 475., true);
+        assert!(!intent.wants_regional(target));
+        select(&mut intent, 490., true);
+        assert!(!intent.wants_regional(target));
     }
 
     #[test]

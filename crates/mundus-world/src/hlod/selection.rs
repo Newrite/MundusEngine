@@ -44,7 +44,8 @@ impl HlodDistance {
 
 /// A transition from finer coverage to the proxy of one spatial group. Entering
 /// uses `>= enter_meters`, and leaving uses `<= exit_meters`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
 pub struct HlodDistanceBand(DistanceBandRecord);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -91,6 +92,10 @@ impl HlodDistanceBand {
             ));
         }
         Ok(Self(record))
+    }
+
+    pub fn enter_meters(self) -> f64 {
+        self.0.enter_meters
     }
 
     /// Authored near edge for validating the proxy's quality, in meters.

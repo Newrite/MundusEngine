@@ -17,7 +17,7 @@ use mundus_world::hlod::HlodNode;
 use serde::Serialize;
 
 use crate::{
-    forest_view::frontier::{ForestFrontierEntry, ForestFrontierKind},
+    forest_view::frontier::ForestFrontierEntry,
     render::{MainEye, alpha_mask_proof::forest_alpha_sample},
     stream::{
         forest_projection::receipts::{self, Node},
@@ -201,9 +201,7 @@ fn proxy_tiles(cut: &PreparedCut) -> impl Iterator<Item = HlodNode> + Clone + '_
         .entries()
         .iter()
         .filter_map(|entry| match entry {
-            ForestFrontierEntry::Drawable(draw)
-                if draw.member.kind == ForestFrontierKind::Proxy =>
-            {
+            ForestFrontierEntry::Drawable(draw) if draw.member.kind.is_proxy() => {
                 Some(draw.member.node)
             }
             _ => None,

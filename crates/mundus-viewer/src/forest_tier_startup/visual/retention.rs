@@ -9,7 +9,7 @@ use bevy::{
     render::{Extract, erased_render_asset::ErasedRenderAssets, render_resource::BufferId},
 };
 use mundus_cook::hlod::forest_visual::catalogue::VisualForestCatalogue;
-use mundus_world::hlod::selection::{HlodDistance, HlodDistanceBands};
+use mundus_world::hlod::selection::HlodDistance;
 
 use super::*;
 use crate::stream::CoverageIndex;
@@ -60,7 +60,7 @@ impl Retention {
         catalogue: &VisualForestCatalogue,
         index: &CoverageIndex,
         eye: Vec3,
-        bands: HlodDistanceBands,
+        bands: RegionalLodBands,
     ) {
         let width = HlodLevel::Cell1024.width_meters() as f32;
         let new_scope = self.scope != Some(scope);
@@ -88,10 +88,9 @@ impl Retention {
         if self.mode == CoarseRetentionMode::Local {
             return;
         }
-        let wider = HlodDistance::from_meters(
-            bands.band(HlodLevel::Cell1024).exit_meters() + 2.0 * f64::from(width),
-        )
-        .expect("validated coarse band and finite cell width");
+        let wider =
+            HlodDistance::from_meters(bands.coarse().exit_meters() + 2.0 * f64::from(width))
+                .expect("validated coarse band and finite cell width");
         let distance = |bounds| HlodDistance::to_bounds(eye.to_array(), bounds).ok();
         let mut ranked = Vec::new();
         index.visit_matching(

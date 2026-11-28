@@ -15,6 +15,29 @@ Repeat `--pack DIR` and `--loose DIR` in mounting order. Later mounts win. Use `
 
 Authenticated cooked worlds acquire dormant 1024 m forest products in a heading-independent radius after live room coverage, using spare workers and shared memory admission. Set `coarse_visual_retention` explicitly to collect retention receipts. Use `local` for a view-driven control, `wider` for the production policy, or `worldspace` for a whole-catalogue capacity experiment. All three modes use the same residency owner and live cut selection. [Coarse geometry ownership and receipts](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 
+## Main-view forest LOD
+
+By default the viewer uses each regional canopy tier's entry and exit distances
+from the mounted `settings/forest-spatial-bands.json`. Coastal development
+and benchmark packs use 600/550 m for 256 m, 1500/1400 m for 512 m and
+4000/3700 m for 1024 m. Distances measure from the nearest point of the
+canonical group bounds.
+
+Set `main_forest_regional_lod` in the viewer config to override individual
+regional tiers. An override requires both distances. For example, this
+profile keeps the per-tree representations farther into the view.
+
+```json
+"main_forest_regional_lod": {
+  "cell_256": { "enter_meters": 1333.3333333333333, "exit_meters": 1233.3333333333333 },
+  "cell_512": { "enter_meters": 2666.6666666666665, "exit_meters": 2466.6666666666665 }
+}
+```
+
+The spatial bands still control the per-tree frontier and its prefetch.
+`main_forest_distance_lod` sets individual mesh LODs. Benchmark output
+includes `forest_lod_settings.json` with the resolved settings.
+
 ## Optional builds
 
 - `tracy` adds on-demand loopback tracing. Pass `--tracy` or set `profiling.tracy` and connect a matching Tracy capture client.
