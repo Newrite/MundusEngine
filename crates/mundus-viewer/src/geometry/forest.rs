@@ -41,6 +41,7 @@ pub(super) struct ForestMeshes {
     wanted: BTreeSet<Tier>,
     upper_wanted: BTreeSet<Tier>,
     upper_lead: BTreeSet<Tier>,
+    upper_demand_revision: Arc<()>,
     failed: BTreeSet<Tier>,
     pub(super) loaded: BTreeMap<Tier, Loaded>,
 }
@@ -76,6 +77,7 @@ impl MeshStream {
             wanted: BTreeSet::new(),
             upper_wanted: BTreeSet::new(),
             upper_lead: BTreeSet::new(),
+            upper_demand_revision: Arc::default(),
             failed: BTreeSet::new(),
             loaded: BTreeMap::new(),
         });
@@ -130,9 +132,10 @@ impl MeshStream {
         let mut lead = self.resolve_forest_demand(lead)?;
         lead.retain(|tier| wanted.contains(tier));
         if let Some(forest) = &mut self.forest {
-            if (wanted != forest.upper_wanted || lead != forest.upper_lead)
-                && bevy::log::tracing::enabled!(bevy::log::Level::DEBUG)
-            {
+            if wanted == forest.upper_wanted && lead == forest.upper_lead {
+                return Ok(());
+            }
+            if bevy::log::tracing::enabled!(bevy::log::Level::DEBUG) {
                 let ordinary_meshes = self.index.meshes.len();
                 let describe = |tier: &Tier| {
                     let mesh = &forest.catalog.assets()[tier.slot - ordinary_meshes].mesh;
@@ -147,8 +150,14 @@ impl MeshStream {
             }
             forest.upper_wanted = wanted;
             forest.upper_lead = lead;
+            forest.upper_demand_revision = Arc::default();
         }
         Ok(())
+    }
+
+    /// Identifies this catalog's current upper demand publication across all writers.
+    pub(crate) fn upper_forest_geometry_demand_revision(&self) -> Option<&Arc<()>> {
+        Some(&self.forest.as_ref()?.upper_demand_revision)
     }
 
     pub(crate) fn upper_forest_geometry_preparing(&self, key: ForestMeshKey) -> bool {
@@ -438,6 +447,63 @@ mod tests {
         let index = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
         IoTaskPool::get_or_init(TaskPool::default);
         (vfs, index)
+    }
+
+    #[test]
+    #[ignore = "requires a packed expanded Coastal world with current far-forest assets"]
+    fn upper_demand_revision_changes_only_with_the_published_sets() {
+        let (vfs, index) = expanded_forest_inputs();
+        let catalog = ForestGeometry::open(
+            vfs.clone(),
+            index.clone(),
+            "forest-far",
+            "settings/forest-far-lods.json",
+            1 << 20,
+        )
+        .unwrap()
+        .unwrap();
+        let mut stream = MeshStream::new(vfs, index, default(), Duration::ZERO, None).unwrap();
+        assert!(stream.upper_forest_geometry_demand_revision().is_none());
+        stream.install_forest_geometry(catalog).unwrap();
+        let first = stream
+            .upper_forest_geometry_demand_revision()
+            .unwrap()
+            .clone();
+        let key = stream
+            .forest_geometry_variant("valley-oak-crown", HlodLevel::Cell512)
+            .unwrap()
+            .0;
+        stream
+            .set_upper_forest_geometry_demand_with_lead([key], [key])
+            .unwrap();
+        let lead = stream
+            .upper_forest_geometry_demand_revision()
+            .unwrap()
+            .clone();
+        assert!(!Arc::ptr_eq(&first, &lead));
+        stream
+            .set_upper_forest_geometry_demand_with_lead([key, key], [key])
+            .unwrap();
+        stream.set_forest_geometry_demand([key]).unwrap();
+        let mut invalid = key;
+        invalid.tier.level = usize::MAX;
+        assert!(stream.set_upper_forest_geometry_demand([invalid]).is_err());
+        assert!(Arc::ptr_eq(
+            &lead,
+            stream.upper_forest_geometry_demand_revision().unwrap()
+        ));
+
+        stream.set_upper_forest_geometry_demand([key]).unwrap();
+        let wanted = stream
+            .upper_forest_geometry_demand_revision()
+            .unwrap()
+            .clone();
+        assert!(!Arc::ptr_eq(&lead, &wanted));
+        stream.set_upper_forest_geometry_demand([]).unwrap();
+        assert!(!Arc::ptr_eq(
+            &wanted,
+            stream.upper_forest_geometry_demand_revision().unwrap()
+        ));
     }
 
     #[test]

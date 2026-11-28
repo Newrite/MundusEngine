@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -37,6 +37,7 @@ pub(super) struct Models {
     regional: BTreeMap<HlodNode, RegionalModel>,
     regional_pending: Vec<HlodNode>,
     directional_lead: Option<HlodNode>,
+    upper_geometry_demand: Option<Weak<()>>,
 }
 
 struct RegionalModel {
@@ -295,6 +296,7 @@ impl Models {
                     ready: Arc::default(),
                 },
             );
+            self.upper_geometry_demand = None;
         }
     }
 
@@ -314,6 +316,8 @@ impl Models {
         device: &RenderDevice,
         commands: &mut Commands,
     ) -> ModelStage {
+        #[cfg(feature = "tracy")]
+        let _zone = bevy::log::info_span!("streaming.forest.stage_models").entered();
         let mut progress = ModelStage::default();
         let lead = coarse_directional.into_iter().find(|node| {
             self.nodes
@@ -323,25 +327,40 @@ impl Models {
         if self.directional_lead != lead {
             debug!(?lead, "forest directional model lead changed");
             self.directional_lead = lead;
+            self.upper_geometry_demand = None;
         }
-        if let Err(error) = geometry.set_upper_forest_geometry_demand_with_lead(
-            self.nodes
-                .values()
-                .flat_map(|node| node.layout.draws.values())
-                .filter_map(|draw| draw.mesh.far_key()),
-            lead.into_iter()
-                .filter_map(|node| self.nodes.get(&node))
-                .flat_map(|model| {
-                    model
-                        .layout
-                        .draws
-                        .iter()
-                        .filter(|(key, _)| !model.buffers.contains_key(*key))
-                        .filter_map(|(_, draw)| draw.mesh.far_key())
-                }),
-        ) {
-            debug!(%error, "forest runtime geometry demand unavailable");
-            return progress;
+        let demand_current = self
+            .upper_geometry_demand
+            .as_ref()
+            .zip(geometry.upper_forest_geometry_demand_revision())
+            .is_some_and(|(published, current)| {
+                std::ptr::eq(published.as_ptr(), Arc::as_ptr(current))
+            });
+        if !demand_current {
+            #[cfg(feature = "tracy")]
+            let _zone = bevy::log::info_span!("streaming.forest.publish_geometry_demand").entered();
+            if let Err(error) = geometry.set_upper_forest_geometry_demand_with_lead(
+                self.nodes
+                    .values()
+                    .flat_map(|node| node.layout.draws.values())
+                    .filter_map(|draw| draw.mesh.far_key()),
+                lead.into_iter()
+                    .filter_map(|node| self.nodes.get(&node))
+                    .flat_map(|model| {
+                        model
+                            .layout
+                            .draws
+                            .iter()
+                            .filter(|(key, _)| !model.buffers.contains_key(*key))
+                            .filter_map(|(_, draw)| draw.mesh.far_key())
+                    }),
+            ) {
+                debug!(%error, "forest runtime geometry demand unavailable");
+                return progress;
+            }
+            self.upper_geometry_demand = geometry
+                .upper_forest_geometry_demand_revision()
+                .map(Arc::downgrade);
         }
         for id in lead
             .into_iter()
@@ -350,6 +369,9 @@ impl Models {
             let Some(node) = self.nodes.get_mut(&id) else {
                 continue;
             };
+            if node.buffers.len() == node.layout.draws.len() {
+                continue;
+            }
             for (key, draw) in &node.layout.draws {
                 if node.buffers.contains_key(key) {
                     continue;
@@ -391,6 +413,9 @@ impl Models {
                     return progress;
                 };
                 node.buffers.insert(key.clone(), allocation);
+                if Some(id) == lead {
+                    self.upper_geometry_demand = None;
+                }
                 progress.staged = Some(id);
                 return progress;
             }
@@ -566,6 +591,7 @@ impl Models {
         commands: &mut Commands,
         retired: &mut Vec<Arc<ModelAllocation>>,
     ) {
+        let previous_nodes = self.nodes.len();
         self.nodes.retain(|node, model| {
             if keep(*node, &model.basis)
                 && model
@@ -588,5 +614,8 @@ impl Models {
             );
             false
         });
+        if self.nodes.len() != previous_nodes {
+            self.upper_geometry_demand = None;
+        }
     }
 }
