@@ -812,6 +812,8 @@ fn update(
     }
     for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
         let Some(current) = view else { continue };
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.forest.refresh_eye").entered();
         refresh_eye(
             eye,
             current,
