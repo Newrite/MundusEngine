@@ -24,7 +24,7 @@ use mundus_world::{
     Bounds, PlacementPageId, WorldError,
     hlod::{
         HlodLevel, HlodNode,
-        selection::{HlodCoverage, HlodDistance},
+        selection::{HlodCoverage, HlodDistance, HlodDistanceBand},
     },
 };
 
@@ -35,11 +35,12 @@ use crate::{
     environment::AuthoredShadows,
     forest_tier_startup::{
         ForestTierIntent, ForestTierPublication, ForestTierRequest, ForestTierRequestScope,
-        ForestTierStartup, visual::VisualForestProducts,
+        ForestTierStartup,
+        visual::{DiscoveryProduct, VisualForestProducts},
     },
     forest_view::runtime::ForestRuntime,
     render::{MainEye, water::Mirror},
-    stream::Stream,
+    stream::{CookedShadowPages, Stream},
 };
 
 // A sweep freezes the view for a short series of bounded cursor advances. A
@@ -157,8 +158,8 @@ struct ShadowWave {
 }
 
 const MAIN_WAVE_STALL: Duration = Duration::from_secs(1);
-const MAIN_RETRY: Duration = Duration::from_secs(3);
 const MAIN_PROBE_INTERVAL: Duration = Duration::from_millis(50);
+const MAIN_RETRY_TURN_CHORD: f32 = 0.01;
 
 struct MainWave {
     candidates: Vec<ForestTierRequest>,
@@ -169,11 +170,174 @@ struct MainWave {
 
 struct DeferredMain {
     bounds: Bounds,
-    retry: Instant,
-    was_ready: bool,
+    view: View,
+    product: DiscoveryProduct,
+    source_revision: Option<u64>,
+    source: Option<blake3::Hash>,
+    model_capacity: bool,
+}
+
+struct MainRetryInputs<'a, 'room> {
+    now: Instant,
+    view: View,
+    index: &'a ForestDiscovery,
+    products: Option<&'a VisualForestProducts>,
+    pages: Option<&'a CookedShadowPages<'room>>,
+    revision: Option<u64>,
+    model_capacity: bool,
+}
+
+impl MainRetryInputs<'_, '_> {
+    fn product(&self, node: HlodNode) -> DiscoveryProduct {
+        self.products
+            .map_or(DiscoveryProduct::Unavailable, |products| {
+                products.discovery_product(node, self.now)
+            })
+    }
+
+    fn source(&self, node: HlodNode) -> Option<blake3::Hash> {
+        let pages = self.pages?;
+        let node = if node.level() == HlodLevel::Cell128 {
+            node.parent()?
+        } else {
+            node
+        };
+        let mut digest = blake3::Hasher::new();
+        for slab in super::slab_nodes(node) {
+            let Some(source) = self.index.nodes.get(&slab) else {
+                continue;
+            };
+            for &id in &self.index.shards[source.shards.clone()] {
+                let root = pages.resident_root(id);
+                digest.update(&root.map_or(0, Entity::to_bits).to_le_bytes());
+                digest.update(&[u8::from(pages.ready_page(id).is_some())]);
+            }
+        }
+        Some(digest.finalize())
+    }
+
+    fn suspend(&self, candidate: ForestTierRequest) -> DeferredMain {
+        DeferredMain {
+            bounds: candidate.bounds,
+            view: self.view,
+            product: self.product(candidate.node),
+            source_revision: self.revision,
+            source: self.source(candidate.node),
+            model_capacity: self.model_capacity,
+        }
+    }
+
+    fn defer(
+        &self,
+        deferred: &mut BTreeMap<HlodNode, DeferredMain>,
+        candidate: ForestTierRequest,
+        reason: &'static str,
+        trace: &DiscoveryTrace<'_>,
+    ) {
+        let pending = self.suspend(candidate);
+        debug!(target: LIFECYCLE, event = "main_retry_deferred", frame = trace.frame,
+            room = ?trace.scope.room, node = ?candidate.node, product = ?pending.product, reason,
+            "forest discovery lifecycle");
+        deferred.insert(candidate.node, pending);
+    }
+}
+
+impl DeferredMain {
+    fn wake(&mut self, node: HlodNode, live: &MainRetryInputs<'_, '_>) -> Option<&'static str> {
+        if !live.view.in_reach(self.bounds) {
+            return Some("outside_reach");
+        }
+        if retry_view_changed(
+            self.view,
+            live.view,
+            self.bounds,
+            live.index.bands.band(node.level()),
+        ) {
+            return Some("view_changed");
+        }
+        let product = live.product(node);
+        if product_progressed(self.product, product) {
+            return Some("product_progress_or_admission");
+        }
+        self.product = product;
+        if matches!(product, DiscoveryProduct::Ready(..))
+            && !self.model_capacity
+            && live.model_capacity
+        {
+            return Some("model_capacity_recovered");
+        }
+        self.model_capacity = live.model_capacity;
+        if self.source_revision != live.revision {
+            self.source_revision = live.revision;
+            if self.source != live.source(node) {
+                return Some("source_pages_changed");
+            }
+        }
+        None
+    }
+}
+
+fn product_progressed(previous: DiscoveryProduct, current: DiscoveryProduct) -> bool {
+    current != previous
+        && matches!(
+            current,
+            DiscoveryProduct::Ready(..) | DiscoveryProduct::Retryable
+        )
+}
+
+fn retry_view_changed(anchor: View, live: View, bounds: Bounds, band: HlodDistanceBand) -> bool {
+    // The anchor remains the view that stalled. Small motion accumulates
+    // across frames and a frustum admission change wakes immediately.
+    if anchor == live {
+        return false;
+    }
+    let band_state = |view: View| {
+        HlodDistance::to_bounds(view.position, bounds)
+            .ok()
+            .map(|distance| {
+                (
+                    band.wants_proxy(distance, false),
+                    band.wants_proxy(distance, true),
+                )
+            })
+    };
+    anchor.eye != live.eye
+        || anchor.reach != live.reach
+        || anchor.visible(bounds) != live.visible(bounds)
+        || band_state(anchor) != band_state(live)
+        || anchor
+            .position
+            .into_iter()
+            .zip(live.position)
+            .map(|(a, b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>()
+            >= MAIN_DISCOVERY_TRAVEL.powi(2)
+        || anchor.frustum.half_spaces[..4]
+            .iter()
+            .zip(&live.frustum.half_spaces[..4])
+            .any(|(a, b)| {
+                (a.normal_d().truncate() - b.normal_d().truncate()).length_squared()
+                    >= MAIN_RETRY_TURN_CHORD.powi(2)
+            })
 }
 
 impl MainWave {
+    fn retain_supplied(
+        &mut self,
+        requests: &[ForestTierRequest],
+        mut displaced: impl FnMut(ForestTierRequest),
+    ) {
+        self.candidates.retain(|candidate| {
+            let supplied = requests
+                .iter()
+                .any(|request| is_in_tier(candidate.node, request.node));
+            if !supplied {
+                displaced(*candidate);
+            }
+            supplied
+        });
+    }
+
     fn from_requests(
         main: &Scan,
         requests: &[ForestTierRequest],
@@ -1107,20 +1271,25 @@ fn dispatch(
     }
     state.main_covered = covered;
     let covered = &state.main_covered;
+    let main_retry = MainRetryInputs {
+        now,
+        view: views.main,
+        index,
+        products,
+        pages: pages.as_ref(),
+        revision,
+        model_capacity: gpu_ready && host_headroom >= 2 * size_of::<Affine3A>() as u64,
+    };
     state.deferred_main.retain(|node, deferred| {
-        let reason = if deferred.retry <= now {
-            "retry_elapsed"
-        } else if covered.contains(node) {
-            "coverage_installed"
-        } else if !views.main.in_reach(deferred.bounds) {
-            "outside_reach"
-        } else if !deferred.was_ready && product_ready(products, *node) {
-            "product_became_ready"
-        } else {
+        let reason = covered
+            .contains(node)
+            .then_some("coverage_installed")
+            .or_else(|| deferred.wake(*node, &main_retry));
+        let Some(reason) = reason else {
             return true;
         };
         debug!(target: LIFECYCLE, event = "main_retry_removed", frame = frame.0,
-            room = ?scope.room, ?node, reason, was_ready = deferred.was_ready,
+            room = ?scope.room, ?node, reason,
             "forest discovery lifecycle");
         false
     });
@@ -1143,23 +1312,7 @@ fn dispatch(
                 pending = ?wave.candidates.iter().map(|candidate| candidate.node).collect::<Vec<_>>(),
                 "forest discovery lifecycle");
             for candidate in wave.candidates {
-                if wave.prepared == 0
-                    || retained.binary_search(&candidate.node).is_ok()
-                    || owner.request_rejected()
-                {
-                    let was_ready = product_ready(products, candidate.node);
-                    debug!(target: LIFECYCLE, event = "main_retry_deferred", frame = frame.0,
-                        room = ?scope.room, node = ?candidate.node, was_ready, reason,
-                        retry_ms = MAIN_RETRY.as_millis() as u64, "forest discovery lifecycle");
-                    state.deferred_main.insert(
-                        candidate.node,
-                        DeferredMain {
-                            bounds: candidate.bounds,
-                            retry: now + MAIN_RETRY,
-                            was_ready,
-                        },
-                    );
-                }
+                main_retry.defer(&mut state.deferred_main, candidate, reason, &trace);
             }
         }
     }
@@ -1470,6 +1623,16 @@ fn dispatch(
         return;
     }
     if let Some(admitted) = owner.set_requests(&stream, &scope, requests.iter().copied()) {
+        if let Some(held) = &mut state.main_wave {
+            held.retain_supplied(&requests, |candidate| {
+                main_retry.defer(
+                    &mut state.deferred_main,
+                    candidate,
+                    "shared_window_displaced",
+                    &trace,
+                );
+            });
+        }
         trace.requested(
             if selected.is_empty() {
                 "color_window"
@@ -2386,6 +2549,80 @@ mod tests {
         );
         view.reach = MainReach::new(reach);
         view
+    }
+
+    #[test]
+    fn a_stalled_main_view_reopens_on_cumulative_motion_or_a_band_change() {
+        let anchor = test_main_view(0.0, 1000.0);
+        let bounds = Bounds {
+            min: [390.0, -1.0, -1.0],
+            max: [400.0, 1.0, 1.0],
+        };
+        let band = HlodDistanceBand::new(320., 300., 300., 320.).unwrap();
+        assert!(!retry_view_changed(anchor, anchor, bounds, band));
+        for step in 1..8 {
+            assert!(!retry_view_changed(
+                anchor,
+                test_main_view(step as f32, 1000.0),
+                bounds,
+                band,
+            ));
+        }
+        assert!(retry_view_changed(
+            anchor,
+            test_main_view(8.0, 1000.0),
+            bounds,
+            band,
+        ));
+        let at_boundary = HlodDistanceBand::new(390., 370., 370., 390.).unwrap();
+        assert!(retry_view_changed(
+            anchor,
+            test_main_view(1.0, 1000.0),
+            bounds,
+            at_boundary,
+        ));
+    }
+
+    #[test]
+    fn a_stalled_product_wakes_on_recovered_admission_or_its_own_new_backing() {
+        let mesh = AssetId::default();
+        let first = DiscoveryProduct::Ready([1; 32], mesh);
+        let replacement = DiscoveryProduct::Ready([2; 32], mesh);
+        assert!(!product_progressed(first, first));
+        assert!(!product_progressed(
+            DiscoveryProduct::Waiting,
+            DiscoveryProduct::Waiting
+        ));
+        assert!(!product_progressed(
+            DiscoveryProduct::Waiting,
+            DiscoveryProduct::Working
+        ));
+        assert!(product_progressed(
+            DiscoveryProduct::Waiting,
+            DiscoveryProduct::Retryable
+        ));
+        assert!(product_progressed(DiscoveryProduct::Working, first));
+        assert!(product_progressed(first, replacement));
+    }
+
+    #[test]
+    fn a_shared_window_preserves_supplied_main_descendants_and_suspends_displaced_work() {
+        let child = candidate(Cell256, 0, Current, 700.).request;
+        let other = candidate(Cell256, 8, Current, 700.).request;
+        let parent = ForestTierRequest {
+            node: child.node.parent().unwrap(),
+            ..child
+        };
+        let mut wave = MainWave {
+            candidates: vec![child, other],
+            since: Instant::now(),
+            prepared: 0,
+            ready: 0,
+        };
+        let mut displaced = Vec::new();
+        wave.retain_supplied(&[parent], |request| displaced.push(request));
+        assert_eq!(wave.candidates, [child]);
+        assert_eq!(displaced, [other]);
     }
 
     #[test]

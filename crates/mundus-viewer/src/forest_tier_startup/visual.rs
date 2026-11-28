@@ -118,6 +118,15 @@ pub(crate) struct ReadyProduct {
     backing_live: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DiscoveryProduct {
+    Unavailable,
+    Working,
+    Waiting,
+    Retryable,
+    Ready([u8; 32], AssetId<Mesh>),
+}
+
 impl ReadyProduct {
     pub(crate) fn current(&self) -> bool {
         self.authority.current() && self.backing_live.load(Ordering::Acquire)
@@ -523,6 +532,41 @@ impl VisualForestProducts {
 
     pub(crate) fn ready(&self, node: HlodNode) -> Option<&Arc<ReadyProduct>> {
         self.ready.get(&node).filter(|product| product.current())
+    }
+
+    /// Observe useful progress or a recovered admission dependency without
+    /// treating publication of a rolling tier window as progress.
+    pub(crate) fn discovery_product(&self, node: HlodNode, now: Instant) -> DiscoveryProduct {
+        if let Some(product) = self.ready(node) {
+            return DiscoveryProduct::Ready(product.identity, product.mesh.id());
+        }
+        if self.unavailable.contains(&node) {
+            return DiscoveryProduct::Unavailable;
+        }
+        if self.workers.contains_key(&node) || self.uploads.contains_key(&node) {
+            return DiscoveryProduct::Working;
+        }
+        let admitted = AsyncComputeTaskPool::get().thread_num().div_ceil(2).max(1);
+        let retry_ready = self.retry.get(&node).is_none_or(|retry| {
+            now >= retry.after
+                && retry.charge.fits(
+                    || self.account.free(),
+                    |gpu| self.account.host_headroom(gpu, false),
+                )
+        });
+        if self.workers.len() + self.uploads.len() < admitted
+            && retry_ready
+            && (self.account.allows_growth()
+                || self
+                    .residents
+                    .range((node, [0; 32])..=(node, [u8::MAX; 32]))
+                    .next()
+                    .is_some())
+        {
+            DiscoveryProduct::Retryable
+        } else {
+            DiscoveryProduct::Waiting
+        }
     }
 
     /// Changes only when an offered mesh allocation loses physical authority.
