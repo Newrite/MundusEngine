@@ -538,7 +538,8 @@ impl Cut {
 
 impl Group {
     fn current(&self, input: &Inputs<'_>) -> bool {
-        self.source.matches_window(input.tiers)
+        input.models.directional_prepared(self.node)
+            && self.source.matches_window(input.tiers)
             && self.source.current(input.stream, input.tiers.request)
             && self
                 .materials

@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
     sync::{Arc, Weak},
+    time::{Duration, Instant},
 };
 
 use bevy::{
@@ -101,6 +102,42 @@ pub(crate) struct ForestRuntime {
     active: BTreeMap<Address, ActiveForestCut>,
     pending: BTreeMap<Address, (ForestFrontierScope, NonZeroU64)>,
     settled_sources: Option<SettledSources>,
+    preparation_signals: PreparationSignals,
+}
+
+#[derive(Default)]
+struct PreparationSignals {
+    nodes: BTreeMap<HlodNode, PreparationSignal>,
+    prune_after: Option<Instant>,
+}
+
+struct PreparationSignal {
+    updated: Instant,
+    progress: Option<Instant>,
+    need: Option<(u64, u64)>,
+}
+
+impl PreparationSignals {
+    fn update(&mut self, node: HlodNode, need: Option<(u64, u64)>) {
+        let now = Instant::now();
+        if self.prune_after.is_none_or(|deadline| now >= deadline) {
+            self.nodes
+                .retain(|_, signal| now.duration_since(signal.updated) < Duration::from_secs(2));
+            self.prune_after = Some(now + Duration::from_secs(1));
+        }
+        for node in std::iter::successors(Some(node), |node| node.parent()) {
+            let signal = self.nodes.entry(node).or_insert(PreparationSignal {
+                updated: now,
+                progress: None,
+                need: None,
+            });
+            signal.updated = now;
+            signal.need = need;
+            if need.is_none() {
+                signal.progress = Some(now);
+            }
+        }
+    }
 }
 
 pub(super) struct SourceWindows<'a> {
@@ -191,6 +228,37 @@ impl PartialEq for RegionalDonorCoverage {
 }
 
 impl ForestRuntime {
+    pub(crate) fn forest_preparation_progress(&self, node: HlodNode) -> Option<Instant> {
+        self.preparation_signals.nodes.get(&node)?.progress
+    }
+
+    pub(crate) fn forest_preparation_need(&self, node: HlodNode) -> Option<(u64, u64)> {
+        let signal = self.preparation_signals.nodes.get(&node)?;
+        (signal.updated.elapsed() < Duration::from_secs(2))
+            .then_some(signal.need)
+            .flatten()
+    }
+
+    pub(super) fn note_forest_preparation(&mut self, node: HlodNode, need: Option<(u64, u64)>) {
+        self.preparation_signals.update(node, need);
+    }
+
+    pub(super) fn reset_preparation_signals(&mut self) {
+        self.preparation_signals = PreparationSignals::default();
+    }
+
+    pub(super) fn take_source_preparation_need(&mut self) -> Option<u64> {
+        let mut need = None;
+        for (node, host) in self.source.preparation_signals.drain(..) {
+            self.preparation_signals
+                .update(node, host.map(|host| (0, host)));
+            if let Some(host) = host {
+                need = need.max(Some(host));
+            }
+        }
+        need
+    }
+
     pub(crate) fn active_cuts(&self) -> impl Iterator<Item = &ActiveForestCut> {
         self.active.values()
     }

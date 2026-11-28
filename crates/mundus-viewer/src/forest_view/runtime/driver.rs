@@ -70,7 +70,7 @@ use super::super::{
         ForestFrontierDecision, ForestFrontierFootprints, ForestFrontierReady, ForestPreparation,
         ForestPreparationIntent,
     },
-    upper::models::{Model, ModelAllocation},
+    upper::models::{Model, ModelAllocation, ModelStageError},
 };
 use super::{
     ForestFrontier, ForestFrontierEntry, ForestFrontierKind, ForestRuntime, PendingCut,
@@ -716,6 +716,7 @@ fn update(
         eye.raster = view.as_ref().and_then(|view| view.raster);
     }
     if driver.scope != scope {
+        owner.reset_preparation_signals();
         input.visual.retain_scope(scope);
         driver.directional = directional::Directional::default();
         driver.canonical.clear();
@@ -843,6 +844,7 @@ fn update(
             }
         }
     }
+    let mut allocation_need = owner.take_source_preparation_need().map(|host| (0, host));
     for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
         let Some(current) = view else { continue };
         #[cfg(feature = "tracy")]
@@ -1115,7 +1117,6 @@ fn update(
     driver.models.retain(
         &keep,
         &input.geometry,
-        &input.stream,
         frame,
         &mut commands,
         driver.retired.get_mut().unwrap(),
@@ -1133,7 +1134,7 @@ fn update(
         let Some(product) = input.visual.ready(node).cloned() else {
             continue;
         };
-        if driver.models.stage_regional(
+        match driver.models.stage_regional(
             scope.room,
             node,
             product,
@@ -1141,7 +1142,16 @@ fn update(
             &input.device,
             &mut commands,
         ) {
-            break;
+            Ok(true) => {
+                owner.note_forest_preparation(node, None);
+                break;
+            }
+            Err(ModelStageError::Admission { gpu, host }) => {
+                owner.note_forest_preparation(node, Some((gpu, host)));
+                allocation_need = Some((gpu, host));
+                break;
+            }
+            Ok(false) | Err(ModelStageError::Invalid) => {}
         }
     }
     let requested_nodes = stages.len();
@@ -1156,6 +1166,20 @@ fn update(
         &input.device,
         &mut commands,
         frame,
+    );
+    if let Some(node) = staged.staged {
+        owner.note_forest_preparation(node, None);
+    }
+    if let Some((node, gpu, host)) = staged.denied {
+        owner.note_forest_preparation(node, Some((gpu, host)));
+        allocation_need = Some((gpu, host));
+    }
+    driver.models.reclaim_dormant(
+        &input.stream,
+        allocation_need,
+        frame,
+        &mut commands,
+        driver.retired.get_mut().unwrap(),
     );
     driver.models.report_pending(
         frame,

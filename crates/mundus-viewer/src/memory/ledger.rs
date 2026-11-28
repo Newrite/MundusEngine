@@ -1035,16 +1035,161 @@ impl Account {
         self.pressure_for(self.pool.coverage_claim(&coverage), &coverage)
     }
 
-    /// Outstanding GPU and retained-host deficits from a common policy observation.
-    pub(crate) fn residency_pressure(&self) -> (u64, u64) {
-        let state = &self.pool.0;
+    /// Immediate, read-only check for the combined ordinary model charge. The
+    /// actual GPU and host leases still have to be admitted by their owners.
+    pub(crate) fn model_admission_fits(&self, gpu: u64, host: u64) -> bool {
+        let pool = &self.pool;
+        let state = &pool.0;
         let observations = state.observations.lock().unwrap();
-        let coverage = self.pool.coverage_claim(&observations);
-        let host = state
-            .live_host_retained()
-            .saturating_add(coverage.map_or(0, |(_, need)| need.host))
-            .saturating_sub(state.host_limit.load(Relaxed));
-        (self.pressure_for(coverage, &observations), host)
+        let protected = pool
+            .coverage_claim(&observations)
+            .map_or_else(CoverageNeed::default, |(_, need)| need);
+        let gpu_demand =
+            u128::from(pool.streaming_reserved()) + u128::from(gpu) + u128::from(protected.gpu);
+        let base_host = u128::from(state.host_reserved.load(Relaxed)) + u128::from(protected.host);
+        let host_demand = base_host + u128::from(host);
+        if pool.reserved().checked_add(gpu).is_none()
+            || gpu_demand > u128::from(pool.limit())
+            || host_demand > u128::from(state.host_limit.load(Relaxed))
+            || state
+                .active_unified_limit(&state.unified_limit)
+                .is_some_and(|limit| gpu_demand + host_demand > u128::from(limit))
+        {
+            return false;
+        }
+        let Some(backing) = &observations.backing else {
+            return true;
+        };
+        let host_demand = host_demand as u64;
+        let uncredited = backing.uncredited_host(host_demand, observations.host_committed_released);
+        let physical = gpu.saturating_add(protected.physical);
+        if gpu != 0 {
+            let mesh =
+                self.protected_mesh_growth(&observations, base_host as u64, protected.physical);
+            if physical.saturating_add(mesh) > backing.free(host_demand, uncredited, false) {
+                return false;
+            }
+        }
+        host == 0 || backing.shared_fits(host_demand, uncredited, physical)
+    }
+
+    /// Additional resident GPU and host bytes to reclaim for an ordinary model
+    /// charge. Pending host scratch and queued retirements drain independently.
+    /// A zero deficit also covers requests that cannot fit the configured caps.
+    pub(crate) fn model_admission_shortfall(
+        &self,
+        gpu: u64,
+        host: u64,
+        standby_host: u64,
+    ) -> (u64, u64) {
+        let pool = &self.pool;
+        let state = &pool.0;
+        let observations = state.observations.lock().unwrap();
+        let claim = pool
+            .coverage_claim(&observations)
+            .or_else(|| pool.coverage_after_host_reclaim(&observations, standby_host));
+        let protected = claim.map_or_else(CoverageNeed::default, |(_, need)| need);
+        let required_gpu = u128::from(gpu) + u128::from(protected.gpu);
+        let required_host = u128::from(host) + u128::from(protected.host);
+        let gpu_limit = u128::from(pool.limit());
+        let host_limit = u128::from(state.host_limit.load(Relaxed));
+        let unified_limit = state
+            .active_unified_limit(&state.unified_limit)
+            .map(u128::from);
+        let required_physical = u128::from(gpu) + u128::from(protected.physical);
+        let fallback_shared = observations.backing.as_ref().and_then(|backing| {
+            backing.fallback_unified.filter(|_| {
+                host != 0 || backing.budget.available_growth(0, false).unified.is_none()
+            })
+        });
+        let impossible_backing = observations.backing.as_ref().is_some_and(|backing| {
+            (gpu != 0
+                && backing.budget.needs_local_fallback()
+                && required_physical > u128::from(backing.fallback_local))
+                || fallback_shared
+                    .is_some_and(|limit| required_physical + required_host > u128::from(limit))
+        });
+        if (gpu != 0 || host != 0)
+            && (required_gpu > gpu_limit
+                || required_host > host_limit
+                || unified_limit.is_some_and(|limit| required_gpu + required_host > limit)
+                || impossible_backing)
+        {
+            return (0, 0);
+        }
+
+        let retiring_gpu = state.retiring.load(Relaxed);
+        let replacement = state.replacement_source.load(Relaxed);
+        let gpu_demand = required_gpu
+            + u128::from(
+                pool.streaming_reserved()
+                    .saturating_sub(retiring_gpu)
+                    .saturating_sub(replacement),
+            );
+        let live_host = state.live_host_retained();
+        let host_demand = required_host + u128::from(live_host);
+        let mut gpu_deficit = gpu_demand.saturating_sub(gpu_limit);
+        let mut host_deficit = host_demand.saturating_sub(host_limit);
+        let mut shared_deficit =
+            unified_limit.map_or(0, |limit| (gpu_demand + host_demand).saturating_sub(limit));
+
+        if let Some(backing) = &observations.backing {
+            let bytes = |value: u128| u64::try_from(value).unwrap_or(u64::MAX);
+            let protected_host = live_host.saturating_add(protected.host);
+            let mesh =
+                self.protected_mesh_growth(&observations, protected_host, protected.physical);
+            let growth = bytes(required_physical).saturating_add(mesh);
+            let projected_host = bytes(host_demand);
+            let released = observations.host_committed_released;
+            let stable = backing.stable_shortage(live_host);
+            let projected = backing.projected_shortage(growth, projected_host, released);
+            let native_host = if growth == 0 {
+                backing
+                    .budget
+                    .overage(backing.uncredited_host(projected_host, released), false)
+                    .unified
+                    .saturating_sub(backing.released_dedicated())
+            } else {
+                0
+            };
+            let fallback_host = fallback_shared.map_or(0, |limit| {
+                (backing.accounted() + u128::from(growth) + host_demand)
+                    .saturating_sub(u128::from(backing.mesh_copying) + u128::from(limit))
+            });
+            let physical_relief = u128::from(backing.dedicated_retiring) + u128::from(replacement);
+            let mesh_relief = if backing.budget.needs_local_fallback() {
+                0
+            } else {
+                u128::from(backing.projected_mesh_reclaim)
+            };
+            gpu_deficit = gpu_deficit.max(
+                stable
+                    .local
+                    .max(projected.local)
+                    .saturating_sub(physical_relief + mesh_relief),
+            );
+            shared_deficit = shared_deficit.max(
+                stable
+                    .shared
+                    .max(projected.shared)
+                    .max(native_host)
+                    .max(fallback_host)
+                    .saturating_sub(physical_relief),
+            );
+        }
+
+        // A unified shortfall can be paid by either resource domain. Count
+        // required independent relief first so the shared deficit is paid once.
+        let shared_deficit = shared_deficit.saturating_sub(gpu_deficit + host_deficit);
+        if gpu == 0 && (host != 0 || standby_host != 0) {
+            host_deficit += shared_deficit;
+        } else {
+            gpu_deficit += shared_deficit;
+        }
+        (
+            u64::try_from(gpu_deficit).unwrap_or(u64::MAX),
+            u64::try_from(host_deficit).unwrap_or(u64::MAX),
+        )
     }
 
     /// Native local deficit that one optional mesh allocation could relieve.
@@ -1872,6 +2017,66 @@ mod tests {
         );
         drop((worker, upload));
         assert_eq!(pool.host_snapshot().reserved, 20);
+    }
+
+    #[test]
+    fn model_admission_projects_candidate_and_protects_existing_coverage() {
+        let pool = Pool::new(100);
+        pool.set_memory_limits(100, 100, 100, None);
+        let model = pool.account(Consumer::StaticModel, BackingKind::Dedicated);
+        let mesh = pool.account(Consumer::Mesh, BackingKind::AllocatorManaged);
+        let mut resident = model.reserve_staged(80, 60, 0).unwrap();
+        resident.confirm_upload(60, 0);
+        let worker = model.reserve_staged(0, 20, 0).unwrap();
+        mesh.set_staged_coverage_need(Some((10, 10)));
+
+        assert!(model.model_admission_fits(10, 10));
+        assert!(!model.model_admission_fits(0, 21));
+        assert_eq!(model.model_admission_shortfall(0, 21, 0), (0, 0));
+        assert!(!model.model_admission_fits(25, 40));
+        assert_eq!(model.model_admission_shortfall(25, 40, 0), (15, 10));
+        assert_eq!(model.model_admission_shortfall(95, 0, 60), (0, 0));
+        assert_eq!(model.model_admission_shortfall(0, 101, 60), (0, 0));
+
+        drop(worker);
+        assert!(model.model_admission_fits(0, 21));
+        resident.retire();
+        assert_eq!(model.model_admission_shortfall(25, 40, 0), (0, 0));
+        assert!(!model.model_admission_fits(25, 40));
+        drop(resident);
+        assert!(model.model_admission_fits(25, 40));
+    }
+
+    #[test]
+    fn model_standby_host_exposes_an_attainable_coverage_claim() {
+        let pool = Pool::new(100);
+        pool.set_memory_limits(100, 100, 100, None);
+        let model = pool.account(Consumer::StaticModel, BackingKind::Dedicated);
+        let mesh = pool.account(Consumer::Mesh, BackingKind::AllocatorManaged);
+        let mut resident = model.reserve_staged(0, 90, 0).unwrap();
+        resident.confirm_upload(90, 0);
+        mesh.set_staged_coverage_need(Some((10, 20)));
+
+        assert_eq!(model.model_admission_shortfall(0, 0, 5), (0, 0));
+        assert_eq!(model.model_admission_shortfall(0, 0, 10), (0, 10));
+        assert_eq!(model.model_admission_shortfall(0, 5, 20), (0, 15));
+        assert!(model.model_admission_fits(0, 5));
+    }
+
+    #[test]
+    fn model_admission_counts_shared_backing_once() {
+        let pool = Pool::new(100);
+        pool.set_memory_limits(100, 100, 100, Some((100, 100)));
+        pool.enable_physical(100, 100);
+        let model = pool.account(Consumer::StaticModel, BackingKind::Dedicated);
+        let mut resident = model.reserve_staged(45, 45, 0).unwrap();
+        resident.confirm_upload(45, 0);
+
+        assert!(model.model_admission_fits(4, 6));
+        assert!(!model.model_admission_fits(5, 6));
+        assert_eq!(model.model_admission_shortfall(5, 6, 0), (1, 0));
+        assert!(!model.model_admission_fits(0, 11));
+        assert_eq!(model.model_admission_shortfall(0, 11, 0), (0, 1));
     }
 
     #[test]

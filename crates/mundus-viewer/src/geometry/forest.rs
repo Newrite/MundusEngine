@@ -243,6 +243,9 @@ impl MeshStream {
             previous.is_none(),
             "one physical allocation per forest tier"
         );
+        if previous.is_some_and(|previous| previous.mesh.id() != id) {
+            self.note_mesh_retirement();
+        }
         self.note("forest_publish", tier, Some(allocation), Some(id), 0, None);
     }
 
@@ -711,8 +714,11 @@ mod tests {
             "a second consumer added a duplicate mesh job"
         );
 
+        let backing_revision = stream.forest_model_backing_revision();
         stream.set_forest_geometry_demand([]).unwrap();
         assert!(stream.confirmed_forest_geometry(key).is_none());
+        assert_eq!(stream.resident_forest_geometry(key).unwrap().id(), id);
+        assert_eq!(stream.forest_model_backing_revision(), backing_revision);
         stream.reconcile();
         assert!(stream.retired.is_empty());
         stream.set_forest_geometry_demand([key]).unwrap();
@@ -725,6 +731,8 @@ mod tests {
 
         stream.set_forest_geometry_demand([]).unwrap();
         assert!(stream.release_forest_bytes(expected));
+        assert!(stream.resident_forest_geometry(key).is_none());
+        assert_ne!(stream.forest_model_backing_revision(), backing_revision);
         assert_eq!(stream.retired[0].1, id);
         assert_eq!(
             stream.reserved(),

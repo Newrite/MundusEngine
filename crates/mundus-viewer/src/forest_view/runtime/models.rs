@@ -29,7 +29,7 @@ use crate::{
 use super::super::upper::{
     Layout,
     models::{
-        Model, ModelAllocation, ModelImage, material_image, stage_allocation,
+        Model, ModelAllocation, ModelImage, ModelStageError, material_image, stage_allocation,
         stage_regional_allocation,
     },
 };
@@ -41,6 +41,8 @@ pub(super) const LIFECYCLE: &str = "mundus_forest_model_lifecycle";
 pub(super) struct Models {
     nodes: BTreeMap<HlodNode, Node>,
     dormant: BTreeMap<HlodNode, DormantNode>,
+    dormant_host_bytes: u64,
+    dormant_backing_revision: (u64, u64),
     reclaiming: Vec<Weak<ModelAllocation>>,
     regional: BTreeMap<HlodNode, RegionalModel>,
     regional_pending: Vec<HlodNode>,
@@ -118,6 +120,7 @@ impl ModelReadiness {
 pub(super) struct ModelStage {
     pub(super) staged: Option<HlodNode>,
     pub(super) waiting_texture: Option<HlodNode>,
+    pub(super) denied: Option<(HlodNode, u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,6 +137,13 @@ pub(super) enum GeometryGate {
 }
 
 impl Node {
+    fn host_bytes(&self) -> u64 {
+        self.buffers
+            .values()
+            .map(|allocation| allocation.binding_receipt().2)
+            .sum()
+    }
+
     fn matches(&self, tier: ForestTierScope, basis: &CanonicalSlabs) -> bool {
         self.tier == tier
             && (self.basis.same_basis(basis)
@@ -236,15 +246,11 @@ impl Models {
         stream: &mut Stream,
         device: &RenderDevice,
         commands: &mut Commands,
-    ) -> bool {
+    ) -> Result<bool, ModelStageError> {
         if self.regional.contains_key(&node) {
-            return false;
+            return Ok(false);
         }
-        let Some(allocation) =
-            stage_regional_allocation(node, product, room, stream, device, commands)
-        else {
-            return false;
-        };
+        let allocation = stage_regional_allocation(node, product, room, stream, device, commands)?;
         debug!(target: LIFECYCLE, event = "regional_staged", ?node,
             storage = allocation.storage().to_bits(), binding = ?allocation.binding_receipt());
         self.regional.insert(
@@ -256,7 +262,7 @@ impl Models {
             },
         );
         self.regional_pending.push(node);
-        true
+        Ok(true)
     }
 
     pub(super) fn clear_completed_regional_probes(&mut self) {
@@ -382,7 +388,7 @@ impl Models {
                 };
                 Some(plan)
             };
-            if let Some(DormantNode { model, .. }) = self.dormant.remove(&node) {
+            if let Some(DormantNode { model, .. }) = self.take_dormant(node) {
                 let same_plan = match (&model.plan, plan) {
                     (Some(old), Some(current)) => old.same_layout(current),
                     (None, None) => true,
@@ -396,7 +402,7 @@ impl Models {
                     }
                     self.nodes.insert(node, model);
                     self.upper_geometry_demand = None;
-                    break;
+                    return;
                 }
                 model.retire("stale_standby", commands, retired);
             }
@@ -422,7 +428,7 @@ impl Models {
                 },
             );
             self.upper_geometry_demand = None;
-            break;
+            return;
         }
     }
 
@@ -535,7 +541,7 @@ impl Models {
                     debug!(target: LIFECYCLE, event = "stage_blocked", ?id, frame, reason = "canonical_rows");
                     continue;
                 };
-                let Some(allocation) = stage_allocation(
+                let allocation = match stage_allocation(
                     draw,
                     &node.layout,
                     room,
@@ -547,11 +553,14 @@ impl Models {
                     stream,
                     device,
                     commands,
-                ) else {
-                    if sample {
-                        debug!(target: LIFECYCLE, event = "stage_blocked", ?id, frame, reason = "allocation");
+                ) {
+                    Ok(allocation) => allocation,
+                    Err(ModelStageError::Invalid) => continue,
+                    Err(ModelStageError::Admission { gpu, host }) => {
+                        debug!(target: LIFECYCLE, event = "stage_blocked", ?id, frame, reason = "allocation", gpu, host);
+                        progress.denied = Some((id, gpu, host));
+                        return progress;
                     }
-                    return progress;
                 };
                 if bevy::log::tracing::enabled!(target: LIFECYCLE, bevy::log::Level::DEBUG) {
                     let (membership, layout) = node.layout.cohort_fingerprints(draw);
@@ -731,6 +740,12 @@ impl Models {
         (!models.is_empty()).then_some((staged.basis.as_ref(), models))
     }
 
+    pub(super) fn directional_prepared(&self, node: HlodNode) -> bool {
+        self.nodes
+            .get(&node)
+            .is_some_and(|staged| staged.ready.ready())
+    }
+
     /// Removing one eye's representatives leaves the buffer owner and other
     /// eyes intact.
     pub(super) fn release_eye(&mut self, eye: Entity, commands: &mut Commands) {
@@ -757,7 +772,6 @@ impl Models {
         &mut self,
         keep: &BTreeSet<HlodNode>,
         geometry: &MeshStream,
-        stream: &Stream,
         frame: u32,
         commands: &mut Commands,
         retired: &mut Vec<Arc<ModelAllocation>>,
@@ -781,6 +795,7 @@ impl Models {
                     debug!(target: LIFECYCLE, event = "parked", frame, ?node,
                         storage = allocation.storage().to_bits());
                 }
+                self.dormant_host_bytes += model.host_bytes();
                 self.dormant.insert(
                     node,
                     DormantNode {
@@ -792,10 +807,44 @@ impl Models {
                 model.retire("mesh_changed", commands, retired);
             }
         }
+        let backing_revision = geometry.forest_model_backing_revision();
+        if self.dormant_backing_revision != backing_revision {
+            self.dormant_backing_revision = backing_revision;
+            for (_, entry) in self
+                .dormant
+                .extract_if(.., |_, entry| !entry.model.backing_current(geometry))
+            {
+                self.dormant_host_bytes -= entry.model.host_bytes();
+                entry
+                    .model
+                    .retire("standby_mesh_changed", commands, retired);
+            }
+        }
+    }
+
+    fn take_dormant(&mut self, node: HlodNode) -> Option<DormantNode> {
+        let entry = self.dormant.remove(&node)?;
+        self.dormant_host_bytes -= entry.model.host_bytes();
+        Some(entry)
+    }
+
+    pub(super) fn reclaim_dormant(
+        &mut self,
+        stream: &Stream,
+        denied: Option<(u64, u64)>,
+        frame: u32,
+        commands: &mut Commands,
+        retired: &mut Vec<Arc<ModelAllocation>>,
+    ) {
         if self.dormant.is_empty() {
             return;
         }
-        let (mut gpu, mut host) = stream.forest_model_pressure();
+        let (request_gpu, request_host) = denied.unwrap_or_default();
+        let (mut gpu, mut host) = stream.forest_model_shortfall_with_standby(
+            request_gpu,
+            request_host,
+            self.dormant_host_bytes,
+        );
         if gpu == 0 && host == 0 {
             return;
         }
@@ -812,7 +861,10 @@ impl Models {
             .collect();
         oldest.sort_unstable();
         for (_, node) in oldest.into_iter().rev() {
-            let model = self.dormant.remove(&node).unwrap().model;
+            let model = self
+                .take_dormant(node)
+                .expect("sorted standby victim")
+                .model;
             for allocation in model.buffers.values() {
                 let (_, _, pose_bytes, page_bytes) = allocation.binding_receipt();
                 host = host.saturating_sub(pose_bytes);
@@ -839,6 +891,7 @@ impl Models {
             model.retire("scope_changed", commands, retired);
         }
         self.upper_geometry_demand = None;
+        self.dormant_host_bytes = 0;
     }
 
     /// A changed, uninstalled root can receive a different canonical table.
@@ -865,6 +918,7 @@ impl Models {
             .dormant
             .extract_if(.., |&node, entry| invalid(node, &entry.model))
         {
+            self.dormant_host_bytes -= entry.model.host_bytes();
             entry.model.retire("foreign_basis", commands, retired);
         }
     }

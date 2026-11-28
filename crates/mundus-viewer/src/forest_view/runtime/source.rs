@@ -194,6 +194,7 @@ fn intersection_rows(draw: &[Range<u32>], selection: &[Range<u32>]) -> u64 {
 /// masks compare the stored intervals and never rescan placement rows.
 #[derive(Default)]
 pub(super) struct SourceProofs {
+    pub(super) preparation_signals: Vec<(HlodNode, Option<u64>)>,
     ready: BTreeMap<HlodNode, Arc<Proof>>,
     packed: BTreeMap<HlodNode, Arc<Proof>>,
     paused: BTreeMap<(HlodNode, bool), Instant>,
@@ -460,6 +461,7 @@ impl SourceProofs {
         match job.work.advance(stream, tiers.request, tiers.max_rows) {
             Ok(ForestSourceStep::More) => {
                 job.last_progress = now;
+                self.preparation_signals.push((node, None));
                 SourceProgress::Advanced(node)
             }
             Ok(ForestSourceStep::WaitingForPage(page)) => {
@@ -578,6 +580,8 @@ impl SourceProofs {
         }
         let node = completed.slab.packet().parent();
         let Some(reservation) = stream.retain_forest_host(completed.retained_bytes) else {
+            self.preparation_signals
+                .push((node, Some(completed.retained_bytes)));
             self.gate(node, SourceGate::Reservation(completed.retained_bytes));
             self.pause(node, completed.packed, Instant::now());
             return false;
@@ -594,6 +598,7 @@ impl SourceProofs {
             self.ready.insert(node, proof);
         }
         self.revision = self.revision.wrapping_add(1);
+        self.preparation_signals.push((node, None));
         self.gate(node, SourceGate::Ready);
         true
     }

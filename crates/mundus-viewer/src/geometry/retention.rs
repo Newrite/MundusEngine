@@ -692,7 +692,13 @@ impl MeshStream {
         let id = next.mesh.id();
         let old = self.active(tier.slot).map(|l| l.allocation.tier);
         self.note_stock_residency_change(tier);
-        self.live.insert(tier, next);
+        if self
+            .live
+            .insert(tier, next)
+            .is_some_and(|previous| previous.mesh.id() != id)
+        {
+            self.note_mesh_retirement();
+        }
         if let Some(event) = transfer {
             self.note(event, tier, Some(r), Some(id), 0, None);
         }

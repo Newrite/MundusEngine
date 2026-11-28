@@ -173,8 +173,9 @@ struct DeferredMain {
     view: View,
     product: DiscoveryProduct,
     source_revision: Option<u64>,
-    source: Option<blake3::Hash>,
-    model_capacity: bool,
+    ready_pages: BTreeMap<PlacementPageId, Entity>,
+    blocked_charge: Option<(u64, u64)>,
+    displaced: bool,
 }
 
 struct MainRetryInputs<'a, 'room> {
@@ -182,9 +183,11 @@ struct MainRetryInputs<'a, 'room> {
     view: View,
     index: &'a ForestDiscovery,
     products: Option<&'a VisualForestProducts>,
+    runtime: Option<&'a ForestRuntime>,
+    stream: &'a Stream,
     pages: Option<&'a CookedShadowPages<'room>>,
     revision: Option<u64>,
-    model_capacity: bool,
+    directional_lane_free: bool,
 }
 
 impl MainRetryInputs<'_, '_> {
@@ -195,35 +198,34 @@ impl MainRetryInputs<'_, '_> {
             })
     }
 
-    fn source(&self, node: HlodNode) -> Option<blake3::Hash> {
-        let pages = self.pages?;
+    fn ready_pages(&self, node: HlodNode) -> BTreeMap<PlacementPageId, Entity> {
+        let Some(pages) = self.pages else {
+            return BTreeMap::new();
+        };
         let node = if node.level() == HlodLevel::Cell128 {
-            node.parent()?
+            node.parent().expect("forest leaf has a canonical slab")
         } else {
             node
         };
-        let mut digest = blake3::Hasher::new();
-        for slab in super::slab_nodes(node) {
-            let Some(source) = self.index.nodes.get(&slab) else {
-                continue;
-            };
-            for &id in &self.index.shards[source.shards.clone()] {
-                let root = pages.resident_root(id);
-                digest.update(&root.map_or(0, Entity::to_bits).to_le_bytes());
-                digest.update(&[u8::from(pages.ready_page(id).is_some())]);
-            }
-        }
-        Some(digest.finalize())
+        super::slab_nodes(node)
+            .filter_map(|slab| self.index.nodes.get(&slab))
+            .flat_map(|source| &self.index.shards[source.shards.clone()])
+            .filter_map(|&id| Some((id, pages.ready_page(id)?.root())))
+            .collect()
     }
 
-    fn suspend(&self, candidate: ForestTierRequest) -> DeferredMain {
+    fn suspend(&self, candidate: ForestTierRequest, displaced: bool) -> DeferredMain {
         DeferredMain {
             bounds: candidate.bounds,
             view: self.view,
             product: self.product(candidate.node),
             source_revision: self.revision,
-            source: self.source(candidate.node),
-            model_capacity: self.model_capacity,
+            ready_pages: self.ready_pages(candidate.node),
+            blocked_charge: self
+                .runtime
+                .and_then(|runtime| runtime.forest_preparation_need(candidate.node))
+                .filter(|&charge| charge != (0, 0)),
+            displaced,
         }
     }
 
@@ -232,11 +234,13 @@ impl MainRetryInputs<'_, '_> {
         deferred: &mut BTreeMap<HlodNode, DeferredMain>,
         candidate: ForestTierRequest,
         reason: &'static str,
+        displaced: bool,
         trace: &DiscoveryTrace<'_>,
     ) {
-        let pending = self.suspend(candidate);
+        let pending = self.suspend(candidate, displaced);
         debug!(target: LIFECYCLE, event = "main_retry_deferred", frame = trace.frame,
             room = ?trace.scope.room, node = ?candidate.node, product = ?pending.product, reason,
+            blocked_charge = ?pending.blocked_charge,
             "forest discovery lifecycle");
         deferred.insert(candidate.node, pending);
     }
@@ -256,25 +260,47 @@ impl DeferredMain {
             return Some("view_changed");
         }
         let product = live.product(node);
-        if product_progressed(self.product, product) {
+        if product_progressed(self.product, product)
+            && (self.blocked_charge.is_none() || matches!(product, DiscoveryProduct::Ready(..)))
+        {
             return Some("product_progress_or_admission");
         }
         self.product = product;
-        if matches!(product, DiscoveryProduct::Ready(..))
-            && !self.model_capacity
-            && live.model_capacity
-        {
-            return Some("model_capacity_recovered");
+        if let Some(reason) = self.admission_wake(live.directional_lane_free, |gpu, host| {
+            live.stream.forest_model_fits(gpu, host)
+        }) {
+            return Some(reason);
         }
-        self.model_capacity = live.model_capacity;
         if self.source_revision != live.revision {
             self.source_revision = live.revision;
-            if self.source != live.source(node) {
-                return Some("source_pages_changed");
+            let ready = live.ready_pages(node);
+            let progressed = gained_ready_pages(&self.ready_pages, &ready);
+            self.ready_pages = ready;
+            if progressed {
+                return Some("source_pages_ready");
             }
         }
         None
     }
+
+    fn admission_wake(
+        &self,
+        directional_lane_free: bool,
+        fits: impl FnOnce(u64, u64) -> bool,
+    ) -> Option<&'static str> {
+        if let Some((gpu, host)) = self.blocked_charge {
+            fits(gpu, host).then_some("preparation_capacity_recovered")
+        } else {
+            (self.displaced && directional_lane_free).then_some("directional_lane_freed")
+        }
+    }
+}
+
+fn gained_ready_pages(
+    before: &BTreeMap<PlacementPageId, Entity>,
+    after: &BTreeMap<PlacementPageId, Entity>,
+) -> bool {
+    after.iter().any(|(id, root)| before.get(id) != Some(root))
 }
 
 fn product_progressed(previous: DiscoveryProduct, current: DiscoveryProduct) -> bool {
@@ -371,16 +397,15 @@ impl MainWave {
         covered: &BTreeSet<HlodNode>,
         declined: &BTreeSet<HlodNode>,
         published: &[HlodNode],
-        products: Option<&VisualForestProducts>,
-        view: View,
-        now: Instant,
+        live: &MainRetryInputs<'_, '_>,
     ) -> bool {
         let old_len = self.candidates.len();
         self.candidates.retain(|candidate| {
             !covered.contains(&candidate.node)
                 && !declined.contains(&candidate.node)
-                && view.in_reach(candidate.bounds)
-                && (view.visible(candidate.bounds) || !product_ready(products, candidate.node))
+                && live.view.in_reach(candidate.bounds)
+                && (live.view.visible(candidate.bounds)
+                    || !product_ready(live.products, candidate.node))
         });
         let prepared = self
             .candidates
@@ -390,13 +415,33 @@ impl MainWave {
         let ready = self
             .candidates
             .iter()
-            .filter(|candidate| product_ready(products, candidate.node))
+            .filter(|candidate| product_ready(live.products, candidate.node))
             .count();
-        if self.candidates.len() < old_len || prepared > self.prepared || ready > self.ready {
-            self.since = now;
-        }
+        let branch_progress = live.runtime.and_then(|runtime| {
+            self.candidates
+                .iter()
+                .filter_map(|candidate| runtime.forest_preparation_progress(candidate.node))
+                .max()
+        });
+        let wave_progress =
+            self.candidates.len() < old_len || prepared > self.prepared || ready > self.ready;
         self.prepared = prepared;
         self.ready = ready;
+        self.track_progress(live.now, wave_progress, branch_progress)
+    }
+
+    fn track_progress(
+        &mut self,
+        now: Instant,
+        wave_progress: bool,
+        branch_progress: Option<Instant>,
+    ) -> bool {
+        if wave_progress {
+            self.since = now;
+        }
+        if let Some(progress) = branch_progress {
+            self.since = self.since.max(progress);
+        }
         !self.candidates.is_empty() && now.duration_since(self.since) < MAIN_WAVE_STALL
     }
 }
@@ -1276,9 +1321,13 @@ fn dispatch(
         view: views.main,
         index,
         products,
+        runtime: runtime.as_deref(),
+        stream: &stream,
         pages: pages.as_ref(),
         revision,
-        model_capacity: gpu_ready && host_headroom >= 2 * size_of::<Affine3A>() as u64,
+        // Wait until discovery found no directional successor for the grant.
+        // A gap between two rolling directional waves does not free the lane.
+        directional_lane_free: state.shadow_wave.is_none() && !shadow_wake,
     };
     state.deferred_main.retain(|node, deferred| {
         let reason = covered
@@ -1295,7 +1344,7 @@ fn dispatch(
     });
     let mut hold_main = false;
     if let Some(mut wave) = state.main_wave.take() {
-        hold_main = wave.retain_pending(covered, declined, retained, products, views.main, now)
+        hold_main = wave.retain_pending(covered, declined, retained, &main_retry)
             && !owner.request_rejected();
         if hold_main {
             state.main_wave = Some(wave);
@@ -1312,7 +1361,7 @@ fn dispatch(
                 pending = ?wave.candidates.iter().map(|candidate| candidate.node).collect::<Vec<_>>(),
                 "forest discovery lifecycle");
             for candidate in wave.candidates {
-                main_retry.defer(&mut state.deferred_main, candidate, reason, &trace);
+                main_retry.defer(&mut state.deferred_main, candidate, reason, false, &trace);
             }
         }
     }
@@ -1629,6 +1678,7 @@ fn dispatch(
                     &mut state.deferred_main,
                     candidate,
                     "shared_window_displaced",
+                    true,
                     &trace,
                 );
             });
@@ -2623,6 +2673,66 @@ mod tests {
         wave.retain_supplied(&[parent], |request| displaced.push(request));
         assert_eq!(wave.candidates, [child]);
         assert_eq!(displaced, [other]);
+    }
+
+    #[test]
+    fn branch_progress_keeps_a_main_wave_alive_without_new_prepared_or_ready_counts() {
+        let start = Instant::now();
+        let mut wave = MainWave {
+            candidates: vec![candidate(Cell256, 0, Current, 700.).request],
+            since: start,
+            prepared: 1,
+            ready: 1,
+        };
+        let last_progress = start + MAIN_WAVE_STALL + Duration::from_millis(5);
+        assert!(wave.track_progress(last_progress, false, Some(last_progress)));
+        assert!(!wave.track_progress(last_progress + MAIN_WAVE_STALL, false, Some(last_progress)));
+    }
+
+    #[test]
+    fn an_idle_directional_lane_only_reopens_displaced_work_that_fits() {
+        let mut deferred = DeferredMain {
+            bounds: candidate(Cell256, 0, Current, 700.).request.bounds,
+            view: test_main_view(0.0, 1000.0),
+            product: DiscoveryProduct::Unavailable,
+            source_revision: None,
+            ready_pages: BTreeMap::new(),
+            blocked_charge: None,
+            displaced: true,
+        };
+        let no_memory_check = |_, _| panic!("no denied charge");
+        assert_eq!(deferred.admission_wake(false, no_memory_check), None);
+        assert_eq!(
+            deferred.admission_wake(true, no_memory_check),
+            Some("directional_lane_freed")
+        );
+        deferred.blocked_charge = Some((300, 600));
+        assert_eq!(
+            deferred.admission_wake(true, |gpu, host| gpu <= 300 && host <= 500),
+            None
+        );
+        assert_eq!(
+            deferred.admission_wake(false, |gpu, host| gpu <= 300 && host <= 600),
+            Some("preparation_capacity_recovered")
+        );
+        deferred.blocked_charge = None;
+        deferred.displaced = false;
+        assert_eq!(deferred.admission_wake(true, no_memory_check), None);
+    }
+
+    #[test]
+    fn source_page_loss_does_not_wake_but_ready_replacement_does() {
+        let id = PlacementPageId {
+            cell: [0, 0],
+            shard: 0,
+        };
+        let first = BTreeMap::from([(id, Entity::PLACEHOLDER)]);
+        let replacement = BTreeMap::from([(id, Entity::from_raw_u32(1).unwrap())]);
+        let empty = BTreeMap::new();
+        assert!(!gained_ready_pages(&first, &empty));
+        assert!(!gained_ready_pages(&first, &first));
+        assert!(gained_ready_pages(&empty, &first));
+        assert!(gained_ready_pages(&first, &replacement));
     }
 
     #[test]

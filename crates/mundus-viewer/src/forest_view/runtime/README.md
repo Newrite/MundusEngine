@@ -38,9 +38,15 @@ on the existing shared allocation. The renderer removes dormant storage from
 active preparation and draw lookup. Reactivation rechecks the authenticated
 layout and current mesh before normal renderer preparation validates the
 binding. The model bank reclaims dormant allocations under the shared GPU
-and host pressure signals and retires them through the existing queue fence.
+and host pressure signals, including denied live admission. A backing revision
+invalidates affected standby rows without walking the bank in stable frames.
+Retirements use the existing queue fence.
 Ordinary directional selection can reuse a settled frontier across identical
 windows and views while its source, backing and submission receipts are current.
+Main discovery preserves an active wave while its source or model preparation
+advances. A stalled request returns on a relevant input change or recovery of
+the denied reservation. Work displaced by a directional wave can resume when
+that shared lane has finished.
 The next finer tier's exit distance limits coarse fallback on approach.
 Refinement requests ordinary stock while the incumbent still covers the view.
 An excessively coarse visible incumbent can release to ready stock while a
