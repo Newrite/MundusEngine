@@ -1603,7 +1603,9 @@ fn select_eye(
         });
         let previous_settled = root.settled_frontier.take();
         if let Some(previous) = previous_settled
-            && settled.as_ref().is_some_and(|stamp| previous.matches(stamp))
+            && settled
+                .as_ref()
+                .is_some_and(|stamp| previous.matches(stamp))
         {
             demand.extend_from_slice(&previous.demand);
             root.settled_frontier = Some(previous);

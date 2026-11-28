@@ -196,16 +196,23 @@ impl ScopedForestProjectionCache {
             && self.views[index].as_ref().is_some_and(|previous| {
                 // Complete roots nominate all their sections. Requests left by
                 // a rejected or subsequently revoked root still need pruning.
-                let sections: usize = previous.roots.values().map(|root| root.sections.len()).sum();
+                let sections: usize = previous
+                    .roots
+                    .values()
+                    .map(|root| root.sections.len())
+                    .sum();
                 candidates.len() == previous.roots.len()
                     && sections == self.requested[index].len()
-                    && candidates.iter().zip(previous.roots.values()).all(
-                        |((cut, _), root)| {
+                    && candidates
+                        .iter()
+                        .zip(previous.roots.values())
+                        .all(|((cut, _), root)| {
                             root.complete
                                 && root.matches(&view, cut)
-                                && root.sections.values().all(|section| {
-                                    section.attempt.grant == grant.standby
-                                })
+                                && root
+                                    .sections
+                                    .values()
+                                    .all(|section| section.attempt.grant == grant.standby)
                                 && coverage_frame(cut.packet).is_some_and(|frame| {
                                     cut.packet.is_authoritative_regional()
                                         || recent_submission(inputs.frame, frame)
@@ -213,15 +220,23 @@ impl ScopedForestProjectionCache {
                                 && root.backing_is_current(
                                     inputs.stream,
                                     inputs.geometry,
-                                    |cut| cut.proxy_bindings_current(
-                                        inputs.geometry, inputs.textures, inputs.materials,
-                                    ),
-                                    |standby| standby.is_current(
-                                        inputs.stream, inputs.geometry, inputs.textures, inputs.materials,
-                                    ),
+                                    |cut| {
+                                        cut.proxy_bindings_current(
+                                            inputs.geometry,
+                                            inputs.textures,
+                                            inputs.materials,
+                                        )
+                                    },
+                                    |standby| {
+                                        standby.is_current(
+                                            inputs.stream,
+                                            inputs.geometry,
+                                            inputs.textures,
+                                            inputs.materials,
+                                        )
+                                    },
                                 )
-                        },
-                    )
+                        })
             })
         {
             return;

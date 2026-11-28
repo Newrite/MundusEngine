@@ -450,8 +450,7 @@ impl EarlyColors {
                     && coarse.wants_proxy(distance, false)
                 {
                     eligible += 1;
-                    if can_admit(region)
-                        && best.is_none_or(|previous| (distance, node) < previous)
+                    if can_admit(region) && best.is_none_or(|previous| (distance, node) < previous)
                     {
                         best = Some((distance, node));
                     }
@@ -618,7 +617,10 @@ fn acquire(
     // immediately consume this mesh if its canonical membership matches.
     products.enter_scope(scope, &source.source, None);
     if products.predictive_acquisition {
-        products.early.prediction.get_or_insert_with(Default::default);
+        products
+            .early
+            .prediction
+            .get_or_insert_with(Default::default);
     }
     let now = Instant::now();
     products.early.choose(
@@ -780,9 +782,17 @@ fn acquire(
             |region| {
                 let node = region.node();
                 let blocked = if let Some(worker) = products.workers.get(&node) {
-                    Some(if worker.retained { "wider_worker" } else { "worker" })
+                    Some(if worker.retained {
+                        "wider_worker"
+                    } else {
+                        "worker"
+                    })
                 } else if let Some(upload) = products.uploads.get(&node) {
-                    Some(if upload.retained { "wider_upload" } else { "upload" })
+                    Some(if upload.retained {
+                        "wider_upload"
+                    } else {
+                        "upload"
+                    })
                 } else if products.ready.contains_key(&node) {
                     Some("ready")
                 } else if products.unavailable.contains(&node) {
